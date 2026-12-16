@@ -135,6 +135,24 @@ fn two_baseboard_dwelling(
     primary_target_c: f64,
     secondary_target_c: f64,
 ) -> Dwelling {
+    two_baseboard_dwelling_with_fractions(
+        primary_capacity_w,
+        secondary_capacity_w,
+        primary_target_c,
+        secondary_target_c,
+        0.6,
+        0.4,
+    )
+}
+
+fn two_baseboard_dwelling_with_fractions(
+    primary_capacity_w: f64,
+    secondary_capacity_w: f64,
+    primary_target_c: f64,
+    secondary_target_c: f64,
+    primary_fraction: f64,
+    secondary_fraction: f64,
+) -> Dwelling {
     let (_dir, path) = home_with_heating_fraction("0.0");
     let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
         .expect("the January dwelling builds");
@@ -142,13 +160,13 @@ fn two_baseboard_dwelling(
     for (name, fraction, capacity_w, target_c) in [
         (
             "Primary Baseboard",
-            0.6,
+            primary_fraction,
             primary_capacity_w,
             primary_target_c,
         ),
         (
             "Secondary Baseboard",
-            0.4,
+            secondary_fraction,
             secondary_capacity_w,
             secondary_target_c,
         ),
@@ -658,10 +676,15 @@ fn unavailable_heating_suppresses_the_sequential_residual() {
 }
 
 /// The HPXML per-axis source-sequence rank the resolver computed reaches the
-/// assembled equipment through the config sidecar, so the sequential planner
-/// can order a multi-system group by it.
+/// assembled equipment through the config sidecar in the exact
+/// `get_hpxml_hvac_systems` order: the standalone cooling systems first (with
+/// the central furnace sharing their distribution attached to the lead cooling
+/// system), then the remaining non-backup heating systems, then the heat pumps
+/// sorted by their separate backup reference. The sequential planner orders a
+/// multi-system group by these ranks, so a resolver that ordered by HPXML
+/// declaration or by `<PrimarySystems>` would move them.
 #[test]
-fn hpxml_sequence_ranks_reach_the_assembled_equipment() {
+fn assembled_hvac_sequence_follows_the_hpxml_source_order() {
     let hpxml = fixture("base-hvac-multiple.xml");
     let dwelling =
         Dwelling::from_config(config(&hpxml, 1, 15, 10, 1, None)).expect("the dwelling builds");
@@ -670,16 +693,127 @@ fn hpxml_sequence_ranks_reach_the_assembled_equipment() {
             .equipment()
             .iter()
             .find(|e| e.descriptor().name == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the dwelling carries '{name}'; available: {:?}",
+                    dwelling
+                        .equipment()
+                        .iter()
+                        .map(|e| e.descriptor().name.as_str())
+                        .collect::<Vec<_>>()
+                )
+            })
+            .hvac_sequence_rank()
+            .unwrap_or_else(|| panic!("'{name}' carries a source rank"))
+    };
+    // `HeatingSystem2` is the central furnace paired with `CoolingSystem1` on
+    // `HVACDistribution2`, so it leads the heating axis ahead of the unpaired
+    // heating systems. `HeatPump3` is the declared primary but ranks last
+    // among the heat pumps, after `HeatPump1` and `HeatPump2`.
+    for (name, expected) in [
+        ("Gas Furnace #1", 0),
+        ("Electric Furnace", 1),
+        ("Electric Boiler", 2),
+        ("Gas Boiler", 3),
+        ("Electric Baseboard", 4),
+        ("Gas Furnace #2", 5),
+        ("Gas Furnace #3", 6),
+        ("ASHP Heater", 7),
+        ("GSHP Heater", 8),
+        ("MSHP Heater", 9),
+    ] {
+        assert_eq!(rank(name), expected, "heating source rank for '{name}'");
+    }
+    for (name, expected) in [
+        ("Air Conditioner", 0),
+        ("Room AC #1", 1),
+        ("Room AC #2", 2),
+        ("ASHP Cooler", 3),
+        ("GSHP Cooler", 4),
+        ("MSHP Cooler", 5),
+    ] {
+        assert_eq!(rank(name), expected, "cooling source rank for '{name}'");
+    }
+}
+
+/// The `base.xml` sample home whose single furnace is replaced by three gas
+/// furnaces sharing its distribution, with the given heating fractions. This
+/// reproduces the `base-hvac-furnace-x3-dse.xml` composition (three furnaces
+/// at `0.33`, `0.33`, `0.35`) without reading the untracked submodule file.
+fn three_furnace_home(fractions: [&str; 3]) -> (tempfile::TempDir, PathBuf) {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    assert_eq!(
+        base.matches("</HeatingSystem>").count(),
+        1,
+        "the single-furnace close anchor must be unique in the fixture"
+    );
+    let furnace = |id: &str, fraction: &str| {
+        format!(
+            "<HeatingSystem>\n              <SystemIdentifier id='{id}'/>\n              <DistributionSystem idref='HVACDistribution1'/>\n              <HeatingSystemType>\n                <Furnace/>\n              </HeatingSystemType>\n              <HeatingSystemFuel>natural gas</HeatingSystemFuel>\n              <HeatingCapacity>12000.0</HeatingCapacity>\n              <AnnualHeatingEfficiency>\n                <Units>AFUE</Units>\n                <Value>0.92</Value>\n              </AnnualHeatingEfficiency>\n              <FractionHeatLoadServed>{fraction}</FractionHeatLoadServed>\n            </HeatingSystem>"
+        )
+    };
+    let edited = base
+        .replacen(
+            "<FractionHeatLoadServed>1.0</FractionHeatLoadServed>",
+            &format!(
+                "<FractionHeatLoadServed>{}</FractionHeatLoadServed>",
+                fractions[0]
+            ),
+            1,
+        )
+        .replacen(
+            "</HeatingSystem>",
+            &format!(
+                "</HeatingSystem>\n            {}\n            {}",
+                furnace("HeatingSystem2", fractions[1]),
+                furnace("HeatingSystem3", fractions[2]),
+            ),
+            1,
+        );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("home.xml");
+    std::fs::write(&path, edited).expect("the edited HPXML writes");
+    (dir, path)
+}
+
+/// The `base-hvac-furnace-x3-dse.xml` aggregate is `1.01`: three furnaces
+/// whose declared fractions sum a hair above one must build without clamping,
+/// and the sequential planner must order them by their HPXML source rank.
+#[test]
+fn a_1_01_heating_aggregate_is_accepted_without_clamping() {
+    let (_dir, path) = three_furnace_home(["0.33", "0.33", "0.35"]);
+    let dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+        .expect("a 1.01 heating aggregate must build");
+    for (name, expected) in [
+        ("Gas Furnace #1", 0),
+        ("Gas Furnace #2", 1),
+        ("Gas Furnace #3", 2),
+    ] {
+        let rank = dwelling
+            .equipment()
+            .iter()
+            .find(|e| e.descriptor().name == name)
             .unwrap_or_else(|| panic!("the dwelling carries '{name}'"))
             .hvac_sequence_rank()
-    };
+            .unwrap_or_else(|| panic!("'{name}' carries a source rank"));
+        assert_eq!(rank, expected, "source rank for '{name}'");
+    }
+}
+
+/// One hundredth above the maximum still fails closed, so the `1.01` boundary
+/// is the accepted ceiling and not an open-ended tolerance.
+#[test]
+fn a_heating_aggregate_above_1_01_fails_the_build() {
+    let (_dir, path) = three_furnace_home(["0.33", "0.33", "0.36"]);
+    let err = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+        .err()
+        .expect("a 1.02 heating aggregate must fail the build");
+    let message = err.to_string();
     assert!(
-        rank("ASHP Heater").is_some(),
-        "the air-source heater must carry its HPXML source-sequence rank"
-    );
-    assert!(
-        rank("ASHP Cooler").is_some(),
-        "the air-source cooler must carry its HPXML source-sequence rank"
+        message.contains("sum to")
+            && message.contains("above the maximum")
+            && message.contains("FractionHeatLoadServed"),
+        "the rejection must name the aggregate and the field: {message}"
     );
 }
 
@@ -927,9 +1061,68 @@ fn staged_setpoints_do_not_reuse_the_primary_load_for_the_secondary() {
     );
 }
 
+/// A partial staged group whose lead unit is below its heating target still
+/// covers the unserved share when its higher-target secondary calls. The
+/// residual must follow the active solve, not the lead unit's wrong-sign load.
+#[test]
+fn staged_partial_group_activates_the_residual_from_the_calling_member() {
+    let mut dwelling =
+        two_baseboard_dwelling_with_fractions(50_000.0, 50_000.0, 18.0, 21.0, 0.3, 0.3);
+    let initial_zone_c = dwelling.latest_env().zones[0].temperature_c;
+
+    dwelling.step().expect("the staged partial group steps");
+
+    assert_eq!(
+        thermal_output_w(&dwelling, "Primary Baseboard"),
+        0.0,
+        "the lead unit's target is below the initial zone temperature {initial_zone_c}"
+    );
+    let secondary_heat = thermal_output_w(&dwelling, "Secondary Baseboard");
+    assert!(
+        secondary_heat > 0.0,
+        "the secondary's higher target must call for heat"
+    );
+    let residual = dwelling
+        .thermal_solver()
+        .component_gains()
+        .residual_ideal_hvac_w;
+    let expected = secondary_heat * (0.4 / 0.6);
+    assert!(
+        (residual - expected).abs() < 1e-6 * expected.abs().max(1.0),
+        "the 0.4 residual share must use the active secondary's solve: \
+         secondary={secondary_heat}, residual={residual}, expected={expected}"
+    );
+}
+
+/// A zero-share lead member must not consume the shared-target solve before
+/// the active member can size the residual.
+#[test]
+fn zero_share_lead_with_the_same_target_does_not_suppress_the_residual() {
+    let mut dwelling =
+        two_baseboard_dwelling_with_fractions(50_000.0, 50_000.0, 21.0, 21.0, 0.0, 0.6);
+
+    dwelling.step().expect("the partial group steps");
+
+    assert_eq!(thermal_output_w(&dwelling, "Primary Baseboard"), 0.0);
+    let secondary_heat = thermal_output_w(&dwelling, "Secondary Baseboard");
+    assert!(secondary_heat > 0.0, "the secondary must call for heat");
+    let residual = dwelling
+        .thermal_solver()
+        .component_gains()
+        .residual_ideal_hvac_w;
+    let expected = secondary_heat * (0.4 / 0.6);
+    assert!(
+        (residual - expected).abs() < 1e-6 * expected.abs().max(1.0),
+        "the active member's cached solve must still size the residual: \
+         secondary={secondary_heat}, residual={residual}, expected={expected}"
+    );
+}
+
 /// The multi-system fixture declares a 0.9999 cooling aggregate. Its 0.0001
 /// virtual remainder is small but physically meaningful and must not be
-/// suppressed by a minimum-fraction threshold.
+/// suppressed by a minimum-fraction threshold, nor inflated into a full
+/// allocation: whenever the real cooling systems deliver, the residual is
+/// present and stays a tiny share of the real zone sensible delivery.
 #[test]
 fn small_cooling_residual_is_not_suppressed() {
     let base = std::fs::read_to_string(fixture("base-hvac-multiple.xml"))
@@ -944,26 +1137,27 @@ fn small_cooling_residual_is_not_suppressed() {
     let mut dwelling = Dwelling::from_config(config(&path, 7, 20, 0, 24, None))
         .expect("the multi-system dwelling builds");
 
+    let mut active_steps = 0usize;
     for _ in 0..24 {
         dwelling.step().expect("the multi-system dwelling steps");
-        if dwelling.equipment().iter().any(|eq| {
-            eq.core_output()
-                .flows
-                .thermal_output_w
-                .is_some_and(|watts| watts < 0.0)
-        }) {
+        let gains = dwelling.thermal_solver().component_gains();
+        let real_cooling_w = gains.hvac_cooling_w;
+        if real_cooling_w < 0.0 {
+            active_steps += 1;
+            let residual = gains.residual_ideal_hvac_w;
             assert!(
-                dwelling
-                    .thermal_solver()
-                    .component_gains()
-                    .residual_ideal_hvac_w
-                    < 0.0,
+                residual < 0.0,
                 "active real cooling must be accompanied by the 0.0001 residual share"
             );
-            return;
+            assert!(
+                residual.abs() < 1e-3 * real_cooling_w.abs(),
+                "the residual must stay the tiny 0.0001 share of the solved load, \
+                 not a full allocation: real={real_cooling_w}, residual={residual}"
+            );
         }
     }
-    panic!(
+    assert!(
+        active_steps > 0,
         "the multi-system fixture must call for cooling over the July day; zone={:?}",
         dwelling.latest_env().zones[0].temperature_c
     );
@@ -1032,6 +1226,58 @@ fn partial_ideal_hvac_receives_its_sequential_share_and_residual() {
             .residual_ideal_hvac_w
             > 0.0,
         "the partial ideal unit must activate its virtual remainder"
+    );
+}
+
+/// A both-axis unit whose cooling axis uses the single-system fast path must
+/// still cool when its heating axis belongs to a sequential group.
+#[test]
+fn dual_axis_unit_with_one_bypassed_axis_still_serves_that_axis() {
+    let (_dir, path) = home_with_heating_fraction("0.0");
+    let mut dwelling =
+        Dwelling::from_config(config(&path, 7, 20, 0, 24, None)).expect("the host dwelling builds");
+    dwelling
+        .remove_equipment("Air Conditioner")
+        .expect("the host cooling system leaves the ideal unit alone on cooling");
+    let config = EquipmentConfig::from_typed(
+        "Ideal Heater".to_string(),
+        "Ideal HVAC".to_string(),
+        IdealHvacConfig {
+            zone_id: Some(1),
+            heating_capacity_w: Some(50_000.0),
+            cooling_capacity_w: Some(50_000.0),
+            fraction_heating_load_served: Some(1.0),
+            fraction_cooling_load_served: Some(1.0),
+            ideal_capacity_mode: Some(
+                hares_equipment::hvac::heating_config::IdealCapacityModeConfig::On,
+            ),
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: Some(15.0),
+                cooling_setpoint_c: Some(20.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("the ideal config builds");
+    let mut equipment = EquipmentRegistry::new()
+        .create("Ideal HVAC", config.clone())
+        .expect("the ideal unit creates");
+    equipment
+        .init(&config, dwelling.latest_env())
+        .expect("the ideal unit initializes");
+    dwelling
+        .add_equipment(equipment)
+        .expect("the ideal unit joins the roster");
+
+    let mut cooled = false;
+    for _ in 0..24 {
+        dwelling.step().expect("the mixed-plan dwelling steps");
+        cooled |= thermal_output_w(&dwelling, "Ideal Heater") < 0.0;
+    }
+    assert!(
+        cooled,
+        "the heating group must not consume the ideal unit's bypassed cooling call"
     );
 }
 

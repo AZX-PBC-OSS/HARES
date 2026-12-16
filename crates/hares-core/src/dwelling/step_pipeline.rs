@@ -1796,7 +1796,7 @@ impl StepPipeline {
     /// caller skips the unit's individual step).
     ///
     /// A single-axis unit belongs to one group. A unit serving both axes (the
-    /// ideal fallback) belongs to two, and triggers both from its single
+    /// ideal fallback) can belong to two and triggers its groups from its single
     /// position in the execution order; the group guard keeps each leg from
     /// re-running when the other members are encountered.
     fn run_sequential_groups_for(&mut self, d: &mut Dwelling, idx: usize) -> Result<bool> {
@@ -1833,9 +1833,9 @@ impl StepPipeline {
     /// or locked-out member cascades its shortfall to the next.
     ///
     /// A member already stepped this step is skipped (a both-axis unit is
-    /// stepped once by whichever of its two groups is active). A both-axis
-    /// unit whose committed target points at the other axis is left for that
-    /// axis's leg rather than stepped here with a zero request.
+    /// stepped once by whichever of its groups is active). A both-axis
+    /// unit whose committed target points at another planned axis is left for
+    /// that axis's leg rather than stepped here with a zero request.
     fn sequential_group_leg(&mut self, d: &mut Dwelling, group_index: usize) -> Result<()> {
         let zone = d.roster.sequential_hvac.groups[group_index].zone;
         let axis_category = d.roster.sequential_hvac.groups[group_index].axis_category;
@@ -1865,7 +1865,13 @@ impl StepPipeline {
                 continue;
             }
             let share = d.roster.sequential_hvac.share_in(idx, group_index);
-            let dual_axis = d.roster.sequential_hvac.is_dual_axis(idx);
+            // Axis membership is not the unit's axis capability: the other
+            // axis may have taken the single-full-fraction fast path. Read
+            // the equipment contract so a planned axis cannot consume a call
+            // that belongs to the bypassed axis.
+            let dual_axis =
+                d.equipment[idx].thermostat_axes() == Some(hares_types::ThermostatAxes::Both);
+            let other_axis_is_planned = d.roster.sequential_hvac.memberships(idx).len() > 1;
             let target = d.equipment[idx]
                 .ideal_target()
                 .map(|(_, target_c)| target_c);
@@ -1876,24 +1882,32 @@ impl StepPipeline {
                             .thermal_solver
                             .solve_ideal_capacity_for_target(zone, target_c);
                         last_target = Some(target_c);
-                        // The residual is sized once per group, on the first
-                        // solve, so a staged-setpoint re-solve does not change
-                        // the virtual share.
-                        if residual_q_req.is_none() {
-                            residual_q_req = Some(q_req);
-                        }
+                    }
+                    // The residual is sized once per group, on the first
+                    // axis-active real claim, so a staged-setpoint re-solve
+                    // does not change the virtual share. This stays outside
+                    // the solve cache: a zero-share lead may share the active
+                    // member's target and must not consume its residual.
+                    if residual_q_req.is_none() && share > 0.0 && q_req * axis_sign > 0.0 {
+                        residual_q_req = Some(q_req);
                     }
                     // A both-axis unit is active only on the axis its target
-                    // points at; the other axis's leg owns it. Its solve is
-                    // the group's solve, so the sign already names the axis.
+                    // points at; another planned axis owns it. When that axis
+                    // took the single-system fast path, however, this leg must
+                    // still step the unit with the full solve: no later group
+                    // will run, and the bypassed axis has no residual.
                     if dual_axis && q_req * axis_sign <= 0.0 {
-                        continue;
-                    }
-                    let remaining = real_load_scale * q_req - delivered;
-                    if remaining * axis_sign > 0.0 {
-                        share * remaining
+                        if other_axis_is_planned {
+                            continue;
+                        }
+                        q_req
                     } else {
-                        0.0
+                        let remaining = real_load_scale * q_req - delivered;
+                        if remaining * axis_sign > 0.0 {
+                            share * remaining
+                        } else {
+                            0.0
+                        }
                     }
                 }
                 None => 0.0,

@@ -2149,8 +2149,8 @@ impl CoolingCore {
         // Telemetry reports delivered (post-DSE) values for the conditioned zone.
         let dse = self.hvac.effective_duct_dse();
         // ASHRAE 152: duct_loss = served_capacity * (1 - dse).
-        // served_sensible_w + served_latent_w are the served (space-fraction
-        // scaled) pre-DSE values from the service boundary.
+        // served_sensible_w + served_latent_w are the served pre-DSE values
+        // from the service boundary.
         let duct_loss_w = (served_sensible_w + served_latent_w) * (1.0 - dse);
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.electric_kw,

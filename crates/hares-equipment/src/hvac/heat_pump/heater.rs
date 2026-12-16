@@ -246,8 +246,8 @@ struct HeatPumpHeaterCore {
     fan_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     pump_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal component draw of the most recent step (W, the
-    /// final components' pre-scaling sum at the reference voltage, the
-    /// served space fraction included): the premise aggregate's weight for
+    /// final components' pre-scaling sum at the reference voltage): the
+    /// premise aggregate's weight for
     /// this unit, which un-scales the stepped draw through the assembled
     /// response it reports. `None` when the step drew nothing (or no finite
     /// positive nominal exists, e.g. a de-energized bus).
@@ -335,8 +335,8 @@ struct HeaterState {
     last_speed_index: usize,
     last_speed_frac: f64,
     electric_w: f64,
-    /// The moment's assembled base (the final components' pre-scaling sum,
-    /// the served space fraction included), the pair to `electric_w`.
+    /// The moment's assembled base (the final components' pre-scaling sum),
+    /// the pair to `electric_w`.
     last_nominal_draw_w: Option<f64>,
     thermal_output_w: f64,
     speed_index: f64,
@@ -458,9 +458,8 @@ struct HeaterStep {
     /// Ground-loop circulation pump electrical power [W]. GSHP only; zero
     /// for air-source equipment.
     pump_w: f64,
-    /// The moment's assembled base (the final components' pre-scaling sum,
-    /// the served space fraction included), committed by the outer step
-    /// once all its fallible work has succeeded.
+    /// The moment's assembled base (the final components' pre-scaling sum),
+    /// committed by the outer step once all its fallible work has succeeded.
     nominal_draw_w: Option<f64>,
 }
 
@@ -12042,11 +12041,10 @@ mod tests {
         );
     }
 
-    /// A v6 checkpoint round-trips the served heating telemetry at partial
+    /// A v7 checkpoint round-trips the served heating telemetry at partial
     /// space fractions: a restored unit's persisted thermal output matches
-    /// the saved unit's served value, and the partial-fraction value is the
-    /// full-fraction value times the fraction. The pre-v6 blob persisted
-    /// gross values and is refused by the gate (see the version tests).
+    /// the saved unit's served value, which is the full nameplate at every
+    /// positive fraction. Previous-version blobs are refused by the gate.
     #[test]
     fn checkpoint_round_trip_preserves_served_heating_at_partial_fractions() {
         let environment = env(18.0, -5.0, 0.005);
@@ -12809,9 +12807,8 @@ mod tests {
     #[test]
     fn gshp_heater_step_records_extraction_that_cools_entering_water() {
         let mut typed = gshp_typed_config();
-        // The served telemetry carries the space fraction, and the borehole
-        // extraction is the served coil load: the served capacity minus the
-        // served compressor draw.
+        // The borehole extraction is the served coil load: the served
+        // capacity minus the served compressor draw.
         typed.common.fraction_heating_load_served = Some(0.5);
         // Four boreholes keep the per-borehole extraction rate moderate, so
         // the unit keeps running across all steps instead of collapsing its

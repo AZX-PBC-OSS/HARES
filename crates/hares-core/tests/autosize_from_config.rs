@@ -663,12 +663,7 @@ fn furnace(dwelling: &Dwelling) -> &dyn hares_equipment::Equipment {
 /// The assembled furnace's rated capacity: the autosized nameplate the
 /// dwelling built.
 fn furnace_nameplate_w(dwelling: &Dwelling) -> f64 {
-    furnace(dwelling)
-        .resolved_parameters()
-        .iter()
-        .find(|p| p.name == "rated_capacity_w")
-        .expect("the Gas Furnace publishes its rated capacity")
-        .value
+    named_nameplate_w(dwelling, "Gas Furnace")
 }
 
 fn furnace_delivered_w(dwelling: &Dwelling) -> f64 {
@@ -841,4 +836,78 @@ fn from_config_autosizing_uses_the_effective_load_fraction_override() {
              overrides={overrides}"
         );
     }
+}
+
+/// The `base-hvac-multiple.xml` sample with every heating capacity omitted (so
+/// the heating axis defers to autosizing) and every heating served fraction set
+/// to `value`, written to a fresh temporary home. The cooling capacities stay
+/// declared, so only the heating axis autosizes.
+fn autosize_multi_system_home(value: &str) -> (tempfile::TempDir, PathBuf) {
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/hpxml/ochre_samples/base-hvac-multiple.xml");
+    let xml = std::fs::read_to_string(&source).expect("base-hvac-multiple.xml reads");
+    let edited = xml
+        .replace("<HeatingCapacity>6400.0</HeatingCapacity>", "")
+        .replace("<HeatingCapacity>4800.0</HeatingCapacity>", "")
+        .replace(
+            "<FractionHeatLoadServed>0.1</FractionHeatLoadServed>",
+            &format!("<FractionHeatLoadServed>{value}</FractionHeatLoadServed>"),
+        );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("home.xml");
+    std::fs::write(&path, edited).expect("the edited HPXML writes");
+    (dir, path)
+}
+
+/// The assembled equipment named `name`'s autosized rated capacity.
+fn named_nameplate_w(dwelling: &Dwelling, name: &str) -> f64 {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().name == name)
+        .unwrap_or_else(|| panic!("the dwelling carries '{name}'"))
+        .resolved_parameters()
+        .iter()
+        .find(|p| p.name == "rated_capacity_w")
+        .unwrap_or_else(|| panic!("'{name}' publishes its rated capacity"))
+        .value
+}
+
+/// The full pipeline on a real multi-system fixture: the heating capacities are
+/// omitted so the ten heating systems autosize, and the heating served
+/// fractions are halved. Each system's autosized nameplate halves with its
+/// fraction, so the partial dwelling is sized once to `f * Q_design` with no
+/// `f^2` runtime attenuation, and its unserved share reaches the sequential
+/// residual.
+#[test]
+fn from_config_autosizes_a_partial_multi_system_dwelling_without_f_squared() {
+    let (_full_dir, full_path) = autosize_multi_system_home("0.1");
+    let (_partial_dir, partial_path) = autosize_multi_system_home("0.05");
+    let mut full = Dwelling::from_config(january_config(&full_path))
+        .expect("the full-aggregate multi-system dwelling builds");
+    let mut partial = Dwelling::from_config(january_config(&partial_path))
+        .expect("the partial-aggregate multi-system dwelling builds");
+    full.step().expect("the full-aggregate dwelling steps");
+    partial
+        .step()
+        .expect("the partial-aggregate dwelling steps");
+
+    let full_nameplate = named_nameplate_w(&full, "Gas Furnace #1");
+    let partial_nameplate = named_nameplate_w(&partial, "Gas Furnace #1");
+    let ratio = partial_nameplate / full_nameplate;
+    assert!(
+        (ratio - 0.5).abs() < 1e-6,
+        "halving the heating fraction must halve the autosized nameplate through \
+         the real multi-system assembly path: full={full_nameplate} W, \
+         partial={partial_nameplate} W, ratio={ratio}"
+    );
+    assert!(
+        residual_ideal_w(&full).abs() < 1e-9,
+        "the full-aggregate twin has no unserved share"
+    );
+    assert!(
+        residual_ideal_w(&partial) > 0.0,
+        "the partial multi-system dwelling's unserved share must reach the \
+         residual ideal category"
+    );
 }

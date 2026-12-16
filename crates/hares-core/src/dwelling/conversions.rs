@@ -886,7 +886,7 @@ pub(crate) fn defers_capacity_to_autosizing(spec: &hares_input::EquipmentSpec) -
 
 /// Supply the typed schema an autosized spec's fraction overrides are checked
 /// against. A pending spec has no typed payload yet, so the registry's valid
-/// sample supplies only the schema probe; none of its values enter the spec.
+/// sample supplies only the schema check; none of its values enter the spec.
 fn autosize_fraction_override_schema(
     spec: &hares_input::EquipmentSpec,
 ) -> Result<(String, Map<String, Value>)> {

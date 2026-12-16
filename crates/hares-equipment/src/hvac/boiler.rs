@@ -1813,24 +1813,21 @@ fn loop_return_temp_c(
         return Ok(None);
     };
     *payload_seen = true;
-    let states = FluidDomainPayload::decode(payload).map_err(|err| {
-        HaresError::Equipment(format!(
-            "{kind} '{name}': the fluid domain's payload does not decode, so the \
+    let return_temp =
+        FluidDomainPayload::mean_return_temp_c_for(payload, loop_id).map_err(|err| {
+            HaresError::Equipment(format!(
+                "{kind} '{name}': the fluid domain's payload does not decode, so the \
              return temperature of loop {loop_id:?} cannot be read: {err}; corrupt \
              fluid state is not the absence of fluid state"
-        ))
-    })?;
-    states
-        .into_iter()
-        .find(|state| state.loop_id == loop_id)
-        .map(|state| Some(state.mean_return_temp_c))
-        .ok_or_else(|| {
-            HaresError::Equipment(format!(
-                "{kind} '{name}': the decoded fluid state carries no loop \
-                 {loop_id:?}; the fluid domain must carry a state for every \
-                 declared loop"
             ))
-        })
+        })?;
+    return_temp.map(Some).ok_or_else(|| {
+        HaresError::Equipment(format!(
+            "{kind} '{name}': the decoded fluid state carries no loop \
+             {loop_id:?}; the fluid domain must carry a state for every \
+             declared loop"
+        ))
+    })
 }
 
 fn electric_boiler_default_telemetry() -> Telemetry {

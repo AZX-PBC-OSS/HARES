@@ -15,8 +15,8 @@
 //! it off instead of letting it run alongside the primary. Separate-backup
 //! graph resolution is unmodeled and outside this allocator's scope.
 //!
-//! A unit that serves both axes (the ideal fallback) belongs to both the
-//! heating and the cooling group, each with its own share. At most one of the
+//! A unit that serves both axes (the ideal fallback) joins each non-bypassed
+//! heating or cooling group, each with its own share. At most one of the
 //! two is active on a step: the group leg solves the unit's committed ideal
 //! target and only the matching axis steps it, so the unit is never stepped
 //! twice and never allocated on the axis it is not serving.
@@ -98,8 +98,8 @@ pub(crate) struct SequentialMembership {
 pub(crate) struct SequentialHvacPlan {
     /// The sequential groups, in first-seen `(zone, axis)` order.
     pub groups: Vec<SequentialHvacGroup>,
-    /// Per equipment index: the memberships (one for a single-axis unit, two
-    /// for a unit serving both axes), empty for a unit outside the plan (the
+    /// Per equipment index: the memberships (one for a single-axis unit, up
+    /// to two for a unit serving both axes), empty for a unit outside the plan (the
     /// fast-path bypass included).
     membership: Vec<Vec<SequentialMembership>>,
 }
@@ -115,12 +115,6 @@ impl SequentialHvacPlan {
     /// Every group membership of an equipment index, in group order.
     pub(crate) fn memberships(&self, idx: usize) -> &[SequentialMembership] {
         self.membership.get(idx).map(Vec::as_slice).unwrap_or(&[])
-    }
-
-    /// Whether an equipment index serves both axes and so appears in two
-    /// groups.
-    pub(crate) fn is_dual_axis(&self, idx: usize) -> bool {
-        self.memberships(idx).len() > 1
     }
 
     /// The equipment's sequential share in `group_index`, or `0.0` when it is
@@ -176,8 +170,8 @@ struct Candidate {
 /// bit-for-bit.
 ///
 /// A unit serving both axes (the ideal fallback) is a candidate of both the
-/// heating and the cooling grouping, so it appears in both groups. Its share
-/// in each group is computed from that group's own composition.
+/// heating and the cooling grouping. Its share in each non-bypassed group is
+/// computed from that group's own composition.
 pub(crate) fn build(equipment: &[&dyn Equipment]) -> Result<SequentialHvacPlan> {
     let mut heating: Vec<Candidate> = Vec::new();
     let mut cooling: Vec<Candidate> = Vec::new();
@@ -452,8 +446,7 @@ mod tests {
         let dual = ideal("Ideal", 0.4);
         let plan = build(&[host.as_ref(), dual.as_ref()]).expect("the plan builds");
         assert_eq!(plan.groups.len(), 2, "one group per served axis");
-        assert!(plan.is_dual_axis(1), "the ideal unit serves both axes");
-        assert!(!plan.is_dual_axis(0));
+        assert_eq!(plan.memberships(0).len(), 1);
         let heating = plan.group_of(1).expect("the ideal unit is planned");
         let memberships = plan.memberships(1);
         assert_eq!(memberships.len(), 2);
@@ -476,7 +469,7 @@ mod tests {
             plan.groups.is_empty(),
             "a lone full-fraction both-axis unit keeps the legacy fast path"
         );
-        assert!(!plan.is_dual_axis(0));
+        assert!(plan.memberships(0).is_empty());
         assert_eq!(plan.group_of(0), None);
         assert_eq!(plan.delivery_scale(0), 1.0);
     }

@@ -967,3 +967,80 @@ fn the_bypass_ups_step_allocates_nothing_in_steady_state() {
         after - before,
     );
 }
+
+/// A multi-system partial-fraction dwelling: the `base-hvac-multiple.xml`
+/// sample with every heating served fraction halved (aggregate 0.5), so the
+/// ten-member sequential heating group carries a live virtual residual. The
+/// dwelling runs on the Denver January weather at 900 s.
+fn sequential_multi_system_dwelling(steps: usize) -> Dwelling {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let source = root.join("../../tests/fixtures/hpxml/ochre_samples/base-hvac-multiple.xml");
+    let xml = std::fs::read_to_string(&source).expect("base-hvac-multiple.xml reads");
+    let edited = xml.replace(
+        "<FractionHeatLoadServed>0.1</FractionHeatLoadServed>",
+        "<FractionHeatLoadServed>0.05</FractionHeatLoadServed>",
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hpxml = dir.path().join("home.xml");
+    std::fs::write(&hpxml, edited).expect("the edited HPXML writes");
+
+    let mut sim_config = SimulationConfig::from_toml(
+        "start_time = \"2023-01-15T00:00:00-07:00\"\nduration = 3600\ntime_res = 900",
+    )
+    .expect("the sim config parses");
+    sim_config.duration = chrono::Duration::seconds(900 * steps as i64);
+    Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(hpxml),
+        schedule: None,
+        weather: WeatherInput::Path(
+            root.join("../../data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(root.join("../../python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config, None, 1, None),
+    })
+    .expect("the multi-system dwelling builds")
+}
+
+/// The sequential-allocation steady state: after a two-day warm-in fills the
+/// group scratch (the per-member done flags, the per-group done flags, and the
+/// first-step telemetry registrations of every member), a partial-fraction
+/// multi-system dwelling steps its ten-member heating group and its
+/// six-member cooling group without allocating. The residual-active steps are
+/// counted so a window that never exercised the virtual remainder fails
+/// loudly instead of passing vacuously.
+#[test]
+fn the_sequential_multi_system_step_allocates_nothing_in_steady_state() {
+    let mut dwelling = sequential_multi_system_dwelling(288);
+    let mut step_result = StepResult::default();
+
+    step_n(&mut dwelling, &mut step_result, 192, "sequential warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let mut residual_steps = 0usize;
+    for step in 0..96 {
+        dwelling
+            .step_into(&mut step_result)
+            .unwrap_or_else(|err| panic!("sequential asserted step {step} fails: {err:?}"));
+        residual_steps += usize::from(
+            dwelling
+                .thermal_solver()
+                .component_gains()
+                .residual_ideal_hvac_w
+                > 0.0,
+        );
+    }
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    assert!(
+        residual_steps > 0,
+        "the asserted window must exercise the sequential residual"
+    );
+    assert_eq!(
+        after - before,
+        0,
+        "the sequential multi-system step allocated {} times over the 96 steps \
+         after the warm-in: the group scratch, the shared-prefix solve, the \
+         per-member cascade, and the residual injection must all be \
+         pre-allocated",
+        after - before,
+    );
+}

@@ -1945,8 +1945,8 @@ pub struct Dwelling {
     /// steady-state sequential stepping allocation-free.
     sequential_member_done: Vec<bool>,
     /// Per-group flag for the thermal equipment leg: whether a sequential
-    /// group's cascade has already run this step. A both-axis unit appears in
-    /// two groups and can trigger both, so each group runs at most once.
+    /// group's cascade has already run this step. A both-axis unit can appear
+    /// in two groups and trigger both, so each group runs at most once.
     /// Cleared and resized with `sequential_member_done`.
     sequential_group_done: Vec<bool>,
     /// Solver feedback actor: bridges thermal solver to IdealHvac equipment.

@@ -13,6 +13,23 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: a declared HPXML heating or cooling load fraction no longer
+  scales an HVAC unit's runtime delivered output or metered input. A zone
+  and axis served by several systems, or by one partial system, is served
+  by a roster-frozen sequential allocation: the systems are ordered by
+  their OpenStudio-HPXML source rank (`hvac.rb:5482`), each is asked for
+  its share of the remaining sensible load, and the unserved `1 - F`
+  share is covered by the availability-gated `ResidualIdealHvac` category
+  (sensible only; a blackout, island, unavailable period, or forced-off
+  override suppresses it with the real delivery). A single full-fraction
+  system keeps its previous behavior bit for bit. Fraction-aware
+  autosizing now scales the raw design heating, cooling, and backup loads
+  by the axis fraction before Manual S oversizing and
+  `<AutosizingLimits>`, so a partial system is sized once to
+  `f * Q_design` and delivers up to its whole nameplate with no `f^2`
+  starvation. `fleet_same_offset_300s` is re-captured; the movements are
+  recorded in the numeric log under [docs/python.md](docs/python.md).
+
 - Fixed: HPXML conditioned attic and conditioned garage locations now resolve
   as conditioned space across zone parsing and the downstream consumers below.
   `attic - conditioned` and `garage - conditioned` classify as the conditioned
