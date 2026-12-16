@@ -30,7 +30,7 @@ use super::config::{AirflowControl, FilmCoefficientModel, StateSpaceWiring, Ther
 #[cfg(any(test, debug_assertions))]
 use super::solar::resnet_is_winter;
 use crate::boundary_rc::depth_mm_key;
-use crate::state_space::{ScalarSolveTarget, SolveScratch};
+use crate::state_space::ScalarSolveTarget;
 
 /// Site coordinates and elevation for the solar-geometry and film-model
 /// inputs of the autosizing entry points.
@@ -469,17 +469,22 @@ impl ThermalSolver {
         // reuse it. The prefix depends on x and the background only, not on
         // whether couplings are active.
         if !self.shared_prefix_valid {
+            let token = ActiveModelToken(self.active_flow_model);
             let model = match self.active_flow_model {
                 Some(idx) => &self.config.ventilation.flow_models[idx].model,
                 None => &self.model,
             };
-            model.fill_shared_prefix(&self.x, background, &mut self.solve_scratch);
+            if self.n_x_valid && self.n_x_model == token {
+                model.fill_shared_prefix_from_nx(background, &mut self.solve_scratch);
+            } else {
+                model.fill_shared_prefix(&self.x, background, &mut self.solve_scratch);
+                // The fill computed `N·x` from the current `x` and active model:
+                // the same step's integrate phase may reuse it (the token guards a
+                // model switch) until the post-step swap changes `x`.
+                self.n_x_valid = true;
+                self.n_x_model = token;
+            }
             self.shared_prefix_valid = true;
-            // The fill computed `N·x` from the current `x` and active model:
-            // the same step's integrate phase may reuse it (the token guards a
-            // model switch) until the post-step swap changes `x`.
-            self.n_x_valid = true;
-            self.n_x_model = ActiveModelToken(self.active_flow_model);
             #[cfg(test)]
             {
                 self.shared_prefix_fills += 1;
@@ -548,7 +553,12 @@ impl ThermalSolver {
                     // integration rebuilds the transfer, so the pre-transfer
                     // zone input the equipment must reach is below the
                     // absolute solve's result.
-                    self.floor_buoyancy_capacity_share(zone, capacity)
+                    self.floor_buoyancy_capacity_share(
+                        zone,
+                        capacity,
+                        !self.last_coupling.is_empty(),
+                    )
+                    .0
                 };
                 let hvac_share = zone_input
                     - self
@@ -803,6 +813,43 @@ impl ThermalSolver {
         }
     }
 
+    /// Ensures `solve_scratch.n_x` holds `N*x` for the current `self.x` and
+    /// `self.active_flow_model`, reusing the cached product when valid.
+    fn ensure_n_x(&mut self, count_step_fill: bool) {
+        let token = ActiveModelToken(self.active_flow_model);
+        if !(self.n_x_valid && self.n_x_model == token) {
+            let model = match self.active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            model.fill_n_x(&self.x, &mut self.solve_scratch);
+            self.n_x_valid = true;
+            self.n_x_model = token;
+            #[cfg(test)]
+            if count_step_fill {
+                self.step_n_x_fills += 1;
+            }
+            #[cfg(not(test))]
+            let _ = count_step_fill;
+        }
+    }
+
+    /// Applies the equal-and-opposite transfers currently stored in
+    /// `floor_buoyancy_flux_buf` to `u`.
+    fn apply_floor_buoyancy_flux_buf(&self, u: &mut DVector<f64>) {
+        for (surface, &q) in self
+            .config
+            .floor_buoyancy_surfaces
+            .iter()
+            .zip(&self.floor_buoyancy_flux_buf)
+        {
+            if q != 0.0 {
+                u[surface.surface_input_col] -= q;
+                u[surface.zone_input_col] += q;
+            }
+        }
+    }
+
     /// Apply the conservative backward-Euler TARP upward floor buoyancy
     /// projection to the step's input vector.
     ///
@@ -829,17 +876,23 @@ impl ThermalSolver {
             return Ok(());
         }
         self.floor_buoyancy_fluxes(u)?;
-        for (surface, &q) in self
-            .config
-            .floor_buoyancy_surfaces
-            .iter()
-            .zip(&self.floor_buoyancy_flux_buf)
-        {
-            if q != 0.0 {
-                u[surface.surface_input_col] -= q;
-                u[surface.zone_input_col] += q;
-            }
+        self.apply_floor_buoyancy_flux_buf(u);
+        Ok(())
+    }
+
+    /// Variant of [`Self::apply_floor_buoyancy_forcing`] for `prepare_inputs_inner`
+    /// when `solve_scratch.rhs()` already holds `N*x + B_eff*u` for the current
+    /// `x`, active model, and pre-transfer `u`.
+    fn apply_floor_buoyancy_forcing_from_rhs(
+        &mut self,
+        u: &mut DVector<f64>,
+    ) -> std::result::Result<(), HaresError> {
+        if self.config.floor_buoyancy_surfaces.is_empty() {
+            return Ok(());
         }
+        self.floor_buoyancy_base_next_from_rhs();
+        self.floor_buoyancy_surface_fluxes(u)?;
+        self.apply_floor_buoyancy_flux_buf(u);
         Ok(())
     }
 
@@ -858,10 +911,10 @@ impl ThermalSolver {
 
     /// Computes the base (pre-transfer) next-step state for the input vector
     /// `u` into `floor_buoyancy_base_next`, and the per-state coupling
-    /// diagonal into `floor_buoyancy_d_agg`. Shared by the projection and the
-    /// ideal-capacity fixed point, whose trial inputs differ only in the zone
-    /// column (which the caller adjusts in place).
+    /// diagonal into `floor_buoyancy_d_agg`, reusing `solve_scratch.n_x()`
+    /// when valid for the active flow model.
     fn floor_buoyancy_base_next_into(&mut self, u: &DVector<f64>) {
+        self.ensure_n_x(false);
         let n_states = self.model.state_dim();
         if self.floor_buoyancy_d_agg.len() != n_states {
             self.floor_buoyancy_d_agg.resize(n_states, 0.0);
@@ -873,17 +926,55 @@ impl ThermalSolver {
         }
         let base_next = &mut self.floor_buoyancy_base_next;
         let d_agg = &mut self.floor_buoyancy_d_agg;
+        let n_x = self.solve_scratch.n_x();
         let model = match self.active_flow_model {
             Some(idx) => &self.config.ventilation.flow_models[idx].model,
             None => &self.model,
         };
-        model.step_with_identity_coupling_into_scratch(
-            &self.x,
-            u,
-            base_next,
-            &self.coupling_buf,
-            d_agg,
-        );
+        if self.coupling_buf.is_empty() {
+            d_agg.fill(0.0);
+            model.step_from_nx_into(n_x, u, base_next);
+        } else {
+            model.step_with_identity_coupling_from_nx_into_scratch(
+                &self.x,
+                n_x,
+                u,
+                base_next,
+                &self.coupling_buf,
+                d_agg,
+            );
+        }
+    }
+
+    /// Builds `floor_buoyancy_base_next` and `floor_buoyancy_d_agg` from an
+    /// already-computed `solve_scratch.rhs() = N*x + B_eff*u` with zero matvecs.
+    fn floor_buoyancy_base_next_from_rhs(&mut self) {
+        let n_states = self.model.state_dim();
+        if self.floor_buoyancy_d_agg.len() != n_states {
+            self.floor_buoyancy_d_agg.resize(n_states, 0.0);
+        }
+        if self.floor_buoyancy_base_next.len() != n_states {
+            self.floor_buoyancy_base_next = DVector::zeros(n_states);
+        }
+        let base_next = &mut self.floor_buoyancy_base_next;
+        let d_agg = &mut self.floor_buoyancy_d_agg;
+        let rhs = self.solve_scratch.rhs();
+        let model = match self.active_flow_model {
+            Some(idx) => &self.config.ventilation.flow_models[idx].model,
+            None => &self.model,
+        };
+        if self.coupling_buf.is_empty() {
+            d_agg.fill(0.0);
+            base_next.copy_from(rhs);
+        } else {
+            model.step_with_identity_coupling_from_rhs_into_scratch(
+                &self.x,
+                rhs,
+                base_next,
+                &self.coupling_buf,
+                d_agg,
+            );
+        }
     }
 
     /// Runs the sequential per-surface buoyancy balance against the current
@@ -896,11 +987,13 @@ impl ThermalSolver {
         u: &DVector<f64>,
     ) -> std::result::Result<(), HaresError> {
         let n_surfaces = self.config.floor_buoyancy_surfaces.len();
-        // The projection contracts the surfaces sequentially: a later
-        // surface's cross-surface reconstruction must read the earlier
-        // surfaces' corrected sources, exactly as the step will. Work on a
-        // copy so the caller's input vector stays the pre-transfer one.
-        self.floor_buoyancy_work_u.copy_from(u);
+        let single_surface = n_surfaces == 1;
+        // When multiple surfaces share the star, contract sequentially on a
+        // working copy so later surfaces read earlier corrected sources. A
+        // single surface has no successor and reads `u` directly.
+        if !single_surface {
+            self.floor_buoyancy_work_u.copy_from(u);
+        }
         self.floor_buoyancy_flux_buf.clear();
         self.floor_buoyancy_flux_buf.resize(n_surfaces, 0.0);
 
@@ -908,20 +1001,24 @@ impl ThermalSolver {
         for i in 0..n_surfaces {
             let surface = &self.config.floor_buoyancy_surfaces[i];
             let response = &self.floor_buoyancy_responses[i];
+            let u_read = if single_surface {
+                u
+            } else {
+                &self.floor_buoyancy_work_u
+            };
             // Reconstruct the true surface temperature: the source at this
             // surface node, the base next-step reduced states, the fixed
             // external driving temperatures, and the sibling surface sources
             // sharing the star.
-            let mut t_surface =
-                surface.r_th_k_w * self.floor_buoyancy_work_u[surface.surface_input_col];
+            let mut t_surface = surface.r_th_k_w * u_read[surface.surface_input_col];
             for &(row, weight) in &surface.temp_from_state {
                 t_surface += weight * self.floor_buoyancy_base_next[row];
             }
             for &(col, weight) in &surface.temp_from_ext {
-                t_surface += weight * self.floor_buoyancy_work_u[col];
+                t_surface += weight * u_read[col];
             }
             for &(col, weight) in &surface.cross_surface_inputs {
-                t_surface += weight * self.floor_buoyancy_work_u[col];
+                t_surface += weight * u_read[col];
             }
             let x0 = t_surface - self.floor_buoyancy_base_next[surface.zone_state_row];
             // Non-finite differences skip like the inactive path rather than
@@ -968,7 +1065,7 @@ impl ThermalSolver {
                 )));
             }
 
-            let x = solve_floor_buoyancy(
+            let (y, x) = solve_floor_buoyancy(
                 x0,
                 r_eff * surface.area_m2,
                 surface.c_up_w_m2_k43,
@@ -980,51 +1077,56 @@ impl ThermalSolver {
                     surface.surface_input_col
                 ))
             })?;
-            let delta_h =
-                (surface.c_up_w_m2_k43 * libm::cbrt(x) - surface.h_static_w_m2_k).max(0.0);
+            let delta_h = (surface.c_up_w_m2_k43 * y - surface.h_static_w_m2_k).max(0.0);
             let q = delta_h * surface.area_m2 * x;
             if q <= 0.0 {
                 continue;
             }
             self.floor_buoyancy_flux_buf[i] = q;
-            // Contract the working inputs so the next surface sees the same
-            // sources the step will, then advance the base next-step state by
-            // this transfer's response for the same reason.
-            self.floor_buoyancy_work_u[surface.surface_input_col] -= q;
-            self.floor_buoyancy_work_u[surface.zone_input_col] += q;
-            for (row, &d_row) in d.iter().enumerate() {
-                let damp = self.floor_buoyancy_d_agg[row];
-                let r = if damp != 0.0 {
-                    d_row / (1.0 + damp)
-                } else {
-                    d_row
-                };
-                self.floor_buoyancy_base_next[row] += r * q;
+            if !single_surface {
+                // Contract the working inputs so the next surface sees the same
+                // sources the step will, then advance the base next-step state by
+                // this transfer's response for the same reason.
+                self.floor_buoyancy_work_u[surface.surface_input_col] -= q;
+                self.floor_buoyancy_work_u[surface.zone_input_col] += q;
+                for (row, &d_row) in d.iter().enumerate() {
+                    let damp = self.floor_buoyancy_d_agg[row];
+                    let r = if damp != 0.0 {
+                        d_row / (1.0 + damp)
+                    } else {
+                        d_row
+                    };
+                    self.floor_buoyancy_base_next[row] += r * q;
+                }
             }
         }
         Ok(())
     }
 
     /// Folds the nonlinear upward floor buoyancy into the ideal-capacity
-    /// solve's absolute zone-column result, returning the pre-transfer zone
-    /// input the equipment must reach.
+    /// solve's absolute zone-column result, returning `(pre_transfer_input,
+    /// fluxes_valid_for_input)`.
     ///
-    /// The projection transfers `q_s(z)` from each surface column to the zone
-    /// column at the pre-transfer zone input `z`, and the base next-step zone
-    /// temperature responds to that transfer through `beta_s = d_s[zone] /
-    /// b_zone` (the transfer's zone response over the zone column's). The
-    /// absolute solve gives the pre-transfer input that lands the zone on
-    /// target before the transfer, so the input that lands it after the
-    /// transfer solves the fixed point `z = total - sum_s beta_s * q_s(z)`.
-    /// The projection's zone-input sensitivity is `O(r_zone / R_eff)`, far
-    /// below one, so the iteration contracts in a handful of steps; the cap
-    /// bounds the work on a pathological surface.
-    fn floor_buoyancy_capacity_share(&mut self, zone: ZoneId, total: f64) -> f64 {
+    /// Reuses the base next-step reference (`solve_scratch.tail_rhs`), gain
+    /// column, and aggregated damping already computed by the immediately
+    /// preceding scalar solve tail (`solve_uncoupled_tail` or
+    /// `solve_identity_coupled_tail`) with zero matvecs. When a single
+    /// buoyancy surface serves the target zone, the coupled fixed point
+    /// `z = total - beta * q(z)` collapses analytically into a single quartic
+    /// solve with effective resistance `r_eff_fold = r_eff + alpha * beta`.
+    /// Multiple surfaces (or a non-positive folded resistance fallback) run
+    /// the bounded fixed-point iteration.
+    pub(super) fn floor_buoyancy_capacity_share(
+        &mut self,
+        zone: ZoneId,
+        total: f64,
+        coupled: bool,
+    ) -> (f64, bool) {
         let Some(&zone_row) = self.wiring.zone_state_indices.get(&zone) else {
-            return total;
+            return (total, false);
         };
         let Some(&zone_col) = self.wiring.zone_sensible_input_indices.get(&zone) else {
-            return total;
+            return (total, false);
         };
         let active_flow_model = self.active_flow_model;
         let (b_zone, n_states) = {
@@ -1035,33 +1137,168 @@ impl ThermalSolver {
             (model.b_eff()[(zone_row, zone_col)], model.state_dim())
         };
         if !(b_zone.is_finite() && b_zone > 0.0) {
-            return total;
+            return (total, false);
         }
-        // The base next-step state is affine in the zone input, so compute it
-        // once at a zero zone input and derive each trial's base in `O(n)`
-        // instead of re-running the step.
-        let mut trial_u = std::mem::take(&mut self.floor_buoyancy_trial_u);
-        trial_u.copy_from(&self.floor_buoyancy_pre_u);
-        trial_u[zone_col] = 0.0;
-        self.floor_buoyancy_base_next_into(&trial_u);
+
+        if self.config.floor_buoyancy_surfaces.len() == 1 {
+            let surface = &self.config.floor_buoyancy_surfaces[0];
+            if surface.zone_state_row != zone_row {
+                return (total, false);
+            }
+            if surface.surface_input_col != zone_col
+                && !surface
+                    .temp_from_ext
+                    .iter()
+                    .any(|&(col, _)| col == zone_col)
+                && !surface
+                    .cross_surface_inputs
+                    .iter()
+                    .any(|&(col, _)| col == zone_col)
+            {
+                let response = &self.floor_buoyancy_responses[0];
+                let Some(d) = (match active_flow_model {
+                    Some(idx) => response.d_variants.get(idx),
+                    None => Some(&response.d_base),
+                }) else {
+                    return (total, false);
+                };
+                let model = match active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                let base_ref = self.solve_scratch.tail_rhs();
+                let pre_u = &self.floor_buoyancy_pre_u;
+                let gain_col = model.b_eff().column(zone_col);
+                let gain_at = |row: usize| -> f64 {
+                    if coupled {
+                        self.solve_scratch.gain()[row]
+                    } else {
+                        gain_col[row]
+                    }
+                };
+                let damp_at = |row: usize| -> f64 {
+                    if coupled {
+                        self.solve_scratch.d_agg()[row]
+                    } else {
+                        0.0
+                    }
+                };
+
+                let mut t_surface_total = surface.r_th_k_w * pre_u[surface.surface_input_col];
+                let mut alpha = 0.0;
+                for &(row, weight) in &surface.temp_from_state {
+                    let g = gain_at(row);
+                    t_surface_total += weight * (base_ref[row] + g * total);
+                    alpha += weight * g;
+                }
+                for &(col, weight) in &surface.temp_from_ext {
+                    t_surface_total += weight * pre_u[col];
+                }
+                for &(col, weight) in &surface.cross_surface_inputs {
+                    t_surface_total += weight * pre_u[col];
+                }
+                let g_zone = gain_at(zone_row);
+                alpha -= g_zone;
+                let x0_total = t_surface_total - (base_ref[zone_row] + g_zone * total);
+                if !x0_total.is_finite() || x0_total <= surface.x_thresh_k {
+                    self.floor_buoyancy_flux_buf.clear();
+                    self.floor_buoyancy_flux_buf.push(0.0);
+                    return (total, true);
+                }
+
+                let mut r_eff = surface.r_th_k_w;
+                for &(row, weight) in &surface.temp_from_state {
+                    let damp = damp_at(row);
+                    let r_i = if damp != 0.0 {
+                        d[row] / (1.0 + damp)
+                    } else {
+                        d[row]
+                    };
+                    r_eff -= weight * r_i;
+                }
+                let damp_zone = damp_at(zone_row);
+                r_eff += if damp_zone != 0.0 {
+                    d[zone_row] / (1.0 + damp_zone)
+                } else {
+                    d[zone_row]
+                };
+                if !(r_eff.is_finite() && r_eff > 0.0) {
+                    return (total, false);
+                }
+
+                let beta = d[zone_row] / b_zone;
+                let r_eff_fold = r_eff + alpha * beta;
+                if r_eff_fold.is_finite() && r_eff_fold > 0.0 {
+                    let Ok((y, x)) = solve_floor_buoyancy(
+                        x0_total,
+                        r_eff_fold * surface.area_m2,
+                        surface.c_up_w_m2_k43,
+                        surface.h_static_w_m2_k,
+                    ) else {
+                        return (total, false);
+                    };
+                    let delta_h = (surface.c_up_w_m2_k43 * y - surface.h_static_w_m2_k).max(0.0);
+                    let q = (delta_h * surface.area_m2 * x).max(0.0);
+                    self.floor_buoyancy_flux_buf.clear();
+                    self.floor_buoyancy_flux_buf.push(q);
+                    return (total - beta * q, true);
+                }
+            }
+        }
+
+        self.floor_buoyancy_capacity_share_fixed_point(
+            zone_row, zone_col, b_zone, n_states, total, coupled,
+        )
+    }
+
+    /// Multi-surface (and fallback) fixed-point fold for
+    /// [`Self::floor_buoyancy_capacity_share`], reading the zero-zone-input
+    /// reference state, gain column, and coupling diagonal from
+    /// `self.solve_scratch`.
+    pub(super) fn floor_buoyancy_capacity_share_fixed_point(
+        &mut self,
+        zone_row: usize,
+        zone_col: usize,
+        b_zone: f64,
+        n_states: usize,
+        total: f64,
+        coupled: bool,
+    ) -> (f64, bool) {
+        let active_flow_model = self.active_flow_model;
+        if self.floor_buoyancy_d_agg.len() != n_states {
+            self.floor_buoyancy_d_agg.resize(n_states, 0.0);
+        }
+        if self.floor_buoyancy_base_next.len() != n_states {
+            self.floor_buoyancy_base_next = DVector::zeros(n_states);
+        }
+        if self.floor_buoyancy_base_next_ref.len() != n_states {
+            self.floor_buoyancy_base_next_ref = DVector::zeros(n_states);
+        }
         self.floor_buoyancy_base_next_ref
-            .copy_from(&self.floor_buoyancy_base_next);
-        self.floor_buoyancy_zone_gain.clear();
+            .copy_from(self.solve_scratch.tail_rhs());
         self.floor_buoyancy_zone_gain.resize(n_states, 0.0);
-        {
+        if coupled {
+            self.floor_buoyancy_d_agg
+                .copy_from_slice(self.solve_scratch.d_agg().as_slice());
+            self.floor_buoyancy_zone_gain
+                .copy_from_slice(self.solve_scratch.gain().as_slice());
+        } else {
+            self.floor_buoyancy_d_agg.fill(0.0);
             let model = match active_flow_model {
                 Some(idx) => &self.config.ventilation.flow_models[idx].model,
                 None => &self.model,
             };
-            let b_eff = model.b_eff();
+            let b_col = model.b_eff().column(zone_col);
             for row in 0..n_states {
-                let damp = self.floor_buoyancy_d_agg[row];
-                let g = b_eff[(row, zone_col)];
-                self.floor_buoyancy_zone_gain[row] = if damp != 0.0 { g / (1.0 + damp) } else { g };
+                self.floor_buoyancy_zone_gain[row] = b_col[row];
             }
         }
 
+        let mut trial_u = std::mem::take(&mut self.floor_buoyancy_trial_u);
+        trial_u.copy_from(&self.floor_buoyancy_pre_u);
+
         let mut z = total;
+        let mut converged = false;
         for _ in 0..FLOOR_BUOYANCY_CAPACITY_MAX_ITERATIONS {
             for row in 0..n_states {
                 self.floor_buoyancy_base_next[row] =
@@ -1070,7 +1307,7 @@ impl ThermalSolver {
             trial_u[zone_col] = z;
             if self.floor_buoyancy_surface_fluxes(&trial_u).is_err() {
                 self.floor_buoyancy_trial_u = trial_u;
-                return total;
+                return (total, false);
             }
             let mut q_eff = 0.0;
             for (i, surface) in self.config.floor_buoyancy_surfaces.iter().enumerate() {
@@ -1087,12 +1324,13 @@ impl ThermalSolver {
             let next = total - q_eff;
             if (next - z).abs() < FLOOR_BUOYANCY_CAPACITY_TOLERANCE_W {
                 z = next;
+                converged = true;
                 break;
             }
             z = next;
         }
         self.floor_buoyancy_trial_u = trial_u;
-        z
+        (z, converged)
     }
 
     /// Phase 1: build input vector and coupling from current weather/solar/infiltration.
@@ -1147,10 +1385,23 @@ impl ThermalSolver {
         // background the written run did.
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_pre_u.copy_from(&u);
+            // Fill the shared ideal-capacity prefix (`N*x`, `B_eff*u`, `rhs`)
+            // once from the pre-buoyancy input vector so both the buoyancy base
+            // step here and subsequent `solve_ideal_capacity_for_target` calls
+            // reuse both matrix-vector products.
+            let token = ActiveModelToken(self.active_flow_model);
+            let model = match self.active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            model.fill_shared_prefix(&self.x, &u, &mut self.solve_scratch);
+            self.n_x_valid = true;
+            self.n_x_model = token;
+            // Identical buoyancy in both phases, after the coupling setup so the
+            // effective resistance sees the same semi-implicit diagonal.
+            self.apply_floor_buoyancy_forcing_from_rhs(&mut u)?;
+            self.shared_prefix_valid = true;
         }
-        // Identical buoyancy in both phases, after the coupling setup so the
-        // effective resistance sees the same semi-implicit diagonal.
-        self.apply_floor_buoyancy_forcing(&mut u)?;
 
         self.last_u.copy_from(&u);
         self.last_coupling.clone_from(&self.coupling_buf);
@@ -1229,10 +1480,31 @@ impl ThermalSolver {
         let (mut u, latent_by_zone) = self.build_input_vector(ports, env, false, control)?;
 
         self.build_coupling();
+        // The step's state product `N*x`, shared across floor buoyancy, the
+        // state step, and the balance decomposition below. An ideal-capacity
+        // solve or prepare phase for this step may have already filled it from
+        // this `x`; reuse it when the active model variant is unchanged (the
+        // token guards a schedule-driven switch), otherwise refill once.
+        self.ensure_n_x(true);
+
+        let mut buoyancy_base_next_valid = false;
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_pre_u.copy_from(&u);
+            self.apply_floor_buoyancy_forcing(&mut u)?;
+            if self.floor_buoyancy_flux_buf.iter().all(|&q| q == 0.0) {
+                // Zero buoyancy transfer leaves `u` unchanged, so
+                // `floor_buoyancy_base_next` (and `floor_buoyancy_d_agg` when
+                // coupled) already holds the exact next state for this
+                // `(x, u, coupling_buf)`. Stage into `rhs_buf` before the
+                // debug port receipt overwrites `floor_buoyancy_base_next`.
+                self.rhs_buf.copy_from(&self.floor_buoyancy_base_next);
+                if !self.coupling_buf.is_empty() {
+                    self.balance_d_agg
+                        .copy_from_slice(&self.floor_buoyancy_d_agg);
+                }
+                buoyancy_base_next_valid = true;
+            }
         }
-        self.apply_floor_buoyancy_forcing(&mut u)?;
 
         // Build the receipt's port vector while the previous state is still
         // available. Buoyancy makes the corrected input nonlinear in the raw
@@ -1290,6 +1562,7 @@ impl ThermalSolver {
         // Per-step interior convection correction appends entries to coupling_buf
         // (semi-implicit: the diagonal coupling is added to the identity,
         // forming I + D; off-diagonal terms act as explicit forcing).
+        let coupling_len_before_conv = self.coupling_buf.len();
         self.apply_convection_forcing();
         // The withheld-TARP-correction count is known only now (the forcing
         // ran above): the count the pre-step input assembly carried was the
@@ -1309,45 +1582,30 @@ impl ThermalSolver {
             self.non_hvac_zone_input_w.insert(acc.zone, non_hvac_w);
         }
 
-        // The step's state product `N·x`, shared with the balance
-        // decomposition below. An ideal-capacity solve for this step may have
-        // filled it from this `x`; reuse it when the active model variant is
-        // unchanged (the token guards a schedule-driven switch), otherwise
-        // refill once.
-        let step_model_token = ActiveModelToken(self.active_flow_model);
-        if !(self.n_x_valid && self.n_x_model == step_model_token) {
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.fill_n_x(&self.x, &mut self.solve_scratch);
-            self.n_x_valid = true;
-            self.n_x_model = step_model_token;
-            #[cfg(test)]
-            {
-                self.step_n_x_fills += 1;
+        // Reuse the staged floor-buoyancy base state when all buoyancy fluxes
+        // were zero and convection forcing added no couplings; otherwise step
+        // from the already-cached `N*x`.
+        if !(buoyancy_base_next_valid && self.coupling_buf.len() == coupling_len_before_conv) {
+            if !self.coupling_buf.is_empty() {
+                let model = match self.active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                model.step_with_identity_coupling_from_nx_into_scratch(
+                    &self.x,
+                    self.solve_scratch.n_x(),
+                    &u,
+                    &mut self.rhs_buf,
+                    &self.coupling_buf,
+                    &mut self.balance_d_agg,
+                );
+            } else {
+                let model = match self.active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                model.step_from_nx_into(self.solve_scratch.n_x(), &u, &mut self.rhs_buf);
             }
-        }
-
-        if !self.coupling_buf.is_empty() {
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.step_with_identity_coupling_from_nx_into_scratch(
-                &self.x,
-                self.solve_scratch.n_x(),
-                &u,
-                &mut self.rhs_buf,
-                &self.coupling_buf,
-                &mut self.balance_d_agg,
-            );
-        } else {
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.step_from_nx_into(self.solve_scratch.n_x(), &u, &mut self.rhs_buf);
         }
 
         std::mem::swap(&mut self.x, &mut self.rhs_buf);
@@ -2050,9 +2308,6 @@ impl ThermalSolver {
         let n_states = self.model.state_dim();
         let mut u = DVector::zeros(n_inputs);
         let mut x_next = DVector::zeros(n_states);
-        // Local scratch for the per-timestep ideal-input solves: this
-        // autosizing loop runs on `&self` and is not the hot loop.
-        let mut solve_scratch = SolveScratch::new(n_states);
         // The design day must size against the same operator the runtime
         // applies, including the upward floor buoyancy projection and its
         // ideal-capacity fold; otherwise an autosized slab home is sized
@@ -2063,51 +2318,22 @@ impl ThermalSolver {
         // runs uncoupled against the base model.
         let mut work = self.clone();
         work.coupling_buf.clear();
+        work.last_coupling.clear();
         work.active_flow_model = None;
+        work.invalidate_shared_prefix();
         // Derive one deterministic window order for the whole sizing run so
         // floating-point accumulation does not depend on HashMap iteration.
         let mut window_ids: Vec<u32> = self.config.window_properties.keys().copied().collect();
         window_ids.sort_unstable();
 
-        let mut peak_load: f64 = 0.0;
-        #[cfg(feature = "observe")]
-        let mut peak_timestep: usize = 0;
-
-        #[cfg(feature = "observe")]
-        let zone_state_idx = self.wiring.zone_state_indices.get(&zone).copied();
-        #[cfg(feature = "observe")]
-        let (mut observe_loads, mut observe_temps) = (
-            Vec::with_capacity(timesteps_per_day),
-            Vec::with_capacity(timesteps_per_day),
-        );
-
-        for t in 0..total_timesteps {
-            let timestep_in_day = t % timesteps_per_day;
-            // Hour of day at the midpoint of the timestep
-            let hour_of_day = (timestep_in_day as f64 + 0.5) * dt_s / 3600.0;
-            let t_out = ashrae_design_day_dry_bulb(design_outdoor_c, daily_range_c, hour_of_day);
-
-            // ── Build simplified input vector ──────────────────────────
-            u.fill(0.0);
-
-            // Outdoor temperature inputs
-            for &col in &self.wiring.outdoor_temp_input_indices {
-                if col < n_inputs {
-                    u[col] = t_out;
-                }
-            }
-
-            // Ground temperature: approximate as design_outdoor_c for
-            // conservative sizing (cold ground for heating, warm for cooling).
-            for &col in &self.wiring.ground_temp_input_indices {
-                if col < n_inputs {
-                    u[col] = design_outdoor_c;
-                }
-            }
-
-            // Solar gains — cooling design day only
-            if let Some(solar) = solar_data {
-                let hour_idx = (hour_of_day as usize).min(23);
+        // Precompute the 24 hourly solar input deltas once before stepping:
+        // solar position and irradiance on the design day depend only on the
+        // hour index (0..23), not on the timestep within the hour or thermal state.
+        let hourly_solar_deltas: Option<Vec<Vec<(usize, f64)>>> = solar_data.map(|solar| {
+            let mut solar_u = DVector::zeros(n_inputs);
+            let mut per_hour = Vec::with_capacity(24);
+            for hour_idx in 0..24 {
+                let mut deltas = Vec::new();
                 if let Some(sol) = solar.get(hour_idx).and_then(|o| o.as_ref()) {
                     let ghi = sol.0;
                     let dni = sol.1;
@@ -2116,6 +2342,7 @@ impl ThermalSolver {
                     let azimuth_deg = sol.4;
                     if zenith_deg < 90.0 {
                         let doy: u32 = 202; // July 21 (non-leap year)
+                        solar_u.fill(0.0);
                         // Window solar: the glass absorbs its inward share;
                         // transmitted beam and diffuse pools follow the same
                         // prepared interior distribution as the runtime, so a
@@ -2166,10 +2393,10 @@ impl ThermalSolver {
                             // The inward-absorbed share is zone-air heat, not
                             // a window-node source. This is the same routing
                             // as `apply_solar_inputs` in the runtime path.
-                            u[air_input_index] += absorbed_zone_w;
+                            solar_u[air_input_index] += absorbed_zone_w;
                             let distributed = zone_id.and_then(|window_zone| {
                                 work.distribute_transmitted_solar(
-                                    &mut u,
+                                    &mut solar_u,
                                     window_zone,
                                     false,
                                     transmitted_beam_w,
@@ -2179,7 +2406,7 @@ impl ThermalSolver {
                                 )
                             });
                             if distributed.is_none() {
-                                u[air_input_index] += transmitted_total_w;
+                                solar_u[air_input_index] += transmitted_total_w;
                             }
                         }
                         // Opaque surface solar
@@ -2206,26 +2433,82 @@ impl ThermalSolver {
                                 site_elevation_m,
                             );
                             let poa_w_m2 = irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2;
-                            u[info.input_index] += info.absorptance * info.area_m2 * poa_w_m2;
+                            solar_u[info.input_index] += info.absorptance * info.area_m2 * poa_w_m2;
+                        }
+                        for col in 0..n_inputs {
+                            let delta = solar_u[col];
+                            if delta != 0.0 {
+                                deltas.push((col, delta));
+                            }
                         }
                     }
                 }
+                per_hour.push(deltas);
+            }
+            per_hour
+        });
+
+        let mut peak_load: f64 = 0.0;
+        #[cfg(feature = "observe")]
+        let mut peak_timestep: usize = 0;
+
+        #[cfg(feature = "observe")]
+        let zone_state_idx = self.wiring.zone_state_indices.get(&zone).copied();
+        #[cfg(feature = "observe")]
+        let (mut observe_loads, mut observe_temps) = (
+            Vec::with_capacity(timesteps_per_day),
+            Vec::with_capacity(timesteps_per_day),
+        );
+
+        let has_floor_buoyancy = !work.config.floor_buoyancy_surfaces.is_empty();
+        for t in 0..total_timesteps {
+            let timestep_in_day = t % timesteps_per_day;
+            // Hour of day at the midpoint of the timestep
+            let hour_of_day = (timestep_in_day as f64 + 0.5) * dt_s / 3600.0;
+            let t_out = ashrae_design_day_dry_bulb(design_outdoor_c, daily_range_c, hour_of_day);
+
+            // Build simplified input vector
+            u.fill(0.0);
+
+            // Outdoor temperature inputs
+            for &col in &self.wiring.outdoor_temp_input_indices {
+                if col < n_inputs {
+                    u[col] = t_out;
+                }
             }
 
-            // ── Solve for ideal HVAC input ─────────────────────────────
+            // Ground temperature: approximate as design_outdoor_c for
+            // conservative sizing (cold ground for heating, warm for cooling).
+            for &col in &self.wiring.ground_temp_input_indices {
+                if col < n_inputs {
+                    u[col] = design_outdoor_c;
+                }
+            }
+
+            // Solar gains (cooling design day only), replayed from the 24-hour table.
+            if let Some(ref per_hour) = hourly_solar_deltas {
+                let hour_idx = (hour_of_day as usize).min(23);
+                for &(col, delta) in &per_hour[hour_idx] {
+                    u[col] += delta;
+                }
+            }
+
+            // Solve for ideal HVAC input
             // The pre-transfer background the projection and the ideal-capacity
             // fold read. The zone column can already contain solar heat; the
             // scalar solve treats that column as its variable and excludes its
             // existing value, so retain the non-HVAC share explicitly.
             let zone_non_hvac_w = u[input_idx];
-            work.floor_buoyancy_pre_u.copy_from(&u);
+            if has_floor_buoyancy {
+                work.floor_buoyancy_pre_u.copy_from(&u);
+            }
             let total = match work.model.solve_for_output_input(
                 &work.x,
                 &u,
                 target_c,
                 output_idx,
                 input_idx,
-                &mut solve_scratch,
+                &mut work.solve_scratch,
             ) {
                 Ok(val) if val.is_finite() => Some(val),
                 _other => {
@@ -2237,31 +2520,44 @@ impl ThermalSolver {
                     None
                 }
             };
+            // `solve_for_output_input` unconditionally fills `work.solve_scratch.n_x()`
+            // for `work.x` and the base model before running the tail.
+            work.n_x_valid = true;
+            work.n_x_model = ActiveModelToken(None);
             // Fold the nonlinear upward floor transfer into the ideal input,
             // exactly as `solve_ideal_capacity_for_target` does. The returned
             // HVAC share excludes the non-HVAC heat already in the zone column;
             // adding it back below preserves that background for the state step.
-            let hvac_input = match total {
+            let (hvac_input, buoyancy_fluxes_ready) = match total {
                 Some(total) => {
-                    let required = if work.config.floor_buoyancy_surfaces.is_empty() {
-                        total
+                    if !has_floor_buoyancy {
+                        (total - zone_non_hvac_w, true)
                     } else {
-                        work.floor_buoyancy_capacity_share(zone, total)
-                    };
-                    required - zone_non_hvac_w
+                        let (required, fluxes_ready) =
+                            work.floor_buoyancy_capacity_share(zone, total, false);
+                        (required - zone_non_hvac_w, fluxes_ready)
+                    }
                 }
-                None => 0.0,
+                None => (0.0, false),
             };
             u[input_idx] += hvac_input;
-            work.apply_floor_buoyancy_forcing(&mut u).map_err(|err| {
-                ThermalSolverError::Configuration(format!(
-                    "design-day floor buoyancy projection failed at timestep {t}: {err}"
-                ))
-            })?;
+            if has_floor_buoyancy {
+                if buoyancy_fluxes_ready {
+                    work.apply_floor_buoyancy_flux_buf(&mut u);
+                } else {
+                    work.apply_floor_buoyancy_forcing(&mut u).map_err(|err| {
+                        ThermalSolverError::Configuration(format!(
+                            "design-day floor buoyancy projection failed at timestep {t}: {err}"
+                        ))
+                    })?;
+                }
+            }
 
-            // ── Step the state-space model forward ─────────────────────
-            work.model.step_into(&work.x, &u, &mut x_next);
+            // Step the state-space model forward reusing `work.solve_scratch.n_x()`.
+            work.model
+                .step_from_nx_into(work.solve_scratch.n_x(), &u, &mut x_next);
             std::mem::swap(&mut work.x, &mut x_next);
+            work.invalidate_n_x();
 
             // ── Record on the recording day ────────────────────────────
             if t >= WARMUP_DAYS * timesteps_per_day {
@@ -2377,38 +2673,82 @@ const FLOOR_BUOYANCY_CAPACITY_MAX_ITERATIONS: usize = 16;
 const FLOOR_BUOYANCY_CAPACITY_TOLERANCE_W: f64 = 1e-9;
 
 /// Solve the strictly monotone backward-Euler floor buoyancy balance
-/// `x + ra·delta_h(x)·x = x0` for `x` in `(0, x0]`, where
-/// `delta_h(x) = max(0, c_up·x^(1/3) − h_static)` and `ra = R_eff·area`.
+/// `x + ra * delta_h(x) * x = x0` for `x` in `[0, x0]`, where
+/// `delta_h(x) = max(0, c_up * x^(1/3) - h_static)` and `ra = R_eff * area`.
 ///
-/// The shared safeguarded Newton kernel certifies convergence within the
-/// temperature tolerance without allocating, and reports an exhausted budget
-/// instead of returning an uncertified iterate.
+/// Returns `(y, x)` with `y = x^(1/3)` so callers evaluate `delta_h(y)`
+/// without a second `libm::cbrt`. Substituting `y = x^(1/3)` turns the balance
+/// above the activation threshold `y_thresh = h_static / c_up` into a strictly
+/// increasing, strictly convex quartic polynomial in `y`, requiring a single
+/// `libm::cbrt(x0)` call per solve instead of one per Newton iteration.
 fn solve_floor_buoyancy(
     x0: f64,
     ra: f64,
     c_up: f64,
     h_static: f64,
-) -> Result<f64, ScalarSolveError> {
-    safeguarded_newton(
-        0.0,
-        x0,
-        x0,
-        FLOOR_BUOYANCY_TOLERANCE_K,
+) -> Result<(f64, f64), ScalarSolveError> {
+    if !x0.is_finite()
+        || !ra.is_finite()
+        || !c_up.is_finite()
+        || !h_static.is_finite()
+        || x0 < 0.0
+        || ra < 0.0
+        || c_up < 0.0
+        || h_static < 0.0
+    {
+        return Err(ScalarSolveError::InvalidBracket);
+    }
+    if x0 == 0.0 {
+        return Ok((0.0, 0.0));
+    }
+    let y_hi_raw = libm::cbrt(x0);
+    if ra == 0.0 || c_up == 0.0 {
+        return Ok((y_hi_raw, x0));
+    }
+    let y_lo = h_static / c_up;
+    if y_hi_raw <= y_lo || c_up * y_hi_raw <= h_static {
+        return Ok((y_hi_raw, x0));
+    }
+
+    let eval = |y: f64| {
+        let delta_h = (c_up * y - h_static).max(0.0);
+        let y2 = y * y;
+        let y3 = y2 * y;
+        let residual = y3 + ra * delta_h * y3 - x0;
+        let derivative = y2 * (3.0 + ra * (c_up * y + 3.0 * delta_h));
+        ScalarSample {
+            residual,
+            derivative,
+        }
+    };
+
+    if eval(y_lo).residual >= 0.0 {
+        return Ok((y_lo, x0));
+    }
+    let mut y_hi = y_hi_raw;
+    let mut f_hi = eval(y_hi);
+    let mut bumps = 0_u32;
+    while f_hi.residual < 0.0 && y_hi.is_finite() && bumps < 16 {
+        y_hi = y_hi.next_up();
+        f_hi = eval(y_hi);
+        bumps += 1;
+    }
+    if f_hi.residual == 0.0 {
+        return Ok((y_hi, (y_hi * y_hi * y_hi).min(x0)));
+    }
+    // Convexity on [y_lo, y_hi] guarantees one Newton step from y_hi lands
+    // strictly inside (y_star, y_hi) when it stays above y_lo.
+    let initial = y_hi - f_hi.residual / f_hi.derivative;
+    let y_tol = (FLOOR_BUOYANCY_TOLERANCE_K / (3.0 * y_hi * y_hi).max(1.0)).max(1e-15);
+    let y = safeguarded_newton(
+        y_lo,
+        y_hi,
+        initial,
+        y_tol,
         FLOOR_BUOYANCY_MAX_ITERATIONS,
-        |x| {
-            let cbrt_x = libm::cbrt(x);
-            let delta_h = (c_up * cbrt_x - h_static).max(0.0);
-            let slope = if delta_h > 0.0 {
-                ((4.0 / 3.0) * c_up * cbrt_x - h_static).max(0.0)
-            } else {
-                0.0
-            };
-            ScalarSample {
-                residual: x + ra * delta_h * x - x0,
-                derivative: 1.0 + ra * slope,
-            }
-        },
-    )
+        eval,
+    )?;
+    Ok((y, (y * y * y).min(x0)))
 }
 
 /// Number of warmup days to run before recording the design-day peak load.
@@ -2488,7 +2828,7 @@ fn precompute_hourly_solar_july21(
 
 #[cfg(test)]
 mod tests {
-    use super::{FLOOR_BUOYANCY_TOLERANCE_K, solve_floor_buoyancy};
+    use super::{FLOOR_BUOYANCY_TOLERANCE_K, ScalarSolveError, solve_floor_buoyancy};
 
     /// The horizontal-floor TARP coefficient and the ASHRAE Simple winter
     /// downward static film the projection enhances above.
@@ -2501,28 +2841,54 @@ mod tests {
 
     #[test]
     fn solve_floor_buoyancy_is_a_no_op_at_or_below_the_threshold() {
-        let x0 = x_threshold() * 0.5;
-        let x = solve_floor_buoyancy(x0, 0.5, C_UP, H_STATIC).unwrap();
-        assert_eq!(
-            x, x0,
-            "below the activation threshold the balance is the identity"
-        );
+        for scale in [0.0_f64, 0.5, 1.0] {
+            let x0 = x_threshold() * scale;
+            let (y, x) = solve_floor_buoyancy(x0, 0.5, C_UP, H_STATIC).unwrap();
+            assert_eq!(
+                x, x0,
+                "scale={scale}: below/at activation threshold the balance is the identity"
+            );
+            assert!(
+                (y - libm::cbrt(x0)).abs() <= 1e-15,
+                "scale={scale}: y must match cbrt(x0)"
+            );
+        }
     }
 
     #[test]
     fn solve_floor_buoyancy_satisfies_the_backward_euler_balance() {
-        for x0 in [0.5_f64, 1.0, 3.0, 10.0, 50.0] {
-            for ra in [0.01_f64, 0.1, 1.0] {
-                let x = solve_floor_buoyancy(x0, ra, C_UP, H_STATIC).unwrap();
-                assert!(
-                    x >= 0.0 && x <= x0,
-                    "the projection must contract: x={x}, x0={x0}"
-                );
-                let residual = x + ra * (C_UP * x.cbrt() - H_STATIC).max(0.0) * x - x0;
-                assert!(
-                    residual.abs() < 1e-9,
-                    "x0={x0} ra={ra}: balance residual {residual} (x={x})"
-                );
+        let x_thresh = x_threshold();
+        let x0_cases = [
+            x_thresh * (1.0 + 1e-12),
+            x_thresh * (1.0 + 1e-6),
+            x_thresh * 1.01,
+            0.5,
+            1.0,
+            3.0,
+            10.0,
+            50.0,
+            1000.0,
+        ];
+        for &x0 in &x0_cases {
+            for ra in [0.0_f64, 1e-4, 0.01, 0.1, 1.0, 10.0] {
+                for (c_up, h_static) in [(C_UP, H_STATIC), (1.31, 0.0), (2.5, 1.8)] {
+                    let (y, x) = solve_floor_buoyancy(x0, ra, c_up, h_static).unwrap();
+                    assert!(
+                        x >= 0.0 && x <= x0,
+                        "the projection must contract: x={x}, x0={x0}"
+                    );
+                    let residual = x + ra * (c_up * libm::cbrt(x) - h_static).max(0.0) * x - x0;
+                    assert!(
+                        residual.abs() <= 1e-11 * x0.max(1.0),
+                        "x0={x0} ra={ra} c_up={c_up} h={h_static}: residual {residual} (x={x})"
+                    );
+                    let y_residual = y * y * y - x;
+                    assert!(
+                        y_residual.abs() <= 1e-12 * x0.max(1.0),
+                        "x0={x0}: y^3 ({}) must match x ({x})",
+                        y * y * y
+                    );
+                }
             }
         }
     }
@@ -2530,8 +2896,8 @@ mod tests {
     #[test]
     fn solve_floor_buoyancy_transfers_more_heat_as_the_source_rises() {
         let ra = 0.1;
-        let low = solve_floor_buoyancy(1.0, ra, C_UP, H_STATIC).unwrap();
-        let high = solve_floor_buoyancy(5.0, ra, C_UP, H_STATIC).unwrap();
+        let (_, low) = solve_floor_buoyancy(1.0, ra, C_UP, H_STATIC).unwrap();
+        let (_, high) = solve_floor_buoyancy(5.0, ra, C_UP, H_STATIC).unwrap();
         assert!(
             high > low,
             "the corrected difference must grow with the unaugmented one: {low} vs {high}"
@@ -2541,8 +2907,86 @@ mod tests {
     #[test]
     fn solve_floor_buoyancy_converges_within_the_tolerance() {
         // A large source and a large response still converge to a root.
-        let x = solve_floor_buoyancy(1000.0, 5.0, C_UP, H_STATIC).unwrap();
-        let residual = x + 5.0 * (C_UP * x.cbrt() - H_STATIC).max(0.0) * x - 1000.0;
+        let (_, x) = solve_floor_buoyancy(1000.0, 5.0, C_UP, H_STATIC).unwrap();
+        let residual = x + 5.0 * (C_UP * libm::cbrt(x) - H_STATIC).max(0.0) * x - 1000.0;
         assert!(residual.abs() < FLOOR_BUOYANCY_TOLERANCE_K.max(1e-9));
+    }
+
+    #[test]
+    fn solve_floor_buoyancy_rejects_invalid_bracket_inputs() {
+        let invalid_cases = [
+            (f64::NAN, 0.1, C_UP, H_STATIC),
+            (f64::INFINITY, 0.1, C_UP, H_STATIC),
+            (f64::NEG_INFINITY, 0.1, C_UP, H_STATIC),
+            (-1e-6, 0.1, C_UP, H_STATIC),
+            (1.0, f64::NAN, C_UP, H_STATIC),
+            (1.0, f64::INFINITY, C_UP, H_STATIC),
+            (1.0, f64::NEG_INFINITY, C_UP, H_STATIC),
+            (1.0, -1e-6, C_UP, H_STATIC),
+            (1.0, 0.1, f64::NAN, H_STATIC),
+            (1.0, 0.1, f64::INFINITY, H_STATIC),
+            (1.0, 0.1, f64::NEG_INFINITY, H_STATIC),
+            (1.0, 0.1, -0.5, H_STATIC),
+            (1.0, 0.1, C_UP, f64::NAN),
+            (1.0, 0.1, C_UP, f64::INFINITY),
+            (1.0, 0.1, C_UP, f64::NEG_INFINITY),
+            (1.0, 0.1, C_UP, -0.5),
+        ];
+        for (x0, ra, c_up, h_static) in invalid_cases {
+            assert_eq!(
+                solve_floor_buoyancy(x0, ra, c_up, h_static),
+                Err(ScalarSolveError::InvalidBracket),
+                "expected InvalidBracket for x0={x0}, ra={ra}, c_up={c_up}, h_static={h_static}"
+            );
+        }
+        // Zero c_up with non-negative h_static is a valid inactive balance.
+        let (y, x) = solve_floor_buoyancy(4.0, 0.5, 0.0, H_STATIC).unwrap();
+        assert_eq!(x, 4.0);
+        assert_eq!(y.to_bits(), libm::cbrt(4.0).to_bits());
+    }
+
+    #[test]
+    fn solve_floor_buoyancy_closes_near_four_and_threshold_with_tiny_ra() {
+        let x_thresh = x_threshold();
+        let x0_cases = [
+            4.0_f64.next_down(),
+            4.0,
+            4.0_f64.next_up(),
+            2.0,
+            3.0,
+            5.0,
+            7.0,
+            x_thresh.next_up(),
+            x_thresh * (1.0 + 1e-15),
+            x_thresh * (1.0 + 1e-12),
+        ];
+        for &x0 in &x0_cases {
+            for ra in [1e-15_f64, 1e-12, 1e-9, 1e-6] {
+                for (c_up, h_static) in [(C_UP, H_STATIC), (1.31, 0.0)] {
+                    let (y, x) =
+                        solve_floor_buoyancy(x0, ra, c_up, h_static).unwrap_or_else(|err| {
+                            panic!(
+                                "solve_floor_buoyancy failed with {err:?} for \
+                                 x0={x0}, ra={ra}, c_up={c_up}, h_static={h_static}"
+                            )
+                        });
+                    assert!(
+                        x >= 0.0 && x <= x0,
+                        "x must contract into [0, x0]: x={x}, x0={x0}"
+                    );
+                    let residual = x + ra * (c_up * libm::cbrt(x) - h_static).max(0.0) * x - x0;
+                    assert!(
+                        residual.abs() <= 1e-11 * x0.max(1.0),
+                        "x0={x0} ra={ra} c_up={c_up} h={h_static}: residual={residual} (x={x})"
+                    );
+                    let y_residual = y * y * y - x;
+                    assert!(
+                        y_residual.abs() <= 1e-12 * x0.max(1.0),
+                        "x0={x0} ra={ra}: y^3 ({}) must match x ({x})",
+                        y * y * y
+                    );
+                }
+            }
+        }
     }
 }

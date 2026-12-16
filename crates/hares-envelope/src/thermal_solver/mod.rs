@@ -13265,4 +13265,383 @@ mod tests {
              base={base_flux}, variant={variant_flux}"
         );
     }
+
+    #[test]
+    fn single_surface_closed_form_matches_fixed_point_capacity_fold() {
+        let model = discrete_floor_model();
+        let config = ThermalSolverConfig {
+            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(24.0, 24.0);
+        let mut solver = ThermalSolver::new(
+            model.clone(),
+            discrete_floor_wiring(),
+            config,
+            60.0,
+            &env,
+            24.0,
+        )
+        .unwrap();
+
+        for (label, couplings) in [
+            ("uncoupled", Vec::new()),
+            ("coupled", vec![(0_usize, 0.75, 18.0)]),
+        ] {
+            let coupled = !couplings.is_empty();
+            solver.coupling_buf = couplings.clone();
+            solver.last_coupling = couplings;
+            // Warm floor with solar source so buoyancy activates across targets,
+            // plus a cool-floor case below threshold.
+            for (x_vec, surf_q, target_c) in [
+                (vec![24.0, 30.0], 1500.0, 21.0),
+                (vec![24.0, 28.0], 800.0, 23.0),
+                (vec![24.0, 22.0], 0.0, 25.0),
+            ] {
+                solver.x = DVector::from_vec(x_vec);
+                solver.floor_buoyancy_pre_u = DVector::from_vec(vec![0.0, surf_q]);
+                solver.invalidate_shared_prefix();
+
+                let b_zone = solver.model.b_eff()[(0, 0)];
+                let n_states = solver.model.state_dim();
+                solver.model.fill_shared_prefix(
+                    &solver.x,
+                    &solver.floor_buoyancy_pre_u,
+                    &mut solver.solve_scratch,
+                );
+                let total = if coupled {
+                    solver
+                        .model
+                        .solve_identity_coupled_tail(
+                            &solver.x,
+                            &solver.floor_buoyancy_pre_u,
+                            crate::state_space::ScalarSolveTarget {
+                                y_target: target_c,
+                                output_index: 0,
+                                input_index: 0,
+                            },
+                            &solver.last_coupling,
+                            &mut solver.solve_scratch,
+                        )
+                        .unwrap()
+                } else {
+                    solver
+                        .model
+                        .solve_uncoupled_tail(
+                            &solver.x,
+                            &solver.floor_buoyancy_pre_u,
+                            target_c,
+                            0,
+                            0,
+                            &mut solver.solve_scratch,
+                        )
+                        .unwrap()
+                };
+
+                let (closed_z, closed_valid) =
+                    solver.floor_buoyancy_capacity_share(ZoneId(1), total, coupled);
+                let closed_q = solver.floor_buoyancy_flux_buf[0];
+
+                let (fp_z, fp_converged) = solver.floor_buoyancy_capacity_share_fixed_point(
+                    0, 0, b_zone, n_states, total, coupled,
+                );
+                let fp_q = solver.floor_buoyancy_flux_buf[0];
+
+                assert!(
+                    closed_valid && fp_converged,
+                    "{label} target={target_c}: both paths must converge"
+                );
+                assert!(
+                    (closed_z - fp_z).abs() <= 1e-9,
+                    "{label} target={target_c}: closed-form z={closed_z} vs fixed-point z={fp_z}"
+                );
+                assert!(
+                    (closed_q - fp_q).abs() <= 1e-9,
+                    "{label} target={target_c}: closed-form q={closed_q} vs fixed-point q={fp_q}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn integrate_inner_zero_flux_buoyancy_does_not_bypass_convection_couplings() {
+        let model = discrete_floor_model();
+        let wiring = discrete_floor_wiring();
+        let env = env_for_temp(24.0, 24.0);
+        let conv_injection = InteriorConvectionInjection {
+            surface_state_index: 1,
+            zone_state_index: 0,
+            area_m2: 20.0,
+            tilt_deg: 0.0,
+            static_r_film_int_m2_k_w: 1.0,
+            c_surface_j_k: 5_000.0,
+            c_zone_j_k: 1_000.0,
+        };
+        let make_solver = |with_buoyancy: bool, film_model: FilmCoefficientModel| {
+            let config = ThermalSolverConfig {
+                floor_buoyancy_surfaces: if with_buoyancy {
+                    vec![discrete_floor_surface()]
+                } else {
+                    Vec::new()
+                },
+                film_coefficient_model: film_model,
+                interior_convection_injections: vec![conv_injection.clone()],
+                ..ThermalSolverConfig::new(ZoneId(1))
+            };
+            let mut solver =
+                ThermalSolver::new(model.clone(), wiring.clone(), config, 60.0, &env, 24.0)
+                    .unwrap();
+            // Zone air at 30 C and surface at 10 C: after the unaugmented step
+            // base_next = [15.0, 10.0], so floor buoyancy sees x0 = -5.0 K (zero
+            // buoyancy flux) while PerStepTarp convection sees delta_t = 20 K
+            // and appends diagonal couplings to coupling_buf.
+            solver.x = DVector::from_vec(vec![30.0, 10.0]);
+            solver
+        };
+
+        let mut with_both = make_solver(true, FilmCoefficientModel::PerStepTarp);
+        let mut without_buoyancy = make_solver(false, FilmCoefficientModel::PerStepTarp);
+        let mut without_convection = make_solver(true, FilmCoefficientModel::AshraeSimple);
+
+        let ports = PortSlots::default();
+        let mut out_both = DomainUpdate::empty(hares_types::THERMAL);
+        let mut out_no_buoy = DomainUpdate::empty(hares_types::THERMAL);
+        let mut out_no_conv = DomainUpdate::empty(hares_types::THERMAL);
+        with_both
+            .integrate_inner(&ports, &env, &mut out_both, AirflowControl::default())
+            .unwrap();
+        without_buoyancy
+            .integrate_inner(&ports, &env, &mut out_no_buoy, AirflowControl::default())
+            .unwrap();
+        without_convection
+            .integrate_inner(&ports, &env, &mut out_no_conv, AirflowControl::default())
+            .unwrap();
+
+        assert_eq!(
+            with_both.floor_buoyancy_flux_buf,
+            vec![0.0],
+            "buoyancy must be inactive so the zero-flux staging branch runs"
+        );
+        assert!(
+            !with_both.coupling_buf.is_empty(),
+            "apply_convection_forcing must append couplings on this step"
+        );
+        assert!(
+            (with_both.x[0] - without_convection.x[0]).abs() > 1e-3
+                && (with_both.x[1] - without_convection.x[1]).abs() > 1e-3,
+            "convection couplings must materially move the next state instead of \
+             reusing the uncoupled buoyancy base state: both={:?}, no_conv={:?}",
+            with_both.x,
+            without_convection.x
+        );
+        for i in 0..2 {
+            assert_eq!(
+                with_both.x[i].to_bits(),
+                without_buoyancy.x[i].to_bits(),
+                "zero-flux buoyancy with convection couplings must match the \
+                 no-buoyancy coupled step bit-for-bit on state {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn floor_buoyancy_capacity_share_falls_back_to_fixed_point_when_r_eff_fold_non_positive() {
+        // Choose b_eff so r_eff > 0 while r_eff_fold = r_eff + alpha * beta <= 0:
+        // d = [0.003 - 0.002, 0.001 - 0.0001] = [0.001, 0.0009],
+        // beta = 0.001 / 0.003 = 1/3, alpha = 0.001 - 0.003 = -0.002,
+        // r_eff = 0.0001 - 0.0009 + 0.001 = 0.0002 > 0,
+        // r_eff_fold = 0.0002 + (-0.002) * (1/3) = -0.0004667 <= 0.
+        let model = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 1.0]),
+            DMatrix::from_row_slice(2, 2, &[0.003, 0.002, 0.001, 0.0001]),
+            DMatrix::from_row_slice(1, 2, &[1.0, 0.0]),
+            DMatrix::zeros(1, 2),
+        )
+        .unwrap();
+        let mut surface = discrete_floor_surface();
+        surface.r_th_k_w = 0.0001;
+        surface.area_m2 = 1.0;
+
+        let config = ThermalSolverConfig {
+            floor_buoyancy_surfaces: vec![surface],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(24.0, 24.0);
+        let mut solver = ThermalSolver::new(
+            model.clone(),
+            discrete_floor_wiring(),
+            config,
+            60.0,
+            &env,
+            24.0,
+        )
+        .unwrap();
+        solver.x = DVector::from_vec(vec![20.0, 26.0]);
+        solver.floor_buoyancy_pre_u = DVector::from_vec(vec![0.0, 0.0]);
+        solver.invalidate_shared_prefix();
+
+        let target_c = 20.0;
+        solver.model.fill_shared_prefix(
+            &solver.x,
+            &solver.floor_buoyancy_pre_u,
+            &mut solver.solve_scratch,
+        );
+        let total = solver
+            .model
+            .solve_uncoupled_tail(
+                &solver.x,
+                &solver.floor_buoyancy_pre_u,
+                target_c,
+                0,
+                0,
+                &mut solver.solve_scratch,
+            )
+            .unwrap();
+
+        let (share_z, share_valid) = solver.floor_buoyancy_capacity_share(ZoneId(1), total, false);
+        let share_q = solver.floor_buoyancy_flux_buf[0];
+
+        let b_zone = solver.model.b_eff()[(0, 0)];
+        let n_states = solver.model.state_dim();
+        let (fp_z, fp_converged) =
+            solver.floor_buoyancy_capacity_share_fixed_point(0, 0, b_zone, n_states, total, false);
+        let fp_q = solver.floor_buoyancy_flux_buf[0];
+
+        assert!(
+            share_valid && fp_converged,
+            "fixed-point fallback must converge when r_eff_fold <= 0"
+        );
+        assert!(
+            share_q > 0.0,
+            "buoyancy must be active in the fallback test: q={share_q}"
+        );
+        assert_eq!(
+            share_z.to_bits(),
+            fp_z.to_bits(),
+            "r_eff_fold <= 0 must fall back to the fixed-point fold bit-for-bit"
+        );
+        assert_eq!(
+            share_q.to_bits(),
+            fp_q.to_bits(),
+            "fallback flux must match the fixed-point fold bit-for-bit"
+        );
+
+        let mut u = DVector::from_vec(vec![share_z, 0.0]);
+        solver.apply_floor_buoyancy_forcing(&mut u).unwrap();
+        let mut x_next = DVector::zeros(2);
+        model.step_into(&solver.x, &u, &mut x_next);
+        assert!(
+            (x_next[0] - target_c).abs() <= 1e-8,
+            "stepping with the fallback capacity share must land on target: \
+             got {}, target={target_c}",
+            x_next[0]
+        );
+    }
+
+    #[test]
+    fn run_design_day_applies_floor_buoyancy_for_non_target_zone_slab() {
+        // 3 states: 0 = Zone 1 (target), 1 = Zone 2 (other zone), 2 = Zone 2 slab.
+        // 4 inputs: 0 = outdoor/ground temp, 1 = Zone 1 sensible,
+        //           2 = Zone 2 sensible, 3 = Zone 2 slab surface source.
+        let (c1, c2, cs) = (200_000.0_f64, 200_000.0_f64, 500_000.0_f64);
+        let (g_12, g_1_out, g_2_slab, g_slab_gnd) = (100.0_f64, 50.0_f64, 20.0_f64, 80.0_f64);
+        let a_c = DMatrix::from_row_slice(
+            3,
+            3,
+            &[
+                -(g_12 + g_1_out) / c1,
+                g_12 / c1,
+                0.0,
+                g_12 / c2,
+                -(g_12 + g_2_slab) / c2,
+                g_2_slab / c2,
+                0.0,
+                g_2_slab / cs,
+                -(g_2_slab + g_slab_gnd) / cs,
+            ],
+        );
+        let b_c = DMatrix::from_row_slice(
+            3,
+            4,
+            &[
+                g_1_out / c1,
+                1.0 / c1,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0 / c2,
+                0.0,
+                g_slab_gnd / cs,
+                0.0,
+                0.0,
+                1.0 / cs,
+            ],
+        );
+        let mapping = OutputMapping {
+            output_count: 2,
+            node_to_output: vec![(0, 0, 1.0), (1, 1, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 3600.0, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1), (ZoneId(2), 2)]),
+            outdoor_temp_input_indices: vec![0],
+            ground_temp_input_indices: vec![0],
+            ground_temp_input_depths_m: vec![0.0],
+            c_zone_j_k: HashMap::from([(ZoneId(1), c1), (ZoneId(2), c2)]),
+            ..StateSpaceWiring::default()
+        };
+        let zone2_slab = crate::FloorBuoyancySurface {
+            surface_input_col: 3,
+            zone_state_row: 1,
+            zone_input_col: 2,
+            diagnostic_index: None,
+            area_m2: 30.0,
+            c_up_w_m2_k43: 1.520,
+            h_static_w_m2_k: 0.948,
+            x_thresh_k: (0.948_f64 / 1.520).powi(3),
+            r_th_k_w: 0.01,
+            temp_from_state: vec![(2, 1.0)],
+            temp_from_ext: Vec::new(),
+            cross_surface_inputs: Vec::new(),
+        };
+        let env = env_for_temp(24.0, 35.0);
+        let make_solver = |surfaces: Vec<crate::FloorBuoyancySurface>| {
+            let config = ThermalSolverConfig {
+                floor_buoyancy_surfaces: surfaces,
+                ..ThermalSolverConfig::new(ZoneId(1))
+            };
+            ThermalSolver::new(model.clone(), wiring.clone(), config, 3600.0, &env, 24.0).unwrap()
+        };
+
+        let mut with_other_slab = make_solver(vec![zone2_slab]);
+        let without_slab = make_solver(Vec::new());
+
+        // Confirm directly that capacity folding for Zone 1 returns
+        // fluxes_ready == false when the only slab serves Zone 2.
+        let (folded_total, fluxes_ready) =
+            with_other_slab.floor_buoyancy_capacity_share(ZoneId(1), -500.0, false);
+        assert!(
+            !fluxes_ready,
+            "non-target-zone slab must report fluxes_ready == false"
+        );
+        assert_eq!(folded_total, -500.0);
+
+        let peak_with = with_other_slab
+            .autosize_design_day_cooling(ZoneId(1), 24.0, 35.0, super::SiteLocation::default(), 0.0)
+            .unwrap();
+        let peak_without = without_slab
+            .autosize_design_day_cooling(ZoneId(1), 24.0, 35.0, super::SiteLocation::default(), 0.0)
+            .unwrap();
+
+        assert!(
+            peak_with > peak_without + 1.0,
+            "run_design_day must force apply_floor_buoyancy_forcing for Zone 2's warm \
+             slab when fluxes_ready is false, increasing Zone 1's cooling load: \
+             with={peak_with}, without={peak_without}"
+        );
+    }
 }

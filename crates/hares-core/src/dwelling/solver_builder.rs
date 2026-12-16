@@ -11,8 +11,8 @@ use hares_envelope::{
     InteriorConvectionInjection, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig,
     NaturalVentilationConfig, NaturalVentilationPolicy, NodeId, SOLAR_ABSORPTANCE_DEFAULT,
     SOLAR_ABSORPTANCE_RADIANT_BARRIER, StateSpaceWiring, SurfaceLayerInfo, ThermalSolver,
-    ThermalSolverConfig, VentilationFlowModel, WindowSolarProperties, assemble_building_rc,
-    derive_zone_capacitances, skin_rad_coupling,
+    ThermalSolverConfig, VentilationFlowModel, WindowSolarProperties,
+    assemble_building_rc_with_schur_targets, derive_zone_capacitances, skin_rad_coupling,
 };
 use hares_input::{Building, DefaultsStore, EquipmentSpec, SimulationConfig, WeatherTimeSeries};
 use hares_physics::constants::CP_DRY_AIR_J_KG_K;
@@ -1117,11 +1117,22 @@ pub(crate) fn build_default_solvers(
     // inputs: the production construction names StarMesh, the
     // residual-attribution study's experimental construction names the
     // variant it studies.
-    let (rc, envelope_diagnostics) = assemble_building_rc(
+    // Only Slab boundaries consume StarMesh floating-surface Schur maps below;
+    // requesting Schur reduction for slab indices only avoids factoring and
+    // solving floating blocks for non-slab surfaces and non-slab buildings.
+    let slab_boundary_indices: Vec<usize> = building
+        .boundaries
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.boundary_type == hares_input::hpxml::BoundaryType::Slab)
+        .map(|(idx, _)| idx)
+        .collect();
+    let (rc, envelope_diagnostics) = assemble_building_rc_with_schur_targets(
         &boundary_inputs,
         n_zones,
         &zone_capacitances,
         interior_lwr_method,
+        Some(&slab_boundary_indices),
     )
     .map_err(HaresError::Envelope)?;
 

@@ -260,6 +260,35 @@ impl SolveScratch {
     pub(crate) fn n_x(&self) -> &DVector<f64> {
         &self.n_x
     }
+
+    /// The cached `N·x + B_eff·u` shared prefix, filled by
+    /// [`StateSpaceModel::fill_shared_prefix`] or
+    /// [`StateSpaceModel::fill_shared_prefix_from_nx`].
+    #[must_use]
+    pub(crate) fn rhs(&self) -> &DVector<f64> {
+        &self.rhs
+    }
+
+    /// The per-call fixed-input next-state reference produced by the most
+    /// recent `solve_uncoupled_tail` or `solve_identity_coupled_tail` call.
+    #[must_use]
+    pub(crate) fn tail_rhs(&self) -> &DVector<f64> {
+        &self.tail_rhs
+    }
+
+    /// The per-state effective gain column `(I + D)⁻¹·b_col` produced by the
+    /// most recent `solve_identity_coupled_tail` call.
+    #[must_use]
+    pub(crate) fn gain(&self) -> &DVector<f64> {
+        &self.gain
+    }
+
+    /// The per-state aggregated diagonal damping produced by the most recent
+    /// `solve_identity_coupled_tail` call.
+    #[must_use]
+    pub(crate) fn d_agg(&self) -> &DVector<f64> {
+        &self.d_agg
+    }
 }
 
 /// Stability diagnostic payload returned by eigenvalue checks.
@@ -897,6 +926,26 @@ impl StateSpaceModel {
         self.apply_identity_coupling_divide(buf, couplings, d_agg);
     }
 
+    /// Applies semi-implicit identity coupling to an already-computed uncoupled
+    /// RHS `rhs = N·x + B_eff·u`, writing `(I + D)⁻¹·(rhs - D·x + f)` into
+    /// `buf` and the aggregated damping diagonal into `d_agg`.
+    pub(crate) fn step_with_identity_coupling_from_rhs_into_scratch(
+        &self,
+        x: &DVector<f64>,
+        rhs: &DVector<f64>,
+        buf: &mut DVector<f64>,
+        couplings: &[(usize, f64, f64)],
+        d_agg: &mut [f64],
+    ) {
+        buf.copy_from(rhs);
+        for &(idx, d, forcing) in couplings {
+            debug_assert!(idx < self.state_dim(), "coupling index {idx} out of bounds");
+            buf[idx] -= d * x[idx];
+            buf[idx] += forcing;
+        }
+        self.apply_identity_coupling_divide(buf, couplings, d_agg);
+    }
+
     /// Applies the closed-form `(I + D)` diagonal solve to a coupled RHS in
     /// place, aggregating the damping per state index first.
     ///
@@ -1092,8 +1141,14 @@ impl StateSpaceModel {
         u: &DVector<f64>,
         scratch: &mut SolveScratch,
     ) {
-        let n = self.state_dim();
         self.fill_n_x(x, scratch);
+        self.fill_shared_prefix_from_nx(u, scratch);
+    }
+
+    /// Completes the shared prefix (`B_eff·u` and `rhs = n_x + b_u`) when
+    /// `scratch.n_x` already holds this model's `N·x`.
+    pub(crate) fn fill_shared_prefix_from_nx(&self, u: &DVector<f64>, scratch: &mut SolveScratch) {
+        let n = self.state_dim();
         self.b_eff.mul_to(u, &mut scratch.b_u);
         let rhs = &mut scratch.rhs;
         rhs.copy_from(&scratch.n_x);

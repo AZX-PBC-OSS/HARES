@@ -429,29 +429,41 @@ impl Telemetry {
     #[inline]
     pub fn set(&mut self, key: &str, value: f64) {
         if !value.is_finite() {
-            if self.non_finite_latch.is_none() {
-                self.non_finite_latch = Some((key.to_string(), value));
-            }
-            tracing::error!(
-                key = %key,
-                value,
-                "Telemetry::set rejected non-finite value"
-            );
+            self.reject_non_finite(key, value);
             return;
         }
         if let Some(index) = self.schema.slot(key) {
             self.values[index] = value;
         } else {
-            // The first bad write is the diagnosis: never overwrite an
-            // existing latch with a later rejection.
-            if self.unknown_key_latch.is_none() {
-                self.unknown_key_latch = Some(key.to_string());
-            }
-            tracing::error!(
-                key = %key,
-                "Telemetry::set called with unknown key; pre-populate via insert() at init"
-            );
+            self.reject_unknown_key(key);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reject_non_finite(&mut self, key: &str, value: f64) {
+        if self.non_finite_latch.is_none() {
+            self.non_finite_latch = Some((key.to_string(), value));
+        }
+        tracing::error!(
+            key = %key,
+            value,
+            "Telemetry::set rejected non-finite value"
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reject_unknown_key(&mut self, key: &str) {
+        // The first bad write is the diagnosis: never overwrite an
+        // existing latch with a later rejection.
+        if self.unknown_key_latch.is_none() {
+            self.unknown_key_latch = Some(key.to_string());
+        }
+        tracing::error!(
+            key = %key,
+            "Telemetry::set called with unknown key; pre-populate via insert() at init"
+        );
     }
 
     /// Resolves `key` to a generation-tagged slot, or `None` when it is not

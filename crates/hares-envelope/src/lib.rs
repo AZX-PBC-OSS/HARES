@@ -21,8 +21,8 @@ pub use boundary_rc::{
     BoundaryDiagnostic, BoundaryInput, BoundaryRcError, BuildingRC, EnvelopeDiagnostics,
     ExteriorTarget, FloatingSurfaceSchurMap, InteriorLwrMethod, LayerInput, PlannedMaterialLayer,
     PlannedMaterialStack, PrecomputedRCLayer, RCPath, SkinCoupling, SurfaceLayerInfo, ZoneInput,
-    assemble_building_rc, derive_zone_capacitances, parallel_path_conductivity,
-    plan_material_layers, skin_rad_coupling,
+    assemble_building_rc, assemble_building_rc_with_schur_targets, derive_zone_capacitances,
+    parallel_path_conductivity, plan_material_layers, skin_rad_coupling,
 };
 pub use electrical_solver::{
     BusElectricalState, ElectricalSolver, ElectricalSolverConfig, ElectricalSolverError,

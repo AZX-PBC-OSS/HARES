@@ -174,6 +174,9 @@ pub(crate) fn floating_node_schur_maps(
             .copied()
             .filter(|target| component_of.get(target) == Some(&component_idx))
             .collect();
+        if component_targets.is_empty() {
+            continue;
+        }
 
         let grounded = component.iter().any(|node| {
             adjacency[node]
@@ -184,12 +187,9 @@ pub(crate) fn floating_node_schur_maps(
             // An ungrounded island is dropped by the star-mesh reduction; a
             // mapped surface node inside one would have no definable
             // equivalent, so fail closed rather than silently omit it.
-            if !component_targets.is_empty() {
-                return Err(RCNetworkError::SingularFloatingBlock {
-                    nodes: component.clone(),
-                });
-            }
-            continue;
+            return Err(RCNetworkError::SingularFloatingBlock {
+                nodes: component.clone(),
+            });
         }
 
         let local: HashMap<NodeId, usize> = component

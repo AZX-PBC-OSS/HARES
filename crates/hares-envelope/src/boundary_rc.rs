@@ -1488,12 +1488,41 @@ fn same_zone_cut_error(bd_idx: usize, err: HaresError) -> String {
 /// Assemble the multi-layer RC network from pre-resolved boundary data.
 ///
 /// Returns the continuous-time state-space matrices and metadata needed
-/// to construct the thermal solver.
+/// to construct the thermal solver, computing StarMesh floating-surface
+/// Schur-complement maps for every floating surface boundary.
 pub fn assemble_building_rc(
     boundaries: &[BoundaryInput],
     n_zones: usize,
     zone_capacitances: &[f64],
     interior_lwr_method: InteriorLwrMethod,
+) -> Result<(BuildingRC, EnvelopeDiagnostics), String> {
+    assemble_building_rc_with_schur_targets(
+        boundaries,
+        n_zones,
+        zone_capacitances,
+        interior_lwr_method,
+        None,
+    )
+}
+
+/// Assemble the multi-layer RC network, optionally restricting StarMesh
+/// floating-surface Schur-complement maps to the listed boundary indices.
+///
+/// Passing `None` computes maps for every floating surface boundary (matching
+/// [`assemble_building_rc`]). Passing `Some(indices)` computes maps only for
+/// the listed boundaries, skipping Schur reduction completely when `indices`
+/// is empty.
+///
+/// When `schur_boundary_indices` is `Some(indices)`, each returned
+/// [`FloatingSurfaceSchurMap::cross_r_th_k_w`] includes only sibling targets
+/// that are also listed in `schur_boundary_indices`; unmapped floating
+/// boundaries in the same radiation star are omitted from `cross_r_th_k_w`.
+pub fn assemble_building_rc_with_schur_targets(
+    boundaries: &[BoundaryInput],
+    n_zones: usize,
+    zone_capacitances: &[f64],
+    interior_lwr_method: InteriorLwrMethod,
+    schur_boundary_indices: Option<&[usize]>,
 ) -> Result<(BuildingRC, EnvelopeDiagnostics), String> {
     let outdoor_node = NodeId(OUTDOOR_NODE_ID);
 
@@ -2186,15 +2215,25 @@ pub fn assemble_building_rc(
     // external columns once `build_matrices` fixes that ordering below.
     let mut schur_target_by_bd: Vec<(usize, NodeId)> = Vec::new();
     let mut raw_schur_maps: HashMap<NodeId, FloatingNodeSchur> = HashMap::new();
-    if interior_lwr_method == InteriorLwrMethod::StarMesh {
+    let collect_schur = interior_lwr_method == InteriorLwrMethod::StarMesh
+        && !matches!(schur_boundary_indices, Some(&[]));
+    if collect_schur {
+        let include_bd = |bd_idx: usize| -> bool {
+            match schur_boundary_indices {
+                None => true,
+                Some(allowed) => allowed.contains(&bd_idx),
+            }
+        };
         let mut target_by_bd: Vec<(usize, NodeId)> = Vec::new();
         for (&bd_idx, info) in &layer_info {
-            if let Some(surface_node) = info.surface_node {
+            if include_bd(bd_idx)
+                && let Some(surface_node) = info.surface_node
+            {
                 target_by_bd.push((bd_idx, surface_node));
             }
         }
         for &(bd_idx, surface_node) in &floating_surface_nodes {
-            if !target_by_bd.iter().any(|&(b, _)| b == bd_idx) {
+            if include_bd(bd_idx) && !target_by_bd.iter().any(|&(b, _)| b == bd_idx) {
                 target_by_bd.push((bd_idx, surface_node));
             }
         }
@@ -5344,6 +5383,45 @@ mod tests {
         assert_eq!(second_map.cross_r_th_k_w.len(), 1);
         assert_eq!(second_map.cross_r_th_k_w[0].0, 0);
         assert!(second_map.cross_r_th_k_w[0].1 > 0.0);
+    }
+
+    #[test]
+    fn filtered_schur_targets_match_unfiltered_weights_bit_for_bit() {
+        let caps = schur_test_zone_capacitances();
+        let mut second = schur_test_slab();
+        second.area_m2 = 15.0;
+        let boundaries = [schur_test_slab(), second];
+
+        let (full, _) =
+            assemble_building_rc(&boundaries, 1, &caps, InteriorLwrMethod::StarMesh).unwrap();
+        let (only_first, _) = assemble_building_rc_with_schur_targets(
+            &boundaries,
+            1,
+            &caps,
+            InteriorLwrMethod::StarMesh,
+            Some(&[0]),
+        )
+        .unwrap();
+        let (none, _) = assemble_building_rc_with_schur_targets(
+            &boundaries,
+            1,
+            &caps,
+            InteriorLwrMethod::StarMesh,
+            Some(&[]),
+        )
+        .unwrap();
+
+        assert!(none.surface_schur_maps.is_empty());
+        assert_eq!(only_first.surface_schur_maps.len(), 1);
+        let full_first = &full.surface_schur_maps[&0];
+        let filtered_first = &only_first.surface_schur_maps[&0];
+        assert_eq!(filtered_first.state_weights, full_first.state_weights);
+        assert_eq!(filtered_first.ext_weights, full_first.ext_weights);
+        assert_eq!(
+            filtered_first.r_th_k_w.to_bits(),
+            full_first.r_th_k_w.to_bits()
+        );
+        assert!(filtered_first.cross_r_th_k_w.is_empty());
     }
 
     /// A massless window's floating interior surface node splits its source
