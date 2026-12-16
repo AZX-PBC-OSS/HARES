@@ -182,3 +182,48 @@ class TestResStockSitePressure:
         message = str(exc_info.value)
         assert "[-500, 9000] m" in message
         assert str(elevation_m).lower() in message.lower()
+
+    @pytest.mark.parametrize(
+        ("field", "value", "expected_field", "expected_bounds", "expected_value"),
+        [
+            ("latitude_deg", -200.0, "latitude", "[-90, 90] degrees", "-200"),
+            ("latitude_deg", float("nan"), "latitude", "[-90, 90] degrees", "nan"),
+            ("longitude_deg", 200.0, "longitude", "[-180, 180] degrees", "200"),
+            ("longitude_deg", float("nan"), "longitude", "[-180, 180] degrees", "nan"),
+            ("utc_offset_h", 20.0, "UTC offset", "[-14, 14] hours", "20"),
+            ("utc_offset_h", float("nan"), "UTC offset", "[-14, 14] hours", "nan"),
+        ],
+        ids=[
+            "latitude_below_min",
+            "latitude_nan",
+            "longitude_above_max",
+            "longitude_nan",
+            "utc_offset_above_max",
+            "utc_offset_nan",
+        ],
+    )
+    def test_invalid_site_coordinates_and_utc_offset_raise_value_error(
+        self,
+        field: str,
+        value: float,
+        expected_field: str,
+        expected_bounds: str,
+        expected_value: str,
+    ):
+        site = dict(RESSTOCK_DENVER_SITE, **{field: value})
+        with pytest.raises(ValueError, match=expected_field) as exc_info:
+            resample_weather(RESSTOCK_WEATHER, site, _resstock_config(900))
+        message = str(exc_info.value)
+        assert expected_bounds in message
+        assert expected_value in message.lower()
+
+    def test_malformed_epw_header_latitude_raises_value_error(self, tmp_path: Path):
+        epw_text = (FIXTURE / "weather.epw").read_text(encoding="utf-8")
+        first_line, rest = epw_text.split("\n", 1)
+        fields = first_line.split(",")
+        fields[6] = "-200.0"
+        bad_epw = tmp_path / "bad_lat.epw"
+        bad_epw.write_text(",".join(fields) + "\n" + rest, encoding="utf-8")
+
+        with pytest.raises(ValueError, match="location latitude"):
+            ParsedWeather.from_path(str(bad_epw))

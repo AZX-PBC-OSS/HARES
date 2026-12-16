@@ -359,19 +359,25 @@ def make_resstock_dwelling(
     """The ResStock corpus home over its CSV weather, resolved to the given
     site elevation (the config's site elevation override, Denver's by
     default). Constructed but uninitialized: the caller decides the
-    lifecycle it tests. The hares imports are inside the body like
-    ``make_dwelling``'s."""
-    from hares import Dwelling, SiteLocationOverride
+    lifecycle it tests. Copies ``config`` before setting the site override
+    so the caller's instance is not mutated. The hares imports are inside
+    the body like ``make_dwelling``'s."""
+    from hares import Dwelling, SimulationConfig, SiteLocationOverride
 
-    config.site_location = SiteLocationOverride(elevation_m=elevation_m)
-    dwelling = Dwelling.from_hpxml(
+    copied = SimulationConfig.from_toml(config.to_toml())
+    copied.site_location = SiteLocationOverride(
+        latitude_deg=copied.site_location.latitude_deg,
+        longitude_deg=copied.site_location.longitude_deg,
+        elevation_m=elevation_m,
+        utc_offset_h=copied.site_location.utc_offset_h,
+    )
+    return Dwelling.from_hpxml(
         RESSTOCK_HOME,
         RESSTOCK_SCHEDULE,
         RESSTOCK_WEATHER,
-        config=config,
+        config=copied,
         bldg_id=bldg_id,
     )
-    return dwelling
 
 
 class CustomEquipmentFailure(Exception):

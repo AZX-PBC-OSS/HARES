@@ -7,8 +7,10 @@
 //! 1. **HPXML** — the building model carries authoritative `Site/Latitude`,
 //!    `Site/Longitude`, `Site/Elevation`, and an optional
 //!    `Site/TimeZone/UTCOffset` (standard time).
-//! 2. **Weather file** — EPW/PSM3/TMY3 headers embed their own lat/lon/tz for
-//!    the recording *station*; ResStock CSV carries none.
+//! 2. **Weather file**: EPW/PSM3/TMY3 headers embed their own lat/lon/tz for
+//!    the recording *station*; ResStock CSV has no location header, though a
+//!    direct location-aware ResStock parse can still supply non-zero
+//!    caller-provided fields as a lowest-precedence fallback.
 //! 3. **Caller override** — an explicit lat/lon/elevation/UTC-offset passed in
 //!    by the API user (e.g. a Python `from_hpxml(..., latitude=...)` kwarg).
 //!
@@ -136,11 +138,31 @@ impl FieldSource {
     }
 }
 
-/// Physical coordinate bounds shared by caller-supplied and HPXML site inputs.
-pub(crate) const LATITUDE_MIN_DEG: f64 = -90.0;
-pub(crate) const LATITUDE_MAX_DEG: f64 = 90.0;
-pub(crate) const LONGITUDE_MIN_DEG: f64 = -180.0;
-pub(crate) const LONGITUDE_MAX_DEG: f64 = 180.0;
+/// Minimum physical site latitude in degrees (South Pole).
+pub const LATITUDE_MIN_DEG: f64 = -90.0;
+
+/// Maximum physical site latitude in degrees (North Pole).
+pub const LATITUDE_MAX_DEG: f64 = 90.0;
+
+/// Returns `true` when `latitude_deg` is finite and within the physical
+/// latitude range `[-90.0, 90.0]` degrees.
+#[must_use]
+pub fn is_valid_latitude_deg(latitude_deg: f64) -> bool {
+    latitude_deg.is_finite() && (LATITUDE_MIN_DEG..=LATITUDE_MAX_DEG).contains(&latitude_deg)
+}
+
+/// Minimum physical site longitude in degrees.
+pub const LONGITUDE_MIN_DEG: f64 = -180.0;
+
+/// Maximum physical site longitude in degrees.
+pub const LONGITUDE_MAX_DEG: f64 = 180.0;
+
+/// Returns `true` when `longitude_deg` is finite and within the physical
+/// longitude range `[-180.0, 180.0]` degrees.
+#[must_use]
+pub fn is_valid_longitude_deg(longitude_deg: f64) -> bool {
+    longitude_deg.is_finite() && (LONGITUDE_MIN_DEG..=LONGITUDE_MAX_DEG).contains(&longitude_deg)
+}
 
 /// Minimum physical standard-time UTC offset in hours (`UTC-14`).
 pub const UTC_OFFSET_MIN_H: f64 = -14.0;
@@ -278,34 +300,38 @@ impl SiteLocationOverride {
     /// latitude [-90, 90] degrees, longitude [-180, 180] degrees,
     /// elevation [-500, 9000] m, UTC offset [-14, 14] hours.
     pub fn validate(&self) -> Result<(), crate::config::ConfigError> {
-        for (value, (low, high), name, unit) in [
+        for (value, is_valid, (low, high), name, unit) in [
             (
                 self.latitude_deg,
+                is_valid_latitude_deg as fn(f64) -> bool,
                 (LATITUDE_MIN_DEG, LATITUDE_MAX_DEG),
                 "latitude",
                 "degrees",
             ),
             (
                 self.longitude_deg,
+                is_valid_longitude_deg as fn(f64) -> bool,
                 (LONGITUDE_MIN_DEG, LONGITUDE_MAX_DEG),
                 "longitude",
                 "degrees",
             ),
             (
                 self.elevation_m,
+                is_valid_elevation_m as fn(f64) -> bool,
                 (ELEVATION_MIN_M, ELEVATION_MAX_M),
                 "elevation_m",
                 "m",
             ),
             (
                 self.utc_offset_h,
+                is_valid_utc_offset_h as fn(f64) -> bool,
                 (UTC_OFFSET_MIN_H, UTC_OFFSET_MAX_H),
                 "utc_offset_h",
                 "hours",
             ),
         ] {
             if let Some(v) = value
-                && (!v.is_finite() || !(low..=high).contains(&v))
+                && !is_valid(v)
             {
                 return Err(crate::config::ConfigError::Validation(format!(
                     "{name} must be finite and within [{low}, {high}] {unit}, got {v}"

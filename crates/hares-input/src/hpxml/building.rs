@@ -958,22 +958,24 @@ fn extract_site(root: &XmlNode) -> Result<Site, HpxmlError> {
         .transpose()?;
     let longitude_fallback = find_descendant_f64(root, &LONGITUDE, ValueKind::Raw)?;
     let longitude_deg = longitude_primary.or(longitude_fallback);
-    for (value, path, low, high) in [
+    for (value, is_valid, path, low, high) in [
         (
             latitude_deg,
+            crate::site_location::is_valid_latitude_deg as fn(f64) -> bool,
             "Building/Site/Latitude",
             crate::site_location::LATITUDE_MIN_DEG,
             crate::site_location::LATITUDE_MAX_DEG,
         ),
         (
             longitude_deg,
+            crate::site_location::is_valid_longitude_deg as fn(f64) -> bool,
             "Building/Site/Longitude",
             crate::site_location::LONGITUDE_MIN_DEG,
             crate::site_location::LONGITUDE_MAX_DEG,
         ),
     ] {
         if let Some(coordinate) = value
-            && (!coordinate.is_finite() || !(low..=high).contains(&coordinate))
+            && !is_valid(coordinate)
         {
             return Err(HpxmlError::InvalidField {
                 path,

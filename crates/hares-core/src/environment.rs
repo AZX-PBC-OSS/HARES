@@ -295,10 +295,31 @@ impl StepWeatherEvaluator {
             weather_meta.has_embedded_location = true;
         }
 
-        // The resolved elevation is validated fail-closed before anything
-        // derives from it: it drives both the site's ISA barometric pressure
-        // and the Perez air mass, so an unphysical value must stop the run at
-        // construction rather than silently simulate at the wrong pressure.
+        // The resolved site location is validated fail-closed before anything
+        // derives from it: latitude and longitude drive solar geometry and
+        // hemisphere/mains rules, UTC offset drives solar time, and elevation
+        // drives ISA barometric pressure and Perez air mass.
+        if !hares_input::is_valid_latitude_deg(weather_meta.latitude) {
+            return Err(StepWeatherError::Manager(
+                EnvironmentManagerError::InvalidLatitude {
+                    latitude_deg: weather_meta.latitude,
+                },
+            ));
+        }
+        if !hares_input::is_valid_longitude_deg(weather_meta.longitude) {
+            return Err(StepWeatherError::Manager(
+                EnvironmentManagerError::InvalidLongitude {
+                    longitude_deg: weather_meta.longitude,
+                },
+            ));
+        }
+        if !hares_input::is_valid_utc_offset_h(weather_meta.timezone_offset_h) {
+            return Err(StepWeatherError::Manager(
+                EnvironmentManagerError::InvalidUtcOffset {
+                    utc_offset_h: weather_meta.timezone_offset_h,
+                },
+            ));
+        }
         if !hares_input::is_valid_elevation_m(weather_meta.elevation_m) {
             return Err(StepWeatherError::Manager(
                 EnvironmentManagerError::InvalidElevation {
@@ -861,6 +882,27 @@ pub enum EnvironmentManagerError {
     EmptySchedule,
     #[error("invalid IANA timezone: {0}")]
     InvalidTimezone(String),
+    #[error(
+        "resolved site latitude {latitude_deg} degrees is not finite or is outside the physical \
+         range [{}, {}] degrees: the site's solar geometry and hemisphere cannot be evaluated",
+        hares_input::LATITUDE_MIN_DEG,
+        hares_input::LATITUDE_MAX_DEG
+    )]
+    InvalidLatitude { latitude_deg: f64 },
+    #[error(
+        "resolved site longitude {longitude_deg} degrees is not finite or is outside the physical \
+         range [{}, {}] degrees: the site's solar geometry cannot be evaluated",
+        hares_input::LONGITUDE_MIN_DEG,
+        hares_input::LONGITUDE_MAX_DEG
+    )]
+    InvalidLongitude { longitude_deg: f64 },
+    #[error(
+        "resolved site UTC offset {utc_offset_h} hours is not finite or is outside the physical \
+         range [{}, {}] hours: the site's solar time cannot be evaluated",
+        hares_input::UTC_OFFSET_MIN_H,
+        hares_input::UTC_OFFSET_MAX_H
+    )]
+    InvalidUtcOffset { utc_offset_h: f64 },
     #[error(
         "resolved site elevation {elevation_m} m is not finite or is outside the physical \
          range [{}, {}] m: the site's barometric pressure and solar air mass cannot be \
@@ -3711,6 +3753,117 @@ mod tests {
         assert!(matches!(
             error,
             StepWeatherError::Manager(EnvironmentManagerError::InvalidElevation { .. })
+        ));
+    }
+
+    /// The evaluator rejects non-finite or out-of-range latitude, longitude,
+    /// and UTC offset fail-closed for both site-resolved and series-metadata
+    /// paths, while accepting physical boundary values.
+    #[test]
+    fn evaluator_rejects_unphysical_resolved_coordinates_and_utc_offset() {
+        let series = Arc::new(weather_series());
+        let base_site = test_site(1609.344);
+
+        for latitude_deg in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -200.0, 95.0] {
+            let site = SiteLocation {
+                latitude_deg,
+                ..base_site
+            };
+            let error = evaluator_over_result(&series, Some(&site), 3600, 24)
+                .expect_err("an unphysical latitude must fail closed");
+            assert!(
+                matches!(
+                    error,
+                    StepWeatherError::Manager(EnvironmentManagerError::InvalidLatitude { .. })
+                ),
+                "expected InvalidLatitude for {latitude_deg}, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains(&latitude_deg.to_string()),
+                "the error must name latitude {latitude_deg}, got: {error}"
+            );
+        }
+
+        for longitude_deg in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -200.0, 200.0] {
+            let site = SiteLocation {
+                longitude_deg,
+                ..base_site
+            };
+            let error = evaluator_over_result(&series, Some(&site), 3600, 24)
+                .expect_err("an unphysical longitude must fail closed");
+            assert!(
+                matches!(
+                    error,
+                    StepWeatherError::Manager(EnvironmentManagerError::InvalidLongitude { .. })
+                ),
+                "expected InvalidLongitude for {longitude_deg}, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains(&longitude_deg.to_string()),
+                "the error must name longitude {longitude_deg}, got: {error}"
+            );
+        }
+
+        for utc_offset_h in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -15.0, 20.0] {
+            let site = SiteLocation {
+                utc_offset_h,
+                ..base_site
+            };
+            let error = evaluator_over_result(&series, Some(&site), 3600, 24)
+                .expect_err("an unphysical UTC offset must fail closed");
+            assert!(
+                matches!(
+                    error,
+                    StepWeatherError::Manager(EnvironmentManagerError::InvalidUtcOffset { .. })
+                ),
+                "expected InvalidUtcOffset for {utc_offset_h}, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains(&utc_offset_h.to_string()),
+                "the error must name UTC offset {utc_offset_h}, got: {error}"
+            );
+        }
+
+        // Physical boundaries succeed.
+        for (latitude_deg, longitude_deg, utc_offset_h) in
+            [(-90.0, -180.0, -14.0), (90.0, 180.0, 14.0)]
+        {
+            let site = SiteLocation {
+                latitude_deg,
+                longitude_deg,
+                utc_offset_h,
+                ..base_site
+            };
+            evaluator_over(&series, Some(&site), 3600, 24);
+        }
+
+        // Without separate site resolution, the series' own metadata faces the
+        // same fail-closed validation.
+        let mut bad_lat = weather_series();
+        bad_lat.meta.latitude = -200.0;
+        let error = evaluator_over_result(&Arc::new(bad_lat), None, 3600, 24)
+            .expect_err("an unphysical series latitude must fail closed");
+        assert!(matches!(
+            error,
+            StepWeatherError::Manager(EnvironmentManagerError::InvalidLatitude { .. })
+        ));
+
+        let mut bad_lon = weather_series();
+        bad_lon.meta.longitude = 200.0;
+        let error = evaluator_over_result(&Arc::new(bad_lon), None, 3600, 24)
+            .expect_err("an unphysical series longitude must fail closed");
+        assert!(matches!(
+            error,
+            StepWeatherError::Manager(EnvironmentManagerError::InvalidLongitude { .. })
+        ));
+
+        let mut bad_tz = weather_series();
+        bad_tz.meta.timezone_offset_h = 20.0;
+        let error = evaluator_over_result(&Arc::new(bad_tz), None, 3600, 24)
+            .expect_err("an unphysical series UTC offset must fail closed");
+        assert!(matches!(
+            error,
+            StepWeatherError::Manager(EnvironmentManagerError::InvalidUtcOffset { .. })
         ));
     }
 

@@ -316,3 +316,85 @@ fn resample_weather_rejects_unphysical_site_elevation() {
         );
     }
 }
+
+/// Non-finite or out-of-range latitude, longitude, and UTC offset fail the
+/// resample closed, naming the offending field and value.
+#[test]
+fn resample_weather_rejects_unphysical_site_coordinates_and_utc_offset() {
+    let (hpxml, _schedule, weather) = resstock_fixture();
+    let config = resstock_config(3600);
+    let base = resolved_site_for(
+        &hpxml,
+        &weather,
+        &hares_input::SiteLocationOverride::default(),
+    );
+
+    let cases: [(&str, hares_input::SiteLocation, f64); 6] = [
+        (
+            "latitude",
+            hares_input::SiteLocation {
+                latitude_deg: -200.0,
+                ..base
+            },
+            -200.0,
+        ),
+        (
+            "latitude",
+            hares_input::SiteLocation {
+                latitude_deg: f64::NAN,
+                ..base
+            },
+            f64::NAN,
+        ),
+        (
+            "longitude",
+            hares_input::SiteLocation {
+                longitude_deg: 200.0,
+                ..base
+            },
+            200.0,
+        ),
+        (
+            "longitude",
+            hares_input::SiteLocation {
+                longitude_deg: f64::NAN,
+                ..base
+            },
+            f64::NAN,
+        ),
+        (
+            "UTC offset",
+            hares_input::SiteLocation {
+                utc_offset_h: 20.0,
+                ..base
+            },
+            20.0,
+        ),
+        (
+            "UTC offset",
+            hares_input::SiteLocation {
+                utc_offset_h: f64::NAN,
+                ..base
+            },
+            f64::NAN,
+        ),
+    ];
+
+    for (field, site, bad_value) in cases {
+        let error = resample_weather(
+            &hares_input::WeatherInput::Path(weather.clone()),
+            &site,
+            &config,
+        )
+        .expect_err("an unphysical site field must fail the resample");
+        let message = error.to_string();
+        assert!(
+            message.contains(field),
+            "the error must name {field}, got: {message}"
+        );
+        assert!(
+            message.contains(&bad_value.to_string()),
+            "the error must include {bad_value}, got: {message}"
+        );
+    }
+}

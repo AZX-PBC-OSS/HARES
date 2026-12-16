@@ -481,29 +481,45 @@ pub fn parse_weather_with_location(
     Ok(result)
 }
 
+/// The one fail-closed latitude check every weather parser and the location
+/// override share: finite and within the physical latitude range, with the
+/// error naming the field and its bounds.
+pub(crate) fn validate_latitude_deg(
+    latitude_deg: f64,
+    field_name: &str,
+) -> Result<(), WeatherError> {
+    if !crate::site_location::is_valid_latitude_deg(latitude_deg) {
+        return Err(WeatherError::Validation(format!(
+            "{field_name} must be finite and within [{}, {}] degrees, got {latitude_deg}",
+            crate::site_location::LATITUDE_MIN_DEG,
+            crate::site_location::LATITUDE_MAX_DEG,
+        )));
+    }
+    Ok(())
+}
+
+/// The one fail-closed longitude check every weather parser and the location
+/// override share: finite and within the physical longitude range, with the
+/// error naming the field and its bounds.
+pub(crate) fn validate_longitude_deg(
+    longitude_deg: f64,
+    field_name: &str,
+) -> Result<(), WeatherError> {
+    if !crate::site_location::is_valid_longitude_deg(longitude_deg) {
+        return Err(WeatherError::Validation(format!(
+            "{field_name} must be finite and within [{}, {}] degrees, got {longitude_deg}",
+            crate::site_location::LONGITUDE_MIN_DEG,
+            crate::site_location::LONGITUDE_MAX_DEG,
+        )));
+    }
+    Ok(())
+}
+
 /// The fail-closed coordinate check shared by entry points that consume
 /// caller-supplied latitude and longitude as site metadata.
 pub(crate) fn validate_coordinates(latitude: f64, longitude: f64) -> Result<(), WeatherError> {
-    for (value, low, high, field_name) in [
-        (
-            latitude,
-            crate::site_location::LATITUDE_MIN_DEG,
-            crate::site_location::LATITUDE_MAX_DEG,
-            "latitude",
-        ),
-        (
-            longitude,
-            crate::site_location::LONGITUDE_MIN_DEG,
-            crate::site_location::LONGITUDE_MAX_DEG,
-            "longitude",
-        ),
-    ] {
-        if !value.is_finite() || !(low..=high).contains(&value) {
-            return Err(WeatherError::Validation(format!(
-                "{field_name} must be finite and within [{low}, {high}] degrees, got {value}"
-            )));
-        }
-    }
+    validate_latitude_deg(latitude, "latitude")?;
+    validate_longitude_deg(longitude, "longitude")?;
     Ok(())
 }
 
