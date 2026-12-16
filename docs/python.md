@@ -1181,7 +1181,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
-- 2026-12-15: ground-coupled envelope physics. A below-grade
+- 2026-12-16: ground-coupled envelope physics. A below-grade
   `<FoundationWall>` resolves through a typed SI construction and the ISO
   13370:2017 steady-state and whole-basement periodic wall model (with the
   ground-coupled wall split into a below-grade boundary plus an outdoor
@@ -1197,27 +1197,27 @@ Maturin builds against the Python in the active virtualenv. Verify with
   ground-coupled winter heating draw falls and the summer cooling draw rises
   toward the physical value.
 
-  Nine of the eleven default manifests re-capture against `2e47c18f3`:
+  Nine of the eleven default manifests re-capture against `55c902333`:
   `consumer_shape_900s`, `der_pv_battery_900s`,
   `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
   `fleet_mixed_offset`, `full_year_hourly`, `leap_year_february_900s`,
   `month_boundary_billing_3600s`, and `weather_wrap_900s`; the DST
   `full_year_900s_dst` re-captures under `-F dst`. Measured base-to-head
-  envelope-load movements (`2e47c18f3` to head): `full_year_hourly` heating
+  envelope-load movements (`55c902333` to head): `full_year_hourly` heating
   `8001.56` to `7955.35 kWh`, cooling `549.62` to `566.28 kWh`, and
   `opaque_conduction_kwh` `-4222.79` to `-3113.38 kWh`;
   `consumer_shape_900s` heating `1470.77` to `1431.60 kWh`, cooling
   `4469.10` to `4506.13 kWh`, and `opaque_conduction_kwh` `-3474.01` to
-  `-3565.96 kWh`; `full_year_900s_dst` heating `10047.12` to `9985.40 kWh`,
-  cooling `372.56` to `391.65 kWh`, and `opaque_conduction_kwh` `-4569.21`
-  to `-3524.48 kWh`; `economizer_shoulder_season` heating `222.31` to
+  `-3565.96 kWh`; `full_year_900s_dst` heating `10034.29` to `9984.69 kWh`,
+  cooling `363.45` to `384.70 kWh`, and `opaque_conduction_kwh` `-4575.64`
+  to `-3525.55 kWh`; `economizer_shoulder_season` heating `222.31` to
   `219.53 kWh`, cooling `19.63` to `19.55 kWh`, and `opaque_conduction_kwh`
   `-98.78` to `-80.14 kWh`; `month_boundary_billing_3600s` heating `652.02`
   to `648.93 kWh` and `opaque_conduction_kwh` `-274.36` to `-235.12 kWh`;
-  `weather_wrap_900s` heating `284.99` to `283.69 kWh` and
-  `opaque_conduction_kwh` `-110.74` to `-102.37 kWh`;
-  `leap_year_february_900s` heating `192.38` to `191.76 kWh` and
-  `opaque_conduction_kwh` `-88.54` to `-71.84 kWh`; `der_pv_battery_900s`
+  `weather_wrap_900s` heating `283.60` to `282.72 kWh` and
+  `opaque_conduction_kwh` `-108.83` to `-101.15 kWh`;
+  `leap_year_february_900s` heating `192.60` to `191.97 kWh` and
+  `opaque_conduction_kwh` `-88.31` to `-71.66 kWh`; `der_pv_battery_900s`
   now delivers `2.39 kWh` of cooling where the base delivered `0.00 kWh`
   (moving cooling COP and seasonal EER from null to `2.5315` and `8.6380`,
   and `opaque_conduction_kwh` from `-66.83` to `-41.66 kWh`);

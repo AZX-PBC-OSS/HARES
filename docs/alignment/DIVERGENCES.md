@@ -2540,18 +2540,18 @@ the references' differing scopes.
   Kiva rest on, and the pre-change path's dropped above-grade strip,
   unguarded non-ground scaling, and detached apertures were HARES defects.
 - **Measured impact:** nine of the eleven default golden manifests
-  re-capture against `2e47c18f3` and the DST `full_year_900s_dst`
+  re-capture against `55c902333` and the DST `full_year_900s_dst`
   re-captures. The ground-coupled walls exchange less heat, so the winter
   heating draw falls and the summer cooling draw rises toward the physical
   value: `full_year_hourly` heating `8001.56` to `7955.35 kWh` and cooling
   `549.62` to `566.28 kWh` (`opaque_conduction_kwh` `-4222.79` to
   `-3113.38 kWh`); `consumer_shape_900s` heating `1470.77` to
   `1431.60 kWh` and cooling `4469.10` to `4506.13 kWh`;
-  `full_year_900s_dst` heating `10047.12` to `9985.40 kWh` and cooling
-  `372.56` to `391.65 kWh`; `economizer_shoulder_season` heating `222.31`
+  `full_year_900s_dst` heating `10034.29` to `9984.69 kWh` and cooling
+  `363.45` to `384.70 kWh`; `economizer_shoulder_season` heating `222.31`
   to `219.53 kWh`; `month_boundary_billing_3600s` heating `652.02` to
-  `648.93 kWh`; `weather_wrap_900s` heating `284.99` to `283.69 kWh`; and
-  `leap_year_february_900s` heating `192.38` to `191.76 kWh`. The short
+  `648.93 kWh`; `weather_wrap_900s` heating `283.60` to `282.72 kWh`; and
+  `leap_year_february_900s` heating `192.60` to `191.97 kWh`. The short
   `der_pv_battery_900s` window now delivers `2.39 kWh` of cooling where
   the base delivered `0.00 kWh` (its cooling COP and seasonal EER move
   from null to `2.5315` and `8.6380`), `der_pv_battery_ev_900s` heating
