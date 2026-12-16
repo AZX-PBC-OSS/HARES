@@ -4014,6 +4014,7 @@ mod tests {
             latent_effectiveness: Some(0.65),
             bypass_temp_min_c: None,
             bypass_temp_max_c: None,
+            bypass_indoor_min_temp_c: None,
             defrost_temp_c: None,
             defrost_initial_time_fraction: None,
             defrost_time_increase_rate_per_k: None,

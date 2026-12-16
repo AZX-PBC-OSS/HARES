@@ -2653,6 +2653,84 @@ pub(super) mod tests {
         assert!((cfg.capacity_w - 12_000.0).abs() < 1e-12);
     }
 
+    /// A three-null bypass override disables a lower layer's configured
+    /// bypass: the flat fields deserialize back to `None`, so the unit
+    /// initializes with the bypass off rather than inheriting the band.
+    #[test]
+    fn three_null_bypass_override_disables_a_lower_layer_config() {
+        let typed_cfg = hares_equipment::VentilationConfig {
+            equipment_id: None,
+            zone_id: None,
+            flow_rate_m3_s: 0.035,
+            fan_power_w: Some(50.0),
+            supply_fan_power_w: None,
+            exhaust_fan_power_w: None,
+            sensible_effectiveness: Some(0.70),
+            latent_effectiveness: Some(0.0),
+            bypass_temp_min_c: Some(18.0),
+            bypass_temp_max_c: Some(24.0),
+            bypass_indoor_min_temp_c: Some(20.0),
+            defrost_temp_c: None,
+            defrost_initial_time_fraction: None,
+            defrost_time_increase_rate_per_k: None,
+            ventilation_type: Some("hrv".to_string()),
+            balanced: None,
+            hours_in_operation: None,
+        };
+        let parameters = serde_json::to_value(&typed_cfg)
+            .expect("serializable HRV config")
+            .as_object()
+            .cloned()
+            .expect("HRV config object");
+        let spec = hares_input::EquipmentSpec {
+            instance_name: None,
+            name: "HRV".to_string(),
+            fuel_type: FuelType::Electric,
+            parameters,
+            zip_params: None,
+            typed_overrides: serde_json::Map::new(),
+            typed_config: Some(
+                hares_equipment::EquipmentConfig::from_typed(
+                    "HRV".to_string(),
+                    "HRV".to_string(),
+                    typed_cfg,
+                )
+                .expect("typed HRV config"),
+            ),
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+            electrical_bus_id: None,
+        };
+
+        // The lower layer's bypass survives a merge that does not touch it.
+        let kept = merged_equipment_config(&spec, &json!({})).expect("no override");
+        let kept_cfg = kept
+            .require_typed::<hares_equipment::VentilationConfig>("HRV")
+            .expect("typed HRV config");
+        assert_eq!(kept_cfg.bypass_temp_min_c, Some(18.0));
+        assert_eq!(kept_cfg.bypass_indoor_min_temp_c, Some(20.0));
+
+        // A three-null override disables the whole triple.
+        let disabled = merged_equipment_config(
+            &spec,
+            &json!({"HRV": {
+                "bypass_temp_min_c": null,
+                "bypass_temp_max_c": null,
+                "bypass_indoor_min_temp_c": null
+            }}),
+        )
+        .expect("the null override merges");
+        let disabled_cfg = disabled
+            .require_typed::<hares_equipment::VentilationConfig>("HRV")
+            .expect("typed HRV config");
+        assert_eq!(disabled_cfg.bypass_temp_min_c, None);
+        assert_eq!(disabled_cfg.bypass_temp_max_c, None);
+        assert_eq!(disabled_cfg.bypass_indoor_min_temp_c, None);
+    }
+
     /// The reserved `electrical_bus_id` override reaches the config sidecar
     /// on the raw and typed paths alike, the spec's own field is the
     /// fallback, the override wins over the field, and a malformed value

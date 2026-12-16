@@ -556,58 +556,78 @@ fn resume_home_dir() -> PathBuf {
 }
 
 fn resumable_dwelling_config(case: &ResumeCase) -> DwellingConfig {
+    resume_dwelling_config(
+        case.hpxml_path.clone(),
+        repo_root()
+            .join("tests/fixtures/resstock/2025.1/weather")
+            .join(case.weather_file),
+        case.utc_offset_west_h,
+        case.month,
+        case.day,
+        None,
+    )
+}
+
+/// The resume config every case builds on: the given inputs and override
+/// layer under the shared 96-step, 15-minute, memory-report settings.
+fn resume_dwelling_config(
+    hpxml_path: PathBuf,
+    weather_path: PathBuf,
+    utc_offset_west_h: i32,
+    month: u32,
+    day: u32,
+    overrides: Option<serde_json::Value>,
+) -> DwellingConfig {
     let root = repo_root();
+    let settings = DwellingSettings::new(
+        SimulationConfig {
+            metrics_min_hvac_runtime_fraction:
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+            daylight_saving: hares_input::DaylightSavingMode::default(),
+            grid: Default::default(),
+            max_memory_rows: None,
+            scenario_seed: None,
+            schedule_diversity: Default::default(),
+            start_time: FixedOffset::west_opt(utc_offset_west_h * 3600)
+                .expect("valid offset")
+                .with_ymd_and_hms(2018, month, day, 0, 0, 0)
+                .single()
+                .expect("valid start time"),
+            duration: Duration::minutes(15 * RESUME_TOTAL_STEPS as i64),
+            time_res: Duration::minutes(15),
+            reports: vec![hares_input::ReportSpec {
+                name: "frame".to_string(),
+                selection: hares_input::Selection::Verbosity(8),
+                frequency: hares_input::Frequency::default(),
+                destination: hares_input::Destination::Memory,
+            }],
+            diagnostics: false,
+            metrics: false,
+            output_chunk_size: 1024,
+            setpoint_deadband_c: None,
+            master_seed: 0,
+            civil_timezone: None,
+            site_location: hares_input::SiteLocationOverride::default(),
+            max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+            health_policy: hares_input::HealthPolicy::default(),
+            first_hour_interpolation: Default::default(),
+            weather_year: hares_input::WeatherYear::default(),
+            warmup: hares_input::Warmup::Disabled,
+            strict_envelope_lut: false,
+        },
+        overrides,
+        176_227,
+        None,
+    );
     DwellingConfig {
-        hpxml: InputSource::Path(case.hpxml_path.clone()),
+        hpxml: InputSource::Path(hpxml_path),
         schedule: Some(InputSource::Path(
             resume_home_dir().join("in.schedules.csv"),
         )),
-        weather: WeatherInput::Path(
-            root.join("tests/fixtures/resstock/2025.1/weather")
-                .join(case.weather_file),
-        ),
+        weather: WeatherInput::Path(weather_path),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
-        settings: DwellingSettings::new(
-            SimulationConfig {
-                metrics_min_hvac_runtime_fraction:
-                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-                daylight_saving: hares_input::DaylightSavingMode::default(),
-                grid: Default::default(),
-                max_memory_rows: None,
-                scenario_seed: None,
-                schedule_diversity: Default::default(),
-                start_time: FixedOffset::west_opt(case.utc_offset_west_h * 3600)
-                    .expect("valid offset")
-                    .with_ymd_and_hms(2018, case.month, case.day, 0, 0, 0)
-                    .single()
-                    .expect("valid start time"),
-                duration: Duration::minutes(15 * RESUME_TOTAL_STEPS as i64),
-                time_res: Duration::minutes(15),
-                reports: vec![hares_input::ReportSpec {
-                    name: "frame".to_string(),
-                    selection: hares_input::Selection::Verbosity(8),
-                    frequency: hares_input::Frequency::default(),
-                    destination: hares_input::Destination::Memory,
-                }],
-                diagnostics: false,
-                metrics: false,
-                output_chunk_size: 1024,
-                setpoint_deadband_c: None,
-                master_seed: 0,
-                civil_timezone: None,
-                site_location: hares_input::SiteLocationOverride::default(),
-                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-                health_policy: hares_input::HealthPolicy::default(),
-                first_hour_interpolation: Default::default(),
-                weather_year: hares_input::WeatherYear::default(),
-                warmup: hares_input::Warmup::Disabled,
-                strict_envelope_lut: false,
-            },
-            None,
-            176_227,
-            None,
-        ),
+        settings,
     }
 }
 
@@ -1045,6 +1065,144 @@ fn resumed_hrv_run_equals_continuous_run() {
              rated {HRV_SENSIBLE_RECOVERY})"
         );
     });
+}
+
+/// The bypass band the resume test configures on the fan through the
+/// dwelling-level override layer: 12..26 C outdoor air, a 5 C indoor
+/// comfort floor no zone state can cross.
+fn bypass_band_overrides() -> serde_json::Value {
+    serde_json::json!({
+        "Ventilation Fan": {
+            "bypass_temp_min_c": 12.0,
+            "bypass_temp_max_c": 26.0,
+            "bypass_indoor_min_temp_c": 5.0,
+        }
+    })
+}
+
+/// A shoulder-season weather year whose dry bulb steps between 19 C (inside
+/// the bypass band, cooler than the zone the daytime heating setpoint
+/// holds) and 10 C (below the band's floor), so a configured bypass
+/// actuates and releases across the run. Everything else (wind, humidity,
+/// sun) stays inert so the damper's state is the weather step's alone.
+fn write_bypass_band_weather(dir: &Path) -> PathBuf {
+    let header = "date_time,Dry Bulb Temperature [\u{b0}C],Relative Humidity [%],\
+Wind Speed [m/s],Wind Direction [Deg],Global Horizontal Radiation [W/m2],\
+Direct Normal Radiation [W/m2],Diffuse Horizontal Radiation [W/m2]";
+    let mut rows = vec![header.to_string()];
+    let start = chrono::NaiveDate::from_ymd_opt(2018, 1, 1).expect("valid date");
+    for day_index in 0..365 {
+        let date = start + chrono::Duration::days(day_index);
+        for hour in 0..24 {
+            // ResStock rows are end-of-interval stamped, so the 09:00 row is
+            // the first whose air warms the 08:00 to 09:00 step.
+            let dry_bulb = if (9..=18).contains(&hour) { 19.0 } else { 10.0 };
+            rows.push(format!(
+                "{} {hour:02}:00:00,{dry_bulb},50,2.0,180.0,0.0,0.0,0.0",
+                date.format("%Y-%m-%d"),
+            ));
+        }
+    }
+    let path = dir.join("bypass_band_weather.csv");
+    fs::write(&path, rows.join("\n")).expect("write weather");
+    path
+}
+
+/// The ventilation fan's last published bypass state.
+fn fan_bypass_state(dwelling: &Dwelling) -> f64 {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Ventilation Fan")
+        .expect("the HRV variant's fan joins the roster")
+        .telemetry()
+        .get(hares_types::telemetry_keys::BYPASS_ACTIVE)
+        .expect("the fan publishes its bypass state every step")
+}
+
+/// A shoulder-season HRV dwelling with a configured bypass, running across
+/// active bypass transitions, resumes bitwise: a checkpoint taken mid-bypass
+/// and resumed in a freshly built dwelling produces the continuous run's
+/// frames and zone state exactly. The checkpoint lands while the damper is
+/// open, so the bypass-zeroed recovery effectiveness the solver holds is
+/// state the checkpoint must carry, not the rated value a fresh build
+/// starts from.
+#[test]
+fn a_bypass_configured_hrv_resumes_bitwise_across_active_transitions() {
+    let output_dir = tempfile::tempdir().expect("temp dir");
+    let hpxml_path = write_hrv_variant(output_dir.path());
+    let weather_path = write_bypass_band_weather(output_dir.path());
+    let config = || {
+        resume_dwelling_config(
+            hpxml_path.clone(),
+            weather_path.clone(),
+            5,
+            1,
+            2,
+            Some(bypass_band_overrides()),
+        )
+    };
+    // The checkpoint step 40 (10:00 local) sits inside the 19 C band's
+    // morning window: one damper opening behind it and one release ahead.
+    let checkpoint_step = 40;
+
+    let mut continuous = Dwelling::from_config(config()).expect("build continuous dwelling");
+    let mut bypass_by_step = Vec::new();
+    for _ in 0..continuous.clock.total_steps() {
+        continuous.step().expect("continuous run");
+        bypass_by_step.push(fan_bypass_state(&continuous));
+    }
+    continuous.finish().expect("continuous run finishes");
+    let continuous_frame = recorded_frame(&continuous);
+
+    // The scenario is non-vacuous: the damper opens before the checkpoint
+    // and releases after it, and each side contains both damper states, so
+    // the resume parity below covers active bypass transitions.
+    for (label, steps) in [
+        ("pre-checkpoint", &bypass_by_step[..checkpoint_step]),
+        ("post-checkpoint", &bypass_by_step[checkpoint_step..]),
+    ] {
+        assert!(
+            steps.contains(&1.0) && steps.contains(&0.0),
+            "the {label} steps must cross a bypass transition, got {steps:?}"
+        );
+    }
+
+    let mut interrupted = Dwelling::from_config(config()).expect("build interrupted dwelling");
+    for _ in 0..checkpoint_step {
+        interrupted.step().expect("step before checkpoint");
+    }
+    let checkpoint = interrupted.save_checkpoint().expect("save checkpoint");
+    assert_eq!(
+        fan_bypass_state(&interrupted),
+        1.0,
+        "the checkpoint must land mid-bypass"
+    );
+    assert_eq!(
+        interrupted
+            .thermal_solver()
+            .config()
+            .ventilation
+            .sensible_recovery_efficiency,
+        0.0,
+        "the checkpoint's solver must hold the bypass-zeroed recovery"
+    );
+
+    let mut resumed = Dwelling::from_config(config()).expect("build resumed dwelling");
+    resumed
+        .load_checkpoint(checkpoint)
+        .expect("load checkpoint");
+    resumed.simulate().expect("resumed run");
+
+    // The checkpoint carries the memory rows, so the resumed run's frame is
+    // the continuous run's whole frame: the bitwise comparison runs over all
+    // of them.
+    assert_frames_bitwise_equal(&continuous_frame, &recorded_frame(&resumed));
+    assert_zones_bitwise_equal(
+        &resumed.latest_env().zones,
+        &continuous.latest_env().zones,
+        "resumed zone state",
+    );
 }
 
 const HRV_SENSIBLE_RECOVERY: f64 = 0.72;

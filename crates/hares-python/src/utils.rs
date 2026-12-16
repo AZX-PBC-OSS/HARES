@@ -186,7 +186,10 @@ pub(crate) fn python_to_json_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
             let key_str: String = key
                 .extract()
                 .map_err(|_| PyValueError::new_err("dict keys must be strings"))?;
-            map.insert(key_str, python_to_json_value(&value)?);
+            let json_value = python_to_json_value(&value).map_err(|error| {
+                PyValueError::new_err(format!("invalid value for '{key_str}': {error}"))
+            })?;
+            map.insert(key_str, json_value);
         }
         return Ok(Value::Object(map));
     }

@@ -17,6 +17,7 @@ use hares_physics::air_properties::dry_air_density_kg_m3;
 use hares_physics::constants::{
     CP_DRY_AIR_J_KG_K, LATENT_HEAT_VAPORISATION_0C_J_KG, SEA_LEVEL_PRESSURE_PA,
 };
+use hares_physics::psychrometrics::moist_air_enthalpy;
 use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::{
     BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
@@ -64,8 +65,18 @@ pub struct VentilationConfig {
     pub exhaust_fan_power_w: Option<f64>,
     pub sensible_effectiveness: Option<f64>,
     pub latent_effectiveness: Option<f64>,
+    /// Opt-in economizer bypass, all three fields together or none.
+    ///
+    /// The bypass is disabled unless `bypass_temp_min_c`,
+    /// `bypass_temp_max_c` and `bypass_indoor_min_temp_c` are all supplied:
+    /// the outdoor band alone cannot protect a heating load or a cool zone,
+    /// so an incomplete triple fails closed rather than actuating a damper.
     pub bypass_temp_min_c: Option<f64>,
     pub bypass_temp_max_c: Option<f64>,
+    /// Indoor comfort floor [°C] the bypass requires the zone to exceed:
+    /// below it the recovery core stays in circuit (no free cooling while
+    /// the zone already wants heat).
+    pub bypass_indoor_min_temp_c: Option<f64>,
     pub defrost_temp_c: Option<f64>,
     /// Initial defrost time fraction at exactly the threshold temperature [—].
     ///
@@ -127,6 +138,14 @@ impl EquipmentTypedConfig for VentilationConfig {
 impl VentilationConfig {
     /// Validate fields for physical plausibility.
     pub fn validate(&self) -> crate::Result<()> {
+        self.validate_non_bypass_fields()?;
+        let ventilation_type = parse_ventilation_type(self.ventilation_type.as_deref())?;
+        self.resolve_bypass_for(ventilation_type, None)?;
+        Ok(())
+    }
+
+    /// Validate every field other than the opt-in bypass triple.
+    fn validate_non_bypass_fields(&self) -> crate::Result<()> {
         if !self.flow_rate_m3_s.is_finite() || self.flow_rate_m3_s < 0.0 {
             return Err(HaresError::Equipment(
                 "ventilation flow_rate_m3_s must be finite and >= 0".to_string(),
@@ -194,6 +213,85 @@ impl VentilationConfig {
         }
         Ok(())
     }
+
+    /// The three opt-in bypass fields, in declaration order, each with the
+    /// name its error messages use.
+    fn bypass_fields(&self) -> [(&'static str, Option<f64>); 3] {
+        [
+            ("bypass_temp_min_c", self.bypass_temp_min_c),
+            ("bypass_temp_max_c", self.bypass_temp_max_c),
+            ("bypass_indoor_min_temp_c", self.bypass_indoor_min_temp_c),
+        ]
+    }
+
+    /// Validate and resolve the opt-in economizer bypass for
+    /// `ventilation_type`, returning `None` when all three fields are absent.
+    ///
+    /// Fails closed on a coreless type (`ExhaustFan` or `Balanced`, prefixing
+    /// `unit_name` when called from init), on an incomplete triple naming
+    /// every missing field, on any non-finite field naming the field and
+    /// value, and on an inverted outdoor range
+    /// (`bypass_temp_min_c > bypass_temp_max_c`, allowing `min == max` as the
+    /// legal single-point band).
+    fn resolve_bypass_for(
+        &self,
+        ventilation_type: VentilationType,
+        unit_name: Option<&str>,
+    ) -> crate::Result<Option<BypassControl>> {
+        let fields = self.bypass_fields();
+        let present = fields.iter().filter(|(_, value)| value.is_some()).count();
+        if present == 0 {
+            return Ok(None);
+        }
+        match ventilation_type {
+            VentilationType::ExhaustFan | VentilationType::Balanced => {
+                let prefix = match unit_name {
+                    Some(name) => format!("{name}: "),
+                    None => String::new(),
+                };
+                return Err(HaresError::Equipment(format!(
+                    "{prefix}{} ventilation has no heat-recovery core to bypass; \
+                     remove bypass_temp_min_c, bypass_temp_max_c and bypass_indoor_min_temp_c",
+                    ventilation_type.equipment_type_name()
+                )));
+            }
+            VentilationType::Hrv | VentilationType::Erv => {}
+        }
+        if present < fields.len() {
+            let all: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
+            let missing: Vec<&str> = fields
+                .iter()
+                .filter(|(_, value)| value.is_none())
+                .map(|(name, _)| *name)
+                .collect();
+            return Err(HaresError::Equipment(format!(
+                "the economizer bypass requires all three fields ({}); missing {}",
+                all.join(", "),
+                missing.join(", ")
+            )));
+        }
+        for (name, value) in fields {
+            let value = value.expect("all three fields are present");
+            if !value.is_finite() {
+                return Err(HaresError::Equipment(format!(
+                    "ventilation {name} must be finite, got {value}"
+                )));
+            }
+        }
+        let min = self.bypass_temp_min_c.expect("present");
+        let max = self.bypass_temp_max_c.expect("present");
+        // Both bounds are finite here, so a direct `>` is the exact negation.
+        if min > max {
+            return Err(HaresError::Equipment(format!(
+                "ventilation bypass_temp_min_c ({min}) must be <= bypass_temp_max_c ({max})"
+            )));
+        }
+        Ok(Some(BypassControl {
+            min_outdoor_temp_c: min,
+            max_outdoor_temp_c: max,
+            min_indoor_temp_c: self.bypass_indoor_min_temp_c.expect("present"),
+        }))
+    }
 }
 
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -230,22 +328,6 @@ const DEFAULT_SENSIBLE_EFFECTIVENESS: f64 = 0.70;
 /// set a positive value, typically 0.45–0.65 per the same ASHRAE
 /// HoF 2021 Ch.25 Table 3 range for ERV latent effectiveness.
 const DEFAULT_LATENT_EFFECTIVENESS: f64 = 0.0;
-
-/// Default bypass temperature minimum [°C].
-///
-/// ASHRAE 55-2017 §5.3 Fig.5.3.1: winter comfort zone lower
-/// bound (operative temperature ~20 °C at 1.0 clo, ~18 °C at the lower
-/// 80%-acceptability limit). When outdoor temperature exceeds this
-/// threshold and is within the comfort range, bypassing the HX core
-/// provides free cooling without over-cooling the zone.
-const DEFAULT_BYPASS_TEMP_MIN_C: f64 = 18.0;
-
-/// Default bypass temperature maximum [°C].
-///
-/// ASHRAE 55-2017 §5.3 Fig.5.3.1: summer comfort zone upper
-/// bound (operative temperature ~24 °C at 0.5 clo). Above this
-/// threshold outdoor air would add unwanted heating to the zone.
-const DEFAULT_BYPASS_TEMP_MAX_C: f64 = 24.0;
 
 /// Default outdoor air temperature below which defrost derating is
 /// applied [°C].
@@ -308,6 +390,31 @@ pub enum VentilationType {
     Hrv,
     /// Energy recovery ventilator -- sensible + latent recovery.
     Erv,
+}
+
+impl VentilationType {
+    /// The descriptor's `equipment_type` spelling for this ventilation type.
+    fn equipment_type_name(self) -> &'static str {
+        match self {
+            VentilationType::ExhaustFan => "ExhaustFan",
+            VentilationType::Balanced => "Balanced",
+            VentilationType::Hrv => "HRV",
+            VentilationType::Erv => "ERV",
+        }
+    }
+}
+
+/// A validated, allocation-free economizer bypass configuration.
+///
+/// Built once at init from the three required config fields and read by the
+/// single [`Ventilation::is_bypass_active`] predicate on every running step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BypassControl {
+    /// Inclusive outdoor band [°C] free cooling may run in.
+    min_outdoor_temp_c: f64,
+    max_outdoor_temp_c: f64,
+    /// Strict indoor comfort floor [°C] the zone must exceed.
+    min_indoor_temp_c: f64,
 }
 
 fn parse_ventilation_type(raw: Option<&str>) -> crate::Result<VentilationType> {
@@ -376,9 +483,10 @@ pub struct Ventilation {
     /// reported flow move together.
     effective_flow_rate_m3_s: f64,
 
-    // Bypass: when outdoor temp is within comfort range, bypass recovery (free cooling).
-    bypass_temp_min_c: f64,
-    bypass_temp_max_c: f64,
+    // Opt-in economizer bypass: when configured and thermodynamically
+    // favorable, bypass the recovery core (free cooling). `None` (the
+    // default for every HPXML HRV/ERV) disables it entirely.
+    bypass: Option<BypassControl>,
 
     // Defrost: at low outdoor temps, reduce effectiveness continuously
     // per EnergyPlus frost-control fraction formula.
@@ -438,12 +546,7 @@ impl Ventilation {
             id: EquipmentId(equipment_id),
             name: config.name.clone(),
             end_use,
-            equipment_type: Cow::Borrowed(match ventilation_type {
-                VentilationType::ExhaustFan => "ExhaustFan",
-                VentilationType::Balanced => "Balanced",
-                VentilationType::Hrv => "HRV",
-                VentilationType::Erv => "ERV",
-            }),
+            equipment_type: Cow::Borrowed(ventilation_type.equipment_type_name()),
             zone: zone_id,
             fuel: FuelType::Electric,
             stage: ExecutionStage::Thermal,
@@ -478,8 +581,7 @@ impl Ventilation {
             effective_sensible_effectiveness: DEFAULT_SENSIBLE_EFFECTIVENESS,
             effective_flow_rate_m3_s: DEFAULT_FLOW_RATE_M3_S,
             effective_latent_effectiveness: DEFAULT_LATENT_EFFECTIVENESS,
-            bypass_temp_min_c: DEFAULT_BYPASS_TEMP_MIN_C,
-            bypass_temp_max_c: DEFAULT_BYPASS_TEMP_MAX_C,
+            bypass: None,
             defrost_temp_c: DEFAULT_DEFROST_TEMP_C,
             defrost_initial_time_fraction: DEFAULT_DEFROST_INITIAL_TIME_FRACTION,
             defrost_time_increase_rate_per_k: DEFAULT_DEFROST_TIME_INCREASE_RATE_PER_K,
@@ -507,27 +609,96 @@ impl Ventilation {
             .clamp(0.0, 1.0)
     }
 
+    /// The single-source economizer bypass predicate, evaluated once per
+    /// running positive-flow step.
+    ///
+    /// Non-finite temperatures and humidity ratios are rejected explicitly,
+    /// and every comparison is written in negated positive form so a `NaN`
+    /// reaching a comparison fails closed to `false`: `NaN` compares false
+    /// against every bound, so the negation returns early. The explicit
+    /// humidity check is necessary because `moist_air_enthalpy` floors `w`
+    /// with `f64::max`, where
+    /// `NaN.max(MIN_HUMIDITY_RATIO)` yields the floor (a dry, low enthalpy)
+    /// instead of `NaN` and would otherwise fail open.
+    #[expect(
+        clippy::neg_cmp_op_on_partial_ord,
+        reason = "the negated form is the NaN fail-closed guard; clippy's positive rewrite \
+                  would let NaN through to the next check"
+    )]
+    fn is_bypass_active(
+        &self,
+        t_outdoor_c: f64,
+        w_outdoor: f64,
+        t_indoor_c: f64,
+        w_indoor: f64,
+    ) -> bool {
+        let Some(bypass) = self.bypass else {
+            return false;
+        };
+        if !matches!(
+            self.ventilation_type,
+            VentilationType::Hrv | VentilationType::Erv
+        ) {
+            return false;
+        }
+        if !t_outdoor_c.is_finite() || !t_indoor_c.is_finite() {
+            return false;
+        }
+        if !w_outdoor.is_finite() || !w_indoor.is_finite() {
+            return false;
+        }
+        // Inclusive outdoor band.
+        if !(t_outdoor_c >= bypass.min_outdoor_temp_c && t_outdoor_c <= bypass.max_outdoor_temp_c) {
+            return false;
+        }
+        // Strict sensible free-cooling direction: outdoor air must be cooler
+        // than the zone (equality never actuates the damper).
+        if !(t_outdoor_c < t_indoor_c) {
+            return false;
+        }
+        // Strict indoor comfort floor: protects heating mode and keeps the
+        // furnace deadband from fighting the bypass.
+        if !(t_indoor_c > bypass.min_indoor_temp_c) {
+            return false;
+        }
+        // ERVs with latent recovery gate on moist-air enthalpy too: humid
+        // outdoor air can raise the zone's cooling enthalpy even when it is
+        // cooler, so recovery must stay in circuit.
+        if self.ventilation_type == VentilationType::Erv && self.latent_effectiveness > 0.0 {
+            let h_outdoor = moist_air_enthalpy(t_outdoor_c, w_outdoor);
+            let h_indoor = moist_air_enthalpy(t_indoor_c, w_indoor);
+            if !(h_outdoor < h_indoor) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Effective sensible effectiveness after bypass and defrost adjustments.
-    fn compute_effective_sensible_effectiveness(&self, t_outdoor_c: f64) -> f64 {
+    fn compute_effective_sensible_effectiveness(
+        &self,
+        t_outdoor_c: f64,
+        bypass_active: bool,
+    ) -> f64 {
         match self.ventilation_type {
             VentilationType::ExhaustFan | VentilationType::Balanced => return 0.0,
             VentilationType::Hrv | VentilationType::Erv => {}
         }
-        if t_outdoor_c >= self.bypass_temp_min_c && t_outdoor_c <= self.bypass_temp_max_c {
+        if bypass_active {
             return 0.0;
         }
         self.sensible_effectiveness * (1.0 - self.compute_defrost_fraction(t_outdoor_c))
     }
 
     /// Effective latent effectiveness (ERV only).
-    fn compute_effective_latent_effectiveness(&self, t_outdoor_c: f64) -> f64 {
+    fn compute_effective_latent_effectiveness(&self, t_outdoor_c: f64, bypass_active: bool) -> f64 {
         match self.ventilation_type {
             VentilationType::Erv => {}
             VentilationType::ExhaustFan | VentilationType::Balanced | VentilationType::Hrv => {
                 return 0.0;
             }
         }
-        if t_outdoor_c >= self.bypass_temp_min_c && t_outdoor_c <= self.bypass_temp_max_c {
+        if bypass_active {
             return 0.0;
         }
         self.latent_effectiveness * (1.0 - self.compute_defrost_fraction(t_outdoor_c))
@@ -570,17 +741,17 @@ impl Ventilation {
 impl Ventilation {
     fn init_typed(&mut self, config: &EquipmentConfig) -> crate::Result<()> {
         let c = config.require_typed::<VentilationConfig>("Ventilation")?;
-        c.validate()?;
+        self.ventilation_type = parse_ventilation_type(c.ventilation_type.as_deref())?;
+        self.descriptor.equipment_type = Cow::Borrowed(self.ventilation_type.equipment_type_name());
+        // Resolve the opt-in bypass before the remaining field checks: a
+        // non-null bypass field on a coreless type names the unit and type
+        // whether or not the triple is complete, so the caller hears the real
+        // problem.
+        self.bypass = c.resolve_bypass_for(self.ventilation_type, Some(&self.descriptor.name))?;
+        c.validate_non_bypass_fields()?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
         self.zip_pf_cache = PowerFactorCache::new(self.zip.pf);
 
-        self.ventilation_type = parse_ventilation_type(c.ventilation_type.as_deref())?;
-        self.descriptor.equipment_type = Cow::Borrowed(match self.ventilation_type {
-            VentilationType::ExhaustFan => "ExhaustFan",
-            VentilationType::Balanced => "Balanced",
-            VentilationType::Hrv => "HRV",
-            VentilationType::Erv => "ERV",
-        });
         self.flow_rate_m3_s = c.flow_rate_m3_s;
 
         // A balanced fan has no heat-recovery core: a supplied non-zero
@@ -640,8 +811,6 @@ impl Ventilation {
             .latent_effectiveness
             .unwrap_or(DEFAULT_LATENT_EFFECTIVENESS)
             .clamp(0.0, 1.0);
-        self.bypass_temp_min_c = c.bypass_temp_min_c.unwrap_or(DEFAULT_BYPASS_TEMP_MIN_C);
-        self.bypass_temp_max_c = c.bypass_temp_max_c.unwrap_or(DEFAULT_BYPASS_TEMP_MAX_C);
         self.defrost_temp_c = c.defrost_temp_c.unwrap_or(DEFAULT_DEFROST_TEMP_C);
         self.defrost_initial_time_fraction = c
             .defrost_initial_time_fraction
@@ -652,7 +821,7 @@ impl Ventilation {
             .unwrap_or(DEFAULT_DEFROST_TIME_INCREASE_RATE_PER_K)
             .max(0.0);
 
-        // hours_in_operation is already validated by c.validate() above.
+        // hours_in_operation is already validated by c.validate_non_bypass_fields() above.
         let schedule_frac = c
             .hours_in_operation
             .map(|hours| (hours / 24.0).clamp(0.0, 1.0))
@@ -693,7 +862,7 @@ impl Equipment for Ventilation {
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
-        vec![
+        let mut parameters = vec![
             hares_types::ResolvedParameter::new(
                 "supply_fan_power_w",
                 self.supply_fan_power_w,
@@ -709,7 +878,35 @@ impl Equipment for Ventilation {
                 self.flow_rate_m3_s,
                 hares_types::Unit::CubicMeterPerSecond,
             ),
-        ]
+        ];
+        match self.ventilation_type {
+            VentilationType::Hrv | VentilationType::Erv => {
+                parameters.push(hares_types::ResolvedParameter::new(
+                    "bypass_configured",
+                    if self.bypass.is_some() { 1.0 } else { 0.0 },
+                    hares_types::Unit::Dimensionless,
+                ));
+                if let Some(bypass) = self.bypass {
+                    parameters.push(hares_types::ResolvedParameter::new(
+                        "bypass_temp_min_c",
+                        bypass.min_outdoor_temp_c,
+                        hares_types::Unit::Celsius,
+                    ));
+                    parameters.push(hares_types::ResolvedParameter::new(
+                        "bypass_temp_max_c",
+                        bypass.max_outdoor_temp_c,
+                        hares_types::Unit::Celsius,
+                    ));
+                    parameters.push(hares_types::ResolvedParameter::new(
+                        "bypass_indoor_min_temp_c",
+                        bypass.min_indoor_temp_c,
+                        hares_types::Unit::Celsius,
+                    ));
+                }
+            }
+            VentilationType::ExhaustFan | VentilationType::Balanced => {}
+        }
+        parameters
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {
@@ -997,13 +1194,11 @@ impl Equipment for Ventilation {
         let w_indoor = zone.humidity_ratio;
         let w_outdoor = env.weather.outdoor_humidity_ratio;
 
-        let eff_s = self.compute_effective_sensible_effectiveness(t_outdoor_c);
-        let eff_l = self.compute_effective_latent_effectiveness(t_outdoor_c);
-        let bypass_active = matches!(
-            self.ventilation_type,
-            VentilationType::Hrv | VentilationType::Erv
-        ) && t_outdoor_c >= self.bypass_temp_min_c
-            && t_outdoor_c <= self.bypass_temp_max_c;
+        // One predicate decides the step's bypass state; the recovery
+        // effectiveness and the supply-fan power scaling below all read it.
+        let bypass_active = self.is_bypass_active(t_outdoor_c, w_outdoor, t_indoor_c, w_indoor);
+        let eff_s = self.compute_effective_sensible_effectiveness(t_outdoor_c, bypass_active);
+        let eff_l = self.compute_effective_latent_effectiveness(t_outdoor_c, bypass_active);
 
         // A coreless balanced fan has no recovery core to frost-protect, so
         // it reports no defrost derating and takes no supply-fan power
@@ -1163,10 +1358,13 @@ impl Equipment for Ventilation {
                 dr_level = ?self.dr_level,
                 t_outdoor_c,
                 t_indoor_c,
+                w_outdoor,
+                w_indoor,
                 defrost_fraction,
                 eff_s,
                 eff_l,
                 bypass_active,
+                bypass_configured = self.bypass.is_some(),
                 "Ventilation running: effective effectiveness and mode"
             );
         }
@@ -1439,7 +1637,8 @@ impl hares_types::DescribeFields for VentilationConfig {
                 "bypass_temp_min_c",
                 hares_types::FieldMeta {
                     description: Some(
-                        "the economiser bypass's minimum outdoor temperature, Celsius",
+                        "the opt-in economizer bypass's minimum outdoor temperature, Celsius; \
+                         requires bypass_temp_max_c and bypass_indoor_min_temp_c too",
                     ),
                     ..Default::default()
                 },
@@ -1448,7 +1647,18 @@ impl hares_types::DescribeFields for VentilationConfig {
                 "bypass_temp_max_c",
                 hares_types::FieldMeta {
                     description: Some(
-                        "the economiser bypass's maximum outdoor temperature, Celsius",
+                        "the opt-in economizer bypass's maximum outdoor temperature, Celsius; \
+                         requires bypass_temp_min_c and bypass_indoor_min_temp_c too",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bypass_indoor_min_temp_c",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the opt-in economizer bypass's minimum indoor temperature, Celsius; \
+                         requires bypass_temp_min_c and bypass_temp_max_c too",
                     ),
                     ..Default::default()
                 },
@@ -1503,6 +1713,7 @@ mod tests {
     use super::*;
     use crate::config::ConfigPayload;
     use chrono::{FixedOffset, TimeZone};
+    use hares_physics::psychrometrics::humidity_ratio_from_enthalpy;
     use hares_types::{
         GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneMap, ZoneRole,
         ZoneState,
@@ -1562,6 +1773,7 @@ mod tests {
                 latent_effectiveness: Some(0.0),
                 bypass_temp_min_c: None,
                 bypass_temp_max_c: None,
+                bypass_indoor_min_temp_c: None,
                 defrost_temp_c: None,
                 defrost_initial_time_fraction: None,
                 defrost_time_increase_rate_per_k: None,
@@ -1588,6 +1800,7 @@ mod tests {
                 latent_effectiveness: Some(0.50),
                 bypass_temp_min_c: None,
                 bypass_temp_max_c: None,
+                bypass_indoor_min_temp_c: None,
                 defrost_temp_c: None,
                 defrost_initial_time_fraction: None,
                 defrost_time_increase_rate_per_k: None,
@@ -1597,6 +1810,79 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// The HRV config with the opt-in bypass triple set, so tests exercise
+    /// the configured branch without repeating the literal.
+    fn hrv_config_with_bypass(
+        min_outdoor_c: f64,
+        max_outdoor_c: f64,
+        min_indoor_c: f64,
+    ) -> EquipmentConfig {
+        let mut cfg: VentilationConfig = hrv_config().typed().expect("typed HRV config");
+        cfg.bypass_temp_min_c = Some(min_outdoor_c);
+        cfg.bypass_temp_max_c = Some(max_outdoor_c);
+        cfg.bypass_indoor_min_temp_c = Some(min_indoor_c);
+        EquipmentConfig::from_typed("HRV".to_string(), "HRV".to_string(), cfg).expect("HRV config")
+    }
+
+    /// The HRV config at the named rated sensible effectiveness, bypass
+    /// disabled: the default-disabled reproducer's near- and full-recovery
+    /// pair.
+    fn hrv_config_with_sensible_effectiveness(sensible_effectiveness: f64) -> EquipmentConfig {
+        let mut cfg: VentilationConfig = hrv_config().typed().expect("typed HRV config");
+        cfg.sensible_effectiveness = Some(sensible_effectiveness);
+        EquipmentConfig::from_typed("HRV".to_string(), "HRV".to_string(), cfg).expect("HRV config")
+    }
+
+    /// The ERV config with the opt-in bypass triple set.
+    fn erv_config_with_bypass(
+        min_outdoor_c: f64,
+        max_outdoor_c: f64,
+        min_indoor_c: f64,
+    ) -> EquipmentConfig {
+        let mut cfg: VentilationConfig = erv_config().typed().expect("typed ERV config");
+        cfg.bypass_temp_min_c = Some(min_outdoor_c);
+        cfg.bypass_temp_max_c = Some(max_outdoor_c);
+        cfg.bypass_indoor_min_temp_c = Some(min_indoor_c);
+        EquipmentConfig::from_typed("ERV".to_string(), "ERV".to_string(), cfg).expect("ERV config")
+    }
+
+    /// `env` with the outdoor and indoor humidity ratios set explicitly, for
+    /// the ERV moist-air enthalpy gate.
+    fn env_with_humidity(
+        t_outdoor_c: f64,
+        w_outdoor: f64,
+        t_indoor_c: f64,
+        w_indoor: f64,
+    ) -> EnvironmentState {
+        let mut e = env(t_outdoor_c, t_indoor_c);
+        e.weather.outdoor_humidity_ratio = w_outdoor;
+        e.zones[0].humidity_ratio = w_indoor;
+        e
+    }
+
+    /// One 300 s step of `unit`, returning the effective sensible and latent
+    /// effectiveness, the bypass telemetry, the supply temperature and the
+    /// supply-fan power the step published.
+    fn step_and_read(unit: &mut Ventilation, e: &EnvironmentState) -> (f64, f64, f64, f64, f64) {
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        unit.step(e, Duration::from_secs(300), &mut ports)
+            .expect("step");
+        let (eff_s, eff_l) = unit
+            .effective_ventilation_effectiveness()
+            .expect("ventilation provides effectiveness");
+        let channel = |key: &str| unit.telemetry().get(key).expect("telemetry channel");
+        (
+            eff_s,
+            eff_l,
+            channel(tk::BYPASS_ACTIVE),
+            channel(tk::SUPPLY_TEMP_C),
+            channel(tk::VENT_SUPPLY_FAN_POWER_W),
+        )
     }
 
     fn balanced_config() -> EquipmentConfig {
@@ -1999,7 +2285,7 @@ mod tests {
 
     #[test]
     fn bypass_activates_in_comfort_range() {
-        let cfg = hrv_config();
+        let cfg = hrv_config_with_bypass(18.0, 24.0, 18.0);
         let mut hrv = Ventilation::new(cfg.clone());
         let e = env(21.0, 22.0); // outdoor within [18, 24] comfort range
         hrv.init(&cfg, &e).expect("init");
@@ -2024,6 +2310,574 @@ mod tests {
             recovery.abs() < 0.1,
             "no recovery expected during bypass, got {recovery}"
         );
+    }
+
+    /// The default-disabled reproducer: with no bypass configured (the default
+    /// for every HPXML HRV/ERV), a warm outdoor temperature the old 18..24 °C
+    /// default would have bypassed leaves the rated recovery in circuit. The
+    /// supply temperature is the recovery's own, the fan runs at full power,
+    /// and `bypass_active` stays zero.
+    #[test]
+    fn default_configuration_keeps_bypass_disabled_and_recovery_intact() {
+        for (rated_sensible, cases) in [
+            (0.76, [(23.5, 21.60), (24.5, 21.84)]),
+            (0.01, [(23.5, 23.475), (24.5, 24.465)]),
+        ] {
+            let cfg = hrv_config_with_sensible_effectiveness(rated_sensible);
+            for (t_outdoor, expected_supply_c) in cases {
+                let e = env(t_outdoor, 21.0);
+                let mut hrv = Ventilation::new(cfg.clone());
+                hrv.init(&cfg, &e).expect("init");
+                let (eff_s, _eff_l, bypass, supply_temp_c, supply_fan_w) =
+                    step_and_read(&mut hrv, &e);
+                assert_eq!(
+                    bypass, 0.0,
+                    "T_out {t_outdoor} C: an unconfigured bypass must stay off"
+                );
+                assert!(
+                    (eff_s - rated_sensible).abs() < 1e-12,
+                    "T_out {t_outdoor} C: rated sensible effectiveness {rated_sensible} \
+                     must survive, got {eff_s}"
+                );
+                assert!(
+                    (supply_temp_c - expected_supply_c).abs() < 1e-9,
+                    "T_out {t_outdoor} C: supply must follow the rated recovery, \
+                     got {supply_temp_c} C"
+                );
+                assert!(
+                    (supply_fan_w - 25.0).abs() < 1e-9,
+                    "T_out {t_outdoor} C: the supply fan must run at full power, \
+                     got {supply_fan_w} W"
+                );
+            }
+        }
+    }
+
+    /// An explicit complete triple is the only way to opt in: favorable
+    /// conditions then zero both effectiveness channels, supply raw outdoor
+    /// air, and scale the supply fan to 60 % of rated.
+    #[test]
+    fn explicit_bypass_activates_and_zeroes_recovery_and_scales_supply_fan() {
+        let cfg = hrv_config_with_bypass(18.0, 24.0, 18.0);
+        let mut hrv = Ventilation::new(cfg.clone());
+        let e = env(21.0, 22.0);
+        hrv.init(&cfg, &e).expect("init");
+        let (eff_s, eff_l, bypass, supply_temp_c, supply_fan_w) = step_and_read(&mut hrv, &e);
+        assert_eq!(bypass, 1.0, "favorable conditions must actuate the bypass");
+        assert_eq!(eff_s, 0.0, "bypass must zero sensible recovery");
+        assert_eq!(eff_l, 0.0, "bypass must zero latent recovery");
+        assert!(
+            (supply_temp_c - 21.0).abs() < 1e-9,
+            "bypass supplies raw outdoor air, got {supply_temp_c} C"
+        );
+        assert!(
+            (supply_fan_w - 25.0 * BYPASS_SUPPLY_FAN_POWER_FRACTION).abs() < 1e-9,
+            "the supply fan must scale to 60 % of rated, got {supply_fan_w} W"
+        );
+    }
+
+    /// The outdoor band is inclusive at both edges and exclusive just
+    /// outside it.
+    #[test]
+    fn bypass_respects_inclusive_outdoor_bounds() {
+        let cfg = hrv_config_with_bypass(18.0, 24.0, 18.0);
+        for (t_outdoor, expected_bypass) in [(18.0, 1.0), (24.0, 1.0), (17.999, 0.0), (24.001, 0.0)]
+        {
+            let e = env(t_outdoor, 26.0);
+            let mut hrv = Ventilation::new(cfg.clone());
+            hrv.init(&cfg, &e).expect("init");
+            let (_, _, bypass, _, _) = step_and_read(&mut hrv, &e);
+            assert_eq!(
+                bypass, expected_bypass,
+                "T_out {t_outdoor} C must give bypass {expected_bypass}"
+            );
+        }
+    }
+
+    /// The direction guard is strict: outdoor air must be strictly cooler
+    /// than the zone, so equal or warmer outdoor air never actuates the
+    /// damper (a warmer outdoor stream would add load, not free cooling).
+    #[test]
+    fn bypass_requires_outdoor_cooler_than_indoor() {
+        let cfg = hrv_config_with_bypass(18.0, 24.0, 18.0);
+        for (t_outdoor, t_indoor, expected_bypass) in
+            [(21.0, 21.0, 0.0), (21.5, 21.0, 0.0), (21.0, 22.0, 1.0)]
+        {
+            let e = env(t_outdoor, t_indoor);
+            let mut hrv = Ventilation::new(cfg.clone());
+            hrv.init(&cfg, &e).expect("init");
+            let (eff_s, _, bypass, _, supply_fan_w) = step_and_read(&mut hrv, &e);
+            assert_eq!(
+                bypass, expected_bypass,
+                "T_out {t_outdoor} C / T_in {t_indoor} C must give bypass {expected_bypass}"
+            );
+            let active = expected_bypass == 1.0;
+            assert_eq!(eff_s, if active { 0.0 } else { 0.70 });
+            assert_eq!(
+                supply_fan_w,
+                25.0 * if active {
+                    BYPASS_SUPPLY_FAN_POWER_FRACTION
+                } else {
+                    1.0
+                },
+                "recovery and fan power must follow the same direction decision"
+            );
+        }
+    }
+
+    /// The indoor comfort floor is strict: the zone must be strictly above
+    /// it, so a zone at or below the floor keeps its recovery (protecting a
+    /// heating call and the furnace deadband).
+    #[test]
+    fn bypass_requires_indoor_above_the_comfort_floor() {
+        let cfg = hrv_config_with_bypass(18.0, 24.0, 22.5);
+        for (t_indoor, expected_bypass) in [(22.4, 0.0), (22.5, 0.0), (22.6, 1.0)] {
+            let e = env(21.0, t_indoor);
+            let mut hrv = Ventilation::new(cfg.clone());
+            hrv.init(&cfg, &e).expect("init");
+            let (eff_s, _, bypass, _, supply_fan_w) = step_and_read(&mut hrv, &e);
+            assert_eq!(
+                bypass, expected_bypass,
+                "T_in {t_indoor} C against floor 22.5 C must give bypass {expected_bypass}"
+            );
+            let active = expected_bypass == 1.0;
+            assert_eq!(eff_s, if active { 0.0 } else { 0.70 });
+            assert_eq!(
+                supply_fan_w,
+                25.0 * if active {
+                    BYPASS_SUPPLY_FAN_POWER_FRACTION
+                } else {
+                    1.0
+                },
+                "recovery and fan power must follow the same comfort-floor decision"
+            );
+        }
+    }
+
+    /// An ERV with latent recovery additionally requires outdoor moist-air
+    /// enthalpy strictly below the zone's: cool but humid outdoor air keeps
+    /// the core in circuit, and equal enthalpies never actuate the bypass.
+    #[test]
+    fn erv_bypass_requires_outdoor_enthalpy_below_indoor() {
+        let cfg = erv_config_with_bypass(18.0, 26.0, 18.0);
+
+        // Favorable: outdoor air cooler and drier than the zone.
+        let favorable = env_with_humidity(22.0, 0.008, 24.0, 0.009);
+        let mut erv = Ventilation::new(cfg.clone());
+        erv.init(&cfg, &favorable).expect("init");
+        let (eff_s, eff_l, bypass, supply_temp_c, _) = step_and_read(&mut erv, &favorable);
+        assert_eq!(bypass, 1.0, "cooler, drier outdoor air must bypass");
+        assert_eq!(eff_s, 0.0, "bypass zeroes sensible recovery");
+        assert_eq!(eff_l, 0.0, "bypass zeroes latent recovery");
+        assert!((supply_temp_c - 22.0).abs() < 1e-9);
+
+        // Humid lockout: outdoor air cooler but wet enough to raise enthalpy.
+        let humid = env_with_humidity(22.0, 0.016, 24.0, 0.009);
+        let mut erv = Ventilation::new(cfg.clone());
+        erv.init(&cfg, &humid).expect("init");
+        let (eff_s, eff_l, bypass, _, supply_fan_w) = step_and_read(&mut erv, &humid);
+        assert_eq!(
+            bypass, 0.0,
+            "humid outdoor air must keep the ERV recovery in circuit"
+        );
+        assert_eq!(eff_s, 0.70, "sensible recovery must survive the lockout");
+        assert_eq!(eff_l, 0.50, "latent recovery must survive the lockout");
+        assert_eq!(supply_fan_w, 30.0, "the lockout must not cut fan power");
+
+        // Exactly equal enthalpy: the strict guard must not actuate.
+        let w_indoor = 0.009;
+        let h_indoor = moist_air_enthalpy(24.0, w_indoor);
+        let w_outdoor = humidity_ratio_from_enthalpy(22.0, h_indoor);
+        assert_eq!(
+            moist_air_enthalpy(22.0, w_outdoor),
+            h_indoor,
+            "fixture: the chosen humidity ratio makes the enthalpies exactly equal"
+        );
+        let equal = env_with_humidity(22.0, w_outdoor, 24.0, w_indoor);
+        let mut erv = Ventilation::new(cfg.clone());
+        erv.init(&cfg, &equal).expect("init");
+        let (eff_s, eff_l, bypass, _, supply_fan_w) = step_and_read(&mut erv, &equal);
+        assert_eq!(bypass, 0.0, "equal enthalpies must not actuate the bypass");
+        assert_eq!((eff_s, eff_l, supply_fan_w), (0.70, 0.50, 30.0));
+    }
+
+    /// An ERV configured without latent recovery has no enthalpy gate: cool
+    /// outdoor air can bypass its sensible core even when its moisture would
+    /// make the enthalpy comparison unfavorable to a latent-recovering ERV.
+    #[test]
+    fn erv_without_latent_recovery_bypasses_on_sensible_conditions_alone() {
+        let mut typed: VentilationConfig = erv_config().typed().expect("typed ERV config");
+        typed.latent_effectiveness = Some(0.0);
+        typed.bypass_temp_min_c = Some(18.0);
+        typed.bypass_temp_max_c = Some(26.0);
+        typed.bypass_indoor_min_temp_c = Some(18.0);
+        let cfg = EquipmentConfig::from_typed("ERV".to_string(), "ERV".to_string(), typed)
+            .expect("ERV config");
+        let humid = env_with_humidity(22.0, 0.016, 24.0, 0.009);
+        let mut erv = Ventilation::new(cfg.clone());
+        erv.init(&cfg, &humid).expect("init");
+
+        let (eff_s, eff_l, bypass, supply_temp_c, supply_fan_w) = step_and_read(&mut erv, &humid);
+        assert_eq!(bypass, 1.0);
+        assert_eq!((eff_s, eff_l), (0.0, 0.0));
+        assert_eq!(supply_temp_c, 22.0);
+        assert_eq!(supply_fan_w, 30.0 * BYPASS_SUPPLY_FAN_POWER_FRACTION);
+    }
+
+    /// Every non-finite runtime input fails closed: the predicate returns
+    /// false rather than comparing its way to a permissive branch. The
+    /// humidity-ratio checks are explicit because `moist_air_enthalpy` floors
+    /// a `NaN` ratio to a dry, low value instead of propagating the `NaN`.
+    #[test]
+    fn bypass_predicate_fails_closed_on_non_finite_inputs() {
+        let hrv_cfg = hrv_config_with_bypass(18.0, 26.0, 18.0);
+        let mut hrv = Ventilation::new(hrv_cfg.clone());
+        hrv.init(&hrv_cfg, &env(22.0, 24.0)).expect("init");
+        assert!(
+            hrv.is_bypass_active(22.0, 0.008, 24.0, 0.009),
+            "fixture: the finite baseline activates"
+        );
+        for (t_outdoor, t_indoor) in [
+            (f64::NAN, 24.0),
+            (22.0, f64::NAN),
+            (f64::INFINITY, 24.0),
+            (f64::NEG_INFINITY, 24.0),
+            (22.0, f64::INFINITY),
+        ] {
+            assert!(
+                !hrv.is_bypass_active(t_outdoor, 0.008, t_indoor, 0.009),
+                "non-finite temperature ({t_outdoor}, {t_indoor}) must fail closed"
+            );
+        }
+        for (w_outdoor, w_indoor) in [
+            (f64::NAN, 0.009),
+            (0.008, f64::NAN),
+            (f64::INFINITY, 0.009),
+            (0.008, f64::INFINITY),
+            (f64::NEG_INFINITY, 0.009),
+            (0.008, f64::NEG_INFINITY),
+        ] {
+            assert!(
+                !hrv.is_bypass_active(22.0, w_outdoor, 24.0, w_indoor),
+                "HRV humidity ratio ({w_outdoor}, {w_indoor}) must fail closed"
+            );
+        }
+
+        let erv_cfg = erv_config_with_bypass(18.0, 26.0, 18.0);
+        let mut erv = Ventilation::new(erv_cfg.clone());
+        erv.init(&erv_cfg, &env(22.0, 24.0)).expect("init");
+        assert!(erv.is_bypass_active(22.0, 0.008, 24.0, 0.009));
+        for (w_outdoor, w_indoor) in [
+            (f64::NAN, 0.009),
+            (0.008, f64::NAN),
+            (f64::INFINITY, 0.009),
+            (0.008, f64::INFINITY),
+            (f64::NEG_INFINITY, 0.009),
+            (0.008, f64::NEG_INFINITY),
+        ] {
+            assert!(
+                !erv.is_bypass_active(22.0, w_outdoor, 24.0, w_indoor),
+                "a non-finite humidity ratio ({w_outdoor}, {w_indoor}) must fail closed"
+            );
+        }
+
+        // The full step path: a NaN humidity ratio on either stream leaves
+        // the ERV's rated recovery in circuit with the bypass off.
+        for (w_outdoor, w_indoor) in [(f64::NAN, 0.009), (0.008, f64::NAN)] {
+            let nan_env = env_with_humidity(22.0, w_outdoor, 24.0, w_indoor);
+            let (eff_s, eff_l, bypass, _, _) = step_and_read(&mut erv, &nan_env);
+            assert_eq!(bypass, 0.0);
+            assert!((eff_s - 0.70).abs() < 1e-12, "sensible recovery preserved");
+            assert!((eff_l - 0.50).abs() < 1e-12, "latent recovery preserved");
+        }
+
+        // The full step path: a NaN indoor temperature leaves the bypass off
+        // and the rated recovery in circuit, because the defrost derivation
+        // reads only the finite outdoor temperature.
+        let nan_indoor = env(22.0, f64::NAN);
+        let (eff_s, _, bypass, _, _) = step_and_read(&mut hrv, &nan_indoor);
+        assert_eq!(bypass, 0.0, "a NaN indoor temperature must not bypass");
+        assert!((eff_s - 0.70).abs() < 1e-12, "rated recovery preserved");
+    }
+
+    /// A configured bypass must not disturb defrost: cold outdoor air sits
+    /// outside the bypass band, so the core still frost-derates.
+    #[test]
+    fn defrost_is_unaffected_by_a_configured_bypass() {
+        let cfg = hrv_config_with_bypass(18.0, 24.0, 18.0);
+        let mut hrv = Ventilation::new(cfg.clone());
+        let e = env(-25.0, 20.0);
+        hrv.init(&cfg, &e).expect("init");
+        let (eff_s, _, bypass, _, _) = step_and_read(&mut hrv, &e);
+        assert_eq!(bypass, 0.0, "cold outdoor air is outside the bypass band");
+        assert!(
+            hrv.telemetry()
+                .get(tk::VENT_DEFROST_FRACTION)
+                .is_some_and(|fraction| fraction > 0.99),
+            "the configured bypass must not suppress defrost derating"
+        );
+        assert_eq!(eff_s, 0.0, "full defrost still zeroes recovery");
+    }
+
+    /// Bypass and defrost are independent controls: a caller may configure a
+    /// band that includes cold air, and the supply fan must receive both the
+    /// bypass pressure fraction and the defrost time-fraction derating.
+    #[test]
+    fn active_bypass_preserves_defrost_fan_derating() {
+        let cfg = hrv_config_with_bypass(-20.0, 0.0, 18.0);
+        let mut hrv = Ventilation::new(cfg.clone());
+        let e = env(-10.0, 20.0);
+        hrv.init(&cfg, &e).expect("init");
+
+        let (eff_s, _, bypass, _, supply_fan_w) = step_and_read(&mut hrv, &e);
+
+        assert_eq!(bypass, 1.0, "the cold in-band step must actuate bypass");
+        assert_eq!(eff_s, 0.0, "bypass still zeroes recovery");
+        assert_eq!(
+            hrv.telemetry().get(tk::VENT_DEFROST_FRACTION),
+            Some(0.25),
+            "the independent defrost calculation must still run"
+        );
+        assert_eq!(
+            supply_fan_w,
+            25.0 * 0.6 * 0.75,
+            "supply power must include both independent reductions"
+        );
+    }
+
+    /// The bypass triple's own validation: all absent or all present, finite
+    /// and non-inverted. `min == max` is a legal single-point band.
+    #[test]
+    fn bypass_validation_accepts_only_a_complete_finite_non_inverted_triple() {
+        let cfg = minimal_ventilation_config();
+        assert!(
+            cfg.validate().is_ok(),
+            "all three fields absent must be the disabled default"
+        );
+
+        let mut cfg = minimal_ventilation_config();
+        cfg.bypass_temp_min_c = Some(18.0);
+        cfg.bypass_temp_max_c = Some(24.0);
+        cfg.bypass_indoor_min_temp_c = Some(20.0);
+        assert!(cfg.validate().is_ok(), "a complete finite triple is valid");
+
+        cfg.bypass_temp_max_c = Some(18.0);
+        assert!(
+            cfg.validate().is_ok(),
+            "min == max is a legal single-point inclusive band"
+        );
+
+        cfg.bypass_temp_min_c = Some(25.0);
+        cfg.bypass_temp_max_c = Some(24.0);
+        let err = cfg.validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bypass_temp_min_c")
+                && msg.contains("bypass_temp_max_c")
+                && msg.contains("25")
+                && msg.contains("24"),
+            "an inverted range must name both fields and values, got: {msg}"
+        );
+    }
+
+    /// Every incomplete triple fails closed and names each missing field, so
+    /// a legacy two-field band cannot silently drop the heating-load guard.
+    #[test]
+    fn bypass_validation_rejects_every_incomplete_triple_naming_missing_fields() {
+        let fields = [
+            "bypass_temp_min_c",
+            "bypass_temp_max_c",
+            "bypass_indoor_min_temp_c",
+        ];
+        for mask in 1u8..7 {
+            let mut cfg = minimal_ventilation_config();
+            if mask & 1 != 0 {
+                cfg.bypass_temp_min_c = Some(18.0);
+            }
+            if mask & 2 != 0 {
+                cfg.bypass_temp_max_c = Some(24.0);
+            }
+            if mask & 4 != 0 {
+                cfg.bypass_indoor_min_temp_c = Some(20.0);
+            }
+            let err = cfg.validate().unwrap_err();
+            let msg = err.to_string();
+            let missing: Vec<&str> = fields
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) == 0)
+                .map(|(_, field)| *field)
+                .collect();
+            assert!(
+                msg.ends_with(&format!("missing {}", missing.join(", "))),
+                "mask {mask:b}: the error must name exactly the missing fields {missing:?}, got: {msg}"
+            );
+        }
+    }
+
+    /// A non-finite bound fails closed naming the field and the value.
+    #[test]
+    fn bypass_validation_rejects_non_finite_fields_naming_field_and_value() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for index in 0..3 {
+                let mut cfg = minimal_ventilation_config();
+                cfg.bypass_temp_min_c = Some(18.0);
+                cfg.bypass_temp_max_c = Some(24.0);
+                cfg.bypass_indoor_min_temp_c = Some(20.0);
+                let field = match index {
+                    0 => {
+                        cfg.bypass_temp_min_c = Some(bad);
+                        "bypass_temp_min_c"
+                    }
+                    1 => {
+                        cfg.bypass_temp_max_c = Some(bad);
+                        "bypass_temp_max_c"
+                    }
+                    _ => {
+                        cfg.bypass_indoor_min_temp_c = Some(bad);
+                        "bypass_indoor_min_temp_c"
+                    }
+                };
+                let err = cfg.validate().unwrap_err();
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(field) && msg.contains(&bad.to_string()),
+                    "{field} = {bad} must fail naming field and value, got: {msg}"
+                );
+            }
+        }
+    }
+
+    /// Any non-null bypass field on a coreless type fails validation and init,
+    /// with init naming the unit and its type, whether or not the triple is complete.
+    #[test]
+    fn bypass_config_on_a_coreless_type_fails_validation_and_init_naming_unit_and_type() {
+        for (class, ventilation_type, type_name) in [
+            ("Balanced", "balanced", "Balanced"),
+            ("Ventilation Fan", "exhaust_fan", "ExhaustFan"),
+        ] {
+            for fields in [1u8, 3, 7] {
+                let mut cfg = minimal_ventilation_config();
+                cfg.ventilation_type = Some(ventilation_type.to_string());
+                if fields & 1 != 0 {
+                    cfg.bypass_temp_min_c = Some(18.0);
+                }
+                if fields & 2 != 0 {
+                    cfg.bypass_temp_max_c = Some(24.0);
+                }
+                if fields & 4 != 0 {
+                    cfg.bypass_indoor_min_temp_c = Some(20.0);
+                }
+                let err = cfg
+                    .validate()
+                    .expect_err("a coreless bypass must fail config validation");
+                assert!(
+                    err.to_string().contains(type_name),
+                    "fields {fields:b}: validation must name the type {type_name}, got: {err}"
+                );
+                let ec =
+                    EquipmentConfig::from_typed(class.to_string(), class.to_string(), cfg).unwrap();
+                let mut unit = Ventilation::new(ec.clone());
+                let err = unit
+                    .init(&ec, &env(10.0, 20.0))
+                    .expect_err("a coreless bypass must fail init");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(class) && msg.contains(type_name),
+                    "fields {fields:b}: the error must name the unit {class} and type \
+                     {type_name}, got: {msg}"
+                );
+            }
+        }
+    }
+
+    /// `resolved_parameters()` reports `bypass_configured` only for
+    /// heat-recovery types (`Hrv` and `Erv`), plus the three thresholds when
+    /// configured. Coreless types (`ExhaustFan` and `Balanced`) omit all
+    /// bypass parameters.
+    #[test]
+    fn resolved_parameters_report_the_bypass_configuration() {
+        let resolve = |cfg: &EquipmentConfig| {
+            let mut unit = Ventilation::new(cfg.clone());
+            unit.init(cfg, &env(10.0, 20.0)).expect("init");
+            let map: std::collections::HashMap<&str, (f64, hares_types::Unit)> = unit
+                .resolved_parameters()
+                .iter()
+                .map(|parameter| (parameter.name, (parameter.value, parameter.unit)))
+                .collect();
+            map
+        };
+
+        let threshold_fields = [
+            "bypass_temp_min_c",
+            "bypass_temp_max_c",
+            "bypass_indoor_min_temp_c",
+        ];
+
+        for (label, cfg) in [("HRV", hrv_config()), ("ERV", erv_config())] {
+            let reported = resolve(&cfg);
+            assert_eq!(
+                reported.get("bypass_configured"),
+                Some(&(0.0, hares_types::Unit::Dimensionless)),
+                "{label} with bypass disabled must publish bypass_configured = 0.0"
+            );
+            for field in threshold_fields {
+                assert!(
+                    !reported.contains_key(field),
+                    "{label} with disabled bypass must not publish {field}"
+                );
+            }
+        }
+
+        for (label, cfg) in [
+            ("HRV", hrv_config_with_bypass(18.0, 24.0, 20.0)),
+            ("ERV", erv_config_with_bypass(18.0, 24.0, 20.0)),
+        ] {
+            let reported = resolve(&cfg);
+            assert_eq!(
+                reported.get("bypass_configured"),
+                Some(&(1.0, hares_types::Unit::Dimensionless)),
+                "{label} with bypass configured must publish bypass_configured = 1.0"
+            );
+            assert_eq!(
+                reported.get("bypass_temp_min_c"),
+                Some(&(18.0, hares_types::Unit::Celsius)),
+                "{label} bypass_temp_min_c"
+            );
+            assert_eq!(
+                reported.get("bypass_temp_max_c"),
+                Some(&(24.0, hares_types::Unit::Celsius)),
+                "{label} bypass_temp_max_c"
+            );
+            assert_eq!(
+                reported.get("bypass_indoor_min_temp_c"),
+                Some(&(20.0, hares_types::Unit::Celsius)),
+                "{label} bypass_indoor_min_temp_c"
+            );
+        }
+
+        let exhaust_cfg = EquipmentConfig::from_typed(
+            "Exhaust".to_string(),
+            "Ventilation Fan".to_string(),
+            VentilationConfig {
+                ventilation_type: Some("exhaust_fan".to_string()),
+                ..minimal_ventilation_config()
+            },
+        )
+        .unwrap();
+        for (label, cfg) in [("ExhaustFan", exhaust_cfg), ("Balanced", balanced_config())] {
+            let reported = resolve(&cfg);
+            assert!(
+                !reported.contains_key("bypass_configured"),
+                "coreless {label} must not publish bypass_configured"
+            );
+            for field in threshold_fields {
+                assert!(
+                    !reported.contains_key(field),
+                    "coreless {label} must not publish {field}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2074,6 +2928,7 @@ mod tests {
                 latent_effectiveness: Some(0.0),
                 bypass_temp_min_c: None,
                 bypass_temp_max_c: None,
+                bypass_indoor_min_temp_c: None,
                 defrost_temp_c: None,
                 defrost_initial_time_fraction: None,
                 defrost_time_increase_rate_per_k: None,
@@ -2205,6 +3060,7 @@ mod tests {
             latent_effectiveness: None,
             bypass_temp_min_c: None,
             bypass_temp_max_c: None,
+            bypass_indoor_min_temp_c: None,
             defrost_temp_c: None,
             defrost_initial_time_fraction: None,
             defrost_time_increase_rate_per_k: None,
@@ -2585,6 +3441,7 @@ mod tests {
                 latent_effectiveness: Some(0.0),
                 bypass_temp_min_c: None,
                 bypass_temp_max_c: None,
+                bypass_indoor_min_temp_c: None,
                 defrost_temp_c: None,
                 defrost_initial_time_fraction: None,
                 defrost_time_increase_rate_per_k: None,
@@ -2595,7 +3452,8 @@ mod tests {
         )
         .unwrap();
         let mut fan = Ventilation::new(cfg.clone());
-        // 21°C is within the default bypass range [18, 24]°C
+        // A mild 21 °C outdoor temperature that an HRV would bypass, if the
+        // exhaust fan had a recovery core to bypass at all.
         let e = env(21.0, 22.0);
         fan.init(&cfg, &e).expect("init");
 
@@ -2622,7 +3480,7 @@ mod tests {
     #[test]
     fn effective_effectiveness_stored_after_step() {
         // Mild outdoor temp (above defrost, outside bypass range): rated effectiveness.
-        let cfg = hrv_config();
+        let cfg = hrv_config_with_bypass(18.0, 24.0, 18.0);
         let mut hrv = Ventilation::new(cfg.clone());
         let e_mild = env(10.0, 20.0); // below bypass min (18°C), above defrost (-5°C)
         hrv.init(&cfg, &e_mild).expect("init");
@@ -2729,6 +3587,7 @@ mod tests {
                 latent_effectiveness: Some(0.0),
                 bypass_temp_min_c: None,
                 bypass_temp_max_c: None,
+                bypass_indoor_min_temp_c: None,
                 defrost_temp_c: None,
                 defrost_initial_time_fraction: None,
                 defrost_time_increase_rate_per_k: None,
@@ -2820,6 +3679,7 @@ mod tests {
                 latent_effectiveness: Some(0.0),
                 bypass_temp_min_c: None,
                 bypass_temp_max_c: None,
+                bypass_indoor_min_temp_c: None,
                 defrost_temp_c: None,
                 defrost_initial_time_fraction: None,
                 defrost_time_increase_rate_per_k: None,
@@ -2872,6 +3732,7 @@ mod tests {
                 latent_effectiveness: Some(0.0),
                 bypass_temp_min_c: Some(18.0),
                 bypass_temp_max_c: Some(24.0),
+                bypass_indoor_min_temp_c: Some(18.0),
                 defrost_temp_c: None,
                 defrost_initial_time_fraction: None,
                 defrost_time_increase_rate_per_k: None,
@@ -2939,6 +3800,7 @@ mod tests {
                 latent_effectiveness: Some(0.0),
                 bypass_temp_min_c: None,
                 bypass_temp_max_c: None,
+                bypass_indoor_min_temp_c: None,
                 defrost_temp_c: None,
                 defrost_initial_time_fraction: None,
                 defrost_time_increase_rate_per_k: None,
@@ -2962,6 +3824,7 @@ mod tests {
                 latent_effectiveness: Some(0.0),
                 bypass_temp_min_c: None,
                 bypass_temp_max_c: None,
+                bypass_indoor_min_temp_c: None,
                 defrost_temp_c: None,
                 defrost_initial_time_fraction: None,
                 defrost_time_increase_rate_per_k: None,
@@ -3348,6 +4211,7 @@ mod tests {
                 latent_effectiveness: Some(0.0),
                 bypass_temp_min_c: None,
                 bypass_temp_max_c: None,
+                bypass_indoor_min_temp_c: None,
                 defrost_temp_c: None,
                 defrost_initial_time_fraction: None,
                 defrost_time_increase_rate_per_k: None,
