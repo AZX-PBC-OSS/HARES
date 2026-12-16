@@ -199,6 +199,27 @@ def test_input_schema_publishes_the_battery_hybrid_and_control_fields():
     assert fields["dc_dc_efficiency"]["value_type"] == "number"
 
 
+def test_input_schema_publishes_the_ventilation_bypass_fields():
+    """The opt-in economizer bypass's three fields, all required together,
+    are published on every ventilation override class the override
+    channel targets."""
+    import hares
+
+    schema = hares.input_schema()
+    classes = {class_schema["name"]: class_schema for class_schema in schema["override_classes"]}
+    for name in ("Ventilation Fan", "HRV", "ERV"):
+        assert name in classes, f"the schema publishes the {name} override class"
+        fields = {field["name"]: field for field in classes[name]["fields"]}
+        for field_name in (
+            "bypass_temp_min_c",
+            "bypass_temp_max_c",
+            "bypass_indoor_min_temp_c",
+        ):
+            field = fields.get(field_name)
+            assert field is not None, f"{name} publishes {field_name}"
+            assert field["value_type"] == "number", f"{field_name} is numeric"
+
+
 def test_input_schema_defaults_files_equal_files_read():
     import hares
     from hares import ParsedDefaults
