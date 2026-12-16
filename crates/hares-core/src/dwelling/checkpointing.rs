@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use chrono_tz::Tz;
 use hares_control::{DispatchRequest, PRIORITY_TIER_COUNT};
 use hares_envelope::{ElectricalSolver, FluidSolver, ThermalSolver};
+use hares_equipment::ComponentRollback;
 use hares_input::Destination;
 use hares_output::{MetricsCalculator, StreamingRecorder};
 use hares_types::{
@@ -1641,11 +1642,19 @@ impl Dwelling {
     /// incoming load stops at its first rejection, but a rollback that stops
     /// there would strand every later component at its partially restored
     /// state. Each failure retains its component name for the combined error.
+    ///
+    /// A [`ComponentRollback::RestoredWithHookError`] means a host adapter's
+    /// user hook raised during rollback, but the adapter restored its detached
+    /// pre-restore snapshot so live component state remains intact and must
+    /// not poison the dwelling.
     fn rollback_component_blobs(&mut self, equipment: &[&[u8]], actors: &[&[u8]]) -> Vec<String> {
         let mut errors = Vec::new();
         for (eq, blob) in self.equipment.iter_mut().zip(equipment) {
-            if let Err(err) = eq.load_state(blob) {
-                errors.push(format!("equipment '{}': {err}", eq.descriptor().name));
+            match eq.rollback_state(blob) {
+                ComponentRollback::Restored | ComponentRollback::RestoredWithHookError(_) => {}
+                ComponentRollback::Corrupted(err) => {
+                    errors.push(format!("equipment '{}': {err}", eq.descriptor().name));
+                }
             }
         }
         for (actor, blob) in self.actors.iter_mut().zip(actors) {
