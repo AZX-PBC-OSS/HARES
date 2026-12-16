@@ -1228,14 +1228,20 @@ pub(super) fn resolve_scheduled_loads(
             }
 
             // OCHRE hpxml.py:1703-1709: garage lighting is only created when a
-            // garage is modeled. A garage is modeled when a Garage zone exists —
-            // either from an `Enclosure/Garages` element or from walls
-            // referencing garage adjacency (ResStock style, where the zone
-            // carries no floor area but OCHRE's wall-geometry-derived garage
-            // area is positive, so the floor area alone must not gate this).
-            // HPXML files commonly carry garage lighting groups even for
-            // houses without any garage.
-            if location == "garage" && !has_garage_zone(building) {
+            // garage is modeled. A separate Garage zone exists either from an
+            // `Enclosure/Garages` element or from walls referencing garage
+            // adjacency (ResStock style, where the zone carries no floor area
+            // but OCHRE's wall-geometry-derived garage area is positive, so
+            // the floor area alone must not gate this). A conditioned garage
+            // (whether declared under `Enclosure/Garages` or referenced by a
+            // `garage - conditioned` surface) instead merges into the
+            // conditioned zone; its lighting must survive there because
+            // LightingGroup/Location has no conditioned-garage spelling. HPXML
+            // files commonly carry garage lighting groups even for houses
+            // without any garage.
+            let garage_zone_missing = location == "garage" && !has_garage_zone(building);
+            let conditioned_garage = garage_zone_missing && building.conditioned_garage_merged;
+            if garage_zone_missing && !conditioned_garage {
                 #[cfg(feature = "observe")]
                 tracing::info!(
                     target: "observe",
@@ -1279,6 +1285,14 @@ pub(super) fn resolve_scheduled_loads(
             };
 
             let mut params = Map::new();
+            if conditioned_garage {
+                // Garage Lighting normally auto-routes to a Garage zone. The
+                // explicit id preserves that heat in the merged conditioned
+                // zone without changing the garage schedule or equipment class.
+                let zone_id =
+                    super::resolve_hvac::conditioned_zone_id(building, "Garage Lighting")?;
+                params.insert("zone_id".to_string(), json!(zone_id));
+            }
             params.insert("annual_electric_j".to_string(), json!(annual_j));
             for (key, value) in extension_params {
                 params.insert(key, value);
@@ -1672,7 +1686,8 @@ fn appliance_site(
         "conditioned space"
         | "living space"
         | "basement - conditioned"
-        | "crawlspace - conditioned" => return Ok(ApplianceSite::ConditionedSpace),
+        | "crawlspace - conditioned"
+        | "garage - conditioned" => return Ok(ApplianceSite::ConditionedSpace),
         "outside"
         | "other housing unit"
         | "other heated space"
@@ -1911,10 +1926,13 @@ fn garage_floor_area_m2(building: &Building) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// A garage is modeled when a Garage zone exists, regardless of whether its
-/// floor area is populated (ResStock-style wall-referenced garages create the
-/// zone without an area). Mirrors OCHRE's positive garage floor area gate in
-/// hpxml.py:1703-1709, which is derived from garage wall geometry.
+/// A separate Garage zone exists, regardless of whether its floor area is
+/// populated (ResStock-style wall-referenced garages create the zone without
+/// an area). A conditioned garage merged into the conditioned zone returns
+/// false; garage lighting checks `building.conditioned_garage_merged` so its
+/// energy is preserved in the conditioned zone instead of dropped. Mirrors
+/// OCHRE's positive garage floor area gate in hpxml.py:1703-1709, which is
+/// derived from garage wall geometry.
 fn has_garage_zone(building: &Building) -> bool {
     building.models_garage()
 }
@@ -1974,6 +1992,7 @@ mod tests {
             "living space",
             "basement - conditioned",
             "crawlspace - conditioned",
+            "garage - conditioned",
         ] {
             assert_eq!(site(location).unwrap(), ApplianceSite::ConditionedSpace);
         }
@@ -1990,6 +2009,13 @@ mod tests {
         assert!(
             site("basement - unconditioned").is_err(),
             "a location whose zone the building does not model is an error"
+        );
+        assert!(
+            matches!(
+                site("attic - conditioned"),
+                Err(HpxmlError::InvalidField { .. })
+            ),
+            "the XSD does not permit a conditioned attic as an appliance location"
         );
         assert!(site("kitchen").is_err(), "not an HPXML appliance location");
     }
@@ -3734,6 +3760,7 @@ mod tests {
             has_flue_or_chimney: None,
             foundation_name: None,
             conditioned_foundation_merged: false,
+            conditioned_garage_merged: false,
             residential_facility_type: None,
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,

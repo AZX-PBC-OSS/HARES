@@ -109,6 +109,7 @@ fn minimal_building() -> hares_input::Building {
         has_flue_or_chimney: None,
         foundation_name: None,
         conditioned_foundation_merged: false,
+        conditioned_garage_merged: false,
         residential_facility_type: None,
         temperature_capacitance_multiplier: 7.0,
         hvac_deadband_c: None,

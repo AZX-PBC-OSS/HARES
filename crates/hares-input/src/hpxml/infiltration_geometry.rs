@@ -5,7 +5,10 @@
 //! an input lacking what one of them derives from fails only where it is
 //! used.
 
+use std::borrow::Cow;
+
 use hares_physics::units as conv;
+use hares_types::normalize_ascii;
 
 use super::HpxmlError;
 use super::building::{Building, ValueKind, XmlNode, parse_value_with_units};
@@ -15,21 +18,25 @@ use super::zone_geometry::{average_ceiling_height_m, surfaces};
 
 const CONDITIONED_SPACE: &str = "conditioned space";
 
-/// `location` with the HPXML 3 name of the conditioned space, "living
-/// space", read as its current one.
-fn canonical(location: &str) -> &str {
-    if location == "living space" {
-        CONDITIONED_SPACE
-    } else {
-        location
+/// Canonical name for the HPXML 3 "living space" label and the conditioned
+/// attic and garage locations that merge into the conditioned space.
+/// Normalizes ASCII case and surrounding whitespace consistently with
+/// `building::parse_zone_label`.
+fn canonical(location: &str) -> Cow<'static, str> {
+    let norm = normalize_ascii(location);
+    match norm.as_str() {
+        "living space" | "attic - conditioned" | "garage - conditioned" => {
+            Cow::Borrowed(CONDITIONED_SPACE)
+        }
+        _ => Cow::Owned(norm),
     }
 }
 
 /// The interior and exterior locations of `surface`, canonical.
 fn sides(interior: &str, surface: &XmlNode) -> (String, Option<String>) {
     (
-        canonical(interior).to_string(),
-        child_text(surface, &EXTERIOR_ADJACENT_TO).map(|e| canonical(&e).to_string()),
+        canonical(interior).into_owned(),
+        child_text(surface, &EXTERIOR_ADJACENT_TO).map(|e| canonical(&e).into_owned()),
     )
 }
 
@@ -412,7 +419,7 @@ pub fn infiltration_height_estimate_m(building: &Building) -> Result<f64, HpxmlE
             })?;
         let depth = parse_value_with_units(wall.child(&DEPTH_BELOW_GRADE), ValueKind::Length)?;
         let above_grade_m = (height - depth.unwrap_or(0.0)).max(0.0);
-        let canonical = canonical(&location).to_string();
+        let canonical = canonical(&location).into_owned();
         let entry = foundation_locations
             .iter_mut()
             .find(|(known, _)| *known == canonical);
@@ -465,4 +472,38 @@ pub fn infiltration_height_estimate_m(building: &Building) -> Result<f64, HpxmlE
     height_m += foundation_height_m;
 
     Ok(height_m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONDITIONED_SPACE, canonical};
+
+    /// The living space and conditioned attic or garage labels share one
+    /// canonical name (regardless of ASCII case or surrounding whitespace), so
+    /// the infiltration boundary and height helpers treat them consistently
+    /// with `building::parse_zone_label`.
+    #[test]
+    fn conditioned_locations_canonicalize_to_the_conditioned_space() {
+        for location in [
+            "living space",
+            "attic - conditioned",
+            "garage - conditioned",
+            "Living Space",
+            "Attic - Conditioned",
+            "  Garage - Conditioned  ",
+        ] {
+            assert_eq!(canonical(location), CONDITIONED_SPACE, "{location}");
+        }
+        for (location, expected) in [
+            ("attic - unvented", "attic - unvented"),
+            ("attic - vented", "attic - vented"),
+            ("garage", "garage"),
+            ("basement - unconditioned", "basement - unconditioned"),
+            ("outside", "outside"),
+            ("  Attic - Unvented ", "attic - unvented"),
+            ("Basement - Conditioned", "basement - conditioned"),
+        ] {
+            assert_eq!(canonical(location), expected, "{location}");
+        }
+    }
 }
