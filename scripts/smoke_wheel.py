@@ -20,26 +20,33 @@ directory is inside the repository.
 
 Usage::
 
-    smoke_wheel.py audit --wheel dist/example.whl --expected-tag cp312-abi3-manylinux_2_28_x86_64
+    smoke_wheel.py audit --wheel dist/example.whl --expected-tag cp312-abi3-manylinux_2_28_x86_64 \\
+        --defaults-dir python/hares/defaults
     smoke_wheel.py smoke --repo-root /path/to/checkout --expected-python 3.12 --venv /tmp/work/venv
+    smoke_wheel.py verify-interpreters --wheel-dir dist --repo-root . --pythons 3.12 3.13
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import subprocess
 import sys
+import tempfile
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 # Every wheel must carry the Limited-API extension, the stub and the type
 # marker, and must package the defaults tree inside the package.
-EXTENSION_MEMBER = "hares/_hares.abi3.so"
-STUB_MEMBER = "hares/_hares.pyi"
-TYPE_MARKER_MEMBER = "hares/py.typed"
-DEFAULTS_PREFIX = "hares/defaults/"
-TOP_LEVEL_DEFAULTS_PREFIX = "defaults/"
+EXTENSION_MEMBER: Final[str] = "hares/_hares.abi3.so"
+STUB_MEMBER: Final[str] = "hares/_hares.pyi"
+TYPE_MARKER_MEMBER: Final[str] = "hares/py.typed"
+DEFAULTS_PREFIX: Final[str] = "hares/defaults/"
+TOP_LEVEL_DEFAULTS_PREFIX: Final[str] = "defaults/"
+SUPPORTED_PYTHONS: Final[tuple[str, ...]] = ("3.12", "3.13")
 
 # Committed fixtures the smoke run loads. They live in the repository, not
 # in the OCHRE submodule, so the wheel CI checkout needs no submodule.
@@ -87,7 +94,22 @@ def _wheel_tags(metadata: str) -> list[str]:
     ]
 
 
-def audit(wheel_path: Path, expected_tag: str) -> None:
+def _collect_defaults_files(defaults_dir: Path) -> set[str]:
+    _require(defaults_dir.is_dir(), f"defaults directory does not exist: {defaults_dir}")
+    expected = {
+        entry.relative_to(defaults_dir).as_posix()
+        for entry in defaults_dir.rglob("*")
+        if entry.is_file()
+    }
+    _require(bool(expected), f"defaults directory contains no files: {defaults_dir}")
+    return expected
+
+
+def audit(
+    wheel_path: Path,
+    expected_tag: str,
+    defaults_dir: Path | None = None,
+) -> None:
     """Check the wheel archive against the platform tag it claims."""
     _require(wheel_path.is_file(), f"wheel does not exist: {wheel_path}")
     _require(
@@ -103,8 +125,29 @@ def audit(wheel_path: Path, expected_tag: str) -> None:
         )
         for member in (EXTENSION_MEMBER, STUB_MEMBER, TYPE_MARKER_MEMBER):
             _require(member in members, f"wheel is missing {member}")
-        defaults = [name for name in members if name.startswith(DEFAULTS_PREFIX)]
-        _require(bool(defaults), f"wheel carries no packaged defaults under {DEFAULTS_PREFIX}")
+        default_files = {
+            name[len(DEFAULTS_PREFIX) :]
+            for name in members
+            if name.startswith(DEFAULTS_PREFIX) and not name.endswith("/")
+        }
+        _require(
+            bool(default_files),
+            f"wheel carries no packaged defaults under {DEFAULTS_PREFIX}",
+        )
+        if defaults_dir is not None:
+            expected_defaults = _collect_defaults_files(defaults_dir)
+            missing = sorted(expected_defaults - default_files)
+            extra = sorted(default_files - expected_defaults)
+            if missing or extra:
+                details: list[str] = []
+                if missing:
+                    details.append(f"missing ({len(missing)}): {', '.join(missing)}")
+                if extra:
+                    details.append(f"unexpected ({len(extra)}): {', '.join(extra)}")
+                raise WheelCheckError(
+                    f"packaged defaults under {DEFAULTS_PREFIX} differ from {defaults_dir}: "
+                    + "; ".join(details)
+                )
         interpreter_specific = [
             name
             for name in members
@@ -251,16 +294,158 @@ def smoke(repo_root: Path, expected_python: str, venv: Path) -> None:
     )
 
 
+def _resolve_single_wheel(*, wheel: Path | None, wheel_dir: Path | None) -> Path:
+    if wheel_dir is not None:
+        _require(wheel_dir.is_dir(), f"wheel directory does not exist: {wheel_dir}")
+        wheels = sorted(wheel_dir.glob("*.whl"))
+        _require(
+            len(wheels) == 1,
+            f"expected exactly one wheel in {wheel_dir}, found {len(wheels)}",
+        )
+        return wheels[0].resolve()
+    _require(wheel is not None and wheel.is_file(), f"wheel does not exist: {wheel}")
+    assert wheel is not None
+    return wheel.resolve()
+
+
+def _venv_python(venv: Path) -> Path:
+    if os.name == "nt":
+        return venv / "Scripts" / "python.exe"
+    return venv / "bin" / "python"
+
+
+def _run_step(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+) -> None:
+    try:
+        completed = subprocess.run(list(cmd), cwd=cwd, env=env, check=False)
+    except FileNotFoundError as error:
+        raise WheelCheckError(f"required command not found: {cmd[0]}") from error
+    _require(
+        completed.returncode == 0,
+        f"command exited with status {completed.returncode}: {' '.join(cmd)}",
+    )
+
+
+def verify_interpreters(
+    *,
+    repo_root: Path,
+    pythons: Sequence[str] = SUPPORTED_PYTHONS,
+    wheel: Path | None = None,
+    wheel_dir: Path | None = None,
+) -> None:
+    """Install and smoke the identical wheel in fresh locked venvs per interpreter."""
+    resolved_wheel = _resolve_single_wheel(wheel=wheel, wheel_dir=wheel_dir)
+    resolved_repo = repo_root.resolve()
+    _require(resolved_repo.is_dir(), f"repository root does not exist: {resolved_repo}")
+    _require(bool(pythons), "expected at least one Python version to verify")
+    for pyver in pythons:
+        _require(
+            pyver in SUPPORTED_PYTHONS,
+            f"unsupported Python version {pyver!r}, expected one of {SUPPORTED_PYTHONS}",
+        )
+
+    expected_sha = _sha256(resolved_wheel)
+    script_path = Path(__file__).resolve()
+    base_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("VIRTUAL_ENV", "PYTHONPATH", "UV_PYTHON")
+    }
+
+    with tempfile.TemporaryDirectory(prefix="hares-wheel-smoke-") as tmp_root:
+        tmp_path = Path(tmp_root).resolve()
+        _require(
+            not tmp_path.is_relative_to(resolved_repo),
+            f"temporary directory resolves inside repository root: {tmp_path}",
+        )
+        for pyver in pythons:
+            current_sha = _sha256(resolved_wheel)
+            _require(
+                current_sha == expected_sha,
+                f"the wheel changed between smoke runs: expected {expected_sha}, got {current_sha}",
+            )
+            work = tmp_path / f"work-{pyver}"
+            work.mkdir(parents=True, exist_ok=True)
+            venv = work / "venv"
+            venv_python = _venv_python(venv)
+            _run_step(
+                ["uv", "venv", "--python", pyver, str(venv)],
+                cwd=resolved_repo,
+                env=base_env,
+            )
+            sync_env = {**base_env, "UV_PROJECT_ENVIRONMENT": str(venv)}
+            _run_step(
+                [
+                    "uv",
+                    "sync",
+                    "--locked",
+                    "--python",
+                    str(venv_python),
+                    "--no-install-project",
+                    "--no-dev",
+                ],
+                cwd=resolved_repo,
+                env=sync_env,
+            )
+            _run_step(
+                [
+                    "uv",
+                    "pip",
+                    "install",
+                    "--python",
+                    str(venv_python),
+                    "--no-deps",
+                    str(resolved_wheel),
+                ],
+                cwd=resolved_repo,
+                env=base_env,
+            )
+            _run_step(
+                [
+                    str(venv_python),
+                    str(script_path),
+                    "smoke",
+                    "--repo-root",
+                    str(resolved_repo),
+                    "--expected-python",
+                    pyver,
+                    "--venv",
+                    str(venv),
+                ],
+                cwd=work,
+                env=base_env,
+            )
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
     audit_parser = subcommands.add_parser("audit", help="inspect a built wheel archive")
     audit_parser.add_argument("--wheel", type=Path, required=True)
     audit_parser.add_argument("--expected-tag", required=True)
+    audit_parser.add_argument("--defaults-dir", type=Path, default=None)
     smoke_parser = subcommands.add_parser("smoke", help="import and run the installed wheel")
     smoke_parser.add_argument("--repo-root", type=Path, required=True)
-    smoke_parser.add_argument("--expected-python", choices=["3.12", "3.13"], required=True)
+    smoke_parser.add_argument("--expected-python", choices=list(SUPPORTED_PYTHONS), required=True)
     smoke_parser.add_argument("--venv", type=Path, required=True)
+    verify_parser = subcommands.add_parser(
+        "verify-interpreters",
+        help="smoke the identical wheel across isolated interpreter environments",
+    )
+    wheel_source = verify_parser.add_mutually_exclusive_group(required=True)
+    wheel_source.add_argument("--wheel", type=Path)
+    wheel_source.add_argument("--wheel-dir", type=Path)
+    verify_parser.add_argument("--repo-root", type=Path, required=True)
+    verify_parser.add_argument(
+        "--pythons",
+        nargs="+",
+        choices=list(SUPPORTED_PYTHONS),
+        default=list(SUPPORTED_PYTHONS),
+    )
     return parser.parse_args(argv)
 
 
@@ -269,11 +454,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "audit":
             try:
-                audit(args.wheel, args.expected_tag)
+                audit(args.wheel, args.expected_tag, defaults_dir=args.defaults_dir)
             except (zipfile.BadZipFile, UnicodeDecodeError) as error:
                 raise WheelCheckError(f"invalid wheel {args.wheel}: {error}") from error
-        else:
+        elif args.command == "smoke":
             smoke(args.repo_root, args.expected_python, args.venv)
+        else:
+            verify_interpreters(
+                wheel=args.wheel,
+                wheel_dir=args.wheel_dir,
+                repo_root=args.repo_root,
+                pythons=args.pythons,
+            )
     except WheelCheckError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

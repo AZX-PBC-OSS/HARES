@@ -71,7 +71,8 @@ jobs:
           wheel="${wheels[0]}"
           python3 scripts/smoke_wheel.py audit \
             --wheel "$wheel" \
-            --expected-tag cp312-abi3-manylinux_2_28_x86_64
+            --expected-tag cp312-abi3-manylinux_2_28_x86_64 \
+            --defaults-dir python/hares/defaults
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
           unzip -q "$wheel" hares/_hares.abi3.so -d "$work"
@@ -86,33 +87,10 @@ jobs:
           enable-cache: true
       - name: Smoke the identical wheel on Python 3.12 and 3.13
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-          repo_root="$(pwd)"
-          wheels=(dist/*.whl)
-          if [ "${#wheels[@]}" -ne 1 ]; then
-            echo "::error::expected exactly one wheel, found ${#wheels[@]}"
-            exit 1
-          fi
-          wheel="${wheels[0]}"
-          expected_sha="$(sha256sum "$wheel" | cut -d' ' -f1)"
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          for pyver in 3.12 3.13; do
-            current_sha="$(sha256sum "$wheel" | cut -d' ' -f1)"
-            if [ "$current_sha" != "$expected_sha" ]; then
-              echo "::error::the wheel changed between smoke runs"
-              exit 1
-            fi
-            work="$tmp/work-$pyver"
-            mkdir -p "$work"
-            uv venv --python "$pyver" "$work/venv"
-            UV_PROJECT_ENVIRONMENT="$work/venv" uv sync --locked \
-              --python "$work/venv/bin/python" --no-install-project --no-dev
-            uv pip install --python "$work/venv/bin/python" --no-deps "$wheel"
-            (cd "$work" && "$work/venv/bin/python" "$repo_root/scripts/smoke_wheel.py" \
-              smoke --repo-root "$repo_root" --expected-python "$pyver" --venv "$work/venv")
-          done
+          python3 scripts/smoke_wheel.py verify-interpreters \
+            --wheel-dir dist \
+            --repo-root . \
+            --pythons 3.12 3.13
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wheel-linux-x86_64
@@ -153,7 +131,8 @@ jobs:
           wheel="${wheels[0]}"
           python3 scripts/smoke_wheel.py audit \
             --wheel "$wheel" \
-            --expected-tag cp312-abi3-macosx_11_0_arm64
+            --expected-tag cp312-abi3-macosx_11_0_arm64 \
+            --defaults-dir python/hares/defaults
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
           unzip -q "$wheel" hares/_hares.abi3.so -d "$work"
@@ -165,38 +144,16 @@ jobs:
           fi
           load_commands="$(otool -l "$work/hares/_hares.abi3.so")"
           if printf '%s\n' "$load_commands" | grep -Eq 'cmd LC_RPATH'; then
+            printf '%s\n' "$load_commands"
             echo "::error::the extension records an LC_RPATH"
             exit 1
           fi
       - name: Smoke the identical wheel on Python 3.12 and 3.13
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-          repo_root="$(pwd)"
-          wheels=(dist/*.whl)
-          if [ "${#wheels[@]}" -ne 1 ]; then
-            echo "::error::expected exactly one wheel, found ${#wheels[@]}"
-            exit 1
-          fi
-          wheel="${wheels[0]}"
-          expected_sha="$(shasum -a 256 "$wheel" | cut -d' ' -f1)"
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          for pyver in 3.12 3.13; do
-            current_sha="$(shasum -a 256 "$wheel" | cut -d' ' -f1)"
-            if [ "$current_sha" != "$expected_sha" ]; then
-              echo "::error::the wheel changed between smoke runs"
-              exit 1
-            fi
-            work="$tmp/work-$pyver"
-            mkdir -p "$work"
-            uv venv --python "$pyver" "$work/venv"
-            UV_PROJECT_ENVIRONMENT="$work/venv" uv sync --locked \
-              --python "$work/venv/bin/python" --no-install-project --no-dev
-            uv pip install --python "$work/venv/bin/python" --no-deps "$wheel"
-            (cd "$work" && "$work/venv/bin/python" "$repo_root/scripts/smoke_wheel.py" \
-              smoke --repo-root "$repo_root" --expected-python "$pyver" --venv "$work/venv")
-          done
+          python3 scripts/smoke_wheel.py verify-interpreters \
+            --wheel-dir dist \
+            --repo-root . \
+            --pythons 3.12 3.13
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wheel-macos-arm64

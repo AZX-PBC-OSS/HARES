@@ -7,11 +7,16 @@ license.workspace = true
 
 [features]
 observe = ["hares-core/observe"]
-# The profiling summary's gate (core) plus the fleet's hook-install
-# invariant assertions, which read the leaf's panic-hook machinery: a
-# profiling build must carry the fleet's gate as well or those assertions
-# compile out while the hook is installed.
-profiling = ["hares-core/profiling", "hares-fleet/profiling"]
+# The profiling summary's gate (core), the fleet's hook-install invariant
+# assertions (which read the leaf's panic-hook machinery), and the
+# dev-dependency `frame_golden`'s counting allocator (which replaces this
+# crate's own test allocator under profiling so test binaries hold
+# exactly one global allocator).
+profiling = [
+    "hares-core/profiling",
+    "hares-fleet/profiling",
+    "frame_golden/profiling",
+]
 
 [lib]
 name = "_hares"
