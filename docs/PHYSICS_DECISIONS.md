@@ -3988,10 +3988,14 @@ capacity curves run per substep, and a non-finite COP fails closed through
 The outer step publishes exact Joule-over-`dt` averages: every power, heat,
 and gain channel accumulates `value_k * dt_sub_s` and divides once by the
 outer `dt_s`, so a reported electric power is the energy-weighted mean of the
-substeps rather than the final substep's value. The jacket loss is the
-pre-mixing `StratifiedTank::applied_skin_loss_w` summed over substeps and
-written to `ThermalCategory::JacketLoss` when its magnitude exceeds `1e-3 W`,
-and to the node telemetry on every partitioned step. The effective `tk::COP` is
+substeps rather than the final substep's value. On partitioned steps, the
+published jacket loss power is the duration-weighted average of the pre-mixing
+`StratifiedTank::applied_skin_loss_w` across substeps
+(`sum(applied_skin_loss_w * dt_sub_s) / dt_s`), written to
+`ThermalCategory::JacketLoss` when its magnitude exceeds `1e-3 W` and to the
+node telemetry on every partitioned step (the single-substep `dt <= 300 s`
+path retains post-mixing `StratifiedTank::skin_loss_w()` for bitwise parity).
+The effective `tk::COP` is
 `sum_delivered_hp_j / sum_comp_elec_j` clamped to `[0, 8]`, and the unclamped
 `zone_heat_extraction_w = delivered_hp - compressor` is preserved. `step` and
 `load_state` share one `aggregate_operating_mode` helper so both
@@ -4012,11 +4016,17 @@ compressor start mid-draw. Every `dt <= 300 s` run is bitwise identical: the
 manifests and all 13 60 s OCHRE parity fixtures are unchanged. The three
 900 s `cz4a_ashp_hpwh` manifests move because their 900 s HPWH steps now
 sub-step, and because the heat pump's evaporator cools its zone the movement
-reaches the coupled HVAC and envelope ledgers as well. On `full_year_900s_dst`
-the heat pump water heating rises `1038.991` to `1057.977 kWh` (its peak draw
-rising `0.6607` to `4.501 kW`), the space heating falls `4989.148` to
-`4983.868 kWh`, the space cooling falls `381.774` to `377.090 kWh`, and
-`unmet_load_hours` falls `191.0` to `168.0`; the two short windows move their
-water heating by less than `0.8 kWh` and their space heating by less than
-`1.4 kWh`. The exact per-manifest columns and metric deltas are recorded in
-`docs/python.md` under "Numeric changes".
+reaches the coupled HVAC and envelope ledgers as well. On `full_year_900s_dst`,
+electric end-use energy (`total_energy_kwh.per_end_use`) moves as follows:
+`water_heating` rises `1038.991` to `1057.977 kWh` (with peak water-heating
+draw rising `0.6607` to `4.501 kW`), `hvac_heating` falls `4989.148` to
+`4983.868 kWh`, and `hvac_cooling` falls `381.774` to `377.090 kWh` (the
+corresponding envelope thermal loads `envelope_loads_kwh` move from
+`10047.125` to `10034.294 kWh` for `hvac_heating_kwh` and from `372.560` to
+`363.454 kWh` for `hvac_cooling_kwh`), while `unmet_load_hours` falls `191.0`
+to `168.0`. On the two short windows (`weather_wrap_900s` and
+`leap_year_february_900s`), electric `water_heating` moves by less than
+`0.8 kWh`, electric `hvac_heating` by less than `0.9 kWh`, and envelope
+thermal `hvac_heating_kwh` by less than `1.4 kWh`. The exact per-manifest
+columns and metric deltas are recorded in `docs/python.md` under "Numeric
+changes".

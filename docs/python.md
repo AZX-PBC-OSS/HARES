@@ -1209,32 +1209,38 @@ Maturin builds against the Python in the active virtualenv. Verify with
   Indoor (C)`, `ASHP Heater Electric Power (kW)`, `Heat Pump Water Heater
   Electric Power (kW)`, `HVAC Heating End Use Electric Power (kW)`, `Water
   Heating End Use Electric Power (kW)`, `Temperature - Attic (C)`, and `Unmet
-  HVAC Load (C)`. Its water heating rises `12.181` to `12.937` kWh and its
-  heating falls `284.994` to `283.602` kWh; `comfort_hours` rises `92.75` to
-  `93.25` and `unmet_load_hours` falls `3.25` to `2.75`; the heating COP and
-  runtime fraction move `1.738206` to `1.738581` and `0.963542` to `0.96875`;
-  net energy falls `232.585` to `232.506` kWh and peak import falls `6.8711`
-  to `6.5094` kW. The envelope ledgers move with the coupled zone:
-  `opaque_conduction` `-110.743` to `-108.829`, `window_conduction` `-80.079`
-  to `-80.052`, `ventilation` `-71.587` to `-71.563`, `infiltration` `-10.484`
-  to `-10.481`, `internal_mass` `6.770` to `7.002`, and `duct_loss` `63.150`
-  to `62.841` kWh. Its warm-up changes from converged in 2 days to the 25-day
-  cap without convergence: the final maximum-temperature residual is
-  `0.415623` delta C against the `0.4` tolerance (minimum-temperature residual
-  `0.006230` delta C), so health records the non-convergence and the run
-  proceeds with the documented warning.
+  HVAC Load (C)`. Its electric end uses (`total_energy_kwh.per_end_use`) move
+  as follows: `water_heating` rises `12.181` to `12.937` kWh and
+  `hvac_heating` falls `163.959` to `163.123` kWh. Its envelope thermal
+  heating load (`envelope_loads_kwh.hvac_heating_kwh`) falls `284.994` to
+  `283.602` kWh; `comfort_hours` rises `92.75` to `93.25` and
+  `unmet_load_hours` falls `3.25` to `2.75`; the heating COP and runtime
+  fraction move `1.738206` to `1.738581` and `0.963542` to `0.96875`; net
+  energy falls `232.585` to `232.506` kWh and peak import falls `6.8711` to
+  `6.5094` kW. The envelope ledgers (`envelope_loads_kwh`) move with the
+  coupled zone: `opaque_conduction` `-110.743` to `-108.829`,
+  `window_conduction` `-80.079` to `-80.052`, `ventilation` `-71.587` to
+  `-71.563`, `infiltration` `-10.484` to `-10.481`, `internal_mass` `6.770`
+  to `7.002`, and `duct_loss` `63.150` to `62.841` kWh. Its warm-up changes
+  from converged in 2 days to the 25-day cap without convergence: the final
+  maximum-temperature residual is `0.415623` delta C against the `0.4`
+  tolerance (minimum-temperature residual `0.006230` delta C), so health
+  records the non-convergence and the run proceeds with the documented
+  warning.
 
   `leap_year_february_900s` (5-day window from 2024-02-27) moves the same 9
-  frame columns. Its water heating rises `13.744` to `13.923` kWh and its
-  heating rises `192.384` to `192.597` kWh; `comfort_hours` rises `93.5` to
-  `93.75` and `unmet_load_hours` falls `2.5` to `2.25`; the heating COP rises
-  `2.090519` to `2.093001` while its runtime fraction falls `0.9375` to
-  `0.929688`; net energy rises `163.505` to `163.676` kWh. Its envelope
-  ledgers move by less than a tenth of a percent (`opaque_conduction`
-  `-88.542` to `-88.310`, `window_conduction` `-51.231` to `-51.242`,
-  `ventilation` `-44.019` to `-44.028`, `infiltration` `-4.130` to `-4.128`,
-  `internal_mass` `5.995` to `5.914`, and `duct_loss` `42.629` to `42.676`
-  kWh).
+  frame columns. Its electric end uses (`total_energy_kwh.per_end_use`) move
+  as follows: `water_heating` rises `13.744` to `13.923` kWh and
+  `hvac_heating` falls `92.027` to `92.020` kWh. Its envelope thermal heating
+  load (`envelope_loads_kwh.hvac_heating_kwh`) rises `192.384` to `192.597`
+  kWh; `comfort_hours` rises `93.5` to `93.75` and `unmet_load_hours` falls
+  `2.5` to `2.25`; the heating COP rises `2.090519` to `2.093001` while its
+  runtime fraction falls `0.9375` to `0.929688`; net energy rises `163.505`
+  to `163.676` kWh. Its envelope ledgers (`envelope_loads_kwh`) move slightly
+  with the coupled zone (`opaque_conduction` `-88.542` to `-88.310`,
+  `window_conduction` `-51.231` to `-51.242`, `ventilation` `-44.019` to
+  `-44.028`, `infiltration` `-4.130` to `-4.128`, `internal_mass` `5.995` to
+  `5.914`, and `duct_loss` `42.629` to `42.676` kWh).
 
   `full_year_900s_dst` (full year 2023, `-F dst`) moves 11 frame columns:
   `Total Electric Power (kW)`, `Total Reactive Power (kVAR)`, `Temperature -
@@ -1242,18 +1248,22 @@ Maturin builds against the Python in the active virtualenv. Verify with
   (kW)`, `Heat Pump Water Heater Electric Power (kW)`, `HVAC Heating End Use
   Electric Power (kW)`, `HVAC Cooling End Use Electric Power (kW)`, `Water
   Heating End Use Electric Power (kW)`, `Temperature - Attic (C)`, and `Unmet
-  HVAC Load (C)`. Its water heating rises `1038.991` to `1057.977` kWh with
-  the peak water heating draw rising `0.6607` to `4.501` kW, and its heating
-  falls `4989.148` to `4983.868` kWh while cooling falls `381.774` to
-  `377.090` kWh; `comfort_hours` rises `8569.0` to `8592.0` and
-  `unmet_load_hours` falls `191.0` to `168.0`; the cooling COP falls `0.975864`
-  to `0.963840` and the cooling seasonal EER falls `3.329785` to `3.288758`,
-  while the heating COP is essentially flat (`2.013796` to `2.013355`); net
-  energy rises `11219.812` to `11228.832` kWh. The envelope ledgers move with
-  the coupled zone: `opaque_conduction` `-4569.211` to `-4575.643`,
-  `window_conduction` `-3068.960` to `-3070.792`, `ventilation` `-2757.979`
-  to `-2758.678`, `infiltration` `-296.406` to `-296.663`, `internal_mass`
-  `447.840` to `447.033`, and `duct_loss` `2156.722` to `2155.579` kWh.
+  HVAC Load (C)`. Its electric end uses (`total_energy_kwh.per_end_use`) move
+  as follows: `water_heating` rises `1038.991` to `1057.977` kWh (with peak
+  water heating draw rising `0.6607` to `4.501` kW), `hvac_heating` falls
+  `4989.148` to `4983.868` kWh, and `hvac_cooling` falls `381.774` to
+  `377.090` kWh. Its envelope thermal loads (`envelope_loads_kwh`) move from
+  `10047.125` to `10034.294` kWh for `hvac_heating_kwh` and from `372.560` to
+  `363.454` kWh for `hvac_cooling_kwh`; `comfort_hours` rises `8569.0` to
+  `8592.0` and `unmet_load_hours` falls `191.0` to `168.0`; the cooling COP
+  falls `0.975864` to `0.963840` and the cooling seasonal EER falls
+  `3.329785` to `3.288758`, while the heating COP is essentially flat
+  (`2.013796` to `2.013355`); net energy rises `11219.812` to `11228.832`
+  kWh. The envelope ledgers (`envelope_loads_kwh`) move with the coupled
+  zone: `opaque_conduction` `-4569.211` to `-4575.643`, `window_conduction`
+  `-3068.960` to `-3070.792`, `ventilation` `-2757.979` to `-2758.678`,
+  `infiltration` `-296.406` to `-296.663`, `internal_mass` `447.840` to
+  `447.033`, and `duct_loss` `2156.722` to `2155.579` kWh.
 
 - 2026-12-15: a ResStock AMY CSV's opaque sky cover is now estimated from the
   measured diffuse fraction, `N = 10.0 * (DHI / GHI)²` tenths on daytime rows

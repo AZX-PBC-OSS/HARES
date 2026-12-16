@@ -301,11 +301,15 @@ commits stay once-per-step.
 
 The outer step reports energy-weighted averages: every electric, reactive,
 delivered-heat, zone/wall/latent-gain, unmet-load, and jacket-loss channel
-accumulates `value * dt_sub` and divides once by the outer `dt`. The jacket
-loss is the pre-step `StratifiedTank::applied_skin_loss_w` (the pre-mixing
-`total_skin_loss_w` the tank already computed) summed over substeps, and the
-reported `tk::COP` is `sum_delivered_hp_j / sum_comp_elec_j` clamped to
-`[0, 8]` with the unclamped zone heat extraction preserved. `tk::CAP_MULT`
+accumulates `value * dt_sub` and divides once by the outer `dt`. On
+partitioned steps, the published jacket-loss power is the duration-weighted
+average of the pre-step `StratifiedTank::applied_skin_loss_w` (the pre-mixing
+`total_skin_loss_w` the tank already computed) across substeps
+(`sum(applied_skin_loss_w * dt_sub_s) / dt_s`), while single-substep
+(`dt <= 300 s`) steps retain post-mixing `StratifiedTank::skin_loss_w()` for
+bitwise parity. The reported `tk::COP` is
+`sum_delivered_hp_j / sum_comp_elec_j` clamped to `[0, 8]` with the unclamped
+zone heat extraction preserved. `tk::CAP_MULT`
 is the mean of the substep multipliers weighted by seconds with positive
 compressor electric power, or the duration-weighted average when every
 substep has zero compressor electric power. `step` and `load_state` share one
