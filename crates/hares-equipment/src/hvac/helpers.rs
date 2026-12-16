@@ -440,6 +440,15 @@ pub fn update_heating_control(
     env: &EnvironmentState,
     equipment_name: &str,
 ) -> crate::Result<OperatingMode> {
+    // A unit declared to serve none of its axis load (`space_fraction <= 0.0`)
+    // stays in `Standby`: it delivers no heat and draws no power. The declared
+    // fraction no longer scales runtime output; the sequential allocator owns
+    // the served share, and the override guard above the callers' normal
+    // thermostat path prevents forced heating from bypassing this contract.
+    if hvac.config.space_fraction <= 0.0 {
+        hvac.runtime.duty_cycle = 0.0;
+        return Ok(OperatingMode::Standby);
+    }
     if simple_heating_safety_cutoff(hvac, env, equipment_name) {
         return Ok(OperatingMode::Off);
     }
@@ -737,10 +746,10 @@ pub fn apply_simple_mode_override_and_dr(
 /// Apply ModeOverride and DemandResponse effects in `update_control` for simple
 /// heating-only equipment.
 ///
-/// Returns `Some(mode)` when a control override took effect (the caller should
-/// return that mode immediately). Returns `None` if normal thermostat control
-/// should proceed. When `Some(Off)` is returned, the caller should also zero
-/// the duty cycle.
+/// Returns `Some(mode)` when a configured Standby or control override took
+/// effect (the caller should return that mode immediately). Returns `None` if
+/// normal thermostat control should proceed. When `Some(Off)` is returned, the
+/// caller should also zero the duty cycle.
 pub fn apply_simple_mode_override_in_control(
     hvac: &mut HvacEquipment,
     mode_override: &mut Option<OperatingMode>,
@@ -748,6 +757,12 @@ pub fn apply_simple_mode_override_in_control(
     equipment_name: &str,
     env: &EnvironmentState,
 ) -> Option<OperatingMode> {
+    // Configured zero service precedes every override: forcing heat must not
+    // re-arm a unit whose declared fraction holds it out of service.
+    if hvac.config.space_fraction <= 0.0 {
+        hvac.runtime.duty_cycle = 0.0;
+        return Some(OperatingMode::Standby);
+    }
     // Forced heating takes priority over thermostat and DR control, not over
     // the conditioned-zone safety cutoff.
     if matches!(

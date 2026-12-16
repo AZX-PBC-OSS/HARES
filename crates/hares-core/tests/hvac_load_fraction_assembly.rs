@@ -10,12 +10,14 @@
 //! assertions read the equipment's own published flows after a step, not
 //! an internal config field.
 //!
-//! The cooling and heat-pump heating classes enforce First-Law conservation
-//! at the service boundary: the served thermal and moisture delivery scales
-//! with the fraction exactly as the metered electric input does, so the
+//! The declared fraction no longer scales the served surface: it is validated
+//! into the roster-frozen sequential-allocation plan, which asks each real
+//! system for its share of the load and covers the unserved remainder with the
+//! virtual `ResidualIdealHvac`. The served thermal and moisture delivery still
+//! balances the metered electric input at the unit's own part-load COP, so the
 //! delivered output per metered watt is not inflated by `1 / sf`. The
-//! end-to-end tests below drive the assembled dwellings through the
-//! production step pipeline, which validates every successful HVAC step with
+//! end-to-end tests below drive the assembled dwellings through the production
+//! step pipeline, which validates every successful HVAC step with
 //! `verify_equipment_thermal_consistency`.
 //!
 //! The same module owns the transient control-signal `LoadFraction`: a Step 2
@@ -30,11 +32,16 @@ use chrono::{Duration, TimeZone};
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_core::actor::Actor;
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
+use hares_equipment::{
+    ElectricBaseboardConfig, EquipmentConfig, EquipmentRegistry, HvacSetpointConfig,
+    IdealHvacConfig,
+};
 use hares_input::{
     DefaultsSource, InputSource, SimulationConfig, SiteLocationOverride, WeatherInput,
 };
 use hares_types::{ControlSignal, CoreOutput, EnvironmentState, HaresError, TelemetryField};
 
+mod common;
 #[path = "../../../tests/support/denver_offset.rs"]
 mod denver_offset;
 
@@ -46,6 +53,23 @@ fn fixture(name: &str) -> PathBuf {
     project_root()
         .join("tests/fixtures/hpxml/ochre_samples")
         .join(name)
+}
+
+/// [`config`] with an overridden timestep, so a fine-timestep test exercises
+/// the sequential-allocation ideal-capacity mode the coarse timestep reaches
+/// automatically.
+fn config_at_res(
+    hpxml: &Path,
+    month: u32,
+    day: u32,
+    hour: u32,
+    duration_hours: i64,
+    overrides: Option<serde_json::Value>,
+    time_res_seconds: i64,
+) -> DwellingConfig {
+    let mut cfg = config(hpxml, month, day, hour, duration_hours, overrides);
+    cfg.settings.sim_config.time_res = Duration::seconds(time_res_seconds);
+    cfg
 }
 
 fn config(
@@ -102,6 +126,63 @@ fn config(
     }
 }
 
+/// Two programmatic baseboards in stable insertion order on one heating
+/// axis. The high primary and secondary targets are independent so the same
+/// fixture covers both capacity spillover and staged-setpoint solves.
+fn two_baseboard_dwelling(
+    primary_capacity_w: f64,
+    secondary_capacity_w: f64,
+    primary_target_c: f64,
+    secondary_target_c: f64,
+) -> Dwelling {
+    let (_dir, path) = home_with_heating_fraction("0.0");
+    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+        .expect("the January dwelling builds");
+    let registry = EquipmentRegistry::new();
+    for (name, fraction, capacity_w, target_c) in [
+        (
+            "Primary Baseboard",
+            0.6,
+            primary_capacity_w,
+            primary_target_c,
+        ),
+        (
+            "Secondary Baseboard",
+            0.4,
+            secondary_capacity_w,
+            secondary_target_c,
+        ),
+    ] {
+        let config = EquipmentConfig::from_typed(
+            name.to_string(),
+            "Electric Baseboard".to_string(),
+            ElectricBaseboardConfig {
+                zone_id: Some(1),
+                capacity_w,
+                eir: 1.0,
+                fraction_load_served: Some(fraction),
+                setpoint: HvacSetpointConfig {
+                    heating_setpoint_c: Some(target_c),
+                    cooling_setpoint_c: Some(35.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("the baseboard config builds");
+        let mut equipment = registry
+            .create("Electric Baseboard", config.clone())
+            .expect("the baseboard creates");
+        equipment
+            .init(&config, dwelling.latest_env())
+            .expect("the baseboard initializes");
+        dwelling
+            .add_equipment(equipment)
+            .expect("the baseboard joins the roster");
+    }
+    dwelling
+}
+
 /// The heating fraction of `base.xml` replaced with `value`, written to a
 /// fresh temporary home. The anchor is the one `FractionHeatLoadServed`
 /// element the fixture carries.
@@ -118,6 +199,29 @@ fn home_with_heating_fraction(value: &str) -> (tempfile::TempDir, PathBuf) {
         &format!("<FractionHeatLoadServed>{value}</FractionHeatLoadServed>"),
         1,
     );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("home.xml");
+    std::fs::write(&path, edited).expect("the edited HPXML writes");
+    (dir, path)
+}
+
+/// The `base.xml` sample home with both its heating and its cooling served
+/// fraction set to `value`, written to a fresh temporary home. A unit that
+/// serves both axes (the ideal fallback) is a candidate of both axes, so a
+/// composition carrying one needs the host to leave room on both.
+fn home_with_both_fractions(value: &str) -> (tempfile::TempDir, PathBuf) {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let edited = base
+        .replacen(
+            "<FractionHeatLoadServed>1.0</FractionHeatLoadServed>",
+            &format!("<FractionHeatLoadServed>{value}</FractionHeatLoadServed>"),
+            1,
+        )
+        .replacen(
+            "<FractionCoolLoadServed>1.0</FractionCoolLoadServed>",
+            &format!("<FractionCoolLoadServed>{value}</FractionCoolLoadServed>"),
+            1,
+        );
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("home.xml");
     std::fs::write(&path, edited).expect("the edited HPXML writes");
@@ -234,40 +338,11 @@ fn assert_scales_by(partial: f64, full: f64, fraction: f64, surface: &str) {
     );
 }
 
-/// Assert the intensive COP is invariant between the two runs and the
-/// delivered output per metered watt is invariant and no larger than the coil
-/// COP, so the delivered efficiency is not inflated by `1 / sf`. Each
-/// `delivered_cop` is the served output per metered watt as a positive
-/// magnitude (heating output over input, cooling magnitude over input).
-fn assert_cop_invariant(
-    full_cop: f64,
-    partial_cop: f64,
-    full_delivered_cop: f64,
-    partial_delivered_cop: f64,
-    surface: &str,
-) {
-    assert!(
-        (full_cop - partial_cop).abs() < 1e-9,
-        "the intensive COP must stay invariant under space_fraction for '{surface}': \
-         full={full_cop}, partial={partial_cop}"
-    );
-    assert!(
-        (full_delivered_cop - partial_delivered_cop).abs() < 1e-9,
-        "the delivered {surface} per metered watt must not be inflated by 1 / sf: \
-         full={full_delivered_cop}, partial={partial_delivered_cop}"
-    );
-    assert!(
-        partial_delivered_cop < full_cop,
-        "the delivered {surface} after duct loss cannot exceed the coil COP: \
-         delivered={partial_delivered_cop}, cop={full_cop}"
-    );
-}
-
 /// A January step built from a partial `FractionHeatLoadServed` delivers
 /// the fraction of the heating the same step delivers at 1.0: the HPXML
-/// fraction reaches the assembled furnace's runtime scaling. The two
-/// dwellings start from the same state, so the delivered output ratio is
-/// the fraction.
+/// fraction reaches the assembled furnace's sequential-allocation request.
+/// The two dwellings start from the same state, so the delivered output ratio
+/// is the fraction, and the virtual residual makes up the rest.
 #[test]
 fn partial_hpxml_heating_fraction_scales_the_assembled_heater() {
     let (_full_dir, full_path) = home_with_heating_fraction("1.0");
@@ -296,6 +371,667 @@ fn partial_hpxml_heating_fraction_scales_the_assembled_heater() {
     assert!(
         (electric_ratio - 0.4).abs() < 1e-6,
         "the HPXML fraction must scale the assembled furnace's metered input too: ratio={electric_ratio}"
+    );
+
+    // The virtual residual serves the unserved 0.6 share, so the partial
+    // dwelling reaches the same zone temperature as the full-fraction one up
+    // to the residual-versus-duct interaction: the residual is a virtual ideal
+    // injection with no duct path, while the real furnace's share carries its
+    // duct DSE, so the partial zone can land marginally warmer.
+    assert!(
+        partial
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w
+            > 0.0,
+        "the unserved heating share must reach the dedicated residual category"
+    );
+    let full_temp = full.latest_env().zones[0].temperature_c;
+    let partial_temp = partial.latest_env().zones[0].temperature_c;
+    assert!(
+        (full_temp - partial_temp).abs() < 0.2,
+        "the residual must make up the unserved heating share: \
+         full={full_temp}, partial={partial_temp}"
+    );
+}
+
+/// A nonzero real share below the window interlock's 1 W delivery threshold
+/// still represents an active partial-fraction system. Its virtual remainder
+/// must serve the rest of the zone load rather than being suppressed with it.
+#[test]
+fn tiny_real_heating_share_does_not_suppress_the_residual() {
+    let (_dir, path) = home_with_heating_fraction("0.00001");
+    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+        .expect("the tiny-fraction dwelling builds");
+
+    dwelling.step().expect("the tiny-fraction dwelling steps");
+
+    let real_heat = thermal_output_w(&dwelling, "Gas Furnace");
+    assert!(
+        real_heat > 0.0 && real_heat <= 1.0,
+        "the fixture must isolate the sub-threshold real-delivery boundary: {real_heat}"
+    );
+    assert!(
+        dwelling
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w
+            > 0.0,
+        "an active tiny real share must still activate its virtual remainder"
+    );
+}
+
+/// A `(zone, axis)` aggregate declared fraction above the 1.01 ceiling fails
+/// the dwelling build at roster freeze, naming the axis and the participating
+/// systems. The multi-system fixture serves heating at 1.0, so raising one
+/// heater to 1.0 over-serves the axis and must be refused.
+#[test]
+fn roster_freeze_rejects_an_over_served_axis() {
+    let hpxml = fixture("base-hvac-multiple.xml");
+    let err = Dwelling::from_config(config(
+        &hpxml,
+        1,
+        15,
+        10,
+        1,
+        Some(serde_json::json!({"ASHP Heater": {"fraction_heating_load_served": 1.0}})),
+    ))
+    .err()
+    .expect("an over-served heating axis must fail the build");
+    let message = err.to_string();
+    assert!(
+        message.contains("aggregate declared load fraction") && message.contains("heating"),
+        "the rejection must name the aggregate and the axis: {message}"
+    );
+    assert!(
+        message.contains("ASHP Heater"),
+        "the rejection must name a participating system: {message}"
+    );
+}
+
+/// A separate heat-pump backup is not another non-backup claimant on the
+/// zone's heating load. The HPXML resolver accepts a full-fraction heat pump
+/// beside its full-fraction separate backup; roster freezing must preserve
+/// that valid composition rather than adding the backup's fraction again.
+#[test]
+fn separate_heat_pump_backup_does_not_overserve_the_heating_axis() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let heat_pump = r#"<HeatPump>
+        <SystemIdentifier id="HeatPump1"/>
+        <HeatPumpType>air-to-air</HeatPumpType>
+        <HeatPumpFuel>electricity</HeatPumpFuel>
+        <HeatingCapacity>18000</HeatingCapacity>
+        <CoolingCapacity>18000</CoolingCapacity>
+        <BackupType>separate</BackupType>
+        <BackupSystem idref="HeatingSystem1"/>
+        <FractionHeatLoadServed>1.0</FractionHeatLoadServed>
+        <FractionCoolLoadServed>0.0</FractionCoolLoadServed>
+        <AnnualCoolingEfficiency><Units>SEER2</Units><Value>15.0</Value></AnnualCoolingEfficiency>
+        <AnnualHeatingEfficiency><Units>HSPF2</Units><Value>8.5</Value></AnnualHeatingEfficiency>
+    </HeatPump>"#;
+    let edited = base.replace("</HVACPlant>", &format!("{heat_pump}</HVACPlant>"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("home.xml");
+    std::fs::write(&path, edited).expect("the edited HPXML writes");
+
+    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+        .expect("a heat pump and its separate backup form a valid dwelling");
+    assert!(
+        dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "ASHP Heater"),
+        "the assembled dwelling carries the heat pump's heating side"
+    );
+
+    // The backup does not count toward the aggregate, so it is held at a zero
+    // sequential share: the primary serves the January heating call and the
+    // furnace never runs alongside it.
+    dwelling.step().expect("the dwelling steps");
+    assert!(
+        thermal_output_w(&dwelling, "ASHP Heater") > 0.0,
+        "the heat pump must serve the heating call"
+    );
+    assert_eq!(
+        thermal_output_w(&dwelling, "Gas Furnace"),
+        0.0,
+        "the separate backup must not over-serve the heating axis"
+    );
+}
+
+/// A grid outage suppresses the sequential residual together with the real
+/// delivery: the partial-fraction dwelling under a blackout reaches the same
+/// zone temperature as the full-fraction one, because neither receives the
+/// virtual share.
+#[test]
+fn an_outage_suppresses_the_sequential_residual() {
+    let (_partial_dir, partial_path) = home_with_heating_fraction("0.4");
+    let (_full_dir, full_path) = home_with_heating_fraction("1.0");
+    let mut partial = Dwelling::from_config(config(&partial_path, 1, 15, 10, 1, None))
+        .expect("the partial-fraction dwelling builds");
+    let mut full = Dwelling::from_config(config(&full_path, 1, 15, 10, 1, None))
+        .expect("the full-fraction dwelling builds");
+    partial
+        .set_grid_voltage(0.0)
+        .expect("the partial outage applies");
+    full.set_grid_voltage(0.0).expect("the full outage applies");
+    partial.step().expect("the partial dwelling steps");
+    full.step().expect("the full dwelling steps");
+
+    assert_eq!(
+        thermal_output_w(&partial, "Gas Furnace"),
+        0.0,
+        "the furnace delivers nothing under a blackout"
+    );
+    assert_eq!(
+        thermal_output_w(&full, "Gas Furnace"),
+        0.0,
+        "the full-fraction furnace delivers nothing under a blackout"
+    );
+    assert_eq!(
+        partial
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w,
+        0.0,
+        "a blackout must leave the residual category at zero"
+    );
+    let partial_temp = partial.latest_env().zones[0].temperature_c;
+    let full_temp = full.latest_env().zones[0].temperature_c;
+    assert!(
+        (partial_temp - full_temp).abs() < 1e-9,
+        "the residual must be suppressed with the real delivery under a blackout: \
+         partial={partial_temp}, full={full_temp}"
+    );
+}
+
+/// A battery-backed island keeps the real heater available but cannot supply
+/// the grid-connected virtual remainder. The islanded real unit still runs;
+/// only the residual is suppressed.
+#[test]
+fn an_island_suppresses_only_the_sequential_residual() {
+    let (_dir, path) = home_with_heating_fraction("0.4");
+    let (_full_dir, full_path) = home_with_heating_fraction("1.0");
+    let build = |hpxml: &Path| {
+        let mut dwelling = Dwelling::from_config(config(hpxml, 1, 15, 10, 3, None))
+            .expect("the partial-fraction dwelling builds");
+        let battery_config = EquipmentConfig::from_typed(
+            "Battery".to_string(),
+            "Battery".to_string(),
+            common::default_test_battery_config(),
+        )
+        .expect("the battery config builds");
+        let mut battery = EquipmentRegistry::new()
+            .create("Battery", battery_config.clone())
+            .expect("the battery creates");
+        battery
+            .init(&battery_config, dwelling.latest_env())
+            .expect("the battery initializes");
+        dwelling
+            .add_equipment(battery)
+            .expect("the battery joins the roster");
+        dwelling
+    };
+    let mut islanded = build(&path);
+
+    islanded.step().expect("the grid-connected step succeeds");
+    assert!(
+        islanded
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w
+            > 0.0
+    );
+    islanded.set_grid_voltage(0.0).expect("the outage applies");
+    islanded.step().expect("the outage transfer step succeeds");
+    let checkpoint = islanded.save_checkpoint().expect("the checkpoint saves");
+    let mut grid_connected = build(&full_path);
+    grid_connected
+        .load_checkpoint(checkpoint)
+        .expect("the checkpoint restores");
+    grid_connected
+        .set_grid_voltage(1.0)
+        .expect("grid service applies");
+
+    islanded.step().expect("the islanded step succeeds");
+    grid_connected
+        .step()
+        .expect("the grid-connected reference step succeeds");
+
+    assert!(islanded.latest_env().grid.islanded());
+    let islanded_heat = thermal_output_w(&islanded, "Gas Furnace");
+    let grid_connected_heat = thermal_output_w(&grid_connected, "Gas Furnace");
+    assert!(
+        islanded_heat > 0.0,
+        "the island source must keep the real heater available"
+    );
+    assert!(grid_connected_heat > 0.0);
+    assert!(
+        (islanded_heat / grid_connected_heat - 0.4).abs() < 1e-9,
+        "the islanded real unit must stay capped at its declared real share: \
+         islanded={islanded_heat}, grid_connected={grid_connected_heat}"
+    );
+    assert_eq!(
+        islanded
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w,
+        0.0,
+        "the virtual grid-connected share must stay off during the island"
+    );
+}
+
+/// An unavailable heating period suppresses the virtual remainder with the
+/// real heater instead of letting the residual serve the zone alone.
+#[test]
+fn unavailable_heating_suppresses_the_sequential_residual() {
+    let (_dir, path) = home_with_heating_fraction("0.4");
+    let xml = std::fs::read_to_string(&path).expect("the partial HPXML reads");
+    let period = r#"<UnavailablePeriods>
+        <UnavailablePeriod>
+          <ColumnName>No Space Heating</ColumnName>
+          <BeginMonth>1</BeginMonth>
+          <BeginDayOfMonth>15</BeginDayOfMonth>
+          <BeginHourOfDay>10</BeginHourOfDay>
+          <EndMonth>1</EndMonth>
+          <EndDayOfMonth>15</EndDayOfMonth>
+          <EndHourOfDay>11</EndHourOfDay>
+        </UnavailablePeriod>
+      </UnavailablePeriods>"#;
+    let edited = xml.replacen("</extension>", &format!("{period}</extension>"), 1);
+    std::fs::write(&path, edited).expect("the unavailable-period HPXML writes");
+    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+        .expect("the unavailable-period dwelling builds");
+
+    dwelling
+        .step()
+        .expect("the unavailable heating step succeeds");
+
+    assert_eq!(thermal_output_w(&dwelling, "Gas Furnace"), 0.0);
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w,
+        0.0
+    );
+}
+
+/// The HPXML per-axis source-sequence rank the resolver computed reaches the
+/// assembled equipment through the config sidecar, so the sequential planner
+/// can order a multi-system group by it.
+#[test]
+fn hpxml_sequence_ranks_reach_the_assembled_equipment() {
+    let hpxml = fixture("base-hvac-multiple.xml");
+    let dwelling =
+        Dwelling::from_config(config(&hpxml, 1, 15, 10, 1, None)).expect("the dwelling builds");
+    let rank = |name: &str| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|e| e.descriptor().name == name)
+            .unwrap_or_else(|| panic!("the dwelling carries '{name}'"))
+            .hvac_sequence_rank()
+    };
+    assert!(
+        rank("ASHP Heater").is_some(),
+        "the air-source heater must carry its HPXML source-sequence rank"
+    );
+    assert!(
+        rank("ASHP Cooler").is_some(),
+        "the air-source cooler must carry its HPXML source-sequence rank"
+    );
+}
+
+/// A sequential group's transient ideal-capacity mode is re-applied after a
+/// checkpoint restore, so a resumed multi-system dwelling steps exactly as the
+/// continuous run does. The mode is never serialized; the restore re-applies
+/// it from the roster-frozen plan.
+#[test]
+fn sequential_group_checkpoint_round_trip_matches_the_continuous_run() {
+    let hpxml = fixture("base-hvac-multiple.xml");
+    // A fine timestep: at 3600 s the auto-ideal path would mask a lost
+    // sequential mode, so the restore's re-application must be exercised at a
+    // timestep where the mode is load-bearing.
+    let mut continuous = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 10, 3, None, 60))
+        .expect("the dwelling builds");
+    let mut resumed = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 10, 3, None, 60))
+        .expect("the dwelling builds");
+
+    continuous.step().expect("the continuous run steps");
+    let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
+    resumed
+        .load_checkpoint(checkpoint)
+        .expect("checkpoint restores");
+
+    for _ in 0..2 {
+        continuous.step().expect("the continuous run steps on");
+        resumed.step().expect("the resumed run steps");
+    }
+
+    let name = "ASHP Heater";
+    assert_eq!(
+        thermal_output_w(&continuous, name).to_bits(),
+        thermal_output_w(&resumed, name).to_bits(),
+        "the resumed sequential group must match the continuous run for '{name}'"
+    );
+    assert_eq!(
+        electric_w(&continuous, name).to_bits(),
+        electric_w(&resumed, name).to_bits(),
+        "the resumed sequential group's metered draw must match for '{name}'"
+    );
+}
+
+/// Rejecting an equipment blob rolls the old state back without discarding
+/// the roster-derived sequential mode. The next fine-timestep step must match
+/// an identical dwelling that was never offered the corrupt checkpoint.
+#[test]
+fn rejected_checkpoint_restore_preserves_sequential_mode() {
+    let hpxml = fixture("base-hvac-multiple.xml");
+    let mut offered = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 10, 2, None, 60))
+        .expect("the offered dwelling builds");
+    let mut untouched = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 10, 2, None, 60))
+        .expect("the untouched dwelling builds");
+    offered.step().expect("the offered dwelling steps");
+    untouched.step().expect("the untouched dwelling steps");
+
+    let mut rejected = offered.save_checkpoint().expect("the checkpoint saves");
+    let state = rejected
+        .equipment_states
+        .iter_mut()
+        .find(|state| state.name == "ASHP Heater")
+        .expect("the checkpoint carries the sequential heat pump");
+    state.blob[..4].copy_from_slice(&0u32.to_le_bytes());
+    offered
+        .load_checkpoint(rejected)
+        .expect_err("the corrupt equipment version must be rejected");
+
+    offered.step().expect("the offered dwelling steps on");
+    untouched.step().expect("the untouched dwelling steps on");
+    assert_eq!(
+        thermal_output_w(&offered, "ASHP Heater").to_bits(),
+        thermal_output_w(&untouched, "ASHP Heater").to_bits(),
+        "a rejected restore must preserve the sequential delivery contract"
+    );
+    assert_eq!(
+        electric_w(&offered, "ASHP Heater").to_bits(),
+        electric_w(&untouched, "ASHP Heater").to_bits(),
+        "a rejected restore must preserve the sequential metering contract"
+    );
+}
+
+/// The coordinated site pipeline executes the same sequential cascade and
+/// residual injection as the legacy equipment pipeline.
+#[test]
+fn sequential_partial_fraction_matches_the_coordinated_pipeline() {
+    let (_dir, path) = home_with_heating_fraction("0.4");
+    let mut legacy = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+        .expect("the legacy dwelling builds");
+    let mut coordinated_config = config(&path, 1, 15, 10, 1, None);
+    coordinated_config
+        .settings
+        .sim_config
+        .grid
+        .site_export_limit_w = Some(0.0);
+    let mut coordinated =
+        Dwelling::from_config(coordinated_config).expect("the coordinated dwelling builds");
+
+    legacy.step().expect("the legacy pipeline steps");
+    coordinated.step().expect("the coordinated pipeline steps");
+
+    assert_eq!(
+        thermal_output_w(&legacy, "Gas Furnace").to_bits(),
+        thermal_output_w(&coordinated, "Gas Furnace").to_bits(),
+        "both pipelines must give the real heater the same sequential request"
+    );
+    assert_eq!(
+        legacy
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w
+            .to_bits(),
+        coordinated
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w
+            .to_bits(),
+        "both pipelines must inject the same virtual remainder"
+    );
+}
+
+/// The sequential cascade is timestep-invariant. The same multi-system
+/// partial group runs at 60, 300, and 900 seconds: the primary delivers
+/// through the sustained morning call without dropping out, and the partial
+/// group's residual serves the unserved share, at every resolution. A control
+/// regression that made the sequential mode or a member's share depend on the
+/// timestep would show as the primary flapping (a single-step off between two
+/// delivering steps) or the residual disappearing at one resolution but not
+/// another.
+#[test]
+fn sequential_delivery_is_stable_across_fine_timesteps() {
+    // The multi-system fixture ships every heating system at 0.1 (aggregate
+    // 1.0, no residual); halving them leaves a partial group (aggregate 0.5)
+    // whose 0.5 residual is live, so both the real and the virtual share are
+    // exercised at every resolution.
+    let base = std::fs::read_to_string(fixture("base-hvac-multiple.xml"))
+        .expect("base-hvac-multiple.xml reads");
+    let edited = base.replace(
+        "<FractionHeatLoadServed>0.1</FractionHeatLoadServed>",
+        "<FractionHeatLoadServed>0.05</FractionHeatLoadServed>",
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("home.xml");
+    std::fs::write(&path, edited).expect("the edited HPXML writes");
+
+    for res in [60i64, 300, 900] {
+        let mut dwelling = Dwelling::from_config(config_at_res(&path, 1, 15, 10, 3, None, res))
+            .expect("the multi-system dwelling builds");
+        let ramp_steps = (3600 / res) as usize;
+        let mut delivered_every_step = true;
+        let mut residual_seen = false;
+        for _ in 0..ramp_steps {
+            dwelling.step().expect("the dwelling steps");
+            delivered_every_step &= thermal_output_w(&dwelling, "ASHP Heater") > 1.0;
+            residual_seen |= dwelling
+                .thermal_solver()
+                .component_gains()
+                .residual_ideal_hvac_w
+                > 1.0;
+        }
+        assert!(
+            delivered_every_step,
+            "at {res} s the primary must not drop out of the sustained call"
+        );
+        assert!(
+            residual_seen,
+            "at {res} s the partial group's residual must serve the unserved share"
+        );
+    }
+}
+
+/// A same-step forced-off override suppresses both the real heater and its
+/// virtual remainder. The residual must not become an unconditional ideal
+/// system that keeps conditioning after demand response shuts the group off.
+#[test]
+fn forced_off_suppresses_the_sequential_residual() {
+    let (_dir, path) = home_with_heating_fraction("0.4");
+    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+        .expect("the partial-fraction dwelling builds");
+    dwelling.apply_control(
+        "Gas Furnace",
+        ControlSignal::ModeOverride {
+            mode: hares_types::OperatingMode::Off,
+        },
+    );
+
+    dwelling.step().expect("the forced-off dwelling steps");
+
+    assert_eq!(thermal_output_w(&dwelling, "Gas Furnace"), 0.0);
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w,
+        0.0
+    );
+}
+
+/// A capacity-limited lead unit passes its unmet real load to the next
+/// programmatic member. Removing the lead unit's capacity must not remove the
+/// secondary's allocation: the cascade is driven by actual delivery, not by
+/// clipping each member independently to its initial request.
+#[test]
+fn capacity_limited_primary_spills_remaining_load_to_secondary() {
+    let mut cascade = two_baseboard_dwelling(3_000.0, 5_000.0, 30.0, 30.0);
+    let mut locked_out = two_baseboard_dwelling(0.0, 5_000.0, 30.0, 30.0);
+    cascade.step().expect("the capacity-limited cascade steps");
+    locked_out.step().expect("the locked-out cascade steps");
+
+    assert_eq!(thermal_output_w(&cascade, "Primary Baseboard"), 3_000.0);
+    assert_eq!(
+        thermal_output_w(&cascade, "Secondary Baseboard"),
+        5_000.0,
+        "the secondary must receive and saturate against the remaining load"
+    );
+    assert_eq!(thermal_output_w(&locked_out, "Primary Baseboard"), 0.0);
+    assert_eq!(
+        thermal_output_w(&locked_out, "Secondary Baseboard"),
+        5_000.0,
+        "a zero-capacity primary must spill the full real load to the secondary"
+    );
+}
+
+/// Distinct member targets trigger a fresh shared-prefix solve. With identical
+/// 21 C primaries and non-limiting capacities, a 19 C secondary must receive
+/// less load than a 21 C secondary rather than inheriting the primary's solve.
+#[test]
+fn staged_setpoints_do_not_reuse_the_primary_load_for_the_secondary() {
+    let mut staged = two_baseboard_dwelling(50_000.0, 50_000.0, 21.0, 19.0);
+    let mut shared = two_baseboard_dwelling(50_000.0, 50_000.0, 21.0, 21.0);
+    staged.step().expect("the staged-setpoint group steps");
+    shared.step().expect("the shared-setpoint group steps");
+
+    let staged_primary = thermal_output_w(&staged, "Primary Baseboard");
+    assert!(staged_primary > 0.0, "the 21 C primary must call");
+    assert_eq!(
+        staged_primary.to_bits(),
+        thermal_output_w(&shared, "Primary Baseboard").to_bits(),
+        "the secondary target must not change the lead unit's solve"
+    );
+    let staged_secondary = thermal_output_w(&staged, "Secondary Baseboard");
+    let shared_secondary = thermal_output_w(&shared, "Secondary Baseboard");
+    assert!(
+        staged_secondary < shared_secondary,
+        "the 19 C secondary must use its own target solve: \
+         staged={staged_secondary}, shared={shared_secondary}"
+    );
+}
+
+/// The multi-system fixture declares a 0.9999 cooling aggregate. Its 0.0001
+/// virtual remainder is small but physically meaningful and must not be
+/// suppressed by a minimum-fraction threshold.
+#[test]
+fn small_cooling_residual_is_not_suppressed() {
+    let base = std::fs::read_to_string(fixture("base-hvac-multiple.xml"))
+        .expect("base-hvac-multiple.xml reads");
+    let edited = base.replace(
+        "<SetpointTempCoolingSeason>78.0</SetpointTempCoolingSeason>",
+        "<SetpointTempCoolingSeason>60.0</SetpointTempCoolingSeason>",
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("home.xml");
+    std::fs::write(&path, edited).expect("the edited HPXML writes");
+    let mut dwelling = Dwelling::from_config(config(&path, 7, 20, 0, 24, None))
+        .expect("the multi-system dwelling builds");
+
+    for _ in 0..24 {
+        dwelling.step().expect("the multi-system dwelling steps");
+        if dwelling.equipment().iter().any(|eq| {
+            eq.core_output()
+                .flows
+                .thermal_output_w
+                .is_some_and(|watts| watts < 0.0)
+        }) {
+            assert!(
+                dwelling
+                    .thermal_solver()
+                    .component_gains()
+                    .residual_ideal_hvac_w
+                    < 0.0,
+                "active real cooling must be accompanied by the 0.0001 residual share"
+            );
+            return;
+        }
+    }
+    panic!(
+        "the multi-system fixture must call for cooling over the July day; zone={:?}",
+        dwelling.latest_env().zones[0].temperature_c
+    );
+}
+
+/// A partial-fraction ideal unit is real roster equipment too: its static
+/// fraction must reach the sequential request and virtual remainder rather
+/// than being dropped because the same equipment serves both axes.
+#[test]
+fn partial_ideal_hvac_receives_its_sequential_share_and_residual() {
+    let build = |fraction: f64| {
+        // Both host fractions are zero: the ideal unit serves both axes, so a
+        // non-zero host fraction on either would over-declare that axis.
+        let (_dir, path) = home_with_both_fractions("0.0");
+        let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+            .expect("the host dwelling builds");
+        let config = EquipmentConfig::from_typed(
+            "Ideal Heater".to_string(),
+            "Ideal HVAC".to_string(),
+            IdealHvacConfig {
+                zone_id: Some(1),
+                heating_capacity_w: Some(50_000.0),
+                cooling_capacity_w: Some(50_000.0),
+                fraction_heating_load_served: Some(fraction),
+                fraction_cooling_load_served: Some(fraction),
+                ideal_capacity_mode: Some(
+                    hares_equipment::hvac::heating_config::IdealCapacityModeConfig::On,
+                ),
+                setpoint: HvacSetpointConfig {
+                    heating_setpoint_c: Some(30.0),
+                    cooling_setpoint_c: Some(35.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("the ideal config builds");
+        let mut equipment = EquipmentRegistry::new()
+            .create("Ideal HVAC", config.clone())
+            .expect("the ideal unit creates");
+        equipment
+            .init(&config, dwelling.latest_env())
+            .expect("the ideal unit initializes");
+        dwelling
+            .add_equipment(equipment)
+            .expect("the ideal unit joins the roster");
+        dwelling
+    };
+    let mut partial = build(0.4);
+    let mut full = build(1.0);
+    partial.step().expect("the partial ideal dwelling steps");
+    full.step().expect("the full ideal dwelling steps");
+
+    let full_heat = thermal_output_w(&full, "Ideal Heater");
+    assert!(full_heat > 0.0, "the ideal fixture must call for heat");
+    assert_scales_by(
+        thermal_output_w(&partial, "Ideal Heater"),
+        full_heat,
+        0.4,
+        "ideal sequential heating",
+    );
+    assert!(
+        partial
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w
+            > 0.0,
+        "the partial ideal unit must activate its virtual remainder"
     );
 }
 
@@ -334,19 +1070,18 @@ fn fraction_load_served_override_scales_the_assembled_heater() {
 }
 
 /// A partial `FractionCoolLoadServed` Room AC assembled from the real
-/// ResStock home conserves the First Law at its first cooling step: the
-/// served sensible cooling, served latent (moisture) cooling, delivered
-/// thermal output, and metered electricity all scale by the same fraction
-/// the step delivers at 1.0. The two dwellings start from the same state,
-/// so the control resolves the same gross coil output and the ratio isolates
-/// the fraction.
+/// ResStock home conserves the First Law at its first cooling step: served
+/// sensible cooling, latent (moisture) cooling, and delivered thermal output
+/// scale by the declared fraction. Metered electricity remains the unit's own
+/// part-load draw rather than an artificially divided full-load draw. The two
+/// dwellings start from the same state, so the thermal ratios isolate the
+/// fraction.
 ///
 /// The step runs through the production pipeline, which validates each
 /// successful HVAC step with `verify_equipment_thermal_consistency`: a
 /// served thermal port that disagreed with the equipment's own
-/// `CoreOutput.flows.thermal_output_w` would fail the step. The intensive
-/// COP stays invariant and the delivered cooling per metered watt is not
-/// inflated by `1 / sf` (it stays at or below the coil COP).
+/// `CoreOutput.flows.thermal_output_w` would fail the step. Neither coil COP
+/// nor delivered cooling per metered watt may be inflated by `1 / sf`.
 #[test]
 fn partial_fraction_room_ac_conserves_served_cooling_and_moisture() {
     let (_full_dir, full_path) = resstock_home_with_cooling_fraction("1.0");
@@ -403,11 +1138,20 @@ fn partial_fraction_room_ac_conserves_served_cooling_and_moisture() {
             0.4,
             "served latent cooling",
         );
-        assert_scales_by(
-            electric_w(&partial, "Room AC"),
-            full_electric,
-            0.4,
-            "metered electricity",
+        // The metered electricity is not scaled by `1 / sf`: the partial
+        // unit's draw is its own part-load draw, at or above the proportional
+        // floor (part-load degradation can only raise the input per delivered
+        // watt) and below the full-fraction draw.
+        let partial_electric = electric_w(&partial, "Room AC");
+        assert!(
+            partial_electric < full_electric,
+            "the partial Room AC must draw less than the full-fraction one: \
+             full={full_electric}, partial={partial_electric}"
+        );
+        assert!(
+            partial_electric >= 0.4 * full_electric - 1e-9,
+            "the partial Room AC must not draw below its served share: \
+             full={full_electric}, partial={partial_electric}"
         );
 
         let full_cop = full_flows
@@ -418,12 +1162,20 @@ fn partial_fraction_room_ac_conserves_served_cooling_and_moisture() {
             .performance
             .cop
             .expect("the partial Room AC publishes a COP while cooling");
-        assert_cop_invariant(
-            full_cop,
-            partial_cop,
-            -full_thermal / full_electric,
-            -partial_flows.flows.thermal_output_w.unwrap() / electric_w(&partial, "Room AC"),
-            "cooling",
+        // The delivered cooling per metered watt must not be inflated by
+        // `1 / sf`: the partial's delivered COP stays at or below the full's.
+        let full_delivered_cop = -full_thermal / full_electric;
+        let partial_delivered_cop =
+            -partial_flows.flows.thermal_output_w.unwrap() / partial_electric;
+        assert!(
+            partial_delivered_cop <= full_delivered_cop + 1e-9,
+            "the partial Room AC's delivered COP must not be inflated: \
+             full={full_delivered_cop}, partial={partial_delivered_cop}"
+        );
+        assert!(
+            partial_cop <= full_cop + 1e-9,
+            "the partial Room AC's coil COP must not be inflated: \
+             full={full_cop}, partial={partial_cop}"
         );
         return;
     }
@@ -431,87 +1183,129 @@ fn partial_fraction_room_ac_conserves_served_cooling_and_moisture() {
 }
 
 /// A partial `FractionHeatLoadServed` air-source heat pump assembled from the
-/// multi-system HPXML document conserves the First Law at its first heating
-/// step: the served heat and the metered electricity both scale by the same
-/// fraction the step delivers at 1.0, the intensive COP stays invariant, and
-/// the delivered heat per metered watt is not inflated by `1 / sf`.
+/// multi-system HPXML document serves its declared share of the heating load:
+/// at half the declared fraction it delivers half the heat, and the delivered
+/// heat per metered watt is not inflated by `1 / sf`.
 ///
-/// The fixture declares every heat pump at `FractionHeatLoadServed = 0.1`; the
-/// full-fraction reference raises only the air-source heater to 1.0 through
-/// the dwelling override channel. Both dwellings start from the same state,
-/// so the control resolves the same gross heat-pump output and the ratio
-/// isolates the fraction. The step runs through the production pipeline, so
+/// The air-source heater is isolated as the only heating contributor (the
+/// other heaters declare a zero fraction) so the ratio isolates its declared
+/// fraction while the `(zone, axis)` aggregate stays valid. Both fractions are
+/// kept below the unit's capacity so the comparison is not capacity-limited.
+/// The step runs through the production pipeline, so
 /// `verify_equipment_thermal_consistency` validates the served thermal port
 /// against the equipment's own `CoreOutput`.
 #[test]
 fn partial_fraction_heat_pump_heating_conserves_served_heat() {
     let hpxml = fixture("base-hvac-multiple.xml");
-    let mut partial = Dwelling::from_config(config(&hpxml, 1, 15, 10, 1, None))
-        .expect("the partial-fraction dwelling builds");
-    let mut full = Dwelling::from_config(config(
-        &hpxml,
-        1,
-        15,
-        10,
-        1,
-        Some(serde_json::json!({"ASHP Heater": {"fraction_heating_load_served": 1.0}})),
-    ))
-    .expect("the full-fraction dwelling builds");
-    partial.step().expect("the partial-fraction dwelling steps");
-    full.step().expect("the full-fraction dwelling steps");
+    let mut low = Dwelling::from_config(config(&hpxml, 1, 15, 10, 1, asph_only_overrides(0.2)))
+        .expect("the low-fraction dwelling builds");
+    let mut high = Dwelling::from_config(config(&hpxml, 1, 15, 10, 1, asph_only_overrides(0.4)))
+        .expect("the high-fraction dwelling builds");
+    low.step().expect("the low-fraction dwelling steps");
+    high.step().expect("the high-fraction dwelling steps");
 
-    let full_flows = core_output(&full, "ASHP Heater");
-    let partial_flows = core_output(&partial, "ASHP Heater");
-    let full_thermal = full_flows
+    let high_flows = core_output(&high, "ASHP Heater");
+    let low_flows = core_output(&low, "ASHP Heater");
+    let high_thermal = high_flows
         .flows
         .thermal_output_w
         .expect("the ASHP heater publishes thermal output");
     assert!(
-        full_thermal > 0.0,
-        "the full-fraction ASHP heater must deliver heat in the January window"
+        high_thermal > 0.0,
+        "the higher-fraction ASHP heater must deliver heat in the January window"
     );
 
     assert_scales_by(
-        partial_flows.flows.thermal_output_w.unwrap(),
-        full_thermal,
-        0.1,
+        low_flows.flows.thermal_output_w.unwrap(),
+        high_thermal,
+        0.5,
         "delivered thermal output",
     );
-    let full_electric = electric_w(&full, "ASHP Heater");
-    assert_scales_by(
-        electric_w(&partial, "ASHP Heater"),
-        full_electric,
-        0.1,
-        "metered electricity",
+
+    // The metered electricity is not inflated by `1 / sf`: the lower draw is
+    // at or above the proportional floor and below the higher draw.
+    let high_electric = electric_w(&high, "ASHP Heater");
+    let low_electric = electric_w(&low, "ASHP Heater");
+    assert!(
+        low_electric < high_electric,
+        "the lower-fraction ASHP must draw less: high={high_electric}, low={low_electric}"
+    );
+    assert!(
+        low_electric >= 0.5 * high_electric - 1e-9,
+        "the lower-fraction ASHP must not draw below its served share: \
+         high={high_electric}, low={low_electric}"
     );
 
-    let full_cop = full_flows
+    let high_cop = high_flows
         .performance
         .cop
         .expect("the ASHP heater publishes a COP while heating");
-    let partial_cop = partial_flows
+    let low_cop = low_flows
         .performance
         .cop
         .expect("the partial ASHP heater publishes a COP while heating");
-    assert_cop_invariant(
-        full_cop,
-        partial_cop,
-        full_thermal / full_electric,
-        partial_flows.flows.thermal_output_w.unwrap() / electric_w(&partial, "ASHP Heater"),
-        "heat",
+    let high_delivered_cop = high_thermal / high_electric;
+    let low_delivered_cop = low_flows.flows.thermal_output_w.unwrap() / low_electric;
+    assert!(
+        low_delivered_cop <= high_delivered_cop + 1e-9,
+        "the lower-fraction ASHP's delivered COP must not be inflated: \
+         high={high_delivered_cop}, low={low_delivered_cop}"
     );
+    assert!(
+        low_cop <= high_cop + 1e-9,
+        "the lower-fraction ASHP's coil COP must not be inflated: \
+         high={high_cop}, low={low_cop}"
+    );
+}
+
+/// The multi-system HPXML document's simple (non-heat-pump) heaters, whose
+/// typed configs carry the generic `fraction_load_served` field.
+const SIMPLE_HEATERS: [&str; 7] = [
+    "Electric Furnace",
+    "Gas Furnace #1",
+    "Electric Boiler",
+    "Gas Boiler",
+    "Electric Baseboard",
+    "Gas Furnace #2",
+    "Gas Furnace #3",
+];
+
+/// The multi-system HPXML document's heat-pump heaters other than the
+/// air-source unit, whose typed configs carry `fraction_heating_load_served`.
+const OTHER_HEAT_PUMPS: [&str; 2] = ["GSHP Heater", "MSHP Heater"];
+
+/// Overrides isolating the air-source heater at `asph_fraction`: the other
+/// heaters serve a zero declared fraction and the ASHP's backup element is
+/// disabled, so the ASHP is the only heating contributor.
+fn asph_only_overrides(asph_fraction: f64) -> Option<serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "ASHP Heater".to_string(),
+        serde_json::json!({
+            "fraction_heating_load_served": asph_fraction,
+            "backup_capacity_w": 0.0,
+        }),
+    );
+    for name in SIMPLE_HEATERS {
+        map.insert(
+            name.to_string(),
+            serde_json::json!({"fraction_load_served": 0.0}),
+        );
+    }
+    for name in OTHER_HEAT_PUMPS {
+        map.insert(
+            name.to_string(),
+            serde_json::json!({"fraction_heating_load_served": 0.0}),
+        );
+    }
+    Some(serde_json::Value::Object(map))
 }
 
 /// The multi-system HPXML document with the air-source heater raised to serve
 /// the full heating load and its backup element disabled, so a transient
 /// `LoadFraction` scales the served heat and the metered electricity exactly.
 fn compressor_only_ashp_overrides() -> Option<serde_json::Value> {
-    Some(serde_json::json!({
-        "ASHP Heater": {
-            "fraction_heating_load_served": 1.0,
-            "backup_capacity_w": 0.0,
-        }
-    }))
+    asph_only_overrides(1.0)
 }
 
 /// A Step 2 actor's transient `LoadFraction` reaches the assembled air-source

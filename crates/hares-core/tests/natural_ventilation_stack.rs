@@ -1403,6 +1403,59 @@ fn heat_pump_load_shed_reopens_the_interlocked_windows() {
     );
 }
 
+/// A small declared heating share must evaluate the window interlock against
+/// its own sequential request, not the full zone load. The full-fraction
+/// reference closes the windows on the same winter step, so the small-share
+/// case distinguishes scaled delivery from an otherwise idle fixture.
+#[test]
+fn small_sequential_heating_share_does_not_close_windows_on_the_full_zone_load() {
+    let build = |fraction: f64| {
+        cz4a_with_overrides(serde_json::json!({
+            "natural_ventilation": {"mode": "forced_open", "open_fraction": 1.0},
+            "ASHP Heater": {
+                "fraction_heating_load_served": fraction,
+                "backup_capacity_w": 0.0
+            }
+        }))
+    };
+    let mut full = build(1.0);
+    full.step().expect("the full-fraction reference steps");
+    assert_eq!(
+        full.thermal_solver().last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the full-fraction heat pump must close the windows on this heating call"
+    );
+
+    let mut zero = build(0.0);
+    zero.step().expect("the zero-fraction reference steps");
+    assert!(
+        zero.thermal_solver().last_prepared_natural_vent_flow_m3_s() > 0.0,
+        "the zero-fraction control must leave the windows open"
+    );
+
+    let mut partial = build(0.00001);
+    let fraction = partial
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "ASHP Heater")
+        .and_then(|eq| eq.hvac_load_fraction())
+        .expect("the heat pump reports its fraction");
+    assert_eq!(fraction, 0.00001);
+    let result = partial.step().expect("the small-share dwelling steps");
+    assert!(
+        result.hvac_heating_w > 0.0 && result.hvac_heating_w <= 1.0,
+        "this fixture must isolate the sub-threshold real delivery boundary: {}",
+        result.hvac_heating_w
+    );
+    assert!(
+        partial
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "the full zone load must not close windows when the unit's own share is below its delivery threshold"
+    );
+}
+
 /// An active indoor dehumidifier closes the operable windows (it is indoor
 /// space-conditioning equipment), without activating ASHRAE 152 duct leakage.
 #[test]
@@ -1776,4 +1829,42 @@ fn pv_reeval_actor_load_restoration_closes_windows_before_ideal_delivery() {
         assert!(gains.natural_ventilation_hvac_delivery_call);
         assert_eq!(gains.natural_ventilation_open_fraction_eff, 0.0);
     }
+}
+
+/// PV-time reconciliation must apply the same scaled sequential-delivery
+/// threshold as the earlier control passes. An actor touching the equipment
+/// must not reintroduce the full-zone direct-call preview and close windows
+/// for a real request below 1 W.
+#[test]
+fn pv_reeval_preserves_open_windows_for_a_subthreshold_sequential_share() {
+    let mut dwelling = cz4a_with_overrides(serde_json::json!({
+        "natural_ventilation": {"mode": "forced_open", "open_fraction": 1.0},
+        "ASHP Heater": {
+            "fraction_heating_load_served": 0.00001,
+            "backup_capacity_w": 0.0
+        }
+    }));
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    dwelling
+        .add_actor(Box::new(PvTimeIndoorHvacActor {
+            target: DispatchTarget::ByName(name.as_str().into()),
+            decide_signal: None,
+            pv_signal: ControlSignal::LoadFraction { fraction: 1.0 },
+            priority: PriorityTier::Grid,
+        }))
+        .expect("the PV-time actor registers");
+
+    let result = dwelling.step().expect("the PV-time step succeeds");
+    assert!(
+        result.hvac_heating_w > 0.0 && result.hvac_heating_w <= 1.0,
+        "the fixture must isolate the sub-threshold real request: {}",
+        result.hvac_heating_w
+    );
+    assert!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "PV-time reconciliation must not close windows on the full-zone load"
+    );
 }

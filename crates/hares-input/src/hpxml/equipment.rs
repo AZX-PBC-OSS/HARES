@@ -64,6 +64,12 @@ pub struct EquipmentSpec {
     /// systems by this rank so a multi-system dwelling dispatches in the
     /// source's precedence order.
     pub hvac_sequence_rank: Option<u32>,
+    /// Whether this heating spec is a heat pump's separate HPXML backup
+    /// (`<BackupSystem idref=...>`). The resolver sets it for the named
+    /// heating system; the sequential-allocation planner excludes such a
+    /// spec from its zone's non-backup aggregate. `false` for programmatic
+    /// and non-HVAC equipment.
+    pub hvac_is_backup: bool,
     /// Where the heating side's thermostat setpoints resolved from, set by
     /// the schedule resolution for every heating spec and `None` for every
     /// other (and for a heating spec whose config cannot carry the active
@@ -368,6 +374,7 @@ pub(crate) fn build_spec(
         related_hvac_idref: None,
         primary_role: None,
         hvac_sequence_rank: None,
+        hvac_is_backup: false,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
@@ -406,6 +413,7 @@ where
         related_hvac_idref: None,
         primary_role: None,
         hvac_sequence_rank: None,
+        hvac_is_backup: false,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,

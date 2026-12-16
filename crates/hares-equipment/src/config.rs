@@ -506,6 +506,15 @@ pub struct EquipmentConfig {
     /// `deny_unknown_fields` payload never sees it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hvac_sequence_rank: Option<u32>,
+    /// Whether this heating unit is a heat pump's separate HPXML backup
+    /// (`<BackupSystem idref=...>`). A backup serves the primary's load only
+    /// as a fallback, so the sequential-allocation planner excludes it from
+    /// its zone's non-backup aggregate instead of summing its declared
+    /// fraction. Carried outside the typed payload like
+    /// [`Self::hvac_sequence_rank`] so a `deny_unknown_fields` payload never
+    /// sees it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hvac_is_backup: bool,
     #[cfg(test)]
     #[serde(skip, default)]
     test_extras: HashMap<String, ConfigValue>,
@@ -561,6 +570,7 @@ impl EquipmentConfig {
             zone_capacitance_j_per_k: 0.0,
             electrical_bus_id: BusId::MAIN,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
             #[cfg(test)]
             test_extras: HashMap::new(),
         }
@@ -799,6 +809,7 @@ impl EquipmentConfig {
             zone_capacitance_j_per_k: 0.0,
             electrical_bus_id: BusId::MAIN,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
             #[cfg(test)]
             test_extras: HashMap::new(),
         })
@@ -819,6 +830,7 @@ impl EquipmentConfig {
             zone_capacitance_j_per_k: 0.0,
             electrical_bus_id: BusId::MAIN,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
             #[cfg(test)]
             test_extras: HashMap::new(),
         }
@@ -2141,6 +2153,25 @@ mod tests {
         assert!(
             !json.contains("\"hvac_sequence_rank\""),
             "an absent rank must preserve the prior serialized shape: {json}"
+        );
+        let back: EquipmentConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn equipment_config_round_trips_hvac_is_backup_sidecar() {
+        let mut cfg = raw_cfg("Gas Furnace", &[]);
+        cfg.hvac_is_backup = true;
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let back: EquipmentConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, cfg);
+        assert!(back.hvac_is_backup);
+
+        cfg.hvac_is_backup = false;
+        let json = serde_json::to_string(&cfg).expect("serialize without the marker");
+        assert!(
+            !json.contains("\"hvac_is_backup\""),
+            "an absent marker must preserve the prior serialized shape: {json}"
         );
         let back: EquipmentConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, cfg);

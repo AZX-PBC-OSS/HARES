@@ -412,6 +412,7 @@ fn event_start_rate_follows_the_normalization_at_every_resolution() {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut blueprint =
             DwellingBlueprintBuilder::from_config(dwelling_config_resstock(time_res_s, days))

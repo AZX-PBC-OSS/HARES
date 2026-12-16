@@ -512,6 +512,10 @@ pub(crate) fn equipment_config_from_spec(
     // equipment alike; `hares_equipment::resolve_zip` is the single consumer.
     cfg.zip = spec.zip_params;
     cfg.electrical_bus_id = spec.electrical_bus_id.unwrap_or(hares_types::BusId::MAIN);
+    // The HPXML per-axis source-sequence rank travels in the sidecar so the
+    // sequential-allocation planner can order a multi-system group.
+    cfg.hvac_sequence_rank = spec.hvac_sequence_rank;
+    cfg.hvac_is_backup = spec.hvac_is_backup;
     Ok(cfg)
 }
 
@@ -780,6 +784,12 @@ fn spec_config_from_typed(
         spec.electrical_bus_id.or(Some(typed.electrical_bus_id)),
         display_name,
     )?;
+    // The HPXML per-axis source-sequence rank travels in the sidecar so the
+    // sequential-allocation planner can order a multi-system group.
+    eq_cfg.hvac_sequence_rank = spec.hvac_sequence_rank;
+    // The HPXML separate-backup marker travels with it so the planner can
+    // exclude a backup from its zone's non-backup aggregate.
+    eq_cfg.hvac_is_backup = spec.hvac_is_backup;
     Ok(eq_cfg)
 }
 
@@ -929,7 +939,8 @@ pub(crate) fn merged_equipment_config(
             spec.electrical_bus_id,
             display_name,
         )?),
-        hvac_sequence_rank: None,
+        hvac_sequence_rank: spec.hvac_sequence_rank,
+        hvac_is_backup: spec.hvac_is_backup,
     };
     equipment_config_from_spec(&merged_spec)
 }
@@ -2617,6 +2628,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -2828,9 +2840,11 @@ pub(super) mod tests {
     }
 
     /// A non-default load-fraction override on each symmetric heating class
-    /// reaches the equipment and scales the output its runtime publishes.
+    /// reaches the equipment; the declared fraction no longer scales the
+    /// output its runtime publishes (the sequential allocator owns the served
+    /// share).
     #[test]
-    fn heating_load_fraction_overrides_scale_runtime_output() {
+    fn heating_load_fraction_overrides_do_not_scale_runtime_output() {
         let registry = hares_equipment::EquipmentRegistry::new();
         for class in [
             "Gas Furnace",
@@ -2875,19 +2889,18 @@ pub(super) mod tests {
                 .thermal_output_w
                 .unwrap_or_else(|| panic!("{class} publishes thermal output"));
             assert!(
-                (thermal_output_w - capacity_w * 0.5).abs() < 1e-6,
-                "{class}: the 0.5 override must halve runtime thermal output: \
+                (thermal_output_w - capacity_w).abs() < 1e-6,
+                "{class}: the 0.5 override must not scale runtime thermal output: \
                  capacity={capacity_w}, output={thermal_output_w}"
             );
         }
     }
 
     /// A non-default load-fraction override on the room AC reaches the
-    /// equipment and scales the electric meter it publishes. The zone
-    /// delivery is not scaled (the cooling-side asymmetry the divergence
-    /// records), so the meter is the observable the override governs.
+    /// equipment; the declared fraction no longer scales the electric meter it
+    /// publishes (the sequential allocator owns the served share).
     #[test]
-    fn room_ac_load_fraction_override_scales_runtime_metering() {
+    fn room_ac_load_fraction_override_does_not_scale_runtime_metering() {
         let registry = hares_equipment::EquipmentRegistry::new();
         let spec = crate::input_schema::sample_spec("Room AC").expect("Room AC has a sample spec");
         let run = |fraction: f64| -> f64 {
@@ -2921,10 +2934,9 @@ pub(super) mod tests {
         let full = run(1.0);
         let half = run(0.5);
         assert!(full > 0.0, "the room AC draws power at fraction 1.0");
-        let ratio = half / full;
         assert!(
-            (ratio - 0.5).abs() < 1e-6,
-            "the 0.5 override must halve the room AC meter: full={full}, half={half}"
+            (half - full).abs() < 1e-6,
+            "the 0.5 override must not scale the room AC meter: full={full}, half={half}"
         );
     }
 
@@ -3013,6 +3025,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -3511,6 +3524,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -3591,6 +3605,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         };
 
         apply_spec_bag_to_typed_config(&mut spec).expect("the raw-text fuel must land normalized");
@@ -3680,6 +3695,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         };
 
         let err = apply_spec_bag_to_typed_config(&mut spec)
@@ -3754,6 +3770,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -3978,6 +3995,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4010,6 +4028,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4065,6 +4084,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4155,6 +4175,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4471,6 +4492,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -6851,6 +6873,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -7498,6 +7521,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -7791,6 +7815,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -7853,6 +7878,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -7898,6 +7924,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let typed_payload = match class {
             "PV" => json!({"capacity_w": 5000.0, "tilt_deg": 30.0, "azimuth_deg": 180.0}),

@@ -94,6 +94,7 @@ fn unreadable_ventilation_config_fails_the_build() {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         })
         .expect("add spec");
     let err = builder

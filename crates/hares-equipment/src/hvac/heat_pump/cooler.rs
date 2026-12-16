@@ -200,6 +200,7 @@ impl HpCooler {
         cfg.zone_capacitance_j_per_k = source.zone_capacitance_j_per_k;
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
+        cfg.hvac_is_backup = source.hvac_is_backup;
         Ok(cfg)
     }
 }
@@ -211,6 +212,10 @@ impl Equipment for HpCooler {
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.inner.hvac_sequence_rank()
+    }
+
+    fn hvac_is_backup(&self) -> bool {
+        self.inner.hvac_is_backup()
     }
 
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
@@ -574,6 +579,7 @@ impl GshpCooler {
         cfg.zone_capacitance_j_per_k = source.zone_capacitance_j_per_k;
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
+        cfg.hvac_is_backup = source.hvac_is_backup;
         Ok(cfg)
     }
 }
@@ -585,6 +591,10 @@ impl Equipment for GshpCooler {
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.inner.hvac_sequence_rank()
+    }
+
+    fn hvac_is_backup(&self) -> bool {
+        self.inner.hvac_is_backup()
     }
 
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
@@ -699,13 +709,12 @@ impl Equipment for GshpCooler {
         // Eskilson's convention). Q_condenser = cooling_output + compressor_power.
         let dt_s = dt.as_secs_f64();
         let (coil_sens_w, coil_lat_w) = self.inner.coil_cooling_w();
-        let sf = self.inner.core.hvac.config.space_fraction;
         // The borehole balance is the heat the condenser rejects: the served
-        // coil cooling plus the served compressor draw. The coil values are
-        // already served (bus-availability and space-fraction scaled);
-        // `last_compressor_w` is post-voltage and post-availability but
-        // pre-space-fraction, so scale it once by `sf` here.
-        let served_compressor_w = self.inner.core.last_compressor_w * sf;
+        // coil cooling plus the served compressor draw. Both are already
+        // served (bus-availability scaled). The declared load fraction no
+        // longer scales the served surface; a zero fraction is held in
+        // `Standby` by the inner control pass, so the compressor never runs.
+        let served_compressor_w = self.inner.core.last_compressor_w;
         let borehole_heat_w = coil_sens_w + coil_lat_w + served_compressor_w;
         self.inner
             .core
@@ -714,9 +723,6 @@ impl Equipment for GshpCooler {
 
         // Ground-loop circulation pump: runs whenever the GSHP compressor is
         // active. `last_cooling_rtf > 0` means the compressor was on this step.
-        // space_fraction scales the pump draw exactly like the inner unit's
-        // compressor/fan/crankcase (the GSHP heater likewise applies
-        // space_fraction to its combined electric_w, pump included).
         let compressor_ran = self.inner.core.last_cooling_rtf > 0.0;
         let pump_nominal_w = if compressor_ran {
             hares_physics::pump::compute_ground_loop_pump_power_w(
@@ -726,7 +732,7 @@ impl Equipment for GshpCooler {
                 self.pump_efficiency,
                 self.pump_motor_efficiency,
                 self.pump_system_head_loss_m,
-            ) * sf
+            )
         } else {
             0.0
         };
@@ -1084,6 +1090,7 @@ impl WshpCooler {
         cfg.zone_capacitance_j_per_k = source.zone_capacitance_j_per_k;
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
+        cfg.hvac_is_backup = source.hvac_is_backup;
         Ok(cfg)
     }
 }
@@ -1095,6 +1102,10 @@ impl Equipment for WshpCooler {
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.inner.hvac_sequence_rank()
+    }
+
+    fn hvac_is_backup(&self) -> bool {
+        self.inner.hvac_is_backup()
     }
 
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
@@ -1195,13 +1206,12 @@ impl Equipment for WshpCooler {
     ) -> std::result::Result<(), HaresError> {
         self.inner.step(env, dt, ports)?;
 
-        // space_fraction scales the pump draw exactly like the inner unit's
-        // compressor/fan (see GshpCooler::step). The declared deep-sag
-        // response (docs/PHYSICS_DECISIONS.md, the deep-sag entry): the
-        // pump motor's draw evaluates its pump-motor row at the ACTUAL bus
-        // voltage.
+        // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
+        // deep-sag entry): the pump motor's draw evaluates its pump-motor row
+        // at the ACTUAL bus voltage. The declared load fraction no longer
+        // scales the pump draw; a zero fraction is held in `Standby` by the
+        // inner control pass, so the compressor never runs.
         let compressor_ran = self.inner.core.last_cooling_rtf > 0.0;
-        let sf = self.inner.core.hvac.config.space_fraction;
         let pump_nominal_w = if compressor_ran {
             hares_physics::pump::compute_ground_loop_pump_power_w(
                 self.pump_loop_depth_m,
@@ -1210,7 +1220,7 @@ impl Equipment for WshpCooler {
                 self.pump_efficiency,
                 self.pump_motor_efficiency,
                 self.pump_system_head_loss_m,
-            ) * sf
+            )
         } else {
             0.0
         };
@@ -1391,7 +1401,7 @@ mod tests {
     use crate::config::ConfigPayload;
     use crate::hvac::SpeedControlMode;
     use crate::hvac::cooling_conservation::{
-        assert_cooling_conserves_first_law, sample_cooling_step,
+        assert_cooling_delivers_full_nameplate, sample_cooling_step,
     };
 
     fn cooling_env(zone_temp_c: f64, outdoor_c: f64) -> EnvironmentState {
@@ -2344,7 +2354,7 @@ mod tests {
     /// the served meter (First-Law conservation), and the intensive COP is
     /// unchanged.
     #[test]
-    fn mshp_cooler_halves_every_extensive_surface_at_half_fraction() {
+    fn mshp_cooler_delivers_full_nameplate_at_partial_fraction() {
         let config_for = |fraction: f64| {
             EquipmentConfig::from_typed(
                 "mshp_fraction".to_string(),
@@ -2408,11 +2418,10 @@ mod tests {
             ("sensible zone delivery", sensible_full, sensible_half),
             ("latent zone delivery", latent_full, latent_half),
         ] {
-            let ratio = half / full;
             assert!(
-                (ratio - 0.5).abs() < 1e-6,
-                "load fraction 0.5 must halve the MSHP cooler {name}: \
-                 full={full}, half={half}, ratio={ratio:.6}"
+                (half - full).abs() < 1e-6,
+                "load fraction 0.5 must not scale the MSHP cooler {name}: \
+                 full={full}, half={half}"
             );
         }
     }
@@ -2438,13 +2447,13 @@ mod tests {
         cfg
     }
 
-    /// Every extensive surface a heat-pump cooler step writes scales
-    /// linearly with `space_fraction`, and the intensive COP stays
-    /// invariant. The sweep covers the air-source, ground-source and
-    /// water-source coolers; the GSHP borehole balance is verified
-    /// separately by `gshp_cooler_step_records_rejection_across_checkpoint_restore`.
+    /// A positive declared fraction delivers the full nameplate on every
+    /// extensive surface a heat-pump cooler step writes, and the intensive COP
+    /// stays invariant. The sweep covers the air-source, ground-source and
+    /// water-source coolers; the GSHP borehole balance is verified separately
+    /// by `gshp_cooler_step_records_rejection_across_checkpoint_restore`.
     #[test]
-    fn heat_pump_cooling_served_extensives_scale_with_space_fraction() {
+    fn heat_pump_cooling_served_extensives_ignore_space_fraction() {
         let registry = EquipmentRegistry::new();
         let environment = cooling_env(28.0, 35.0);
         for class in ["ASHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
@@ -2458,7 +2467,7 @@ mod tests {
                 let mut eq = registry.create(class, cfg.clone()).unwrap();
                 eq.init(&cfg, &environment).unwrap();
                 let sample = sample_cooling_step(eq.as_mut(), &environment);
-                assert_cooling_conserves_first_law(&reference, &sample, sf, class);
+                assert_cooling_delivers_full_nameplate(&reference, &sample, sf, class);
             }
         }
     }
@@ -2838,8 +2847,7 @@ mod tests {
         // Zone well above the default cooling setpoint so the thermostat
         // issues a cooling call. Off-nominal voltage and partial space service
         // check that the ground load uses the served coil cooling plus the
-        // served compressor draw (the voltage-scaled, space-fraction-scaled
-        // power), not the gross pre-fraction draw.
+        // served voltage-scaled compressor draw, not a gross pre-service draw.
         let mut env = cooling_env(28.0, 35.0);
         env.grid.voltage_pu = 0.9;
         let mut eq = GshpCooler::new(cfg.clone());
@@ -2917,12 +2925,13 @@ mod tests {
         }
     }
 
-    /// The GSHP cooler's borehole heat rejection scales with `space_fraction`:
-    /// one step's entering-water perturbation from the undisturbed far-field
-    /// temperature is proportional to the recorded heat rate, so a partial
-    /// fraction's perturbation is the fraction times the full-fraction one.
+    /// The GSHP cooler's borehole heat rejection does not scale with the
+    /// declared load fraction: one step's entering-water perturbation from the
+    /// undisturbed far-field temperature is proportional to the recorded heat
+    /// rate, so a positive fraction's perturbation matches the full-fraction
+    /// one and a zero fraction rejects no heat.
     #[test]
-    fn gshp_cooler_borehole_heat_rejection_scales_with_space_fraction() {
+    fn gshp_cooler_borehole_heat_rejection_ignores_space_fraction() {
         let env = cooling_env(28.0, 35.0);
         let run = |sf: f64| {
             let cfg = EquipmentConfig::from_typed(
@@ -2944,7 +2953,7 @@ mod tests {
             eq.init(&cfg, &env).unwrap();
             // The undisturbed far-field temperature before any recorded load.
             let far_field = eq.inner.core.source_temp.compute(&env);
-            assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+            eq.update_control(&env);
             let mut ports = PortSlots::from_declarations(eq.ports());
             eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
             (far_field, eq.inner.core.source_temp.compute(&env))
@@ -2960,9 +2969,8 @@ mod tests {
             let (far_field, after) = run(sf);
             let perturbation = after - far_field;
             assert!(
-                (perturbation - perturbation_full * sf).abs()
-                    <= 1e-9 * perturbation_full.abs().max(1.0),
-                "sf={sf}: the borehole heat rejection must scale with space_fraction \
+                (perturbation - perturbation_full).abs() <= 1e-9 * perturbation_full.abs().max(1.0),
+                "sf={sf}: the borehole heat rejection must not scale with space_fraction \
                  (full perturbation={perturbation_full}, got={perturbation})"
             );
         }
@@ -2974,10 +2982,12 @@ mod tests {
     }
 
     #[test]
-    fn gshp_cooler_partial_bus_availability_composes_with_space_fraction() {
+    fn gshp_cooler_partial_bus_availability_composes_without_space_fraction_scaling() {
         let sf = 0.4;
         let avail = 0.5;
-        let combined = sf * avail;
+        // The declared fraction no longer scales the served surface, so the
+        // partial-availability factor is the availability alone.
+        let combined = avail;
         let run = |fraction: f64, energized_fraction: f64| {
             let mut state = cooling_env(28.0, 35.0);
             if energized_fraction < 1.0 {
@@ -3018,27 +3028,27 @@ mod tests {
         assert!(base_pert > 0.0);
         assert!(
             (both_pert - base_pert * combined).abs() <= 1e-9 * base_pert.abs().max(1.0),
-            "borehole perturbation must scale by sf * availability ({combined}): base {base_pert}, both {both_pert}"
+            "borehole perturbation must scale by availability ({combined}): base {base_pert}, both {both_pert}"
         );
         assert!(
             (both_ports.electrical.load_power_w - base_ports.electrical.load_power_w * combined)
                 .abs()
                 < 1e-9 * base_ports.electrical.load_power_w,
-            "total GSHP electrical load (compressor + fan + pump) must scale by sf * availability"
+            "total GSHP electrical load (compressor + fan + pump) must scale by availability"
         );
         assert!(
             (both_ports.electrical.load_power_w + both_ports.electrical.switchover_unserved_w
                 - sf_ports.electrical.load_power_w)
                 .abs()
                 < 1e-9 * sf_ports.electrical.load_power_w,
-            "served + switchover_unserved must close against the space-fraction full-step draw"
+            "served + switchover_unserved must close against the full-step draw"
         );
         let base_pump = base_eq.telemetry().get(tk::PUMP_POWER_KW).unwrap();
         let both_pump = both_eq.telemetry().get(tk::PUMP_POWER_KW).unwrap();
         assert!(base_pump > 0.0);
         assert!(
             (both_pump - base_pump * combined).abs() < 1e-9 * base_pump,
-            "pump power must scale by sf * availability"
+            "pump power must scale by availability"
         );
     }
 

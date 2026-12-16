@@ -44,8 +44,8 @@ pub struct GasFurnaceConfig {
     pub fuel_type: FuelType,
     /// Fraction of the heating load this unit serves, sourced from HPXML
     /// `FractionHeatLoadServed`; absent means the whole load. Equipment
-    /// initialization validates it fail-closed and applies it as the runtime
-    /// `space_fraction`.
+    /// initialization validates it fail-closed and stores it as the static
+    /// `space_fraction` that gates `Standby` and feeds the sequential planner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_load_served: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,8 +152,8 @@ pub struct ElectricFurnaceConfig {
     pub eir: f64,
     /// Fraction of the heating load this unit serves, sourced from HPXML
     /// `FractionHeatLoadServed`; absent means the whole load. Equipment
-    /// initialization validates it fail-closed and applies it as the runtime
-    /// `space_fraction`.
+    /// initialization validates it fail-closed and stores it as the static
+    /// `space_fraction` that gates `Standby` and feeds the sequential planner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_load_served: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,8 +237,8 @@ pub struct GasBoilerConfig {
     pub fuel_type: FuelType,
     /// Fraction of the heating load this unit serves, sourced from HPXML
     /// `FractionHeatLoadServed`; absent means the whole load. Equipment
-    /// initialization validates it fail-closed and applies it as the runtime
-    /// `space_fraction`.
+    /// initialization validates it fail-closed and stores it as the static
+    /// `space_fraction` that gates `Standby` and feeds the sequential planner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_load_served: Option<f64>,
     /// Hydronic loop design flow rate [kg/s]. Default 0.5 kg/s (~8 gpm),
@@ -384,8 +384,8 @@ pub struct ElectricBoilerConfig {
     pub eir: f64,
     /// Fraction of the heating load this unit serves, sourced from HPXML
     /// `FractionHeatLoadServed`; absent means the whole load. Equipment
-    /// initialization validates it fail-closed and applies it as the runtime
-    /// `space_fraction`.
+    /// initialization validates it fail-closed and stores it as the static
+    /// `space_fraction` that gates `Standby` and feeds the sequential planner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_load_served: Option<f64>,
     /// Hydronic loop design flow rate [kg/s]. Default 0.5 kg/s (~8 gpm),
@@ -470,8 +470,8 @@ pub struct ElectricBaseboardConfig {
     pub eir: f64,
     /// Fraction of the heating load this unit serves, sourced from HPXML
     /// `FractionHeatLoadServed`; absent means the whole load. Equipment
-    /// initialization validates it fail-closed and applies it as the runtime
-    /// `space_fraction`.
+    /// initialization validates it fail-closed and stores it as the static
+    /// `space_fraction` that gates `Standby` and feeds the sequential planner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_load_served: Option<f64>,
     #[serde(default)]
@@ -1706,7 +1706,7 @@ mod tests {
 
     /// Every heating config omits an absent load fraction from its serialised
     /// form and round-trips a present one, so the HPXML-derived value reaches
-    /// the runtime `space_fraction` without a spurious `null` between them.
+    /// the static `space_fraction` without a spurious `null` between them.
     #[test]
     fn heating_configs_round_trip_the_load_fraction() {
         fn assert_fraction<T>(absent: T, present: T)

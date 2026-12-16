@@ -113,7 +113,10 @@ pub struct GasFurnace {
 /// Version 2: the thermostat hysteresis is persisted.
 /// Version 3: the electric furnace's assembled base is persisted with the
 /// moment draw it un-scales (the gas furnace stores `None`).
-const FURNACE_CHECKPOINT_VERSION: u32 = 3;
+/// Version 4: the declared load fraction no longer scales the served surfaces
+/// (the sequential allocator sets the served share), so a v3 blob's magnitudes
+/// are not the values this build writes and are refused.
+const FURNACE_CHECKPOINT_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct FurnaceState {
@@ -233,6 +236,10 @@ impl Equipment for ElectricFurnace {
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.hvac.hvac_sequence_rank()
+    }
+
+    fn hvac_is_backup(&self) -> bool {
+        self.hvac.hvac_is_backup()
     }
 
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
@@ -386,7 +393,6 @@ impl Equipment for ElectricFurnace {
             return Err(err);
         }
         let duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
-        let sf = self.hvac.config.space_fraction;
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the resistive element's draw and its delivered
         // heat evaluate the unit row's real polynomial at the ACTUAL bus
@@ -394,7 +400,10 @@ impl Equipment for ElectricFurnace {
         // shares honored); the blower motor evaluates its own fan-motor
         // row, and its waste heat follows its scaled draw. The control
         // composition (duty) acts on the rated draw; the voltage response
-        // multiplies the result (the two multiplications commute).
+        // multiplies the result (the two multiplications commute). The
+        // declared load fraction no longer scales the served surface; the
+        // sequential allocator sets the control request and a zero fraction
+        // is held in `Standby` by the control pass.
         let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let element_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         // The blower's real response evaluates the physical fan-motor row
@@ -409,11 +418,10 @@ impl Equipment for ElectricFurnace {
         // pre-scaling sum, the composition the scaled draws below evaluate
         // through their own rows. The premise aggregate weights this unit
         // by it and answers the assembled response, the scaled sum over it.
-        let nominal_component_w =
-            self.rated_capacity_w * duty * sf * self.eir + self.fan_power_w * duty * sf;
+        let nominal_component_w = self.rated_capacity_w * duty * self.eir + self.fan_power_w * duty;
         let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
-        let gross_capacity_w = self.rated_capacity_w * duty * sf * element_multiplier;
-        let fan_w = (self.fan_power_w * duty) * sf * fan_multiplier;
+        let gross_capacity_w = self.rated_capacity_w * duty * element_multiplier;
+        let fan_w = (self.fan_power_w * duty) * fan_multiplier;
         // Heating element power + fan power
         let element_w = gross_capacity_w * self.eir;
         let electric_w = element_w + fan_w;
@@ -936,6 +944,10 @@ impl Equipment for GasFurnace {
         self.hvac.hvac_sequence_rank()
     }
 
+    fn hvac_is_backup(&self) -> bool {
+        self.hvac.hvac_is_backup()
+    }
+
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
         self.hvac.set_sequential_allocation_mode(enabled);
     }
@@ -1092,10 +1104,12 @@ impl Equipment for GasFurnace {
             return Err(err);
         }
         let duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
-        let sf = self.hvac.config.space_fraction;
         // Fuel is computed from gross capacity: the furnace burns fuel regardless
         // of duct losses. zone_heat_fractions distributes gross output by DSE.
-        let gross_capacity_w = self.rated_capacity_w * duty * sf;
+        // The declared load fraction no longer scales the served surface; the
+        // sequential allocator sets the control request and a zero fraction
+        // is held in `Standby` by the control pass.
+        let gross_capacity_w = self.rated_capacity_w * duty;
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the blower motor's draw evaluates the unit row
         // (the fan-motor row) at the ACTUAL bus voltage, and its waste
@@ -1104,7 +1118,7 @@ impl Equipment for GasFurnace {
         // draw; the voltage response multiplies the result.
         let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let fan_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
-        let fan_w = (self.fan_power_w * duty) * sf * fan_multiplier;
+        let fan_w = (self.fan_power_w * duty) * fan_multiplier;
         // An immediate island transfer energizes the bus for only part of
         // the outage's first step. The burner controls and blower are
         // electric, so fuel, delivered heat, and fan power all run for that
@@ -2980,11 +2994,12 @@ mod tests {
         );
     }
 
-    /// The HPXML-derived load fraction scales a gas furnace's delivered heat,
-    /// fuel input, and blower draw together (D-036's symmetric shape), and a
-    /// zero fraction delivers and meters nothing.
+    /// The declared load fraction no longer scales a gas furnace's delivered
+    /// heat, fuel input, or blower draw: a positive fraction delivers the
+    /// same output as the full-fraction reference, and a zero fraction
+    /// delivers and meters nothing.
     #[test]
-    fn gas_furnace_load_fraction_scales_delivery_and_metering() {
+    fn gas_furnace_load_fraction_does_not_scale_delivery_or_metering() {
         let (full, full_ports) = run_gas_furnace_step(Some(1.0));
         let (half, half_ports) = run_gas_furnace_step(Some(0.5));
         let (zero, zero_ports) = run_gas_furnace_step(Some(0.0));
@@ -2997,10 +3012,10 @@ mod tests {
         ] {
             let base = full.telemetry().get(key).unwrap();
             assert!(base > 0.0, "the full-fraction {label} output is positive");
-            let halved = half.telemetry().get(key).unwrap();
+            let partial = half.telemetry().get(key).unwrap();
             assert!(
-                (halved - base * 0.5).abs() < 1e-6,
-                "load fraction 0.5 halves {label} output: {base} -> {halved}"
+                (partial - base).abs() < 1e-6,
+                "load fraction 0.5 must not scale {label} output: {base} -> {partial}"
             );
             assert_eq!(
                 zero.telemetry().get(key).unwrap(),
@@ -3009,34 +3024,33 @@ mod tests {
             );
         }
         assert!(
-            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w * 0.5)
-                .abs()
+            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w).abs()
                 < 1e-6,
-            "load fraction 0.5 halves the thermal port"
+            "load fraction 0.5 must not scale the thermal port"
         );
         assert!(
             (half_ports.fuel.get(hares_types::FuelType::Gas)
-                - full_ports.fuel.get(hares_types::FuelType::Gas) * 0.5)
-                .abs()
+                - full_ports.fuel.get(hares_types::FuelType::Gas))
+            .abs()
                 < 1e-6,
-            "load fraction 0.5 halves the fuel port"
+            "load fraction 0.5 must not scale the fuel port"
         );
         assert!(
-            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w() * 0.5)
-                .abs()
+            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w()).abs()
                 < 1e-6,
-            "load fraction 0.5 halves the electrical port"
+            "load fraction 0.5 must not scale the electrical port"
         );
         assert_eq!(zero_ports.thermal[0].sensible_gain_w, 0.0);
         assert_eq!(zero_ports.fuel.get(hares_types::FuelType::Gas), 0.0);
         assert_eq!(zero_ports.electrical.net_active_w(), 0.0);
     }
 
-    /// The HPXML-derived load fraction scales an electric furnace's delivered
-    /// heat, element draw, and blower draw together, and a zero fraction
-    /// delivers and meters nothing.
+    /// The declared load fraction no longer scales an electric furnace's
+    /// delivered heat, element draw, or blower draw: a positive fraction
+    /// delivers the same output as the full-fraction reference, and a zero
+    /// fraction delivers and meters nothing.
     #[test]
-    fn electric_furnace_load_fraction_scales_delivery_and_metering() {
+    fn electric_furnace_load_fraction_does_not_scale_delivery_or_metering() {
         let (full, full_ports) = run_electric_furnace_step(Some(1.0));
         let (half, half_ports) = run_electric_furnace_step(Some(0.5));
         let (zero, zero_ports) = run_electric_furnace_step(Some(0.0));
@@ -3048,10 +3062,10 @@ mod tests {
         ] {
             let base = full.telemetry().get(key).unwrap();
             assert!(base > 0.0, "the full-fraction {label} output is positive");
-            let halved = half.telemetry().get(key).unwrap();
+            let partial = half.telemetry().get(key).unwrap();
             assert!(
-                (halved - base * 0.5).abs() < 1e-6,
-                "load fraction 0.5 halves {label} output: {base} -> {halved}"
+                (partial - base).abs() < 1e-6,
+                "load fraction 0.5 must not scale {label} output: {base} -> {partial}"
             );
             assert_eq!(
                 zero.telemetry().get(key).unwrap(),
@@ -3060,16 +3074,14 @@ mod tests {
             );
         }
         assert!(
-            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w * 0.5)
-                .abs()
+            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w).abs()
                 < 1e-6,
-            "load fraction 0.5 halves the thermal port"
+            "load fraction 0.5 must not scale the thermal port"
         );
         assert!(
-            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w() * 0.5)
-                .abs()
+            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w()).abs()
                 < 1e-6,
-            "load fraction 0.5 halves the electrical port"
+            "load fraction 0.5 must not scale the electrical port"
         );
         assert_eq!(zero_ports.thermal[0].sensible_gain_w, 0.0);
         assert_eq!(zero_ports.electrical.net_active_w(), 0.0);

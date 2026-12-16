@@ -35,6 +35,12 @@ pub struct SolverFeedbackActor {
     /// Pre-cached dispatch targets indexed by equipment position.
     /// Set once at init via `set_dispatch_targets()`, avoids per-step name cloning.
     dispatch_targets: Vec<DispatchTarget>,
+    /// Per-equipment sequential-allocation delivery scales, indexed by
+    /// equipment position: the `real_load_scale * share` a sequential group
+    /// member's solved capacity is multiplied by before the delivery predicate
+    /// sees it, or `1.0` for a unit outside the plan. Set once per roster
+    /// freeze via `set_sequential_delivery_scales()`; empty means no scaling.
+    sequential_delivery_scales: Vec<f64>,
 }
 
 impl SolverFeedbackActor {
@@ -44,6 +50,7 @@ impl SolverFeedbackActor {
             pending: Vec::with_capacity(4),
             pending_shares: Vec::with_capacity(8),
             dispatch_targets: Vec::new(),
+            sequential_delivery_scales: Vec::new(),
         }
     }
 
@@ -51,6 +58,14 @@ impl SolverFeedbackActor {
     /// Called by the dwelling when equipment changes.
     pub fn set_dispatch_targets(&mut self, targets: Vec<DispatchTarget>) {
         self.dispatch_targets = targets;
+    }
+
+    /// Set the per-equipment sequential-allocation delivery scales indexed by
+    /// equipment position. Called by the dwelling at every roster freeze so
+    /// the delivery predicate evaluates a sequential member against its own
+    /// sequential share rather than the whole solved load.
+    pub fn set_sequential_delivery_scales(&mut self, scales: Vec<f64>) {
+        self.sequential_delivery_scales = scales;
     }
 
     /// Collect ideal targets from equipment and solve for capacities.
@@ -84,7 +99,17 @@ impl SolverFeedbackActor {
         self.pending.clear();
         for (idx, eq) in equipment.iter().enumerate() {
             if let Some((zone, target_c)) = eq.ideal_target() {
-                let capacity_w = solver.solve_ideal_capacity_for_target(zone, target_c);
+                let solved_capacity_w = solver.solve_ideal_capacity_for_target(zone, target_c);
+                // A sequential group member is evaluated against its own
+                // sequential share of the real load, not the whole solved
+                // load, so a small partial fraction cannot spuriously report
+                // delivery or trip the window-closure latch.
+                let scale = self
+                    .sequential_delivery_scales
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(1.0);
+                let capacity_w = solved_capacity_w * scale;
                 let degraded = solver.zone_capacity_degraded(zone);
                 self.pending.push((idx, target_c, capacity_w, degraded));
             }

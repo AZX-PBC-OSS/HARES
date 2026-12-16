@@ -144,6 +144,10 @@ macro_rules! delegate_equipment {
                 self.$inner.hvac_sequence_rank()
             }
 
+            fn hvac_is_backup(&self) -> bool {
+                self.$inner.hvac_is_backup()
+            }
+
             fn set_sequential_allocation_mode(&mut self, enabled: bool) {
                 self.$inner.set_sequential_allocation_mode(enabled)
             }

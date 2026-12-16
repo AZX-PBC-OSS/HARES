@@ -1657,6 +1657,11 @@ impl Dwelling {
                 }
             }
         }
+        // The sequential-allocation mode is transient and `load_state` /
+        // `rollback_state` clears it; re-apply the roster-frozen plan so a
+        // rolled-back restore leaves the next step's ideal-capacity contract
+        // intact.
+        self.apply_sequential_allocation_mode();
         for (actor, blob) in self.actors.iter_mut().zip(actors) {
             if let Err(err) = actor.load_state(blob) {
                 errors.push(format!("actor '{}': {err}", actor.name()));
@@ -1669,6 +1674,10 @@ impl Dwelling {
         for (eq, blob) in self.equipment.iter_mut().zip(equipment) {
             eq.load_state(blob)?;
         }
+        // The sequential-allocation mode is transient and `load_state` clears
+        // it; re-apply the roster-frozen plan so a restored sequential group
+        // keeps its timestep-invariant ideal-capacity contract.
+        self.apply_sequential_allocation_mode();
         for (actor, blob) in self.actors.iter_mut().zip(actors) {
             actor.load_state(blob)?;
         }

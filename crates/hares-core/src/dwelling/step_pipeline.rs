@@ -785,7 +785,12 @@ impl StepPipeline {
         if nv_closes || (cfg!(feature = "observe") && nv_configured) {
             for &idx in &d.roster.equipment_execution_order {
                 if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
-                    let direct_call = d.equipment[idx].preview_hvac_call(&d.latest_env);
+                    // Sequential members are ideal-capacity driven. Their
+                    // window closure comes from the solver's scaled delivery
+                    // evaluation, not an ordinary direct-call preview that
+                    // bypasses the scaled request's 1 W delivery threshold.
+                    let direct_call = d.roster.sequential_hvac.group_of(idx).is_none()
+                        && d.equipment[idx].preview_hvac_call(&d.latest_env);
                     direct_call_1c |= direct_call;
                     d.hvac_interlock_snapshot.push(HvacInterlockSnapshot {
                         idx,
@@ -1173,7 +1178,8 @@ impl StepPipeline {
                     // actor-touched step, where committed suppression can
                     // change the answer.
                     let call_already_confirmed = !actor_touched_indoor_hvac && snap.direct_call;
-                    let unit_direct_call = mode_active
+                    let unit_direct_call = d.roster.sequential_hvac.group_of(idx).is_none()
+                        && mode_active
                         && (call_already_confirmed
                             || d.equipment[idx].preview_hvac_call(&d.latest_env));
                     if unit_direct_call {
@@ -1587,6 +1593,11 @@ impl StepPipeline {
         #[cfg(test)]
         let stage_rank_alloc_before = thread_allocations();
         d.stepped_stage_ranks.clear();
+        d.sequential_member_done.clear();
+        d.sequential_member_done.resize(d.equipment.len(), false);
+        d.sequential_group_done.clear();
+        d.sequential_group_done
+            .resize(d.roster.sequential_hvac.groups.len(), false);
         #[cfg(test)]
         d.record_snapshot_allocations(stage_rank_alloc_before, SnapshotAllocSite::StageRankScratch);
     }
@@ -1684,7 +1695,8 @@ impl StepPipeline {
                 let mut any_ideal_target_changed = false;
                 for snap in &mut d.hvac_interlock_snapshot {
                     let idx = snap.idx;
-                    let unit_direct_call = snap.committed_mode_active
+                    let unit_direct_call = d.roster.sequential_hvac.group_of(idx).is_none()
+                        && snap.committed_mode_active
                         && d.equipment[idx].preview_hvac_call(&d.latest_env);
                     if unit_direct_call {
                         direct_call_pv = true;
@@ -1751,6 +1763,12 @@ impl StepPipeline {
             if d.equipment[idx].descriptor().stage != ExecutionStage::Thermal {
                 continue;
             }
+            if d.sequential_member_done[idx] {
+                continue;
+            }
+            if self.run_sequential_groups_for(d, idx)? {
+                continue;
+            }
             self.step_equipment_observed(
                 d,
                 idx,
@@ -1771,6 +1789,161 @@ impl StepPipeline {
             .check_equipment_step_order(&d.stepped_stage_ranks)?;
 
         self.finish_equipment_leg(d)
+    }
+
+    /// Runs the sequential group legs the equipment index belongs to, each at
+    /// most once per step. Returns whether the index is a plan member (so the
+    /// caller skips the unit's individual step).
+    ///
+    /// A single-axis unit belongs to one group. A unit serving both axes (the
+    /// ideal fallback) belongs to two, and triggers both from its single
+    /// position in the execution order; the group guard keeps each leg from
+    /// re-running when the other members are encountered.
+    fn run_sequential_groups_for(&mut self, d: &mut Dwelling, idx: usize) -> Result<bool> {
+        // Copy the group indices before taking `d` mutably: the plan slice
+        // borrows `d.roster`. A unit serves at most two axes.
+        let mut groups = [usize::MAX; 2];
+        let mut count = 0;
+        for membership in d.roster.sequential_hvac.memberships(idx) {
+            groups[count] = membership.group;
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(false);
+        }
+        for &group_index in &groups[..count] {
+            if d.sequential_group_done[group_index] {
+                continue;
+            }
+            d.sequential_group_done[group_index] = true;
+            self.sequential_group_leg(d, group_index)?;
+        }
+        Ok(true)
+    }
+
+    /// The sequential-allocation leg for one `(zone, axis)` group.
+    ///
+    /// Solves each distinct member target through the solver's shared prefix,
+    /// steps the real members in sequence order, then injects the
+    /// availability-gated virtual residual
+    /// for the unserved share. Each member is armed with its sequential share
+    /// of the remaining real load, stepped without a second `update_control`
+    /// (Step 2a stays the sole committing control pass), and its actual signed
+    /// delivery is read back off the zone's thermal slot so a capacity-limited
+    /// or locked-out member cascades its shortfall to the next.
+    ///
+    /// A member already stepped this step is skipped (a both-axis unit is
+    /// stepped once by whichever of its two groups is active). A both-axis
+    /// unit whose committed target points at the other axis is left for that
+    /// axis's leg rather than stepped here with a zero request.
+    fn sequential_group_leg(&mut self, d: &mut Dwelling, group_index: usize) -> Result<()> {
+        let zone = d.roster.sequential_hvac.groups[group_index].zone;
+        let axis_category = d.roster.sequential_hvac.groups[group_index].axis_category;
+        let residual_share = d.roster.sequential_hvac.groups[group_index].residual_share;
+        let real_load_scale = d.roster.sequential_hvac.groups[group_index].real_load_scale;
+        let member_count = d.roster.sequential_hvac.groups[group_index].members.len();
+        let axis_sign = match axis_category {
+            ThermalCategory::HvacHeating => 1.0,
+            ThermalCategory::HvacCooling => -1.0,
+            _ => 0.0,
+        };
+        let Some(zone_slot) = d.ports.thermal.iter().position(|acc| acc.zone == zone) else {
+            return Err(HaresError::InvariantViolation {
+                check_name: "sequential_hvac_zone_slot".to_string(),
+                value: zone.0 as f64,
+                tolerance: 0.0,
+            });
+        };
+
+        let mut last_target: Option<f64> = None;
+        let mut q_req = 0.0;
+        let mut residual_q_req: Option<f64> = None;
+        let mut delivered = 0.0;
+        for m in 0..member_count {
+            let idx = d.roster.sequential_hvac.groups[group_index].members[m];
+            if d.sequential_member_done[idx] {
+                continue;
+            }
+            let share = d.roster.sequential_hvac.share_in(idx, group_index);
+            let dual_axis = d.roster.sequential_hvac.is_dual_axis(idx);
+            let target = d.equipment[idx]
+                .ideal_target()
+                .map(|(_, target_c)| target_c);
+            let request = match target {
+                Some(target_c) => {
+                    if last_target != Some(target_c) {
+                        q_req = d
+                            .thermal_solver
+                            .solve_ideal_capacity_for_target(zone, target_c);
+                        last_target = Some(target_c);
+                        // The residual is sized once per group, on the first
+                        // solve, so a staged-setpoint re-solve does not change
+                        // the virtual share.
+                        if residual_q_req.is_none() {
+                            residual_q_req = Some(q_req);
+                        }
+                    }
+                    // A both-axis unit is active only on the axis its target
+                    // points at; the other axis's leg owns it. Its solve is
+                    // the group's solve, so the sign already names the axis.
+                    if dual_axis && q_req * axis_sign <= 0.0 {
+                        continue;
+                    }
+                    let remaining = real_load_scale * q_req - delivered;
+                    if remaining * axis_sign > 0.0 {
+                        share * remaining
+                    } else {
+                        0.0
+                    }
+                }
+                None => 0.0,
+            };
+            let degraded = d.thermal_solver.zone_capacity_degraded(zone);
+            d.equipment[idx].apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request,
+                degraded,
+            })?;
+            d.equipment[idx].refresh_ideal_capacity_staging(&d.latest_env);
+            let before = d.ports.thermal[zone_slot].sensible_for_category(axis_category);
+            self.step_equipment_observed(
+                d,
+                idx,
+                false,
+                #[cfg(feature = "observe")]
+                ObserverBucket::Thermal,
+            )?;
+            let after = d.ports.thermal[zone_slot].sensible_for_category(axis_category);
+            delivered += after - before;
+            d.sequential_member_done[idx] = true;
+        }
+
+        // The virtual residual covers the unserved `(1 - F)` share. It runs
+        // only when the real systems actually delivered this step (so a
+        // deadband, a forced-off override, an outage, or an unavailable period
+        // suppresses it together with the real delivery) and at least one
+        // member sits on an energized, non-islanded bus (an islanded real unit
+        // is capped at `F * Q`, and the grid-connected virtual share is
+        // suppressed). Injecting after the real members keeps the zone balance
+        // order-independent while keying the gate on real delivery rather than
+        // a thermostat preview that a latched cycling call can miss.
+        let residual_q_req = residual_q_req.unwrap_or(0.0);
+        if residual_share > 0.0 && delivered * axis_sign > 0.0 && residual_q_req * axis_sign > 0.0 {
+            let residual_active = (0..member_count).any(|m| {
+                let idx = d.roster.sequential_hvac.groups[group_index].members[m];
+                let bus = d.equipment[idx].electrical_bus_id();
+                d.latest_env.grid.bus_energized(bus) && !d.latest_env.grid.bus_islanded(bus)
+            });
+            if residual_active {
+                let q_residual = residual_share * residual_q_req;
+                d.ports.thermal[zone_slot].add(
+                    q_residual,
+                    0.0,
+                    0.0,
+                    ThermalCategory::ResidualIdealHvac,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Publish both captures at the legacy pipeline's final equipment
@@ -2122,6 +2295,15 @@ impl StepPipeline {
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
             if Self::is_deferred_site_equipment(d, idx) {
+                continue;
+            }
+            if d.sequential_member_done[idx] {
+                continue;
+            }
+            if d.roster.sequential_hvac.group_of(idx).is_some() {
+                d.site_execution_phases
+                    .push(SiteExecutionPhase::OrdinaryLoads as u8);
+                self.run_sequential_groups_for(d, idx)?;
                 continue;
             }
             if d.equipment[idx].descriptor().end_use == EndUse::EV {

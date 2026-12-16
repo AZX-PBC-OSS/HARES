@@ -3239,6 +3239,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -3269,6 +3270,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -3301,6 +3303,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -3939,6 +3942,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4274,6 +4278,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4320,6 +4325,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4679,6 +4685,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         };
 
         let mut schedule = make_schedule_with_water_heater_columns(
@@ -4724,6 +4731,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         };
 
         let result = super::water_heater_avg_daily_draw_l(&spec);
@@ -4820,6 +4828,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         };
 
         let result = determine_max_w(&spec, mean_fraction);
@@ -6268,6 +6277,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -6470,6 +6480,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -6569,6 +6580,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -6700,6 +6712,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -7152,6 +7165,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
         }];
 
         inject_schedule_into_specs(

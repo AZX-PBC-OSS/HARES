@@ -604,6 +604,10 @@ pub struct HvacEquipment {
     /// `None` for programmatic equipment. The sequential-allocation planner
     /// orders group members by it; never checkpointed (rebuilt from config).
     pub hvac_sequence_rank: Option<u32>,
+    /// Whether this unit is a heat pump's separate HPXML backup, read from the
+    /// config at init. The sequential-allocation planner excludes it from its
+    /// zone's non-backup aggregate; never checkpointed (rebuilt from config).
+    pub hvac_is_backup: bool,
     /// Transient sequential-allocation mode: when true the unit takes the
     /// ideal-capacity control path at every timestep length, so a
     /// multi-system group has one contract across `60 s..3600 s`. Set at
@@ -642,6 +646,11 @@ impl HvacEquipment {
     /// equipment.
     pub fn hvac_sequence_rank(&self) -> Option<u32> {
         self.hvac_sequence_rank
+    }
+
+    /// Whether this unit is a heat pump's separate HPXML backup.
+    pub fn hvac_is_backup(&self) -> bool {
+        self.hvac_is_backup
     }
 
     /// Enables or disables sequential-allocation mode (transient).
@@ -765,6 +774,7 @@ impl HvacEquipment {
             warnings: Vec::new(),
             control_forced_off: false,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
             force_ideal_capacity: false,
         }
     }
@@ -865,6 +875,7 @@ impl HvacEquipment {
     pub fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.thermostat_fsm.clear_control_preparation();
         self.hvac_sequence_rank = config.hvac_sequence_rank;
+        self.hvac_is_backup = config.hvac_is_backup;
         self.force_ideal_capacity = false;
         self.config.name.clone_from(&config.name);
         self.config.zone_id = Some(resolve_served_zone(config, self.config.zone_id)?);
@@ -1282,7 +1293,7 @@ impl HvacEquipment {
         // space_fraction: OCHRE HVAC.py:104. Heating/cooling each reads their
         // specific fraction key, falling back to the generic key. The value is
         // validated fail-closed: a non-finite fraction would otherwise poison
-        // every energy figure it scales. Absent keeps the 1.0 default.
+        // the planner's shares and the Standby gate. Absent keeps the 1.0 default.
         // Raw custom-equipment configs carry these fields too. Use the standard
         // raw accessor here rather than widening the built-in typed extractor.
         let read_fraction = |field: &str| {

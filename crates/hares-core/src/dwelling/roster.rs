@@ -191,6 +191,11 @@ pub(super) struct RosterCaches {
     /// Whether the topology carries any non-main sub-bus. Read by the step
     /// dispatcher's coordinated-pipeline trigger.
     pub(super) has_sub_buses: bool,
+    /// The roster-frozen sequential-allocation plan: which `(zone, axis)`
+    /// groups share a load, their sequence order, and each member's share.
+    /// Rebuilt on every roster change and re-applied to the equipment after a
+    /// checkpoint restore; read on the step path.
+    pub(super) sequential_hvac: super::sequential_hvac::SequentialHvacPlan,
 }
 
 impl Default for RosterCaches {
@@ -211,6 +216,7 @@ impl Default for RosterCaches {
             has_immediate_transfer: false,
             bus_topology: BusTopology::default(),
             has_sub_buses: false,
+            sequential_hvac: super::sequential_hvac::SequentialHvacPlan::default(),
         }
     }
 }
@@ -298,6 +304,8 @@ struct RosterPlan {
     has_immediate_transfer: bool,
     /// The prospective roster's electrical bus topology.
     bus_topology: BusTopology,
+    /// The prospective roster's sequential-allocation plan.
+    sequential_hvac: super::sequential_hvac::SequentialHvacPlan,
     /// The structured warnings an empty backed sub-bus raises this change.
     empty_backed_bus_warnings: Vec<Warning>,
     /// The full set of backed buses those warnings cover, installed on the
@@ -1866,6 +1874,7 @@ impl Dwelling {
                 .iter()
                 .any(|eq| eq.island_transfer().is_immediate()),
             bus_topology: topology.topology,
+            sequential_hvac: super::sequential_hvac::build(equipment)?,
             empty_backed_bus_warnings: topology.empty_backed_bus_warnings,
             warned_empty_backed_buses: topology.warned_empty_backed_buses,
         })
@@ -2196,6 +2205,14 @@ impl Dwelling {
         }
         self.roster.equipment_execution_order = plan.equipment_execution_order;
         self.roster.is_indoor_hvac = plan.is_indoor_hvac;
+        self.roster.sequential_hvac = plan.sequential_hvac;
+        let delivery_scales = self
+            .roster
+            .sequential_hvac
+            .delivery_scales(self.equipment.len());
+        self.solver_feedback_actor
+            .set_sequential_delivery_scales(delivery_scales);
+        self.apply_sequential_allocation_mode();
         // Each surviving equipment carries its failure streak across the
         // change (an entering one has failed no step yet), and the
         // latest-step failure flags clear.
@@ -2275,6 +2292,18 @@ impl Dwelling {
         // every equipment and actor change funnels through, so a new
         // mutation cannot forget it.
         self.reconcile_pv_environment();
+    }
+
+    /// Re-applies the roster-frozen sequential-allocation mode to every
+    /// equipment: a sequential group member uses ideal-capacity control at
+    /// every timestep length, and every other unit clears the transient flag.
+    /// Called at every roster freeze and after a checkpoint restore, since the
+    /// mode is transient and `Equipment::load_state` clears it.
+    pub(super) fn apply_sequential_allocation_mode(&mut self) {
+        for (idx, eq) in self.equipment.iter_mut().enumerate() {
+            let sequential = self.roster.sequential_hvac.group_of(idx).is_some();
+            eq.set_sequential_allocation_mode(sequential);
+        }
     }
 
     /// Keep the environment view aligned with the declared topology. A newly

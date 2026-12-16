@@ -3,8 +3,9 @@
 //! Every built-in HVAC class reports the load fraction and HPXML sequence rank
 //! it was configured with, and the transient sequential-allocation mode forces
 //! ideal-capacity control at a fine timestep so a multi-system group has one
-//! timestep-invariant contract. The mode is never checkpointed: a restore
-//! clears it, and the dwelling re-applies it at roster freeze.
+//! timestep-invariant contract. The mode is never checkpointed: equipment
+//! restore clears it, and the dwelling re-applies it at roster freeze and
+//! after a checkpoint restore.
 
 mod common;
 
@@ -179,6 +180,52 @@ fn sequential_mode_forces_ideal_control_at_a_fine_timestep_and_restore_clears_it
             baseline_ideal,
             "{class}: a checkpoint restore must clear the transient sequential mode and \
              return the unit to its configured baseline"
+        );
+    }
+}
+
+/// The simple-heating classes refuse checkpoints written before the runtime
+/// fraction transition, naming the rejected and expected schema versions.
+#[test]
+fn simple_heating_classes_refuse_previous_checkpoint_versions() {
+    let registry = EquipmentRegistry::new();
+    for (class, current) in [
+        ("Electric Furnace", 4),
+        ("Gas Furnace", 4),
+        ("Electric Boiler", 5),
+        ("Gas Boiler", 5),
+        ("Electric Baseboard", 3),
+    ] {
+        let cfg = config_with_rank(class, None);
+        let env = env_for_class(18.0, 8.0);
+        let mut eq = registry
+            .create(class, cfg.clone())
+            .unwrap_or_else(|err| panic!("{class} builds: {err}"));
+        eq.init(&cfg, &env)
+            .unwrap_or_else(|err| panic!("{class} init: {err}"));
+        let mut blob = eq.save_state().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(blob[..4].try_into().unwrap()),
+            current,
+            "{class} must save its current checkpoint version"
+        );
+
+        let previous = current - 1;
+        blob[..4].copy_from_slice(&previous.to_le_bytes());
+        let mut restored = registry
+            .create(class, cfg.clone())
+            .unwrap_or_else(|err| panic!("{class} rebuilds: {err}"));
+        restored
+            .init(&cfg, &env)
+            .unwrap_or_else(|err| panic!("{class} re-init: {err}"));
+        let err = restored
+            .load_state(&blob)
+            .expect_err("a previous checkpoint version must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!("blob={previous}"))
+                && message.contains(&format!("expected={current}")),
+            "{class} must name both checkpoint versions: {message}"
         );
     }
 }

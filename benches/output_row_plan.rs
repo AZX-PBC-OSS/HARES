@@ -82,6 +82,7 @@ fn bench_output_row_plan(c: &mut Criterion) {
         related_hvac_idref: None,
         primary_role: None,
         hvac_sequence_rank: None,
+        hvac_is_backup: false,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,

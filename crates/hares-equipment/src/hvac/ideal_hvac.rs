@@ -35,6 +35,12 @@ use super::{
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
 
+/// Version of the [`IdealHvac`] postcard checkpoint format. Bumped to 2 when
+/// the persisted runtime control fraction replaced the conflated
+/// load-fraction field; the static `space_fraction` is config-derived and
+/// never serialized.
+pub const IDEAL_HVAC_CHECKPOINT_VERSION: u32 = 2;
+
 /// Biquadratic curve pair (capacity + EIR) with shared input bounds.
 /// Encapsulates the temperature-correction curves used by the non-ideal
 /// fallback path in [`IdealHvac`].
@@ -111,10 +117,21 @@ pub struct IdealHvac {
     cooling_capacity_w: f64,
     is_variable_speed: bool,
     use_ideal_cached: bool,
-    load_fraction: f64,
+    /// Static declared fraction of its axis load the unit serves, from config.
+    /// It gates `Standby` at `<= 0.0` but never scales the served surface:
+    /// the sequential allocator sets the control request.
+    space_fraction: f64,
+    /// Runtime control load fraction (default `1.0`), mutated by
+    /// `ControlSignal::LoadFraction` and persisted in the equipment
+    /// checkpoint. It scales `step()` and `ideal_capacity_has_delivery()`
+    /// and gates `preview_hvac_call()` at `<= 0.0`.
+    ctrl_load_fraction: f64,
     /// HPXML per-axis source-sequence rank, read from the config at init and
     /// `None` for programmatic equipment; never checkpointed.
     hvac_sequence_rank: Option<u32>,
+    /// Whether this unit is a heat pump's separate HPXML backup, read from the
+    /// config at init; never checkpointed.
+    hvac_is_backup: bool,
     /// Transient sequential-allocation mode: when true the unit takes the
     /// ideal-capacity path at every timestep length. Set at roster freeze and
     /// cleared on `load_state`; never checkpointed.
@@ -206,7 +223,7 @@ struct IdealHvacState {
     mode: ThermostatMode,
     last_mode_switch_at: Option<DateTime<FixedOffset>>,
     mode_start_at: Option<DateTime<FixedOffset>>,
-    load_fraction: f64,
+    ctrl_load_fraction: f64,
     last_sim_time: Option<DateTime<FixedOffset>>,
     thermostat_hysteresis_c: f64,
 }
@@ -257,8 +274,10 @@ impl IdealHvac {
             cooling_capacity_w: 10_000.0,
             is_variable_speed: false,
             use_ideal_cached: true,
-            load_fraction: 1.0,
+            space_fraction: 1.0,
+            ctrl_load_fraction: 1.0,
             hvac_sequence_rank: None,
+            hvac_is_backup: false,
             force_ideal_capacity: false,
             last_sim_time: None,
             cached_ideal_target: None,
@@ -533,7 +552,7 @@ impl IdealHvac {
             // in ideal mode), so the armed capacity is always this step's
             // own solve. With no target (the control error or outage path
             // that clears it) the capacity is already zero.
-            let delivered = self.ideal_capacity_w * self.load_fraction;
+            let delivered = self.ideal_capacity_w * self.ctrl_load_fraction;
             match self.cached_ideal_target {
                 Some((_, target_c)) => {
                     let setpoints = self.thermostat_fsm.effective_setpoints();
@@ -559,13 +578,19 @@ impl IdealHvac {
             match self.thermostat_fsm.mode {
                 ThermostatMode::Deadband => 0.0,
                 ThermostatMode::Heating => {
-                    (self.rated_capacity_w * cap_ratio * self.load_fraction).max(0.0)
+                    (self.rated_capacity_w * cap_ratio * self.ctrl_load_fraction).max(0.0)
                 }
                 ThermostatMode::Cooling => {
-                    (-self.cooling_capacity_w * cap_ratio * self.load_fraction).min(0.0)
+                    (-self.cooling_capacity_w * cap_ratio * self.ctrl_load_fraction).min(0.0)
                 }
             }
         };
+
+        // A statically declared zero service fraction fails closed even if a
+        // late or restored ideal-capacity signal was armed after control.
+        if self.space_fraction <= 0.0 {
+            capacity_w = 0.0;
+        }
 
         // Minimum capacity.
         // OCHRE: clamps to capacity_min in ideal mode (never delivers less than
@@ -675,14 +700,25 @@ impl IdealHvac {
             })?;
         }
 
-        let operating_mode = match self.thermostat_fsm.mode {
-            ThermostatMode::Heating if capacity_w > 0.0 => OperatingMode::Heating,
-            ThermostatMode::Cooling if capacity_w < 0.0 => OperatingMode::Cooling,
-            ThermostatMode::Deadband if capacity_w > 0.0 => OperatingMode::Heating,
-            ThermostatMode::Deadband if capacity_w < 0.0 => OperatingMode::Cooling,
-            ThermostatMode::Deadband => OperatingMode::Off,
-            _ if fan_power_w > 0.0 => OperatingMode::On,
-            _ => OperatingMode::Standby,
+        // A statically declared zero service fraction holds `Standby` (the
+        // unit is configured out); a forced-off unit falls through to the
+        // FSM's `Deadband` and reports `Off`.
+        let declared_standby = self.space_fraction <= 0.0
+            && !self.control_forced_off
+            && !self.mode_override_off_this_step
+            && self.ctrl_load_fraction > 0.0;
+        let operating_mode = if declared_standby {
+            OperatingMode::Standby
+        } else {
+            match self.thermostat_fsm.mode {
+                ThermostatMode::Heating if capacity_w > 0.0 => OperatingMode::Heating,
+                ThermostatMode::Cooling if capacity_w < 0.0 => OperatingMode::Cooling,
+                ThermostatMode::Deadband if capacity_w > 0.0 => OperatingMode::Heating,
+                ThermostatMode::Deadband if capacity_w < 0.0 => OperatingMode::Cooling,
+                ThermostatMode::Deadband => OperatingMode::Off,
+                _ if fan_power_w > 0.0 => OperatingMode::On,
+                _ => OperatingMode::Standby,
+            }
         };
 
         self.telemetry.set_existing_cached(
@@ -845,11 +881,15 @@ impl IdealHvac {
 
 impl Equipment for IdealHvac {
     fn hvac_load_fraction(&self) -> Option<f64> {
-        Some(self.load_fraction)
+        Some(self.space_fraction)
     }
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.hvac_sequence_rank
+    }
+
+    fn hvac_is_backup(&self) -> bool {
+        self.hvac_is_backup
     }
 
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
@@ -885,6 +925,7 @@ impl Equipment for IdealHvac {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.hvac_sequence_rank = config.hvac_sequence_rank;
+        self.hvac_is_backup = config.hvac_is_backup;
         self.force_ideal_capacity = false;
         let heating_source = build_setpoint_source(config, "heating")?;
         let cooling_source = build_setpoint_source(config, "cooling")?;
@@ -966,7 +1007,7 @@ impl Equipment for IdealHvac {
             (None, cooling) => cooling,
         };
         if let Some(fraction) = fraction {
-            self.load_fraction = fraction;
+            self.space_fraction = fraction;
         }
         if let Some(fp) = typed.rated_fan_power_w {
             self.rated_fan_power_w = fp.max(0.0);
@@ -1181,11 +1222,17 @@ impl Equipment for IdealHvac {
         let flags = env.unavailable_periods;
         let period_off = flags.zeroes_space_heating() || flags.zeroes_space_cooling();
         self.control_forced_off = !env.grid.bus_energized(self.electrical_bus_id()) || period_off;
-        // A current-step mode override to Off or a zero load fraction is a
-        // forced-off too: hold the unit Off and drop any armed solver capacity
-        // so `step` cannot deliver a stale request or report a live call.
-        let step_forced_off = self.mode_override_off_this_step || self.load_fraction <= 0.0;
-        if self.control_forced_off || step_forced_off {
+        // An outage, unavailable period, current-step `Off` override, or
+        // transient zero control fraction forces the unit `Off` and drops any
+        // armed solver capacity so `step` cannot deliver a stale request. A
+        // statically declared zero service fraction (`space_fraction <= 0.0`)
+        // is different: the unit is configured out, so it holds `Standby`.
+        let declared_standby = self.space_fraction <= 0.0
+            && !self.control_forced_off
+            && !self.mode_override_off_this_step
+            && self.ctrl_load_fraction > 0.0;
+        let step_forced_off = self.mode_override_off_this_step || self.ctrl_load_fraction <= 0.0;
+        if self.control_forced_off || step_forced_off || self.space_fraction <= 0.0 {
             if period_off && env.grid.bus_energized(self.electrical_bus_id()) {
                 tracing::debug!(
                     heating_zeroed = flags.zeroes_space_heating(),
@@ -1204,7 +1251,11 @@ impl Equipment for IdealHvac {
             self.ideal_capacity_w = 0.0;
             self.ideal_capacity_degraded = false;
             self.set_mode(ThermostatMode::Deadband, env.current_time);
-            return OperatingMode::Off;
+            return if declared_standby {
+                OperatingMode::Standby
+            } else {
+                OperatingMode::Off
+            };
         }
 
         // A missing zone cannot be reported from here: it fails the step that
@@ -1299,6 +1350,10 @@ impl Equipment for IdealHvac {
         out.append(&mut self.warnings);
     }
 
+    fn checkpoint_version() -> u32 {
+        IDEAL_HVAC_CHECKPOINT_VERSION
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         try_save_versioned(
             &IdealHvacState {
@@ -1308,7 +1363,7 @@ impl Equipment for IdealHvac {
                 mode: self.thermostat_fsm.mode,
                 last_mode_switch_at: self.thermostat_fsm.last_mode_switch_at,
                 mode_start_at: self.thermostat_fsm.mode_start_at,
-                load_fraction: self.load_fraction,
+                ctrl_load_fraction: self.ctrl_load_fraction,
                 last_sim_time: self.last_sim_time,
                 thermostat_hysteresis_c: self.thermostat_fsm.thermostat.hysteresis_c,
             },
@@ -1330,7 +1385,7 @@ impl Equipment for IdealHvac {
         self.thermostat_fsm.mode = decoded.mode;
         self.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
         self.thermostat_fsm.mode_start_at = decoded.mode_start_at;
-        self.load_fraction = decoded.load_fraction;
+        self.ctrl_load_fraction = decoded.ctrl_load_fraction;
         self.last_sim_time = decoded.last_sim_time;
         // Transient control state is not checkpointed: a restored unit must
         // resolve its own current-step schedules without retaining a preview,
@@ -1430,7 +1485,7 @@ impl Equipment for IdealHvac {
                 self.ideal_capacity_mode = *mode;
             }
             ControlSignal::LoadFraction { fraction } => {
-                self.load_fraction = *fraction;
+                self.ctrl_load_fraction = *fraction;
                 if *fraction <= 0.0 {
                     if let Some(sim_time) = self.last_sim_time {
                         self.set_mode(ThermostatMode::Deadband, sim_time);
@@ -1456,7 +1511,8 @@ impl Equipment for IdealHvac {
             || !env.grid.bus_energized(self.electrical_bus_id())
             || flags.zeroes_space_heating()
             || flags.zeroes_space_cooling()
-            || self.load_fraction <= 0.0
+            || self.space_fraction <= 0.0
+            || self.ctrl_load_fraction <= 0.0
             || self.mode_override_off_this_step
         {
             return false;
@@ -1477,11 +1533,12 @@ impl Equipment for IdealHvac {
             || self.control_error.is_some()
             || self.mode_override_off_this_step
             || self.control_forced_off
-            || self.load_fraction <= 0.0
+            || self.space_fraction <= 0.0
+            || self.ctrl_load_fraction <= 0.0
         {
             return false;
         }
-        let mut delivered = solved_capacity_w * self.load_fraction;
+        let mut delivered = solved_capacity_w * self.ctrl_load_fraction;
         let setpoints = self.thermostat_fsm.effective_setpoints();
         if setpoints.heating_c < setpoints.cooling_c {
             delivered = if target_c == setpoints.heating_c {
@@ -2006,6 +2063,84 @@ mod tests {
         assert!((restored.ideal_capacity_w - 4200.0).abs() < 1e-9);
     }
 
+    /// The runtime control fraction survives a checkpoint independently of
+    /// the static declared fraction. A restored unit must continue the
+    /// transient 0.5 dispatch, not fall back to 1.0 or conflate it with the
+    /// configured 0.4 sequential-allocation fraction.
+    #[test]
+    fn checkpoint_round_trip_preserves_the_runtime_control_fraction() {
+        let cfg = EquipmentConfig::from_typed(
+            "IH".to_string(),
+            "Ideal HVAC".to_string(),
+            crate::IdealHvacConfig {
+                zone_id: Some(1),
+                setpoint: crate::hvac::heating_config::HvacSetpointConfig {
+                    heating_setpoint_c: Some(20.0),
+                    ..Default::default()
+                },
+                fraction_heating_load_served: Some(0.4),
+                ideal_capacity_mode: Some(crate::hvac::heating_config::IdealCapacityModeConfig::On),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let environment = env(18.0, 300, 0);
+        let mut source = IdealHvac::new(cfg.clone());
+        source.init(&cfg, &environment).unwrap();
+        source.update_control(&environment);
+        source
+            .apply_control_unchecked(&ControlSignal::LoadFraction { fraction: 0.5 })
+            .unwrap();
+        let state = source.save_state().unwrap();
+
+        let mut restored = IdealHvac::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        restored.load_state(&state).unwrap();
+        restored
+            .apply_control_unchecked(&ControlSignal::IdealCapacity {
+                capacity_w: 5_000.0,
+                degraded: false,
+            })
+            .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        restored
+            .step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        assert_eq!(restored.hvac_load_fraction(), Some(0.4));
+        assert_eq!(ports.thermal[0].sensible_gain_w, 2_500.0);
+    }
+
+    /// The v2 checkpoint gate refuses the former payload rather than
+    /// reinterpreting its conflated load-fraction field as the new runtime
+    /// control fraction.
+    #[test]
+    fn checkpoint_gate_refuses_the_previous_version() {
+        let mut cfg = config("IH");
+        cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
+        let environment = env(18.0, 300, 0);
+        let mut source = IdealHvac::new(cfg.clone());
+        source.init(&cfg, &environment).unwrap();
+        let mut state = source.save_state().unwrap();
+        state[..4].copy_from_slice(&1u32.to_le_bytes());
+
+        let mut restored = IdealHvac::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        let err = restored
+            .load_state(&state)
+            .expect_err("a v1 IdealHvac checkpoint must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("IdealHvac")
+                && message.contains("blob=1")
+                && message.contains("expected=2"),
+            "the refusal must name the equipment and both versions: {message}"
+        );
+    }
+
     /// Checkpoint restore contract: a restored core output must satisfy the
     /// workspace's own `validate_core_contract` (presence rules and the
     /// mode/flow guard). Pre-fix, the restore published
@@ -2193,6 +2328,52 @@ mod tests {
         assert!((eq.ideal_capacity_w - 0.0).abs() < 1e-9);
     }
 
+    /// A statically declared zero service fraction is an idle Standby unit,
+    /// not a transient forced-off control. Both the committing control pass
+    /// and the published step state must preserve that distinction while all
+    /// thermal and electrical outputs remain zero.
+    #[test]
+    fn zero_declared_fraction_resolves_to_standby_without_delivery_or_draw() {
+        let cfg = EquipmentConfig::from_typed(
+            "IH".to_string(),
+            "Ideal HVAC".to_string(),
+            crate::IdealHvacConfig {
+                zone_id: Some(1),
+                setpoint: crate::hvac::heating_config::HvacSetpointConfig {
+                    heating_setpoint_c: Some(20.0),
+                    ..Default::default()
+                },
+                fraction_heating_load_served: Some(0.0),
+                ideal_capacity_mode: Some(crate::hvac::heating_config::IdealCapacityModeConfig::On),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let environment = env(18.0, 300, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+
+        assert_eq!(eq.update_control(&environment), OperatingMode::Standby);
+        eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
+        assert_eq!(ports.electrical.net_active_w(), 0.0);
+        assert_eq!(
+            eq.core_output().state.operating_mode,
+            Some(OperatingMode::Standby)
+        );
+    }
+
     #[test]
     fn load_fraction_partial_scales_capacity() {
         let mut cfg = config("IH");
@@ -2225,10 +2406,11 @@ mod tests {
         );
     }
 
-    /// The load fraction the init reads from the config's two fraction
-    /// channels, observed through the delivered capacity it scales (a
-    /// 5,000 W ideal capacity at Heating in a cold zone).
-    fn delivered_share(
+    /// The static declared load fraction the init reads from the config's two
+    /// fraction channels, observed through [`Equipment::hvac_load_fraction`].
+    /// The fraction gates the sequential allocator and the zero-fraction
+    /// Standby contract; it no longer scales the served output.
+    fn declared_fraction(
         heating_fraction: Option<f64>,
         cooling_fraction: Option<f64>,
     ) -> crate::Result<f64> {
@@ -2247,14 +2429,7 @@ mod tests {
         let mut eq = IdealHvac::new(cfg.clone());
         let env = env(18.0, 300, 0);
         eq.init(&cfg, &env)?;
-        eq.update_control(&env);
-        eq.ideal_capacity_w = 5000.0;
-        let mut ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            ..PortSlots::default()
-        };
-        eq.step(&env, Duration::from_secs(60), &mut ports)?;
-        Ok(ports.thermal[0].sensible_gain_w / 5000.0)
+        Ok(eq.hvac_load_fraction().unwrap_or(1.0))
     }
 
     /// The load fraction scales delivered output, so a finite out-of-range
@@ -2266,7 +2441,7 @@ mod tests {
     #[test]
     fn init_rejects_out_of_range_load_fraction() {
         for bad in [-0.1, 1.1] {
-            let heating_err = delivered_share(Some(bad), None)
+            let heating_err = declared_fraction(Some(bad), None)
                 .expect_err("out-of-range heating load fraction must be rejected");
             assert!(
                 matches!(heating_err, hares_types::HaresError::Equipment(_)),
@@ -2279,7 +2454,7 @@ mod tests {
                 "error must name the heating field, got: {heating_err}"
             );
 
-            let cooling_err = delivered_share(None, Some(bad))
+            let cooling_err = declared_fraction(None, Some(bad))
                 .expect_err("out-of-range cooling load fraction must be rejected");
             assert!(
                 cooling_err
@@ -2332,7 +2507,7 @@ mod tests {
             (Some(0.5), 0.5),
             (Some(1.0), 1.0),
         ] {
-            let share = delivered_share(fraction, None)
+            let share = declared_fraction(fraction, None)
                 .unwrap_or_else(|err| panic!("load fraction {fraction:?} must init: {err}"));
             assert!(
                 (share - expected).abs() < 1e-9,
@@ -2353,7 +2528,7 @@ mod tests {
     #[test]
     fn the_ideal_fractions_precedence_is_heating_first_and_a_differing_pair_is_refused() {
         let share = |heating: Option<f64>, cooling: Option<f64>| {
-            delivered_share(heating, cooling).unwrap_or_else(|err| {
+            declared_fraction(heating, cooling).unwrap_or_else(|err| {
                 panic!("the fraction config ({heating:?}, {cooling:?}) inits: {err}")
             })
         };
@@ -2370,7 +2545,7 @@ mod tests {
             "the resolver's both-equal shape applies the value once"
         );
 
-        let err = delivered_share(Some(0.9), Some(0.5))
+        let err = declared_fraction(Some(0.9), Some(0.5))
             .expect_err("a differing fraction pair is an ambiguous input");
         let msg = err.to_string();
         assert!(

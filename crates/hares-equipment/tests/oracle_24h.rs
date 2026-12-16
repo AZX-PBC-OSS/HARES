@@ -252,11 +252,11 @@ fn oracle_electric_baseboard_24h_cop1() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 3. IdealHvac -- exact capacity delivery at 50% load
+// 3. IdealHvac -- exact full-nameplate capacity delivery
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn oracle_ideal_hvac_24h_50pct_load() {
+fn oracle_ideal_hvac_24h_delivers_full_nameplate() {
     let rated_w = 10_000.0;
     let load_fraction = 0.5;
 
@@ -306,7 +306,10 @@ fn oracle_ideal_hvac_24h_50pct_load() {
     }
 
     let total_heat_kwh = total_heat_w_s / 3_600_000.0;
-    let expected_kwh = rated_w * load_fraction * HOURS_24 / 1_000.0;
+    // The static declared fraction gates the sequential allocator and the
+    // zero-fraction Standby contract; it does not scale the served output, so
+    // the 0.5-fraction unit delivers the full nameplate.
+    let expected_kwh = rated_w * HOURS_24 / 1_000.0;
 
     assert_within_pct(total_heat_kwh, expected_kwh, 1.0, "ideal HVAC heat");
 }

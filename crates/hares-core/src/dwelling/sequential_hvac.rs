@@ -1,0 +1,498 @@
+//! Sequential HVAC load allocation.
+//!
+//! A `(zone, axis)` served by more than one real space-conditioning system,
+//! or by a single system that declares only part of its axis load, is planned
+//! here. The roster-freeze build validates the aggregate declared fraction,
+//! orders the members by their HPXML source rank, and precomputes each
+//! member's sequential share together with the virtual residual share. The
+//! step pipeline's remaining-load cascade reads the plan to dispatch a
+//! per-member `IdealCapacity` request and to inject the availability-gated
+//! residual.
+//!
+//! A heat pump's separate HPXML backup heating system serves the primary's
+//! load only as a fallback, so its declared fraction never counts toward the
+//! non-backup aggregate. It stays a group member at a zero share, which holds
+//! it off instead of letting it run alongside the primary. Separate-backup
+//! graph resolution is unmodeled and outside this allocator's scope.
+//!
+//! A unit that serves both axes (the ideal fallback) belongs to both the
+//! heating and the cooling group, each with its own share. At most one of the
+//! two is active on a step: the group leg solves the unit's committed ideal
+//! target and only the matching axis steps it, so the unit is never stepped
+//! twice and never allocated on the axis it is not serving.
+//!
+//! The plan is roster-derived state: it is rebuilt at every roster freeze and
+//! re-applied to the equipment after a checkpoint restore, never serialized.
+
+use hares_equipment::Equipment;
+use hares_types::{HaresError, ThermalCategory, ThermostatAxis, ZoneId};
+
+use super::Result;
+
+/// The largest `(zone, axis)` aggregate declared fraction the plan accepts:
+/// a hair above `1.0` so per-system rounding in an HPXML document does not
+/// reject a legitimate full-service composition, but any real over-declaration
+/// fails closed.
+const AGGREGATE_FRACTION_MAX: f64 = 1.01;
+
+/// `round5(x) = (x * 1e5).round() / 1e5`: the fixed-point rounding the plan's
+/// shares use so a member's request is timestep-invariant.
+fn round5(x: f64) -> f64 {
+    (x * 1e5).round() / 1e5
+}
+
+/// The two space-conditioning axes a sequential group can serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Axis {
+    Heating,
+    Cooling,
+}
+
+impl Axis {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Heating => "heating",
+            Self::Cooling => "cooling",
+        }
+    }
+
+    fn category(self) -> ThermalCategory {
+        match self {
+            Self::Heating => ThermalCategory::HvacHeating,
+            Self::Cooling => ThermalCategory::HvacCooling,
+        }
+    }
+}
+
+/// One `(zone, axis)` group of real HVAC units that share a load.
+#[derive(Debug)]
+pub(crate) struct SequentialHvacGroup {
+    /// The served zone.
+    pub zone: ZoneId,
+    /// The thermal category the members deliver into.
+    pub axis_category: ThermalCategory,
+    /// Member equipment indices in sequence order (HPXML rank, then stable
+    /// roster order).
+    pub members: Vec<usize>,
+    /// The virtual residual's share of the solved load:
+    /// `round5(1.0 - F)` for `0 < F < 1.0`, else `0.0`.
+    pub residual_share: f64,
+    /// The real systems' share of the solved load: `F` for `0 < F < 1.0`,
+    /// else `1.0`.
+    pub real_load_scale: f64,
+}
+
+/// One equipment's membership in a sequential group: which group, and the
+/// unit's share of that group's real load. A single-axis unit has one; a unit
+/// serving both axes has one per axis group.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SequentialMembership {
+    /// The group index into [`SequentialHvacPlan::groups`].
+    pub group: usize,
+    /// The unit's share of the group's real load.
+    pub share: f64,
+}
+
+/// The roster-frozen sequential-allocation plan.
+#[derive(Debug, Default)]
+pub(crate) struct SequentialHvacPlan {
+    /// The sequential groups, in first-seen `(zone, axis)` order.
+    pub groups: Vec<SequentialHvacGroup>,
+    /// Per equipment index: the memberships (one for a single-axis unit, two
+    /// for a unit serving both axes), empty for a unit outside the plan (the
+    /// fast-path bypass included).
+    membership: Vec<Vec<SequentialMembership>>,
+}
+
+impl SequentialHvacPlan {
+    /// The first group an equipment index belongs to, or `None`. Used only as
+    /// the "is this unit in the plan" test; the cascade reads
+    /// [`Self::memberships`] for the groups to run.
+    pub(crate) fn group_of(&self, idx: usize) -> Option<usize> {
+        self.memberships(idx).first().map(|m| m.group)
+    }
+
+    /// Every group membership of an equipment index, in group order.
+    pub(crate) fn memberships(&self, idx: usize) -> &[SequentialMembership] {
+        self.membership.get(idx).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Whether an equipment index serves both axes and so appears in two
+    /// groups.
+    pub(crate) fn is_dual_axis(&self, idx: usize) -> bool {
+        self.memberships(idx).len() > 1
+    }
+
+    /// The equipment's sequential share in `group_index`, or `0.0` when it is
+    /// not a member of that group.
+    pub(crate) fn share_in(&self, idx: usize, group_index: usize) -> f64 {
+        self.memberships(idx)
+            .iter()
+            .find(|m| m.group == group_index)
+            .map_or(0.0, |m| m.share)
+    }
+
+    /// The scale the solver-feedback delivery predicate applies to a member's
+    /// solved capacity: `real_load_scale * share`, else `1.0`. The interlock
+    /// must evaluate a sequential member against its own sequential request,
+    /// not the whole solved load, so a small partial fraction cannot
+    /// spuriously trip the window-closure latch. A unit serving both axes has
+    /// one scale per axis and no committed axis at roster freeze, so the
+    /// smallest, most conservative scale is used.
+    pub(crate) fn delivery_scale(&self, idx: usize) -> f64 {
+        self.memberships(idx)
+            .iter()
+            .map(|m| self.groups[m.group].real_load_scale * m.share)
+            .reduce(f64::min)
+            .unwrap_or(1.0)
+    }
+
+    /// The per-equipment delivery scales, indexed by equipment position.
+    /// Handed to the solver-feedback actor at roster freeze so its per-step
+    /// predicate reads a plain slice instead of borrowing the plan.
+    pub(crate) fn delivery_scales(&self, count: usize) -> Vec<f64> {
+        (0..count).map(|idx| self.delivery_scale(idx)).collect()
+    }
+}
+
+/// A candidate member of one axis's grouping, before grouping by zone.
+#[derive(Clone, Copy)]
+struct Candidate {
+    idx: usize,
+    zone: ZoneId,
+    fraction: f64,
+    rank: Option<u32>,
+}
+
+/// Build and validate the sequential-allocation plan from the live roster.
+///
+/// Fails closed (`HaresError::Dwelling`, the configuration/construction
+/// variant) when a `(zone, axis)` aggregate declared fraction exceeds
+/// [`AGGREGATE_FRACTION_MAX`], naming the zone, axis, sum, and participating
+/// systems. A `(1.0, AGGREGATE_FRACTION_MAX]` sum is accepted without
+/// clamping. A heat pump's separate backup heating system contributes nothing
+/// to the aggregate and is held at a zero share. A single member with
+/// `F >= 1.0` is left out of the plan entirely so it executes the legacy path
+/// bit-for-bit.
+///
+/// A unit serving both axes (the ideal fallback) is a candidate of both the
+/// heating and the cooling grouping, so it appears in both groups. Its share
+/// in each group is computed from that group's own composition.
+pub(crate) fn build(equipment: &[&dyn Equipment]) -> Result<SequentialHvacPlan> {
+    let mut heating: Vec<Candidate> = Vec::new();
+    let mut cooling: Vec<Candidate> = Vec::new();
+    for (idx, eq) in equipment.iter().enumerate() {
+        let Some(fraction) = eq.hvac_load_fraction() else {
+            continue;
+        };
+        let Some(axes) = eq.thermostat_axes() else {
+            continue;
+        };
+        // A heat pump's separate backup serves the primary's load as a
+        // fallback, not the zone directly: its declared fraction does not
+        // count toward the non-backup aggregate, so it never over-declares the
+        // axis. It stays a group member at a zero share so the cascade holds it
+        // off instead of letting it run alongside the primary. Separate-backup
+        // graph resolution is unmodeled and outside this allocator's scope.
+        let fraction = if eq.hvac_is_backup() { 0.0 } else { fraction };
+        let Some(zone) = eq.descriptor().zone else {
+            continue;
+        };
+        if !fraction.is_finite() {
+            return Err(HaresError::Dwelling(format!(
+                "zone {}: system '{}' declares a non-finite load fraction {fraction}",
+                zone.0,
+                eq.descriptor().name
+            )));
+        }
+        let candidate = Candidate {
+            idx,
+            zone,
+            fraction,
+            rank: eq.hvac_sequence_rank(),
+        };
+        if axes.serves(ThermostatAxis::Heating) {
+            heating.push(candidate);
+        }
+        if axes.serves(ThermostatAxis::Cooling) {
+            cooling.push(candidate);
+        }
+    }
+
+    let mut plan = SequentialHvacPlan {
+        groups: Vec::new(),
+        membership: vec![Vec::new(); equipment.len()],
+    };
+    add_axis_groups(&mut plan, heating, Axis::Heating, equipment)?;
+    add_axis_groups(&mut plan, cooling, Axis::Cooling, equipment)?;
+    Ok(plan)
+}
+
+/// Group one axis's candidates by zone, validate each zone's aggregate, and
+/// append the resulting groups to `plan`.
+fn add_axis_groups(
+    plan: &mut SequentialHvacPlan,
+    candidates: Vec<Candidate>,
+    axis: Axis,
+    equipment: &[&dyn Equipment],
+) -> Result<()> {
+    // Group by zone, preserving first-seen order.
+    let mut zones: Vec<ZoneId> = Vec::new();
+    let mut buckets: Vec<Vec<Candidate>> = Vec::new();
+    for cand in candidates {
+        match zones.iter().position(|z| *z == cand.zone) {
+            Some(pos) => buckets[pos].push(cand),
+            None => {
+                zones.push(cand.zone);
+                buckets.push(vec![cand]);
+            }
+        }
+    }
+
+    for (zone, mut members) in zones.into_iter().zip(buckets) {
+        // HPXML source rank first, then stable roster order (programmatic
+        // members keep their insertion order after ranked members).
+        members.sort_by_key(|c| c.rank.unwrap_or(u32::MAX));
+        let total: f64 = members.iter().map(|c| c.fraction).sum();
+        if total > AGGREGATE_FRACTION_MAX {
+            let names: Vec<&str> = members
+                .iter()
+                .map(|c| equipment[c.idx].descriptor().name.as_str())
+                .collect();
+            return Err(HaresError::Dwelling(format!(
+                "zone {} {}: aggregate declared load fraction {total} exceeds the \
+                 maximum {AGGREGATE_FRACTION_MAX} across systems [{}]",
+                zone.0,
+                axis.label(),
+                names.join(", ")
+            )));
+        }
+        // The fast-path bypass: one full-fraction system keeps the untouched
+        // legacy path and creates no group.
+        if members.len() == 1 && total >= 1.0 {
+            continue;
+        }
+        let (residual_share, real_load_scale) = if total < 1.0 {
+            (round5(1.0 - total), total)
+        } else {
+            (0.0, 1.0)
+        };
+        let mut remainder = if total < 1.0 { total } else { 1.0 };
+        let group_index = plan.groups.len();
+        let mut member_indices = Vec::with_capacity(members.len());
+        for cand in &members {
+            let share = if remainder > 0.0 {
+                round5((cand.fraction / remainder).min(1.0))
+            } else {
+                0.0
+            };
+            remainder -= cand.fraction;
+            plan.membership[cand.idx].push(SequentialMembership {
+                group: group_index,
+                share,
+            });
+            member_indices.push(cand.idx);
+        }
+        plan.groups.push(SequentialHvacGroup {
+            zone,
+            axis_category: axis.category(),
+            members: member_indices,
+            residual_share,
+            real_load_scale,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hares_equipment::{ElectricBaseboardConfig, Equipment, EquipmentConfig, EquipmentRegistry};
+
+    /// A single-zone electric baseboard carrying `fraction` and `rank`.
+    fn baseboard(name: &str, fraction: f64, rank: Option<u32>) -> Box<dyn Equipment> {
+        baseboard_with_backup(name, fraction, rank, false)
+    }
+
+    /// A single-zone electric baseboard with the HPXML separate-backup marker.
+    fn baseboard_with_backup(
+        name: &str,
+        fraction: f64,
+        rank: Option<u32>,
+        backup: bool,
+    ) -> Box<dyn Equipment> {
+        let mut cfg = EquipmentConfig::from_typed(
+            name.to_string(),
+            "Electric Baseboard".to_string(),
+            ElectricBaseboardConfig {
+                zone_id: Some(1),
+                capacity_w: 5_000.0,
+                eir: 1.0,
+                fraction_load_served: Some(fraction),
+                ..ElectricBaseboardConfig::default()
+            },
+        )
+        .expect("the baseboard config builds");
+        cfg.hvac_sequence_rank = rank;
+        cfg.hvac_is_backup = backup;
+        let mut eq = EquipmentRegistry::new()
+            .create("Electric Baseboard", cfg.clone())
+            .expect("the baseboard creates");
+        let env = crate::actor::testing::test_env().build();
+        eq.init(&cfg, &env).expect("the baseboard initializes");
+        eq
+    }
+
+    #[test]
+    fn two_full_fraction_systems_form_a_group_ordered_by_rank() {
+        let a = baseboard("BB-A", 0.6, Some(0));
+        let b = baseboard("BB-B", 0.4, Some(1));
+        let plan = build(&[a.as_ref(), b.as_ref()]).expect("the plan builds");
+        assert_eq!(plan.groups.len(), 1);
+        let group = &plan.groups[0];
+        assert_eq!(group.members, vec![0, 1]);
+        assert_eq!(group.residual_share, 0.0);
+        assert_eq!(group.real_load_scale, 1.0);
+        assert_eq!(plan.share_in(0, 0), 0.6);
+        assert_eq!(plan.share_in(1, 0), 1.0);
+    }
+
+    #[test]
+    fn a_partial_group_carries_a_residual_and_orders_by_rank() {
+        let a = baseboard("BB-A", 0.4, Some(2));
+        let b = baseboard("BB-B", 0.2, Some(1));
+        let plan = build(&[a.as_ref(), b.as_ref()]).expect("the plan builds");
+        let group = &plan.groups[0];
+        assert_eq!(
+            group.members,
+            vec![1, 0],
+            "the lower HPXML rank leads the sequence"
+        );
+        assert!((group.real_load_scale - 0.6).abs() < 1e-12);
+        assert_eq!(group.residual_share, 0.4);
+        // s_B = round5(0.2 / 0.6) = 0.33333; then R = 0.4 and s_A = 1.0.
+        assert_eq!(plan.share_in(1, 0), 0.33333);
+        assert_eq!(plan.share_in(0, 0), 1.0);
+    }
+
+    #[test]
+    fn a_single_full_fraction_system_bypasses_the_plan() {
+        let a = baseboard("BB-A", 1.0, Some(0));
+        let plan = build(&[a.as_ref()]).expect("the plan builds");
+        assert!(
+            plan.groups.is_empty(),
+            "a single full-fraction system keeps the legacy fast path"
+        );
+        assert_eq!(plan.group_of(0), None);
+        assert_eq!(plan.delivery_scale(0), 1.0);
+    }
+
+    #[test]
+    fn a_single_partial_system_forms_a_residual_group() {
+        let a = baseboard("BB-A", 0.4, Some(0));
+        let plan = build(&[a.as_ref()]).expect("the plan builds");
+        let group = &plan.groups[0];
+        assert_eq!(group.members, vec![0]);
+        assert_eq!(group.real_load_scale, 0.4);
+        assert_eq!(group.residual_share, 0.6);
+        assert_eq!(plan.share_in(0, 0), 1.0);
+        assert_eq!(plan.delivery_scale(0), 0.4);
+    }
+
+    #[test]
+    fn a_separate_backup_is_held_at_a_zero_share() {
+        // A full-fraction heat pump plus its full-fraction separate backup:
+        // summing both would over-serve, but the backup is a fallback whose
+        // fraction does not count. The primary serves the whole load and the
+        // backup is held at a zero share so it never runs alongside it.
+        let primary = baseboard_with_backup("HP", 1.0, Some(0), false);
+        let backup = baseboard_with_backup("Backup", 1.0, Some(1), true);
+        let plan = build(&[primary.as_ref(), backup.as_ref()])
+            .expect("a heat pump and its separate backup form a valid plan");
+        assert_eq!(plan.groups.len(), 1);
+        let group = &plan.groups[0];
+        assert_eq!(group.members, vec![0, 1]);
+        assert_eq!(group.real_load_scale, 1.0);
+        assert_eq!(group.residual_share, 0.0);
+        assert_eq!(plan.share_in(0, 0), 1.0);
+        assert_eq!(plan.share_in(1, 0), 0.0);
+    }
+
+    /// A single-zone ideal unit carrying `fraction`, serving both axes.
+    fn ideal(name: &str, fraction: f64) -> Box<dyn Equipment> {
+        use hares_equipment::hvac::heating_config::IdealCapacityModeConfig;
+        let cfg = EquipmentConfig::from_typed(
+            name.to_string(),
+            "Ideal HVAC".to_string(),
+            hares_equipment::IdealHvacConfig {
+                zone_id: Some(1),
+                heating_capacity_w: Some(50_000.0),
+                cooling_capacity_w: Some(50_000.0),
+                fraction_heating_load_served: Some(fraction),
+                fraction_cooling_load_served: Some(fraction),
+                ideal_capacity_mode: Some(IdealCapacityModeConfig::On),
+                ..hares_equipment::IdealHvacConfig::default()
+            },
+        )
+        .expect("the ideal config builds");
+        let mut eq = EquipmentRegistry::new()
+            .create("Ideal HVAC", cfg.clone())
+            .expect("the ideal unit creates");
+        let env = crate::actor::testing::test_env().build();
+        eq.init(&cfg, &env).expect("the ideal unit initializes");
+        eq
+    }
+
+    #[test]
+    fn a_partial_ideal_unit_joins_both_axis_groups() {
+        // The host heater serves heating only; the ideal unit serves both, so
+        // it joins the heating group beside the host and forms the cooling
+        // group on its own, with a per-group share.
+        let host = baseboard("BB", 0.0, Some(0));
+        let dual = ideal("Ideal", 0.4);
+        let plan = build(&[host.as_ref(), dual.as_ref()]).expect("the plan builds");
+        assert_eq!(plan.groups.len(), 2, "one group per served axis");
+        assert!(plan.is_dual_axis(1), "the ideal unit serves both axes");
+        assert!(!plan.is_dual_axis(0));
+        let heating = plan.group_of(1).expect("the ideal unit is planned");
+        let memberships = plan.memberships(1);
+        assert_eq!(memberships.len(), 2);
+        assert_eq!(plan.share_in(1, heating), 1.0);
+        let cooling = memberships[1].group;
+        assert_eq!(
+            plan.groups[cooling].axis_category,
+            ThermalCategory::HvacCooling
+        );
+        assert_eq!(plan.groups[cooling].residual_share, 0.6);
+        assert_eq!(plan.share_in(1, cooling), 1.0);
+        assert_eq!(plan.groups[heating].residual_share, 0.6);
+    }
+
+    #[test]
+    fn a_full_fraction_ideal_unit_alone_bypasses_both_axis_groups() {
+        let dual = ideal("Ideal", 1.0);
+        let plan = build(&[dual.as_ref()]).expect("the plan builds");
+        assert!(
+            plan.groups.is_empty(),
+            "a lone full-fraction both-axis unit keeps the legacy fast path"
+        );
+        assert!(!plan.is_dual_axis(0));
+        assert_eq!(plan.group_of(0), None);
+        assert_eq!(plan.delivery_scale(0), 1.0);
+    }
+
+    #[test]
+    fn an_over_served_axis_is_rejected() {
+        let a = baseboard("BB-A", 1.0, Some(0));
+        let b = baseboard("BB-B", 0.5, Some(1));
+        let err = build(&[a.as_ref(), b.as_ref()]).expect_err("the aggregate over-serves");
+        let message = err.to_string();
+        assert!(
+            message.contains("aggregate declared load fraction")
+                && message.contains("heating")
+                && message.contains("BB-A")
+                && message.contains("BB-B"),
+            "the rejection must name the aggregate, axis, and systems: {message}"
+        );
+    }
+}

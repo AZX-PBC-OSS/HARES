@@ -3923,6 +3923,10 @@ pub(super) fn resolve_hvac(
         spec.typed_config = typed_config;
         spec.system_id = element_id(heating);
         spec.hvac_sequence_rank = Some(sequence_ranks.heating[heating_idx]);
+        // A heating system a heat pump names as its separate backup serves
+        // the primary's load as a fallback, not the zone directly; the
+        // sequential-allocation planner excludes it from the aggregate.
+        spec.hvac_is_backup = is_heat_pump_backup(heating, &backup_heating_ids);
         if let Some(ref id) = spec.system_id {
             heating_sys_ids.push(id.clone());
         }

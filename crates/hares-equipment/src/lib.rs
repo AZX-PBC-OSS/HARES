@@ -643,6 +643,15 @@ pub trait Equipment: Send + Sync {
         None
     }
 
+    /// Whether this heating unit is a heat pump's separate HPXML backup
+    /// (`<BackupSystem idref=...>`). A backup serves the primary's load only
+    /// as a fallback, so the sequential-allocation planner excludes it from
+    /// its zone's non-backup aggregate instead of summing its declared
+    /// fraction. The default is `false` for programmatic equipment.
+    fn hvac_is_backup(&self) -> bool {
+        false
+    }
+
     /// Enables or disables sequential-allocation mode: when enabled the unit
     /// uses ideal-capacity control regardless of timestep length, so a
     /// multi-system group has one timestep-invariant contract. The default is

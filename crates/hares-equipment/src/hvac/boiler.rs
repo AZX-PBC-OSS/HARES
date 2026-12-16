@@ -210,7 +210,10 @@ pub struct GasBoiler {
 /// absent-payload escape's bound survives a checkpoint resume).
 /// Version 4: the electric boiler's assembled base is persisted with the
 /// moment draw it un-scales (the gas boiler stores `None`).
-const BOILER_CHECKPOINT_VERSION: u32 = 4;
+/// Version 5: the declared load fraction no longer scales the served surfaces
+/// (the sequential allocator sets the served share), so a v4 blob's magnitudes
+/// are not the values this build writes and are refused.
+const BOILER_CHECKPOINT_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BoilerState {
@@ -332,6 +335,10 @@ impl Equipment for ElectricBoiler {
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.hvac.hvac_sequence_rank()
+    }
+
+    fn hvac_is_backup(&self) -> bool {
+        self.hvac.hvac_is_backup()
     }
 
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
@@ -509,7 +516,9 @@ impl Equipment for ElectricBoiler {
         } else {
             duty
         };
-        let sf = self.hvac.config.space_fraction;
+        // The declared load fraction no longer scales the served surface; the
+        // sequential allocator sets the control request and a zero fraction
+        // is held in `Standby` by the control pass.
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the resistive element's draw and its delivered
         // heat evaluate the unit row's real polynomial at the ACTUAL bus
@@ -531,15 +540,15 @@ impl Equipment for ElectricBoiler {
         // pre-scaling sum, the composition the scaled draws below evaluate
         // through their own rows. The premise aggregate weights this unit
         // by it and answers the assembled response, the scaled sum over it.
-        let element_nominal_w = self.rated_capacity_w * duty * sf * self.eir;
-        let pump_nominal_w = if self.rated_capacity_w * duty * sf > 0.0 {
-            self.pump_w * pump_duty * sf
+        let element_nominal_w = self.rated_capacity_w * duty * self.eir;
+        let pump_nominal_w = if self.rated_capacity_w * duty > 0.0 {
+            self.pump_w * pump_duty
         } else {
             0.0
         };
         let nominal_component_w = element_nominal_w + pump_nominal_w;
         let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
-        let thermal_output_w = self.rated_capacity_w * duty * sf * element_multiplier;
+        let thermal_output_w = self.rated_capacity_w * duty * element_multiplier;
         let element_w = thermal_output_w * self.eir;
         // Circulation pump runs whenever the boiler delivers heat: rated
         // draw for a discrete call, the duty-cycle share in continuous mode.
@@ -1086,6 +1095,10 @@ impl Equipment for GasBoiler {
         self.hvac.hvac_sequence_rank()
     }
 
+    fn hvac_is_backup(&self) -> bool {
+        self.hvac.hvac_is_backup()
+    }
+
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
         self.hvac.set_sequential_allocation_mode(enabled);
     }
@@ -1259,8 +1272,10 @@ impl Equipment for GasBoiler {
         } else {
             plr
         };
-        let sf = self.hvac.config.space_fraction;
-        let thermal_output_w = self.rated_capacity_w * plr * sf;
+        // The declared load fraction no longer scales the served surface; the
+        // sequential allocator sets the control request and a zero fraction
+        // is held in `Standby` by the control pass.
+        let thermal_output_w = self.rated_capacity_w * plr;
         let loop_id = bound_loop_id(self.loop_id, "Gas Boiler", &self.descriptor.name)?;
         let payload_was_seen = self.fluid_payload_seen;
         let return_temp_read = loop_return_temp_c(
@@ -1324,7 +1339,7 @@ impl Equipment for GasBoiler {
         // The pump draws its rated power for a discrete call and its PLR
         // share in continuous mode; voltage response multiplies that draw.
         let electric_w = if thermal_output_w > 0.0 {
-            self.pump_w * pump_plr * sf * self.zip.deep_sag_real_multiplier(bus_voltage_pu)
+            self.pump_w * pump_plr * self.zip.deep_sag_real_multiplier(bus_voltage_pu)
         } else {
             0.0
         };
@@ -3171,11 +3186,12 @@ mod tests {
         (eq, ports)
     }
 
-    /// The HPXML-derived load fraction scales an electric boiler's delivered
-    /// heat, element draw, and pump draw together, and a zero fraction
-    /// delivers and meters nothing.
+    /// The declared load fraction no longer scales an electric boiler's
+    /// delivered heat, element draw, or pump draw: a positive fraction
+    /// delivers the same output as the full-fraction reference, and a zero
+    /// fraction delivers and meters nothing.
     #[test]
-    fn electric_boiler_space_fraction_halves_thermal_and_electrical_output() {
+    fn electric_boiler_load_fraction_does_not_scale_thermal_or_electrical_output() {
         let (full, full_ports) = run_electric_boiler_step(Some(1.0), 80.0);
         let (half, half_ports) = run_electric_boiler_step(Some(0.5), 80.0);
         let (zero, zero_ports) = run_electric_boiler_step(Some(0.0), 80.0);
@@ -3187,10 +3203,10 @@ mod tests {
         ] {
             let base = full.telemetry().get(key).unwrap();
             assert!(base > 0.0, "the full-fraction {label} output is positive");
-            let halved = half.telemetry().get(key).unwrap();
+            let partial = half.telemetry().get(key).unwrap();
             assert!(
-                (halved - base * 0.5).abs() < 1e-6,
-                "load fraction 0.5 halves {label} output: {base} -> {halved}"
+                (partial - base).abs() < 1e-6,
+                "load fraction 0.5 must not scale {label} output: {base} -> {partial}"
             );
             assert_eq!(
                 zero.telemetry().get(key).unwrap(),
@@ -3200,26 +3216,25 @@ mod tests {
         }
 
         assert!(
-            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w() * 0.5)
-                .abs()
+            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w()).abs()
                 < 1e-6,
-            "load fraction 0.5 halves the electrical port"
+            "load fraction 0.5 must not scale the electrical port"
         );
         assert!(
-            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w * 0.5)
-                .abs()
+            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w).abs()
                 < 1e-6,
-            "load fraction 0.5 halves the thermal port"
+            "load fraction 0.5 must not scale the thermal port"
         );
         assert_eq!(zero_ports.electrical.net_active_w(), 0.0);
         assert_eq!(zero_ports.thermal[0].sensible_gain_w, 0.0);
     }
 
-    /// The HPXML-derived load fraction scales a gas boiler's delivered heat,
-    /// fuel input, pump draw, and jacket loss together, and a zero fraction
-    /// delivers and meters nothing.
+    /// The declared load fraction no longer scales a gas boiler's delivered
+    /// heat, fuel input, pump draw, or jacket loss: a positive fraction
+    /// delivers the same output as the full-fraction reference, and a zero
+    /// fraction delivers and meters nothing.
     #[test]
-    fn gas_boiler_space_fraction_halves_thermal_and_fuel_output() {
+    fn gas_boiler_load_fraction_does_not_scale_thermal_or_fuel_output() {
         let (full, full_ports) = run_gas_boiler_step(Some(1.0), 80.0);
         let (half, half_ports) = run_gas_boiler_step(Some(0.5), 80.0);
         let (zero, zero_ports) = run_gas_boiler_step(Some(0.0), 80.0);
@@ -3232,10 +3247,10 @@ mod tests {
         ] {
             let base = full.telemetry().get(key).unwrap();
             assert!(base > 0.0, "the full-fraction {label} output is positive");
-            let halved = half.telemetry().get(key).unwrap();
+            let partial = half.telemetry().get(key).unwrap();
             assert!(
-                (halved - base * 0.5).abs() < 1e-6,
-                "load fraction 0.5 halves {label} output: {base} -> {halved}"
+                (partial - base).abs() < 1e-6,
+                "load fraction 0.5 must not scale {label} output: {base} -> {partial}"
             );
             assert_eq!(
                 zero.telemetry().get(key).unwrap(),
@@ -3245,23 +3260,21 @@ mod tests {
         }
 
         assert!(
-            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w * 0.5)
-                .abs()
+            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w).abs()
                 < 1e-6,
-            "load fraction 0.5 halves the thermal port, including jacket loss"
+            "load fraction 0.5 must not scale the thermal port, including jacket loss"
         );
         assert!(
             (half_ports.fuel.get(hares_types::FuelType::Gas)
-                - full_ports.fuel.get(hares_types::FuelType::Gas) * 0.5)
-                .abs()
+                - full_ports.fuel.get(hares_types::FuelType::Gas))
+            .abs()
                 < 1e-6,
-            "load fraction 0.5 halves the fuel port"
+            "load fraction 0.5 must not scale the fuel port"
         );
         assert!(
-            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w() * 0.5)
-                .abs()
+            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w()).abs()
                 < 1e-6,
-            "load fraction 0.5 halves the electrical port"
+            "load fraction 0.5 must not scale the electrical port"
         );
         assert_eq!(zero_ports.thermal[0].sensible_gain_w, 0.0);
         assert_eq!(zero_ports.fuel.get(hares_types::FuelType::Gas), 0.0);
