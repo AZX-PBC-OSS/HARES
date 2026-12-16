@@ -811,7 +811,7 @@ fn battery_init_applies_bare_and_object_control_payloads() {
 // DC-coupled hybrid battery
 // ---------------------------------------------------------------------------
 
-use hares_equipment::DcPvConfig;
+use hares_equipment::{DcPvConfig, PvMountLocation};
 use hares_types::SurfaceIrradiance;
 
 fn dc_pv_config() -> DcPvConfig {
@@ -819,6 +819,7 @@ fn dc_pv_config() -> DcPvConfig {
         capacity_w: 5000.0,
         tilt_deg: Some(30.0),
         azimuth_deg: Some(180.0),
+        mount_location: PvMountLocation::Roof,
         attached_boundary_id: None,
         module_type: None,
         noct_c: None,

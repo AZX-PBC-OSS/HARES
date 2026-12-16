@@ -16397,6 +16397,7 @@ occupancy = 0.0
             capacity_w: 5000.0,
             tilt_deg,
             azimuth_deg: Some(200.0),
+            mount_location: hares_equipment::PvMountLocation::Roof,
             attached_boundary_id: None,
             module_type: None,
             noct_c: None,

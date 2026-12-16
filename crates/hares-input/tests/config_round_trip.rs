@@ -14,9 +14,10 @@ use hares_equipment::water_heater::wh_config::{
     TanklessWaterHeaterConfig,
 };
 use hares_equipment::{
-    BatteryConfig, DefrostConfig, DuctConfig, EquipmentConfig, EquipmentRegistry,
+    BatteryConfig, DcPvConfig, DefrostConfig, DuctConfig, EquipmentConfig, EquipmentRegistry,
     EquipmentTypedConfig, EvConfig, GeneratorConfig, HvacSetpointConfig, PvBifacialConfig,
-    PvConfig, PvIamConfig, PvInverterModelConfig, PvShadingConfig, VentilationConfig,
+    PvConfig, PvIamConfig, PvInverterModelConfig, PvMountLocation, PvShadingConfig,
+    VentilationConfig,
 };
 use hares_types::{
     BoundaryPolicy, EnvironmentState, EvDriverMode, FuelType, GridState, IslandTransfer,
@@ -586,6 +587,7 @@ fn sample_pv_config() -> PvConfig {
         capacity_w: 5000.0,
         tilt_deg: Some(30.0),
         azimuth_deg: Some(180.0),
+        mount_location: hares_equipment::PvMountLocation::Roof,
         attached_boundary_id: None,
         module_type: Some("standard".to_string()),
         noct_c: Some(45.0),
@@ -1132,6 +1134,19 @@ typed_config_tests!(
     PvConfig,
     sample_pv_config
 );
+
+#[test]
+fn pv_mount_location_toml_defaults_and_rejects_unknown_values() {
+    let pv: PvConfig = toml::from_str("capacity_w = 5000.0").expect("PV TOML parses");
+    assert_eq!(pv.mount_location, PvMountLocation::Roof);
+    let dc: DcPvConfig = toml::from_str("capacity_w = 5000.0").expect("DC PV TOML parses");
+    assert_eq!(dc.mount_location, PvMountLocation::Roof);
+
+    let invalid = "capacity_w = 5000.0\nmount_location = \"wall\"";
+    assert!(toml::from_str::<PvConfig>(invalid).is_err());
+    assert!(toml::from_str::<DcPvConfig>(invalid).is_err());
+}
+
 #[test]
 fn active_pv_models_round_trip_through_toml() {
     let mut config = sample_pv_config();

@@ -73,6 +73,7 @@ fn monofacial_pv_config() -> PvConfig {
         capacity_w: 1500.0,
         tilt_deg: Some(20.0),
         azimuth_deg: Some(90.0),
+        mount_location: hares_equipment::PvMountLocation::Roof,
         attached_boundary_id: None,
         module_type: None,
         noct_c: None,

@@ -29,6 +29,39 @@ pub const PV_DC_AC_RATIO_WARN_LOW: f64 = 0.8;
 /// EnergyPlus PVWatts v8 default = 1.1, PVWatts.cc:88).
 pub const PV_DC_AC_RATIO_WARN_HIGH: f64 = 2.0;
 
+/// Where a PV array is mounted, mirroring the HPXML `PVSystem/Location`
+/// enumeration (`roof`, `ground`, `other`). Roof-mounted arrays are eligible
+/// for automatic roof attachment and roof shading; ground and other mounts
+/// are not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PvMountLocation {
+    #[default]
+    Roof,
+    Ground,
+    Other,
+}
+
+impl PvMountLocation {
+    /// Whether the array mounts on a roof and is eligible for roof
+    /// attachment and shading.
+    #[must_use]
+    pub const fn is_roof(self) -> bool {
+        matches!(self, Self::Roof)
+    }
+
+    /// The snake_case spelling, matching the serialized form and the HPXML
+    /// enumeration.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Roof => "roof",
+            Self::Ground => "ground",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Typed configuration for a photovoltaic system.
 ///
 /// Supports both single-array (via the top-level `capacity_w`, `tilt_deg`,
@@ -63,12 +96,20 @@ pub struct PvConfig {
     pub tilt_deg: Option<f64>,
     pub azimuth_deg: Option<f64>,
 
+    /// Where the array is mounted. Only a roof-mounted array is eligible
+    /// for automatic roof attachment and roof shading; a ground or other
+    /// mount must carry no roof attachment.
+    #[serde(default)]
+    pub mount_location: PvMountLocation,
+
     /// The envelope boundary index of the roof this array attaches to, so
     /// its collector area shades that roof's solar gains. An explicit value
-    /// is authoritative; otherwise assembly decides it by the attachment
-    /// rule (the roof's orientation read from the envelope's registered
-    /// surface geometry). `None` means no attachment. The multi-array path
-    /// carries the attachment on each [`PvArraySpec`] instead.
+    /// is authoritative for a roof-mounted array; otherwise assembly decides
+    /// it by the attachment rule (the roof's orientation read from the
+    /// envelope's registered surface geometry). `None` means no attachment.
+    /// A non-roof [`mount_location`](Self::mount_location) rejects any
+    /// non-`None` value. The multi-array path carries the attachment on each
+    /// [`PvArraySpec`] instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_boundary_id: Option<u32>,
 
@@ -181,8 +222,16 @@ pub struct DcPvConfig {
     pub tilt_deg: Option<f64>,
     pub azimuth_deg: Option<f64>,
 
+    /// Where the array is mounted. Only a roof-mounted array is eligible
+    /// for automatic roof attachment and roof shading; a ground or other
+    /// mount must carry no roof attachment.
+    #[serde(default)]
+    pub mount_location: PvMountLocation,
+
     /// The envelope boundary index of the roof this array attaches to. The
-    /// multi-array path carries the attachment on each [`PvArraySpec`].
+    /// multi-array path carries the attachment on each [`PvArraySpec`]. A
+    /// non-roof [`mount_location`](Self::mount_location) rejects any
+    /// non-`None` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_boundary_id: Option<u32>,
 
@@ -232,6 +281,7 @@ impl DcPvConfig {
             capacity_w: self.capacity_w,
             tilt_deg: self.tilt_deg,
             azimuth_deg: self.azimuth_deg,
+            mount_location: self.mount_location,
             attached_boundary_id: self.attached_boundary_id,
             module_type: self.module_type.as_deref(),
             noct_c: self.noct_c,
@@ -307,6 +357,7 @@ impl PvConfig {
             capacity_w: self.capacity_w,
             tilt_deg: self.tilt_deg,
             azimuth_deg: self.azimuth_deg,
+            mount_location: self.mount_location,
             attached_boundary_id: self.attached_boundary_id,
             module_type: self.module_type.as_deref(),
             noct_c: self.noct_c,
@@ -462,13 +513,24 @@ impl hares_types::DescribeFields for PvConfig {
                 },
             ),
             (
+                "mount_location",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "where the array is mounted: roof, ground or other; \
+                         only a roof mount is eligible for automatic roof \
+                         attachment and shading",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
                 "attached_boundary_id",
                 hares_types::FieldMeta {
                     description: Some(
                         "the envelope boundary index of the roof the array \
-                         attaches to; explicit configuration is authoritative, \
-                         otherwise assembly applies the attachment rule; absent \
-                         means no attachment",
+                         attaches to; explicit configuration is authoritative \
+                         for a roof-mounted array, otherwise assembly applies \
+                         the attachment rule; absent means no attachment",
                     ),
                     ..Default::default()
                 },
@@ -616,12 +678,19 @@ impl hares_types::DescribeFields for PvConfig {
                 },
             ),
         ]);
-        // These are `Option<Enum>` fields whose null default probes as
+        // These are `Option<Enum>` fields whose null default infers as
         // `Number`; the schema must publish the object the override merge
         // accepts.
         for name in ["shading", "iam", "inverter_model", "bifacial"] {
             crate::describe_fields::patch_object_field(&mut schemas, name);
         }
+        // `mount_location` is a string-valued enum; the required `capacity_w`
+        // keeps `defaults_of` empty, so null-based inference reads as `Number`.
+        crate::describe_fields::patch_field_type(
+            &mut schemas,
+            "mount_location",
+            hares_types::ValueType::String,
+        );
         schemas
     }
 }
@@ -638,6 +707,7 @@ mod tests {
             capacity_w: 5.0,
             tilt_deg: None,
             azimuth_deg: None,
+            mount_location: PvMountLocation::Roof,
             attached_boundary_id: None,
             module_type: None,
             noct_c: None,
@@ -1341,5 +1411,203 @@ mod tests {
                     < 1e-12
             );
         }
+    }
+
+    // --- Mount location ---
+
+    fn minimal_dc_pv_config() -> DcPvConfig {
+        DcPvConfig {
+            capacity_w: 5.0,
+            tilt_deg: None,
+            azimuth_deg: None,
+            mount_location: PvMountLocation::Roof,
+            attached_boundary_id: None,
+            module_type: None,
+            noct_c: None,
+            array_type: None,
+            system_losses_fraction: None,
+            surface_resolution_deg: None,
+            sam_lut_path: None,
+            soiling: None,
+            shading: None,
+            iam: None,
+            bifacial: None,
+            arrays: None,
+        }
+    }
+
+    /// `Roof` is serialized explicitly (no `skip_serializing_if`) so the
+    /// published sample and the input-schema override reuse it verbatim.
+    #[test]
+    fn pv_mount_location_serializes_each_variant() {
+        for (location, spelling) in [
+            (PvMountLocation::Roof, "roof"),
+            (PvMountLocation::Ground, "ground"),
+            (PvMountLocation::Other, "other"),
+        ] {
+            let mut cfg = minimal_pv_config();
+            cfg.mount_location = location;
+            let value = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(value["mount_location"], serde_json::json!(spelling));
+            let mut dc = minimal_dc_pv_config();
+            dc.mount_location = location;
+            let dc_value = serde_json::to_value(&dc).unwrap();
+            assert_eq!(dc_value["mount_location"], serde_json::json!(spelling));
+            assert_eq!(location.as_str(), spelling);
+            assert_eq!(location.is_roof(), location == PvMountLocation::Roof);
+        }
+    }
+
+    #[test]
+    fn pv_mount_location_defaults_to_roof_when_omitted() {
+        let cfg: PvConfig = serde_json::from_value(serde_json::json!({"capacity_w": 5.0})).unwrap();
+        assert_eq!(cfg.mount_location, PvMountLocation::Roof);
+        let dc: DcPvConfig =
+            serde_json::from_value(serde_json::json!({"capacity_w": 5.0})).unwrap();
+        assert_eq!(dc.mount_location, PvMountLocation::Roof);
+    }
+
+    /// `null` and any unknown spelling fail deserialization rather than
+    /// silently reverting a non-roof array to roof auto-attachment.
+    #[test]
+    fn pv_mount_location_rejects_null_and_unknown_spellings() {
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!("wall"),
+            serde_json::json!("Roof"),
+            serde_json::json!(""),
+        ] {
+            let input = serde_json::json!({"capacity_w": 5.0, "mount_location": value});
+            let result: Result<PvConfig, _> = serde_json::from_value(input.clone());
+            assert!(
+                result.is_err(),
+                "PV mount_location {value} must fail deserialization"
+            );
+            let dc_result: Result<DcPvConfig, _> = serde_json::from_value(input);
+            assert!(
+                dc_result.is_err(),
+                "DC PV mount_location {value} must fail deserialization"
+            );
+        }
+    }
+
+    #[test]
+    fn pv_mount_location_round_trips_through_typed_config() {
+        for location in [
+            PvMountLocation::Roof,
+            PvMountLocation::Ground,
+            PvMountLocation::Other,
+        ] {
+            let mut cfg = minimal_pv_config();
+            cfg.mount_location = location;
+            let ec = EquipmentConfig::from_typed(
+                "test_pv_mount".to_string(),
+                "PV".to_string(),
+                cfg.clone(),
+            )
+            .unwrap();
+            let recovered: PvConfig = ec.typed().unwrap();
+            assert_eq!(recovered.mount_location, location);
+        }
+    }
+
+    #[test]
+    fn pv_config_fields_publish_mount_location_as_a_string() {
+        use hares_types::{DescribeFields, ValueType};
+        let fields = PvConfig::fields();
+        let field = fields
+            .iter()
+            .find(|field| field.name == "mount_location")
+            .expect("the schema must publish mount_location");
+        assert_eq!(field.value_type, ValueType::String);
+    }
+
+    /// A non-roof mount paired with a roof attachment contradicts itself and
+    /// fails closed, naming the location, boundary and both remedies.
+    #[test]
+    fn non_roof_mount_rejects_a_roof_attachment() {
+        for location in [PvMountLocation::Ground, PvMountLocation::Other] {
+            let mut cfg = minimal_pv_config();
+            cfg.mount_location = location;
+            cfg.attached_boundary_id = Some(3);
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains(location.as_str()), "{err}");
+            assert!(err.contains('3'), "{err}");
+            assert!(err.contains("mount_location"), "{err}");
+            assert!(err.contains("attached_boundary_id"), "{err}");
+            assert!(err.contains("null"), "{err}");
+        }
+    }
+
+    #[test]
+    fn non_roof_mount_without_attachments_validates() {
+        for location in [PvMountLocation::Ground, PvMountLocation::Other] {
+            let mut cfg = minimal_pv_config();
+            cfg.mount_location = location;
+            assert!(cfg.validate().is_ok(), "{location:?} with no attachment");
+        }
+    }
+
+    #[test]
+    fn roof_mount_accepts_an_explicit_boundary() {
+        let mut cfg = minimal_pv_config();
+        cfg.attached_boundary_id = Some(7);
+        assert!(cfg.validate().is_ok());
+    }
+
+    /// The per-array attachment path is the same contradiction: a non-roof
+    /// multi-array config with one attached array fails closed.
+    #[test]
+    fn multi_array_non_roof_mount_rejects_a_per_array_attachment() {
+        let mut cfg = minimal_pv_config();
+        cfg.mount_location = PvMountLocation::Ground;
+        cfg.capacity_w = 3.0;
+        cfg.arrays = Some(vec![PvArraySpec {
+            attached_boundary_id: Some(4),
+            ..array(3.0, Some(30.0), Some(180.0))
+        }]);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ground") && err.contains('4'), "{err}");
+    }
+
+    #[test]
+    fn multi_array_non_roof_mount_without_attachments_validates() {
+        let mut cfg = minimal_pv_config();
+        cfg.mount_location = PvMountLocation::Other;
+        cfg.capacity_w = 6.0;
+        cfg.arrays = Some(vec![
+            array(3.0, Some(30.0), Some(180.0)),
+            array(3.0, Some(20.0), Some(90.0)),
+        ]);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn dc_pv_non_roof_mount_rejects_a_roof_attachment() {
+        let mut cfg = minimal_dc_pv_config();
+        cfg.mount_location = PvMountLocation::Other;
+        cfg.attached_boundary_id = Some(5);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("other") && err.contains('5'), "{err}");
+    }
+
+    #[test]
+    fn dc_pv_non_roof_mount_without_attachment_validates() {
+        let mut cfg = minimal_dc_pv_config();
+        cfg.mount_location = PvMountLocation::Ground;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn dc_pv_multi_array_non_roof_mount_rejects_a_per_array_attachment() {
+        let mut cfg = minimal_dc_pv_config();
+        cfg.mount_location = PvMountLocation::Ground;
+        cfg.capacity_w = 3.0;
+        cfg.arrays = Some(vec![PvArraySpec {
+            attached_boundary_id: Some(9),
+            ..array(3.0, Some(30.0), Some(180.0))
+        }]);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ground") && err.contains('9'), "{err}");
     }
 }
