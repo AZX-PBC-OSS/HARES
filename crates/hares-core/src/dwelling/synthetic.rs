@@ -1859,6 +1859,7 @@ pub(crate) fn build_synthetic_building(
         has_flue_or_chimney: None,
         foundation_name: None,
         conditioned_foundation_merged: false,
+        conditioned_garage_merged: false,
         residential_facility_type: None,
         temperature_capacitance_multiplier: config
             .geometry

@@ -3919,52 +3919,157 @@ fn infiltration_heights_without_their_inputs_error() {
     foundation_top_m(&no_depth).expect_err("no wall depth must fail");
 }
 
-/// A conditioned garage has no separate Garage zone, but its lighting is
-/// still a real load. Keep the garage schedule and energy, with the heat
-/// assigned explicitly to the conditioned zone the garage merged into.
+/// A conditioned garage has no separate Garage zone, whether expressed via
+/// `<Enclosure><Garages><Garage><GarageType><Conditioned>true</Conditioned>`
+/// or via wall adjacency (`garage - conditioned`), but its lighting is still a
+/// real load. Keep the garage schedule and energy, with the heat assigned
+/// explicitly to the conditioned zone the garage merged into.
 #[test]
 fn conditioned_garage_lighting_is_preserved_in_the_conditioned_zone() {
-    let xml = minimal_xml_with_systems(
+    let base = minimal_xml_with_systems(
         "<Lighting><LightingGroup>\
          <Location>garage</Location>\
          <LightingType><LightEmittingDiode/></LightingType>\
          <FractionofUnitsInLocation>1.0</FractionofUnitsInLocation>\
          </LightingGroup></Lighting>",
-    )
-    .replace(
-        "<Enclosure><Walls /></Enclosure>",
-        "<Enclosure><Walls /><Garages><Garage>\
-         <GarageType><Conditioned>true</Conditioned></GarageType>\
-         <FloorArea units='m2'>30</FloorArea></Garage></Garages></Enclosure>",
     );
-    let building = parse_building(&xml).expect("the conditioned garage parses");
-    assert!(!building.models_garage());
-    let specs = resolve_equipment(
-        &building,
-        building.climate_zone_iecc.as_deref(),
+    let cases = [
+        (
+            "declared conditioned garage",
+            base.replace(
+                "<Enclosure><Walls /></Enclosure>",
+                "<Enclosure><Walls /><Garages><Garage>\
+                 <GarageType><Conditioned>true</Conditioned></GarageType>\
+                 <FloorArea units='m2'>30</FloorArea></Garage></Garages></Enclosure>",
+            ),
+        ),
+        (
+            "wall-referenced conditioned garage",
+            base.replace(
+                "<Enclosure><Walls /></Enclosure>",
+                "<Enclosure><Walls><Wall>\
+                 <SystemIdentifier id='Wall1'/>\
+                 <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>\
+                 <InteriorAdjacentTo>garage - conditioned</InteriorAdjacentTo>\
+                 <WallType><WoodStud/></WallType>\
+                 <Area units='m2'>50.0</Area>\
+                 <Insulation><SystemIdentifier id='Wall1Insulation'/>\
+                 <AssemblyEffectiveRValue>4.0</AssemblyEffectiveRValue></Insulation>\
+                 </Wall></Walls></Enclosure>",
+            ),
+        ),
+    ];
+
+    for (label, xml) in cases {
+        let building =
+            parse_building(&xml).unwrap_or_else(|e| panic!("{label}: parse failed: {e:?}"));
+        assert!(
+            !building.models_garage(),
+            "{label}: must not build a separate Garage zone"
+        );
+        assert!(
+            building.conditioned_garage_merged,
+            "{label}: must record conditioned_garage_merged"
+        );
+        let specs = resolve_equipment(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut Vec::new(),
+        )
+        .unwrap_or_else(|e| panic!("{label}: equipment resolution failed: {e:?}"));
+        let lighting = specs
+            .iter()
+            .find(|spec| spec.name == "Garage Lighting")
+            .unwrap_or_else(|| panic!("{label}: Garage Lighting must not be dropped"));
+        assert_eq!(
+            lighting.parameters.get("zone_id").and_then(|v| v.as_u64()),
+            Some(1),
+            "{label}: garage lighting heat must land in the conditioned zone"
+        );
+        let annual_j = lighting
+            .parameters
+            .get("annual_electric_j")
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| panic!("{label}: garage lighting keeps its annual energy"));
+        assert!(
+            (annual_j - 60_000_000.0).abs() < 1e-6,
+            "{label}: 100 kWh garage base at all-LED adjustment is 60 MJ, got {annual_j}"
+        );
+    }
+}
+
+/// When a dwelling models a separate unconditioned Garage zone alongside a
+/// conditioned garage, `Garage Lighting` keeps routing to the Garage zone
+/// (without an explicit conditioned `zone_id` override). When a dwelling has
+/// neither a separate Garage zone nor a merged conditioned garage,
+/// `Garage Lighting` is dropped.
+#[test]
+fn garage_lighting_routing_respects_unconditioned_and_absent_garages() {
+    let base = minimal_xml_with_systems(
+        "<Lighting><LightingGroup>\
+         <Location>garage</Location>\
+         <LightingType><LightEmittingDiode/></LightingType>\
+         <FractionofUnitsInLocation>1.0</FractionofUnitsInLocation>\
+         </LightingGroup></Lighting>",
+    );
+
+    // Coexisting conditioned + unconditioned garage: keep default Garage routing.
+    let coexisting_xml = base.replace(
+        "<Enclosure><Walls /></Enclosure>",
+        "<Enclosure><Walls>\
+         <Wall><SystemIdentifier id='Wall1'/>\
+         <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>\
+         <InteriorAdjacentTo>garage - conditioned</InteriorAdjacentTo>\
+         <WallType><WoodStud/></WallType><Area units='m2'>40.0</Area></Wall>\
+         <Wall><SystemIdentifier id='Wall2'/>\
+         <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>\
+         <InteriorAdjacentTo>garage</InteriorAdjacentTo>\
+         <WallType><WoodStud/></WallType><Area units='m2'>40.0</Area></Wall>\
+         </Walls></Enclosure>",
+    );
+    let coexisting = parse_building(&coexisting_xml).expect("coexisting garages parse");
+    assert!(coexisting.models_garage());
+    assert!(coexisting.conditioned_garage_merged);
+    let coexisting_specs = resolve_equipment(
+        &coexisting,
+        coexisting.climate_zone_iecc.as_deref(),
         None,
         &DefaultsStore::empty(),
         None,
         &mut Vec::new(),
     )
-    .expect("the conditioned garage's equipment resolves");
-    let lighting = specs
+    .expect("coexisting garage equipment resolves");
+    let lighting = coexisting_specs
         .iter()
         .find(|spec| spec.name == "Garage Lighting")
-        .expect("conditioned garage lighting must not be dropped");
-    assert_eq!(
-        lighting.parameters.get("zone_id").and_then(|v| v.as_f64()),
-        Some(1.0),
-        "the garage lighting heat must land in the conditioned zone"
-    );
-    let annual_j = lighting
-        .parameters
-        .get("annual_electric_j")
-        .and_then(|v| v.as_f64())
-        .expect("garage lighting keeps its annual energy");
+        .expect("Garage Lighting must survive when an unconditioned Garage zone exists");
     assert!(
-        (annual_j - 60_000_000.0).abs() < 1e-6,
-        "the 100 kWh garage base at the all-LED adjustment is 60 MJ, got {annual_j}"
+        lighting.parameters.get("zone_id").is_none(),
+        "coexisting unconditioned garage must keep default Garage-zone routing, got {:?}",
+        lighting.parameters.get("zone_id")
+    );
+
+    // No garage at all: drop Garage Lighting.
+    let no_garage = parse_building(&base).expect("no-garage building parses");
+    assert!(!no_garage.models_garage());
+    assert!(!no_garage.conditioned_garage_merged);
+    let no_garage_specs = resolve_equipment(
+        &no_garage,
+        no_garage.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("no-garage equipment resolves");
+    assert!(
+        !no_garage_specs
+            .iter()
+            .any(|spec| spec.name == "Garage Lighting"),
+        "Garage Lighting must be dropped when the building has no garage"
     );
 }
 
@@ -3995,7 +4100,9 @@ fn conditioned_attic_and_garage_floors_are_thermal_boundaries() {
     let two_ft = hares_physics::units::length_ft_to_m(2.0);
     for (label, expected_m) in [
         ("attic - conditioned", two_ft),
+        ("Attic - Conditioned", two_ft),
         ("garage - conditioned", two_ft),
+        ("Garage - Conditioned", two_ft),
         ("attic - unvented", 0.0),
     ] {
         let building = parse_edited_sample("base-foundation-ambient.xml", |xml| {
@@ -4079,37 +4186,85 @@ fn infiltration_height_treats_a_conditioned_garage_as_conditioned_space() {
     );
 }
 
-/// A conditioned attic's roof and declaration merge into the conditioned
-/// space. They add no second, unconditioned-attic height term: this sample
-/// has two storeys at its volume-derived 6.625 ft ceiling height, a 6 in
-/// storey rim joist, and a conditioned basement 1 ft above grade with a
-/// 9 in rim joist and sill.
+/// When an unvented sibling attic (`Attic2`) lies inside the infiltration
+/// volume, `infiltration_height_estimate_m` adds the attic roof height over
+/// `ZoneType::Attic` roofs. Labelling `Roof1` as `attic - conditioned` keeps
+/// it in the conditioned space (matching `conditioned space`, so only `Roof2`
+/// contributes), whereas labelling `Roof1` as `attic - unvented` pools both
+/// roofs and strictly raises the estimated infiltration height. Conversely,
+/// when only the conditioned attic (`Attic1`) is marked
+/// `<WithinInfiltrationVolume>true</WithinInfiltrationVolume>`, no attic
+/// height term is added at all.
 #[test]
-fn conditioned_attic_does_not_add_a_second_attic_height() {
+fn conditioned_attic_roof_does_not_inflate_infiltration_attic_height() {
     let sample = "base-atticroof-conditioned.xml";
     let roof = "<InteriorAdjacentTo>living space</InteriorAdjacentTo>";
-    let with_label = |label: &str| {
+
+    // Arm 1: Attic2 is inside the infiltration volume, so the attic roof
+    // height term is active. Roof1 labelled `attic - conditioned` must not
+    // join `ZoneType::Attic` roofs and inflate that term.
+    let with_active_attic_and_roof_label = |label: &str| {
         parse_edited_sample(sample, |xml| {
             xml.replacen(
+                "<WithinInfiltrationVolume>false</WithinInfiltrationVolume>",
+                "<WithinInfiltrationVolume>true</WithinInfiltrationVolume>",
+                1,
+            )
+            .replacen(
                 roof,
                 &format!("<InteriorAdjacentTo>{label}</InteriorAdjacentTo>"),
                 1,
             )
         })
     };
-    let conditioned = with_label("attic - conditioned");
-    let canonical = with_label("conditioned space");
-    let height = infiltration_height_estimate_m(&conditioned).expect("infiltration height");
-    let expected = conditioned.ceiling_height_m * 2.0
+    let conditioned_height =
+        infiltration_height_estimate_m(&with_active_attic_and_roof_label("attic - conditioned"))
+            .expect("conditioned attic infiltration height");
+    let canonical_height =
+        infiltration_height_estimate_m(&with_active_attic_and_roof_label("conditioned space"))
+            .expect("canonical infiltration height");
+    let unvented_height =
+        infiltration_height_estimate_m(&with_active_attic_and_roof_label("attic - unvented"))
+            .expect("unvented attic infiltration height");
+
+    assert!(
+        (conditioned_height - canonical_height).abs() < 1e-12,
+        "attic - conditioned ({conditioned_height} m) must match conditioned space ({canonical_height} m)"
+    );
+    assert!(
+        unvented_height > conditioned_height + 0.5,
+        "pooling Roof1 into ZoneType::Attic must strictly increase the attic height term: \
+         unvented={unvented_height} m vs conditioned={conditioned_height} m"
+    );
+
+    // Arm 2: With Attic2 excluded from the infiltration volume and Attic1
+    // (conditioned) explicitly marked WithinInfiltrationVolume=true, no attic
+    // height term is added (strictly below the active-unvented-attic height).
+    let conditioned_only = parse_edited_sample(sample, |xml| {
+        xml.replacen(
+            "<AttachedToRoof idref='Roof1'/>",
+            "<AttachedToRoof idref='Roof1'/>\n            \
+             <WithinInfiltrationVolume>true</WithinInfiltrationVolume>",
+            1,
+        )
+        .replacen(
+            roof,
+            "<InteriorAdjacentTo>attic - conditioned</InteriorAdjacentTo>",
+            1,
+        )
+    });
+    let conditioned_only_height =
+        infiltration_height_estimate_m(&conditioned_only).expect("conditioned-only height");
+    let expected_no_attic = conditioned_only.ceiling_height_m * 2.0
         + hares_physics::units::length_ft_to_m(0.5 + 1.0 + 9.0 / 12.0);
     assert!(
-        (height - expected).abs() < 1e-12,
-        "conditioned attic height {height} m, expected {expected} m without an attic term"
+        (conditioned_only_height - expected_no_attic).abs() < 1e-12,
+        "conditioned-only attic must add no attic height term: got {conditioned_only_height} m, \
+         expected {expected_no_attic} m"
     );
-    assert_eq!(
-        height,
-        infiltration_height_estimate_m(&canonical).expect("canonical infiltration height"),
-        "the conditioned attic label must match the canonical conditioned-space label"
+    assert!(
+        conditioned_height > conditioned_only_height + 0.5,
+        "enabling Attic2 within infiltration volume must add a strictly positive attic height term"
     );
 }
 

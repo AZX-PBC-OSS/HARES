@@ -2677,14 +2677,19 @@ the references' differing scopes.
   is the exact allowlist `living space`, `conditioned space`, `conditioned`,
   so the heat pump water heater's interior-wall share stays `0.5` only in the
   living zone and `0.0` in a conditioned attic, garage, basement or
-  crawlspace. `infiltration_geometry::canonical` reads `attic - conditioned`
-  and `garage - conditioned` as the conditioned space, and `appliance_site`
-  accepts `garage - conditioned` (the HPXML v4.0/v4.2 XSD permits it for
-  laundry and refrigerator locations) while keeping `attic - conditioned`
-  rejected. When the merge leaves no separate Garage zone, garage lighting
-  keeps its garage schedule and annual energy but carries an explicit
-  conditioned `zone_id`; a building with no garage still skips that lighting
-  as before.
+  crawlspace. `infiltration_geometry::canonical` normalizes ASCII case and
+  whitespace and reads `attic - conditioned` and `garage - conditioned` as
+  the conditioned space, and `appliance_site` accepts `garage - conditioned`
+  (the HPXML v4.0/v4.2 XSD permits it for laundry and refrigerator locations)
+  while keeping `attic - conditioned` rejected.
+  `Building::conditioned_garage_merged` records whether a conditioned garage
+  merged into the conditioned space from either a
+  `<GarageType><Conditioned>true</Conditioned>` declaration or a
+  `garage - conditioned` surface adjacency. When the merge leaves no separate
+  Garage zone, garage lighting keeps its garage schedule and annual energy
+  and carries an explicit conditioned `zone_id`; when a separate unconditioned
+  Garage zone coexists it keeps Garage-zone routing, and a building with no
+  garage still skips that lighting as before.
 - **Justification:** class (a) against OCHRE with a class (b) component. HARES
   follows OpenStudio-HPXML's conditioned-foundation merge and attic
   `<Vented>`-first precedence, and extends the same merge to the schema's
@@ -2706,17 +2711,23 @@ the references' differing scopes.
   `conditioned_attic_without_a_vented_flag_builds_no_attic_zone`,
   `a_conditioned_attic_does_not_poison_an_unvented_sibling`,
   `conditioned_garage_declaration_merges_into_the_conditioned_zone`,
+  `unconditioned_attic_declaration_preserves_the_attic_zone`,
+  `unconditioned_garage_declaration_preserves_the_garage_zone`,
+  `wall_referenced_conditioned_garage_records_merged_state`,
   `a_present_vented_flag_wins_over_a_conditioned_flag`,
-  `malformed_attic_vented_or_conditioned_fails_closed`),
+  `malformed_attic_vented_or_conditioned_fails_closed`,
+  `attic_conditioned_is_an_xs_boolean`,
+  `garage_conditioned_is_an_xs_boolean`),
   `crates/hares-input/src/hpxml/infiltration_geometry.rs`
   (`conditioned_locations_canonicalize_to_the_conditioned_space`),
   `crates/hares-input/src/hpxml/resolve_loads.rs`
   (`appliance_sites_follow_openstudio_hpxml_locations`), and
   `crates/hares-input/tests/hpxml_parsing_tests.rs`
   (`conditioned_garage_lighting_is_preserved_in_the_conditioned_zone`,
+  `garage_lighting_routing_respects_unconditioned_and_absent_garages`,
   `conditioned_attic_declaration_does_not_poison_an_unvented_sibling`,
   `conditioned_attic_and_garage_floors_are_thermal_boundaries`,
   `infiltration_height_treats_a_conditioned_garage_as_conditioned_space`,
-  `conditioned_attic_does_not_add_a_second_attic_height`,
+  `conditioned_attic_roof_does_not_inflate_infiltration_attic_height`,
   `conditioned_surface_labels_preserve_compartmentalization`,
   `parse_hpwh_wall_heat_fraction_is_explicit_per_location`).

@@ -440,6 +440,14 @@ pub struct Building {
     /// zone of its own. HARES models at most one foundation, matching the
     /// single-foundation read of `foundation_name`.
     pub conditioned_foundation_merged: bool,
+    /// A garage the HPXML expresses as conditioned (either through
+    /// `<Enclosure><Garages><Garage><GarageType><Conditioned>true</Conditioned>`
+    /// or through an enclosure surface naming `garage - conditioned`) merges
+    /// into the conditioned space and builds no separate Garage zone of its
+    /// own. Downstream garage-only loads read this flag when
+    /// [`Building::models_garage`] is `false` so a merged conditioned garage
+    /// keeps its load in the conditioned zone instead of dropping it.
+    pub conditioned_garage_merged: bool,
     /// Residential facility type from `<BuildingConstruction>/<ResidentialFacilityType>`.
     /// Used for adjusted bedroom count in water heater draw profiles.
     pub residential_facility_type: Option<String>,
@@ -529,10 +537,10 @@ impl Building {
     }
 
     /// Whether the building resolves at least one separate Garage zone.
-    /// A conditioned garage declaration instead merges into the conditioned
-    /// zone, so consumers of garage-only equipment must also check
-    /// `has_conditioned_garage_declaration` rather than treating `false` as
-    /// proof that the building has no garage.
+    /// A conditioned garage instead merges into the conditioned zone
+    /// (recorded on [`Building::conditioned_garage_merged`]), so consumers
+    /// of garage-only equipment must check both rather than treating `false`
+    /// as proof that the building has no garage.
     pub fn models_garage(&self) -> bool {
         self.zones
             .iter()
@@ -1396,10 +1404,12 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     let mut boundaries = parsed.boundaries;
     let door_attachments = parsed.door_attachments;
     let pitch_absent_ids = parsed.pitch_absent_ids;
+    let mut has_conditioned_garage_surface = parsed.has_conditioned_garage_surface;
     let mut windows = parse_windows(
         details,
         &mut boundaries,
         ceiling_height_m,
+        &mut has_conditioned_garage_surface,
         &mut parse_warnings,
     )?;
     let skylights = parse_skylights(details, &mut boundaries, &mut parse_warnings)?;
@@ -1587,6 +1597,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         mut zones,
         declared_ids,
         conditioned_foundation_merged,
+        conditioned_garage_merged: declared_conditioned_garage,
     } = build_zone_map(
         details,
         Some(conditioned_floor_area_m2),
@@ -1594,6 +1605,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         total_conditioned_floors,
         floors_above_grade,
     )?;
+    let conditioned_garage_merged = declared_conditioned_garage || has_conditioned_garage_surface;
     ensure_referenced_zones_exist(&boundaries, &mut zones);
     // A space exists where an enclosure surface is adjacent to it: OS-HPXML
     // creates spaces only for the locations surfaces name (geometry.rb:1738,
@@ -1899,6 +1911,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         has_flue_or_chimney,
         foundation_name,
         conditioned_foundation_merged,
+        conditioned_garage_merged,
         residential_facility_type,
         temperature_capacitance_multiplier: temperature_capacitance_multiplier(
             root,
@@ -1950,6 +1963,7 @@ fn parse_boundaries(
     let mut out = Vec::new();
     let mut pitch_absent_ids = Vec::new();
     let mut door_attachments = Vec::new();
+    let mut has_conditioned_garage_surface = false;
     let boundary_specs = [
         (&WALLS, &WALL, BoundaryType::Wall),
         (&ROOFS, &ROOF, BoundaryType::Roof),
@@ -1976,6 +1990,7 @@ fn parse_boundaries(
                 boundaries: out,
                 door_attachments,
                 pitch_absent_ids,
+                has_conditioned_garage_surface,
             });
         }
     };
@@ -1984,6 +1999,11 @@ fn parse_boundaries(
     for (container, item_name, boundary_type) in boundary_specs {
         if let Some(group) = enclosure.child(container) {
             for node in group.children_named(item_name) {
+                if node_names_conditioned_garage(node.child(&INTERIOR_ADJACENT_TO))
+                    || node_names_conditioned_garage(node.child(&EXTERIOR_ADJACENT_TO))
+                {
+                    has_conditioned_garage_surface = true;
+                }
                 let idx = out.len();
                 out.push(parse_boundary(
                     node,
@@ -2109,16 +2129,19 @@ fn parse_boundaries(
         boundaries: out,
         door_attachments,
         pitch_absent_ids,
+        has_conditioned_garage_surface,
     })
 }
 
 /// What a boundary parse produces: the parsed boundaries, the kept doors'
-/// parent attachments for gross-area subtraction, and the ids of roofs
-/// whose Pitch was absent.
+/// parent attachments for gross-area subtraction, the ids of roofs whose
+/// Pitch was absent, and whether any parsed surface named a conditioned
+/// garage adjacency.
 struct ParsedBoundaries {
     boundaries: Vec<Boundary>,
     door_attachments: Vec<DoorAttachment>,
     pitch_absent_ids: Vec<String>,
+    has_conditioned_garage_surface: bool,
 }
 
 /// Whether a parsed boundary is an adiabatic party parent: both its sides
@@ -2196,6 +2219,7 @@ fn parse_windows(
     details: &XmlNode,
     boundaries: &mut Vec<Boundary>,
     ceiling_height_m: f64,
+    has_conditioned_garage_surface: &mut bool,
     warnings: &mut Vec<Warning>,
 ) -> Result<Vec<Window>, HpxmlError> {
     let mut windows = Vec::new();
@@ -2326,6 +2350,11 @@ fn parse_windows(
             attached_to_wall_id.as_deref(),
             window_interior,
         )?;
+        if node_names_conditioned_garage(window.child(&INTERIOR_ADJACENT_TO))
+            || node_names_conditioned_garage(window.child(&EXTERIOR_ADJACENT_TO))
+        {
+            *has_conditioned_garage_surface = true;
+        }
 
         // A geometric overhang already shades the window. When the window
         // also declares an exterior overhang/awning multiplier, applying both
@@ -4084,22 +4113,6 @@ fn garage_node_is_conditioned(node: &XmlNode) -> Result<Option<bool>, HpxmlError
         .transpose()
 }
 
-/// Whether any garage declaration merges into the conditioned space. This
-/// distinguishes a merged garage from a building with no garage for
-/// downstream garage-only loads whose HPXML location has no conditioned
-/// spelling.
-pub(super) fn has_conditioned_garage_declaration(details: &XmlNode) -> Result<bool, HpxmlError> {
-    let Some(group) = details.path(&[&ENCLOSURE, &GARAGES]) else {
-        return Ok(false);
-    };
-    for node in group.children_named(&GARAGE) {
-        if garage_node_is_conditioned(node)?.unwrap_or(false) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Whether an HPXML `<Foundation>` node's foundation is conditioned: the
 /// explicit `<Conditioned>` flag (HPXML 4.x, read under either
 /// `<Basement>` or `<Crawlspace>`), else the OCHRE finished-basement
@@ -4143,6 +4156,7 @@ fn build_zone_map(
     // A conditioned foundation (finished basement, conditioned crawlspace)
     // merges into the conditioned space per OS-HPXML and builds no zone.
     let mut merged = false;
+    let mut conditioned_garage_merged = false;
     let mut zones: HashMap<String, Zone> = HashMap::new();
     let mut declared_ids: HashMap<String, Vec<String>> = HashMap::new();
 
@@ -4231,6 +4245,7 @@ fn build_zone_map(
                 // A conditioned garage merges into the conditioned space,
                 // just as its conditioned-garage surfaces do.
                 if garage_node_is_conditioned(node)? == Some(true) {
+                    conditioned_garage_merged = true;
                     continue;
                 }
                 record_declared_id(&mut declared_ids, "garage", node);
@@ -4377,6 +4392,7 @@ fn build_zone_map(
         zones,
         declared_ids,
         conditioned_foundation_merged: merged,
+        conditioned_garage_merged,
     })
 }
 
@@ -4390,6 +4406,9 @@ struct ZoneMap {
     /// A conditioned foundation (finished basement, conditioned crawlspace)
     /// merged into the conditioned space and left no zone of its own.
     conditioned_foundation_merged: bool,
+    /// A `<Garage>` declaration with `<GarageType><Conditioned>true</Conditioned>`
+    /// merged into the conditioned space and left no Garage zone of its own.
+    conditioned_garage_merged: bool,
 }
 
 /// Records the node's declared `SystemIdentifier` id under its zone key, in
@@ -5887,6 +5906,22 @@ fn parse_zone_ref(node: Option<&XmlNode>) -> Option<ZoneType> {
     Some(parse_zone_label(node.text.trim()))
 }
 
+fn is_conditioned_label(norm: &str) -> bool {
+    norm.contains("condition")
+        && !norm.contains("unconditioned")
+        && !norm.contains("non-conditioned")
+        && !norm.contains("not conditioned")
+}
+
+fn is_conditioned_garage_label(text: &str) -> bool {
+    let norm = normalize_ascii(text);
+    is_conditioned_label(&norm) && norm.contains("garage")
+}
+
+fn node_names_conditioned_garage(node: Option<&XmlNode>) -> bool {
+    node.is_some_and(|n| is_conditioned_garage_label(&n.text))
+}
+
 pub(crate) fn parse_zone_label(text: &str) -> ZoneType {
     let norm = normalize_ascii(text);
     // A conditioned location is the conditioned space, not a separate zone:
@@ -5897,11 +5932,7 @@ pub(crate) fn parse_zone_label(text: &str) -> ZoneType {
     // `conditioned_locations`, 12311-12316). "conditioned" is a substring of
     // the negated spellings ("unconditioned", "non-conditioned", "not
     // conditioned"), so those are excluded first and keep their own zone.
-    let is_conditioned = norm.contains("condition")
-        && !norm.contains("unconditioned")
-        && !norm.contains("non-conditioned")
-        && !norm.contains("not conditioned");
-    if is_conditioned || norm == "living space" {
+    if is_conditioned_label(&norm) || norm == "living space" {
         ZoneType::Conditioned
     } else if norm.contains("attic") {
         ZoneType::Attic
@@ -7306,12 +7337,73 @@ mod tests {
             .expect("the garage wall parses");
         assert_eq!(wall.interior_zone, Some(ZoneType::Conditioned));
         assert!(
+            building.conditioned_garage_merged,
+            "a conditioned garage must record its merge on Building"
+        );
+        assert!(
             !building
                 .zones
                 .iter()
                 .any(|zone| zone.zone_type == ZoneType::Garage),
             "a conditioned garage must not also build an unconditioned Garage zone: {:?}",
             building.zones
+        );
+    }
+
+    /// A conditioned attic flag set to `false` preserves the separate Attic
+    /// zone with its default vented state.
+    #[test]
+    fn unconditioned_attic_declaration_preserves_the_attic_zone() {
+        let xml = zones_only_groups_xml(
+            "<Attics><Attic><SystemIdentifier id='Attic1'/>\
+             <AtticType><Attic><Conditioned>false</Conditioned></Attic></AtticType>\
+             <FloorArea units='m2'>20</FloorArea></Attic></Attics>",
+            SLAB_ON_GRADE_FOUNDATION,
+        );
+        let building = parse_building(&xml).expect("the document parses");
+        let attic = building
+            .zones
+            .iter()
+            .find(|z| z.zone_type == ZoneType::Attic)
+            .expect("<Conditioned>false</Conditioned> must preserve the Attic zone");
+        assert!(attic.vented, "an attic without <Vented> defaults to vented");
+    }
+
+    /// A conditioned garage flag set to `false` preserves the separate Garage
+    /// zone and does not set `conditioned_garage_merged`.
+    #[test]
+    fn unconditioned_garage_declaration_preserves_the_garage_zone() {
+        let xml = zones_only_groups_xml(
+            "<Garages><Garage><SystemIdentifier id='Garage1'/>\
+             <GarageType><Conditioned>false</Conditioned></GarageType>\
+             <FloorArea units='m2'>30</FloorArea></Garage></Garages>",
+            SLAB_ON_GRADE_FOUNDATION,
+        );
+        let building = parse_building(&xml).expect("the document parses");
+        assert!(
+            building.models_garage(),
+            "<Conditioned>false</Conditioned> must preserve the Garage zone"
+        );
+        assert!(
+            !building.conditioned_garage_merged,
+            "an unconditioned garage must not set conditioned_garage_merged"
+        );
+    }
+
+    /// A wall-referenced conditioned garage (without `<Enclosure><Garages>`)
+    /// merges into the conditioned zone and records `conditioned_garage_merged`.
+    #[test]
+    fn wall_referenced_conditioned_garage_records_merged_state() {
+        let xml = zones_only_groups_xml("", SLAB_ON_GRADE_FOUNDATION).replacen(
+            "<InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>",
+            "<InteriorAdjacentTo>garage - conditioned</InteriorAdjacentTo>",
+            1,
+        );
+        let building = parse_building(&xml).expect("the document parses");
+        assert!(!building.models_garage());
+        assert!(
+            building.conditioned_garage_merged,
+            "a wall referencing garage - conditioned must set conditioned_garage_merged"
         );
     }
 
@@ -14709,6 +14801,36 @@ mod tests {
                 ),
             )
             .map(|b| zone_vented(&b, ZoneType::Attic))
+        });
+    }
+
+    #[test]
+    fn attic_conditioned_is_an_xs_boolean() {
+        assert_reads_xs_boolean("Attic/AtticType/Attic/Conditioned", |v| {
+            let xml = zones_only_groups_xml(
+                &format!(
+                    "<Attics><Attic><SystemIdentifier id='Attic1'/>\
+                     <AtticType><Attic><Conditioned>{v}</Conditioned></Attic></AtticType>\
+                     <FloorArea units='m2'>20</FloorArea></Attic></Attics>"
+                ),
+                SLAB_ON_GRADE_FOUNDATION,
+            );
+            parse_building(&xml).map(|b| b.zones.iter().any(|z| z.zone_type == ZoneType::Attic))
+        });
+    }
+
+    #[test]
+    fn garage_conditioned_is_an_xs_boolean() {
+        assert_reads_xs_boolean("Garage/GarageType/Conditioned", |v| {
+            let xml = zones_only_groups_xml(
+                &format!(
+                    "<Garages><Garage><SystemIdentifier id='Garage1'/>\
+                     <GarageType><Conditioned>{v}</Conditioned></GarageType>\
+                     <FloorArea units='m2'>30</FloorArea></Garage></Garages>"
+                ),
+                SLAB_ON_GRADE_FOUNDATION,
+            );
+            parse_building(&xml).map(|b| (b.models_garage(), b.conditioned_garage_merged))
         });
     }
 
