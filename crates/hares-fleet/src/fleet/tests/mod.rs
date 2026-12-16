@@ -55,6 +55,7 @@ mod alignment;
 mod construction;
 mod folding;
 mod resstock;
+mod snapshot;
 mod stepping;
 
 /// The parse-count probes (`*_parses_each_unique_input_once`) sample the

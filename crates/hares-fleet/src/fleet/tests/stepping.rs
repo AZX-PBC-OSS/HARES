@@ -228,8 +228,8 @@ fn fleet_reused_results_match_the_by_value_form_step_for_step() {
 /// mid-episode are a grid-voltage override (the electrical
 /// solution's input changes under the dwelling) and a dwelling's
 /// panic failure (the dwelling leaves the stepping path); the
-/// fleet's roster itself is fixed at construction, with no
-/// add/remove/restore surface. The proof is the by-value form
+/// fleet's roster itself is fixed at construction, and restore replaces
+/// dwelling state without changing that roster. The proof is the by-value form
 /// itself: two identical fleets step the same episode side by side,
 /// the mutations applied to both at the same steps, and every slot
 /// of the reused form must stay content-identical to the by-value

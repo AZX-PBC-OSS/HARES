@@ -17349,8 +17349,8 @@ destination = "memory"
     }
 
     /// A Phase-1 error leaves the dwelling unchanged: out-of-band runtime
-    /// overrides and a non-finite price are refused before any staging, and
-    /// the run steps on.
+    /// overrides, a non-finite price, and an inconsistent published grid are
+    /// refused before any staging, and the run steps on.
     #[test]
     fn prepare_restore_rejects_invalid_runtime_state_without_mutation() {
         let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
@@ -17362,11 +17362,18 @@ destination = "memory"
         let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
         target.step().expect("step");
         let state_before = target.save_checkpoint().expect("save");
+        let runtime_before = target.save_runtime_state();
 
-        let mutators: [fn(&mut FleetDwellingRuntimeState); 3] = [
+        let mutators: [fn(&mut FleetDwellingRuntimeState); 4] = [
             |runtime| runtime.grid_voltage_override_pu = Some(3.0),
             |runtime| runtime.grid_frequency_override_hz = Some(0.0),
             |runtime| runtime.price_signal.electricity_price = Some(f64::NAN),
+            |runtime| {
+                runtime
+                    .published_grid
+                    .sub_buses
+                    .push(hares_types::SubBusGridState::new(BusId(1)));
+            },
         ];
         for mutate in mutators {
             let mut runtime = target.save_runtime_state();
@@ -17379,6 +17386,11 @@ destination = "memory"
                 target.save_checkpoint().expect("save"),
                 state_before,
                 "the refused restore leaves the checkpointed state unchanged"
+            );
+            assert_eq!(
+                target.save_runtime_state(),
+                runtime_before,
+                "the refused restore leaves the runtime sidecar unchanged"
             );
         }
         target.step().expect("the run steps on");

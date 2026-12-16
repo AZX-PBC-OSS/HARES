@@ -1873,6 +1873,22 @@ mod tests {
         assert_eq!(decoded, state);
     }
 
+    /// A runtime state whose published grid is at its defaults (a fully
+    /// energized single bus) round-trips through postcard: postcard is not
+    /// self-describing, so a `GridState` field skipped at its default value
+    /// desynchronizes the decoder and corrupts every following field. The
+    /// sample above exercises only non-default grid values.
+    #[test]
+    fn runtime_state_with_a_default_published_grid_round_trips_through_postcard() {
+        let mut state = sample_runtime_state();
+        state.published_grid = hares_types::GridState::default();
+        state.validate().expect("the default grid is valid");
+        let bytes = postcard::to_allocvec(&state).expect("encode the runtime state");
+        let decoded: FleetDwellingRuntimeState =
+            postcard::from_bytes(&bytes).expect("decode the runtime state");
+        assert_eq!(decoded, state);
+    }
+
     /// The runtime validator refuses an out-of-band grid override, a
     /// non-finite price, or a malformed published view, and admits the
     /// exact boundary values.

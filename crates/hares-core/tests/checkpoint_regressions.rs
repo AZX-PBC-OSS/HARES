@@ -1655,6 +1655,42 @@ fn multi_bus_checkpoint_restores_per_bus_switchover_state() {
     );
 }
 
+/// The runtime sidecar's published sub-bus coupling must agree with the
+/// checkpoint's resolved grid. A foreign isolation flag changes the public
+/// bus voltage and energization view even when every other field matches.
+#[test]
+fn prepare_restore_rejects_published_sub_bus_isolation_mismatch() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+    let mut donor = build_multi_bus_dwelling(dir.path(), transfer);
+    donor.step().expect("utility-up step");
+    let checkpoint = donor.save_checkpoint().expect("save checkpoint");
+    let mut runtime = donor.save_runtime_state();
+    let sub = runtime
+        .published_grid
+        .sub_buses
+        .first_mut()
+        .expect("the multi-bus fixture publishes its sub-bus");
+    sub.isolated_from_main = !sub.isolated_from_main;
+
+    let mut restored = build_multi_bus_dwelling(dir.path(), transfer);
+    let checkpoint_before = restored.save_checkpoint().expect("save before restore");
+    let runtime_before = restored.save_runtime_state();
+    let err = restored
+        .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+        .map(|_| ())
+        .expect_err("the inconsistent published grid refuses the restore");
+    assert!(
+        err.to_string().contains("published grid"),
+        "the refusal names the inconsistent view: {err}"
+    );
+    assert_eq!(
+        restored.save_checkpoint().expect("save after refusal"),
+        checkpoint_before
+    );
+    assert_eq!(restored.save_runtime_state(), runtime_before);
+}
+
 /// Resuming a mid-outage multi-bus checkpoint when `set_grid_voltage(0.0)`
 /// is applied *after* `load_checkpoint` must match the uninterrupted run on
 /// bits rather than replaying the immediate-transfer leading edge.

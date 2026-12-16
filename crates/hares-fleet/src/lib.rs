@@ -13,8 +13,8 @@ pub mod fold;
 pub mod progress;
 
 pub use fleet::{
-    DwellingBuildError, FLEET_REPORT_NAME, Fleet, FleetBuildReport, FleetError, HomeStatus,
-    SimError, SteppableFleet, home_status,
+    DwellingBuildError, FLEET_REPORT_NAME, Fleet, FleetBuildReport, FleetError, FleetSnapshot,
+    HomeStatus, SimError, SteppableFleet, home_status,
 };
 pub use fold::{
     Alignment, Coverage, FleetClosureTelemetry, FleetReport, FleetResult, HomeClosureTelemetry,

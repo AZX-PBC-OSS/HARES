@@ -424,8 +424,10 @@ impl Dwelling {
     ///
     /// # Errors
     ///
-    /// Any validation, decode, stage, component-load or reseed failure;
-    /// the dwelling is unchanged in every case.
+    /// Any validation, decode, stage, component-load or reseed failure.
+    /// The dwelling is unchanged unless the error is
+    /// [`HaresError::DwellingCorrupted`], which reports that its own
+    /// component-state rollback also failed.
     pub fn prepare_checkpoint_restore(
         &mut self,
         cp: &DwellingCheckpoint,
@@ -435,6 +437,7 @@ impl Dwelling {
         runtime.validate()?;
         self.validate_building_state(cp)?;
         self.validate_electrical_checkpoint(cp)?;
+        self.validate_published_grid_matches_checkpoint(cp, &runtime.published_grid)?;
         // The run-surface sections validate against this dwelling before
         // anything changes: a report the dwelling cannot resume, a
         // section without its live counterpart (or the reverse), a metrics
@@ -624,7 +627,7 @@ impl Dwelling {
             let actors: Vec<&[u8]> = saved_actors.iter().map(Vec::as_slice).collect();
             self.load_component_blobs(&equipment, &actors)
                 .map_err(|rollback_err| {
-                    HaresError::InvalidState(format!(
+                    HaresError::DwellingCorrupted(format!(
                         "reseed failed ({err}), and reloading the previous equipment and \
                          actor state also failed ({rollback_err})"
                     ))
@@ -759,9 +762,9 @@ impl Dwelling {
     ///
     /// # Errors
     ///
-    /// `HaresError::InvalidState` when reloading the saved blobs also fails
-    /// (a component that cannot reload its own saved state); the caller
-    /// then treats the dwelling as poisoned.
+    /// The component's error when reloading the saved blobs fails (a
+    /// component that cannot reload its own saved state); the caller then
+    /// treats the dwelling as poisoned.
     pub fn rollback_prepared_restore(&mut self, prepared: PreparedDwellingRestore) -> Result<()> {
         let equipment: Vec<&[u8]> = prepared.saved_equipment.iter().map(Vec::as_slice).collect();
         let actors: Vec<&[u8]> = prepared.saved_actors.iter().map(Vec::as_slice).collect();
@@ -1326,6 +1329,41 @@ impl Dwelling {
         Ok(())
     }
 
+    /// Checks that the runtime sidecar's published grid is the same resolved
+    /// view the checkpoint carries. The checkpoint has already been checked
+    /// against the live topology, so this also rejects foreign, missing,
+    /// duplicate or unsorted sub-buses before the sidecar becomes the public
+    /// between-steps environment.
+    fn validate_published_grid_matches_checkpoint(
+        &self,
+        cp: &DwellingCheckpoint,
+        grid: &GridState,
+    ) -> Result<()> {
+        let expected = &cp.electrical.grid;
+        let mismatch = || {
+            HaresError::Io(
+                "runtime state published grid disagrees with the checkpoint's electrical grid"
+                    .to_string(),
+            )
+        };
+        if grid.island_bus_voltage_pu != expected.island_bus_voltage_pu
+            || grid.main_energized_fraction != expected.main_energized_fraction
+            || grid.sub_buses.len() != expected.sub_buses.len()
+        {
+            return Err(mismatch());
+        }
+        for (actual, expected) in grid.sub_buses.iter().zip(&expected.sub_buses) {
+            if actual.bus_id != expected.bus_id
+                || actual.island_bus_voltage_pu != expected.island_bus_voltage_pu
+                || actual.energized_fraction != expected.energized_fraction
+                || actual.isolated_from_main != expected.isolated_from_main
+            {
+                return Err(mismatch());
+            }
+        }
+        Ok(())
+    }
+
     /// Applies the building physics part of a checkpoint that
     /// [`Self::validate_building_state`] accepted: the humidity solver's
     /// ratios and the fluid solver's payload. The thermal solver and the
@@ -1513,7 +1551,7 @@ impl Dwelling {
         let saved_actors: Vec<&[u8]> = saved_actors.iter().map(Vec::as_slice).collect();
         let rollback_errors = self.rollback_component_blobs(&saved_equipment, &saved_actors);
         if !rollback_errors.is_empty() {
-            return Err(HaresError::InvalidState(format!(
+            return Err(HaresError::DwellingCorrupted(format!(
                 "checkpoint load failed ({err}), and reloading the previous equipment \
                  and actor state also failed ({})",
                 rollback_errors.join("; ")

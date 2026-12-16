@@ -15,10 +15,15 @@ use super::{DwellingBuildError, FleetError, Result, SimError};
 /// Fleet runner that owns initialized dwellings and advances one timestep at a time.
 pub struct SteppableFleet {
     pub(super) dwellings: Vec<Dwelling>,
-    step_pool: Option<rayon::ThreadPool>,
-    time_res_s: f64,
-    total_steps: u64,
-    current_step: u64,
+    pub(super) step_pool: Option<rayon::ThreadPool>,
+    pub(super) time_res_s: f64,
+    pub(super) total_steps: u64,
+    pub(super) current_step: u64,
+    /// The fatal-restore latch: `Some(cause)` once an atomic restore panicked
+    /// or a rollback failed, after which every mutating, stepping, snapshot or
+    /// restore call fails closed with [`FleetError::CorruptedFleet`]. Read-only
+    /// diagnostics stay accessible. Set only by [`super::snapshot`].
+    pub(super) fatal_restore_error: Option<String>,
 }
 
 impl std::fmt::Debug for SteppableFleet {
@@ -29,11 +34,26 @@ impl std::fmt::Debug for SteppableFleet {
             .field("time_res_s", &self.time_res_s)
             .field("total_steps", &self.total_steps)
             .field("current_step", &self.current_step)
+            .field("fatal_restore_error", &self.fatal_restore_error)
             .finish()
     }
 }
 
 impl SteppableFleet {
+    /// Fails closed when a prior restore left the fleet corrupted.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::CorruptedFleet`] naming the latched cause.
+    pub(super) fn check_not_poisoned(&self) -> Result<()> {
+        match &self.fatal_restore_error {
+            Some(message) => Err(FleetError::CorruptedFleet {
+                message: message.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Builds and initializes a steppable fleet from dwelling configs.
     ///
     /// With more than one config and more than one worker, construction runs
@@ -168,6 +188,7 @@ impl SteppableFleet {
                 time_res_s,
                 total_steps,
                 current_step: 0,
+                fatal_restore_error: None,
             },
             build_errors,
         ))
@@ -204,13 +225,13 @@ impl SteppableFleet {
     /// keeps its by-value signature for every external caller.
     ///
     /// The reuse cannot carry a stale result across a mid-episode
-    /// mutation: the fleet's roster is fixed at construction (no
-    /// add/remove/restore surface exists on this type), the mutations the
-    /// stepping path can hit mid-episode (`apply_control`,
-    /// `set_grid_voltage`, a dwelling's panic failure) never read a
-    /// slot's old content, and every slot is fully overwritten before any
-    /// read on the success path while a failed step leaves the slot
-    /// carrying the error instead.
+    /// mutation: the fleet's roster is fixed at construction (the
+    /// snapshot and restore surface replaces dwelling state in place and
+    /// never changes the roster), the mutations the stepping path can hit
+    /// mid-episode (`apply_control`, `set_grid_voltage`, a dwelling's
+    /// panic failure) never read a slot's old content, and every slot is
+    /// fully overwritten before any read on the success path while a
+    /// failed step leaves the slot carrying the error instead.
     ///
     /// `results` is resized to the dwelling count: entries beyond the
     /// count are dropped, missing entries are seeded fresh (their first
@@ -224,6 +245,7 @@ impl SteppableFleet {
         &mut self,
         results: &mut Vec<std::result::Result<StepResult, SimError>>,
     ) -> Result<()> {
+        self.check_not_poisoned()?;
         if self.is_finished() {
             return Err(FleetError::AlreadyFinished {
                 total_steps: self.total_steps,
@@ -280,6 +302,7 @@ impl SteppableFleet {
     /// index is out of range; the dwelling's own validation error when the
     /// override is not exactly `0.0` or a finite value in `[0.5, 1.5]` pu.
     pub fn set_grid_voltage(&mut self, dwelling_index: usize, voltage_pu: f64) -> Result<()> {
+        self.check_not_poisoned()?;
         let len = self.dwellings.len();
         let dwelling = self
             .dwellings
@@ -303,6 +326,7 @@ impl SteppableFleet {
     /// The dwelling validation error of the first home the override fails
     /// at (every home runs the same validation, so one name is enough).
     pub fn set_grid_voltage_all(&mut self, voltage_pu: f64) -> Result<()> {
+        self.check_not_poisoned()?;
         for index in 0..self.dwellings.len() {
             self.set_grid_voltage(index, voltage_pu)?;
         }
@@ -317,6 +341,7 @@ impl SteppableFleet {
     /// index is out of range; the dwelling's own validation error when the
     /// override is not a finite value in [40, 80] Hz.
     pub fn set_frequency(&mut self, dwelling_index: usize, frequency_hz: f64) -> Result<()> {
+        self.check_not_poisoned()?;
         let len = self.dwellings.len();
         let dwelling = self
             .dwellings
@@ -340,6 +365,7 @@ impl SteppableFleet {
     /// The dwelling validation error of the first home the override fails
     /// at (every home runs the same validation, so one name is enough).
     pub fn set_frequency_all(&mut self, frequency_hz: f64) -> Result<()> {
+        self.check_not_poisoned()?;
         for index in 0..self.dwellings.len() {
             self.set_frequency(index, frequency_hz)?;
         }
@@ -352,10 +378,17 @@ impl SteppableFleet {
     /// applied through the dwelling's own `set_price_signal`, so the
     /// fleet's price behavior is the dwelling federate's exactly (one
     /// boundary behavior; see docs/cosim.md).
-    pub fn set_price_signal_all(&mut self, signal: PriceSignal) {
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::CorruptedFleet`] when a prior restore poisoned the
+    /// fleet.
+    pub fn set_price_signal_all(&mut self, signal: PriceSignal) -> Result<()> {
+        self.check_not_poisoned()?;
         for dwelling in &mut self.dwellings {
             dwelling.set_price_signal(signal.clone());
         }
+        Ok(())
     }
 
     /// Applies a per-field price-signal update to every dwelling: a named
@@ -363,10 +396,17 @@ impl SteppableFleet {
     /// preserves it, each home through its own `update_price_signal`. The
     /// HELICS price topics' form: a topic carries one field, and its
     /// publication never clears the fields the other topics published.
-    pub fn update_price_signal_all(&mut self, signal: PriceSignal) {
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::CorruptedFleet`] when a prior restore poisoned the
+    /// fleet.
+    pub fn update_price_signal_all(&mut self, signal: PriceSignal) -> Result<()> {
+        self.check_not_poisoned()?;
         for dwelling in &mut self.dwellings {
             dwelling.update_price_signal(signal.clone());
         }
+        Ok(())
     }
 
     /// Queues a control signal for one dwelling by equipment name.
@@ -381,6 +421,7 @@ impl SteppableFleet {
         name: &str,
         signal: ControlSignal,
     ) -> Result<()> {
+        self.check_not_poisoned()?;
         let len = self.dwellings.len();
         let dwelling = self
             .dwellings

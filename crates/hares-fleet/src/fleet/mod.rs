@@ -9,6 +9,7 @@ use thiserror::Error;
 
 mod batch;
 mod resstock;
+mod snapshot;
 mod steppable;
 mod time_grid;
 
@@ -16,6 +17,7 @@ mod time_grid;
 mod tests;
 
 pub use batch::Fleet;
+pub use snapshot::FleetSnapshot;
 pub use steppable::SteppableFleet;
 
 /// The report name the fleet appends to every home's config; a home
@@ -204,6 +206,37 @@ pub enum FleetError {
          resolved before this error: {details}"
     )]
     ResStockWeatherUnresolved { count: usize, details: String },
+    #[error(
+        "the snapshot selection is empty: select at least one dwelling, or pass no \
+         selection for the full fleet"
+    )]
+    EmptySnapshotSelection,
+    #[error("the snapshot selection repeats dwelling index {index}")]
+    DuplicateSnapshotSelection { index: usize },
+    #[error("the snapshot frame is malformed: {message}")]
+    MalformedSnapshot { message: String },
+    #[error("the snapshot does not match this fleet: {message}")]
+    SnapshotMismatch { message: String },
+    #[error(
+        "dwelling {bldg_id} at index {index} has permanently failed: its state is not \
+         resumable, so it can neither be snapshotted nor restored"
+    )]
+    SnapshotFailedDwelling { index: usize, bldg_id: i64 },
+    #[error("dwelling {bldg_id} at index {index} failed to snapshot: {message}")]
+    SnapshotCapture {
+        index: usize,
+        bldg_id: i64,
+        message: String,
+    },
+    #[error("restoring dwelling {bldg_id} at index {index} failed: {source}")]
+    RestoreFailed {
+        index: usize,
+        bldg_id: i64,
+        #[source]
+        source: HaresError,
+    },
+    #[error("the fleet is corrupted by a failed restore and refuses further mutation: {message}")]
+    CorruptedFleet { message: String },
 }
 
 /// Errors returned by [`Fleet::simulate`].

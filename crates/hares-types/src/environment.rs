@@ -452,11 +452,18 @@ pub struct GridState {
     /// Fraction of the step the main bus was energized. `1.0` on a normal
     /// step; a value in `(0.0, 1.0)` models a mid-step transfer, and `0.0`
     /// de-energizes the main bus even when its voltage is live.
-    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    ///
+    /// No `skip_serializing_if`: the field is always written so the type
+    /// round-trips through non-self-describing binary codecs (postcard),
+    /// where a skipped field desynchronizes the decoder.
+    #[serde(default = "default_one")]
     pub main_energized_fraction: f64,
     /// Non-main bus states, sorted ascending by [`BusId`]. Empty on a
     /// single-bus dwelling, so the single-bus path never touches a `Vec`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ///
+    /// Always written, for the same postcard reason as
+    /// [`Self::main_energized_fraction`].
+    #[serde(default)]
     pub sub_buses: Vec<SubBusGridState>,
 }
 
@@ -470,11 +477,6 @@ fn default_nominal_frequency_hz() -> f64 {
 /// Serde default for a fraction that is fully energized when absent.
 fn default_one() -> f64 {
     1.0
-}
-
-/// Serde `skip_serializing_if` predicate for a fully-energized `1.0`.
-fn is_one(value: &f64) -> bool {
-    *value == 1.0
 }
 
 impl Default for GridState {

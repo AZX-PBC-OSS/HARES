@@ -168,6 +168,13 @@ pub enum HaresError {
          it applied are not stored, so an exact replay must re-run the script"
     )]
     ReplayDriverScript { name: String, sha256: String },
+    /// A restore whose own rollback failed: the dwelling's component state
+    /// could not be returned to its pre-call value and is now inconsistent.
+    /// Callers must treat the dwelling as corrupted rather than as a clean
+    /// restore failure, because the state it holds is neither the
+    /// checkpoint's nor the pre-call run's.
+    #[error("dwelling state is corrupted by a failed restore rollback: {0}")]
+    DwellingCorrupted(String),
 }
 
 /// Why a run cannot be exported for exact replay: one category per way

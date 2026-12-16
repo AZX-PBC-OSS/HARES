@@ -3847,6 +3847,7 @@ pub(crate) fn to_py_err_msg(err: HaresError, msg: String) -> PyErr {
         | HaresError::Tariff(_)
         | HaresError::Simulation(_)
         | HaresError::InvalidState(_)
+        | HaresError::DwellingCorrupted(_)
         | HaresError::InvariantViolation { .. }
         | HaresError::NanDetected { .. }
         | HaresError::NegativeDeliveredEnergy { .. }

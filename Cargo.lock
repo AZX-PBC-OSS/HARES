@@ -1010,6 +1010,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "chrono",
+ "crc",
  "hares-control",
  "hares-core",
  "hares-fleet",
@@ -1017,7 +1018,9 @@ dependencies = [
  "hares-output",
  "hares-types",
  "parquet",
+ "postcard",
  "rayon",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

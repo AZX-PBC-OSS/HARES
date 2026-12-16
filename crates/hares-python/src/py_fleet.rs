@@ -845,11 +845,13 @@ impl PySteppableFleet {
         // dwelling dict setter's partial-update semantics exactly. An
         // import-price-only broadcast never clears an export price or a
         // GHG intensity the homes already hold.
-        fleet.update_price_signal_all(PriceSignal {
-            electricity_price: Some(electricity_price),
-            export_price,
-            ghg_intensity,
-        });
+        fleet
+            .update_price_signal_all(PriceSignal {
+                electricity_price: Some(electricity_price),
+                export_price,
+                ghg_intensity,
+            })
+            .map_err(steppable_error_to_py_err)?;
         Ok(())
     }
 
@@ -859,7 +861,9 @@ impl PySteppableFleet {
         // same reader the dwelling's dict setter runs (`utils.rs`).
         let price = price_signal_from_dict(signal)?;
         let mut fleet = self.acquire()?;
-        fleet.update_price_signal_all(price);
+        fleet
+            .update_price_signal_all(price)
+            .map_err(steppable_error_to_py_err)?;
         Ok(())
     }
 
