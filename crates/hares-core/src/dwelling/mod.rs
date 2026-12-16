@@ -4,6 +4,7 @@ mod autosize;
 pub mod blueprint;
 mod bus_topology;
 mod checkpointing;
+pub use checkpointing::PreparedDwellingRestore;
 pub(crate) mod conversions;
 mod dispatcher;
 mod envelope_lut;
@@ -176,6 +177,22 @@ use synthetic::{
 /// it.
 const GRID_FREQUENCY_HZ_MIN: f64 = 40.0;
 const GRID_FREQUENCY_HZ_MAX: f64 = 80.0;
+
+/// The accepted grid-voltage override band, shared by `set_grid_voltage`
+/// and [`crate::checkpoint::FleetDwellingRuntimeState::validate`]: exactly
+/// `0.0` (a utility outage) or a finite per-unit voltage in `[0.5, 1.5]`,
+/// the band the HELICS voltage contract admits.
+pub(crate) fn valid_grid_voltage_override(voltage_pu: f64) -> bool {
+    voltage_pu == 0.0 || (voltage_pu.is_finite() && (0.5..=1.5).contains(&voltage_pu))
+}
+
+/// The accepted grid-frequency override band, shared by `set_frequency`
+/// and [`crate::checkpoint::FleetDwellingRuntimeState::validate`]: a finite
+/// value in `[40, 80]` Hz.
+pub(crate) fn valid_grid_frequency_override(frequency_hz: f64) -> bool {
+    frequency_hz.is_finite()
+        && (GRID_FREQUENCY_HZ_MIN..=GRID_FREQUENCY_HZ_MAX).contains(&frequency_hz)
+}
 
 /// Bus voltage [pu] formed by an island-capable source during a utility
 /// outage. The minimal islanding model assumes the grid-forming source
@@ -3831,6 +3848,9 @@ impl Dwelling {
     /// run, or when the run ended at an earlier error (the latched cause);
     /// a recorder or metrics failure carries its own cause.
     pub fn finish(&mut self) -> Result<Arc<RunResult>> {
+        if let Some(err @ HaresError::DwellingCorrupted(_)) = &self.terminal_error {
+            return Err(err.clone());
+        }
         if let Some(result) = &self.run_result {
             return Ok(Arc::clone(result));
         }
@@ -4692,16 +4712,13 @@ impl Dwelling {
     /// `voltage_pu` is not exactly `0.0` and not a finite value in
     /// `[0.5, 1.5]` pu.
     pub fn set_grid_voltage(&mut self, voltage_pu: f64) -> Result<()> {
-        let valid =
-            voltage_pu == 0.0 || (voltage_pu.is_finite() && (0.5..=1.5).contains(&voltage_pu));
-        if !valid {
+        if !valid_grid_voltage_override(voltage_pu) {
             return Err(HaresError::Dwelling(format!(
                 "set_grid_voltage: {voltage_pu} pu is not a valid grid voltage override: \
                  exactly 0.0 (a utility outage) or a finite value in [0.5, 1.5] pu is required"
             )));
         }
-        self.grid_voltage_override_pu = Some(voltage_pu);
-        self.apply_grid_overrides();
+        self.install_grid_overrides(Some(voltage_pu), self.grid_frequency_override_hz);
         self.record_replay_blocker(hares_types::ReplayBlocker::ExternalInput);
         Ok(())
     }
@@ -4726,9 +4743,7 @@ impl Dwelling {
     /// `HaresError::Dwelling` naming the value and the accepted band when
     /// `frequency_hz` is not a finite value in [40, 80] Hz.
     pub fn set_frequency(&mut self, frequency_hz: f64) -> Result<()> {
-        let valid = frequency_hz.is_finite()
-            && (GRID_FREQUENCY_HZ_MIN..=GRID_FREQUENCY_HZ_MAX).contains(&frequency_hz);
-        if !valid {
+        if !valid_grid_frequency_override(frequency_hz) {
             return Err(HaresError::Dwelling(format!(
                 "set_frequency: {frequency_hz} Hz is not a valid grid frequency override: \
                  a finite value in [{GRID_FREQUENCY_HZ_MIN}, {GRID_FREQUENCY_HZ_MAX}] Hz \
@@ -4743,30 +4758,76 @@ impl Dwelling {
                 "grid frequency override deviates from the declared nominal service frequency"
             );
         }
-        self.grid_frequency_override_hz = Some(frequency_hz);
-        self.apply_grid_overrides();
+        self.install_grid_overrides(self.grid_voltage_override_pu, Some(frequency_hz));
         self.record_replay_blocker(hares_types::ReplayBlocker::ExternalInput);
         Ok(())
     }
 
-    /// Composes the run's grid overrides onto the declared
-    /// `sim_config.grid` and publishes the result through the environment
-    /// manager. Each override field falls back to the declared service
-    /// value, so a voltage call preserves a set frequency and a frequency
-    /// call preserves a set voltage; the nominal frequency is always the
-    /// declared service frequency, never an override.
-    fn apply_grid_overrides(&mut self) {
+    /// Composes a grid-override pair onto the declared `sim_config.grid`.
+    /// Each override field falls back to the declared service value, so a
+    /// voltage call preserves a set frequency and a frequency call preserves
+    /// a set voltage; the nominal frequency is always the declared service
+    /// frequency, never an override.
+    fn composed_grid_state(
+        &self,
+        voltage_override_pu: Option<f64>,
+        frequency_override_hz: Option<f64>,
+    ) -> GridState {
         let service = self.sim_config.grid;
-        self.environment.set_grid_override(GridState {
-            voltage_pu: self.grid_voltage_override_pu.unwrap_or(service.voltage_pu),
-            frequency_hz: self
-                .grid_frequency_override_hz
-                .unwrap_or(service.frequency_hz),
+        GridState {
+            voltage_pu: voltage_override_pu.unwrap_or(service.voltage_pu),
+            frequency_hz: frequency_override_hz.unwrap_or(service.frequency_hz),
             nominal_frequency_hz: service.frequency_hz,
             island_bus_voltage_pu: None,
             main_energized_fraction: 1.0,
             sub_buses: Vec::new(),
-        });
+        }
+    }
+
+    /// Installs a grid-override pair: stores both fields and publishes the
+    /// composed state onto the environment, or clears the environment's
+    /// override when neither field is set. The setters always set one field;
+    /// a runtime-state restore may carry neither, and clearing the override
+    /// then reproduces the run that never set one.
+    fn install_grid_overrides(
+        &mut self,
+        voltage_override_pu: Option<f64>,
+        frequency_override_hz: Option<f64>,
+    ) {
+        self.grid_voltage_override_pu = voltage_override_pu;
+        self.grid_frequency_override_hz = frequency_override_hz;
+        match self.override_grid_state(voltage_override_pu, frequency_override_hz) {
+            Some(grid) => self.environment.set_grid_override(grid),
+            None => self.environment.clear_grid_override(),
+        }
+    }
+
+    /// The grid state to publish for an override pair: `None` when neither
+    /// field is set (the override is cleared), `Some` of the composed state
+    /// otherwise. Shared by the setters and the staged environment's clone,
+    /// so a restored run's grid view is composed exactly as the live run's.
+    fn override_grid_state(
+        &self,
+        voltage_override_pu: Option<f64>,
+        frequency_override_hz: Option<f64>,
+    ) -> Option<GridState> {
+        if voltage_override_pu.is_none() && frequency_override_hz.is_none() {
+            None
+        } else {
+            Some(self.composed_grid_state(voltage_override_pu, frequency_override_hz))
+        }
+    }
+
+    /// The grid view the environment publishes for the live overrides: the
+    /// composed override state, or the declared service when neither field is
+    /// set. The prior-segment restore (`restore_building_state`) installs
+    /// this as its between-steps view.
+    fn override_composed_grid(&self) -> GridState {
+        self.override_grid_state(
+            self.grid_voltage_override_pu,
+            self.grid_frequency_override_hz,
+        )
+        .unwrap_or_else(|| self.composed_grid_state(None, None))
     }
 
     /// Returns the active grid-frequency override, `None` when the run
@@ -7385,7 +7446,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::checkpoint::DwellingCheckpoint;
+    use crate::checkpoint::{DwellingCheckpoint, FleetDwellingRuntimeState};
     use crate::derive_dwelling_rng;
     #[cfg(feature = "observe")]
     use crate::observer::DispatchCapture;
@@ -17197,6 +17258,629 @@ destination = "memory"
         .expect("dwelling builds")
     }
 
+    /// The two-phase restore commits the same state the single-dwelling
+    /// restore does, and the committed dwelling continues to the source's
+    /// step: the staged prepare and the delegating `load_checkpoint` are one
+    /// implementation.
+    #[test]
+    fn two_phase_restore_commit_matches_load_checkpoint_and_the_source() {
+        let mut source = cz4a_with_metrics_chunk(true, 900, 4);
+        for _ in 0..3 {
+            source.step().expect("step");
+        }
+        let checkpoint = source.save_checkpoint().expect("checkpoint");
+
+        let mut via_load = cz4a_with_metrics_chunk(true, 900, 4);
+        via_load.step().expect("step");
+        via_load
+            .load_checkpoint(checkpoint.clone())
+            .expect("the single-dwelling restore loads");
+
+        let mut via_commit = cz4a_with_metrics_chunk(true, 900, 4);
+        via_commit.step().expect("step");
+        let runtime = via_commit.save_runtime_state();
+        let prepared = via_commit
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .expect("the restore prepares");
+        via_commit.commit_prepared_restore(prepared);
+
+        assert_eq!(
+            via_commit.save_checkpoint().expect("save"),
+            via_load.save_checkpoint().expect("save"),
+            "the prepared commit restores the same checkpointed state"
+        );
+        // The two paths differ by design only in the between-steps published
+        // views: `load_checkpoint` keeps its legacy reconciled/cleared view,
+        // while this commit adopted the live sidecar's published views. The
+        // sidecar's inputs and shift registers still match.
+        let mut commit_runtime = via_commit.save_runtime_state();
+        let load_runtime = via_load.save_runtime_state();
+        commit_runtime.published_grid = load_runtime.published_grid.clone();
+        commit_runtime.published_price_signal = load_runtime.published_price_signal.clone();
+        commit_runtime.published_electrical = load_runtime.published_electrical.clone();
+        assert_eq!(
+            commit_runtime, load_runtime,
+            "the prepared commit restores the same runtime sidecar inputs and registers"
+        );
+
+        // Both continue to the source's next step.
+        source.step().expect("step");
+        via_load.step().expect("step");
+        via_commit.step().expect("step");
+        assert_eq!(
+            via_commit.save_checkpoint().expect("save"),
+            source.save_checkpoint().expect("save"),
+            "the committed dwelling continues the source's trajectory"
+        );
+    }
+
+    /// Rolling a prepared restore back leaves the dwelling exactly as it
+    /// was: the checkpointed state and the runtime sidecar are unchanged, and
+    /// the run steps on.
+    #[test]
+    fn rollback_prepared_restore_leaves_the_dwelling_unchanged() {
+        let mut source = cz4a_with_metrics_chunk(true, 900, 4);
+        for _ in 0..3 {
+            source.step().expect("step");
+        }
+        let checkpoint = source.save_checkpoint().expect("checkpoint");
+
+        let mut target = cz4a_with_metrics_chunk(true, 900, 4);
+        target.step().expect("step");
+        let state_before = target.save_checkpoint().expect("save");
+        let runtime_before = target.save_runtime_state();
+
+        let runtime = target.save_runtime_state();
+        let prepared = target
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .expect("the restore prepares");
+        target
+            .rollback_prepared_restore(prepared)
+            .expect("the rollback reloads the saved state");
+
+        assert_eq!(
+            target.save_checkpoint().expect("save"),
+            state_before,
+            "a rolled-back restore leaves the checkpointed state unchanged"
+        );
+        assert_eq!(
+            target.save_runtime_state(),
+            runtime_before,
+            "a rolled-back restore leaves the runtime sidecar unchanged"
+        );
+        target.step().expect("the rolled-back run steps on");
+    }
+
+    /// A Phase-1 error leaves the dwelling unchanged: out-of-band runtime
+    /// overrides, a non-finite price, and an inconsistent published grid are
+    /// refused before any staging, and the run steps on.
+    #[test]
+    fn prepare_restore_rejects_invalid_runtime_state_without_mutation() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        for _ in 0..2 {
+            source.step().expect("step");
+        }
+        let checkpoint = source.save_checkpoint().expect("checkpoint");
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        target.step().expect("step");
+        let state_before = target.save_checkpoint().expect("save");
+        let runtime_before = target.save_runtime_state();
+
+        let mutators: [fn(&mut FleetDwellingRuntimeState); 4] = [
+            |runtime| runtime.grid_voltage_override_pu = Some(3.0),
+            |runtime| runtime.grid_frequency_override_hz = Some(0.0),
+            |runtime| runtime.price_signal.electricity_price = Some(f64::NAN),
+            |runtime| {
+                runtime
+                    .published_grid
+                    .sub_buses
+                    .push(hares_types::SubBusGridState::new(BusId(1)));
+            },
+        ];
+        for mutate in mutators {
+            let mut runtime = target.save_runtime_state();
+            mutate(&mut runtime);
+            target
+                .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+                .map(|_| ())
+                .expect_err("the invalid runtime state refuses the restore");
+            assert_eq!(
+                target.save_checkpoint().expect("save"),
+                state_before,
+                "the refused restore leaves the checkpointed state unchanged"
+            );
+            assert_eq!(
+                target.save_runtime_state(),
+                runtime_before,
+                "the refused restore leaves the runtime sidecar unchanged"
+            );
+        }
+        target.step().expect("the run steps on");
+    }
+
+    /// A checkpoint whose equipment blob is corrupted is refused by Phase 1,
+    /// and the component-load rollback reloads the pre-call blobs so the
+    /// dwelling is left exactly as it was.
+    #[test]
+    fn prepare_restore_with_a_corrupt_component_blob_leaves_the_dwelling_unchanged() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        for _ in 0..3 {
+            source.step().expect("step");
+        }
+        let mut checkpoint = source.save_checkpoint().expect("checkpoint");
+        assert!(
+            !checkpoint.equipment_states.is_empty(),
+            "the fixture must carry equipment state for its corruption to be the case under test"
+        );
+        // An equipment blob whose version preamble is garbage is bit-rot the
+        // equipment's `load_state` must reject.
+        checkpoint.equipment_states[0].blob = vec![0xFF, 0xFF, 0xFF, 0xFF];
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        target.step().expect("step");
+        let state_before = target.save_checkpoint().expect("save");
+
+        let runtime = target.save_runtime_state();
+        target
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .map(|_| ())
+            .expect_err("the corrupted blob refuses the restore");
+        assert_eq!(
+            target.save_checkpoint().expect("save"),
+            state_before,
+            "a refused component load leaves the checkpointed state unchanged"
+        );
+        target.step().expect("the run steps on");
+    }
+
+    /// Humidity entries for zones outside the live environment are not
+    /// restored into the solver. The established single-dwelling restore
+    /// ignores those foreign entries; the two-phase path must do the same.
+    #[test]
+    fn prepared_restore_ignores_humidity_for_unknown_zones() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        source.step().expect("source step");
+        let mut checkpoint = source.save_checkpoint().expect("source checkpoint");
+        let foreign_zone = ZoneId(u16::MAX);
+        checkpoint.humidity_states.push((foreign_zone, 0.5));
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        let runtime = target.save_runtime_state();
+        let prepared = target
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .expect("the known zones validate and prepare");
+        target.commit_prepared_restore(prepared);
+
+        assert!(
+            !target
+                .humidity_solver
+                .humidity_ratios
+                .contains_key(&foreign_zone),
+            "a foreign humidity entry must not enter the live solver"
+        );
+    }
+
+    /// The prior-step electrical summary feeds the next step's actor-facing
+    /// environment, so a non-finite value is corrupted input rather than a
+    /// state the restore may publish.
+    #[test]
+    fn prepare_restore_rejects_non_finite_prior_electrical_summary_without_mutation() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        source.step().expect("source step");
+        let mut checkpoint = source.save_checkpoint().expect("source checkpoint");
+        checkpoint.prior_electrical_summary.net_grid_w = f64::NAN;
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        let before = target.save_checkpoint().expect("target checkpoint");
+        let runtime = target.save_runtime_state();
+        target
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .map(|_| ())
+            .expect_err("a non-finite prior summary refuses the restore");
+        assert_eq!(
+            target.save_checkpoint().expect("save after refusal"),
+            before,
+            "the refused restore leaves the target unchanged"
+        );
+    }
+
+    /// Duplicate humidity entries for a live zone are ambiguous corruption,
+    /// not a last-write-wins map: validation and staging must reject them
+    /// before the dwelling changes.
+    #[test]
+    fn prepare_restore_rejects_duplicate_live_humidity_zone_without_mutation() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        source.step().expect("source step");
+        let mut checkpoint = source.save_checkpoint().expect("source checkpoint");
+        let zone = checkpoint.humidity_states[0].0;
+        let duplicate = checkpoint.humidity_states[0].1 + 0.01;
+        checkpoint.humidity_states.push((zone, duplicate));
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        let before = target.save_checkpoint().expect("target checkpoint");
+        let runtime = target.save_runtime_state();
+        target
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .map(|_| ())
+            .expect_err("a duplicate live zone refuses the restore");
+        assert_eq!(
+            target.save_checkpoint().expect("save after refusal"),
+            before,
+            "the refused restore leaves the target unchanged"
+        );
+    }
+
+    /// A building-only segment restore also consumes the prior electrical
+    /// summary, so it applies the same finite checkpoint gate without
+    /// partially transferring the building state.
+    #[test]
+    fn building_restore_rejects_non_finite_prior_electrical_summary_without_mutation() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        source.step().expect("source step");
+        let mut checkpoint = source.save_checkpoint().expect("source checkpoint");
+        checkpoint.prior_electrical_summary.net_grid_w = f64::NAN;
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        let before = target.save_checkpoint().expect("target checkpoint");
+        target
+            .restore_building_state(&checkpoint)
+            .expect_err("a non-finite prior summary refuses the building restore");
+        assert_eq!(
+            target.save_checkpoint().expect("save after refusal"),
+            before,
+            "the refused building restore leaves the target unchanged"
+        );
+    }
+
+    /// A reseed that fails during Phase 1 is rolled back: the component blobs
+    /// and the RNG return to their pre-call state, so the dwelling is
+    /// unchanged and the run steps on.
+    #[test]
+    fn prepare_restore_with_a_failing_reseed_leaves_the_dwelling_unchanged() {
+        let base_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bestest/600.toml");
+        let mut target = Dwelling::from_toml_config_with_reports(&base_path, Some(Vec::new()))
+            .expect("build dwelling");
+        replace_equipment_for_test(
+            &mut target,
+            vec![Box::new(NonReseedingEquipment::new("StreamlessEq"))],
+        );
+        target.step().expect("step");
+        // The checkpoint is the target's own, so validation and the component
+        // load pass and the failure under test is the reseed.
+        let checkpoint = target.save_checkpoint().expect("checkpoint");
+        let state_before = target.save_checkpoint().expect("save");
+        let streams_before = target.seeded_streams();
+
+        let runtime = target.save_runtime_state();
+        target
+            .prepare_checkpoint_restore(&checkpoint, &runtime, Some(7))
+            .map(|_| ())
+            .expect_err("the non-reseeding equipment refuses the seeded restore");
+        assert_eq!(
+            target.save_checkpoint().expect("save"),
+            state_before,
+            "a failed reseed leaves the checkpointed state unchanged"
+        );
+        assert_eq!(
+            target.seeded_streams(),
+            streams_before,
+            "a failed reseed leaves every random stream as it was"
+        );
+        target.step().expect("the run steps on");
+    }
+
+    /// A prepared restore with a seed re-derives every stream from the new
+    /// seed: equal seeds restore to identical seeded streams, distinct seeds
+    /// to divergent ones.
+    #[test]
+    fn prepared_restore_with_a_seed_reseeds_deterministically() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        for _ in 0..2 {
+            source.step().expect("step");
+        }
+        let checkpoint = source.save_checkpoint().expect("checkpoint");
+
+        let restore_with_seed = |seed: u64| -> Dwelling {
+            let mut dwelling = cz4a_with_metrics_chunk(false, 900, 10_000);
+            dwelling.step().expect("step");
+            let runtime = dwelling.save_runtime_state();
+            let prepared = dwelling
+                .prepare_checkpoint_restore(&checkpoint, &runtime, Some(seed))
+                .expect("the seeded restore prepares");
+            dwelling.commit_prepared_restore(prepared);
+            dwelling
+        };
+
+        let a = restore_with_seed(7);
+        let b = restore_with_seed(7);
+        let c = restore_with_seed(8);
+        assert_eq!(
+            a.seeded_streams(),
+            b.seeded_streams(),
+            "equal seeds restore to identical seeded streams"
+        );
+        assert_ne!(
+            a.seeded_streams(),
+            c.seeded_streams(),
+            "distinct seeds restore to divergent seeded streams"
+        );
+    }
+
+    /// The two-phase restore adopts the source's runtime sidecar: the grid
+    /// overrides, stored price signal, queued controls and interest shift
+    /// registers captured from the source are the restored dwelling's, and
+    /// its between-steps public views (grid, price and electrical summary)
+    /// are the source's published ones, plus the `StateRestored` replay
+    /// blocker the restore records.
+    #[test]
+    fn two_phase_restore_adopts_the_source_runtime_sidecar() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        for _ in 0..2 {
+            source.step().expect("step");
+        }
+        let checkpoint = source.save_checkpoint().expect("checkpoint");
+        // External inputs the checkpoint schema does not carry: they must ride
+        // the runtime sidecar for the twin to match.
+        source.set_grid_voltage(0.95).expect("voltage override");
+        source.set_frequency(59.5).expect("frequency override");
+        source.set_price_signal(PriceSignal {
+            electricity_price: Some(0.21),
+            export_price: Some(0.04),
+            ghg_intensity: Some(0.35),
+        });
+        let runtime = source.save_runtime_state();
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        target.step().expect("step");
+        let prepared = target
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .expect("the restore prepares");
+        target.commit_prepared_restore(prepared);
+
+        let mut expected = runtime.clone();
+        if !expected
+            .replay_blockers
+            .contains(&hares_types::ReplayBlocker::StateRestored)
+        {
+            expected
+                .replay_blockers
+                .push(hares_types::ReplayBlocker::StateRestored);
+        }
+        assert_eq!(
+            target.save_runtime_state(),
+            expected,
+            "the restored dwelling carries the source's runtime sidecar"
+        );
+        assert_eq!(target.price_signal(), source.price_signal());
+        // The overrides changed after the checkpoint's last step. Until the
+        // next step, the source still publishes that step's grid; the new
+        // inputs must not leak into the restored between-step view early.
+        assert_eq!(
+            target.latest_env().grid,
+            source.latest_env().grid,
+            "the restored between-step grid is the source's last published grid"
+        );
+        assert_eq!(
+            target.latest_env().electrical,
+            source.latest_env().electrical,
+            "the restored between-step electrical summary is the source's last published"
+        );
+
+        source.step().expect("source applies the new overrides");
+        target
+            .step()
+            .expect("restored twin applies the new overrides");
+        assert_eq!(target.latest_env().grid, source.latest_env().grid);
+        assert_eq!(target.latest_env().grid.voltage_pu, 0.95);
+        assert_eq!(target.latest_env().grid.frequency_hz, 59.5);
+    }
+
+    /// A caller-driven warm-up replays the explicit price but resets the
+    /// interest shift register for production. The restored step-0 public
+    /// view must carry the price the source actually published, not infer it
+    /// from the reset register.
+    #[test]
+    fn restored_step_zero_after_warmup_preserves_the_published_price() {
+        let price = PriceSignal {
+            electricity_price: Some(0.2),
+            export_price: Some(0.05),
+            ghg_intensity: Some(0.4),
+        };
+        let mut source = bestest_dwelling();
+        source.set_price_signal(price.clone());
+        source
+            .run_warmup_converged(&hares_input::WarmupConfig {
+                min_days: 1,
+                max_days: 1,
+                ..hares_input::WarmupConfig::default()
+            })
+            .expect("one warm-up day runs");
+        assert_eq!(source.clock.current_step(), 0);
+        assert_eq!(source.prev_price_signal, PriceSignal::default());
+        assert_eq!(source.latest_env().price_signal, price);
+
+        let checkpoint = source.save_checkpoint().expect("source checkpoint");
+        let runtime = source.save_runtime_state();
+        let mut restored = bestest_dwelling();
+        let prepared = restored
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .expect("prepare step-0 restore");
+        restored.commit_prepared_restore(prepared);
+
+        assert_eq!(
+            restored.latest_env().price_signal,
+            source.latest_env().price_signal,
+            "the restored public view carries the price published by warm-up"
+        );
+    }
+
+    /// The single-dwelling `load_checkpoint` keeps its established
+    /// between-steps price view: the environment update leaves the price
+    /// cleared, and the restoring dwelling's own stored signal (not the
+    /// checkpointed run's published price) governs the next step. The
+    /// two-phase fleet restore is the path that adopts a source's published
+    /// price.
+    #[test]
+    fn load_checkpoint_keeps_the_cleared_between_steps_price_view() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        source.set_price_signal(PriceSignal {
+            electricity_price: Some(0.2),
+            export_price: Some(0.05),
+            ghg_intensity: Some(0.4),
+        });
+        source.step().expect("step");
+        assert_eq!(
+            source.latest_env().price_signal.electricity_price,
+            Some(0.2),
+            "the source published its explicit price"
+        );
+        let checkpoint = source.save_checkpoint().expect("checkpoint");
+
+        let mut restored = cz4a_with_metrics_chunk(false, 900, 10_000);
+        restored.set_price_signal(PriceSignal {
+            electricity_price: Some(0.99),
+            export_price: None,
+            ghg_intensity: None,
+        });
+        restored.load_checkpoint(checkpoint).expect("restore");
+        assert_eq!(
+            restored.latest_env().price_signal,
+            PriceSignal::default(),
+            "the single-dwelling restore leaves the between-steps price cleared"
+        );
+        assert_eq!(
+            *restored.price_signal(),
+            PriceSignal {
+                electricity_price: Some(0.99),
+                export_price: None,
+                ghg_intensity: None,
+            },
+            "the restoring dwelling's own stored signal is unchanged, not the source's"
+        );
+    }
+
+    /// A restored twin replays the source's queued control and sparse actor
+    /// history, not the target's branch: the next step matches the source,
+    /// including no spurious price-change decision when the price is unchanged.
+    #[test]
+    fn restored_runtime_sidecar_replays_pending_control_and_interest_history() {
+        let build = || {
+            let mut dwelling = bestest_dwelling();
+            let mut equipment = TestEquipment::new("Load", ControlCapabilities::POWER_SETPOINT);
+            equipment
+                .init(&EquipmentConfig::default(), &dwelling.latest_env)
+                .expect("init Load");
+            replace_equipment_for_test(&mut dwelling, vec![Box::new(equipment)]);
+            dwelling
+                .add_actor(Box::new(
+                    WarmupCountingActor::new("Price watcher")
+                        .with_interest(ActorInterest::PriceSignalChange),
+                ))
+                .expect("add price-interest actor");
+            dwelling
+        };
+        let power_setpoint = |watts| ControlSignal::PowerSetpoint {
+            active_power_w: watts,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        };
+
+        let mut continuous = build();
+        continuous.set_grid_voltage(0.95).expect("source voltage");
+        continuous.set_price_signal(PriceSignal {
+            electricity_price: Some(0.2),
+            export_price: Some(0.05),
+            ghg_intensity: Some(0.4),
+        });
+        continuous.run_timestep(false).expect("source step 1");
+        continuous.run_timestep(false).expect("source step 2");
+        let checkpoint = continuous.save_checkpoint().expect("source checkpoint");
+        continuous.apply_control("Load", power_setpoint(3_000.0));
+        let runtime = continuous.save_runtime_state();
+
+        let mut restored = build();
+        restored.run_timestep(false).expect("target step 1");
+        restored.run_timestep(false).expect("target step 2");
+        restored.apply_control("Load", power_setpoint(9_000.0));
+        assert_ne!(restored.save_runtime_state(), runtime);
+        let prepared = restored
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .expect("prepare twin restore");
+        restored.commit_prepared_restore(prepared);
+        assert_eq!(
+            restored.latest_env().price_signal,
+            continuous.latest_env().price_signal,
+            "the restored between-step view carries the source's last published price"
+        );
+
+        let expected = continuous.run_timestep(false).expect("continuous step");
+        let actual = restored.run_timestep(false).expect("restored step");
+        assert_eq!(actual, expected);
+        assert_eq!(
+            restored.save_checkpoint().expect("restored checkpoint"),
+            continuous.save_checkpoint().expect("continuous checkpoint"),
+            "the source's pending control and interest history drive the same next step"
+        );
+        assert_eq!(
+            restored.latest_env().price_signal,
+            PriceSignal {
+                electricity_price: Some(0.2),
+                export_price: Some(0.05),
+                ghg_intensity: Some(0.4),
+            }
+        );
+    }
+
+    /// Rolling back a successfully reseeded prepare restores the pre-call
+    /// component states and every random-stream cursor, not just the streams
+    /// left behind by a reseed that failed part way through.
+    #[test]
+    fn rollback_after_successful_reseed_restores_all_random_streams() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        source.run_timestep(false).expect("source step 1");
+        source.run_timestep(false).expect("source step 2");
+        let checkpoint = source.save_checkpoint().expect("source checkpoint");
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        target.run_timestep(false).expect("target step");
+        let state_before = target.save_checkpoint().expect("target checkpoint");
+        let runtime_before = target.save_runtime_state();
+        let streams_before = target.seeded_streams();
+        assert!(
+            streams_before.len() > 1,
+            "the fixture must exercise component streams as well as the dwelling RNG"
+        );
+
+        let prepared = target
+            .prepare_checkpoint_restore(&checkpoint, &runtime_before, Some(7))
+            .expect("seeded restore prepares");
+        assert_ne!(target.seeded_streams(), streams_before);
+        target
+            .rollback_prepared_restore(prepared)
+            .expect("seeded rollback succeeds");
+
+        assert_eq!(target.seeded_streams(), streams_before);
+        assert_eq!(
+            target.save_checkpoint().expect("rolled-back checkpoint"),
+            state_before
+        );
+        assert_eq!(target.save_runtime_state(), runtime_before);
+        target.run_timestep(false).expect("rolled-back run steps");
+    }
+
+    /// The prepared restore and the runtime sidecar are `Send`: the fleet
+    /// runs Phase 1 and Phase 2 in parallel on its step pool, so a prepared
+    /// restore must move between worker threads.
+    #[test]
+    fn prepared_restore_and_runtime_state_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<PreparedDwellingRestore>();
+        assert_send::<FleetDwellingRuntimeState>();
+    }
+
     /// A metrics section restores only into a run that requested metrics,
     /// and a run that requested them refuses a checkpoint without one:
     /// either mismatch is a typed error naming the section.
@@ -19377,6 +20061,79 @@ latent_gain_fraction = 0.08
         for (i, bill) in resumed_bills.iter().enumerate() {
             assert_billing_bitwise_equal(bill, &continuous_bills[i]);
         }
+    }
+
+    /// The opaque tariff section must fit the restoring run's own clock
+    /// before the evaluator allocates its price horizon or any state loads.
+    #[test]
+    fn checkpoint_restore_rejects_a_tariff_horizon_mismatch_without_mutation() {
+        type Mutator = fn(&mut hares_tariff::TariffSnapshot);
+        let cases: [(&str, Mutator); 4] = [
+            ("interval_seconds", |snapshot| {
+                snapshot.interval_seconds += 1;
+            }),
+            ("total_steps", |snapshot| {
+                snapshot.total_steps += 1;
+            }),
+            ("step_index", |snapshot| {
+                snapshot.step_index += 1;
+            }),
+            ("simulation_start", |snapshot| {
+                snapshot.simulation_start.wall_clock = "2000-01-01T00:00:00".to_string();
+            }),
+        ];
+        for (field, mutate) in cases {
+            let mut source = bestest_dwelling();
+            source
+                .set_tariff(flat_tariff(), chrono_tz::Tz::UTC)
+                .expect("attach the tariff");
+            source.step().expect("source step");
+            let mut checkpoint = source.save_checkpoint().expect("source checkpoint");
+            let mut tariff = hares_tariff::TariffSnapshot::from_blob(
+                checkpoint.tariff_state.as_deref().expect("tariff state"),
+            )
+            .expect("decode the tariff state");
+            mutate(&mut tariff);
+            checkpoint.tariff_state = Some(tariff.to_blob().expect("encode the tariff state"));
+
+            let mut target = bestest_dwelling();
+            let before = target.save_checkpoint().expect("target checkpoint");
+            let err = target
+                .load_checkpoint(checkpoint)
+                .expect_err("a foreign tariff horizon refuses the restore");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+            assert_eq!(
+                target.save_checkpoint().expect("save after refusal"),
+                before,
+                "the refused restore leaves the target unchanged"
+            );
+        }
+    }
+
+    /// The final step leaves the tariff cursor on the last price while the
+    /// dwelling clock reaches total_steps; that valid finished checkpoint
+    /// must not be mistaken for a cursor mismatch.
+    #[test]
+    fn checkpoint_restore_accepts_the_finished_tariff_cursor() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        source
+            .set_tariff(flat_tariff(), chrono_tz::Tz::UTC)
+            .expect("attach the tariff");
+        while source.clock.current_step() < source.clock.total_steps() {
+            source.step().expect("source step");
+        }
+        let checkpoint = source.save_checkpoint().expect("source checkpoint");
+        let tariff = hares_tariff::TariffSnapshot::from_blob(
+            checkpoint.tariff_state.as_deref().expect("tariff state"),
+        )
+        .expect("decode the tariff state");
+        assert_eq!(tariff.step_index + 1, tariff.total_steps);
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        target
+            .load_checkpoint(checkpoint)
+            .expect("the finished checkpoint restores");
+        assert_eq!(target.clock.current_step(), source.clock.current_step());
     }
 
     /// A dwelling checkpointed mid-run over a demand/ratchet tariff

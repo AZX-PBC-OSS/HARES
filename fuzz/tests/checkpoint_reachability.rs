@@ -1,15 +1,16 @@
-//! Deterministic proof that the `checkpoint_decode` target reaches both inner
+//! Deterministic proof that the `checkpoint_decode` target reaches the inner
 //! decoders behind their integrity frames, and that corrupt or truncated
 //! frames fail with a typed `Err` rather than a panic.
 //!
 //! A raw mutated byte stream is rejected by the SHA-256/CRC32 gate before any
 //! deserializer runs; these tests drive the *valid-frame* path (checksum
-//! recomputed over the mutated payload) so the inner JSON and postcard
-//! decoders are the code that rejects the input.
+//! recomputed over the mutated payload) so the inner JSON, postcard, and fleet
+//! snapshot payload decoders are the code that rejects the input.
 
 use arbitrary::Arbitrary;
 use hares_fuzz::checkpoint::{
-    CheckpointFrame, CheckpointProbe, PROBE_VERSION, crc_frame, versioned_crc_frame,
+    CheckpointFrame, CheckpointProbe, PROBE_VERSION, crc_frame, fleet_snapshot_frame,
+    versioned_crc_frame,
 };
 use hares_types::{EquipmentId, HaresError};
 
@@ -156,11 +157,78 @@ fn raw_json_bytes_never_panic_the_gated_decoder() {
     }
 }
 
+/// The framed fleet input passes every wire gate and reaches the inner
+/// postcard decoder: the rejection names the payload decode rather than the
+/// magic, checksum, version or directory gate, so the fuzz arm exercises the
+/// decoder's accept path instead of stopping at the checksum.
+#[test]
+fn framed_fleet_snapshot_reaches_the_postcard_decoder() {
+    let err = hares_fuzz::checkpoint::decode(
+        CheckpointFrame::FramedFleetSnapshot,
+        b"not a fleet payload",
+    )
+    .expect("the fleet arm returns its decoder outcome")
+    .expect_err("arbitrary payload bytes cannot decode into a fleet snapshot");
+    let hares_fleet::FleetError::MalformedSnapshot { message } = err else {
+        panic!("expected a malformed-frame error, got: {err:?}");
+    };
+    assert!(
+        message.contains("payload decode failed"),
+        "the framed input must reach the payload decoder, got: {message}"
+    );
+}
+
+/// A stale checksum or a flipped magic is rejected before any payload decode,
+/// so the frame builder cannot silently produce an input the decoder accepts
+/// for the wrong reason.
+#[test]
+fn fleet_snapshot_frames_are_rejected_on_bad_crc_and_magic() {
+    let framed = fleet_snapshot_frame(b"payload");
+
+    let mut bad_crc = framed.clone();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0xFF;
+    assert!(matches!(
+        hares_fleet::FleetSnapshot::from_bytes(&bad_crc),
+        Err(hares_fleet::FleetError::MalformedSnapshot { .. })
+    ));
+
+    let mut bad_magic = framed.clone();
+    bad_magic[0] ^= 0xFF;
+    assert!(matches!(
+        hares_fleet::FleetSnapshot::from_bytes(&bad_magic),
+        Err(hares_fleet::FleetError::MalformedSnapshot { .. })
+    ));
+}
+
+/// Raw and truncated bytes never panic the fleet frame decoder.
+#[test]
+fn raw_fleet_snapshot_bytes_never_panic() {
+    for (payload, gate) in [
+        (&b""[..], "shorter than"),
+        (b"short", "shorter than"),
+        (b"HARESFS\0", "shorter than"),
+        (&[0xFF; 64], "frame magic"),
+        (&[0u8; 56], "frame magic"),
+    ] {
+        let err = hares_fuzz::checkpoint::decode(CheckpointFrame::RawFleetSnapshot, payload)
+            .expect("the fleet arm returns its decoder outcome")
+            .expect_err("arbitrary bytes cannot decode into a fleet snapshot");
+        let hares_fleet::FleetError::MalformedSnapshot { message } = err else {
+            panic!("expected a malformed-frame error, got: {err:?}");
+        };
+        assert!(
+            message.contains(gate),
+            "the raw arm must reject at its own wire gate, got: {message}"
+        );
+    }
+}
+
 /// The committed `checkpoint_decode` seeds must reach their intended inner
 /// decoder rather than being rejected at a checksum gate or selecting the
 /// wrong variant. Each seed carries the 4-byte little-endian selector the
 /// locked `arbitrary` derive consumes, so the fuzzer starts from a payload
-/// that actually exercises the JSON, SHA-256, and postcard paths.
+/// that actually exercises the JSON, SHA-256, postcard and fleet-frame paths.
 #[test]
 fn committed_seeds_select_their_variant_and_reach_the_inner_decoder() {
     // A raw SHA-256 frame: the selector names `RawSha256`, so the payload
@@ -199,4 +267,23 @@ fn committed_seeds_select_their_variant_and_reach_the_inner_decoder() {
     assert_eq!(decoded.id, 5);
     assert!(decoded.values.is_empty());
     assert!(decoded.label.is_empty());
+
+    // A framed fleet snapshot: the selector names `FramedFleetSnapshot`, so
+    // the decoder wraps the payload in a valid `HARESFS\0` envelope whose
+    // wire gates all pass and the inner postcard decoder rejects the payload.
+    let (frame, payload) = split_seed(include_bytes!("../corpus/checkpoint_decode/fleet_snapshot"));
+    assert!(
+        matches!(frame, CheckpointFrame::FramedFleetSnapshot),
+        "got {frame:?}"
+    );
+    let err = hares_fuzz::checkpoint::decode(frame, payload)
+        .expect("the fleet arm returns its decoder outcome")
+        .expect_err("the fleet seed's arbitrary payload cannot decode");
+    let hares_fleet::FleetError::MalformedSnapshot { message } = err else {
+        panic!("expected a malformed-frame error, got: {err:?}");
+    };
+    assert!(
+        message.contains("payload decode failed"),
+        "the fleet seed must reach the payload decoder, got: {message}"
+    );
 }

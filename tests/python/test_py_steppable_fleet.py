@@ -2,41 +2,97 @@
 
 from __future__ import annotations
 
+import struct
+import sys
 import threading
 from pathlib import Path
 
 import pytest
 
-from hares import DwellingConfig, SimulationConfig, SteppableFleet
+from hares import ControlSignal, DwellingConfig, ParsedHpxml, SimulationConfig, SteppableFleet
 from hares._hares import HaresSimulationError
 from hares._hares_types import FleetStepEntry
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "data" / "examples"
+BASE_HPXML = ROOT / "tests" / "fixtures" / "hpxml" / "ochre_samples" / "base.xml"
+
+# A probability-driven event load, injected into the base home's appliance
+# section so a restored dwelling's reseeded stream reaches observable
+# physics. The extension fields are the event load's own contract.
+_MICROWAVE_EVENT = (
+    "<Microwave><SystemIdentifier id='Microwave1'/><extension>"
+    "<active_power_w>1000.0</active_power_w>"
+    "<active_duration_s>1800</active_duration_s>"
+    "<cooldown_duration_s>900</cooldown_duration_s>"
+    "<event_window_source>constant</event_window_source>"
+    "<event_probability_source>constant</event_probability_source>"
+    "<event_probability_constant>0.3</event_probability_constant>"
+    "<sensible_gain_fraction>0.0</sensible_gain_fraction>"
+    "<latent_gain_fraction>0.0</latent_gain_fraction>"
+    "</extension></Microwave>"
+)
 
 
 def _build_valid_config(bldg_id: int = 1) -> DwellingConfig:
-    sim_config = SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60)
+    return _home_config(str(EXAMPLES / "BEopt_example.xml"), bldg_id)
+
+
+def _build_thermostat_config(bldg_id: int = 1) -> DwellingConfig:
+    """A home whose gas furnace responds to a thermostat control, so a
+    queued control reaches observable physics."""
+    return _home_config(str(BASE_HPXML), bldg_id)
+
+
+def _build_stochastic_event_config(bldg_id: int = 1) -> DwellingConfig:
+    """A home with a probability-driven event load, so a restored
+    dwelling's reseeded stream reaches its next steps."""
+    text = BASE_HPXML.read_text()
+    injected = text.replace("</Appliances>", _MICROWAVE_EVENT + "</Appliances>")
+    assert injected != text, "the fixture declares an Appliances section"
+    return _home_config(ParsedHpxml.from_text(injected), bldg_id)
+
+
+def _build_missing_config(bldg_id: int = 2) -> DwellingConfig:
+    """A config whose HPXML path does not exist, so the home fails to
+    build and the fleet reports it in ``build_errors``."""
+    return _home_config(str(EXAMPLES / "missing_building.xml"), bldg_id)
+
+
+def _home_config(hpxml: str | ParsedHpxml, bldg_id: int) -> DwellingConfig:
     return DwellingConfig(
-        hpxml=str(EXAMPLES / "BEopt_example.xml"),
+        hpxml=hpxml,
         schedule=str(EXAMPLES / "BEopt_example_schedule.csv"),
         weather=str(EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
-        config=sim_config,
+        config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60),
         bldg_id=bldg_id,
     )
 
 
-def test_steppable_fleet_exposes_build_errors() -> None:
-    valid = _build_valid_config(bldg_id=1)
-    invalid = DwellingConfig(
-        hpxml=str(EXAMPLES / "missing_building.xml"),
-        schedule=str(EXAMPLES / "BEopt_example_schedule.csv"),
-        weather=str(EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
-        config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60),
-        bldg_id=2,
+def _entry_key(entry: FleetStepEntry) -> tuple:
+    """One step entry in a bitwise-comparable form: every float as its
+    IEEE-754 bytes, so signed zero and every ULP are distinguished, not
+    just ``==``-equal."""
+    result = entry.get("result")
+    assert result is not None, "every step of these fixtures succeeds"
+    floats = tuple(
+        sorted(
+            (key, struct.pack("<d", value))
+            for key, value in result.items()
+            if isinstance(value, float)
+        )
     )
+    return (entry["bldg_id"], result["timestamp"], floats)
 
-    fleet = SteppableFleet.from_configs([valid, invalid], n_threads=0)
+
+def _step_keys(fleet: SteppableFleet) -> list[tuple]:
+    return [_entry_key(entry) for entry in fleet.step()]
+
+
+def test_steppable_fleet_exposes_build_errors() -> None:
+    fleet = SteppableFleet.from_configs(
+        [_build_valid_config(bldg_id=1), _build_missing_config(bldg_id=2)], n_threads=0
+    )
 
     assert len(fleet) == 1
     assert len(fleet.build_errors) == 1
@@ -164,3 +220,292 @@ def test_concurrent_steps_return_one_steps_own_results() -> None:
         assert result["reactive_power_var"] == reactive_power_var
         seen.add(key)
     assert len(seen) == len(truth), "a step came back twice across the threads"
+
+
+def test_full_snapshot_restore_reproduces_the_captured_trajectory_bitwise() -> None:
+    """A full capture rewinds the fleet clock and resumes the captured
+    trajectory bitwise, including a control queued before the capture."""
+    fleet = SteppableFleet.from_configs(
+        [_build_thermostat_config(1), _build_thermostat_config(2)], n_threads=0
+    )
+    fleet.set_grid_voltage_all(0.95)
+    fleet.set_frequency_all(59.8)
+    fleet.set_price_signal_all(0.42)
+    for _ in range(2):
+        fleet.step()
+    fleet.apply_control(0, "Gas Furnace", ControlSignal.thermal_setpoint(heat_c=25.0))
+
+    state = fleet.snapshot_state()
+    assert isinstance(state, bytes)
+    forward = [_step_keys(fleet) for _ in range(3)]
+
+    fleet.restore_state(state)
+    assert fleet.current_step() == 2, "a full restore rewinds the fleet clock"
+    replayed = [_step_keys(fleet) for _ in range(3)]
+    assert replayed == forward, "the restored trajectory is bitwise the captured one"
+
+
+def test_subset_snapshot_restore_leaves_unselected_dwellings_untouched() -> None:
+    """A same-step subset restore resets only the selected dwelling: a
+    control queued on the unselected dwelling after the capture survives,
+    and the selected dwelling's is wiped."""
+    fleet = SteppableFleet.from_configs(
+        [_build_thermostat_config(1), _build_thermostat_config(2)], n_threads=0
+    )
+    for _ in range(3):
+        fleet.step()
+    subset = fleet.snapshot_state([1])
+
+    control = ControlSignal.thermal_setpoint(heat_c=25.0)
+    fleet.apply_control(0, "Gas Furnace", control)
+    fleet.apply_control(1, "Gas Furnace", control)
+    fleet.restore_state(subset)
+    assert fleet.current_step() == 3, "a subset restore keeps the fleet step"
+
+    # The reference queued the control on the unselected home only. The
+    # dirty reference keeps it on both, so the comparison has teeth.
+    def stepped_then_control(both: bool) -> list[tuple]:
+        reference = SteppableFleet.from_configs(
+            [_build_thermostat_config(1), _build_thermostat_config(2)], n_threads=0
+        )
+        for _ in range(3):
+            reference.step()
+        reference.apply_control(0, "Gas Furnace", control)
+        if both:
+            reference.apply_control(1, "Gas Furnace", control)
+        return _step_keys(reference)
+
+    clean = stepped_then_control(both=False)
+    dirty = stepped_then_control(both=True)
+    assert dirty != clean, "the queued control changes the selected home's step"
+    assert _step_keys(fleet) == clean, (
+        "the subset restore wiped the selected home's control and left the "
+        "unselected home's queued control in place"
+    )
+
+
+def test_snapshot_indices_accept_sequence_forms_and_unsorted_order() -> None:
+    """The selection accepts list, tuple and range sequences, sorted or
+    not, and canonicalizes them into ascending order."""
+    fleet = SteppableFleet.from_configs(
+        [_build_valid_config(1), _build_valid_config(2), _build_valid_config(3)],
+        n_threads=0,
+    )
+    for _ in range(2):
+        fleet.step()
+    for indices in ([0, 2], (2, 0), (0, 2), [2, 0, 1], range(2, -1, -1)):
+        state = fleet.snapshot_state(indices)
+        assert isinstance(state, bytes)
+        fleet.restore_state(state)
+
+    full = fleet.snapshot_state()
+    forward = [_step_keys(fleet) for _ in range(2)]
+    fleet.restore_state(full)
+    assert [_step_keys(fleet) for _ in range(2)] == forward
+
+
+def test_build_errors_survive_snapshot_and_restore() -> None:
+    fleet = SteppableFleet.from_configs(
+        [_build_valid_config(bldg_id=1), _build_missing_config(bldg_id=2)], n_threads=0
+    )
+    before = list(fleet.build_errors)
+    assert len(before) == 1
+
+    fleet.step()
+    state = fleet.snapshot_state()
+    fleet.restore_state(state)
+    assert list(fleet.build_errors) == before, "the build errors are untouched"
+
+
+def test_counterfactual_branching_matches_the_continuous_reference_bitwise() -> None:
+    """A divergent branch that is restored reproduces the continuous
+    reference bitwise, including the grid, frequency and price overrides
+    and a control queued before the capture."""
+
+    def build() -> SteppableFleet:
+        return SteppableFleet.from_configs(
+            [_build_thermostat_config(1), _build_thermostat_config(2)], n_threads=0
+        )
+
+    reference = build()
+    twin = build()
+    for fleet in (reference, twin):
+        fleet.set_grid_voltage_all(0.95)
+        fleet.set_frequency_all(59.8)
+        fleet.set_price_signal_all(0.42)
+        for _ in range(2):
+            fleet.step()
+        # Queued before the capture: the control must ride the snapshot.
+        fleet.apply_control(0, "Gas Furnace", ControlSignal.thermal_setpoint(heat_c=15.0))
+
+    state = twin.snapshot_state()
+
+    # Divergent Branch A: a different setpoint and grid overrides.
+    twin.apply_control(0, "Gas Furnace", ControlSignal.thermal_setpoint(heat_c=25.0))
+    twin.set_grid_voltage_all(1.05)
+    twin.set_frequency_all(61.0)
+    twin.set_price_signal_all(0.9)
+    divergent = [_step_keys(twin) for _ in range(3)]
+    assert twin.telemetry(0).grid_frequency_hz == pytest.approx(61.0)
+
+    # Branch B: restore and step in lockstep with the continuous reference.
+    twin.restore_state(state)
+    assert twin.current_step() == 2
+    assert twin.telemetry(0).grid_frequency_hz == pytest.approx(59.8), (
+        "the restore puts the captured frequency override back"
+    )
+    restored = [_step_keys(twin) for _ in range(3)]
+    continuous = [_step_keys(reference) for _ in range(3)]
+
+    assert divergent != restored, "the divergent branch left the captured trajectory"
+    assert restored == continuous, "the restored branch matches the continuous reference"
+
+
+def test_restore_seed_reproduces_equal_seeds_and_diverges_distinct_seeds() -> None:
+    """The restore seed re-derives the restored dwellings' random streams:
+    equal seeds resume identical trajectories, distinct seeds diverge."""
+    fleet = SteppableFleet.from_configs(
+        [_build_stochastic_event_config(1), _build_stochastic_event_config(2)], n_threads=0
+    )
+    for _ in range(2):
+        fleet.step()
+    state = fleet.snapshot_state()
+
+    fleet.restore_state(state, seed=7)
+    seven_a = [_step_keys(fleet) for _ in range(5)]
+    fleet.restore_state(state, seed=7)
+    assert [_step_keys(fleet) for _ in range(5)] == seven_a, "equal seeds resume alike"
+
+    fleet.restore_state(state, seed=8)
+    assert [_step_keys(fleet) for _ in range(5)] != seven_a, "distinct seeds diverge"
+
+
+@pytest.mark.parametrize(
+    "index",
+    [sys.maxsize + 1, -sys.maxsize - 2],
+    ids=["above-native-range", "below-native-range"],
+)
+def test_snapshot_index_outside_native_integer_range_raises_index_error(index: int) -> None:
+    fleet = SteppableFleet.from_configs([_build_valid_config(1)], n_threads=0)
+
+    with pytest.raises(IndexError):
+        fleet.snapshot_state([index])
+
+
+@pytest.mark.parametrize(
+    "index",
+    [-1, sys.maxsize + 1],
+    ids=["negative", "above-native-range"],
+)
+def test_indexed_mutations_reject_invalid_indices_with_index_error(index: int) -> None:
+    fleet = SteppableFleet.from_configs([_build_thermostat_config(1)], n_threads=0)
+    with pytest.raises(IndexError):
+        fleet.set_grid_voltage(index, 1.0)
+    with pytest.raises(IndexError):
+        fleet.set_frequency(index, 60.0)
+    with pytest.raises(IndexError):
+        fleet.apply_control(index, "Gas Furnace", ControlSignal.thermal_setpoint(heat_c=21.0))
+
+
+def test_snapshot_restore_exception_mapping() -> None:
+    fleet = SteppableFleet.from_configs(
+        [_build_valid_config(1), _build_valid_config(2)], n_threads=0
+    )
+    fleet.step()
+
+    with pytest.raises(IndexError):
+        fleet.snapshot_state([-1])
+    with pytest.raises(IndexError):
+        fleet.snapshot_state([len(fleet)])
+    with pytest.raises(ValueError):
+        fleet.snapshot_state([])
+    with pytest.raises(ValueError):
+        fleet.snapshot_state([0, 0])
+
+    with pytest.raises(ValueError):
+        fleet.restore_state(b"")
+    corrupted = bytearray(fleet.snapshot_state())
+    corrupted[-1] ^= 0xFF
+    with pytest.raises(ValueError):
+        fleet.restore_state(bytes(corrupted))
+    with pytest.raises(ValueError):
+        fleet.restore_state(fleet.snapshot_state()[:-1])
+
+    foreign = SteppableFleet.from_configs(
+        [_build_valid_config(1), _build_valid_config(2), _build_valid_config(3)],
+        n_threads=0,
+    )
+    foreign.step()
+    with pytest.raises(ValueError):
+        fleet.restore_state(foreign.snapshot_state())
+
+    # A valid frame still restores after every refused one.
+    state = fleet.snapshot_state()
+    fleet.step()
+    fleet.restore_state(state)
+    assert fleet.current_step() == 1
+
+
+def test_incompatible_dwelling_restore_rolls_back_without_changing_the_trajectory() -> None:
+    """A frame with matching fleet metadata but different dwelling equipment
+    fails during prepare, rolls every home back, and leaves the target's own
+    trajectory intact."""
+    target = SteppableFleet.from_configs(
+        [_build_thermostat_config(1), _build_thermostat_config(2)], n_threads=0
+    )
+    reference = SteppableFleet.from_configs(
+        [_build_thermostat_config(1), _build_thermostat_config(2)], n_threads=0
+    )
+    source = SteppableFleet.from_configs(
+        [_build_valid_config(1), _build_valid_config(2)], n_threads=0
+    )
+    for fleet in (target, reference, source):
+        for _ in range(2):
+            fleet.step()
+
+    with pytest.raises(ValueError, match="restoring dwelling"):
+        target.restore_state(source.snapshot_state())
+
+    assert target.current_step() == 2
+    assert [_step_keys(target) for _ in range(3)] == [
+        _step_keys(reference) for _ in range(3)
+    ]
+
+
+def test_concurrent_step_snapshot_restore_do_not_corrupt() -> None:
+    """Three threads stepping, snapshotting and restoring one fleet do not
+    deadlock, panic or corrupt it, and the fleet still round-trips."""
+    fleet = SteppableFleet.from_configs(
+        [_build_valid_config(1), _build_valid_config(2)], n_threads=0
+    )
+    state = fleet.snapshot_state()
+    failures: list[BaseException] = []
+
+    def churn() -> None:
+        # A thread worker records any failure for the main thread's
+        # assertion, so a non-HaresSimulationError is not lost.
+        try:
+            for _ in range(12):
+                fleet.snapshot_state()
+                fleet.step()
+                fleet.restore_state(state)
+        except BaseException as exc:  # noqa: BLE001
+            failures.append(exc)
+
+    threads = [
+        threading.Thread(target=churn, name=f"fleet-churn-{n}", daemon=True)
+        for n in range(3)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads), "no thread deadlocked"
+    assert failures == [], "no thread saw an unexpected error"
+
+    assert len(fleet) == 2
+    assert fleet.current_step() <= fleet.total_steps()
+    fleet.restore_state(state)
+    forward = [_step_keys(fleet) for _ in range(2)]
+    fleet.restore_state(state)
+    assert [_step_keys(fleet) for _ in range(2)] == forward

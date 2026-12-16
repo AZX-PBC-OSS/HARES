@@ -23,8 +23,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::checksum;
+use crate::telemetry::ObservationWarnOnce;
+use hares_control::DispatchRequest;
 use hares_envelope::ThermalSnapshot;
-use hares_types::{ElectricalSummary, HaresError, SubBusGridState, ZoneId};
+use hares_types::{
+    BusId, ElectricalSummary, EquipmentId, GridState, HaresError, OperatingMode, PriceSignal,
+    ReplayBlocker, SubBusGridState, ZoneId,
+};
 use serde::{Deserialize, Serialize};
 
 /// Bump whenever checkpoint schema or state encoding changes. The test
@@ -465,19 +470,230 @@ pub struct ElectricalIslandCheckpoint {
     pub island_excess_w: f64,
 }
 
+/// The snapshot-time runtime sidecar state of one dwelling, outside
+/// [`DwellingCheckpoint`]: the fields a restore must bring back for a
+/// restored home to step exactly as the saved run would, which the pinned
+/// checkpoint schema deliberately does not carry.
+///
+/// These are external inputs the driving scenario applies (the grid
+/// overrides and the price signal), the between-steps public views the
+/// source last published (the grid, price and electrical summary), the
+/// control and interest-filter shift registers, the warn-once latches, and
+/// the replay blockers recorded so far. Capturing them here keeps the
+/// checkpoint schema and its fingerprint untouched while making a
+/// counterfactual twin bitwise equal to its source between steps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FleetDwellingRuntimeState {
+    /// The stored grid-voltage override (`set_grid_voltage`), or `None`
+    /// for the declared service voltage.
+    pub grid_voltage_override_pu: Option<f64>,
+    /// The stored grid-frequency override (`set_frequency`), or `None`
+    /// for the declared service frequency.
+    pub grid_frequency_override_hz: Option<f64>,
+    /// The stored price signal (`set_price_signal` / `update_price_signal`).
+    pub price_signal: PriceSignal,
+    /// Whether an explicit price application is pending for the next step
+    /// (the applied-price marker the price pipeline consumes).
+    pub price_signal_applied: bool,
+    /// The grid view the source published at the snapshot boundary
+    /// (`latest_env().grid`): the between-steps view a restore installs,
+    /// distinct from the overrides above, which govern the next step.
+    pub published_grid: GridState,
+    /// The price view the source published at the snapshot boundary
+    /// (`latest_env().price_signal`), distinct from the stored `price_signal`
+    /// above and from the `prev_price_signal` interest shift register.
+    pub published_price_signal: PriceSignal,
+    /// The electrical summary the source published at the snapshot boundary
+    /// (`latest_env().electrical`), which is the written run's prior-step
+    /// solve rather than the checkpoint's `prior_electrical_summary` (that
+    /// field is the summary one step ahead).
+    pub published_electrical: ElectricalSummary,
+    /// The queued control dispatches, in dispatch order: tier queues
+    /// ascending, FIFO within each tier.
+    pub pending_dispatch: Vec<DispatchRequest>,
+    /// The step N-1 zone temperatures, ascending by zone id.
+    pub prev_zone_temps: Vec<(ZoneId, f64)>,
+    /// The step N-2 zone temperatures, ascending by zone id.
+    pub prior_zone_temps: Vec<(ZoneId, f64)>,
+    /// The previous step's price signal (the interest shift register).
+    pub prev_price_signal: PriceSignal,
+    /// The previous step's equipment operating modes, ascending by id.
+    pub prev_equipment_modes: Vec<(EquipmentId, Option<OperatingMode>)>,
+    /// The discarded-state-energy warn-once latch.
+    pub warned_discarded_state: bool,
+    /// The islanded unserved-load warn-once latch.
+    pub island_unserved_warned: bool,
+    /// The backed sub-buses already warned about for having no loads.
+    pub warned_empty_backed_buses: Vec<BusId>,
+    /// The observation-dispatch warn-once gates.
+    pub observation_warn_once: ObservationWarnOnce,
+    /// Why the run cannot be exported for exact replay, each category once
+    /// in the order first seen.
+    pub replay_blockers: Vec<ReplayBlocker>,
+}
+
+impl FleetDwellingRuntimeState {
+    /// Validates the grid overrides against their exact setter bounds, the
+    /// stored and published price signals and published electrical summary
+    /// for finite values, and the published grid for finite values with
+    /// energization fractions in `[0, 1]`. Interest history must be finite,
+    /// strictly ascending and unique so keyed shift registers restore without
+    /// last-write-wins ambiguity. A decoded or hand-edited runtime state
+    /// therefore cannot stage an out-of-band override or malformed view.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Dwelling`] naming the rejected field and its constraint.
+    pub fn validate(&self) -> Result<(), HaresError> {
+        if let Some(voltage_pu) = self.grid_voltage_override_pu
+            && !crate::dwelling::valid_grid_voltage_override(voltage_pu)
+        {
+            return Err(HaresError::Dwelling(format!(
+                "runtime state grid voltage override {voltage_pu} pu is not valid: exactly \
+                 0.0 (a utility outage) or a finite value in [0.5, 1.5] pu is required"
+            )));
+        }
+        if let Some(frequency_hz) = self.grid_frequency_override_hz
+            && !crate::dwelling::valid_grid_frequency_override(frequency_hz)
+        {
+            return Err(HaresError::Dwelling(format!(
+                "runtime state grid frequency override {frequency_hz} Hz is not valid: a \
+                 finite value in [40, 80] Hz is required"
+            )));
+        }
+        validate_price_signal(&self.price_signal, "price signal")?;
+        validate_price_signal(&self.published_price_signal, "published price signal")?;
+        validate_price_signal(&self.prev_price_signal, "previous price signal")?;
+        validate_electrical_summary(&self.published_electrical)?;
+        for (field, entries) in [
+            ("prev_zone_temps", &self.prev_zone_temps),
+            ("prior_zone_temps", &self.prior_zone_temps),
+        ] {
+            for &(zone, temperature_c) in entries {
+                if !temperature_c.is_finite() {
+                    return Err(HaresError::Dwelling(format!(
+                        "runtime state {field} for zone {zone:?} is non-finite ({temperature_c})"
+                    )));
+                }
+            }
+            if entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+                return Err(HaresError::Dwelling(format!(
+                    "runtime state {field} zone ids are not strictly ascending and unique"
+                )));
+            }
+        }
+        if self
+            .prev_equipment_modes
+            .windows(2)
+            .any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return Err(HaresError::Dwelling(
+                "runtime state prev_equipment_modes equipment ids are not strictly ascending \
+                 and unique"
+                    .to_string(),
+            ));
+        }
+        validate_published_grid(&self.published_grid)
+    }
+}
+
+/// Rejects a non-finite price in any of a price signal's fields: the price
+/// pipeline reads them as prices, so a NaN or infinity is corrupted state,
+/// not a signal.
+fn validate_price_signal(signal: &PriceSignal, label: &str) -> Result<(), HaresError> {
+    for (field, value) in [
+        ("electricity_price", signal.electricity_price),
+        ("export_price", signal.export_price),
+        ("ghg_intensity", signal.ghg_intensity),
+    ] {
+        if let Some(value) = value
+            && !value.is_finite()
+        {
+            return Err(HaresError::Dwelling(format!(
+                "runtime state {label} field '{field}' is non-finite ({value}): a finite \
+                 price is required"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects a published electrical summary with any non-finite field: a
+/// restore installs it verbatim as the between-steps `latest_env` view.
+fn validate_electrical_summary(summary: &ElectricalSummary) -> Result<(), HaresError> {
+    for (field, value) in [
+        ("pv_generation_w", summary.pv_generation_w),
+        ("base_load_w", summary.base_load_w),
+        ("net_grid_w", summary.net_grid_w),
+        ("battery_power_w", summary.battery_power_w),
+        ("ev_power_w", summary.ev_power_w),
+        ("actual_pv_w", summary.actual_pv_w),
+    ] {
+        if !value.is_finite() {
+            return Err(HaresError::Dwelling(format!(
+                "runtime state published electrical summary field '{field}' is non-finite \
+                 ({value})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects non-finite published-grid values and energization fractions
+/// outside `[0, 1]`. A restore installs this view verbatim rather than
+/// recomposing it from the next-step inputs.
+fn validate_published_grid(grid: &GridState) -> Result<(), HaresError> {
+    let finite = |field: &str, value: f64| -> Result<(), HaresError> {
+        if value.is_finite() {
+            Ok(())
+        } else {
+            Err(HaresError::Dwelling(format!(
+                "runtime state published grid {field} is non-finite ({value})"
+            )))
+        }
+    };
+    let fraction = |field: &str, value: f64| -> Result<(), HaresError> {
+        finite(field, value)?;
+        if (0.0..=1.0).contains(&value) {
+            Ok(())
+        } else {
+            Err(HaresError::Dwelling(format!(
+                "runtime state published grid {field} is outside [0, 1]: {value}"
+            )))
+        }
+    };
+    finite("voltage_pu", grid.voltage_pu)?;
+    finite("frequency_hz", grid.frequency_hz)?;
+    finite("nominal_frequency_hz", grid.nominal_frequency_hz)?;
+    if let Some(voltage) = grid.island_bus_voltage_pu {
+        finite("island_bus_voltage_pu", voltage)?;
+    }
+    fraction("main_energized_fraction", grid.main_energized_fraction)?;
+    for (i, sub) in grid.sub_buses.iter().enumerate() {
+        if let Some(voltage) = sub.island_bus_voltage_pu {
+            finite(&format!("sub_buses[{i}].island_bus_voltage_pu"), voltage)?;
+        }
+        fraction(
+            &format!("sub_buses[{i}].energized_fraction"),
+            sub.energized_fraction,
+        )?;
+    }
+    Ok(())
+}
+
 impl DwellingCheckpoint {
     /// Validates the actor-facing snapshot and electrical fields before JSON
     /// serialization, rejecting non-finite floats and invalid grid fractions:
     /// `env_equipment_telemetry` (channels and non-finite latches),
-    /// `env_equipment_core` (flows, state, and performance floats), and
-    /// `electrical` (the aggregate fields, every nested per-bus and
-    /// per-island-component value, and the resolved grid view).
+    /// `env_equipment_core` (flows, state, and performance floats), the
+    /// metrics accumulators, `prior_electrical_summary`, `electrical` (the
+    /// aggregate fields, every nested per-bus and per-island-component value,
+    /// and the resolved grid view), health totals, and closed billing summaries.
     ///
     /// JSON has no `NaN` or `Infinity` representation, so `serde_json` encodes
     /// non-finite floats as `null`, which fails strict `f64` deserialization on
     /// reload. Other nested checkpoint sections (`thermal`, `humidity_states`,
-    /// `fluid_states`, `prior_electrical_summary`, `metrics`, `reports`,
-    /// `billing_summaries`, `health`) rely on their step-time finite invariants
+    /// `fluid_states`, and `reports`) rely on their step-time finite invariants
     /// and restore-time validators rather than being walked here.
     pub fn validate_for_json(&self) -> Result<(), HaresError> {
         let check_finite = |section: &str, value: f64| -> Result<(), HaresError> {
@@ -545,6 +761,39 @@ impl DwellingCheckpoint {
             }
         }
 
+        if let Some(metrics) = &self.metrics {
+            metrics
+                .validate_finite()
+                .map_err(|err| HaresError::InvalidState(format!("checkpoint metrics: {err}")))?;
+        }
+        for (field, value) in [
+            (
+                "prior_electrical_summary.pv_generation_w",
+                self.prior_electrical_summary.pv_generation_w,
+            ),
+            (
+                "prior_electrical_summary.base_load_w",
+                self.prior_electrical_summary.base_load_w,
+            ),
+            (
+                "prior_electrical_summary.net_grid_w",
+                self.prior_electrical_summary.net_grid_w,
+            ),
+            (
+                "prior_electrical_summary.battery_power_w",
+                self.prior_electrical_summary.battery_power_w,
+            ),
+            (
+                "prior_electrical_summary.ev_power_w",
+                self.prior_electrical_summary.ev_power_w,
+            ),
+            (
+                "prior_electrical_summary.actual_pv_w",
+                self.prior_electrical_summary.actual_pv_w,
+            ),
+        ] {
+            check_finite(field, value)?;
+        }
         check_finite("electrical.net_active_w", self.electrical.net_active_w)?;
         check_finite(
             "electrical.net_reactive_var",
@@ -605,6 +854,65 @@ impl DwellingCheckpoint {
                 )?;
             }
         }
+        check_finite(
+            "health.discarded_state_energy_wh",
+            self.health.discarded_state_energy_wh,
+        )?;
+        if let crate::health::WarmupOutcome::Ran {
+            residuals: Some(residuals),
+            ..
+        } = &self.health.warmup
+        {
+            for (field, value) in [
+                ("max_temperature_c", residuals.max_temperature_c),
+                ("min_temperature_c", residuals.min_temperature_c),
+                ("heating_load", residuals.heating_load),
+                ("cooling_load", residuals.cooling_load),
+            ] {
+                check_finite(&format!("health.warmup.residuals.{field}"), value)?;
+            }
+        }
+        for (field, value) in [
+            (
+                "stored_delta_wh",
+                self.health.energy_closure.system.stored_delta_wh,
+            ),
+            (
+                "delivered_end_use_wh",
+                self.health.energy_closure.system.delivered_end_use_wh,
+            ),
+            (
+                "tolerance_gross_wh",
+                self.health.energy_closure.system.tolerance_gross_wh,
+            ),
+            ("residual_wh", self.health.energy_closure.system.residual_wh),
+        ] {
+            check_finite(&format!("health.energy_closure.system.{field}"), value)?;
+        }
+        for (index, zone) in self.health.energy_closure.zones.iter().enumerate() {
+            check_finite(
+                &format!("health.energy_closure.zones[{index}].delivered_end_use_wh"),
+                zone.delivered_end_use_wh,
+            )?;
+            check_finite(
+                &format!("health.energy_closure.zones[{index}].zone_air_stored_wh"),
+                zone.zone_air_stored_wh,
+            )?;
+        }
+        for (index, summary) in self.billing_summaries.iter().enumerate() {
+            for (field, value) in [
+                ("energy_charge_usd", summary.energy_charge_usd),
+                ("demand_charge_usd", summary.demand_charge_usd),
+                ("fixed_charge_usd", summary.fixed_charge_usd),
+                ("export_credit_usd", summary.export_credit_usd),
+                ("net_bill_usd", summary.net_bill_usd),
+                ("peak_demand_kw", summary.peak_demand_kw),
+                ("total_import_kwh", summary.total_import_kwh),
+                ("total_export_kwh", summary.total_export_kwh),
+            ] {
+                check_finite(&format!("billing_summaries[{index}].{field}"), value)?;
+            }
+        }
         Ok(())
     }
 
@@ -646,6 +954,55 @@ impl DwellingCheckpoint {
         }
 
         result
+    }
+
+    /// Serializes the checkpoint to its lossless `postcard` payload, after
+    /// the same finite-value validation the JSON path runs.
+    ///
+    /// `postcard` encodes `f64` as its IEEE bits, so signed zero and every
+    /// other float bit round-trips exactly; the validation keeps the two
+    /// codecs' acceptance in step rather than letting the binary path admit
+    /// a non-finite section the JSON path would refuse.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::InvalidState`] when [`Self::validate_for_json`]
+    /// refuses a section, and [`HaresError::Io`] when encoding fails.
+    pub fn to_postcard_payload(&self) -> Result<Vec<u8>, HaresError> {
+        self.validate_for_json()?;
+        postcard::to_allocvec(self)
+            .map_err(|err| HaresError::Io(format!("checkpoint postcard encode failed: {err}")))
+    }
+
+    /// Deserializes a checkpoint from its `postcard` payload, gating on
+    /// `format_version` and the finite-value invariants before returning.
+    ///
+    /// Trailing bytes are a typed refusal: a payload longer than its one
+    /// checkpoint is a framing error, not a checkpoint to read partially.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Io`] on a decode failure, trailing bytes, or a format
+    /// version that is not this build's, and [`HaresError::InvalidState`]
+    /// when a decoded section fails [`Self::validate_for_json`].
+    pub fn from_postcard_payload(bytes: &[u8]) -> Result<Self, HaresError> {
+        let (checkpoint, remaining) = postcard::take_from_bytes::<Self>(bytes)
+            .map_err(|err| HaresError::Io(format!("checkpoint postcard decode failed: {err}")))?;
+        if !remaining.is_empty() {
+            return Err(HaresError::Io(format!(
+                "checkpoint postcard decode left {} trailing bytes: the payload must hold \
+                 exactly one checkpoint",
+                remaining.len()
+            )));
+        }
+        if checkpoint.format_version != CHECKPOINT_VERSION {
+            return Err(HaresError::Io(format!(
+                "checkpoint version mismatch: file={}, expected={}",
+                checkpoint.format_version, CHECKPOINT_VERSION
+            )));
+        }
+        checkpoint.validate_for_json()?;
+        Ok(checkpoint)
     }
 
     /// Deserialize a checkpoint from JSON bytes, gating on
@@ -722,10 +1079,11 @@ mod tests {
 
     use super::{
         ActorStateCheckpoint, CHECKPOINT_VERSION, DwellingCheckpoint, ElectricalCheckpoint,
-        EquipmentStateCheckpoint, GridStateCheckpoint, ReportSection,
+        EquipmentStateCheckpoint, FleetDwellingRuntimeState, GridStateCheckpoint,
+        ObservationWarnOnce, PriceSignal, ReportSection,
     };
     use hares_envelope::{THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalSnapshot};
-    use hares_types::{BusId, ElectricalSummary, SubBusGridState, ZoneId};
+    use hares_types::{BusId, ElectricalSummary, GridState, SubBusGridState, ZoneId};
 
     fn empty_thermal() -> ThermalSnapshot {
         ThermalSnapshot {
@@ -1493,6 +1851,293 @@ mod tests {
         cp.save(&path).expect("save finite telemetry checkpoint");
         let loaded = DwellingCheckpoint::load(&path).expect("load finite telemetry checkpoint");
         assert_eq!(loaded, cp);
+    }
+
+    /// The postcard payload round-trips every field losslessly, including
+    /// signed zero: `postcard` encodes `f64` as its IEEE bits, so `-0.0`
+    /// comes back with its sign bit intact.
+    #[test]
+    fn postcard_payload_round_trips_populated_checkpoint_bitwise() {
+        let mut cp = populated_checkpoint();
+        cp.thermal.x = vec![-0.0, 0.0, 1.5];
+        let bytes = cp.to_postcard_payload().expect("encode the payload");
+        let decoded =
+            DwellingCheckpoint::from_postcard_payload(&bytes).expect("decode the payload");
+        assert_eq!(decoded, cp);
+        assert_eq!(
+            decoded.thermal.x[0].to_bits(),
+            (-0.0_f64).to_bits(),
+            "signed zero keeps its sign bit through the postcard payload"
+        );
+        assert_eq!(decoded.thermal.x[1].to_bits(), 0.0_f64.to_bits());
+    }
+
+    /// Non-finite sections are refused on encode and on decode: the binary
+    /// codec runs the same finite-value validation the JSON path does, so a
+    /// NaN the JSON path would reject cannot slip through as a valid
+    /// postcard payload.
+    #[test]
+    fn postcard_payload_rejects_non_finite_sections_on_encode_and_decode() {
+        type Mutator = fn(&mut DwellingCheckpoint);
+        let cases: [(Mutator, &str); 7] = [
+            (
+                |cp| cp.electrical.net_active_w = f64::NAN,
+                "electrical.net_active_w",
+            ),
+            (
+                |cp| cp.prior_electrical_summary.net_grid_w = f64::NAN,
+                "prior_electrical_summary.net_grid_w",
+            ),
+            (
+                |cp| {
+                    cp.metrics
+                        .as_mut()
+                        .expect("the populated checkpoint carries metrics")
+                        .accumulators
+                        .total_electric_energy_j = f64::NAN;
+                },
+                "total_electric_energy_j",
+            ),
+            (
+                |cp| {
+                    cp.metrics
+                        .as_mut()
+                        .expect("the populated checkpoint carries metrics")
+                        .accumulators
+                        .comfort_step_count = f64::NAN;
+                },
+                "comfort_step_count",
+            ),
+            (
+                |cp| {
+                    cp.metrics
+                        .as_mut()
+                        .expect("the populated checkpoint carries metrics")
+                        .accumulators
+                        .unmet_step_count = f64::INFINITY;
+                },
+                "unmet_step_count",
+            ),
+            (
+                |cp| cp.health.discarded_state_energy_wh = f64::NAN,
+                "health.discarded_state_energy_wh",
+            ),
+            (
+                |cp| cp.billing_summaries[0].net_bill_usd = f64::NAN,
+                "billing_summaries[0].net_bill_usd",
+            ),
+        ];
+        for (mutate, field) in cases {
+            let mut cp = populated_checkpoint();
+            mutate(&mut cp);
+            let err = cp
+                .to_postcard_payload()
+                .expect_err("encode refuses the non-finite section");
+            assert!(err.to_string().contains(field), "{err}");
+
+            // Build outside the validating encoder to reach the same
+            // boundary the fuzzer and fleet wire format use.
+            let bytes = postcard::to_allocvec(&cp).expect("encode without validation");
+            let err = DwellingCheckpoint::from_postcard_payload(&bytes)
+                .expect_err("decode refuses the non-finite section");
+            assert!(err.to_string().contains(field), "{err}");
+        }
+    }
+
+    /// A payload with trailing bytes or a foreign format version is a typed
+    /// refusal, not a partial or mis-versioned read.
+    #[test]
+    fn postcard_payload_rejects_trailing_bytes_and_version_mismatch() {
+        let cp = populated_checkpoint();
+        let mut bytes = cp.to_postcard_payload().expect("encode the payload");
+        bytes.push(0);
+        let err = DwellingCheckpoint::from_postcard_payload(&bytes)
+            .expect_err("trailing bytes refuse the payload");
+        assert!(err.to_string().contains("trailing bytes"), "{err}");
+
+        let mut stale = populated_checkpoint();
+        stale.format_version = CHECKPOINT_VERSION - 1;
+        let bytes = postcard::to_allocvec(&stale).expect("encode the stale payload");
+        let err = DwellingCheckpoint::from_postcard_payload(&bytes)
+            .expect_err("a foreign version refuses the payload");
+        assert!(err.to_string().contains("version mismatch"), "{err}");
+    }
+
+    /// A runtime sidecar state with every field non-default, for the codec
+    /// and validation tests.
+    fn sample_runtime_state() -> FleetDwellingRuntimeState {
+        FleetDwellingRuntimeState {
+            grid_voltage_override_pu: Some(0.95),
+            grid_frequency_override_hz: Some(59.5),
+            price_signal: PriceSignal {
+                electricity_price: Some(0.2),
+                export_price: Some(0.05),
+                ghg_intensity: Some(0.4),
+            },
+            price_signal_applied: true,
+            published_grid: GridState {
+                voltage_pu: 0.97,
+                frequency_hz: 60.1,
+                nominal_frequency_hz: 60.0,
+                island_bus_voltage_pu: Some(1.0),
+                main_energized_fraction: 0.75,
+                sub_buses: vec![SubBusGridState {
+                    bus_id: BusId(1),
+                    island_bus_voltage_pu: Some(1.0),
+                    energized_fraction: 0.5,
+                    isolated_from_main: true,
+                }],
+            },
+            published_price_signal: PriceSignal {
+                electricity_price: Some(0.18),
+                export_price: Some(0.03),
+                ghg_intensity: Some(0.31),
+            },
+            published_electrical: ElectricalSummary {
+                pv_generation_w: 1200.0,
+                base_load_w: 350.0,
+                net_grid_w: -850.0,
+                battery_power_w: -500.0,
+                ev_power_w: 0.0,
+                actual_pv_w: 1180.0,
+            },
+            pending_dispatch: vec![hares_control::DispatchRequest {
+                target: hares_control::DispatchTarget::ByName(std::sync::Arc::from("Battery #1")),
+                signal: hares_types::ControlSignal::PowerSetpoint {
+                    active_power_w: 2.5,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                },
+                priority: hares_control::PriorityTier::Grid,
+            }],
+            prev_zone_temps: vec![(ZoneId(1), 21.5)],
+            prior_zone_temps: vec![(ZoneId(1), 21.0)],
+            prev_price_signal: PriceSignal {
+                electricity_price: Some(0.19),
+                ..Default::default()
+            },
+            prev_equipment_modes: vec![(
+                hares_types::EquipmentId(3),
+                Some(hares_types::OperatingMode::On),
+            )],
+            warned_discarded_state: true,
+            island_unserved_warned: true,
+            warned_empty_backed_buses: vec![hares_types::BusId(1)],
+            observation_warn_once: ObservationWarnOnce {
+                dot: true,
+                bare: true,
+            },
+            replay_blockers: vec![hares_types::ReplayBlocker::ExternalInput],
+        }
+    }
+
+    /// The runtime sidecar state round-trips through postcard and its
+    /// external-input fields pass the shared setter bounds.
+    #[test]
+    fn runtime_state_round_trips_through_postcard() {
+        let state = sample_runtime_state();
+        state.validate().expect("the sample state is valid");
+        let bytes = postcard::to_allocvec(&state).expect("encode the runtime state");
+        let decoded: FleetDwellingRuntimeState =
+            postcard::from_bytes(&bytes).expect("decode the runtime state");
+        assert_eq!(decoded, state);
+    }
+
+    /// A runtime state whose published grid is at its defaults (a fully
+    /// energized single bus) round-trips through postcard: postcard is not
+    /// self-describing, so a `GridState` field skipped at its default value
+    /// desynchronizes the decoder and corrupts every following field. The
+    /// sample above exercises only non-default grid values.
+    #[test]
+    fn runtime_state_with_a_default_published_grid_round_trips_through_postcard() {
+        let mut state = sample_runtime_state();
+        state.published_grid = hares_types::GridState::default();
+        state.validate().expect("the default grid is valid");
+        let bytes = postcard::to_allocvec(&state).expect("encode the runtime state");
+        let decoded: FleetDwellingRuntimeState =
+            postcard::from_bytes(&bytes).expect("decode the runtime state");
+        assert_eq!(decoded, state);
+    }
+
+    /// The runtime validator refuses an out-of-band grid override, a
+    /// non-finite price, or a malformed published view, and admits the
+    /// exact boundary values.
+    #[test]
+    fn runtime_state_rejects_out_of_band_inputs_and_malformed_published_views() {
+        type Mutator = fn(&mut FleetDwellingRuntimeState);
+        let mutators: [(&str, Mutator); 6] = [
+            ("grid voltage", |state| {
+                state.grid_voltage_override_pu = Some(3.0)
+            }),
+            ("grid frequency", |state| {
+                state.grid_frequency_override_hz = Some(0.0)
+            }),
+            ("price signal", |state| {
+                state.price_signal.electricity_price = Some(f64::INFINITY)
+            }),
+            ("published price signal", |state| {
+                state.published_price_signal.export_price = Some(f64::NAN)
+            }),
+            ("published grid", |state| {
+                state.published_grid.main_energized_fraction = 1.5
+            }),
+            ("published electrical summary", |state| {
+                state.published_electrical.net_grid_w = f64::NEG_INFINITY
+            }),
+        ];
+        for (field, mutate) in mutators {
+            let mut state = sample_runtime_state();
+            mutate(&mut state);
+            let err = state
+                .validate()
+                .expect_err("the invalid runtime state is refused");
+            assert!(
+                err.to_string().contains(field),
+                "the refusal names {field}: {err}"
+            );
+        }
+
+        let mut boundary = sample_runtime_state();
+        boundary.grid_voltage_override_pu = Some(0.0);
+        boundary.grid_frequency_override_hz = Some(80.0);
+        boundary.published_grid.main_energized_fraction = 0.0;
+        boundary.published_grid.sub_buses[0].energized_fraction = 1.0;
+        boundary.validate().expect("the boundary values are valid");
+    }
+
+    /// Interest history is keyed state, not an ordered list of independent
+    /// events: duplicate ids and non-finite observations cannot restore
+    /// unambiguously into the actor shift registers.
+    #[test]
+    fn runtime_state_rejects_ambiguous_or_non_finite_interest_history() {
+        type Mutator = fn(&mut FleetDwellingRuntimeState);
+        let cases: [(&str, Mutator); 4] = [
+            ("prev_zone_temps", |state| {
+                state.prev_zone_temps = vec![(ZoneId(1), 20.0), (ZoneId(1), 21.0)];
+            }),
+            ("prior_zone_temps", |state| {
+                state.prior_zone_temps[0].1 = f64::NAN;
+            }),
+            ("prev_equipment_modes", |state| {
+                let entry = state.prev_equipment_modes[0];
+                state.prev_equipment_modes.push(entry);
+            }),
+            ("previous price signal", |state| {
+                state.prev_price_signal.electricity_price = Some(f64::NAN);
+            }),
+        ];
+        for (field, mutate) in cases {
+            let mut state = sample_runtime_state();
+            mutate(&mut state);
+            let err = state
+                .validate()
+                .expect_err("the invalid interest history is refused");
+            assert!(
+                err.to_string().contains(field),
+                "the refusal names {field}: {err}"
+            );
+        }
     }
 
     fn minimal_toml_dwelling(tag: &str, ach: f64) -> crate::Dwelling {

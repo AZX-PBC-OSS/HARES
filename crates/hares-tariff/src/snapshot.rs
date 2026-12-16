@@ -358,15 +358,154 @@ mod tests {
 
     #[test]
     fn snapshot_rejects_out_of_bounds_step_index() {
+        for finished in [false, true] {
+            let mut snapshot = make_evaluator().snapshot_state();
+            snapshot.step_index = snapshot.total_steps + 1;
+            snapshot.finished = finished;
+            let err = TariffEvaluator::from_snapshot(&snapshot)
+                .map(|_| ())
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("out of bounds"),
+                "expected an out-of-bounds error, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn snapshot_rejects_horizon_overflow() {
+        for (total_steps, interval_seconds) in
+            [(i64::MAX as usize, 2), ((i64::MAX / 1_000) as usize + 1, 1)]
+        {
+            let mut snapshot = make_evaluator().snapshot_state();
+            snapshot.total_steps = total_steps;
+            snapshot.interval_seconds = interval_seconds;
+            let err = TariffEvaluator::from_snapshot(&snapshot)
+                .map(|_| ())
+                .expect_err("an overflowing horizon is refused");
+            assert!(
+                err.to_string().contains("horizon"),
+                "expected a horizon error, got: {err}"
+            );
+        }
+    }
+
+    fn snapshot_with_ratchet_history() -> TariffSnapshot {
         let mut snapshot = make_evaluator().snapshot_state();
-        snapshot.step_index = snapshot.total_steps + 1;
-        let err = TariffEvaluator::from_snapshot(&snapshot)
-            .map(|_| ())
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("out of bounds"),
-            "expected an out-of-bounds error, got: {err}"
-        );
+        snapshot.tariff.demand_rates.push(crate::types::DemandRate {
+            period_name: None,
+            season: SeasonFilter::All,
+            rate_per_kw: 1.0,
+            ratchet: Some(crate::types::RatchetConfig {
+                lookback_months: 2,
+                minimum_fraction: 0.5,
+            }),
+        });
+        snapshot.billing.max_prior_periods = 2;
+        snapshot.billing.prior_peaks_w = vec![1_000.0];
+        snapshot.billing.prior_period_peaks_w[0] = vec![1_000.0];
+        snapshot
+    }
+
+    /// Open billing accruals and demand history are runtime numeric state,
+    /// not opaque data: every float must remain finite across the snapshot.
+    #[test]
+    fn snapshot_rejects_non_finite_open_billing_state() {
+        type Mutator = fn(&mut TariffSnapshot);
+        let cases: [(&str, Mutator); 8] = [
+            ("cumulative_import_j", |snapshot| {
+                snapshot.billing.cumulative_import_j = f64::NAN;
+            }),
+            ("cumulative_energy_cost_usd", |snapshot| {
+                snapshot.billing.cumulative_energy_cost_usd = f64::INFINITY;
+            }),
+            ("peak_demand_w", |snapshot| {
+                snapshot.billing.peak_demand_w = f64::NAN;
+            }),
+            ("period_peak_demand_w", |snapshot| {
+                snapshot.billing.period_peak_demand_w[0] = f64::NAN;
+            }),
+            ("prior_peaks_w", |snapshot| {
+                snapshot.billing.prior_peaks_w[0] = f64::NAN;
+            }),
+            ("prior_period_peaks_w", |snapshot| {
+                snapshot.billing.prior_period_peaks_w[0][0] = f64::NAN;
+            }),
+            ("demand_window.samples", |snapshot| {
+                snapshot.billing.demand_window.samples[0] = f64::NAN;
+            }),
+            ("demand_window.running_sum", |snapshot| {
+                snapshot.billing.demand_window.running_sum = f64::NAN;
+            }),
+        ];
+        for (field, mutate) in cases {
+            let mut snapshot = snapshot_with_ratchet_history();
+            mutate(&mut snapshot);
+            let err = TariffEvaluator::from_snapshot(&snapshot)
+                .map(|_| ())
+                .expect_err("non-finite billing state is refused");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+        }
+    }
+
+    /// Billing policy comes from the tariff, not from an independent
+    /// snapshot copy that could silently change later closes and ratchets.
+    #[test]
+    fn snapshot_rejects_billing_configuration_mismatch() {
+        type Mutator = fn(&mut TariffSnapshot);
+        let cases: [(&str, Mutator); 2] = [
+            ("billing_cycle", |snapshot| {
+                snapshot.billing.billing_cycle = BillingCycle::Custom(90);
+            }),
+            ("max_prior_periods", |snapshot| {
+                snapshot.billing.max_prior_periods += 1;
+            }),
+        ];
+        for (field, mutate) in cases {
+            let mut snapshot = make_evaluator().snapshot_state();
+            mutate(&mut snapshot);
+            let err = TariffEvaluator::from_snapshot(&snapshot)
+                .map(|_| ())
+                .expect_err("billing configuration that contradicts the tariff is refused");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+        }
+    }
+
+    /// A demand ring or ratchet history outside its own bounds is corrupt;
+    /// clamping it would silently restore a different billing trajectory.
+    #[test]
+    fn snapshot_rejects_out_of_bounds_billing_history() {
+        type Mutator = fn(&mut TariffSnapshot);
+        let cases: [(&str, Mutator); 6] = [
+            ("demand_window.head", |snapshot| {
+                snapshot.billing.demand_window.head = snapshot.billing.demand_window.samples.len();
+            }),
+            ("demand_window.count", |snapshot| {
+                snapshot.billing.demand_window.count =
+                    snapshot.billing.demand_window.samples.len() + 1;
+            }),
+            ("demand_window.samples", |snapshot| {
+                snapshot.billing.demand_window.samples.clear();
+            }),
+            ("demand_window.samples", |snapshot| {
+                snapshot.billing.demand_window.samples = vec![0.0; 2];
+            }),
+            ("prior_peaks_w", |snapshot| {
+                snapshot.billing.prior_peaks_w.push(1_000.0);
+            }),
+            ("prior_period_peaks_w", |snapshot| {
+                snapshot.billing.prior_period_peaks_w[0].push(1_000.0);
+            }),
+        ];
+        for (field, mutate) in cases {
+            let mut snapshot = make_evaluator().snapshot_state();
+            mutate(&mut snapshot);
+            let err = TariffEvaluator::from_snapshot(&snapshot)
+                .map(|_| ())
+                .expect_err("out-of-bounds billing history is refused");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+        }
     }
 
     fn denver_summary_snapshot() -> BillingPeriodSummarySnapshot {

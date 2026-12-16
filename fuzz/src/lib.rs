@@ -176,13 +176,15 @@ mod tests {
 }
 
 pub mod checkpoint {
-    //! The checkpoint decoder's two integrity framings.
+    //! The checkpoint decoders' integrity framings.
     //!
     //! A raw mutated byte stream is rejected by the SHA-256/CRC32 gates before
     //! any deserializer runs, so fuzzing raw bytes alone would never reach the
     //! JSON or postcard decoders. [`decode`] therefore also wraps the payload
     //! in a frame whose checksum is recomputed, which is exactly the shape a
-    //! genuine (if corrupt) checkpoint has.
+    //! genuine (if corrupt) checkpoint has. The `HARESFS\0` fleet frame's wire
+    //! envelope is built the same way, so `FleetSnapshot::from_bytes` reaches
+    //! its directory walk and inner postcard decoder.
 
     /// A representative checkpoint payload for the postcard decoders: a mix of
     /// varint, sequence, float and string decoding so the postcard
@@ -199,7 +201,14 @@ pub mod checkpoint {
     pub const PROBE_VERSION: u32 = 1;
 
     /// One decode path per input, selected by `arbitrary` so a single corpus
-    /// covers both inner decoders and both raw rejection gates.
+    /// covers the integrity-gated inner decoders (the SHA-256/JSON path, the
+    /// postcard and versioned-postcard paths, and the `HARESFS\0` fleet frame)
+    /// and the raw rejection gates.
+    ///
+    /// The variant order is the `arbitrary` derive's selection index, and
+    /// that selection is `(u32 * variant_count) >> 32`: appending a variant
+    /// re-maps the committed corpus seeds' selector words, so a new variant
+    /// updates those seeds in the same change.
     #[derive(Debug, arbitrary::Arbitrary)]
     pub enum CheckpointFrame {
         /// Raw bytes through the SHA-256 gate (`checksum::verify_sha256`).
@@ -214,6 +223,13 @@ pub mod checkpoint {
         FramedPostcard,
         /// A version-prefixed valid CRC32 frame, then the versioned decoder.
         FramedVersionedPostcard,
+        /// Raw bytes into `FleetSnapshot::from_bytes`, the `HARESFS\0`
+        /// frame decoder: reaches its length, magic and CRC gates.
+        RawFleetSnapshot,
+        /// A structurally valid `HARESFS\0` frame around the payload, then
+        /// `FleetSnapshot::from_bytes`: reaches the directory walk and the
+        /// inner postcard decoder instead of stopping at the CRC gate.
+        FramedFleetSnapshot,
     }
 
     /// Append the CRC32/ISCSI little-endian suffix `postcard::from_bytes_crc32`
@@ -238,8 +254,64 @@ pub mod checkpoint {
         framed
     }
 
-    /// Drive the decode path `frame` names over `payload`.
-    pub fn decode(frame: CheckpointFrame, payload: &[u8]) {
+    /// The `HARESFS\0` frame's fixed magic and envelope version, repeated
+    /// here because the decoder's own constants are private to its crate.
+    /// The frame layout this builder writes is the wire contract the decoder
+    /// validates; a layout change updates both together.
+    const FLEET_MAGIC: [u8; 8] = *b"HARESFS\0";
+    const FLEET_ENVELOPE_VERSION: u16 = 1;
+    /// The most directory entries a framed fleet input carries: enough for
+    /// the walk to see a multi-entry directory while keeping each framed
+    /// input small.
+    const FLEET_MAX_ENTRIES: usize = 4;
+
+    /// Wrap `payload` in a structurally valid `HARESFS\0` frame so
+    /// `FleetSnapshot::from_bytes` reaches the directory walk and the inner
+    /// postcard decoder rather than stopping at the checksum gate.
+    ///
+    /// The first payload byte selects the entry count (1..=`FLEET_MAX_ENTRIES`);
+    /// the remaining bytes are split across that many strictly ascending
+    /// entries as their payloads. Every other header field is a valid
+    /// constant, and the CRC-32/ISCSI trailer is recomputed, so the frame
+    /// passes the length, magic, CRC, envelope, version, directory-bound and
+    /// trailing-byte checks. The payload bytes themselves are arbitrary, so
+    /// the postcard decoder's rejection paths are exercised.
+    #[must_use]
+    pub fn fleet_snapshot_frame(payload: &[u8]) -> Vec<u8> {
+        let entry_count =
+            1 + usize::from(payload.first().copied().unwrap_or(0)) % FLEET_MAX_ENTRIES;
+        let body = &payload[payload.len().min(1)..];
+        let mut frame = Vec::with_capacity(52 + entry_count * 24 + body.len() + 4);
+        frame.extend_from_slice(&FLEET_MAGIC);
+        frame.extend_from_slice(&FLEET_ENVELOPE_VERSION.to_le_bytes());
+        frame.extend_from_slice(&0u16.to_le_bytes());
+        frame.extend_from_slice(&hares_core::CHECKPOINT_VERSION.to_le_bytes());
+        frame.extend_from_slice(&(entry_count as u64).to_le_bytes());
+        frame.extend_from_slice(&0u64.to_le_bytes());
+        frame.extend_from_slice(&0u64.to_le_bytes());
+        frame.extend_from_slice(&0.0f64.to_bits().to_le_bytes());
+        frame.extend_from_slice(&(entry_count as u32).to_le_bytes());
+        for index in 0..entry_count {
+            let start = index * body.len() / entry_count;
+            let end = (index + 1) * body.len() / entry_count;
+            frame.extend_from_slice(&(index as u64).to_le_bytes());
+            frame.extend_from_slice(&0i64.to_le_bytes());
+            frame.extend_from_slice(&((end - start) as u64).to_le_bytes());
+        }
+        frame.extend_from_slice(body);
+        let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(&frame);
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame
+    }
+
+    /// Drive the decode path `frame` names over `payload`. Fleet arms return
+    /// their decoder outcome so deterministic tests can prove which gate
+    /// rejected the input; the other arms keep discarding their decoders'
+    /// heterogeneous error types and return `None`.
+    pub fn decode(
+        frame: CheckpointFrame,
+        payload: &[u8],
+    ) -> Option<std::result::Result<(), hares_fleet::FleetError>> {
         match frame {
             CheckpointFrame::RawSha256 => {
                 let _ = hares_core::checksum::verify_sha256(payload);
@@ -268,6 +340,14 @@ pub mod checkpoint {
                     hares_types::EquipmentId(0),
                 );
             }
+            CheckpointFrame::RawFleetSnapshot => {
+                return Some(hares_fleet::FleetSnapshot::from_bytes(payload).map(|_| ()));
+            }
+            CheckpointFrame::FramedFleetSnapshot => {
+                let framed = fleet_snapshot_frame(payload);
+                return Some(hares_fleet::FleetSnapshot::from_bytes(&framed).map(|_| ()));
+            }
         }
+        None
     }
 }

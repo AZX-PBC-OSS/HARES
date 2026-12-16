@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hares_equipment::{Equipment, EquipmentConfig, apply_identity_write};
+use hares_equipment::{ComponentRollback, Equipment, EquipmentConfig, apply_identity_write};
 use hares_types::rng::RngStream;
 use hares_types::{
     BusId, CoreOutput, ElectricalService, EnvironmentState, EquipmentDescriptor, EquipmentId,
@@ -1716,33 +1716,63 @@ impl Equipment for PyEquipmentAdapter {
     }
 
     fn load_state(&mut self, state: &[u8]) -> hares_equipment::Result<()> {
+        match self.load_state_inner(state) {
+            ComponentRollback::Restored => Ok(()),
+            ComponentRollback::RestoredWithHookError(err) | ComponentRollback::Corrupted(err) => {
+                Err(err)
+            }
+        }
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> ComponentRollback {
+        self.load_state_inner(state)
+    }
+}
+
+impl PyEquipmentAdapter {
+    fn load_state_inner(&mut self, state: &[u8]) -> ComponentRollback {
         // Everything is checked before the subclass sees its bytes: the
         // envelope, magic, the subclass's own version, the declaration
         // fingerprint, and the restored caches. A rejected blob therefore
-        // leaves both the adapter and the subclass untouched.
-        let blob = decode_blob(state, self.descriptor.id)?;
-        let expected_version = self.read_checkpoint_version()?;
+        // leaves both the adapter and the subclass untouched, and during
+        // rollback indicates the saved blob itself could not be decoded or
+        // validated.
+        let blob = match decode_blob(state, self.descriptor.id) {
+            Ok(blob) => blob,
+            Err(err) => return ComponentRollback::Corrupted(err),
+        };
+        let expected_version = match self.read_checkpoint_version() {
+            Ok(version) => version,
+            Err(err) => return ComponentRollback::Corrupted(err),
+        };
         if blob.user_checkpoint_version != expected_version {
-            return Err(HaresError::Equipment(format!(
+            return ComponentRollback::Corrupted(HaresError::Equipment(format!(
                 "equipment '{}': custom-equipment checkpoint version mismatch: blob={} \
                  expected={}",
                 self.descriptor.name, blob.user_checkpoint_version, expected_version
             )));
         }
-        let fingerprint = self.descriptor_fingerprint()?;
+        let fingerprint = match self.descriptor_fingerprint() {
+            Ok(fp) => fp,
+            Err(err) => return ComponentRollback::Corrupted(err),
+        };
         if blob.descriptor_fingerprint != fingerprint {
-            return Err(HaresError::Equipment(format!(
+            return ComponentRollback::Corrupted(HaresError::Equipment(format!(
                 "equipment '{}': custom-equipment checkpoint descriptor/ports fingerprint \
                  mismatch: the checkpoint was written for a different declaration",
                 self.descriptor.name
             )));
         }
-        self.validate_restored_core_output(&blob.core_output)?;
-        self.validate_restored_telemetry(&blob.telemetry)?;
+        if let Err(err) = self.validate_restored_core_output(&blob.core_output) {
+            return ComponentRollback::Corrupted(err);
+        }
+        if let Err(err) = self.validate_restored_telemetry(&blob.telemetry) {
+            return ComponentRollback::Corrupted(err);
+        }
         if let Some(value) = blob.stored_energy_j
             && (!value.is_finite() || value < 0.0)
         {
-            return Err(HaresError::Equipment(format!(
+            return ComponentRollback::Corrupted(HaresError::Equipment(format!(
                 "equipment '{}': custom-equipment checkpoint stored_energy_j must be finite \
                  and non-negative, got {value}",
                 self.descriptor.name
@@ -1756,7 +1786,10 @@ impl Equipment for PyEquipmentAdapter {
         // pre-restore state, not the state an earlier load already wrote.
         let user_state = blob.user_state;
         let restored_mode = blob.current_mode;
-        let rollback = self.rollback_snapshot()?;
+        let rollback = match self.rollback_snapshot() {
+            Ok(rollback) => rollback,
+            Err(err) => return ComponentRollback::Corrupted(err),
+        };
         let hook = self.call_python("load_state", |py| {
             let bytes = PyBytes::new(py, &user_state);
             self.obj
@@ -1773,20 +1806,38 @@ impl Equipment for PyEquipmentAdapter {
             self.mode = rollback.mode;
             self.stored_energy_j = rollback.stored_energy_j;
             self.commit_restored_telemetry(&rollback.telemetry);
-            let restored = self
-                .write_base_mode(rollback.mode)
-                .and_then(|()| self.restore_user_namespace(rollback.namespace.as_ref()));
-            return Err(match restored {
-                Ok(()) => hook_err,
-                Err(rollback_err) => HaresError::HostEquipment {
+            let mode_restored = self.write_base_mode(rollback.mode);
+            let Some(namespace) = rollback.namespace.as_ref() else {
+                let message = match mode_restored {
+                    Ok(()) => format!(
+                        "{hook_err}; cannot roll back a __slots__-only CustomEquipment \
+                         subclass without a __dict__ snapshot"
+                    ),
+                    Err(mode_err) => format!(
+                        "{hook_err}; cannot roll back a __slots__-only CustomEquipment \
+                         subclass without a __dict__ snapshot; additionally failed to \
+                         restore the mirrored base mode: {mode_err}"
+                    ),
+                };
+                return ComponentRollback::Corrupted(HaresError::HostEquipment {
+                    equipment: self.descriptor.name.clone(),
+                    operation: "load_state".to_string(),
+                    message,
+                });
+            };
+            let restored =
+                mode_restored.and_then(|()| self.restore_user_namespace(Some(namespace)));
+            return match restored {
+                Ok(()) => ComponentRollback::RestoredWithHookError(hook_err),
+                Err(rollback_err) => ComponentRollback::Corrupted(HaresError::HostEquipment {
                     equipment: self.descriptor.name.clone(),
                     operation: "load_state".to_string(),
                     message: format!(
                         "{hook_err}; additionally failed to roll back the subclass's \
                          Python attributes: {rollback_err}"
                     ),
-                },
-            });
+                }),
+            };
         }
 
         self.core_output = blob.core_output;
@@ -1797,9 +1848,10 @@ impl Equipment for PyEquipmentAdapter {
         // restored mode now: a subclass calling super().update_control() on
         // the first post-restore step reads the restored mode, not the
         // pre-restore one.
-        self.write_base_mode(restored_mode)
-            .map_err(|err| self.record_host_error("load_state", err))?;
-        Ok(())
+        if let Err(err) = self.write_base_mode(restored_mode) {
+            return ComponentRollback::Corrupted(self.record_host_error("load_state", err));
+        }
+        ComponentRollback::Restored
     }
 }
 
@@ -3353,5 +3405,268 @@ model = CheckpointModel()
             })
             .expect("spawn 512 KiB worker thread");
         handle.join().expect("worker thread completed cleanly");
+    }
+
+    #[test]
+    fn rollback_state_distinguishes_restored_hook_error_from_corrupted() {
+        Python::attach(|py| {
+            let module =
+                PyModule::new(py, "rollback_state_test_module").expect("create the test's module");
+            crate::_hares(&module).expect("register the classes");
+            let globals = PyDict::new(py);
+            for name in [
+                "CustomEquipment",
+                "CoreOutput",
+                "EndUse",
+                "CoreCapabilities",
+                "EquipmentDescriptor",
+                "PortDeclaration",
+            ] {
+                globals
+                    .set_item(name, module.getattr(name).expect("the class"))
+                    .expect("globals");
+            }
+            let source = "\
+class RollbackModel(CustomEquipment):
+    def __init__(self):
+        super().__init__()
+        self.value = 10
+        self.fail_load = False
+        self.fail_dict_reads = False
+
+    def __getattribute__(self, name):
+        if name == \"__dict__\" and object.__getattribute__(self, \"fail_dict_reads\"):
+            raise RuntimeError(\"namespace restore blocked\")
+        return super().__getattribute__(name)
+
+    def descriptor(self):
+        return EquipmentDescriptor(
+            name=\"RollbackEquipment\",
+            end_use=EndUse.OTHER,
+            equipment_type=\"RollbackEquipment\",
+            core_capabilities=CoreCapabilities.ELECTRIC,
+        )
+
+    def ports(self):
+        return [PortDeclaration.electrical()]
+
+    def step(self, env, dt_s, ports):
+        return CoreOutput(electric_w=0.0, electric_convention=\"consumption\")
+
+    def save_state(self):
+        return str(self.value).encode()
+
+    def load_state(self, state):
+        self.value = -1
+        if self.fail_load:
+            raise ValueError(\"hook rejected rollback\")
+        self.value = int(state.decode())
+
+    def checkpoint_version(self):
+        return 1
+
+model = RollbackModel()
+";
+            let code = CString::new(source).expect("source has no interior NUL");
+            py.run(code.as_c_str(), Some(&globals), None)
+                .expect("define RollbackModel");
+            let obj = globals
+                .get_item("model")
+                .expect("globals")
+                .expect("model is set");
+            let slot: PyErrorSlot = Arc::new(Mutex::new(None));
+            let mut adapter = build_adapter(py, &obj, &slot).expect("build adapter");
+            adapter.core_output = electric_output();
+
+            // 1. Clean rollback returns Restored.
+            let saved = adapter.save_state().expect("save_state");
+            let outcome = adapter.rollback_state(&saved);
+            assert!(
+                matches!(outcome, ComponentRollback::Restored),
+                "clean rollback must return Restored, got: {outcome:?}"
+            );
+
+            // 2. Hook failure with intact RollbackPoint returns RestoredWithHookError
+            //    and restores the mutated attribute back to the pre-restore value.
+            obj.setattr("value", 20).expect("set value=20");
+            obj.setattr("fail_load", true).expect("enable fail_load");
+            let saved_fail = adapter.save_state().expect("save_state before hook fail");
+            let outcome = adapter.rollback_state(&saved_fail);
+            assert!(
+                matches!(outcome, ComponentRollback::RestoredWithHookError(_)),
+                "hook error with intact rollback point must return RestoredWithHookError, got: {outcome:?}"
+            );
+            assert_eq!(
+                obj.getattr("value")
+                    .expect("value")
+                    .extract::<i64>()
+                    .expect("i64"),
+                20,
+                "detached rollback point restored value"
+            );
+            assert!(
+                crate::py_bridge::take_py_error(&slot).is_some(),
+                "hook exception stays stashed in the error slot"
+            );
+
+            // 3. Hook failure where RollbackPoint namespace restore also fails
+            //    returns Corrupted so the dwelling fails closed.
+            obj.setattr("fail_dict_reads", true)
+                .expect("block __dict__ reads");
+            let outcome = adapter.rollback_state(&saved_fail);
+            assert!(
+                matches!(outcome, ComponentRollback::Corrupted(_)),
+                "failed RollbackPoint restore must return Corrupted, got: {outcome:?}"
+            );
+            obj.setattr("fail_dict_reads", false)
+                .expect("unblock __dict__ reads");
+            let _ = crate::py_bridge::take_py_error(&slot);
+
+            // 4. Corrupt envelope bytes return Corrupted before invoking the hook.
+            let outcome = adapter.rollback_state(b"not-a-valid-blob");
+            assert!(
+                matches!(outcome, ComponentRollback::Corrupted(_)),
+                "corrupt envelope must return Corrupted, got: {outcome:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn rollback_state_corrupts_slots_only_subclass_on_hook_error() {
+        Python::attach(|py| {
+            let module = PyModule::new(py, "_test_slots_rollback").expect("module");
+            crate::_hares(&module).expect("register the classes");
+            let globals = PyDict::new(py);
+            for name in [
+                "CustomEquipment",
+                "CoreOutput",
+                "EndUse",
+                "CoreCapabilities",
+                "EquipmentDescriptor",
+                "PortDeclaration",
+                "Mode",
+            ] {
+                globals
+                    .set_item(name, module.getattr(name).expect("the class"))
+                    .expect("globals");
+            }
+            let source = "\
+class SlotsRollbackModel(CustomEquipment):
+    __slots__ = (\"value\", \"fail_load\")
+
+    def __init__(self):
+        super().__init__()
+        self.value = 10
+        self.fail_load = False
+
+    def descriptor(self):
+        return EquipmentDescriptor(
+            name=\"SlotsRollbackEquipment\",
+            end_use=EndUse.OTHER,
+            equipment_type=\"SlotsRollbackEquipment\",
+            core_capabilities=CoreCapabilities.ELECTRIC | CoreCapabilities.HAS_MODE,
+        )
+
+    def ports(self):
+        return [PortDeclaration.electrical()]
+
+    def step(self, env, dt_s, ports):
+        return CoreOutput(electric_w=0.0, electric_convention=\"consumption\")
+
+    def save_state(self):
+        return str(self.value).encode()
+
+    def load_state(self, state):
+        self.value = -1
+        if self.fail_load:
+            raise ValueError(\"slots hook rejected rollback\")
+        self.value = int(state.decode())
+
+    def checkpoint_version(self):
+        return 1
+
+model = SlotsRollbackModel()
+";
+            let code = CString::new(source).expect("source has no interior NUL");
+            py.run(code.as_c_str(), Some(&globals), None)
+                .expect("define SlotsRollbackModel");
+            let obj = globals
+                .get_item("model")
+                .expect("globals")
+                .expect("model is set");
+            assert!(
+                !obj.hasattr("__dict__").expect("hasattr"),
+                "test model must be __slots__-only without a __dict__"
+            );
+            let slot: PyErrorSlot = Arc::new(Mutex::new(None));
+            let mut adapter = build_adapter(py, &obj, &slot).expect("build adapter");
+            let mut output = electric_output();
+            output.state.operating_mode = Some(OperatingMode::Heating);
+            adapter.core_output = output;
+            adapter.mode = OperatingMode::Heating;
+            adapter
+                .write_base_mode(OperatingMode::Heating)
+                .expect("mirror initial mode");
+
+            // 1. A __slots__-only subclass whose rollback load_state succeeds
+            //    still returns ComponentRollback::Restored.
+            let saved = adapter.save_state().expect("save_state");
+            obj.setattr("value", 99).expect("mutate slot value");
+            let outcome = adapter.rollback_state(&saved);
+            assert!(
+                matches!(outcome, ComponentRollback::Restored),
+                "clean __slots__ rollback must return Restored, got: {outcome:?}"
+            );
+            assert_eq!(
+                obj.getattr("value")
+                    .expect("value")
+                    .extract::<i64>()
+                    .expect("i64"),
+                10,
+                "clean __slots__ rollback restored slot value"
+            );
+
+            // 2. When a __slots__-only subclass raises in load_state during
+            //    rollback, there is no __dict__ snapshot to undo slot
+            //    mutations, so rollback_state must return Corrupted while still
+            //    restoring the mirrored base mode.
+            obj.setattr("value", 20).expect("set value=20");
+            obj.setattr("fail_load", true).expect("enable fail_load");
+            let saved_fail = adapter.save_state().expect("save_state before hook fail");
+            adapter
+                .write_base_mode(OperatingMode::Cooling)
+                .expect("overwrite base mode before rollback");
+            let outcome = adapter.rollback_state(&saved_fail);
+            match outcome {
+                ComponentRollback::Corrupted(HaresError::HostEquipment {
+                    operation,
+                    message,
+                    ..
+                }) => {
+                    assert_eq!(operation, "load_state");
+                    assert!(
+                        message.contains("__slots__-only"),
+                        "expected __slots__-only diagnostic, got: {message}"
+                    );
+                }
+                other => {
+                    panic!(
+                        "__slots__-only hook failure during rollback must return Corrupted(HostEquipment), got: {other:?}"
+                    );
+                }
+            }
+            let base = obj
+                .cast::<PyCustomEquipment>()
+                .expect("PyCustomEquipment base");
+            assert_eq!(
+                operating_mode_from(base.borrow().current_mode),
+                OperatingMode::Heating,
+                "mirrored base mode is still restored on __slots__-only rollback failure"
+            );
+            assert!(
+                crate::py_bridge::take_py_error(&slot).is_some(),
+                "hook exception stays stashed in the error slot"
+            );
+        });
     }
 }

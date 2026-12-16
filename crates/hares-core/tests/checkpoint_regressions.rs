@@ -1655,6 +1655,42 @@ fn multi_bus_checkpoint_restores_per_bus_switchover_state() {
     );
 }
 
+/// The runtime sidecar's published sub-bus coupling must agree with the
+/// checkpoint's resolved grid. A foreign isolation flag changes the public
+/// bus voltage and energization view even when every other field matches.
+#[test]
+fn prepare_restore_rejects_published_sub_bus_isolation_mismatch() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+    let mut donor = build_multi_bus_dwelling(dir.path(), transfer);
+    donor.step().expect("utility-up step");
+    let checkpoint = donor.save_checkpoint().expect("save checkpoint");
+    let mut runtime = donor.save_runtime_state();
+    let sub = runtime
+        .published_grid
+        .sub_buses
+        .first_mut()
+        .expect("the multi-bus fixture publishes its sub-bus");
+    sub.isolated_from_main = !sub.isolated_from_main;
+
+    let mut restored = build_multi_bus_dwelling(dir.path(), transfer);
+    let checkpoint_before = restored.save_checkpoint().expect("save before restore");
+    let runtime_before = restored.save_runtime_state();
+    let err = restored
+        .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+        .map(|_| ())
+        .expect_err("the inconsistent published grid refuses the restore");
+    assert!(
+        err.to_string().contains("published grid"),
+        "the refusal names the inconsistent view: {err}"
+    );
+    assert_eq!(
+        restored.save_checkpoint().expect("save after refusal"),
+        checkpoint_before
+    );
+    assert_eq!(restored.save_runtime_state(), runtime_before);
+}
+
 /// Resuming a mid-outage multi-bus checkpoint when `set_grid_voltage(0.0)`
 /// is applied *after* `load_checkpoint` must match the uninterrupted run on
 /// bits rather than replaying the immediate-transfer leading edge.
@@ -1934,4 +1970,247 @@ fn corrupted_electrical_checkpoint_is_rejected_without_mutating_the_dwelling() {
             "a rejected electrical checkpoint changed the dwelling"
         );
     }
+}
+
+/// An actor whose `load_state` fails unconditionally, driving both the
+/// incoming checkpoint load and the rollback reload to fail so
+/// `Dwelling::load_checkpoint` returns `HaresError::DwellingCorrupted`.
+struct UnrecoverableLoadActor;
+
+impl hares_core::Actor for UnrecoverableLoadActor {
+    fn name(&self) -> &str {
+        "unrecoverable_load_actor"
+    }
+
+    fn output_variables(&self) -> &[hares_types::TelemetryField] {
+        &[]
+    }
+
+    fn decide(
+        &mut self,
+        _env: &hares_types::EnvironmentState,
+        _out: &mut Vec<hares_control::DispatchRequest>,
+    ) {
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, hares_types::HaresError> {
+        Ok(vec![1])
+    }
+
+    fn load_state(&mut self, _data: &[u8]) -> Result<(), hares_types::HaresError> {
+        Err(hares_types::HaresError::Control(
+            "actor refuses every load".to_string(),
+        ))
+    }
+}
+
+/// An actor that rejects corrupted incoming bytes but accepts its own saved
+/// blob during rollback, modelling an ordinary recoverable restore failure.
+struct ValidatingLoadActor {
+    state: u8,
+}
+
+impl hares_core::Actor for ValidatingLoadActor {
+    fn name(&self) -> &str {
+        "validating_load_actor"
+    }
+
+    fn output_variables(&self) -> &[hares_types::TelemetryField] {
+        &[]
+    }
+
+    fn decide(
+        &mut self,
+        _env: &hares_types::EnvironmentState,
+        _out: &mut Vec<hares_control::DispatchRequest>,
+    ) {
+        self.state = self.state.wrapping_add(1);
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, hares_types::HaresError> {
+        Ok(vec![self.state])
+    }
+
+    fn load_state(&mut self, data: &[u8]) -> Result<(), hares_types::HaresError> {
+        if data.len() != 1 {
+            return Err(hares_types::HaresError::Control(
+                "validating_load_actor expects a single byte".to_string(),
+            ));
+        }
+        self.state = data[0];
+        Ok(())
+    }
+}
+
+/// When `Dwelling::load_checkpoint` fails component rollback and returns
+/// `HaresError::DwellingCorrupted`, the dwelling latches its terminal and
+/// failed state so subsequent `step()`, `save_checkpoint()`, `finish()`, and
+/// `load_checkpoint()` calls all fail closed.
+#[test]
+fn load_checkpoint_corrupted_rollback_latches_terminal_and_fails_closed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_toml, mut dwelling) = build_dwelling_with_base_load(dir.path());
+    dwelling
+        .add_actor(Box::new(UnrecoverableLoadActor))
+        .expect("register actor");
+
+    dwelling.step().expect("initial step");
+    let valid_checkpoint = dwelling.save_checkpoint().expect("save checkpoint");
+
+    let err = dwelling
+        .load_checkpoint(valid_checkpoint.clone())
+        .expect_err("rollback failure must return DwellingCorrupted");
+    assert!(
+        matches!(err, hares_types::HaresError::DwellingCorrupted(_)),
+        "expected DwellingCorrupted, got: {err:?}"
+    );
+    assert!(
+        dwelling.has_terminal_error(),
+        "DwellingCorrupted must latch terminal_error"
+    );
+    assert!(dwelling.failed, "DwellingCorrupted must latch failed");
+
+    let step_err = dwelling
+        .step()
+        .expect_err("corrupted dwelling must refuse step()");
+    assert!(
+        matches!(step_err, hares_types::HaresError::Simulation(_)),
+        "step() on corrupted dwelling must fail closed, got: {step_err:?}"
+    );
+
+    let save_err = dwelling
+        .save_checkpoint()
+        .expect_err("corrupted dwelling must refuse save_checkpoint()");
+    assert!(
+        matches!(save_err, hares_types::HaresError::Simulation(_)),
+        "save_checkpoint() on corrupted dwelling must fail closed, got: {save_err:?}"
+    );
+
+    let finish_err = dwelling
+        .finish()
+        .expect_err("corrupted dwelling must refuse finish()");
+    assert!(
+        matches!(finish_err, hares_types::HaresError::DwellingCorrupted(_)),
+        "finish() on corrupted dwelling must return DwellingCorrupted, got: {finish_err:?}"
+    );
+
+    let reload_err = dwelling
+        .load_checkpoint(valid_checkpoint)
+        .expect_err("corrupted dwelling must refuse subsequent load_checkpoint()");
+    assert!(
+        matches!(reload_err, hares_types::HaresError::DwellingCorrupted(_)),
+        "subsequent load_checkpoint() must stay DwellingCorrupted, got: {reload_err:?}"
+    );
+}
+
+/// Even when `finish()` has already cached a `RunResult`, or when corruption
+/// occurs at step 0 before any step has executed, a subsequent `finish()` on a
+/// corrupted dwelling must fail closed with `HaresError::DwellingCorrupted`.
+#[test]
+fn load_checkpoint_corrupted_fails_finish_closed_after_prior_finish_and_at_step_zero() {
+    // 1. Previously finished dwelling (cached `run_result` must be cleared).
+    let dir_finished = tempfile::tempdir().expect("temp dir");
+    let (_toml, mut finished_dwelling) = build_dwelling_with_base_load(dir_finished.path());
+    finished_dwelling
+        .add_actor(Box::new(UnrecoverableLoadActor))
+        .expect("register actor");
+
+    finished_dwelling.step().expect("initial step");
+    let cp = finished_dwelling
+        .save_checkpoint()
+        .expect("save checkpoint");
+    let _cached = finished_dwelling
+        .finish()
+        .expect("finish before corruption");
+
+    let err = finished_dwelling
+        .load_checkpoint(cp)
+        .expect_err("rollback failure after finish must return DwellingCorrupted");
+    assert!(
+        matches!(err, hares_types::HaresError::DwellingCorrupted(_)),
+        "expected DwellingCorrupted, got: {err:?}"
+    );
+
+    let finish_err = finished_dwelling
+        .finish()
+        .expect_err("finish() must fail closed after corruption even if run_result was cached");
+    assert!(
+        matches!(finish_err, hares_types::HaresError::DwellingCorrupted(_)),
+        "expected DwellingCorrupted from finish(), got: {finish_err:?}"
+    );
+
+    // 2. Step-0 dwelling (must return DwellingCorrupted, not step-0 Simulation error).
+    let dir_step_zero = tempfile::tempdir().expect("temp dir");
+    let (_toml, mut step_zero_dwelling) = build_dwelling_with_base_load(dir_step_zero.path());
+    step_zero_dwelling
+        .add_actor(Box::new(UnrecoverableLoadActor))
+        .expect("register actor");
+
+    let step_zero_cp = step_zero_dwelling
+        .save_checkpoint()
+        .expect("save step-0 checkpoint");
+    let err = step_zero_dwelling
+        .load_checkpoint(step_zero_cp)
+        .expect_err("rollback failure at step 0 must return DwellingCorrupted");
+    assert!(
+        matches!(err, hares_types::HaresError::DwellingCorrupted(_)),
+        "expected DwellingCorrupted at step 0, got: {err:?}"
+    );
+
+    let finish_err = step_zero_dwelling
+        .finish()
+        .expect_err("finish() at step 0 must fail closed with DwellingCorrupted");
+    assert!(
+        matches!(finish_err, hares_types::HaresError::DwellingCorrupted(_)),
+        "expected DwellingCorrupted from step-0 finish(), got: {finish_err:?}"
+    );
+}
+
+/// An ordinary typed restore failure whose rollback succeeds must NOT latch
+/// terminal or failed state: the dwelling stays unchanged and continues to
+/// step and checkpoint normally.
+#[test]
+fn load_checkpoint_ordinary_typed_failure_stays_recoverable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_toml, mut dwelling) = build_dwelling_with_base_load(dir.path());
+    dwelling
+        .add_actor(Box::new(ValidatingLoadActor { state: 7 }))
+        .expect("register actor");
+
+    dwelling.step().expect("initial step");
+    let before = dwelling.save_checkpoint().expect("save checkpoint");
+
+    let mut bad = before.clone();
+    bad.actor_states
+        .iter_mut()
+        .find(|state| state.name == "validating_load_actor")
+        .expect("validating_load_actor checkpoint entry")
+        .blob = vec![1, 2, 3];
+
+    let err = dwelling
+        .load_checkpoint(bad)
+        .expect_err("bad actor blob must be rejected");
+    assert!(
+        !matches!(err, hares_types::HaresError::DwellingCorrupted(_)),
+        "successful rollback must not return DwellingCorrupted, got: {err:?}"
+    );
+    assert!(
+        !dwelling.has_terminal_error(),
+        "ordinary restore failure must not latch terminal_error"
+    );
+    assert!(
+        !dwelling.failed,
+        "ordinary restore failure must not latch failed"
+    );
+
+    assert_eq!(
+        dwelling
+            .save_checkpoint()
+            .expect("dwelling remains checkpointable"),
+        before,
+        "dwelling state must be unchanged after rolled-back restore failure"
+    );
+    dwelling
+        .step()
+        .expect("dwelling remains steppable after rolled-back restore failure");
 }

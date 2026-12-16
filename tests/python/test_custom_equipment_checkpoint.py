@@ -41,7 +41,12 @@ from hares import (
     TelemetryField,
     ThermalCategory,
 )
-from hares._hares import HaresCallbackError, HaresConfigError, HaresEquipmentError
+from hares._hares import (
+    HaresCallbackError,
+    HaresConfigError,
+    HaresEquipmentError,
+    HaresSimulationError,
+)
 from hares.simulation_plan import SimulationPlan
 
 
@@ -978,6 +983,180 @@ def test_deeply_nested_namespace_checkpoints_and_rolls_back():
     # (clear the rolled-back failure flag first).
     store.corrupt_and_fail = False
     dw.load_state(snapshot)
+
+
+def test_failed_rollback_namespace_restore_corrupts_dwelling_and_fails_closed():
+    """If both the rollback hook and detached RollbackPoint restoration fail,
+    the dwelling latches DwellingCorrupted with the hook exception chained as
+    ``__cause__`` and fails closed on every later operation."""
+    captured: dict[str, StatefulStore] = {}
+
+    class BrokenRollbackStore(StatefulStore):
+        def __init__(self, store_map: dict[str, StatefulStore]) -> None:
+            super().__init__(store_map, fail_load_always=True)
+            self.break_namespace_restore = False
+
+        def __getattribute__(self, name: str):
+            if name == "__dict__" and object.__getattribute__(
+                self, "break_namespace_restore"
+            ):
+                raise RuntimeError("namespace restore failed")
+            return super().__getattribute__(name)
+
+        def load_state(self, state: bytes) -> None:
+            self.energy_j = -1.0
+            self.break_namespace_restore = True
+            raise StoreFailure("load_state failed", 2)
+
+    bp = _blueprint()
+    bp.add_custom_equipment(lambda: BrokenRollbackStore(captured))
+    dw = bp.build()
+    dw.initialize()
+    dw.step()
+    snapshot = bytes(dw.save_state())
+    dw.step()
+
+    # The pre-restore save_state succeeds (break_namespace_restore is False),
+    # then load_state mutates energy_j, flips break_namespace_restore, and
+    # raises StoreFailure. Both the incoming load and the rollback pass then
+    # fail to restore __dict__, so the dwelling latches DwellingCorrupted.
+    with pytest.raises(HaresSimulationError, match="reloading the previous") as excinfo:
+        dw.load_state(snapshot)
+    assert isinstance(excinfo.value.__cause__, StoreFailure)
+    assert "load_state" in [
+        frame.name for frame in traceback.extract_tb(excinfo.value.__cause__.__traceback__)
+    ]
+
+    # Every later operation fails closed with the latched corruption error.
+    with pytest.raises(HaresSimulationError, match="reloading the previous"):
+        dw.step()
+    with pytest.raises(HaresSimulationError, match="reloading the previous"):
+        dw.save_state()
+    with pytest.raises(HaresSimulationError, match="reloading the previous"):
+        dw.load_state(snapshot)
+    with pytest.raises(HaresSimulationError, match="reloading the previous"):
+        dw.finish()
+
+
+def test_slots_only_custom_equipment_rollback_distinguishes_clean_from_corrupted():
+    """A ``__slots__``-only subclass has no ``__dict__`` snapshot: a rollback
+    whose ``load_state`` succeeds leaves the dwelling healthy, whereas a
+    rollback whose ``load_state`` raises latches DwellingCorrupted fail-closed."""
+
+    class SlotsStore(CustomEquipment):
+        __slots__ = ("_captured", "instance_name", "energy_j", "fail_load")
+
+        def __init__(
+            self,
+            captured: dict[str, SlotsStore],
+            *,
+            name: str = "SlotsStore",
+            fail_load: bool = False,
+        ) -> None:
+            super().__init__()
+            self._captured = captured
+            self.instance_name = name
+            self.energy_j = 0.0
+            self.fail_load = fail_load
+
+        def descriptor(self) -> EquipmentDescriptor:
+            return EquipmentDescriptor(
+                name=self.instance_name,
+                end_use=EndUse.OTHER,
+                equipment_type="SlotsStore",
+                core_capabilities=CoreCapabilities.ELECTRIC | CoreCapabilities.HAS_MODE,
+                telemetry_fields=[TelemetryField("charge", "W", "power")],
+            )
+
+        def ports(self):
+            return [PortDeclaration.electrical(), PortDeclaration.thermal(1)]
+
+        def init(self, context):
+            self._captured[self.instance_name] = self
+            return CoreOutput(
+                electric_w=0.0,
+                electric_convention="consumption",
+                operating_mode=Mode.Off,
+            )
+
+        def step(self, env, dt_s, ports):
+            self.energy_j += 250.0 * dt_s
+            ports.add_electrical(active_power_w=250.0)
+            ports.add_thermal(
+                zone=1, sensible_w=250.0, category=ThermalCategory.InternalGain
+            )
+            self.set_output("charge", self.energy_j)
+            self.set_stored_energy_j(self.energy_j)
+            return CoreOutput(
+                electric_w=250.0,
+                electric_convention="consumption",
+                operating_mode=Mode.Charging,
+            )
+
+        def save_state(self) -> bytes:
+            return repr(self.energy_j).encode()
+
+        def load_state(self, state: bytes) -> None:
+            self.energy_j = -1.0
+            if self.fail_load:
+                raise StoreFailure("slots load_state failed", 4)
+            self.energy_j = float(state.decode())
+
+        def checkpoint_version(self) -> int:
+            return 1
+
+    # 1. Clean rollback of a __slots__-only subclass (triggered by a second
+    #    equipment rejecting the incoming load) keeps the dwelling intact.
+    slots_captured: dict[str, SlotsStore] = {}
+    failing_captured: dict[str, StatefulStore] = {}
+    bp_ok = _blueprint()
+    bp_ok.add_custom_equipment(lambda: SlotsStore(slots_captured, name="SlotsA"))
+    bp_ok.add_custom_equipment(
+        lambda: StatefulStore(failing_captured, name="FailingB", fail_load_once=True)
+    )
+    dw_ok = bp_ok.build()
+    dw_ok.initialize()
+    dw_ok.step()
+    snap_ok = bytes(dw_ok.save_state())
+    dw_ok.step()
+    pre_restore_energy = slots_captured["SlotsA"].energy_j
+    assert not hasattr(slots_captured["SlotsA"], "__dict__")
+
+    with pytest.raises(StoreFailure, match="load_state failed"):
+        dw_ok.load_state(snap_ok)
+    assert slots_captured["SlotsA"].energy_j == pre_restore_energy
+    dw_ok.step()
+
+    # 2. A __slots__-only subclass that raises during rollback has no __dict__
+    #    snapshot to undo its slot mutation, so the dwelling latches
+    #    DwellingCorrupted and fails closed on every subsequent call.
+    corrupt_captured: dict[str, SlotsStore] = {}
+    bp_corrupt = _blueprint()
+    bp_corrupt.add_custom_equipment(
+        lambda: SlotsStore(corrupt_captured, name="SlotsBroken", fail_load=True)
+    )
+    dw_corrupt = bp_corrupt.build()
+    dw_corrupt.initialize()
+    dw_corrupt.step()
+    snap_corrupt = bytes(dw_corrupt.save_state())
+    dw_corrupt.step()
+
+    with pytest.raises(HaresSimulationError, match="reloading the previous") as excinfo:
+        dw_corrupt.load_state(snap_corrupt)
+    assert "__slots__-only" in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, StoreFailure)
+    assert "load_state" in [
+        frame.name for frame in traceback.extract_tb(excinfo.value.__cause__.__traceback__)
+    ]
+
+    with pytest.raises(HaresSimulationError, match="reloading the previous"):
+        dw_corrupt.step()
+    with pytest.raises(HaresSimulationError, match="reloading the previous"):
+        dw_corrupt.save_state()
+    with pytest.raises(HaresSimulationError, match="reloading the previous"):
+        dw_corrupt.load_state(snap_corrupt)
+    with pytest.raises(HaresSimulationError, match="reloading the previous"):
+        dw_corrupt.finish()
 
 
 # ---------------------------------------------------------------------------

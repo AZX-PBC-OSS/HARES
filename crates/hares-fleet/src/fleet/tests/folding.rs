@@ -2475,11 +2475,13 @@ fn frequency_and_price_overrides_apply_to_every_dwelling() {
     );
 
     // The price: the fleet-wide signal lands on every home.
-    fleet.set_price_signal_all(PriceSignal {
-        electricity_price: Some(0.42),
-        export_price: None,
-        ghg_intensity: None,
-    });
+    fleet
+        .set_price_signal_all(PriceSignal {
+            electricity_price: Some(0.42),
+            export_price: None,
+            ghg_intensity: None,
+        })
+        .expect("the fleet-wide price signal applies");
     for (index, dwelling) in fleet.dwellings.iter().enumerate() {
         assert_eq!(
             dwelling.price_signal().electricity_price,

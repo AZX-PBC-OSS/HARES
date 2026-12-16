@@ -1,0 +1,1695 @@
+//! Behavioral tests for the fleet snapshot wire format and atomic restore:
+//! full and subset round-trips, counterfactual twin parity, rollback,
+//! poisoning, reseed determinism, and the fail-closed wire matrix.
+
+use super::*;
+use crate::FleetSnapshot;
+use hares_core::ActorInterest;
+use hares_types::{AcrossHomes, ControlCapabilities};
+
+/// The exclusivity locks every stepping test holds: the coverage build runs
+/// the suite in one process on shared threads, the step-handoff allocation
+/// witness's accumulator is process-global, and the parse-count measurements
+/// assert exact deltas of the process-global parse counters, so a sibling
+/// construction between samples would corrupt them.
+fn exclusive() -> (
+    std::sync::MutexGuard<'static, ()>,
+    std::sync::MutexGuard<'static, ()>,
+) {
+    let step = FLEET_STEP_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let parse = PARSE_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    (step, parse)
+}
+
+fn build_fleet(dir: &Path, count: usize, n_threads: usize) -> SteppableFleet {
+    let mut configs = build_valid_configs(dir, count);
+    // A checkpoint carries no file or callback state, so the fixture's
+    // reports restore only from memory destinations.
+    for config in &mut configs {
+        for report in &mut config.settings.sim_config.reports {
+            report.destination = hares_input::Destination::Memory;
+        }
+    }
+    let (fleet, errors) =
+        SteppableFleet::from_configs(configs, n_threads).expect("build steppable fleet");
+    assert!(errors.is_empty(), "every fixture home builds");
+    fleet
+}
+
+/// Each dwelling's checkpoint as a canonical JSON string: a bitwise
+/// comparison key for the physics and decision state (the runtime sidecar's
+/// restore marker is deliberately excluded). `serde_json::Map` is a
+/// `BTreeMap`, so map order is canonical, and `float_roundtrip`'s exact
+/// `f64` formatting (signed zero included) makes the string comparison
+/// 0-ULP.
+fn checkpoints(fleet: &SteppableFleet) -> Vec<String> {
+    fleet
+        .dwellings
+        .iter()
+        .map(|dwelling| {
+            let checkpoint = dwelling.save_checkpoint().expect("the checkpoint saves");
+            let value = serde_json::to_value(&checkpoint).expect("the checkpoint is JSON-safe");
+            serde_json::to_string(&value).expect("the value serializes")
+        })
+        .collect()
+}
+
+/// A stateful, interest-declaring actor whose per-step counter is published
+/// and checkpointed: a restore that dropped its state diverges.
+struct StepCounterActor {
+    steps: u64,
+    telemetry: Telemetry,
+}
+
+impl StepCounterActor {
+    const NAME: &str = "snapshot_step_counter";
+    const COLUMN: &str = "steps";
+
+    const OUTPUT_VARIABLES: &'static [TelemetryField] = &[TelemetryField::full(
+        Self::COLUMN,
+        Unit::Dimensionless,
+        VariableKind::Quantity {
+            across_homes: AcrossHomes::Mean,
+        },
+        Aggregation::Last,
+        Sampling::InstantAtEnd,
+        "the actor's per-step counter",
+    )];
+
+    fn new() -> Self {
+        Self {
+            steps: 0,
+            telemetry: Telemetry::from_fields(Self::OUTPUT_VARIABLES),
+        }
+    }
+}
+
+impl Actor for StepCounterActor {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn output_variables(&self) -> &[TelemetryField] {
+        Self::OUTPUT_VARIABLES
+    }
+
+    fn telemetry(&self) -> Option<&Telemetry> {
+        Some(&self.telemetry)
+    }
+
+    fn interests(&self) -> &[ActorInterest] {
+        &[ActorInterest::PriceSignalChange]
+    }
+
+    fn decide(&mut self, _env: &EnvironmentState, _out: &mut Vec<DispatchRequest>) {
+        self.steps += 1;
+        self.telemetry.set(Self::COLUMN, self.steps as f64);
+    }
+
+    fn save_state(&self) -> std::result::Result<Vec<u8>, HaresError> {
+        Ok(self.steps.to_le_bytes().to_vec())
+    }
+
+    fn load_state(&mut self, data: &[u8]) -> std::result::Result<(), HaresError> {
+        let bytes: [u8; 8] = data.try_into().map_err(|_| {
+            HaresError::Control("snapshot_step_counter state must be 8 bytes".to_string())
+        })?;
+        self.steps = u64::from_le_bytes(bytes);
+        self.telemetry.set(Self::COLUMN, self.steps as f64);
+        Ok(())
+    }
+}
+
+/// An actor that records which threads execute its checkpoint hook.
+struct SaveThreadActor {
+    callers: Arc<Mutex<Vec<thread::ThreadId>>>,
+}
+
+impl Actor for SaveThreadActor {
+    fn name(&self) -> &str {
+        "snapshot_save_thread"
+    }
+
+    fn output_variables(&self) -> &[TelemetryField] {
+        &[]
+    }
+
+    fn decide(&mut self, _env: &EnvironmentState, _out: &mut Vec<DispatchRequest>) {}
+
+    fn save_state(&self) -> std::result::Result<Vec<u8>, HaresError> {
+        self.callers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(thread::current().id());
+        Ok(Vec::new())
+    }
+}
+
+/// An actor that panics when its checkpoint state loads: the Phase-1 fault
+/// the fleet's panic isolation and fatal latch exist for.
+struct PanicOnLoadActor;
+
+impl Actor for PanicOnLoadActor {
+    fn name(&self) -> &str {
+        "snapshot_panic_on_load"
+    }
+
+    fn output_variables(&self) -> &[TelemetryField] {
+        &[]
+    }
+
+    fn decide(&mut self, _env: &EnvironmentState, _out: &mut Vec<DispatchRequest>) {}
+
+    fn load_state(&mut self, _data: &[u8]) -> std::result::Result<(), HaresError> {
+        panic!("snapshot_panic_on_load refuses every load");
+    }
+}
+
+/// An actor that panics when its checkpoint state saves: exercises panic
+/// isolation on `SteppableFleet::snapshot` / `snapshot_state`.
+struct PanicOnSaveActor;
+
+impl Actor for PanicOnSaveActor {
+    fn name(&self) -> &str {
+        "snapshot_panic_on_save"
+    }
+
+    fn output_variables(&self) -> &[TelemetryField] {
+        &[]
+    }
+
+    fn decide(&mut self, _env: &EnvironmentState, _out: &mut Vec<DispatchRequest>) {}
+
+    fn save_state(&self) -> std::result::Result<Vec<u8>, HaresError> {
+        panic!("snapshot_panic_on_save refuses every save");
+    }
+}
+
+/// An actor whose checkpoint load fails after `fail_after` successful
+/// loads: `fail_after = 0` fails the first (checkpoint) load and its own
+/// rollback reload, and `fail_after = 1` fails only the rollback reload of
+/// the pre-call blob. These are the two rollback-failure faults the fleet's
+/// fatal latch exists for.
+struct FailOnLoadActor {
+    loads: u32,
+    fail_after: u32,
+}
+
+impl Actor for FailOnLoadActor {
+    fn name(&self) -> &str {
+        "snapshot_fail_on_load"
+    }
+
+    fn output_variables(&self) -> &[TelemetryField] {
+        &[]
+    }
+
+    fn decide(&mut self, _env: &EnvironmentState, _out: &mut Vec<DispatchRequest>) {}
+
+    fn load_state(&mut self, _data: &[u8]) -> std::result::Result<(), HaresError> {
+        if self.loads >= self.fail_after {
+            return Err(HaresError::Control(
+                "snapshot_fail_on_load refuses the load".to_string(),
+            ));
+        }
+        self.loads += 1;
+        Ok(())
+    }
+}
+
+fn add_step_counter(fleet: &mut SteppableFleet) {
+    for dwelling in &mut fleet.dwellings {
+        dwelling
+            .add_actor(Box::new(StepCounterActor::new()))
+            .expect("the counter actor registers");
+    }
+}
+
+fn step_counter(fleet: &SteppableFleet, dwelling_index: usize) -> u64 {
+    let checkpoint = fleet.dwellings[dwelling_index]
+        .save_checkpoint()
+        .expect("the counter dwelling checkpoints");
+    let state = checkpoint
+        .actor_states
+        .iter()
+        .find(|state| state.name == StepCounterActor::NAME)
+        .expect("the counter actor has checkpoint state");
+    u64::from_le_bytes(
+        state
+            .blob
+            .as_slice()
+            .try_into()
+            .expect("the counter state is eight bytes"),
+    )
+}
+
+/// The first equipment that accepts a thermostat setpoint, so a queued
+/// control reaches real physics.
+fn thermostat_name(fleet: &SteppableFleet, index: usize) -> String {
+    fleet
+        .equipment_descriptors(index)
+        .expect("the dwelling exists")
+        .into_iter()
+        .find(|descriptor| {
+            descriptor
+                .control_capabilities
+                .contains(ControlCapabilities::THERMAL_SETPOINT)
+        })
+        .expect("the fixture home has a thermostat")
+        .name
+}
+
+fn queued_setpoint() -> ControlSignal {
+    ControlSignal::ThermalSetpoint {
+        heating_setpoint_c: Some(15.0),
+        cooling_setpoint_c: None,
+        deadband_c: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full and subset round-trips.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn snapshot_capture_uses_the_fleet_step_pool() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 8, 2);
+    let callers = Arc::new(Mutex::new(Vec::new()));
+    for dwelling in &mut fleet.dwellings {
+        dwelling
+            .add_actor(Box::new(SaveThreadActor {
+                callers: Arc::clone(&callers),
+            }))
+            .expect("the thread-recording actor registers");
+    }
+    callers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+
+    let caller = thread::current().id();
+    fleet.snapshot_state(None).expect("the snapshot encodes");
+    let callers = callers.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(callers.len(), 8, "every actor checkpoints once");
+    assert!(
+        callers.iter().any(|thread_id| *thread_id != caller),
+        "multi-home capture runs on the fleet's worker pool"
+    );
+}
+
+#[test]
+fn snapshot_capture_rejects_a_non_finite_price_instead_of_emitting_an_undecodable_frame() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 2, 1);
+    fleet
+        .set_price_signal_all(PriceSignal {
+            electricity_price: Some(f64::NAN),
+            export_price: None,
+            ghg_intensity: None,
+        })
+        .expect("the Rust price setter accepts the signal");
+
+    assert!(matches!(
+        fleet.snapshot(None),
+        Err(FleetError::SnapshotCapture { index: 0, .. })
+    ));
+    assert!(matches!(
+        fleet.snapshot_state(None),
+        Err(FleetError::SnapshotCapture { index: 0, .. })
+    ));
+}
+
+#[test]
+fn full_snapshot_round_trips_metadata_and_restores_physics() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 2);
+
+    for _ in 0..3 {
+        fleet.step().expect("steps run");
+    }
+    let expected = checkpoints(&fleet);
+
+    let bytes = fleet.snapshot_state(None).expect("the snapshot encodes");
+    let snapshot = FleetSnapshot::from_bytes(&bytes).expect("the snapshot decodes");
+    assert_eq!(snapshot.fleet_len(), 3);
+    assert_eq!(snapshot.current_step(), 3);
+    assert_eq!(snapshot.total_steps(), fleet.total_steps());
+    assert_eq!(
+        snapshot.time_res_s().to_bits(),
+        fleet.time_res_s().to_bits()
+    );
+    assert!(snapshot.is_full());
+    assert!(!snapshot.is_empty());
+    assert_eq!(snapshot.len(), 3);
+    assert_eq!(snapshot.indices().collect::<Vec<_>>(), vec![0, 1, 2]);
+
+    for _ in 0..4 {
+        fleet.step().expect("steps run past the snapshot");
+    }
+    assert_eq!(fleet.current_step(), 7);
+
+    fleet
+        .restore_state(&bytes, None)
+        .expect("the snapshot restores");
+    assert_eq!(fleet.current_step(), 3);
+    assert_eq!(checkpoints(&fleet), expected);
+}
+
+// `set_thermal_invariant_failure_for_test` is `#[cfg(any(test, debug_assertions))]`
+// gated, so the test compiles only where the hook exists (test builds with
+// debug assertions on, not the release-derived bench profile).
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_refuses_a_dwelling_clock_behind_the_fleet_after_a_step_error() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 2, 1);
+    fleet.dwellings[1].set_thermal_invariant_failure_for_test();
+
+    let results = fleet.step().expect("one home's error is per-dwelling");
+    assert!(results[0].is_ok());
+    assert!(matches!(results[1], Err(SimError::Engine { .. })));
+    assert_eq!(fleet.current_step(), 1);
+    assert_eq!(
+        fleet.dwellings[1]
+            .save_checkpoint()
+            .expect("the failed home still checkpoints")
+            .timestep_index,
+        0,
+        "the refused step does not advance the dwelling clock"
+    );
+
+    let err = fleet
+        .snapshot(None)
+        .map(|_| ())
+        .expect_err("a frame cannot carry disagreement with the fleet clock");
+    assert!(
+        matches!(err, FleetError::SnapshotCapture { index: 1, .. }),
+        "got: {err:?}"
+    );
+    assert!(matches!(
+        fleet.snapshot_state(None),
+        Err(FleetError::SnapshotCapture { index: 1, .. })
+    ));
+}
+
+#[test]
+fn same_step_subset_restore_touches_only_the_selected_dwelling() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 1);
+
+    for _ in 0..3 {
+        fleet.step().expect("steps run");
+    }
+
+    let subset = fleet
+        .snapshot_state(Some(&[1]))
+        .expect("the subset encodes");
+    let checkpoints_before = checkpoints(&fleet);
+
+    // Dirty an unselected home and the selected home: the restore must reset
+    // only the selected home's runtime sidecar and leave every checkpoint,
+    // and the unselected home's override, untouched.
+    fleet
+        .set_grid_voltage(0, 1.1)
+        .expect("an unselected home's override");
+    fleet
+        .set_grid_voltage(1, 1.3)
+        .expect("the selected home's override");
+
+    fleet
+        .restore_state(&subset, None)
+        .expect("the subset restores");
+
+    assert_eq!(fleet.current_step(), 3, "a subset restore keeps the step");
+    assert_eq!(
+        fleet.dwellings[1]
+            .save_runtime_state()
+            .grid_voltage_override_pu,
+        None,
+        "the selected home's runtime sidecar is restored"
+    );
+    assert_eq!(
+        fleet.dwellings[0]
+            .save_runtime_state()
+            .grid_voltage_override_pu,
+        Some(1.1),
+        "the unselected home's override is untouched"
+    );
+    assert_eq!(
+        checkpoints(&fleet),
+        checkpoints_before,
+        "no dwelling's checkpoint changed"
+    );
+}
+
+#[test]
+fn stale_step_subset_restore_is_rejected_without_mutation() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 1);
+
+    for _ in 0..3 {
+        fleet.step().expect("steps run");
+    }
+    let subset = fleet
+        .snapshot_state(Some(&[1]))
+        .expect("the subset encodes");
+
+    for _ in 0..2 {
+        fleet.step().expect("steps run past the subset step");
+    }
+    let before = fleet.snapshot_state(None).expect("the fleet snapshots");
+
+    let err = fleet
+        .restore_state(&subset, None)
+        .expect_err("a stale-step subset restore is refused");
+    assert!(
+        matches!(err, FleetError::SnapshotMismatch { .. }),
+        "got: {err:?}"
+    );
+    assert_eq!(
+        fleet.snapshot_state(None).expect("the fleet snapshots"),
+        before,
+        "the refused subset restore changes nothing"
+    );
+}
+
+#[test]
+fn unsorted_subset_indices_are_canonicalized_in_ascending_wire_order() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 1);
+
+    for _ in 0..2 {
+        fleet.step().expect("steps run");
+    }
+    let bytes = fleet
+        .snapshot_state(Some(&[2, 0]))
+        .expect("the unsorted subset encodes");
+    let snapshot = FleetSnapshot::from_bytes(&bytes).expect("the subset decodes");
+    assert_eq!(snapshot.indices().collect::<Vec<_>>(), vec![0, 2]);
+    assert!(!snapshot.is_full());
+    assert_eq!(snapshot.len(), 2);
+
+    // The canonical frame restores both selected homes in place.
+    fleet
+        .restore_state(&bytes, None)
+        .expect("the canonicalized subset restores");
+    assert_eq!(fleet.current_step(), 2);
+}
+
+#[test]
+fn unfinishing_a_finished_fleet_resumes_stepping() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 2, 2);
+
+    for _ in 0..3 {
+        fleet.step().expect("steps run");
+    }
+    let bytes = fleet.snapshot_state(None).expect("the snapshot encodes");
+
+    while !fleet.is_finished() {
+        fleet.step().expect("steps run to the end");
+    }
+    assert!(fleet.is_finished());
+
+    fleet
+        .restore_state(&bytes, None)
+        .expect("the snapshot un-finishes the fleet");
+    assert!(!fleet.is_finished());
+    assert_eq!(fleet.current_step(), 3);
+    let results = fleet.step().expect("the restored fleet steps on");
+    assert!(results.iter().all(std::result::Result::is_ok));
+}
+
+// ---------------------------------------------------------------------------
+// Atomic rollback and fatal poisoning.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn atomic_rollback_on_corrupt_inner_payload_leaves_fleet_unchanged() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 2);
+
+    for _ in 0..3 {
+        fleet.step().expect("steps run");
+    }
+
+    let mut snapshot = fleet.snapshot(None).expect("the snapshot captures");
+    // A valid-CRC frame whose inner payload is corrupt: the checkpoint
+    // decodes, but its equipment blob cannot load, so Phase 1 fails for the
+    // middle and last homes.
+    for index in [1, 2] {
+        snapshot.entries[index].checkpoint.equipment_states[0].blob = vec![0xFF; 6];
+    }
+    let frame = snapshot.to_bytes().expect("the corrupt frame encodes");
+
+    let before = fleet.snapshot_state(None).expect("the fleet snapshots");
+    let err = fleet
+        .restore_state(&frame, None)
+        .expect_err("the corrupt inner payload refuses the restore");
+    let FleetError::RestoreFailed { index, bldg_id, .. } = err else {
+        panic!("expected a typed restore failure, got: {err:?}");
+    };
+    assert_eq!(index, 1, "the lowest failing index is reported");
+    assert_eq!(bldg_id, fleet.bldg_id(1).expect("the home exists"));
+    assert_eq!(
+        fleet.snapshot_state(None).expect("the fleet snapshots"),
+        before,
+        "a typed restore failure rolls the whole fleet back unchanged"
+    );
+}
+
+#[test]
+fn phase_one_panic_latches_fatal_and_fails_closed() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 2, 2);
+
+    fleet.dwellings[0]
+        .add_actor(Box::new(PanicOnLoadActor))
+        .expect("the panicking actor registers");
+
+    for _ in 0..2 {
+        fleet.step().expect("steps run");
+    }
+    let bytes = fleet.snapshot_state(None).expect("the snapshot encodes");
+
+    let err = fleet
+        .restore_state(&bytes, None)
+        .expect_err("the panicking load poisons the fleet");
+    assert!(
+        matches!(err, FleetError::CorruptedFleet { .. }),
+        "got: {err:?}"
+    );
+
+    // Read-only diagnostics stay accessible.
+    assert_eq!(fleet.len(), 2);
+    assert_eq!(fleet.current_step(), 2);
+    assert!(fleet.total_steps() > 0);
+    assert!(fleet.time_res_s() > 0.0);
+    assert!(!fleet.is_finished());
+    assert_eq!(fleet.bldg_ids().len(), 2);
+    assert!(fleet.telemetry(0).is_ok());
+    assert!(fleet.equipment_descriptors(0).is_ok());
+
+    // Every mutating, stepping, snapshot and restore call fails closed.
+    let corrupted = |err: FleetError| matches!(err, FleetError::CorruptedFleet { .. });
+    assert!(corrupted(fleet.step().expect_err("step fails closed")));
+    let mut results = Vec::new();
+    assert!(corrupted(
+        fleet
+            .step_into(&mut results)
+            .expect_err("step_into fails closed")
+    ));
+    assert!(corrupted(
+        fleet
+            .set_grid_voltage_all(1.0)
+            .expect_err("voltage fails closed")
+    ));
+    assert!(corrupted(
+        fleet
+            .set_grid_voltage(0, 1.0)
+            .expect_err("per-dwelling voltage fails closed")
+    ));
+    assert!(corrupted(
+        fleet
+            .set_frequency_all(60.0)
+            .expect_err("frequency fails closed")
+    ));
+    assert!(corrupted(
+        fleet
+            .set_frequency(0, 60.0)
+            .expect_err("per-dwelling frequency fails closed")
+    ));
+    assert!(corrupted(
+        fleet
+            .set_price_signal_all(PriceSignal::default())
+            .expect_err("set_price_signal_all fails closed")
+    ));
+    assert!(corrupted(
+        fleet
+            .update_price_signal_all(PriceSignal::default())
+            .expect_err("update_price_signal_all fails closed")
+    ));
+    assert!(corrupted(
+        fleet
+            .apply_control(0, "grid", ControlSignal::thermal_release())
+            .expect_err("apply_control fails closed")
+    ));
+    assert!(corrupted(
+        fleet.snapshot(None).expect_err("snapshot fails closed")
+    ));
+    assert!(corrupted(
+        fleet
+            .snapshot_state(None)
+            .expect_err("snapshot_state fails closed")
+    ));
+    assert!(corrupted(
+        fleet
+            .restore_state(&bytes, None)
+            .expect_err("restore_state fails closed")
+    ));
+    let snapshot = FleetSnapshot::from_bytes(&bytes).expect("the frame decodes standalone");
+    assert!(corrupted(
+        fleet
+            .restore(snapshot, None)
+            .expect_err("typed restore fails closed")
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Rollback-failure poisoning.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn failed_rollback_latches_fatal_and_fails_closed() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 2, 1);
+
+    // Dwelling 0 prepares but cannot roll back; dwelling 1 fails Phase 1, so
+    // the typed-error path rolls dwelling 0 back and the rollback failure
+    // must latch the fleet fatal.
+    fleet.dwellings[0]
+        .add_actor(Box::new(FailOnLoadActor {
+            loads: 0,
+            fail_after: 1,
+        }))
+        .expect("the rollback-failure actor registers");
+    for _ in 0..2 {
+        fleet.step().expect("steps run");
+    }
+
+    let mut snapshot = fleet.snapshot(None).expect("the snapshot captures");
+    snapshot.entries[1].checkpoint.equipment_states[0].blob = vec![0xFF; 6];
+    let frame = snapshot.to_bytes().expect("the frame encodes");
+
+    let err = fleet
+        .restore_state(&frame, None)
+        .expect_err("the failed rollback poisons the fleet");
+    let FleetError::CorruptedFleet { message } = err else {
+        panic!("expected a corrupted fleet, got: {err:?}");
+    };
+    assert!(
+        message.contains("index 1") && message.contains("rollback of dwelling 0"),
+        "the fatal cause retains the prepare failure and the rollback failure: {message}"
+    );
+    assert!(
+        matches!(
+            fleet.snapshot_state(None),
+            Err(FleetError::CorruptedFleet { .. })
+        ),
+        "the poisoned fleet refuses further snapshots"
+    );
+}
+
+#[test]
+fn internal_rollback_failure_latches_fatal_and_fails_closed() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 2, 1);
+
+    // Dwelling 0's checkpoint load fails and its own pre-call reload fails
+    // too, so Phase 1 leaves it inconsistent: the fleet must treat that as
+    // fatal rather than as a clean restore failure.
+    fleet.dwellings[0]
+        .add_actor(Box::new(FailOnLoadActor {
+            loads: 0,
+            fail_after: 0,
+        }))
+        .expect("the failing-load actor registers");
+    for _ in 0..2 {
+        fleet.step().expect("steps run");
+    }
+    let bytes = fleet.snapshot_state(None).expect("the snapshot encodes");
+
+    let err = fleet
+        .restore_state(&bytes, None)
+        .expect_err("the inconsistent dwelling poisons the fleet");
+    assert!(
+        matches!(err, FleetError::CorruptedFleet { .. }),
+        "got: {err:?}"
+    );
+    assert!(
+        matches!(
+            fleet.snapshot_state(None),
+            Err(FleetError::CorruptedFleet { .. })
+        ),
+        "the poisoned fleet refuses further snapshots"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Reseed determinism.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn deterministic_reseed_matches_equal_seeds_and_diverges_distinct_seeds() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 2, 1);
+
+    for _ in 0..2 {
+        fleet.step().expect("steps run");
+    }
+    let bytes = fleet.snapshot_state(None).expect("the snapshot encodes");
+    let subset = fleet
+        .snapshot_state(Some(&[1]))
+        .expect("the subset snapshot encodes");
+
+    let mut restored_seven = build_fleet(dir.path(), 2, 1);
+    restored_seven
+        .restore_state(&bytes, Some(7))
+        .expect("the seeded restore loads");
+    for _ in 0..3 {
+        restored_seven.step().expect("steps run");
+    }
+    let seven_a = checkpoints(&restored_seven);
+
+    restored_seven
+        .restore_state(&bytes, Some(7))
+        .expect("the same seed restores again");
+    for _ in 0..3 {
+        restored_seven.step().expect("steps run");
+    }
+    assert_eq!(
+        checkpoints(&restored_seven),
+        seven_a,
+        "equal seeds produce identical trajectories"
+    );
+
+    let mut restored_eight = build_fleet(dir.path(), 2, 1);
+    restored_eight
+        .restore_state(&bytes, Some(8))
+        .expect("the distinct seed restores");
+    for _ in 0..3 {
+        restored_eight.step().expect("steps run");
+    }
+    assert_ne!(
+        checkpoints(&restored_eight),
+        seven_a,
+        "distinct seeds diverge"
+    );
+
+    // A subset restore reseeds only its selected dwelling. Rewind through
+    // the full snapshot between branches so the subset remains at its valid
+    // clock step and the unselected dwelling starts each branch identically.
+    let mut subset_branch = |seed| {
+        restored_seven
+            .restore_state(&bytes, None)
+            .expect("the full rewind resets the branch");
+        restored_seven
+            .restore_state(&subset, Some(seed))
+            .expect("the seeded subset restore loads");
+        for _ in 0..3 {
+            restored_seven.step().expect("the subset branch steps");
+        }
+        checkpoints(&restored_seven)
+    };
+    let subset_seven_a = subset_branch(7);
+    let subset_seven_b = subset_branch(7);
+    assert_eq!(
+        subset_seven_b, subset_seven_a,
+        "equal seeds produce identical subset trajectories"
+    );
+    let subset_eight = subset_branch(8);
+    assert_eq!(
+        subset_eight[0], subset_seven_a[0],
+        "the unselected dwelling is not reseeded"
+    );
+    assert_ne!(
+        subset_eight[1], subset_seven_a[1],
+        "a distinct subset seed diverges only in the selected dwelling"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Continuous counterfactual twin parity.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn counterfactual_twin_restore_matches_continuous_reference_bitwise() {
+    for n_threads in [1usize, 2] {
+        counterfactual_twin_parity(n_threads);
+    }
+}
+
+fn counterfactual_twin_parity(n_threads: usize) {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut reference = build_fleet(dir.path(), 2, n_threads);
+    let mut twin = build_fleet(dir.path(), 2, n_threads);
+    add_step_counter(&mut reference);
+    add_step_counter(&mut twin);
+
+    let thermostat = thermostat_name(&reference, 0);
+
+    // Non-default grid, frequency and price overrides ride both branches.
+    for fleet in [&mut reference, &mut twin] {
+        fleet
+            .set_grid_voltage_all(1.05)
+            .expect("an in-band voltage");
+        fleet.set_frequency_all(59.8).expect("an in-band frequency");
+        fleet
+            .set_price_signal_all(PriceSignal {
+                electricity_price: Some(0.21),
+                export_price: Some(0.05),
+                ghg_intensity: Some(120.0),
+            })
+            .expect("a finite price signal");
+    }
+
+    let snapshot_step = 5u64;
+    for _ in 0..snapshot_step {
+        reference.step().expect("the reference steps");
+        twin.step().expect("the twin steps");
+    }
+
+    // A pre-snapshot queued control must survive the restore.
+    for fleet in [&mut reference, &mut twin] {
+        fleet
+            .apply_control(0, &thermostat, queued_setpoint())
+            .expect("the queued control lands");
+        fleet
+            .apply_control(1, &thermostat, queued_setpoint())
+            .expect("the queued control lands");
+    }
+
+    let bytes = twin.snapshot_state(None).expect("the twin snapshots");
+    let snapshot_counter = step_counter(&twin, 0);
+    assert_eq!(
+        snapshot_counter, 1,
+        "the sparse actor runs for the initial price, not every step"
+    );
+
+    // Divergent Branch A: different overrides and controls, stepped on.
+    twin.set_grid_voltage_all(1.2).expect("a divergent voltage");
+    twin.set_frequency_all(60.4).expect("a divergent frequency");
+    twin.set_price_signal_all(PriceSignal {
+        electricity_price: Some(0.9),
+        export_price: None,
+        ghg_intensity: None,
+    })
+    .expect("a divergent price");
+    for _ in 0..3 {
+        twin.step().expect("the divergent branch steps");
+    }
+    assert!(
+        step_counter(&twin, 0) > snapshot_counter,
+        "the divergent price wakes the sparse actor on Branch A"
+    );
+
+    // Restored Branch B: back to the snapshot step, then stepped in lockstep
+    // with the reference under the same controls.
+    twin.restore_state(&bytes, None).expect("the twin restores");
+    assert_eq!(twin.current_step(), snapshot_step);
+    assert_eq!(
+        step_counter(&twin, 0),
+        snapshot_counter,
+        "restore rewinds the sparse actor's decision state"
+    );
+
+    let end_step = 10u64;
+    for _ in snapshot_step..end_step {
+        for index in 0..reference.len() {
+            reference
+                .apply_control(index, &thermostat, queued_setpoint())
+                .expect("the lockstep control lands");
+            twin.apply_control(index, &thermostat, queued_setpoint())
+                .expect("the lockstep control lands");
+        }
+        reference.step().expect("the reference steps");
+        twin.step().expect("the restored twin steps");
+    }
+
+    assert_eq!(
+        checkpoints(&twin),
+        checkpoints(&reference),
+        "the restored twin matches the continuous reference bitwise (n_threads={n_threads})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed wire and selection matrix.
+// ---------------------------------------------------------------------------
+
+fn set_u16(frame: &mut [u8], offset: usize, value: u16) {
+    frame[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn set_u32(frame: &mut [u8], offset: usize, value: u32) {
+    frame[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn set_u64(frame: &mut [u8], offset: usize, value: u64) {
+    frame[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn recompute_crc(frame: &mut [u8]) {
+    let len = frame.len();
+    let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(&frame[..len - 4]);
+    frame[len - 4..].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn sample_frame(fleet: &mut SteppableFleet) -> Vec<u8> {
+    fleet
+        .snapshot_state(None)
+        .expect("the sample frame encodes")
+}
+
+#[test]
+fn from_bytes_rejects_malformed_frames() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 1);
+    for _ in 0..2 {
+        fleet.step().expect("steps run");
+    }
+    let valid = sample_frame(&mut fleet);
+
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&valid[..40]),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    let mut bad_magic = valid.clone();
+    bad_magic[0] ^= 0xFF;
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&bad_magic),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    let mut bad_crc = valid.clone();
+    let payload_byte = bad_crc.len() - 6;
+    bad_crc[payload_byte] ^= 0xFF;
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&bad_crc),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    let mut bad_envelope = valid.clone();
+    set_u16(&mut bad_envelope, 8, 2);
+    recompute_crc(&mut bad_envelope);
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&bad_envelope),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    let mut bad_flags = valid.clone();
+    set_u16(&mut bad_flags, 10, 1);
+    recompute_crc(&mut bad_flags);
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&bad_flags),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    let mut bad_version = valid.clone();
+    set_u32(&mut bad_version, 12, 999);
+    recompute_crc(&mut bad_version);
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&bad_version),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    let mut trailing = valid.clone();
+    let crc_at = trailing.len() - 4;
+    trailing.insert(crc_at, 0xAB);
+    recompute_crc(&mut trailing);
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&trailing),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    let mut overflow_len = valid.clone();
+    set_u64(&mut overflow_len, 52 + 16, u64::MAX);
+    recompute_crc(&mut overflow_len);
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&overflow_len),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    let mut non_ascending = valid.clone();
+    set_u64(&mut non_ascending, 52 + 24, 0);
+    recompute_crc(&mut non_ascending);
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&non_ascending),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    let mut out_of_range = valid.clone();
+    set_u64(&mut out_of_range, 52, 99);
+    recompute_crc(&mut out_of_range);
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&out_of_range),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    let mut zero_entries = valid.clone();
+    set_u32(&mut zero_entries, 48, 0);
+    recompute_crc(&mut zero_entries);
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&zero_entries),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    // The directory's bldg_id disagrees with the decoded payload's: the
+    // standalone decode rejects it without a fleet to compare against.
+    let mut payload_bldg = valid.clone();
+    set_u64(&mut payload_bldg, 52 + 8, 999);
+    recompute_crc(&mut payload_bldg);
+    assert!(matches!(
+        FleetSnapshot::from_bytes(&payload_bldg),
+        Err(FleetError::MalformedSnapshot { .. })
+    ));
+
+    // Zero fleet_len is rejected before directory parsing.
+    let mut zero_fleet_len = valid.clone();
+    set_u64(&mut zero_fleet_len, 16, 0);
+    recompute_crc(&mut zero_fleet_len);
+    match FleetSnapshot::from_bytes(&zero_fleet_len) {
+        Err(FleetError::MalformedSnapshot { message }) => {
+            assert!(
+                message.contains("fleet_len is 0"),
+                "expected fleet_len == 0 detail, got: {message}"
+            );
+        }
+        other => panic!("expected MalformedSnapshot for fleet_len == 0, got: {other:?}"),
+    }
+
+    // entry_count > fleet_len is rejected before directory parsing.
+    let mut excess_entries = valid.clone();
+    set_u64(&mut excess_entries, 16, 2);
+    recompute_crc(&mut excess_entries);
+    match FleetSnapshot::from_bytes(&excess_entries) {
+        Err(FleetError::MalformedSnapshot { message }) => {
+            assert!(
+                message.contains("entry_count") && message.contains("exceeds fleet_len"),
+                "expected entry_count > fleet_len detail, got: {message}"
+            );
+        }
+        other => panic!("expected MalformedSnapshot for entry_count > fleet_len, got: {other:?}"),
+    }
+
+    // current_step > total_steps is rejected before directory parsing.
+    let mut step_past_total = valid.clone();
+    set_u64(&mut step_past_total, 24, fleet.total_steps() + 1);
+    recompute_crc(&mut step_past_total);
+    match FleetSnapshot::from_bytes(&step_past_total) {
+        Err(FleetError::MalformedSnapshot { message }) => {
+            assert!(
+                message.contains("fleet_current_step") && message.contains("exceeds total_steps"),
+                "expected current_step > total_steps detail, got: {message}"
+            );
+        }
+        other => {
+            panic!("expected MalformedSnapshot for current_step > total_steps, got: {other:?}")
+        }
+    }
+
+    // Declared directory end exceeding the frame body is rejected without
+    // panicking on an out-of-bounds slice.
+    let mut short_directory = valid[..52 + 24 + 4].to_vec();
+    set_u64(&mut short_directory, 16, 10);
+    set_u32(&mut short_directory, 48, 10);
+    recompute_crc(&mut short_directory);
+    match FleetSnapshot::from_bytes(&short_directory) {
+        Err(FleetError::MalformedSnapshot { message }) => {
+            assert!(
+                message.contains("directory needs") && message.contains("frame body is"),
+                "expected directory_end > body.len() detail, got: {message}"
+            );
+        }
+        other => {
+            panic!("expected MalformedSnapshot for directory_end > body.len(), got: {other:?}")
+        }
+    }
+}
+
+#[test]
+fn restore_state_rejects_fleet_metadata_mismatches() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 1);
+    for _ in 0..2 {
+        fleet.step().expect("steps run");
+    }
+    let valid = sample_frame(&mut fleet);
+
+    let mut wrong_fleet_len = valid.clone();
+    set_u64(&mut wrong_fleet_len, 16, 4);
+    recompute_crc(&mut wrong_fleet_len);
+    assert!(matches!(
+        fleet.restore_state(&wrong_fleet_len, None),
+        Err(FleetError::SnapshotMismatch { .. })
+    ));
+
+    let mut wrong_total = valid.clone();
+    set_u64(&mut wrong_total, 32, 999);
+    recompute_crc(&mut wrong_total);
+    assert!(matches!(
+        fleet.restore_state(&wrong_total, None),
+        Err(FleetError::SnapshotMismatch { .. })
+    ));
+
+    let mut wrong_time_res = valid.clone();
+    set_u64(&mut wrong_time_res, 40, 7.5f64.to_bits());
+    recompute_crc(&mut wrong_time_res);
+    assert!(matches!(
+        fleet.restore_state(&wrong_time_res, None),
+        Err(FleetError::SnapshotMismatch { .. })
+    ));
+
+    let mut wrong_bldg = valid.clone();
+    set_u64(&mut wrong_bldg, 52 + 8, 424242);
+    recompute_crc(&mut wrong_bldg);
+    assert!(matches!(
+        fleet.restore_state(&wrong_bldg, None),
+        Err(FleetError::SnapshotMismatch { .. })
+    ));
+
+    // A failed targeted dwelling refuses the restore before it starts.
+    let failed_frame = valid.clone();
+    fleet.dwellings[1].failed = true;
+    assert!(matches!(
+        fleet.restore_state(&failed_frame, None),
+        Err(FleetError::SnapshotFailedDwelling { index: 1, .. })
+    ));
+}
+
+#[test]
+fn snapshot_selection_fails_closed() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 1);
+
+    assert!(matches!(
+        fleet.snapshot(Some(&[])),
+        Err(FleetError::EmptySnapshotSelection)
+    ));
+    assert!(matches!(
+        fleet.snapshot(Some(&[1, 1])),
+        Err(FleetError::DuplicateSnapshotSelection { index: 1 })
+    ));
+    assert!(matches!(
+        fleet.snapshot(Some(&[0, 3])),
+        Err(FleetError::NoSuchHome { index: 3, len: 3 })
+    ));
+
+    fleet.dwellings[1].failed = true;
+    assert!(matches!(
+        fleet.snapshot(Some(&[1])),
+        Err(FleetError::SnapshotFailedDwelling { index: 1, .. })
+    ));
+    assert!(matches!(
+        fleet.snapshot(None),
+        Err(FleetError::SnapshotFailedDwelling { index: 1, .. })
+    ));
+    assert!(
+        fleet.snapshot(Some(&[0, 2])).is_ok(),
+        "an unrelated failed dwelling does not block a healthy subset"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot capture panic isolation.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn snapshot_capture_isolates_panicking_component_and_keeps_fleet_usable() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 2);
+
+    // Attach panicking save hooks to dwellings 1 and 2 so parallel capture
+    // hits multiple panics and must report the lowest dwelling index
+    // deterministically without poisoning the fleet.
+    for index in [1, 2] {
+        fleet.dwellings[index]
+            .add_actor(Box::new(PanicOnSaveActor))
+            .expect("the panicking save actor registers");
+    }
+    fleet.step().expect("steps run before capture");
+    let expected_bldg_id = fleet.bldg_id(1).expect("dwelling 1 exists");
+
+    let err = fleet
+        .snapshot(None)
+        .expect_err("panicking capture must return SnapshotCapture");
+    match err {
+        FleetError::SnapshotCapture {
+            index,
+            bldg_id,
+            message,
+        } => {
+            assert_eq!(index, 1, "lowest panicking dwelling index is reported");
+            assert_eq!(bldg_id, expected_bldg_id);
+            assert!(
+                message.contains("snapshot_panic_on_save"),
+                "panic payload is preserved: {message}"
+            );
+        }
+        other => panic!("expected SnapshotCapture, got: {other:?}"),
+    }
+
+    assert!(matches!(
+        fleet.snapshot_state(None),
+        Err(FleetError::SnapshotCapture { index: 1, .. })
+    ));
+
+    // Single-target serial capture path also isolates panics.
+    assert!(matches!(
+        fleet.snapshot(Some(&[1])),
+        Err(FleetError::SnapshotCapture { index: 1, .. })
+    ));
+
+    // Capture is read-only, so the fleet remains unpoisoned and usable.
+    let healthy = fleet
+        .snapshot(Some(&[0]))
+        .expect("unaffected subset captures cleanly");
+    assert_eq!(healthy.indices().collect::<Vec<_>>(), vec![0]);
+    fleet
+        .snapshot_state(Some(&[0]))
+        .expect("unaffected subset encodes cleanly");
+    let results = fleet
+        .step()
+        .expect("fleet remains steppable after capture panic");
+    assert!(results.iter().all(std::result::Result::is_ok));
+}
+
+// ---------------------------------------------------------------------------
+// Public typed `SteppableFleet::snapshot` -> `SteppableFleet::restore`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn typed_snapshot_restore_rewinds_full_fleet_and_restores_subset_in_place() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 2);
+
+    for _ in 0..3 {
+        fleet.step().expect("steps run");
+    }
+    let expected = checkpoints(&fleet);
+
+    // Full-fleet typed capture, advance forward, then rewind via typed restore.
+    let full = fleet.snapshot(None).expect("full typed snapshot captures");
+    assert!(full.is_full());
+    assert_eq!(full.current_step(), 3);
+
+    for _ in 0..4 {
+        fleet.step().expect("steps run past snapshot");
+    }
+    assert_eq!(fleet.current_step(), 7);
+    assert_ne!(checkpoints(&fleet), expected);
+
+    fleet
+        .restore(full, None)
+        .expect("typed full snapshot restores");
+    assert_eq!(fleet.current_step(), 3);
+    assert_eq!(
+        checkpoints(&fleet),
+        expected,
+        "typed full restore reproduces checkpoints bitwise"
+    );
+
+    // Subset typed capture and same-step in-place restore.
+    let subset = fleet
+        .snapshot(Some(&[1]))
+        .expect("subset typed snapshot captures");
+    assert!(!subset.is_full());
+    assert_eq!(subset.indices().collect::<Vec<_>>(), vec![1]);
+
+    fleet
+        .set_grid_voltage(0, 1.1)
+        .expect("unselected home override");
+    fleet
+        .set_grid_voltage(1, 1.3)
+        .expect("selected home override");
+
+    fleet
+        .restore(subset, None)
+        .expect("typed subset snapshot restores in place");
+    assert_eq!(fleet.current_step(), 3);
+    assert_eq!(
+        fleet.dwellings[1]
+            .save_runtime_state()
+            .grid_voltage_override_pu,
+        None,
+        "selected home sidecar is restored"
+    );
+    assert_eq!(
+        fleet.dwellings[0]
+            .save_runtime_state()
+            .grid_voltage_override_pu,
+        Some(1.1),
+        "unselected home sidecar is untouched"
+    );
+    assert_eq!(checkpoints(&fleet), expected);
+}
+
+#[test]
+fn typed_restore_rejects_incompatible_targets_without_mutation() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 2);
+    for _ in 0..2 {
+        fleet.step().expect("steps run");
+    }
+    let baseline = checkpoints(&fleet);
+
+    // 1. Mismatched fleet length (metadata gate).
+    let mut smaller = build_fleet(dir.path(), 2, 1);
+    for _ in 0..2 {
+        smaller.step().expect("smaller fleet steps");
+    }
+    let smaller_snapshot = smaller.snapshot(None).expect("smaller fleet snapshots");
+    assert!(matches!(
+        fleet.restore(smaller_snapshot, None),
+        Err(FleetError::SnapshotMismatch { .. })
+    ));
+    assert_eq!(checkpoints(&fleet), baseline);
+
+    // 2. Wrong step on subset (metadata gate).
+    let stale_subset = fleet.snapshot(Some(&[1])).expect("subset captures");
+    fleet.step().expect("advance fleet past subset step");
+    let after_step = checkpoints(&fleet);
+    assert!(matches!(
+        fleet.restore(stale_subset, None),
+        Err(FleetError::SnapshotMismatch { .. })
+    ));
+    assert_eq!(checkpoints(&fleet), after_step);
+
+    // 3. Same fleet_len/total_steps/time_res_s/current_step but foreign
+    //    bldg_id: passes check_frame_metadata and fails in check_target.
+    let mut foreign_configs = build_valid_configs(dir.path(), 3);
+    for config in &mut foreign_configs {
+        config.settings.bldg_id += 50_000;
+        for report in &mut config.settings.sim_config.reports {
+            report.destination = hares_input::Destination::Memory;
+        }
+    }
+    let (mut foreign_fleet, errors) =
+        SteppableFleet::from_configs(foreign_configs, 1).expect("build foreign fleet");
+    assert!(errors.is_empty());
+    for _ in 0..3 {
+        foreign_fleet.step().expect("foreign fleet steps");
+    }
+    let foreign_snapshot = foreign_fleet
+        .snapshot(None)
+        .expect("foreign fleet snapshots");
+    match fleet.restore(foreign_snapshot, None) {
+        Err(FleetError::SnapshotMismatch { message }) => {
+            assert!(
+                message.contains("bldg_id"),
+                "check_target must report bldg_id mismatch, got: {message}"
+            );
+        }
+        other => panic!("expected SnapshotMismatch from check_target, got: {other:?}"),
+    }
+    assert_eq!(checkpoints(&fleet), after_step);
+
+    // 4. Failed target dwelling: passes check_frame_metadata and fails in
+    //    check_target with SnapshotFailedDwelling.
+    let matching_snapshot = fleet
+        .snapshot(None)
+        .expect("capture matching snapshot before marking failed");
+    fleet.dwellings[1].failed = true;
+    assert!(matches!(
+        fleet.restore(matching_snapshot, None),
+        Err(FleetError::SnapshotFailedDwelling { index: 1, .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar and envelope schema fingerprint tripwire tied to `ENVELOPE_VERSION`.
+// ---------------------------------------------------------------------------
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Traces every nested enum reachable from `FleetDwellingRuntimeState` so
+/// `serde-reflection` records every variant and payload shape.
+fn trace_runtime_sidecar_enums(
+    tracer: &mut serde_reflection::Tracer,
+) -> serde_reflection::Result<()> {
+    tracer
+        .trace_simple_type::<hares_types::OperatingMode>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::DutyCycleComponent>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::DRLevel>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::InverterPriority>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::IdealCapacityMode>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::EvConnectionState>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::ControlSignal>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_control::DispatchTarget>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_control::PriorityTier>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::ReplayBlocker>()
+        .map(|_| ())?;
+    Ok(())
+}
+
+/// Canonical schema JSON for the fleet snapshot envelope structure
+/// (`MAGIC`, `HEADER_LEN`, `DIRECTORY_ENTRY_LEN`, `CRC_LEN`, and
+/// `FleetDwellingPayload`'s top-level struct shape) together with the
+/// complete recursive schema of `FleetDwellingRuntimeState`.
+///
+/// Deliberately excludes `DwellingCheckpoint`'s internal fields (which are
+/// pinned to `CHECKPOINT_VERSION` in `hares-core`) so a checkpoint-only bump
+/// does not force an unrelated `ENVELOPE_VERSION` bump, while any change to
+/// the envelope framing, payload wrapper, or runtime sidecar fails this pin.
+fn fleet_envelope_and_sidecar_schema() -> String {
+    // 1. Complete recursive schema of `FleetDwellingRuntimeState`.
+    let mut sidecar_tracer =
+        serde_reflection::Tracer::new(serde_reflection::TracerConfig::default());
+    trace_runtime_sidecar_enums(&mut sidecar_tracer).expect("trace runtime sidecar enums");
+    let (sidecar_root, _) = sidecar_tracer
+        .trace_simple_type::<hares_core::FleetDwellingRuntimeState>()
+        .expect("trace FleetDwellingRuntimeState");
+    let sidecar_registry = sidecar_tracer
+        .registry()
+        .expect("FleetDwellingRuntimeState registry is complete");
+
+    // 2. Top-level struct shape of `FleetDwellingPayload` alone.
+    let mut payload_tracer =
+        serde_reflection::Tracer::new(serde_reflection::TracerConfig::default());
+    payload_tracer
+        .trace_simple_type::<hares_core::WarmupOutcome>()
+        .expect("trace WarmupOutcome");
+    payload_tracer
+        .trace_simple_type::<hares_types::ElectricPower>()
+        .expect("trace ElectricPower");
+    payload_tracer
+        .trace_simple_type::<hares_types::FuelType>()
+        .expect("trace FuelType");
+    trace_runtime_sidecar_enums(&mut payload_tracer).expect("trace runtime sidecar enums");
+    payload_tracer
+        .trace_simple_type::<crate::fleet::snapshot::FleetDwellingPayload>()
+        .expect("trace FleetDwellingPayload");
+    let payload_registry = payload_tracer
+        .registry()
+        .expect("FleetDwellingPayload registry is complete");
+    let payload_container = payload_registry
+        .get("FleetDwellingPayload")
+        .expect("FleetDwellingPayload is present in traced registry");
+
+    serde_json::to_string(&(
+        crate::fleet::snapshot::MAGIC,
+        crate::fleet::snapshot::HEADER_LEN,
+        crate::fleet::snapshot::DIRECTORY_ENTRY_LEN,
+        crate::fleet::snapshot::CRC_LEN,
+        payload_container,
+        sidecar_root,
+        sidecar_registry,
+    ))
+    .expect("serialize envelope and sidecar schema")
+}
+
+const PINNED_ENVELOPE_VERSION: u16 = 1;
+const PINNED_ENVELOPE_SCHEMA_SHA256: &str =
+    "ccb219ca8973c18484c42c2b6039a9efcb3b52bde892f565348c2bd1b94f601b";
+
+/// Pins the `HARESFS\0` envelope layout, `FleetDwellingPayload` field shape,
+/// and `FleetDwellingRuntimeState` recursive serde schema to
+/// `ENVELOPE_VERSION`. Any field addition, removal, rename, reorder, or
+/// retype in the sidecar or envelope fails this test until
+/// `ENVELOPE_VERSION` is bumped and both constants are re-pinned together
+/// (independently of `CHECKPOINT_VERSION`).
+#[test]
+fn fleet_snapshot_envelope_and_sidecar_shape_is_pinned_to_its_version() {
+    let schema = fleet_envelope_and_sidecar_schema();
+    let fingerprint = sha256_hex(&schema);
+    assert_eq!(
+        fingerprint, PINNED_ENVELOPE_SCHEMA_SHA256,
+        "the fleet snapshot envelope or runtime sidecar schema changed: bump \
+         ENVELOPE_VERSION and re-pin PINNED_ENVELOPE_VERSION and \
+         PINNED_ENVELOPE_SCHEMA_SHA256 together (do not bump CHECKPOINT_VERSION \
+         for a sidecar-only change). Actual fingerprint: {fingerprint}. Schema:\n{schema}"
+    );
+    assert_eq!(
+        crate::fleet::snapshot::ENVELOPE_VERSION,
+        PINNED_ENVELOPE_VERSION,
+        "ENVELOPE_VERSION changed: re-pin PINNED_ENVELOPE_SCHEMA_SHA256 for the new version"
+    );
+}
+
+/// Proves the schema-tracing tripwire detects structural edits to a traced
+/// sidecar/payload shape (added field, retyped field, reordered fields,
+/// altered enum variant) without modifying `ENVELOPE_VERSION`.
+#[test]
+fn envelope_schema_tripwire_changes_when_traced_shape_changes() {
+    fn fingerprint_of<E: serde::Deserialize<'static>, T: serde::Deserialize<'static>>() -> String {
+        let mut tracer = serde_reflection::Tracer::new(serde_reflection::TracerConfig::default());
+        tracer
+            .trace_simple_type::<E>()
+            .expect("trace synthetic schema enum");
+        let (root, _) = tracer
+            .trace_simple_type::<T>()
+            .expect("trace synthetic schema type");
+        let registry = tracer.registry().expect("synthetic registry is complete");
+        let json = serde_json::to_string(&(root, registry)).expect("serialize schema");
+        sha256_hex(&json)
+    }
+
+    mod baseline {
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "variants are traced by serde-reflection")]
+        pub enum Mode {
+            Idle,
+            Active(f64),
+        }
+
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "fields are traced by serde-reflection")]
+        pub struct SidecarShape {
+            pub voltage_pu: Option<f64>,
+            pub applied: bool,
+            pub mode: Mode,
+        }
+    }
+    mod added_field {
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "variants are traced by serde-reflection")]
+        pub enum Mode {
+            Idle,
+            Active(f64),
+        }
+
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "fields are traced by serde-reflection")]
+        pub struct SidecarShape {
+            pub voltage_pu: Option<f64>,
+            pub applied: bool,
+            pub mode: Mode,
+            pub extra_flag: bool,
+        }
+    }
+    mod retyped_field {
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "variants are traced by serde-reflection")]
+        pub enum Mode {
+            Idle,
+            Active(f64),
+        }
+
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "fields are traced by serde-reflection")]
+        pub struct SidecarShape {
+            pub voltage_pu: Option<f32>,
+            pub applied: bool,
+            pub mode: Mode,
+        }
+    }
+    mod reordered_fields {
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "variants are traced by serde-reflection")]
+        pub enum Mode {
+            Idle,
+            Active(f64),
+        }
+
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "fields are traced by serde-reflection")]
+        pub struct SidecarShape {
+            pub applied: bool,
+            pub voltage_pu: Option<f64>,
+            pub mode: Mode,
+        }
+    }
+    mod altered_enum_variant {
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "variants are traced by serde-reflection")]
+        pub enum Mode {
+            Idle,
+            Active(f64),
+            Faulted,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "fields are traced by serde-reflection")]
+        pub struct SidecarShape {
+            pub voltage_pu: Option<f64>,
+            pub applied: bool,
+            pub mode: Mode,
+        }
+    }
+
+    let base_fp = fingerprint_of::<baseline::Mode, baseline::SidecarShape>();
+    for (label, altered_fp) in [
+        (
+            "added field",
+            fingerprint_of::<added_field::Mode, added_field::SidecarShape>(),
+        ),
+        (
+            "retyped field",
+            fingerprint_of::<retyped_field::Mode, retyped_field::SidecarShape>(),
+        ),
+        (
+            "reordered fields",
+            fingerprint_of::<reordered_fields::Mode, reordered_fields::SidecarShape>(),
+        ),
+        (
+            "altered enum variant",
+            fingerprint_of::<altered_enum_variant::Mode, altered_enum_variant::SidecarShape>(),
+        ),
+    ] {
+        assert_ne!(
+            base_fp, altered_fp,
+            "the envelope schema fingerprint must change on {label}"
+        );
+    }
+    assert_eq!(crate::fleet::snapshot::ENVELOPE_VERSION, 1);
+}

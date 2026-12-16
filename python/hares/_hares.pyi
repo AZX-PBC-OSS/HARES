@@ -4662,6 +4662,27 @@ class SteppableFleet:
         name: str,
         signal: ControlSignal,
     ) -> None: ...
+    def snapshot_state(self, indices: Sequence[int] | None = None) -> bytes:
+        """Capture the selected dwellings as a ``HARESFS`` frame, or the
+        whole fleet when ``indices`` is ``None``. A ``Sequence`` of
+        non-negative indices selects those dwellings, canonicalized into
+        ascending order, so an unsorted selection restores the same
+        dwellings either way. A negative or out-of-range index raises
+        ``IndexError``; an empty or duplicate selection raises
+        ``ValueError``. Restoring a full-fleet frame rewinds the fleet
+        clock; restoring a subset frame restores in place only at the step
+        at which it was captured."""
+    def restore_state(self, state: bytes, seed: int | None = None) -> None:
+        """Restore a frame captured by ``snapshot_state``. A full-fleet
+        frame rewinds the fleet clock to the snapshot's step; a subset frame
+        restores in place only at the step at which it was captured. A
+        ``seed`` re-derives every restored dwelling's random streams for
+        that seed, so equal seeds resume identical trajectories. A malformed
+        or mismatched frame, or a cleanly rejected corrupt payload, raises
+        ``ValueError``. Validation and ordinary restore failures leave the
+        fleet unchanged; a panic or failed rollback poisons it and later
+        mutations fail closed. Every configured report must use a memory
+        destination."""
     def telemetry(self, dwelling_index: int) -> Telemetry: ...
     def equipment_descriptors(self, dwelling_index: int) -> list[EquipmentDescriptor]:
         """Each equipment's descriptor for the dwelling, in equipment

@@ -100,8 +100,8 @@ impl DemandWindow {
     pub(crate) fn from_snapshot(snapshot: DemandWindowSnapshot) -> Self {
         let mut window = Self::new(snapshot.samples.len());
         window.samples.copy_from_slice(&snapshot.samples);
-        window.head = snapshot.head.min(snapshot.samples.len().saturating_sub(1));
-        window.count = snapshot.count.min(snapshot.samples.len());
+        window.head = snapshot.head;
+        window.count = snapshot.count;
         window.running_sum = snapshot.running_sum;
         window.push_count = snapshot.push_count;
         window
@@ -354,6 +354,33 @@ pub(crate) fn period_month_segments(
         .collect())
 }
 
+/// The number of samples in a demand window at this simulation interval.
+pub(crate) fn demand_window_capacity(demand_window_minutes: u32, interval_seconds: u32) -> usize {
+    let capacity = if interval_seconds > 0 {
+        (demand_window_minutes as usize * 60) / interval_seconds as usize
+    } else {
+        1
+    };
+    capacity.max(1)
+}
+
+/// The number of closed periods a ratchet lookback spans under `billing_cycle`.
+pub(crate) fn prior_period_capacity(
+    billing_cycle: BillingCycle,
+    max_lookback_months: u32,
+) -> usize {
+    if max_lookback_months == 0 {
+        0
+    } else {
+        match billing_cycle {
+            BillingCycle::Custom(days) if days > 0 => {
+                (max_lookback_months as usize * 31).div_ceil(days as usize)
+            }
+            _ => max_lookback_months as usize,
+        }
+    }
+}
+
 impl BillingState {
     pub fn new(
         period_start: DateTime<Tz>,
@@ -363,25 +390,10 @@ impl BillingState {
         max_lookback_months: u32,
         num_tou_periods: usize,
     ) -> Result<Self, HaresError> {
-        let capacity = if interval_seconds > 0 {
-            (demand_window_minutes as usize * 60) / interval_seconds as usize
-        } else {
-            1
-        };
-        let capacity = capacity.max(1);
+        let capacity = demand_window_capacity(demand_window_minutes, interval_seconds);
         let anchor_day = period_start.day();
         let period_end = compute_period_end(period_start, billing_cycle)?;
-        let max_prior_periods = if max_lookback_months == 0 {
-            0
-        } else {
-            match billing_cycle {
-                BillingCycle::Custom(days) if days > 0 => {
-                    let lookback_days = max_lookback_months as usize * 31;
-                    lookback_days.div_ceil(days as usize)
-                }
-                _ => max_lookback_months as usize,
-            }
-        };
+        let max_prior_periods = prior_period_capacity(billing_cycle, max_lookback_months);
         Ok(Self {
             period_start,
             period_end,
@@ -628,11 +640,14 @@ impl BillingState {
     /// time zone; the snapshot's bounds resolve in it as local instants.
     /// `num_tou_periods` is the live period name table's length: the
     /// per-period peak vectors must match it, or the snapshot was written
-    /// against a different tariff and is rejected.
+    /// against a different tariff and is rejected. The expected demand-window
+    /// capacity is derived from the same tariff and interval as the live
+    /// evaluator, so a snapshot cannot replace that configuration's ring.
     pub(crate) fn from_snapshot(
         snapshot: BillingStateSnapshot,
         tz: Tz,
         num_tou_periods: usize,
+        expected_demand_window_capacity: usize,
     ) -> Result<Self, HaresError> {
         let period_start = snapshot.period_start.resolve(tz)?;
         let period_end = snapshot.period_end.resolve(tz)?;
@@ -646,6 +661,98 @@ impl BillingState {
                 snapshot.period_peak_demand_w.len(),
                 snapshot.prior_period_peaks_w.len(),
                 num_tou_periods
+            )));
+        }
+        let check_finite = |field: &str, value: f64| -> Result<(), HaresError> {
+            if value.is_finite() {
+                Ok(())
+            } else {
+                Err(HaresError::Tariff(format!(
+                    "tariff snapshot {field} is non-finite ({value})"
+                )))
+            }
+        };
+        for (field, value) in [
+            ("cumulative_import_j", snapshot.cumulative_import_j),
+            ("cumulative_export_j", snapshot.cumulative_export_j),
+            (
+                "cumulative_energy_cost_usd",
+                snapshot.cumulative_energy_cost_usd,
+            ),
+            (
+                "cumulative_export_credit_usd",
+                snapshot.cumulative_export_credit_usd,
+            ),
+            ("peak_demand_w", snapshot.peak_demand_w),
+            ("cumulative_ev_j", snapshot.cumulative_ev_j),
+            (
+                "demand_window.running_sum",
+                snapshot.demand_window.running_sum,
+            ),
+        ] {
+            check_finite(field, value)?;
+        }
+        let check_indexed_finite =
+            |field: &str, index: usize, value: f64| -> Result<(), HaresError> {
+                if value.is_finite() {
+                    Ok(())
+                } else {
+                    Err(HaresError::Tariff(format!(
+                        "tariff snapshot {field}[{index}] is non-finite ({value})"
+                    )))
+                }
+            };
+        for (field, values) in [
+            ("period_peak_demand_w", &snapshot.period_peak_demand_w),
+            ("prior_peaks_w", &snapshot.prior_peaks_w),
+            ("demand_window.samples", &snapshot.demand_window.samples),
+        ] {
+            for (index, &value) in values.iter().enumerate() {
+                check_indexed_finite(field, index, value)?;
+            }
+        }
+        for (period, values) in snapshot.prior_period_peaks_w.iter().enumerate() {
+            for (index, &value) in values.iter().enumerate() {
+                if !value.is_finite() {
+                    return Err(HaresError::Tariff(format!(
+                        "tariff snapshot prior_period_peaks_w[{period}][{index}] is \
+                         non-finite ({value})"
+                    )));
+                }
+            }
+        }
+        let window = &snapshot.demand_window;
+        if window.samples.len() != expected_demand_window_capacity {
+            return Err(HaresError::Tariff(format!(
+                "tariff snapshot demand_window.samples has capacity {}, expected \
+                 {expected_demand_window_capacity}",
+                window.samples.len()
+            )));
+        }
+        if window.head >= window.samples.len().max(1) {
+            return Err(HaresError::Tariff(format!(
+                "tariff snapshot demand_window.head {} is out of bounds for {} samples",
+                window.head,
+                window.samples.len()
+            )));
+        }
+        if window.count > window.samples.len() {
+            return Err(HaresError::Tariff(format!(
+                "tariff snapshot demand_window.count {} exceeds {} samples",
+                window.count,
+                window.samples.len()
+            )));
+        }
+        if snapshot.prior_peaks_w.len() > snapshot.max_prior_periods
+            || snapshot
+                .prior_period_peaks_w
+                .iter()
+                .any(|peaks| peaks.len() > snapshot.max_prior_periods)
+        {
+            return Err(HaresError::Tariff(format!(
+                "tariff snapshot prior_peaks_w/prior_period_peaks_w history exceeds the \
+                 {}-period bound",
+                snapshot.max_prior_periods
             )));
         }
         Ok(Self {
@@ -1267,8 +1374,8 @@ mod tests {
         state.reset(state.period_end).expect("the period resets");
 
         let snapshot = state.snapshot();
-        let mut restored =
-            BillingState::from_snapshot(snapshot, New_York, 0).expect("the billing state restores");
+        let mut restored = BillingState::from_snapshot(snapshot, New_York, 0, 1)
+            .expect("the billing state restores");
         assert_eq!(restored.period_end, make_dt(2025, 3, 31));
         restored
             .reset(restored.period_end)

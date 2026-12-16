@@ -2,15 +2,19 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::num::{NonZeroUsize, ParseIntError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::Dwelling;
-use hares_core::{DwellingConfig, SimulationConfig};
+use hares_core::{DwellingCheckpoint, DwellingConfig, SimulationConfig};
 
 use hares_core::DwellingSettings;
-use hares_input::{DefaultsSource, InputSource, WeatherInput};
+use hares_fleet::{FleetSnapshot, SteppableFleet};
+use hares_input::{
+    DefaultsSource, Destination, Frequency, InputSource, ReportSpec, Selection, WeatherInput,
+};
 use hares_types::{
     CoreCapabilities, CoreOutput, EndUse, EquipmentDescriptor, EquipmentId, ExecutionStage,
     FuelType, PortDeclaration, Telemetry,
@@ -30,6 +34,22 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub fn numbered_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     dir.join(format!("{prefix}-{id}.{ext}"))
+}
+
+/// The peak resident set, read once after a one-shot run: the kernel's own
+/// high-water mark for the process (`VmHWM`, `/proc/self/status`), which
+/// `getrusage`'s max RSS equals on Linux. Returns `None` off Linux or when the
+/// status file cannot be read, so a caller reports the value as unavailable
+/// rather than failing the run.
+pub fn peak_rss_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let value = rest.trim().trim_end_matches(" kB").trim();
+            return value.parse().ok();
+        }
+    }
+    None
 }
 
 pub fn fixture_hpxml_path() -> PathBuf {
@@ -959,5 +979,205 @@ pub fn assert_checkpoint_round_trip(
         canonical_checkpoint_bytes(&continuous_end),
         "{label}: the resumed run's committed state after {continuation_steps} further \
          steps is not the continuous run's, byte for byte"
+    );
+}
+
+/// The steps each fleet snapshot arm runs before its timed capture, and the
+/// worker threads the steppable fleet's step pool runs with: capture, decode,
+/// prepare and commit parallelize over the pool.
+pub const SNAPSHOT_STEPS: u64 = 8;
+pub const SNAPSHOT_THREADS: usize = 4;
+
+/// The one-shot roster size supplied by the operator, which must be positive.
+pub fn parse_snapshot_home_count(value: &str) -> Result<NonZeroUsize, ParseIntError> {
+    value.parse()
+}
+
+/// One home's config for the fleet snapshot bench: the shared HPXML fixture
+/// at the fleet shape (900 s steps, one day), with either no reports or one
+/// `Destination::Memory` report. A memory report is the only destination a
+/// checkpoint restores, so the report arm exercises the rows the frame
+/// carries.
+pub fn snapshot_configs(dir: &Path, homes: usize, memory_report: bool) -> Vec<DwellingConfig> {
+    let schedule_path = numbered_path(dir, "hares-bench-snapshot-schedule", "csv");
+    let weather_path = numbered_path(dir, "hares-bench-snapshot-weather", "epw");
+    write_schedule_csv(&schedule_path);
+    write_weather_epw(&weather_path);
+    (0..homes)
+        .map(|idx| {
+            let mut config = build_dwelling_config(
+                dir,
+                idx as i64 + 1,
+                schedule_path.clone(),
+                weather_path.clone(),
+                repo_defaults_path(),
+                Duration::days(1),
+            );
+            config.settings.sim_config.time_res = Duration::seconds(900);
+            config.settings.sim_config.reports = if memory_report {
+                vec![ReportSpec {
+                    name: "memory".to_string(),
+                    selection: Selection::Verbosity(0),
+                    frequency: Frequency::Timestep,
+                    destination: Destination::Memory,
+                }]
+            } else {
+                Vec::new()
+            };
+            config
+        })
+        .collect()
+}
+
+/// The steppable fleet the postcard and handle arms drive.
+pub fn snapshot_fleet(dir: &Path, homes: usize, memory_report: bool) -> SteppableFleet {
+    let (fleet, errors) = SteppableFleet::from_configs(
+        snapshot_configs(dir, homes, memory_report),
+        SNAPSHOT_THREADS,
+    )
+    .unwrap_or_else(|err| panic!("the snapshot bench's {homes}-home fleet builds: {err}"));
+    assert!(errors.is_empty(), "every snapshot bench home builds");
+    fleet
+}
+
+/// The same homes as loose dwellings, the JSON arm's container: the
+/// single-dwelling checkpoint path has no fleet-level form.
+pub fn snapshot_dwellings(dir: &Path, homes: usize, memory_report: bool) -> Vec<Dwelling> {
+    snapshot_configs(dir, homes, memory_report)
+        .into_iter()
+        .map(|config| {
+            Dwelling::from_config(config)
+                .unwrap_or_else(|err| panic!("the snapshot bench's dwelling builds: {err}"))
+        })
+        .collect()
+}
+
+pub fn step_fleet(fleet: &mut SteppableFleet, steps: u64, label: &str) {
+    for _ in 0..steps {
+        fleet
+            .step()
+            .unwrap_or_else(|err| panic!("{label}: the fleet steps: {err}"));
+    }
+}
+
+pub fn step_dwellings(dwellings: &mut [Dwelling], steps: u64, label: &str) {
+    for _ in 0..steps {
+        for dwelling in dwellings.iter_mut() {
+            dwelling
+                .step()
+                .unwrap_or_else(|err| panic!("{label}: the dwelling steps: {err}"));
+        }
+    }
+}
+
+/// Each home's checkpoint as its JSON bytes, the JSON arm's encoded form.
+pub fn json_snapshot(dwellings: &[Dwelling]) -> Vec<Vec<u8>> {
+    dwellings
+        .iter()
+        .map(|dwelling| {
+            dwelling
+                .save_checkpoint()
+                .expect("the snapshot bench's checkpoint saves")
+                .to_json_bytes()
+                .expect("the snapshot bench's checkpoint serializes")
+        })
+        .collect()
+}
+
+/// Each home's physics checkpoint, the JSON witness's order-independent
+/// comparison key (the checkpoint derives `PartialEq`, so the maps compare
+/// regardless of their iteration order).
+pub fn json_checkpoints(dwellings: &[Dwelling]) -> Vec<DwellingCheckpoint> {
+    dwellings
+        .iter()
+        .map(|dwelling| {
+            dwelling
+                .save_checkpoint()
+                .expect("the snapshot bench's checkpoint saves")
+        })
+        .collect()
+}
+
+/// Parses each home's JSON bytes and restores them into its dwelling.
+pub fn json_restore(dwellings: &mut [Dwelling], json: &[Vec<u8>]) {
+    for (dwelling, bytes) in dwellings.iter_mut().zip(json) {
+        let checkpoint =
+            DwellingCheckpoint::deserialize_gated(bytes).expect("the snapshot bench's JSON parses");
+        dwelling
+            .load_checkpoint(checkpoint)
+            .expect("the snapshot bench's checkpoint restores");
+    }
+}
+
+/// The fleet snapshot bench's round-trip witness, run once before anything
+/// is timed (and by the bench_construction suite at suite cost): the
+/// `HARESFS\0` frame and the JSON bytes each restore the state they captured,
+/// so the bench cannot time a path that no longer round-trips. The fixture
+/// shape is size-independent, so the smallest roster witnesses it.
+///
+/// The JSON witness compares the decoded checkpoints, and the frame witness
+/// compares the live fleet's metadata against the decoded frame: a postcard
+/// payload's map iteration order is not stable across a restore, so the
+/// frame's raw bytes are not a valid equality key (the fleet suite's own
+/// snapshot tests own the bitwise physics comparison). Both report
+/// configurations are witnessed for the frame and JSON, so a broken memory
+/// report cannot rot silently between bench runs.
+pub fn assert_fleet_snapshot_round_trip(dir: &Path) {
+    for memory_report in [false, true] {
+        assert_fleet_frame_round_trip(dir, memory_report);
+    }
+
+    for memory_report in [false, true] {
+        let mut dwellings = snapshot_dwellings(dir, 10, memory_report);
+        step_dwellings(&mut dwellings, SNAPSHOT_STEPS, "witness dwellings prefix");
+        let json = json_snapshot(&dwellings);
+        let before = json_checkpoints(&dwellings);
+        step_dwellings(&mut dwellings, 2, "witness dwellings diverge");
+        json_restore(&mut dwellings, &json);
+        assert_eq!(
+            json_checkpoints(&dwellings),
+            before,
+            "the JSON bytes must restore the state they captured"
+        );
+    }
+}
+
+/// One fleet configuration's frame round-trip: capture, diverge, restore, and
+/// compare the live metadata against the decoded frame.
+fn assert_fleet_frame_round_trip(dir: &Path, memory_report: bool) {
+    let label = if memory_report {
+        "witness report fleet"
+    } else {
+        "witness fleet"
+    };
+    let mut fleet = snapshot_fleet(dir, 10, memory_report);
+    step_fleet(&mut fleet, SNAPSHOT_STEPS, label);
+    let frame = fleet
+        .snapshot_state(None)
+        .expect("the witness fleet snapshots");
+    step_fleet(&mut fleet, 2, label);
+    if memory_report {
+        let later_frame = fleet
+            .snapshot_state(None)
+            .expect("the witness report fleet snapshots its later rows");
+        assert!(
+            later_frame.len() > frame.len(),
+            "the memory-report frame must carry the rows recorded after the first capture"
+        );
+    }
+    fleet
+        .restore_state(&frame, None)
+        .expect("the witness fleet restores");
+    let captured = FleetSnapshot::from_bytes(&frame).expect("the witness frame decodes");
+    assert_eq!(
+        fleet.current_step(),
+        captured.current_step(),
+        "the restored fleet's step must match the frame"
+    );
+    assert_eq!(fleet.len(), captured.fleet_len());
+    assert_eq!(fleet.total_steps(), captured.total_steps());
+    assert_eq!(
+        fleet.time_res_s().to_bits(),
+        captured.time_res_s().to_bits()
     );
 }

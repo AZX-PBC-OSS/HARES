@@ -48,11 +48,12 @@ pub use actor::{Actor, ActorEquipment, ActorInterest, ActorTarget};
 pub use actor_registry::{ActorConfig, ActorFactory, ActorRegistry};
 pub use checkpoint::CHECKPOINT_VERSION;
 pub use checkpoint::DwellingCheckpoint;
+pub use checkpoint::FleetDwellingRuntimeState;
 pub use clock::{DstRule, SimClock};
 pub use dwelling::COLLECTOR_AREA_PER_W;
 pub use dwelling::{
     BatteryLutData, CustomEquipmentFactory, Dwelling, DwellingBlueprint, DwellingBlueprintBuilder,
-    DwellingConfig, DwellingSettings, HpxmlInputs, PremiseZip, StepResult,
+    DwellingConfig, DwellingSettings, HpxmlInputs, PremiseZip, PreparedDwellingRestore, StepResult,
     building_to_boundary_inputs, building_to_zone_inputs, shipped_defaults_dir,
 };
 pub use engine::{KernelTimer, SimulationEngine};

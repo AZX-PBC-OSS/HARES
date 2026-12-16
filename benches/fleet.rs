@@ -19,20 +19,6 @@ fn chunk(size: usize) -> NonZeroUsize {
     NonZeroUsize::new(size).expect("nonzero chunk size")
 }
 
-/// The peak resident set, read once after a one-shot run: the kernel's
-/// own high-water mark for the process (`VmHWM`, `/proc/self/status`),
-/// which `getrusage`'s max RSS equals on Linux.
-fn peak_rss_kb() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            let value = rest.trim().trim_end_matches(" kB").trim();
-            return value.parse().ok();
-        }
-    }
-    None
-}
-
 /// Whether the one-shot mode is requested: `HARES_FLEET_FOLD_ONCE` set to
 /// `<chunk_size>/<homes>`.
 fn one_shot_requested() -> bool {
@@ -137,7 +123,7 @@ fn run_fleet_fold_once() {
     let wall = started.elapsed();
     std::hint::black_box(&results);
     let folded = results.as_ref().map_or(0, |r| r.homes.len());
-    let rss = match peak_rss_kb() {
+    let rss = match common::peak_rss_kb() {
         Some(kb) => format!("{kb} kB"),
         None => "unavailable".to_string(),
     };

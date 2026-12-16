@@ -2511,6 +2511,18 @@ impl PyDwelling {
                 self.set_last_step_error_msg(None);
                 Ok(())
             }
+            (Err(err @ HaresError::DwellingCorrupted(_)), original) => {
+                crate::py_bridge::clear_py_error(&self.equipment_errors);
+                let py_err = self.chain_callback_cause(err);
+                if let Some(cause) = original {
+                    Python::attach(|py| {
+                        if py_err.cause(py).is_none() {
+                            py_err.set_cause(py, Some(cause));
+                        }
+                    });
+                }
+                Err(py_err)
+            }
             (Err(_), Some(original)) => Err(original),
             (Err(err), None) => Err(self.chain_callback_cause(err)),
         }
@@ -3703,10 +3715,12 @@ impl PyDwelling {
     /// With no equipment error the error maps through the callback-cause
     /// chain.
     fn map_run_error(&self, err: HaresError) -> PyErr {
-        let original =
-            Python::attach(|py| crate::py_bridge::peek_py_error(py, &self.equipment_errors));
-        if let Some(original) = original {
-            return original;
+        if !matches!(err, HaresError::DwellingCorrupted(_)) {
+            let original =
+                Python::attach(|py| crate::py_bridge::peek_py_error(py, &self.equipment_errors));
+            if let Some(original) = original {
+                return original;
+            }
         }
         self.chain_callback_cause(err)
     }
@@ -3847,6 +3861,7 @@ pub(crate) fn to_py_err_msg(err: HaresError, msg: String) -> PyErr {
         | HaresError::Tariff(_)
         | HaresError::Simulation(_)
         | HaresError::InvalidState(_)
+        | HaresError::DwellingCorrupted(_)
         | HaresError::InvariantViolation { .. }
         | HaresError::NanDetected { .. }
         | HaresError::NegativeDeliveredEnergy { .. }

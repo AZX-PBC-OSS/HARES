@@ -136,6 +136,30 @@ fn bench_checkpoint_round_trip_assertions_hold_at_both_roster_sizes() {
     );
 }
 
+/// The JSON one-shot has no fleet constructor to reject an empty roster before
+/// it divides encoded bytes by the operator's home count.
+#[test]
+fn bench_fleet_snapshot_one_shot_rejects_zero_homes() {
+    assert_eq!(
+        bench_common::parse_snapshot_home_count("10")
+            .expect("a positive roster parses")
+            .get(),
+        10
+    );
+    assert!(bench_common::parse_snapshot_home_count("0").is_err());
+}
+
+/// The fleet snapshot bench's construction path and its own setup witness,
+/// at suite cost: the HPXML fleet builds, the frame and the JSON bytes each
+/// restore the state they captured, and the frame's metadata round-trips. The
+/// bench runs the same witness once before anything is timed; here it fails
+/// the suite with a named test when the benches' fixture handling rots.
+#[test]
+fn bench_fleet_snapshot_round_trip_assertions_hold() {
+    let dir = tempdir().expect("bench temp dir");
+    bench_common::assert_fleet_snapshot_round_trip(dir.path());
+}
+
 /// The invariant-cost bench's instrument and both rosters, at suite cost:
 /// the enforcement witness (a violation's step fails naming the check in
 /// the default and re-enabled states and runs clean in the off state, for

@@ -74,6 +74,10 @@ macro_rules! delegate_equipment {
                 self.$inner.load_state(state)
             }
 
+            fn rollback_state(&mut self, state: &[u8]) -> $crate::ComponentRollback {
+                self.$inner.rollback_state(state)
+            }
+
             fn reset_stochastic_state(&mut self) {
                 self.$inner.reset_stochastic_state()
             }

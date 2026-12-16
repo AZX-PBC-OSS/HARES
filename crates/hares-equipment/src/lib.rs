@@ -326,6 +326,21 @@ impl Default for EquipmentSiteExportAllowances {
     }
 }
 
+/// Outcome of rolling a component back to its pre-restore state after a
+/// checkpoint or snapshot restore fails.
+#[must_use = "rollback outcome must be inspected to detect component corruption"]
+#[derive(Debug)]
+pub enum ComponentRollback {
+    /// Component returned to its exact pre-restore state.
+    Restored,
+    /// A user hook raised during rollback, but the host adapter restored its
+    /// detached pre-restore snapshot so component state remains intact.
+    RestoredWithHookError(HaresError),
+    /// Rollback failed and left live component state inconsistent; the
+    /// dwelling must fail closed with [`HaresError::DwellingCorrupted`].
+    Corrupted(HaresError),
+}
+
 /// Common interface implemented by all equipment models.
 pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
@@ -394,6 +409,21 @@ pub trait Equipment: Send + Sync {
 
     fn save_state(&self) -> crate::Result<Vec<u8>>;
     fn load_state(&mut self, state: &[u8]) -> Result<()>;
+
+    /// Rolls the equipment back to a pre-restore state blob after a checkpoint
+    /// or snapshot restore fails.
+    ///
+    /// The default delegates to [`Self::load_state`], classifying any failure
+    /// as [`ComponentRollback::Corrupted`]. Host-backed adapters that restore
+    /// a detached pre-restore snapshot even when a user hook raises override
+    /// this to return [`ComponentRollback::RestoredWithHookError`] so the
+    /// dwelling does not falsely poison itself when component state is intact.
+    fn rollback_state(&mut self, state: &[u8]) -> ComponentRollback {
+        match self.load_state(state) {
+            Ok(()) => ComponentRollback::Restored,
+            Err(err) => ComponentRollback::Corrupted(err),
+        }
+    }
 
     /// The energy the equipment's internal state carries (J), when that
     /// state holds energy the port snapshot cannot see: the water a tank
@@ -1222,6 +1252,8 @@ mod tests {
         pv_orientations: Vec<crate::pv::PvOrientation>,
         pv_roof_attachments: Vec<(u32, f64)>,
         prepare_control_calls: usize,
+        rollback_state_calls: usize,
+        rollback_hook_error: bool,
     }
 
     impl MockEquipment {
@@ -1250,6 +1282,8 @@ mod tests {
                 pv_orientations: Vec::new(),
                 pv_roof_attachments: Vec::new(),
                 prepare_control_calls: 0,
+                rollback_state_calls: 0,
+                rollback_hook_error: false,
             }
         }
     }
@@ -1340,6 +1374,19 @@ mod tests {
             )?;
             self.state_value = decoded.state_value;
             Ok(())
+        }
+
+        fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+            self.rollback_state_calls += 1;
+            if self.rollback_hook_error {
+                return crate::ComponentRollback::RestoredWithHookError(
+                    hares_types::HaresError::Equipment("mock hook error".to_string()),
+                );
+            }
+            match self.load_state(state) {
+                Ok(()) => crate::ComponentRollback::Restored,
+                Err(err) => crate::ComponentRollback::Corrupted(err),
+            }
         }
 
         fn apply_signal(&mut self, signal: &ControlSignal) -> crate::Result<()> {
@@ -1487,6 +1534,20 @@ mod tests {
             wrapper.pv_roof_attachments(),
             expected_attachments,
             "pv_roof_attachments through the wrapper must reach the inner equipment"
+        );
+        // rollback_state forwards directly to the inner equipment rather than
+        // falling back to Equipment's default load_state delegation.
+        wrapper.inner.rollback_hook_error = true;
+        assert!(
+            matches!(
+                wrapper.rollback_state(&[]),
+                crate::ComponentRollback::RestoredWithHookError(_)
+            ),
+            "rollback_state through the wrapper must forward the inner equipment's ComponentRollback outcome"
+        );
+        assert_eq!(
+            wrapper.inner.rollback_state_calls, 1,
+            "rollback_state through the wrapper must reach the inner equipment"
         );
     }
 

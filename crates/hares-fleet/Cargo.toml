@@ -23,11 +23,16 @@ tracing = { workspace = true }
 arrow = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
+postcard = { workspace = true }
+crc = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 parquet = { workspace = true }
 tempfile = { workspace = true }
 serde_json = { workspace = true }
+serde-reflection = "0.6.0"
+sha2 = { workspace = true }
 hares-control = { workspace = true }
 # The pre-pass tests capture the serial diagnostics emission through a
 # subscriber, so the emission order is observable.
