@@ -1,0 +1,161 @@
+name: Wheels
+
+# Build the cp312-abi3 wheel on the two shipped platforms and prove each
+# artifact end to end: audit its tag and archive contents, reject host
+# native linkage, then smoke the identical wheel in fresh locked Python
+# 3.12 and 3.13 virtual environments outside the checkout.
+#
+# The macOS lane is gated behind the Linux lane because macOS runner
+# minutes cost roughly ten times Linux minutes, so a Linux-detectable
+# failure must fail before the expensive lane starts.
+
+on:
+  push:
+    branches: [main, initial-implementation]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, initial-implementation]
+    paths:
+      - "crates/**"
+      - "python/**"
+      - "scripts/smoke_wheel.py"
+      - "tests/python/**"
+      - "tests/fixtures/**"
+      - "data/examples/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/wheels.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  wheel-linux-x86_64:
+    name: "wheel (manylinux_2_28 x86_64)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: wheel-linux-x86_64
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: v1.16.0
+          command: build
+          target: x86_64-unknown-linux-gnu
+          manylinux: "2_28"
+          args: --release --locked --out dist --interpreter python3.12
+      - name: Audit the wheel and its native linkage
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one wheel, found ${#wheels[@]}"
+            exit 1
+          fi
+          wheel="${wheels[0]}"
+          python3 scripts/smoke_wheel.py audit \
+            --wheel "$wheel" \
+            --expected-tag cp312-abi3-manylinux_2_28_x86_64 \
+            --defaults-dir python/hares/defaults
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          unzip -q "$wheel" hares/_hares.abi3.so -d "$work"
+          dynamic="$(readelf -d "$work/hares/_hares.abi3.so")"
+          printf '%s\n' "$dynamic"
+          if printf '%s\n' "$dynamic" | grep -Eq 'NEEDED.*libpython|\(RPATH\)|\(RUNPATH\)'; then
+            echo "::error::the extension links libpython or records an rpath"
+            exit 1
+          fi
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: true
+      - name: Smoke the identical wheel on Python 3.12 and 3.13
+        run: |
+          python3 scripts/smoke_wheel.py verify-interpreters \
+            --wheel-dir dist \
+            --repo-root . \
+            --pythons 3.12 3.13
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wheel-linux-x86_64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  wheel-macos-arm64:
+    name: "wheel (macosx_11_0 arm64)"
+    needs: [wheel-linux-x86_64]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: wheel-macos-arm64
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: v1.16.0
+          command: build
+          target: aarch64-apple-darwin
+          args: --release --locked --out dist --interpreter python3.12
+      - name: Audit the wheel and its native linkage
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one wheel, found ${#wheels[@]}"
+            exit 1
+          fi
+          wheel="${wheels[0]}"
+          python3 scripts/smoke_wheel.py audit \
+            --wheel "$wheel" \
+            --expected-tag cp312-abi3-macosx_11_0_arm64 \
+            --defaults-dir python/hares/defaults
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          unzip -q "$wheel" hares/_hares.abi3.so -d "$work"
+          linked="$(otool -L "$work/hares/_hares.abi3.so")"
+          printf '%s\n' "$linked"
+          if printf '%s\n' "$linked" | grep -Eq 'libpython|Python[0-9.]*\.framework'; then
+            echo "::error::the extension links libpython or a Python framework"
+            exit 1
+          fi
+          load_commands="$(otool -l "$work/hares/_hares.abi3.so")"
+          if printf '%s\n' "$load_commands" | grep -Eq 'cmd LC_RPATH'; then
+            printf '%s\n' "$load_commands"
+            echo "::error::the extension records an LC_RPATH"
+            exit 1
+          fi
+      - name: Smoke the identical wheel on Python 3.12 and 3.13
+        run: |
+          python3 scripts/smoke_wheel.py verify-interpreters \
+            --wheel-dir dist \
+            --repo-root . \
+            --pythons 3.12 3.13
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wheel-macos-arm64
+          path: dist/*.whl
+          if-no-files-found: error

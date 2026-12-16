@@ -1039,9 +1039,14 @@ pub(crate) fn construct_detached<T: Send>(py: Python<'_>, f: impl FnOnce() -> T 
         #[cfg(test)]
         #[expect(
             unsafe_code,
-            reason = "PyGILState_Check only reads the calling thread's GIL state and touches no Python object"
+            reason = "PyGILState_Ensure/Release are in the Limited API (unlike PyGILState_Check); the pair probes whether this thread holds the GIL and restores the prior state before construction"
         )]
-        CONSTRUCT_GIL_STATE.store(unsafe { pyo3::ffi::PyGILState_Check() }, Ordering::SeqCst);
+        {
+            let state = unsafe { pyo3::ffi::PyGILState_Ensure() };
+            unsafe { pyo3::ffi::PyGILState_Release(state) };
+            let held = i32::from(state == pyo3::ffi::PyGILState_STATE::PyGILState_LOCKED);
+            CONSTRUCT_GIL_STATE.store(held, Ordering::SeqCst);
+        }
         f()
     })
 }

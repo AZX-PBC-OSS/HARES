@@ -301,6 +301,13 @@ jobs:
       - name: Doctests
         if: matrix.features == 'default'
         run: cargo test --doc --workspace --locked
+      # The nextest matrix above links and runs the individual feature arms
+      # (default, dst, profiling, observe); this step guards the combined
+      # --all-features link union (observe + profiling + dst across test and
+      # bench targets) that clippy and rustdoc check without linking.
+      - name: All-features Python test binaries link
+        if: matrix.features == 'default'
+        run: cargo test -p hares-python --all-features --locked --no-run
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:

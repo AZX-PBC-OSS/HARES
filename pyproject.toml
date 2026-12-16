@@ -89,6 +89,11 @@ python-source = "python"
 module-name = "hares._hares"
 manifest-path = "crates/hares-python/Cargo.toml"
 
+# Pin the macOS ARM64 deployment target so wheels built on newer runners stay
+# installable on macOS 11 and up instead of inheriting the runner's minimum.
+[tool.maturin.target.aarch64-apple-darwin]
+macos-deployment-target = "11.0"
+
 [tool.pyright]
 # "standard" is the baseline for scripts/ and tests/. The shipped package
 # (python/hares, the _hares.pyi stub included) runs at strict: pyright

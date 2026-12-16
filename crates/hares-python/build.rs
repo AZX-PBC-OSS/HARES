@@ -1,20 +1,14 @@
-//! Build script: embed the Python shared-library directory as an rpath so
-//! `cargo test -p hares-python` (and any dev binary) can load `libpython`
-//! without `LD_LIBRARY_PATH` gymnastics. Without this, the test harness
-//! aborts at startup with `error while loading shared libraries:
-//! libpython3.XX.so.1.0` (observed 2026-09-11; the suite was silently
-//! un-runnable in a bare shell — a broken window).
+//! Build script: add an rpath for the interpreter's shared library only on
+//! targets that link libpython (the `auto-initialize` test/dev binaries).
+//! `cargo test -p hares-python` and `cargo bench` then load `libpython`
+//! without `LD_LIBRARY_PATH` gymnastics; without this they abort at startup
+//! with `error while loading shared libraries: libpython3.XX.so.1.0`.
 //!
-//! Only applies to targets that link libpython at all (the `auto-initialize`
-//! feature). Paths come from pyo3's build configuration, which resolves the
-//! interpreter the same way the link step does.
+//! Maturin's extension builds set `PYO3_BUILD_EXTENSION_MODULE=1`, so the
+//! pyo3 helpers emit no rpath there and the shipped `.so` carries no host
+//! path. `add_python_framework_link_args` covers the macOS framework case.
 
 fn main() {
-    // pyo3-build-config exposes the resolved interpreter's lib dir. When it
-    // is absent (e.g. cross-compiles with a static libpython), emit nothing.
-    if let Some(lib_dir) = pyo3_build_config::get().lib_dir() {
-        // Re-run if the configured interpreter changes.
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{lib_dir}");
-        println!("cargo:rustc-link-search=native={lib_dir}");
-    }
+    pyo3_build_config::add_libpython_rpath_link_args();
+    pyo3_build_config::add_python_framework_link_args();
 }
