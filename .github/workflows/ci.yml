@@ -68,15 +68,23 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: clippy
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo clippy --workspace --all-targets --locked -F dst -- -D warnings
-      - run: cargo clippy --workspace --all-targets --locked -F profiling -- -D warnings
-      - run: cargo clippy --workspace --all-targets --locked -F observe -- -D warnings
-      - run: cargo clippy --workspace --all-targets --locked -F observe,profiling -- -D warnings
-      - run: cargo clippy --workspace --all-targets --locked --all-features -- -D warnings
-      - run: cargo clippy --workspace --all-targets --locked --release -- -D warnings
-      - run: cargo clippy --workspace --all-targets --locked --release -F dst -- -D warnings
-      - run: cargo clippy --workspace --all-targets --locked --release -F observe -- -D warnings
+      # The all-targets lanes include the test and bench analytical oracles,
+      # which deliberately keep using std math; only the two determinism
+      # lints are allowed there and every other warning stays fatal. The
+      # strict --lib --bins lanes guard production code alone, each running
+      # right after the all-targets pass that warmed its dependency profile.
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
+      - run: cargo clippy --workspace --lib --bins --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -F dst -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
+      - run: cargo clippy --workspace --all-targets --locked -F profiling -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
+      - run: cargo clippy --workspace --all-targets --locked -F observe -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
+      - run: cargo clippy --workspace --all-targets --locked -F observe,profiling -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
+      - run: cargo clippy --workspace --all-targets --locked --all-features -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
+      - run: cargo clippy --workspace --lib --bins --locked --all-features -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --release -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
+      - run: cargo clippy --workspace --lib --bins --locked --release -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --release -F dst -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
+      - run: cargo clippy --workspace --all-targets --locked --release -F observe -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
 
   # The four supply-chain checks in one job. `make deny` is the same command
   # the local gate runs, so a contributor reproduces CI exactly. It covers

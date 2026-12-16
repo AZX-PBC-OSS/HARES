@@ -1514,11 +1514,12 @@ configuration, the mode-dependent defaults, and the schedule rules).
 
 ## The runtime transcendental math is pinned to the libm crate
 
-Every runtime `f64` transcendental the physics evaluates (`sin`, `cos`,
-`tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `ln`, `log2`, `log10`,
-`powf`, `cbrt`) is computed by the `libm` crate's pure-Rust
-implementation, never the platform's libm. The same input run on any
-platform produces the same bits.
+Every direct runtime `f64` transcendental in the deterministic physics
+call paths (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`,
+`ln`, `log2`, `log10`, `powf`, `cbrt`) is computed by the `libm` crate's
+pure-Rust implementation, never the platform's libm. The same input to
+these operations produces the same bits on any platform. The stochastic
+sampling residual is scoped explicitly below.
 
 The mechanism: glibc (Linux) and Apple's libm (macOS) both compute
 these functions to high accuracy, but not to the same bits; on some
@@ -1539,12 +1540,57 @@ The scope: 162 runtime call sites across 44 files (the call-site census
 at `d1e56d9f`) plus the four ASHRAE 152 `f64::exp` sites in
 `calculate_dse` the census missed. Every substitution is
 argument-for-argument into the same function family: no algebraic
-rewrite, no fma introduction, no precomputation. A runtime scan after
-the pin finds zero platform-math call sites in `crates/*/src` outside
-test modules. The operations that cannot differ across platforms stay
-unpinned: `sqrt` (IEEE 754 correctly rounded), `powi` (composed
-multiplications), `abs`, `floor`, `ceil`, `to_radians`, `mul_add` (fma
-is exactly defined).
+rewrite, no fma introduction, no precomputation. The scalar migration
+removed the direct platform-math call sites in `crates/*/src` outside
+test modules; stochastic sampling remained a separate residual.
+
+A follow-up guard closed the two surfaces the first sweep left open:
+integer powers and complex transcendentals. `f64::powi` and `f32::powi`
+are not bit-stable either (LLVM's `llvm.powi` multiplication order is
+unspecified across targets and optimization levels), so every constant
+power is now a single-evaluated multiply (`x * x`, `x * x * x`,
+`let x2 = x * x; x2 * x2`), `state_space.rs`'s `2^n` scaling uses
+`libm::ldexp`, and `zone_geometry.rs`'s decimal scaling uses
+`libm::pow`. `num_complex::Complex`'s transcendental and polar methods
+reach the platform libm through `num-traits/std` feature unification,
+so its complex `cosh`/`sinh`/`norm` sites are now composed from
+`libm::{cosh, sinh, cos, sin, hypot}` and the eigenvalue diagnostics use
+`libm::hypot` directly.
+
+The operations that cannot differ across platforms stay
+unpinned: `sqrt` (IEEE 754 correctly rounded), `mul_add` (fma is
+exactly defined), `abs`, `floor`, `ceil`, `to_radians` and `to_degrees`
+(pure `core` `const fn` single multiplications on the pinned Rust
+1.99.0), and `DMatrix::<f64>::complex_eigenvalues()` (pinned nalgebra
+0.35.0 composes it from basic arithmetic and `sqrt` alone).
+
+The guard is static, not a scan script. Root `clippy.toml` lists the 50
+scalar transcendentals, `f64::powi` and `f32::powi`, and 30
+`num_complex::Complex` methods in `disallowed-methods`, plus the 22
+transcendental `rand_distr` types in `disallowed-types`. The strict
+`cargo clippy --workspace --lib --bins --locked -- -D warnings` lanes
+(default, `--all-features`, and `--release`) run in CI and `make lint`,
+so a new production call fails the build. The `--all-targets` lanes keep
+`-D warnings` and allow only those two lints, so the analytical test and
+bench oracles are untouched. The allowed primitives above are
+deliberately absent from the list.
+
+Stochastic sampling is the remaining residual, recorded as Phase 2:
+`rand_distr`'s `StandardNormal`, `LogNormal`, `Exp`, and `Poisson`
+samplers reach the platform libm through `num-traits/std`, so the seeded
+`DistributionKind` and schedule-diversity draws are not yet
+cross-platform bit-identical. The 22 parameterized transcendental
+`rand_distr` types are guarded, so a new production use outside the
+annotated seam fails the build; the unit-struct samplers (`StandardNormal`,
+`Exp1`) cannot be caught by `disallowed-types` and stay part of the Phase 2
+seam. The two existing seam sites are annotated: `DistributionKind::sample`
+carries a narrow `#[expect(clippy::disallowed_types)]`, while the
+schedule-diversity site carries a matching seam comment because Clippy does
+not flag its unit-struct value expression.
+
+Closing the residual means replacing `rand_distr`'s samplers, which changes
+the seeded ChaCha8 draw stream and is therefore an explicit output-contract
+decision for the operator rather than a silent swap.
 
 The cost, paid once: the golden corpus and the B1 baseline re-captured
 at the pinned tree with every movement attributed to the mechanism (the

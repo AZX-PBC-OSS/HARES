@@ -77,10 +77,9 @@ pub const INTERIOR_SOLAR_ABSORPTANCE_DEFAULT: f64 = 0.70;
 /// Matches OCHRE `Envelope.py:222` for `radiant_barrier=True` in attic.
 pub const SOLAR_ABSORPTANCE_RADIANT_BARRIER: f64 = 0.05;
 
-/// `x^4` evaluated as a single explicit square-and-square. The deterministic
-/// replacement for `x.powi(4)`, whose LLVM `llvm.powi` multiplication order
-/// is unspecified across targets; this matches the backend's binary squaring,
-/// so the result is bit-identical to the previous `powi(4)` on every target.
+/// `x^4` evaluated as a single explicit square-and-square. This keeps the
+/// operation order deterministic instead of delegating it to `powi(4)`'s
+/// target- and optimization-dependent LLVM lowering.
 #[inline]
 pub(crate) fn fourth_power(x: f64) -> f64 {
     let x2 = x * x;
