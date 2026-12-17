@@ -13,6 +13,40 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: ducted ideal-mode HVAC now sizes from the pre-DSE demand. The
+  ideal-capacity solve returns the served zone's post-DSE sensible
+  demand, while each unit's routing multiplies its delivered air by the
+  duct distribution system efficiency, so ducted furnaces, heat pumps
+  and air conditioners running on ideal dispatch delivered only the
+  duct efficiency's share of the solved load: zones drooped below their
+  heating setpoint, variable-speed stages selected one bracket low, and
+  electric resistance backup starved when the heat pump alone could
+  serve the zone load but not the gross demand its ducts waste. Every
+  ideal-mode consumer now inverts the request through the canonical
+  `pre_dse_capacity_w` (exact identity at `dse >= 1.0`, overflow-capped
+  division below 1.0, `0.0` fail-closed when `dse <= 0.0`, `dse` is
+  non-finite, or `zone_load_w` is non-finite), while the dispatched
+  `IdealCapacity` signal stays strictly post-DSE across the thermal
+  solver, the feedback actor, and the sequential HVAC allocation. The
+  `(1 - dse)` remainder lands in the duct zone. With available capacity,
+  fan-free heating closes the solved sensible demand, and heat-pump
+  backup residuals subtract blower heat; other fan-powered heating
+  retains that heat. Cooling sizes total sensible plus latent capacity
+  before economizer credit; after routing, the coil and economizer
+  together close that total before fan heat, while the served sensible
+  net follows the coil's `SHR` and fan heat. Ten ducted coarse timestep
+  golden manifests re-capture (the movements are recorded in the numeric
+  log under [docs/python.md](docs/python.md)); unmet load hours drop
+  across all three year-scale fixtures (`full_year_hourly` 983.0 to
+  333.0 h, `full_year_900s_dst` 166.75 to 78.25 h, `consumer_shape_900s`
+  91.25 to 88.0 h), clear to 0.0 h on the three short winter fixtures
+  (`month_boundary_billing_3600s` 35.0 to 0.0 h,
+  `leap_year_february_900s` 2.25 to 0.0 h, `weather_wrap_900s` 2.25 to
+  0.0 h), drop 6.25 to 6.0 h on `der_pv_battery_ev_900s`, and hold on
+  the other three moved manifests; the untouched `fleet_same_offset_300s`
+  and `resstock_2025_fleet` manifests stay bitwise identical. No
+  checkpoint version changes.
+
 - Fixed: inter-zone exterior-face longwave radiation and enclosed-zone
   ScriptF wiring. A non-same-zone inter-zone boundary (a foundation
   ceiling, an attic floor, a garage ceiling, or a garage wall facing

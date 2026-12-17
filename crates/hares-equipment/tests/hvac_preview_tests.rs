@@ -353,8 +353,9 @@ fn simple_heating_delivery_predicate_tracks_sign_and_forced_off() {
 
 /// Ideal delivery follows the heat actually routed to the conditioned zone,
 /// not merely the coil's solved capacity. A zero duct efficiency sends no
-/// heating or cooling to that zone, so the interlock predicate must agree
-/// with the zero conditioned-zone port even though the equipment is calling.
+/// heating or cooling to the served zone, so the interlock predicate must
+/// agree with the zero served-zone port: each unit inverts its ideal request
+/// fail-closed, holds off, and generates no output in either zone.
 #[test]
 fn ideal_delivery_predicates_respect_conditioned_zone_routing() {
     let furnace = {
@@ -439,10 +440,18 @@ fn ideal_delivery_predicates_respect_conditioned_zone_routing() {
         eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
         let delivered_w = ports.thermal[0].sensible_gain_w;
         let duct_zone_w = ports.thermal[1].sensible_gain_w;
-        if preview || predicted || delivered_w.abs() > 1.0 || duct_zone_w.abs() <= 1.0 {
+        if preview || predicted || delivered_w.abs() > 1.0 {
             failures.push(format!(
                 "{kind}: preview={preview}, predicate={predicted}, \
                  conditioned-zone delivery={delivered_w} W, duct-zone delivery={duct_zone_w} W"
+            ));
+        }
+        // A zero-DSE unit fails closed: it generates no output in either
+        // zone rather than dropping a still-calling unit's output in the duct.
+        if duct_zone_w.abs() > 1.0 {
+            failures.push(format!(
+                "{kind}: a fail-closed zero-DSE unit must generate no output, \
+                 got {duct_zone_w} W in the duct zone"
             ));
         }
     }

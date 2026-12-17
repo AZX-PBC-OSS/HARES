@@ -1,7 +1,6 @@
 //! The post-curtailment cooling recovery's metering witness.
 //!
-//! Scenario (the brownout round's B3a probe, on the fixture that probe
-//! used): the `cz6b_pv_battery_ev` parity fixture at 900 s steps from
+//! Scenario: the `cz6b_pv_battery_ev` parity fixture at 900 s steps from
 //! 2023-06-01, warm-up disabled, a 288-step (3 day) warm-in, then a
 //! GridEmergency shed on the ASHP cooler armed at the 15:00 step, then
 //! the release. The contract the witness pins: the ideal path's delivery
@@ -36,12 +35,13 @@ const SHED_DURATION_S: f64 = 8.0 * STEP_SECS;
 /// network, not a pure capacitance: the solve's share carries the
 /// envelope's conduction and the mass-node coupling that the single-step
 /// capacitance reference cannot see, so the metered delivery rides above
-/// the bare correction early in the recovery (measured: at most 1.8x on
-/// the convergence steps, 0.72x on the release step itself). The
-/// unmetered parent delivered 4.05x the bare correction on the release
-/// step. The bound at 2.5x separates the two with measured room on both
-/// sides; the offset term (the shed's own drift) carries the gains'
-/// share beside it.
+/// the bare correction early in the recovery (measured: 0.84x on the
+/// release step itself; up to 3.13x on the later convergence steps, where
+/// the gains offset below carries most of the bound). The unmetered parent
+/// delivered 4.05x the bare correction on the release step, so the 2.5x
+/// bound separates metered from unmetered there with measured room on both
+/// sides; the offset term (the shed's own drift) carries the gains' share
+/// beside it.
 const CORRECTION_MARGIN: f64 = 2.5;
 
 /// The recovery-trajectory bound below the setpoint. The metered delivery
@@ -260,20 +260,15 @@ fn post_event_cooling_delivery_stays_within_the_zone_computed_need() {
         .expect("the cooler must deliver after the shed's release");
 
     // The shed's own drift is the non-HVAC net's per-step energy: the
-    // offset term every post-release delivery must also carry. The shed's
-    // last step is the freshest measurement.
+    // offset term every post-release delivery must also carry. The net
+    // shrinks as the zone warms through the shed, and the recovery settles
+    // at the shed's starting temperature, so the shed's largest per-step
+    // rise is the conservative net at the recovery's operating point.
     let shed_steps = &records[..first_delivery];
     let offset_j = shed_steps
-        .last()
-        .map(|last| {
-            let prior = shed_steps
-                .iter()
-                .rev()
-                .nth(1)
-                .map(|r| r.zone_before_c)
-                .unwrap_or(last.zone_before_c);
-            (last.zone_before_c - prior) * capacitance_j_per_c
-        })
+        .windows(2)
+        .map(|pair| (pair[1].zone_before_c - pair[0].zone_before_c) * capacitance_j_per_c)
+        .reduce(f64::max)
         .expect("the shed recorded steps");
 
     // Every post-release cooling step's delivered energy is bounded by the

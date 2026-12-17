@@ -1238,6 +1238,105 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-17: ducted ideal-mode HVAC sizes from the pre-DSE demand. The
+  ideal-capacity solve returns the served zone's post-DSE sensible demand
+  `Q_zone_net`, while each unit's routing multiplies its delivered air by
+  the duct distribution system efficiency (DSE), so every ducted
+  ideal-mode consumer (the furnace duty fraction, the heat pump's
+  staging, backup, and delivery predicates, and the cooling coil's
+  capacity point, performance, and staging) fed the solver's post-DSE
+  demand straight into pre-DSE capacity equations and delivered only
+  `dse * Q_zone_net`: ducted homes drooped below their heating setpoint,
+  sized variable-speed stages one bracket low, and starved emergency
+  resistance backup when `C_hp * dse < Q_zone_net <= C_hp`. Each consumer
+  now inverts the request through the canonical `pre_dse_capacity_w`
+  (exact identity at `dse >= 1.0`, division capped to
+  `signum * f64::MAX` on overflow, `0.0` fail-closed when `dse <= 0.0`,
+  `dse` is non-finite, or `zone_load_w` is non-finite), and
+  `ControlSignal::IdealCapacity` stays strictly post-DSE across the
+  thermal solver, the feedback actor, and the sequential HVAC
+  allocation. The `(1 - dse)` remainder lands in the duct zone. With
+  available capacity, fan-free heating closes the solved sensible demand,
+  and heat-pump backup residuals subtract blower heat; other fan-powered
+  heating retains that heat. Cooling sizes total sensible plus latent
+  capacity before economizer credit; after routing, the coil and
+  economizer together close that total before fan heat, while the served
+  sensible net follows the coil's `SHR` and fan heat. No checkpoint
+  version changes (`CHECKPOINT_VERSION` stays at `34`). See
+  [docs/PHYSICS_DECISIONS.md](PHYSICS_DECISIONS.md).
+
+  Ten ducted golden manifests re-capture against `0e649e7cd` (including
+  second-order coupled `total_energy_kwh.per_end_use.water_heating`
+  movements on the eight manifests with electric water heating):
+  `consumer_shape_900s` (a full 2018 year at 900 s, ResStock
+  `bldg0176227`, gas furnace and central AC with ducts in a vented
+  crawlspace): `envelope_loads_kwh.hvac_heating_kwh` moves 2226.7757 to
+  2247.4414 kWh, `envelope_loads_kwh.hvac_cooling_kwh` 3336.1205 to
+  3358.0484 kWh, `envelope_loads_kwh.duct_loss_kwh` -76.2256 to
+  -75.5699 kWh, `total_energy_kwh.gross_consumption_kwh` 12189.7673 to
+  12201.1207 kWh, `unmet_load_hours` 91.25 to 88.0 h, and
+  `comfort_hours` 8668.75 to 8672.0 h (`per_end_use.water_heating` holds
+  at 0.0 kWh, gas water heater).
+
+  `full_year_hourly` (a full 2023 year at 3600 s, the cz2a gas furnace
+  and AC parity home): `hvac_heating_kwh` moves 8010.3134 to 8340.4168
+  kWh, `hvac_cooling_kwh` 587.6003 to 622.5279 kWh,
+  `duct_loss_kwh` 1978.7454 to 2057.8170 kWh,
+  `gross_consumption_kwh` 9215.4813 to 9244.2059 kWh,
+  `per_end_use.water_heating` 3561.0040 to 3558.7507 kWh,
+  `unmet_load_hours` 983.0 to 333.0 h, and `comfort_hours` 7777.0 to
+  8427.0 h. `full_year_900s_dst` (the cz4a heat pump and heat pump water
+  heater parity home, under the dst feature): `hvac_heating_kwh` moves
+  10029.8136 to 10175.8234 kWh, `hvac_cooling_kwh` 409.3983 to 414.9481
+  kWh, `duct_loss_kwh` 2146.0090 to 2177.3263 kWh,
+  `gross_consumption_kwh` 11247.8805 to 11313.0728 kWh,
+  `per_end_use.water_heating` 1058.3145 to 1055.1089 kWh,
+  `unmet_load_hours` 166.75 to 78.25 h, and `comfort_hours` 8593.25 to
+  8681.75 h. `leap_year_february_900s` (the same cz4a home, February
+  2024 at 900 s): `hvac_heating_kwh` moves 192.8402 to 195.6972 kWh,
+  `duct_loss_kwh` 42.7301 to 43.3632 kWh,
+  `gross_consumption_kwh` 163.8398 to 164.9805 kWh,
+  `per_end_use.water_heating` 13.9213 to 13.8910 kWh,
+  `unmet_load_hours` 2.25 to 0.0 h, and `comfort_hours` 93.75 to 96.0 h.
+  `weather_wrap_900s` (the same cz4a home across the year boundary):
+  `hvac_heating_kwh` moves 283.3937 to 289.2955 kWh, `duct_loss_kwh`
+  62.7952 to 64.1029 kWh, `gross_consumption_kwh` 232.3019 to
+  235.9472 kWh, `per_end_use.water_heating` 12.5640 to 13.1502 kWh,
+  `unmet_load_hours` 2.25 to 0.0 h, and `comfort_hours` 93.75 to 96.0 h.
+  `month_boundary_billing_3600s` (the cz2a home across a billing month
+  boundary): `hvac_heating_kwh` moves 653.9910 to 679.6496 kWh,
+  `duct_loss_kwh` 172.6224 to 179.3950 kWh, `gross_consumption_kwh`
+  356.5919 to 357.5668 kWh, `per_end_use.water_heating` 135.4287 to
+  135.2367 kWh, `unmet_load_hours` 35.0 to 0.0 h, and `comfort_hours`
+  253.0 to 288.0 h. `economizer_shoulder_season` (the cz2a home across
+  two October weeks at 900 s): `hvac_heating_kwh` moves 220.7649 to
+  226.5454 kWh, `hvac_cooling_kwh` 19.5897 to 21.7195 kWh,
+  `duct_loss_kwh` 53.7509 to 54.7852 kWh, `gross_consumption_kwh`
+  344.6931 to 345.2436 kWh, and `per_end_use.water_heating` 124.0012 to
+  123.9751 kWh. `der_pv_battery_900s` (the pv-battery sample home whose
+  ducted air conditioner serves the zone through an unvented attic, one
+  June week at 900 s): `hvac_cooling_kwh` moves 2.4605 to 2.5791 kWh,
+  `duct_loss_kwh` -0.6589 to -0.6907 kWh, `gross_consumption_kwh`
+  159.2415 to 159.2863 kWh, and `per_end_use.water_heating` 41.4527 to
+  41.4528 kWh. `der_pv_battery_ev_900s` (the cz6b pv-battery-ev parity
+  home, one June week at 900 s): `hvac_heating_kwh` moves 7.8243 to
+  8.0941 kWh, `hvac_cooling_kwh` 19.6403 to 20.1920 kWh, `duct_loss_kwh`
+  -1.9327 to -1.9759 kWh, `gross_consumption_kwh` 231.1744 to 231.4902
+  kWh, `per_end_use.water_heating` 54.2952 to 54.2963 kWh,
+  `unmet_load_hours` 6.25 to 6.0 h, and `comfort_hours` 161.75 to 162.0 h.
+  `fleet_mixed_offset` (three ResStock homes for one January week at
+  3600 s): home 2 (the same `bldg0176227` ducted home) moves
+  `hvac_heating_kwh` 82.4401 to 84.7411 kWh, `duct_loss_kwh` 15.8159 to
+  16.2573 kWh, and `gross_consumption_kwh` 238.9206 to 239.0032 kWh
+  (`per_end_use.water_heating` holds at 0.0 kWh); homes 0 and 1 are
+  bitwise unchanged.
+
+  The remaining two manifests stay bitwise identical:
+  `fleet_same_offset_300s` (three copies of `bldg0000002`, whose home
+  declares no duct systems, so the inversion is an exact identity) and
+  `resstock_2025_fleet`. All 13 Rust OCHRE parity fixtures remain
+  unchanged.
+
 - 2026-12-16: inter-zone exterior-face longwave radiation and enclosed-zone
   ScriptF wiring. A non-same-zone inter-zone boundary's exterior face (a
   foundation ceiling, an attic floor, a garage ceiling, or a garage wall

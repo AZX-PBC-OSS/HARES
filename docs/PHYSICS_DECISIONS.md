@@ -4418,3 +4418,77 @@ and `surfaces_by_zone` registration; and
 `BoundaryDiagnosticInfo::RCNode`, `interior_convection_injections`, and
 `schur_slabs` guard explicitly on `is_conditioned_interior` so the extended
 wiring never leaks unconditioned surfaces into conditioned diagnostics.
+
+## Ducted ideal-mode equipment sizes from the pre-DSE demand
+
+The ideal-capacity solve returns the served zone's post-DSE sensible
+demand: the watts the zone must receive to land on the target after the
+duct routing splits them. That post-DSE value stays the dispatch
+contract end to end: `ControlSignal::IdealCapacity` and the cached
+`ideal_capacity_w` carry post-DSE served-zone sensible watts across
+`ThermalSolver::solve_ideal_capacity_for_target`, `SolverFeedbackActor`,
+and the sequential HVAC allocation, none of which divide by the duct
+distribution efficiency (DSE) or overwrite the signal on application.
+The equipment side inverts once, through the single canonical helper
+`HvacEquipment::pre_dse_capacity_w`
+(`crates/hares-equipment/src/hvac/duct_distribution.rs`): at
+`dse >= 1.0` (ducts in the served zone) it returns the load bit for
+bit, at `0 < dse < 1` it divides and caps to `signum * f64::MAX` on
+overflow, and when `dse <= 0.0`, `dse` is non-finite, or `zone_load_w`
+is non-finite it fails closed with `0.0 W`, the same fail-closed
+contract a zero declared load fraction follows.
+`has_served_zone_delivery` requires a positive effective DSE, so every
+furnace, heat pump, and cooling core preview and delivery predicate
+agrees with the committing pass.
+
+Every ideal-mode consumer sizes from the inverted demand: the simple
+heating duty for gas and electric furnaces (a bit-for-bit identity on
+boilers and baseboards, whose effective DSE is 1.0), the heat pump
+heater's step compute, control resolution, staging refresh, and the
+operable-window delivery predicates, and the cooling core's coil
+capacity point, performance, and staging refresh. The routing sends
+the `(1 - dse)` share of gross equipment output to the duct zone under
+`ThermalCategory::DuctLoss`. With available capacity, fan-free heating
+closes the solved post-DSE sensible demand exactly, and a heat-pump
+backup residual subtracts blower heat before filling the remaining
+demand. Other fan-powered heating retains that heat. On cooling the
+inverted request sizes total sensible plus latent capacity before
+economizer credit; after routing, the coil and economizer together
+close that total before fan heat, while the served sensible net carries
+the coil's `SHR` share and fan heat.
+Uniform heating and cooling fan-heat inversion, and cooling `SHR`
+inversion, stay a separate follow-up across all `dse`.
+
+Before the change the equipment consumed the post-DSE demand directly
+and delivered only `dse * Q_zone_net`: ducted homes drooped up to
+1.9 C below their heating setpoint, sized variable-speed stages one
+bracket low, and starved emergency resistance backup exactly when
+`C_hp * dse < Q_zone_net <= C_hp` (the heat pump alone could meet the
+zone load but not the gross demand its ducts waste).
+
+Reference: OCHRE solves the ideal capacity across the duct split
+directly, so the solved equipment output is what the equipment
+delivers before the zone fractions divide it ("h_desired should be
+equal to self.delivered_heat",
+`vendors/OCHRE/ochre/Equipment/HVAC.py:411-429` with the quote at
+HVAC.py:421, the zone-fraction distribution at HVAC.py:418-419 and
+HVAC.py:565). EnergyPlus sizes
+the unitary system's coil from the zone load and applies duct losses
+to the delivered air stream (`UnitarySystem.cc:11734-11863`,
+`DuctLoss.cc:495-506`), and OpenStudio-HPXML divides the zone load by
+the ASHRAE 152 duct efficiency before the equipment equations
+(`hvac.rb:5551-5625`, `airflow.rb:558-595`).
+
+Measured direction of the delta: the ten ducted coarse-timestep golden
+manifests listed in [docs/python.md](python.md) under "Numeric
+changes" re-capture against `0e649e7cd`. Year-scale unmet load drops
+across all three full-year fixtures (`full_year_hourly` 983.0 to
+333.0 h, `full_year_900s_dst` 166.75 to 78.25 h, and
+`consumer_shape_900s` 91.25 to 88.0 h), drops 6.25 to 6.0 h on
+`der_pv_battery_ev_900s`, clears to 0.0 h on all three short winter
+fixtures (`month_boundary_billing_3600s` 35.0 to 0.0 h,
+`leap_year_february_900s` 2.25 to 0.0 h, `weather_wrap_900s` 2.25 to
+0.0 h), and holds on the other three moved manifests. The
+`fleet_same_offset_300s` and `resstock_2025_fleet` manifests stay
+bitwise identical, and all 13 Rust OCHRE parity fixtures remain
+unchanged.

@@ -2406,9 +2406,11 @@ impl HeatPumpHeaterCore {
         // equipment callers need not run the sequential staging refresh, so
         // the loop pump and supplemental heat cannot key off the committed
         // thermostat mode alone.
+        let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
         let ideal_request_holds_off = self.use_ideal
-            && self.ideal_capacity_signal_arrived
-            && self.ideal_capacity_w <= f64::EPSILON;
+            && ((self.ideal_capacity_signal_arrived && self.ideal_capacity_w <= f64::EPSILON)
+                || (self.ideal_capacity_w > f64::EPSILON
+                    && gross_ideal_capacity_w <= f64::EPSILON));
         let hp_on_control = !ideal_request_holds_off
             && matches!(
                 self.operating_mode,
@@ -2422,12 +2424,15 @@ impl HeatPumpHeaterCore {
         let ideal_variable_speed_call = self.hvac.config.speed_control_mode
             == SpeedControlMode::VariableSpeedIdeal
             && self.use_ideal
-            && self.ideal_capacity_w > f64::EPSILON;
+            && gross_ideal_capacity_w > f64::EPSILON;
         // The bracket's duty cycle describes the compressor's operating point.
         // When the compressor is off (ER-only), the fan must instead follow the
         // delivered ER load, so the ER-only case falls through to the
         // load-fraction denominator below rather than the bracket duty.
-        let plr = if ideal_variable_speed_call && hp_on_control {
+        let plr = if ideal_request_holds_off {
+            self.hvac.runtime.duty_cycle = 0.0;
+            0.0
+        } else if ideal_variable_speed_call && hp_on_control {
             // The variable-speed selection already bracketed the request after
             // applying the external capacity limit. Re-deriving PLR from the
             // uncapped request here would erase lowest-stage cycling.
@@ -2445,7 +2450,7 @@ impl HeatPumpHeaterCore {
                 steady_capacity_w
             };
             let min_cap = (stage_capacity_w * 0.01).max(1.0);
-            let p = (self.ideal_capacity_w / hp_denominator.max(min_cap)).clamp(0.0, 1.0);
+            let p = (gross_ideal_capacity_w / hp_denominator.max(min_cap)).clamp(0.0, 1.0);
             // Write back so telemetry and RTF reporting see the solver-derived value.
             self.hvac.runtime.duty_cycle = p;
             p
@@ -2514,7 +2519,7 @@ impl HeatPumpHeaterCore {
             } else {
                 1.0
             };
-            self.ideal_capacity_w.clamp(0.0, ideal_ceiling) * startup_multiplier
+            gross_ideal_capacity_w.clamp(0.0, ideal_ceiling) * startup_multiplier
         } else if hp_on {
             (staged_capacity_w * plr).max(0.0).min(capacity_ceiling)
         } else {
@@ -2728,7 +2733,7 @@ impl HeatPumpHeaterCore {
         let mut er_stages_on: u8 = 0;
         if er_on && self.use_ideal {
             let residual_w =
-                (self.ideal_capacity_w.max(0.0) - hp_capacity_w - fan_power_w).max(0.0);
+                (gross_ideal_capacity_w.max(0.0) - hp_capacity_w - fan_power_w).max(0.0);
             er_capacity_w = residual_w.min(self.backup_capacity_w);
             // `er_stage_capacity_w` is strictly positive whenever `er_capacity_w`
             // is (it is derived from the same positive `backup_capacity_w` and
@@ -3119,6 +3124,7 @@ impl HeatPumpHeaterCore {
         let mode = self.hvac.update_mode(env)?;
         self.hvac.record_cross_tier_warning(&self.descriptor.name);
         let ideal_heating_call = self.use_ideal && self.ideal_capacity_w > f64::EPSILON;
+        let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
         let heating_call = mode == ThermostatMode::Heating || ideal_heating_call;
 
         // Split base setpoint from DR offset so lockout detection is independent
@@ -3165,14 +3171,9 @@ impl HeatPumpHeaterCore {
         self.step_er_allowed_by_lockout = decision.allowed;
         self.prev_zone_temp_c = zone.temperature_c;
 
-        if !heating_call {
+        if !heating_call || (ideal_heating_call && gross_ideal_capacity_w <= f64::EPSILON) {
             self.hvac.update_prev_zone_temp(None);
-            return Ok(HeaterControl {
-                hp_on: false,
-                er_on: false,
-                speed_index: 0,
-                duty_cycle: 0.0,
-            });
+            return Ok(HeaterControl::off());
         }
 
         let hp_available = self.update_hp_availability(env.weather.outdoor_temp_c);
@@ -3207,9 +3208,11 @@ impl HeatPumpHeaterCore {
         hp_available: bool,
     ) -> HeaterControl {
         let ideal_heating_call = self.use_ideal && self.ideal_capacity_w > f64::EPSILON;
+        let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
         let deadband = self.hvac.thermostat_fsm.thermostat.hysteresis_c.max(0.1);
 
         let ideal_variable_speed_call = ideal_heating_call
+            && gross_ideal_capacity_w > f64::EPSILON
             && self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
         let (speed, variable_speed_max_capacity_w) = if ideal_variable_speed_call {
             // The solver's request chooses the variable-speed bracket against
@@ -3219,7 +3222,7 @@ impl HeatPumpHeaterCore {
             let source_temp_c = self.source_temp.compute(env);
             let (selection, max_capacity_w) = self.hvac.select_curve_corrected_bracket(
                 true,
-                self.ideal_capacity_w,
+                gross_ideal_capacity_w,
                 zone_temp_c,
                 source_temp_c,
                 1.0,
@@ -3265,7 +3268,10 @@ impl HeatPumpHeaterCore {
         let er_thermostat_call = self.er_thermostat_call(zone_temp_c, setpoint);
 
         let hp_on = hp_available && speed.part_load_ratio > 0.0;
-        let er_demand = if self.use_ideal && self.ideal_capacity_w > f64::EPSILON {
+        // The branch entry stays on the raw request so a zero-DSE request does
+        // not fall through to the thermostat ER call; the capacity comparisons
+        // use the inverted demand so the backup engages on the pre-DSE load.
+        let er_demand = if ideal_heating_call {
             if hp_available {
                 let hp_available_capacity_w =
                     if let Some(max_capacity_w) = variable_speed_max_capacity_w {
@@ -3278,9 +3284,9 @@ impl HeatPumpHeaterCore {
                             speed.speed_frac,
                         )
                     };
-                self.ideal_capacity_w > hp_available_capacity_w
+                gross_ideal_capacity_w > hp_available_capacity_w
             } else {
-                self.ideal_capacity_w > f64::EPSILON
+                gross_ideal_capacity_w > f64::EPSILON
             }
         } else {
             er_thermostat_call
@@ -3590,6 +3596,7 @@ impl HeatPumpHeaterCore {
         setpoint: f64,
         requested_w: f64,
     ) -> bool {
+        let gross_requested_w = self.hvac.pre_dse_capacity_w(requested_w);
         let hp_available = self.hp_available_at(env.weather.outdoor_temp_c);
         let cycling_duty = {
             let ((heat_zero, heat_full), _) = self.hvac.thermostat_fsm.duty_bands();
@@ -3602,13 +3609,13 @@ impl HeatPumpHeaterCore {
         };
         let compressor_has_duty = self.use_ideal || cycling_duty > 0.0;
         let ideal_variable_speed_call = self.use_ideal
-            && requested_w > f64::EPSILON
+            && gross_requested_w > f64::EPSILON
             && self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
         let (staged_capacity_w, stage_capacity_w) = if ideal_variable_speed_call {
             let source_temp_c = self.source_temp.compute(env);
             let (selection, ceiling) = self.hvac.curve_corrected_selection(
                 true,
-                requested_w,
+                gross_requested_w,
                 zone_temp_c,
                 source_temp_c,
                 1.0,
@@ -3656,8 +3663,12 @@ impl HeatPumpHeaterCore {
         // never suppress them; only their demand term and the power limit can.
         // In ideal mode the request drives the demand above the committed
         // bracket's compressor capacity; otherwise the ER thermostat does.
+        // A ducted ideal request is inverted before the compressor and
+        // residual comparisons so the interlock agrees with the committing
+        // pass; a zero-DSE request inverts to zero and falls to `false` below.
+        // An ideal unit with no arrived request keeps its thermostat ER call.
         if self.use_ideal && requested_w > f64::EPSILON {
-            if hp_available && requested_w <= staged_capacity_w {
+            if hp_available && gross_requested_w <= staged_capacity_w {
                 return false;
             }
             // `compute_step` fills the request's residual above the compressor's
@@ -3679,9 +3690,12 @@ impl HeatPumpHeaterCore {
                     self.staged_indoor_fan_power_w(stage_capacity_w),
                 )
             } else {
-                (0.0, self.er_only_fan_draw_w(requested_w, stage_capacity_w))
+                (
+                    0.0,
+                    self.er_only_fan_draw_w(gross_requested_w, stage_capacity_w),
+                )
             };
-            let backup_request_w = (requested_w - compressor_delivered_w - fan_heat_w)
+            let backup_request_w = (gross_requested_w - compressor_delivered_w - fan_heat_w)
                 .max(0.0)
                 .min(self.backup_capacity_w);
             return backup_request_w > 0.0
@@ -3706,6 +3720,7 @@ impl HeatPumpHeaterCore {
         forced_mode: OperatingMode,
         requested_w: f64,
     ) -> bool {
+        let gross_requested_w = self.hvac.pre_dse_capacity_w(requested_w);
         let control = self.forced_control(forced_mode);
         let compressor_ceiling_w = if control.hp_on {
             let Ok(zone_id) = self.hvac.config.served_zone() else {
@@ -3734,7 +3749,7 @@ impl HeatPumpHeaterCore {
             0.0
         };
         let mut backup_request_w = if self.use_ideal {
-            requested_w
+            gross_requested_w
         } else {
             self.backup_capacity_w
         };
@@ -3753,13 +3768,13 @@ impl HeatPumpHeaterCore {
                 } else {
                     compressor_ceiling_w * self.hvac.control.max_capacity_fraction
                 };
-            if requested_w <= compressor_ceiling_w {
+            if gross_requested_w <= compressor_ceiling_w {
                 return false;
             }
             // ER residual is composed before load scaling, so the full fan
             // heat reduces backup demand even when the compressor is curtailed.
             backup_request_w =
-                (requested_w - compressor_ceiling_w - compressor_fan_heat_w).max(0.0);
+                (gross_requested_w - compressor_ceiling_w - compressor_fan_heat_w).max(0.0);
         }
         let fan_heat_w = if control.hp_on {
             compressor_fan_heat_w
@@ -4200,8 +4215,12 @@ impl HeatPumpHeaterCore {
         // An arrived ideal request is authoritative: a zero or wrong-sign
         // request holds the unit off rather than falling through to the
         // thermostat mode and `resolve_heating_staging`'s no-request
-        // placeholder, which selects the top stage.
-        if self.ideal_capacity_signal_arrived && self.ideal_capacity_w <= f64::EPSILON {
+        // placeholder, which selects the top stage. A positive request whose
+        // duct DSE routes nothing to the served zone holds off the same way.
+        let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
+        if (self.ideal_capacity_signal_arrived && self.ideal_capacity_w <= f64::EPSILON)
+            || (self.ideal_capacity_w > f64::EPSILON && gross_ideal_capacity_w <= f64::EPSILON)
+        {
             self.reset_staging();
             self.operating_mode = OperatingMode::Off;
             return;
@@ -7743,6 +7762,13 @@ mod tests {
                     typed.common.backup_fuel = fuel;
                     typed.common.fan_power_w = Some(FAN_W);
                     typed.common.er_stages = 2;
+                    // This test isolates cross-class residual modulation, so it
+                    // keeps unity DSE: the ducted inversion is covered by the
+                    // dedicated ideal-capacity DSE tests.
+                    typed.common.duct = crate::DuctConfig {
+                        dse_heat: Some(1.0),
+                        ..Default::default()
+                    };
                 });
                 cfg.test_extras_mut()
                     .insert("use_ideal_capacity".to_string(), true.into());
@@ -13407,7 +13433,7 @@ mod ideal_capacity_tests {
         ThermalAccumulator, WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
     };
 
-    use super::ASHPHeater;
+    use super::{ASHPHeater, GshpHeater};
     use crate::{DefrostConfig, Equipment, EquipmentConfig, HvacSetpointConfig};
 
     /// Build an `EnvironmentState` with a configurable zone temperature and time resolution.
@@ -15078,6 +15104,714 @@ mod ideal_capacity_tests {
             ),
             bracket_after,
             "refresh must be a no-op on a forced-off unit"
+        );
+    }
+
+    /// A single-speed heat pump with `dse` routed to a distinct duct zone, so
+    /// the served zone receives `dse` of the gross output. `class` selects the
+    /// equipment class, `hp_w` the rated heating capacity, `backup_w` the
+    /// resistance element, and `fan_w` the rated indoor fan.
+    fn ducted_ideal_heat_pump_config(
+        class: &str,
+        hp_w: f64,
+        backup_w: f64,
+        fan_w: f64,
+        dse: f64,
+    ) -> EquipmentConfig {
+        let mut cfg = EquipmentConfig::from_typed(
+            format!("{class} ducted ideal"),
+            class.to_string(),
+            crate::HeatPumpHeaterConfig {
+                common: crate::HeatPumpCommonConfig {
+                    zone_id: Some(1),
+                    heating_capacity_w: Some(hp_w),
+                    heating_eir: Some(0.33),
+                    backup_capacity_w: Some(backup_w),
+                    backup_eir: Some(1.0),
+                    number_of_speeds: 1,
+                    fan_power_w: Some(fan_w),
+                    setpoint: HvacSetpointConfig {
+                        heating_setpoint_c: Some(21.0),
+                        cooling_setpoint_c: Some(26.0),
+                        ..Default::default()
+                    },
+                    hysteresis_c: Some(1.0),
+                    duct: crate::DuctConfig {
+                        dse_heat: Some(dse),
+                        duct_zone_id: Some(2),
+                        ..Default::default()
+                    },
+                    er_stages: 1,
+                    ..Default::default()
+                },
+                er_lockout_temp_c: Some(10.0),
+                max_oat_supplemental_c: Some(21.0),
+                er_setpoint_offset_c: Some(3.0),
+                defrost: DefrostConfig::default(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        cfg.test_extras_mut().insert(
+            "biquadratic_coeffs".to_string(),
+            "[[1,0,0,0,0,0],[1,0,0,0,0,0]]".into(),
+        );
+        cfg.test_extras_mut()
+            .insert("use_ideal_capacity".to_string(), true.into());
+        cfg
+    }
+
+    /// A variable-speed heat pump with curve-corrected stages
+    /// `[5000, 30000] W` and `backup_w` resistance.
+    fn ducted_variable_speed_ideal_config(backup_w: f64) -> EquipmentConfig {
+        let mut cfg = EquipmentConfig::from_typed(
+            "VS HP ducted ideal".to_string(),
+            "ASHP Heater".to_string(),
+            crate::HeatPumpHeaterConfig {
+                common: crate::HeatPumpCommonConfig {
+                    zone_id: Some(1),
+                    heating_eir: Some(0.33),
+                    stage_heating_capacities_w: Some(vec![5_000.0, 10_000.0]),
+                    stage_heating_eirs: Some(vec![0.33, 0.33]),
+                    backup_capacity_w: Some(backup_w),
+                    backup_eir: Some(1.0),
+                    number_of_speeds: 2,
+                    is_mini_split: true,
+                    fan_power_w: Some(0.0),
+                    setpoint: HvacSetpointConfig {
+                        heating_setpoint_c: Some(21.0),
+                        cooling_setpoint_c: Some(26.0),
+                        ..Default::default()
+                    },
+                    hysteresis_c: Some(1.0),
+                    ..Default::default()
+                },
+                er_lockout_temp_c: Some(100.0),
+                max_oat_supplemental_c: Some(21.0),
+                er_setpoint_offset_c: Some(3.0),
+                defrost: DefrostConfig::default(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        cfg.test_extras_mut().insert(
+            "biquadratic_coeffs".to_string(),
+            "[[1,0,0,0,0,0],[1,0,0,0,0,0],[3,0,0,0,0,0],[1,0,0,0,0,0]]".into(),
+        );
+        cfg.test_extras_mut()
+            .insert("use_ideal_capacity".to_string(), true.into());
+        cfg
+    }
+
+    /// The mini-split init path pins `duct_dse` to 1.0 (mini-splits are modeled
+    /// ductless), so a ducted variable-speed heat pump configures its duct
+    /// after init. Recomputes the zone fractions and thermal ports so the
+    /// served zone receives `dse` of the gross output.
+    fn apply_ducted_dse(eq: &mut ASHPHeater, dse: f64) {
+        eq.core.hvac.config.duct_dse = dse;
+        eq.core.hvac.config.duct_zone_id = Some(ZoneId(2));
+        eq.core.hvac.update_zone_heat_fractions().unwrap();
+        eq.core
+            .hvac
+            .rebuild_thermal_ports(&mut eq.core.ports, false);
+    }
+
+    /// The sensible heat the step delivered to the served zone (`ZoneId(1)`).
+    fn served_zone_w(ports: &PortSlots) -> f64 {
+        ports
+            .thermal
+            .iter()
+            .find(|thermal| thermal.zone == ZoneId(1))
+            .map(|thermal| thermal.sensible_gain_w)
+            .unwrap_or(0.0)
+    }
+
+    /// A ducted single-speed heat pump inverts the post-DSE ideal request
+    /// before sizing the coil, so the served zone receives the solved watts
+    /// and the part-load ratio follows the pre-DSE demand.
+    #[test]
+    fn ducted_single_speed_ideal_capacity_scales_delivery_and_plr() {
+        const HP_W: f64 = 8_000.0;
+        const DSE: f64 = 0.8;
+        const REQUEST_W: f64 = 4_000.0;
+        let cfg = ducted_ideal_heat_pump_config("ASHP Heater", HP_W, 0.0, 0.0, DSE);
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let gross_w = REQUEST_W / DSE;
+        let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        let plr = eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap_or(0.0);
+        assert!(
+            (hp_w - gross_w).abs() < 1e-6,
+            "the ducted coil must deliver the pre-DSE {gross_w:.1} W, got {hp_w:.1} W"
+        );
+        assert!(
+            (plr - gross_w / HP_W).abs() < 1e-9,
+            "the part-load ratio must follow the pre-DSE demand ({:.4}), got {plr:.4}",
+            gross_w / HP_W
+        );
+        assert!(
+            (served_zone_w(&ports) - REQUEST_W).abs() < 1e-6,
+            "the served zone must receive the solved {REQUEST_W:.1} W, got {:.1} W",
+            served_zone_w(&ports)
+        );
+    }
+
+    /// A unity-DSE heat pump is unchanged by the inversion: the delivered coil
+    /// capacity is bit-identical to the post-DSE request.
+    #[test]
+    fn unity_dse_ideal_capacity_matches_the_post_dse_request_bit_for_bit() {
+        const HP_W: f64 = 8_000.0;
+        const REQUEST_W: f64 = 4_000.0;
+        let cfg = ducted_ideal_heat_pump_config("ASHP Heater", HP_W, 0.0, 0.0, 1.0);
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(f64::NAN);
+        let plr = eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap_or(f64::NAN);
+        assert_eq!(
+            hp_w.to_bits(),
+            REQUEST_W.to_bits(),
+            "a unity-DSE unit must deliver the request bit-for-bit, got {hp_w}"
+        );
+        assert_eq!(plr, 0.5, "the unity-DSE part-load ratio is request / rated");
+        assert_eq!(served_zone_w(&ports), REQUEST_W);
+    }
+
+    /// With `hp_cap * dse < request < hp_cap`, the ducted inversion pushes the
+    /// pre-DSE demand above the compressor, so backup engages and the served
+    /// zone still receives the solved request. The interlock predicate agrees
+    /// with the committing pass.
+    #[test]
+    fn ducted_ideal_backup_engages_between_dse_scaled_and_full_heat_pump_capacity() {
+        const HP_W: f64 = 6_000.0;
+        const BACKUP_W: f64 = 4_000.0;
+        const FAN_W: f64 = 300.0;
+        const DSE: f64 = 0.8;
+        const REQUEST_W: f64 = 5_500.0;
+        // 6000 * 0.8 = 4800 < 5500 < 6000: the post-DSE request sits in the
+        // band the direct inversion must resolve.
+        const { assert!(HP_W * DSE < REQUEST_W && REQUEST_W < HP_W) };
+
+        let cfg = ducted_ideal_heat_pump_config("ASHP Heater", HP_W, BACKUP_W, FAN_W, DSE);
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&env),
+            OperatingMode::HeatingHPAndER,
+            "a ducted request above the DSE-scaled compressor must engage backup"
+        );
+        assert!(
+            eq.preview_hvac_call(&env),
+            "the prepared preview must agree with the committing pass"
+        );
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let gross_w = REQUEST_W / DSE;
+        let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        let er_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+        let fan_w = eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0);
+        assert!(
+            er_w > 0.0,
+            "backup must carry the residual above the compressor, got {er_w:.1} W"
+        );
+        assert!(
+            (hp_w + er_w + fan_w - gross_w).abs() < 1e-6,
+            "hp + er + fan must land on the pre-DSE {gross_w:.1} W, got {:.1} W",
+            hp_w + er_w + fan_w
+        );
+        assert!(
+            (served_zone_w(&ports) - REQUEST_W).abs() < 1e-6,
+            "the served zone must receive the solved {REQUEST_W:.1} W, got {:.1} W",
+            served_zone_w(&ports)
+        );
+        assert!(
+            eq.ideal_capacity_has_delivery(&env, 21.0, REQUEST_W),
+            "the interlock predicate must agree with the committing pass"
+        );
+    }
+
+    /// With the compressor fully curtailed, only backup delivers. The ordinary
+    /// delivery predicates must invert the request before deciding whether its
+    /// residual calls for backup, then agree with the heat the step commits.
+    #[test]
+    fn ducted_ideal_delivery_predicates_use_the_backup_residual_when_curtailed() {
+        const HP_W: f64 = 6_000.0;
+        const FAN_W: f64 = 300.0;
+        const DSE: f64 = 0.8;
+        const REQUEST_W: f64 = 5_500.0;
+        let cfg = ducted_ideal_heat_pump_config("ASHP Heater", HP_W, 4_000.0, FAN_W, DSE);
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::DutyCycle {
+            on_fraction: 0.0,
+            period_s: None,
+            component: None,
+        })
+        .unwrap();
+        eq.prepare_control(&env);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+
+        assert!(
+            eq.preview_hvac_call(&env),
+            "the armed preview must recognize the pre-DSE backup residual"
+        );
+        assert!(
+            eq.ideal_capacity_has_delivery(&env, 21.0, REQUEST_W),
+            "the solved-request predicate must recognize the pre-DSE backup residual"
+        );
+        assert_eq!(eq.update_control(&env), OperatingMode::HeatingHPAndER);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let residual_w = REQUEST_W / DSE - HP_W - FAN_W;
+        assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::FAN_KW), Some(0.0));
+        assert!(
+            (eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(f64::NAN) - residual_w).abs() < 1e-9,
+            "backup must carry the unscaled pre-DSE residual {residual_w} W"
+        );
+        assert!(
+            (served_zone_w(&ports) - residual_w * DSE).abs() < 1e-9,
+            "the served zone must receive the backup residual after DSE, got {} W",
+            served_zone_w(&ports)
+        );
+    }
+
+    /// With the compressor locked out, the ducted inversion sizes the backup
+    /// element from the pre-DSE demand so the served zone still receives the
+    /// solved request.
+    #[test]
+    fn ducted_ideal_er_only_delivers_the_post_dse_request() {
+        const BACKUP_W: f64 = 4_000.0;
+        const FAN_W: f64 = 300.0;
+        const DSE: f64 = 0.8;
+        const REQUEST_W: f64 = 2_000.0;
+        let cfg = ducted_ideal_heat_pump_config("ASHP Heater", 6_000.0, BACKUP_W, FAN_W, DSE);
+        let mut env = make_env(18.0, 900);
+        env.weather.outdoor_temp_c = -20.0;
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::HeatingER);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let gross_w = REQUEST_W / DSE;
+        let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        let er_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+        let fan_w = eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0);
+        assert!(hp_w.abs() < 1e-6, "the compressor is locked out at -20 C");
+        assert!(
+            (hp_w + er_w + fan_w - gross_w).abs() < 1e-6,
+            "hp + er + fan must land on the pre-DSE {gross_w:.1} W, got {:.1} W",
+            hp_w + er_w + fan_w
+        );
+        assert!(
+            (served_zone_w(&ports) - REQUEST_W).abs() < 1e-6,
+            "the served zone must receive the solved {REQUEST_W:.1} W, got {:.1} W",
+            served_zone_w(&ports)
+        );
+    }
+
+    /// ER-only preview and delivery predicates use the same inverted residual
+    /// as the step when a power limit sheds backup. This holds for both the
+    /// ordinary lockout path and a forced ER call.
+    #[test]
+    fn ducted_er_only_delivery_predicates_share_the_power_limit_shed() {
+        const DSE: f64 = 0.8;
+        const REQUEST_W: f64 = 2_000.0;
+        const POWER_LIMIT_W: f64 = 2_200.0;
+        for forced in [false, true] {
+            let cfg = ducted_ideal_heat_pump_config("ASHP Heater", 6_000.0, 4_000.0, 0.0, DSE);
+            let mut env = make_env(18.0, 900);
+            env.weather.outdoor_temp_c = -20.0;
+            let mut eq = ASHPHeater::new(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            eq.apply_control(&ControlSignal::PowerLimit {
+                max_power_w: POWER_LIMIT_W,
+                ramp_rate_w_per_s: None,
+            })
+            .unwrap();
+            if forced {
+                eq.apply_control(&ControlSignal::ModeOverride {
+                    mode: OperatingMode::HeatingER,
+                })
+                .unwrap();
+            }
+            eq.prepare_control(&env);
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: REQUEST_W,
+                degraded: false,
+            })
+            .unwrap();
+
+            assert!(
+                !eq.preview_hvac_call(&env),
+                "forced={forced}: the 2500 W pre-DSE residual exceeds the 2200 W limit"
+            );
+            assert!(
+                !eq.ideal_capacity_has_delivery(&env, 21.0, REQUEST_W),
+                "forced={forced}: the solved-request predicate must predict the backup shed"
+            );
+            assert_eq!(eq.update_control(&env), OperatingMode::HeatingER);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+            assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+            assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W), Some(0.0));
+            assert_eq!(eq.telemetry().get(tk::FAN_KW), Some(0.0));
+            assert_eq!(served_zone_w(&ports), 0.0, "forced={forced}");
+        }
+    }
+
+    /// The variable-speed bracket is selected against the pre-DSE demand, and
+    /// the ideal delivery lands on that demand so the served zone receives the
+    /// solved request.
+    #[test]
+    fn ducted_variable_speed_ideal_heating_brackets_and_delivers_the_pre_dse_request() {
+        const DSE: f64 = 0.8;
+        const REQUEST_W: f64 = 7_500.0;
+        let cfg = ducted_variable_speed_ideal_config(0.0);
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        apply_ducted_dse(&mut eq, DSE);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let gross_w = REQUEST_W / DSE;
+        // Curve-corrected ladder [5000, 30000] W: gross 9375 W sits at
+        // fraction (9375 - 5000) / (30000 - 5000) = 0.175 of stage 0.
+        let index = eq.telemetry().get(tk::SPEED_INDEX).unwrap_or(-1.0);
+        let frac = eq.telemetry().get(tk::SPEED_FRAC).unwrap_or(-1.0);
+        assert!(
+            index == 0.0 && (frac - 0.175).abs() < 1e-12,
+            "the pre-DSE request must bracket at stage 0 fraction 0.175; \
+             got index {index}, fraction {frac}"
+        );
+        let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        assert!(
+            (hp_w - gross_w).abs() < 1e-6,
+            "the ducted coil must deliver the pre-DSE {gross_w:.1} W, got {hp_w:.1} W"
+        );
+        assert!(
+            (served_zone_w(&ports) - REQUEST_W).abs() < 1e-6,
+            "the served zone must receive the solved {REQUEST_W:.1} W, got {:.1} W",
+            served_zone_w(&ports)
+        );
+    }
+
+    /// A variable-speed request below the raw top-stage rating can invert above
+    /// it. With the compressor curtailed, the predicates and step must agree
+    /// that only the pre-DSE residual's backup heat is deliverable.
+    #[test]
+    fn ducted_variable_speed_delivery_predicates_use_the_backup_residual_when_curtailed() {
+        const DSE: f64 = 0.8;
+        const REQUEST_W: f64 = 25_000.0;
+        const TOP_STAGE_W: f64 = 30_000.0;
+        let cfg = ducted_variable_speed_ideal_config(4_000.0);
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        apply_ducted_dse(&mut eq, DSE);
+        eq.apply_control(&ControlSignal::DutyCycle {
+            on_fraction: 0.0,
+            period_s: None,
+            component: None,
+        })
+        .unwrap();
+        eq.prepare_control(&env);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+
+        assert!(eq.preview_hvac_call(&env));
+        assert!(eq.ideal_capacity_has_delivery(&env, 21.0, REQUEST_W));
+        assert_eq!(eq.update_control(&env), OperatingMode::HeatingHPAndER);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let residual_w = REQUEST_W / DSE - TOP_STAGE_W;
+        assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::FAN_KW), Some(0.0));
+        assert!(
+            (eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(f64::NAN) - residual_w).abs() < 1e-9,
+            "backup must carry the residual above the pre-DSE top stage"
+        );
+        assert!(
+            (served_zone_w(&ports) - residual_w * DSE).abs() < 1e-9,
+            "the served zone must receive the backup residual after DSE, got {} W",
+            served_zone_w(&ports)
+        );
+    }
+
+    /// A post-dispatch reconciliation re-brackets the variable-speed request
+    /// and re-evaluates backup from the inverted demand under a sub-unity DSE.
+    #[test]
+    fn ducted_refresh_ideal_capacity_staging_rebrackets_and_engages_backup() {
+        const DSE: f64 = 0.8;
+        let cfg = ducted_variable_speed_ideal_config(4_000.0);
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        apply_ducted_dse(&mut eq, DSE);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
+        let bracket_before = (
+            eq.core.hvac.runtime.last_speed_index,
+            eq.core.hvac.runtime.last_speed_frac,
+        );
+
+        // 25000 post-DSE inverts to 31250 pre-DSE, above the 30000 W top stage.
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 25_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.refresh_ideal_capacity_staging(&env);
+        assert_eq!(
+            eq.core.operating_mode,
+            OperatingMode::HeatingHPAndER,
+            "a post-DSE request above the DSE-scaled top stage must engage backup on refresh"
+        );
+        assert_ne!(
+            (
+                eq.core.hvac.runtime.last_speed_index,
+                eq.core.hvac.runtime.last_speed_frac,
+            ),
+            bracket_before,
+            "refresh must re-bracket the variable-speed request from the inverted demand"
+        );
+
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.refresh_ideal_capacity_staging(&env);
+        assert_eq!(
+            eq.core.operating_mode,
+            OperatingMode::HeatingHP,
+            "a request within the DSE-scaled top stage must release backup on refresh"
+        );
+    }
+
+    /// A zero-DSE unit holds off through the reconciliation path as well: a
+    /// positive post-DSE request routes nothing to the served zone.
+    #[test]
+    fn ducted_refresh_ideal_capacity_staging_holds_off_at_zero_dse() {
+        let cfg = ducted_variable_speed_ideal_config(4_000.0);
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        apply_ducted_dse(&mut eq, 0.0);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 20_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Off);
+        eq.refresh_ideal_capacity_staging(&env);
+        assert_eq!(
+            eq.core.operating_mode,
+            OperatingMode::Off,
+            "a zero-DSE unit must stay off through refresh"
+        );
+        assert_eq!(eq.core.hvac.runtime.duty_cycle, 0.0);
+    }
+
+    /// Zero, wrong-sign, and sub-epsilon positive requests hold every active
+    /// heating component off. The sub-epsilon case uses a small DSE so an
+    /// unguarded division would inflate the noise past `f64::EPSILON`.
+    #[test]
+    fn ducted_ideal_holds_off_zero_wrong_sign_and_sub_epsilon_requests() {
+        for (label, request_w, dse) in [
+            ("zero", 0.0, 0.8),
+            ("wrong sign", -1_000.0, 0.8),
+            (
+                "sub-epsilon positive noise at small DSE",
+                f64::EPSILON / 2.0,
+                1e-8,
+            ),
+        ] {
+            let cfg = ducted_ideal_heat_pump_config("ASHP Heater", 6_000.0, 4_000.0, 300.0, dse);
+            let env = make_env(18.0, 900);
+            let mut eq = ASHPHeater::new(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+            eq.update_control(&env);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+            for key in [
+                tk::HP_CAPACITY_W,
+                tk::ER_CAPACITY_W,
+                tk::FAN_KW,
+                tk::THERMAL_OUTPUT_W,
+            ] {
+                let value = eq.telemetry().get(key).unwrap_or(f64::NAN);
+                assert!(
+                    value.abs() < 1e-9,
+                    "{label}: {key} must hold off, got {value}"
+                );
+            }
+        }
+    }
+
+    /// A zero effective DSE fails every output closed: no compressor, backup,
+    /// fan, or loop-pump draw, and the interlock predicates refuse delivery.
+    /// A unity-DSE ground-source twin shows the pump is otherwise live.
+    #[test]
+    fn ducted_ideal_zero_dse_fails_closed_across_heat_pump_backup_fan_and_pump() {
+        let cfg = ducted_ideal_heat_pump_config("ASHP Heater", 6_000.0, 4_000.0, 300.0, 0.0);
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 4_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Off);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        for key in [
+            tk::HP_CAPACITY_W,
+            tk::ER_CAPACITY_W,
+            tk::FAN_KW,
+            tk::THERMAL_OUTPUT_W,
+            tk::PUMP_POWER_KW,
+        ] {
+            assert_eq!(
+                eq.telemetry().get(key).unwrap_or(f64::NAN),
+                0.0,
+                "a zero-DSE unit must hold {key} at zero"
+            );
+        }
+        assert!(!eq.ideal_capacity_has_delivery(&env, 21.0, 4_000.0));
+        assert!(!eq.preview_hvac_call(&env));
+
+        // The ground-loop pump is live with a served unity-DSE call, so its
+        // zero reading under zero DSE is a real hold-off, not a dormant path.
+        let served_cfg = ducted_ideal_heat_pump_config("GSHP Heater", 6_000.0, 0.0, 0.0, 1.0);
+        let mut served = GshpHeater::new(served_cfg.clone());
+        served.init(&served_cfg, &env).unwrap();
+        served
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 4_000.0,
+                degraded: false,
+            })
+            .unwrap();
+        assert_eq!(served.update_control(&env), OperatingMode::HeatingHP);
+        let mut served_ports = PortSlots::from_declarations(served.ports());
+        served
+            .step(&env, Duration::from_secs(900), &mut served_ports)
+            .unwrap();
+        assert!(
+            served.telemetry().get(tk::PUMP_POWER_KW).unwrap_or(0.0) > 0.0,
+            "the GSHP loop pump must run with a served call"
+        );
+
+        let zero_cfg = ducted_ideal_heat_pump_config("GSHP Heater", 6_000.0, 0.0, 0.0, 0.0);
+        let mut zero = GshpHeater::new(zero_cfg.clone());
+        zero.init(&zero_cfg, &env).unwrap();
+        zero.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 4_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(zero.update_control(&env), OperatingMode::Off);
+        let mut zero_ports = PortSlots::from_declarations(zero.ports());
+        zero.step(&env, Duration::from_secs(900), &mut zero_ports)
+            .unwrap();
+        assert_eq!(
+            zero.telemetry().get(tk::PUMP_POWER_KW).unwrap_or(f64::NAN),
+            0.0,
+            "a zero-DSE ground-source unit must stop its loop pump"
+        );
+        assert_eq!(
+            zero.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(f64::NAN),
+            0.0
+        );
+    }
+
+    /// The forced-mode delivery predicate resolves its backup residual from the
+    /// pre-DSE request, so it agrees with the committing pass when the post-DSE
+    /// request sits between the DSE-scaled and full compressor capacity.
+    #[test]
+    fn ducted_ideal_forced_delivery_predicate_uses_the_pre_dse_request() {
+        const DSE: f64 = 0.8;
+        const REQUEST_W: f64 = 5_500.0;
+        let cfg = ducted_ideal_heat_pump_config("ASHP Heater", 6_000.0, 4_000.0, 300.0, DSE);
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::HeatingHPAndER,
+        })
+        .unwrap();
+        // The compressor carries no load fraction, so the predicate must fall
+        // through to the backup residual and invert the request before it.
+        eq.apply_control(&ControlSignal::DutyCycle {
+            on_fraction: 0.0,
+            period_s: None,
+            component: None,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        assert!(
+            eq.ideal_capacity_has_delivery(&env, 21.0, REQUEST_W),
+            "the forced-mode interlock must resolve the pre-DSE residual above the compressor"
         );
     }
 }

@@ -96,13 +96,19 @@ impl HvacEquipment {
     /// output to its served zone. The interlock's ideal-delivery predicate
     /// reads this rather than mistaking a non-zero coil solve for indoor
     /// delivery when DSE or another zone split routes all of it elsewhere.
+    ///
+    /// A non-positive or non-finite effective DSE routes nothing into the
+    /// served zone regardless of the cached heat fractions, so the gate reads
+    /// DSE directly instead of trusting fractions that may have been computed
+    /// before the DSE changed.
     pub(crate) fn has_served_zone_delivery(&self) -> bool {
-        self.config.zone_id.is_some_and(|served| {
-            self.config
-                .zone_heat_fractions
-                .iter()
-                .any(|&(zone, fraction)| zone == served && fraction > 0.0)
-        })
+        self.effective_duct_dse() > 0.0
+            && self.config.zone_id.is_some_and(|served| {
+                self.config
+                    .zone_heat_fractions
+                    .iter()
+                    .any(|&(zone, fraction)| zone == served && fraction > 0.0)
+            })
     }
 
     /// Distribute pre-DSE capacity across zones using absolute `zone_heat_fractions`.
@@ -160,6 +166,35 @@ impl HvacEquipment {
     /// Apply effective duct distribution system efficiency (DSE) to a capacity value.
     pub fn apply_duct_dse(&self, capacity_w: f64) -> f64 {
         capacity_w * self.effective_duct_dse()
+    }
+
+    /// Invert [`Self::apply_duct_dse`]: recover the pre-DSE capacity that
+    /// [`Self::write_zone_thermal_contributions`] must multiply by
+    /// `effective_duct_dse()` to deliver `zone_load_w` to the served zone.
+    ///
+    /// Ideal-mode control solves for post-DSE served-zone sensible demand, so
+    /// ducted equipment must invert that demand before sizing its coil, PLR,
+    /// or backup stage. A unity DSE returns `zone_load_w` unchanged (0-ULP). A
+    /// positive DSE below 1.0 divides, capping a division overflow (from a
+    /// subnormal positive DSE) at `zone_load_w.signum() * f64::MAX`. A
+    /// non-positive or non-finite DSE, or a non-finite `zone_load_w`, fails
+    /// closed to `0.0` so an invalid routing never inflates a capacity command.
+    #[must_use]
+    #[inline]
+    pub fn pre_dse_capacity_w(&self, zone_load_w: f64) -> f64 {
+        let dse = self.effective_duct_dse();
+        if dse <= 0.0 || !dse.is_finite() || !zone_load_w.is_finite() {
+            return 0.0;
+        }
+        if dse >= 1.0 {
+            return zone_load_w;
+        }
+        let gross_w = zone_load_w / dse;
+        if gross_w.is_finite() {
+            gross_w
+        } else {
+            zone_load_w.signum() * f64::MAX
+        }
     }
 
     /// Rebuild thermal port declarations to include all zones referenced by
@@ -348,6 +383,118 @@ mod tests {
         assert!((hvac.effective_duct_dse() - 1.0).abs() < 1e-12);
         hvac.config.duct_dse = -0.10;
         assert!(hvac.effective_duct_dse().abs() < 1e-12);
+    }
+
+    /// `pre_dse_capacity_w` inverts `apply_duct_dse`: the pre-DSE capacity it
+    /// returns lands back on the requested post-DSE load after the served-zone
+    /// fraction is applied.
+    #[test]
+    fn pre_dse_capacity_w_inverts_apply_duct_dse() {
+        let mut hvac = make_hvac();
+
+        // A power-of-two DSE inverts bit-identically.
+        hvac.config.duct_dse = 0.5;
+        let pre = hvac.pre_dse_capacity_w(4_000.0);
+        assert_eq!(pre.to_bits(), 8_000.0f64.to_bits());
+        assert_eq!(hvac.apply_duct_dse(pre).to_bits(), 4_000.0f64.to_bits());
+
+        // A non-power-of-two DSE inverts to the pre-DSE capacity the served
+        // zone needs.
+        hvac.config.duct_dse = 0.80;
+        let pre = hvac.pre_dse_capacity_w(4_000.0);
+        assert!(
+            (pre - 5_000.0).abs() < 1e-9,
+            "expected 5000 W pre-DSE, got {pre}"
+        );
+        assert!((hvac.apply_duct_dse(pre) - 4_000.0).abs() < 1e-9);
+    }
+
+    /// A unity or better DSE leaves the load unchanged bit-for-bit, including
+    /// the same-zone duct shortcut that forces DSE to 1.0.
+    #[test]
+    fn pre_dse_capacity_w_is_bit_identical_at_unity_dse() {
+        let mut hvac = make_hvac();
+        hvac.config.duct_dse = 1.0;
+        for load in [0.0, 4_000.0, 12_345.678, -9_000.0] {
+            assert_eq!(
+                hvac.pre_dse_capacity_w(load).to_bits(),
+                load.to_bits(),
+                "unity DSE must return {load} unchanged"
+            );
+        }
+
+        // Clamping above unity preserves the same bit identity.
+        hvac.config.duct_dse = 1.25;
+        let load = 12_345.678;
+        assert_eq!(hvac.pre_dse_capacity_w(load).to_bits(), load.to_bits());
+
+        // Ducts in the served zone are unity DSE even with a configured DSE
+        // below 1.0.
+        hvac.config.duct_dse = 0.8;
+        hvac.config.duct_zone_id = Some(ZoneId(1));
+        for load in [0.0, 4_000.0, -9_000.0] {
+            assert_eq!(hvac.pre_dse_capacity_w(load).to_bits(), load.to_bits());
+        }
+    }
+
+    /// Zero, non-finite DSE, and non-finite loads fail closed to zero rather
+    /// than inflating a capacity command.
+    #[test]
+    fn pre_dse_capacity_w_fails_closed_for_invalid_inputs() {
+        let mut hvac = make_hvac();
+
+        hvac.config.duct_dse = 0.0;
+        assert_eq!(hvac.pre_dse_capacity_w(4_000.0), 0.0);
+
+        hvac.config.duct_dse = -0.2;
+        assert_eq!(hvac.pre_dse_capacity_w(4_000.0), 0.0);
+
+        hvac.config.duct_dse = f64::NAN;
+        assert_eq!(hvac.pre_dse_capacity_w(4_000.0), 0.0);
+
+        for dse in [0.8, 1.0] {
+            hvac.config.duct_dse = dse;
+            for load in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(hvac.pre_dse_capacity_w(load), 0.0, "dse={dse}, load={load}");
+            }
+        }
+    }
+
+    /// A subnormal positive DSE drives the division to infinity; the helper
+    /// caps the result at the load's sign times `f64::MAX` instead.
+    #[test]
+    fn pre_dse_capacity_w_caps_subnormal_division_overflow() {
+        let mut hvac = make_hvac();
+        hvac.config.duct_dse = f64::from_bits(1);
+
+        assert_eq!(hvac.pre_dse_capacity_w(1.0), f64::MAX);
+        assert_eq!(hvac.pre_dse_capacity_w(-1.0), -f64::MAX);
+    }
+
+    /// The delivery gate fails closed whenever the effective DSE is not
+    /// positive, even if cached heat fractions still show served-zone delivery.
+    #[test]
+    fn has_served_zone_delivery_requires_positive_effective_dse() {
+        let mut hvac = make_hvac();
+        hvac.config.duct_dse = 0.8;
+        hvac.config.duct_zone_id = Some(ZoneId(3));
+        hvac.update_zone_heat_fractions().unwrap();
+        assert!(hvac.has_served_zone_delivery());
+
+        // Mutating DSE after the fractions were cached must still fail closed.
+        hvac.config.duct_dse = 0.0;
+        assert!(!hvac.has_served_zone_delivery());
+
+        hvac.config.duct_dse = -0.2;
+        assert!(!hvac.has_served_zone_delivery());
+
+        hvac.config.duct_dse = f64::NAN;
+        assert!(!hvac.has_served_zone_delivery());
+
+        // The same-zone duct shortcut restores unity DSE delivery.
+        hvac.config.duct_dse = 0.0;
+        hvac.config.duct_zone_id = Some(ZoneId(1));
+        assert!(hvac.has_served_zone_delivery());
     }
 
     /// write_zone_thermal_contributions with a positive sensible gain (heating).

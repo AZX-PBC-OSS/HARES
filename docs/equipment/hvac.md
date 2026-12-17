@@ -259,8 +259,11 @@ Separate capacity + EIR stages with lockout logic:
 
 Dispatch depends on the control mode. In ideal mode (`use_ideal`, the
 coarse-timestep ideal-capacity solver) the element fills the exact thermal
-residual after heat-pump capacity and indoor fan heat,
-`er_capacity_w = clamp(ideal_capacity_w - hp_capacity_w - fan_power_w, 0,
+residual from the gross pre-DSE request
+`gross_ideal_capacity_w = pre_dse_capacity_w(ideal_capacity_w, dse)`
+(identical to `ideal_capacity_w` at unity DSE, `dse = 1.0`) after heat-pump
+capacity and indoor fan heat,
+`er_capacity_w = clamp(gross_ideal_capacity_w - hp_capacity_w - fan_power_w, 0,
 backup_capacity_w)`, for every heat-pump type and every stage count;
 `er_stages_on` reports the minimum stages whose combined rating covers that
 fill (0 when the fill is zero) without quantizing the thermal output to a
