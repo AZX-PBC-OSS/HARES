@@ -5,7 +5,7 @@
   ],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "55c494ba3c41969c79ed563fb3083d380169fff9",
+  "git_head": "5db237c354bb4857a485dfac01a1ecd45f61069d",
   "git_dirty": false,
   "metrics": [
     {
