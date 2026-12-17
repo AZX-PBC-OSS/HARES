@@ -1,0 +1,209 @@
+# Root Clippy policy for cross-platform numerical determinism.
+#
+# Production code (the strict `--lib --bins` Clippy lanes in CI and the
+# Makefile) must not make unguarded calls into the platform's libm: glibc
+# and Apple's libm can differ by one ULP, and a single ULP amplified across tens
+# of thousands of simulation steps breaks the bitwise golden contract. The
+# guarded methods route through the pure-Rust `libm` crate instead; the guarded
+# `rand_distr` types are held back until an explicit seeded-stream contract
+# decision replaces them with pure-Rust samplers. The `--all-targets` lanes keep
+# `-D warnings` and allow only these two lints, so analytical test and bench
+# oracles stay untouched.
+#
+# `allow-invalid` stays at its default `false`: Clippy validates crate-rooted
+# paths (such as `num_complex::Complex::*`, `num_complex::ComplexFloat::*`, and
+# `num_traits::Float::*`), while misspelled primitive-rooted `f64::` and `f32::`
+# method paths are not rejected, so spelling accuracy for primitive entries is
+# verified on review. `replacement` is omitted deliberately:
+# rust-lang/rust-clippy#15067 emits broken method-syntax autofixes for it.
+
+disallowed-methods = [
+    # Integer powers: LLVM's `llvm.powi` multiplication order is unspecified
+    # across targets and optimization levels. Use explicit multiplication
+    # (`x * x`, `x * x * x`, `let x2 = x * x; x2 * x2`),
+    # `libm::ldexp`/`libm::ldexpf` for powers of two, or
+    # `libm::pow`/`libm::powf` for a runtime exponent.
+    { path = "f64::powi", reason = "integer-power lowering is unspecified across targets; use explicit multiplication, libm::ldexp, or libm::pow" },
+    { path = "f32::powi", reason = "integer-power lowering is unspecified across targets; use explicit multiplication, libm::ldexpf, or libm::powf" },
+    # f64 scalar transcendentals: the platform libm is not bit-identical
+    # across targets. Call the matching pure-Rust `libm` function.
+    { path = "f64::powf", reason = "platform libm is not bit-identical across targets; call libm::pow" },
+    { path = "f64::exp", reason = "platform libm is not bit-identical across targets; call libm::exp" },
+    { path = "f64::exp2", reason = "platform libm is not bit-identical across targets; call libm::exp2" },
+    { path = "f64::ln", reason = "platform libm is not bit-identical across targets; call libm::log" },
+    { path = "f64::log", reason = "platform libm is not bit-identical across targets; compute libm::log(x) / libm::log(base)" },
+    { path = "f64::log2", reason = "platform libm is not bit-identical across targets; call libm::log2" },
+    { path = "f64::log10", reason = "platform libm is not bit-identical across targets; call libm::log10" },
+    { path = "f64::cbrt", reason = "platform libm is not bit-identical across targets; call libm::cbrt" },
+    { path = "f64::hypot", reason = "platform libm is not bit-identical across targets; call libm::hypot" },
+    { path = "f64::sin", reason = "platform libm is not bit-identical across targets; call libm::sin" },
+    { path = "f64::cos", reason = "platform libm is not bit-identical across targets; call libm::cos" },
+    { path = "f64::tan", reason = "platform libm is not bit-identical across targets; call libm::tan" },
+    { path = "f64::asin", reason = "platform libm is not bit-identical across targets; call libm::asin" },
+    { path = "f64::acos", reason = "platform libm is not bit-identical across targets; call libm::acos" },
+    { path = "f64::atan", reason = "platform libm is not bit-identical across targets; call libm::atan" },
+    { path = "f64::atan2", reason = "platform libm is not bit-identical across targets; call libm::atan2" },
+    { path = "f64::sin_cos", reason = "platform libm is not bit-identical across targets; call libm::sincos" },
+    { path = "f64::exp_m1", reason = "platform libm is not bit-identical across targets; call libm::expm1" },
+    { path = "f64::ln_1p", reason = "platform libm is not bit-identical across targets; call libm::log1p" },
+    { path = "f64::sinh", reason = "platform libm is not bit-identical across targets; call libm::sinh" },
+    { path = "f64::cosh", reason = "platform libm is not bit-identical across targets; call libm::cosh" },
+    { path = "f64::tanh", reason = "platform libm is not bit-identical across targets; call libm::tanh" },
+    { path = "f64::asinh", reason = "platform libm is not bit-identical across targets; call libm::asinh" },
+    { path = "f64::acosh", reason = "platform libm is not bit-identical across targets; call libm::acosh" },
+    { path = "f64::atanh", reason = "platform libm is not bit-identical across targets; call libm::atanh" },
+    # f32 scalar transcendentals: same boundary, f32-suffixed libm functions.
+    { path = "f32::powf", reason = "platform libm is not bit-identical across targets; call libm::powf" },
+    { path = "f32::exp", reason = "platform libm is not bit-identical across targets; call libm::expf" },
+    { path = "f32::exp2", reason = "platform libm is not bit-identical across targets; call libm::exp2f" },
+    { path = "f32::ln", reason = "platform libm is not bit-identical across targets; call libm::logf" },
+    { path = "f32::log", reason = "platform libm is not bit-identical across targets; compute libm::logf(x) / libm::logf(base)" },
+    { path = "f32::log2", reason = "platform libm is not bit-identical across targets; call libm::log2f" },
+    { path = "f32::log10", reason = "platform libm is not bit-identical across targets; call libm::log10f" },
+    { path = "f32::cbrt", reason = "platform libm is not bit-identical across targets; call libm::cbrtf" },
+    { path = "f32::hypot", reason = "platform libm is not bit-identical across targets; call libm::hypotf" },
+    { path = "f32::sin", reason = "platform libm is not bit-identical across targets; call libm::sinf" },
+    { path = "f32::cos", reason = "platform libm is not bit-identical across targets; call libm::cosf" },
+    { path = "f32::tan", reason = "platform libm is not bit-identical across targets; call libm::tanf" },
+    { path = "f32::asin", reason = "platform libm is not bit-identical across targets; call libm::asinf" },
+    { path = "f32::acos", reason = "platform libm is not bit-identical across targets; call libm::acosf" },
+    { path = "f32::atan", reason = "platform libm is not bit-identical across targets; call libm::atanf" },
+    { path = "f32::atan2", reason = "platform libm is not bit-identical across targets; call libm::atan2f" },
+    { path = "f32::sin_cos", reason = "platform libm is not bit-identical across targets; call libm::sincosf" },
+    { path = "f32::exp_m1", reason = "platform libm is not bit-identical across targets; call libm::expm1f" },
+    { path = "f32::ln_1p", reason = "platform libm is not bit-identical across targets; call libm::log1pf" },
+    { path = "f32::sinh", reason = "platform libm is not bit-identical across targets; call libm::sinhf" },
+    { path = "f32::cosh", reason = "platform libm is not bit-identical across targets; call libm::coshf" },
+    { path = "f32::tanh", reason = "platform libm is not bit-identical across targets; call libm::tanhf" },
+    { path = "f32::asinh", reason = "platform libm is not bit-identical across targets; call libm::asinhf" },
+    { path = "f32::acosh", reason = "platform libm is not bit-identical across targets; call libm::acoshf" },
+    { path = "f32::atanh", reason = "platform libm is not bit-identical across targets; call libm::atanhf" },
+    # num_complex transcendentals and polar operations: num-complex routes
+    # these through the platform libm under `num-traits/std` feature
+    # unification. Compose the result from `libm::*` and basic arithmetic.
+    # `powi`, `powu`, `norm_sqr`, `inv`, `scale`, and `unscale` stay allowed
+    # because they use only basic arithmetic.
+    { path = "num_complex::Complex::cis", reason = "num-complex routes this through the platform libm; compose it from libm::sin and libm::cos" },
+    { path = "num_complex::Complex::norm", reason = "num-complex routes this through the platform libm; call libm::hypot on the real and imaginary parts" },
+    { path = "num_complex::Complex::arg", reason = "num-complex routes this through the platform libm; call libm::atan2 on the real and imaginary parts" },
+    { path = "num_complex::Complex::to_polar", reason = "num-complex routes this through the platform libm; compose it from libm::hypot and libm::atan2" },
+    { path = "num_complex::Complex::from_polar", reason = "num-complex routes this through the platform libm; compose it from libm::sin and libm::cos" },
+    { path = "num_complex::Complex::exp", reason = "num-complex routes this through the platform libm; compose it from libm::exp, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::exp2", reason = "num-complex routes this through the platform libm; compose it from libm::exp2, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::ln", reason = "num-complex routes this through the platform libm; compose it from libm::log, libm::hypot, and libm::atan2" },
+    { path = "num_complex::Complex::log", reason = "num-complex routes this through the platform libm; compose it from libm::log, libm::hypot, and libm::atan2" },
+    { path = "num_complex::Complex::log2", reason = "num-complex routes this through the platform libm; compose it from libm::log2, libm::log, libm::hypot, and libm::atan2" },
+    { path = "num_complex::Complex::log10", reason = "num-complex routes this through the platform libm; compose it from libm::log10, libm::log, libm::hypot, and libm::atan2" },
+    { path = "num_complex::Complex::sqrt", reason = "num-complex routes this through the platform libm; compose it from libm::sqrt, libm::hypot, libm::atan2, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::cbrt", reason = "num-complex routes this through the platform libm; compose it from libm::cbrt, libm::hypot, libm::atan2, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::powf", reason = "num-complex routes this through the platform libm; compose it from libm::pow, libm::hypot, libm::atan2, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::powc", reason = "num-complex routes this through the platform libm; compose it from libm::exp, libm::log, libm::hypot, libm::atan2, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::expf", reason = "num-complex routes this through the platform libm; compose it from libm::pow, libm::log, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::sin", reason = "num-complex routes this through the platform libm; compose it from libm::sin, libm::cos, libm::sinh, and libm::cosh" },
+    { path = "num_complex::Complex::cos", reason = "num-complex routes this through the platform libm; compose it from libm::sin, libm::cos, libm::sinh, and libm::cosh" },
+    { path = "num_complex::Complex::tan", reason = "num-complex routes this through the platform libm; compose it from libm::sin, libm::cos, libm::sinh, and libm::cosh" },
+    { path = "num_complex::Complex::asin", reason = "num-complex routes this through the platform libm; compose the complex logarithm and square root from libm::log, libm::hypot, libm::atan2, libm::sqrt, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::acos", reason = "num-complex routes this through the platform libm; compose the complex logarithm and square root from libm::log, libm::hypot, libm::atan2, libm::sqrt, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::atan", reason = "num-complex routes this through the platform libm; compose the complex logarithm from libm::log, libm::hypot, and libm::atan2" },
+    { path = "num_complex::Complex::sinh", reason = "num-complex routes this through the platform libm; compose it from libm::sinh, libm::cosh, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::cosh", reason = "num-complex routes this through the platform libm; compose it from libm::sinh, libm::cosh, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::tanh", reason = "num-complex routes this through the platform libm; compose it from libm::sinh, libm::cosh, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::asinh", reason = "num-complex routes this through the platform libm; compose the complex logarithm and square root from libm::log, libm::hypot, libm::atan2, libm::sqrt, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::acosh", reason = "num-complex routes this through the platform libm; compose the complex logarithm and square root from libm::log, libm::hypot, libm::atan2, libm::sqrt, libm::sin, and libm::cos" },
+    { path = "num_complex::Complex::atanh", reason = "num-complex routes this through the platform libm; compose the complex logarithm from libm::log, libm::hypot, and libm::atan2" },
+    { path = "num_complex::Complex::finv", reason = "num-complex routes this through the platform libm; call libm::hypot for the norm, then divide the conjugate by its square" },
+    { path = "num_complex::Complex::fdiv", reason = "num-complex routes this through the platform libm; compose it from libm::hypot, the conjugate, and basic arithmetic" },
+    # num_complex::ComplexFloat trait-dispatched methods: trait calls resolve to
+    # the trait def-path rather than Complex::* or f64/f32::*, and forward to
+    # platform libm (e.g. abs -> norm/hypot, recip -> finv/hypot) or llvm.powi.
+    # Predicates, accessors, `l1_norm`, and `conj` stay allowed.
+    { path = "num_complex::ComplexFloat::abs", reason = "ComplexFloat::abs delegates to Complex::norm (platform hypot); call libm::hypot on the real and imaginary parts" },
+    { path = "num_complex::ComplexFloat::arg", reason = "ComplexFloat::arg delegates to Complex::arg (platform atan2); call libm::atan2 on the real and imaginary parts" },
+    { path = "num_complex::ComplexFloat::recip", reason = "ComplexFloat::recip delegates to Complex::finv (platform hypot); compose it from libm::hypot, the conjugate, and basic arithmetic" },
+    { path = "num_complex::ComplexFloat::powi", reason = "ComplexFloat::powi delegates to Float::powi on scalars (unspecified llvm.powi lowering); use explicit multiplication, libm::ldexp, or Complex::powi" },
+    { path = "num_complex::ComplexFloat::powf", reason = "ComplexFloat::powf routes through the platform libm; compose it from libm::* functions" },
+    { path = "num_complex::ComplexFloat::powc", reason = "ComplexFloat::powc routes through the platform libm; compose it from libm::* functions" },
+    { path = "num_complex::ComplexFloat::sqrt", reason = "ComplexFloat::sqrt delegates to Complex::sqrt (platform hypot); compose complex sqrt from libm::hypot and scalar sqrt" },
+    { path = "num_complex::ComplexFloat::cbrt", reason = "ComplexFloat::cbrt routes through the platform libm; call libm::cbrt or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::exp", reason = "ComplexFloat::exp routes through the platform libm; call libm::exp or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::exp2", reason = "ComplexFloat::exp2 routes through the platform libm; call libm::exp2 or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::expf", reason = "ComplexFloat::expf routes through the platform libm; compose it from libm::* functions" },
+    { path = "num_complex::ComplexFloat::ln", reason = "ComplexFloat::ln routes through the platform libm; call libm::log or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::log", reason = "ComplexFloat::log routes through the platform libm; compose it from libm::log and libm::* functions" },
+    { path = "num_complex::ComplexFloat::log2", reason = "ComplexFloat::log2 routes through the platform libm; call libm::log2 or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::log10", reason = "ComplexFloat::log10 routes through the platform libm; call libm::log10 or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::sin", reason = "ComplexFloat::sin routes through the platform libm; call libm::sin or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::cos", reason = "ComplexFloat::cos routes through the platform libm; call libm::cos or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::tan", reason = "ComplexFloat::tan routes through the platform libm; call libm::tan or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::asin", reason = "ComplexFloat::asin routes through the platform libm; call libm::asin or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::acos", reason = "ComplexFloat::acos routes through the platform libm; call libm::acos or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::atan", reason = "ComplexFloat::atan routes through the platform libm; call libm::atan or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::sinh", reason = "ComplexFloat::sinh routes through the platform libm; call libm::sinh or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::cosh", reason = "ComplexFloat::cosh routes through the platform libm; call libm::cosh or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::tanh", reason = "ComplexFloat::tanh routes through the platform libm; call libm::tanh or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::asinh", reason = "ComplexFloat::asinh routes through the platform libm; call libm::asinh or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::acosh", reason = "ComplexFloat::acosh routes through the platform libm; call libm::acosh or compose from libm::* functions" },
+    { path = "num_complex::ComplexFloat::atanh", reason = "ComplexFloat::atanh routes through the platform libm; call libm::atanh or compose from libm::* functions" },
+    # num_traits::Float trait-dispatched methods: under `num-traits/std` feature
+    # unification these forward to f64/f32 std transcendentals and llvm.powi.
+    # `num_traits::Pow::pow` is deliberately NOT disallowed here because its
+    # single trait def-path covers deterministic integer-exponent impls
+    # (`Pow<u32>`, `Pow<i32>`, etc.) alongside float and complex exponents.
+    { path = "num_traits::Float::powi", reason = "num_traits::Float::powi delegates to unspecified llvm.powi lowering; use explicit multiplication, libm::ldexp, or libm::pow" },
+    { path = "num_traits::Float::powf", reason = "num_traits::Float::powf routes through the platform libm; call libm::pow or libm::powf" },
+    { path = "num_traits::Float::exp", reason = "num_traits::Float::exp routes through the platform libm; call libm::exp or libm::expf" },
+    { path = "num_traits::Float::exp2", reason = "num_traits::Float::exp2 routes through the platform libm; call libm::exp2 or libm::exp2f" },
+    { path = "num_traits::Float::ln", reason = "num_traits::Float::ln routes through the platform libm; call libm::log or libm::logf" },
+    { path = "num_traits::Float::log", reason = "num_traits::Float::log routes through the platform libm; compute libm::log(x) / libm::log(base)" },
+    { path = "num_traits::Float::log2", reason = "num_traits::Float::log2 routes through the platform libm; call libm::log2 or libm::log2f" },
+    { path = "num_traits::Float::log10", reason = "num_traits::Float::log10 routes through the platform libm; call libm::log10 or libm::log10f" },
+    { path = "num_traits::Float::cbrt", reason = "num_traits::Float::cbrt routes through the platform libm; call libm::cbrt or libm::cbrtf" },
+    { path = "num_traits::Float::hypot", reason = "num_traits::Float::hypot routes through the platform libm; call libm::hypot or libm::hypotf" },
+    { path = "num_traits::Float::sin", reason = "num_traits::Float::sin routes through the platform libm; call libm::sin or libm::sinf" },
+    { path = "num_traits::Float::cos", reason = "num_traits::Float::cos routes through the platform libm; call libm::cos or libm::cosf" },
+    { path = "num_traits::Float::tan", reason = "num_traits::Float::tan routes through the platform libm; call libm::tan or libm::tanf" },
+    { path = "num_traits::Float::asin", reason = "num_traits::Float::asin routes through the platform libm; call libm::asin or libm::asinf" },
+    { path = "num_traits::Float::acos", reason = "num_traits::Float::acos routes through the platform libm; call libm::acos or libm::acosf" },
+    { path = "num_traits::Float::atan", reason = "num_traits::Float::atan routes through the platform libm; call libm::atan or libm::atanf" },
+    { path = "num_traits::Float::atan2", reason = "num_traits::Float::atan2 routes through the platform libm; call libm::atan2 or libm::atan2f" },
+    { path = "num_traits::Float::sin_cos", reason = "num_traits::Float::sin_cos routes through the platform libm; call libm::sincos or libm::sincosf" },
+    { path = "num_traits::Float::exp_m1", reason = "num_traits::Float::exp_m1 routes through the platform libm; call libm::expm1 or libm::expm1f" },
+    { path = "num_traits::Float::ln_1p", reason = "num_traits::Float::ln_1p routes through the platform libm; call libm::log1p or libm::log1pf" },
+    { path = "num_traits::Float::sinh", reason = "num_traits::Float::sinh routes through the platform libm; call libm::sinh or libm::sinhf" },
+    { path = "num_traits::Float::cosh", reason = "num_traits::Float::cosh routes through the platform libm; call libm::cosh or libm::coshf" },
+    { path = "num_traits::Float::tanh", reason = "num_traits::Float::tanh routes through the platform libm; call libm::tanh or libm::tanhf" },
+    { path = "num_traits::Float::asinh", reason = "num_traits::Float::asinh routes through the platform libm; call libm::asinh or libm::asinhf" },
+    { path = "num_traits::Float::acosh", reason = "num_traits::Float::acosh routes through the platform libm; call libm::acosh or libm::acoshf" },
+    { path = "num_traits::Float::atanh", reason = "num_traits::Float::atanh routes through the platform libm; call libm::atanh or libm::atanhf" },
+]
+
+# Transcendental rand_distr samplers reach the platform libm through
+# num-traits/std feature unification. Guarding these types rejects new uses of
+# the listed distributions in production; it is not a complete stochastic seal.
+# The existing seams use a narrow `#[expect]` where Clippy fires and a matching
+# comment for unit-struct value expressions until an explicit seeded-stream
+# contract decision replaces them with pure-Rust samplers.
+disallowed-types = [
+    { path = "rand_distr::Normal", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::LogNormal", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Exp", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Poisson", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Gamma", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Beta", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Weibull", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Cauchy", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::ChiSquared", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::StudentT", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::FisherF", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Pareto", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Geometric", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Binomial", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Hypergeometric", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::SkewNormal", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Gumbel", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Frechet", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Zeta", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Zipf", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::Pert", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+    { path = "rand_distr::InverseGaussian", reason = "rand_distr samples through the platform libm; held back under the remaining stochastic-sampling residual" },
+]

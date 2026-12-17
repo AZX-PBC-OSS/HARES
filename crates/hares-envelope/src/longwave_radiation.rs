@@ -77,6 +77,15 @@ pub const INTERIOR_SOLAR_ABSORPTANCE_DEFAULT: f64 = 0.70;
 /// Matches OCHRE `Envelope.py:222` for `radiant_barrier=True` in attic.
 pub const SOLAR_ABSORPTANCE_RADIANT_BARRIER: f64 = 0.05;
 
+/// `x^4` evaluated as a single explicit square-and-square. This keeps the
+/// operation order deterministic instead of delegating it to `powi(4)`'s
+/// target- and optimization-dependent LLVM lowering.
+#[inline]
+pub(crate) fn fourth_power(x: f64) -> f64 {
+    let x2 = x * x;
+    x2 * x2
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Sky view factor
 // ─────────────────────────────────────────────────────────────────────────────
@@ -208,9 +217,9 @@ pub fn exterior_longwave_w_m2(
     let f_gnd = 1.0 - f_sky;
     let beta = surface.beta;
     let e = surface.emissivity * STEFAN_BOLTZMANN;
-    let t_air_k4 = (t_air_c + CELSIUS_TO_KELVIN).powi(4);
-    let t_sky_k4 = (t_sky_effective + CELSIUS_TO_KELVIN).powi(4);
-    let t_surf_k4 = (t_surface_c + CELSIUS_TO_KELVIN).powi(4);
+    let t_air_k4 = fourth_power(t_air_c + CELSIUS_TO_KELVIN);
+    let t_sky_k4 = fourth_power(t_sky_effective + CELSIUS_TO_KELVIN);
+    let t_surf_k4 = fourth_power(t_surface_c + CELSIUS_TO_KELVIN);
     e * ((f_gnd + (1.0 - beta) * f_sky) * (t_air_k4 - t_surf_k4)
         + beta * f_sky * (t_sky_k4 - t_surf_k4))
 }
@@ -291,7 +300,7 @@ pub fn interior_longwave_net_w(surfaces: &[InteriorSurface], t_surfaces_c: &[f64
         .iter()
         .zip(t_surfaces_c.iter())
         .map(|(s, &t_c)| {
-            s.emissivity * STEFAN_BOLTZMANN * s.area_m2 * (t_c + CELSIUS_TO_KELVIN).powi(4)
+            s.emissivity * STEFAN_BOLTZMANN * s.area_m2 * fourth_power(t_c + CELSIUS_TO_KELVIN)
         })
         .collect();
 
@@ -390,7 +399,7 @@ impl ScriptFCoefficients {
         let mut q_net = Vec::with_capacity(n);
         let mut total_out = 0.0_f64;
         for (&esa, &t_c) in self.e_sigma_a.iter().zip(t_surfaces_c.iter()) {
-            let j_out = esa * (t_c + CELSIUS_TO_KELVIN).powi(4);
+            let j_out = esa * fourth_power(t_c + CELSIUS_TO_KELVIN);
             q_net.push(j_out);
             total_out += j_out;
         }
@@ -416,7 +425,7 @@ impl ScriptFCoefficients {
 
         let mut total_out = 0.0_f64;
         for (&esa, &t_c) in self.e_sigma_a.iter().zip(t_surfaces_c.iter()) {
-            let j_out = esa * (t_c + CELSIUS_TO_KELVIN).powi(4);
+            let j_out = esa * fourth_power(t_c + CELSIUS_TO_KELVIN);
             buf.push(j_out);
             total_out += j_out;
         }
@@ -519,6 +528,43 @@ pub fn interior_longwave_linearised_w_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fourth_power_preserves_legacy_powi_bits() {
+        // The migration must not perturb radiation results, including at IEEE
+        // underflow/overflow boundaries and inputs where square-and-square
+        // (`(x * x) * (x * x)`) differs from left-associative
+        // (`((x * x) * x) * x`).
+        let order_sensitive = 4.328_810_333_824_956e31_f64;
+        let left_assoc = order_sensitive * order_sensitive * order_sensitive * order_sensitive;
+        assert_ne!(
+            fourth_power(order_sensitive).to_bits(),
+            left_assoc.to_bits(),
+            "order_sensitive input must distinguish square-and-square from left-associative x^4"
+        );
+
+        for x in [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            293.15,
+            -293.15,
+            order_sensitive,
+            -order_sensitive,
+            f64::MIN_POSITIVE,
+            1e-320,
+            1e300,
+            -1e300,
+            f64::MAX,
+        ] {
+            assert_eq!(
+                fourth_power(x).to_bits(),
+                x.powi(4).to_bits(),
+                "fourth_power({x:?}) changed the legacy result"
+            );
+        }
+    }
 
     // ─────────────────────────────────────────────────────────────────────────
     // Sky view factor

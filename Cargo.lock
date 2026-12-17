@@ -947,7 +947,6 @@ dependencies = [
  "postcard",
  "rand",
  "rand_chacha",
- "rand_distr",
  "rayon",
  "serde",
  "serde-reflection",

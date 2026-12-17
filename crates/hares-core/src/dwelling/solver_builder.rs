@@ -1731,6 +1731,7 @@ pub(crate) fn build_default_solvers(
                 } => *inner_state_index == inner_wiring.state_row,
                 BoundaryDiagnosticInfo::SteadyState { .. } => false,
             });
+        let x_thresh_ratio = h_static_w_m2_k / c_up_w_m2_k43;
         thermal_cfg
             .floor_buoyancy_surfaces
             .push(FloorBuoyancySurface {
@@ -1741,7 +1742,7 @@ pub(crate) fn build_default_solvers(
                 area_m2: sb.area_m2,
                 c_up_w_m2_k43,
                 h_static_w_m2_k,
-                x_thresh_k: (h_static_w_m2_k / c_up_w_m2_k43).powi(3),
+                x_thresh_k: x_thresh_ratio * x_thresh_ratio * x_thresh_ratio,
                 r_th_k_w: schur.map.r_th_k_w,
                 temp_from_state: schur.map.state_weights.clone(),
                 temp_from_ext: schur.map.ext_weights.clone(),
@@ -2955,9 +2956,12 @@ mod tests {
             "the frozen winter downward floor film is 0.948, got {}",
             surface.h_static_w_m2_k
         );
-        assert!(
-            (surface.x_thresh_k - (surface.h_static_w_m2_k / surface.c_up_w_m2_k43).powi(3)).abs()
-                < 1e-15
+        assert_eq!(
+            surface.x_thresh_k.to_bits(),
+            (surface.h_static_w_m2_k / surface.c_up_w_m2_k43)
+                .powi(3)
+                .to_bits(),
+            "the floor buoyancy threshold must preserve the legacy cubic bits"
         );
         assert!((surface.area_m2 - 60.0).abs() < 1e-12);
     }

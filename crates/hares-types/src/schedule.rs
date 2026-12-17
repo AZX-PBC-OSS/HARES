@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use chrono::{Datelike, Timelike, Weekday};
 use rand::SeedableRng;
+use rand::distr::Distribution;
 use rand_chacha::ChaCha8Rng;
-use rand_distr::Distribution;
 use serde::{Deserialize, Serialize};
 
 use crate::{DomainId, EnvironmentState, HaresError};
@@ -294,14 +294,21 @@ impl DistributionKind {
     /// Validation runs before any RNG draw: a direct-Rust instance carrying
     /// invalid parameters fails without consuming RNG state, and a valid draw
     /// is bitwise identical to the pre-validation sequence.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "remaining stochastic-sampling residual: replacing rand_distr's samplers changes the seeded ChaCha8 draw stream"
+    )]
     pub fn sample(&self, rng: &mut ChaCha8Rng) -> Result<f64, HaresError> {
         self.validate()?;
         match self {
+            // StandardNormal is a unit struct value expression, so
+            // clippy::disallowed_types does not flag it; it belongs to the same
+            // remaining stochastic-sampling residual as the guarded samplers below.
             Self::Gaussian { mean, std_dev } => {
                 let z: f64 = rand_distr::StandardNormal.sample(rng);
                 Ok(mean + std_dev * z)
             }
-            Self::Uniform { low, high } => rand_distr::Uniform::new(*low, *high)
+            Self::Uniform { low, high } => rand::distr::Uniform::new(*low, *high)
                 .map(|d| d.sample(rng))
                 .map_err(|e| HaresError::Equipment(format!("invalid Uniform params: {e}"))),
             Self::LogNormal { mu, sigma } => rand_distr::LogNormal::new(*mu, *sigma)
@@ -316,7 +323,7 @@ impl DistributionKind {
                     .map(|d: rand_distr::Poisson<f64>| d.sample(rng))
                     .map_err(|e| HaresError::Equipment(format!("invalid Poisson params: {e}")))
             }
-            Self::Bernoulli { p } => rand_distr::Bernoulli::new(*p)
+            Self::Bernoulli { p } => rand::distr::Bernoulli::new(*p)
                 .map(|d| if d.sample(rng) { 1.0 } else { 0.0 })
                 .map_err(|e| HaresError::Equipment(format!("invalid Bernoulli params: {e}"))),
         }

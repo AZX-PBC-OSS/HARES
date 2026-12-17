@@ -1063,7 +1063,8 @@ fn validate_finite(name: &str, value: f64) -> Result<()> {
 }
 
 fn cylinder_cross_section_area(diameter_m: f64) -> f64 {
-    PI * (diameter_m * 0.5).powi(2)
+    let radius_m = diameter_m * 0.5;
+    PI * (radius_m * radius_m)
 }
 
 fn cylinder_volume(height_m: f64, diameter_m: f64) -> f64 {
@@ -2669,6 +2670,18 @@ mod tests {
             "node 0 after 1.5-node draw: expected {expected_top:.6}°C, got {}",
             tank.node_temps()[0]
         );
+    }
+
+    #[test]
+    fn cylinder_cross_section_preserves_legacy_radius_squaring_bits() {
+        for diameter_m in [0.25_f64, 0.5, 1.0, 1.75] {
+            let expected = std::f64::consts::PI * (diameter_m * 0.5).powi(2);
+            assert_eq!(
+                super::cylinder_cross_section_area(diameter_m).to_bits(),
+                expected.to_bits(),
+                "the cylinder radius square changed at diameter {diameter_m} m"
+            );
+        }
     }
 
     /// With nonzero conductivity and a two-node linear gradient, the inter-node

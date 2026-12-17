@@ -2050,7 +2050,8 @@ pub(crate) fn build_synthetic_weather(
     // as used by EnergyPlus (Engineering Reference, Sky Radiation Modeling).
     let eps_clear = hares_input::berdahl_martin_sky_emissivity(dew_point_c);
     let t_air_k = outdoor_temp_c + hares_input::KELVIN_OFFSET_C;
-    let horizontal_ir_w_m2 = eps_clear * hares_input::STEFAN_BOLTZMANN * t_air_k.powi(4);
+    let t_air_k2 = t_air_k * t_air_k;
+    let horizontal_ir_w_m2 = eps_clear * hares_input::STEFAN_BOLTZMANN * (t_air_k2 * t_air_k2);
 
     // Compute sky temperature from the IR we just computed, using the same
     // Stefan-Boltzmann inversion as the EPW/TMY3 pipeline.
@@ -3888,6 +3889,15 @@ dew_point_c = -5.0
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
         let weather = build_synthetic_weather(&config, Path::new(".")).expect("weather");
         let ir = weather.horizontal_infrared_w_m2[0];
+        let t_air_k = config.weather.outdoor_temp_c + hares_input::KELVIN_OFFSET_C;
+        let expected_ir = hares_input::berdahl_martin_sky_emissivity(config.weather.dew_point_c)
+            * hares_input::STEFAN_BOLTZMANN
+            * t_air_k.powi(4);
+        assert_eq!(
+            ir.to_bits(),
+            expected_ir.to_bits(),
+            "the clear-sky radiation must preserve the legacy fourth-power bits"
+        );
         // At 0 °C / -5 °C dew point (cold clear sky, Denver winter):
         // Berdahl-Martin ε ≈ 0.732, IR ≈ 0.732 × σ × 273.15⁴ ≈ 183 W/m².
         // Must be well below the old hardcoded 300 W/m².

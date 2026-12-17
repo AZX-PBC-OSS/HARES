@@ -566,6 +566,35 @@ fn shunt_matrix(c: f64, omega: f64) -> Propagator {
     ]
 }
 
+// ── Deterministic complex arithmetic ────────────────────────────────────────
+//
+// `num_complex::Complex`'s transcendental and polar methods route through
+// `num-traits/std`, whose platform C `libm` is not bit-identical across
+// targets. These `libm`-backed helpers keep the propagator and the ladder
+// response on pure-Rust deterministic arithmetic.
+
+/// `cosh(a + ib) = cosh(a)cos(b) + i sinh(a)sin(b)` through `libm`.
+fn complex_cosh(z: Complex<f64>) -> Complex<f64> {
+    Complex::new(
+        libm::cosh(z.re) * libm::cos(z.im),
+        libm::sinh(z.re) * libm::sin(z.im),
+    )
+}
+
+/// `sinh(a + ib) = sinh(a)cos(b) + i cosh(a)sin(b)` through `libm`.
+fn complex_sinh(z: Complex<f64>) -> Complex<f64> {
+    Complex::new(
+        libm::sinh(z.re) * libm::cos(z.im),
+        libm::cosh(z.re) * libm::sin(z.im),
+    )
+}
+
+/// `|a + ib| = hypot(a, b)` through `libm`: the deterministic replacement
+/// for `Complex::norm`, whose `num-traits/std` path routes to platform math.
+fn complex_norm(z: Complex<f64>) -> f64 {
+    libm::hypot(z.re, z.im)
+}
+
 /// A solid layer's dynamic matrix at the diurnal frequency, per ISO 13786's
 /// propagator: [[D, -S], [-G, D]] with the propagation constant
 /// k = (1+i)·√(ω ρ c / (2λ)), D = cosh(k·d), S = sinh(k·d)/(λ·k),
@@ -581,9 +610,10 @@ fn solid_layer_propagator(
     let root = diffusion.sqrt();
     let kc = Complex::new(root, root);
     let kd = kc * thickness_m;
-    let d = kd.cosh();
-    let s = kd.sinh() / (kc * k_eff);
-    let g = kd.sinh() * (kc * k_eff);
+    let d = complex_cosh(kd);
+    let sinh_kd = complex_sinh(kd);
+    let s = sinh_kd / (kc * k_eff);
+    let g = sinh_kd * (kc * k_eff);
     [[d, -s], [-g, d]]
 }
 
@@ -611,7 +641,7 @@ fn ladder_response(m: &Propagator, omega: f64) -> (Complex<f64>, f64) {
     let m21 = m[1][0];
     let m22 = m[1][1];
     let y12 = m21 - m22 * m11 / m12;
-    let kappa = ((Complex::new(1.0, 0.0) - m22) / m12).norm() / omega;
+    let kappa = complex_norm((Complex::new(1.0, 0.0) - m22) / m12) / omega;
     (y12, kappa)
 }
 
@@ -647,7 +677,7 @@ fn softmax_split<const N: usize>(logits: &[f64; N], total: f64, out: &mut [f64; 
     let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let mut sum = 0.0;
     for (o, &z) in out.iter_mut().zip(logits.iter()) {
-        let w = (z - max).exp();
+        let w = libm::exp(z - max);
         *o = w;
         sum += w;
     }
@@ -723,6 +753,7 @@ fn fit_ladder_from(
     omega: f64,
 ) -> ([f64; LADDER_PARAM_COUNT], f64) {
     let norm = |r: &[f64; 3]| r.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+    let y12_t_norm = complex_norm(y12_t);
 
     let mut z = *z0;
     let mut lambda = 1e-3;
@@ -738,8 +769,8 @@ fn fit_ladder_from(
         softmax_split(&r_logits, total_r, rs);
         softmax_split(&c_logits, total_c, cs);
         let (y12, kappa) = ladder_response(&ladder_propagator(rs, cs, omega), omega);
-        res[0] = (y12.re - y12_t.re) / y12_t.norm();
-        res[1] = (y12.im - y12_t.im) / y12_t.norm();
+        res[0] = (y12.re - y12_t.re) / y12_t_norm;
+        res[1] = (y12.im - y12_t.im) / y12_t_norm;
         res[2] = (kappa - kappa_t) / kappa_t;
     };
     let mut r = [0.0f64; 3];
@@ -8372,6 +8403,94 @@ mod tests {
         let node_index: HashMap<NodeId, usize> = HashMap::new();
 
         validate_surface_layer_info(&layer_info, &capacitances, &node_index).unwrap();
+    }
+
+    /// Behavioural coverage for the `libm`-backed complex helpers the
+    /// propagator and the ladder response build on. These pin the analytical
+    /// identities that make the helpers correct, not their implementation: a
+    /// refactor that keeps the maths right stays green, and a change that
+    /// breaks a value or a magnitude fails.
+    mod complex_math_tests {
+        use super::*;
+
+        /// A generic off-axis point exercising both parts and both signs.
+        const OFF_AXIS: Complex<f64> = Complex::new(0.7, -1.3);
+
+        fn assert_close(actual: Complex<f64>, expected: Complex<f64>) {
+            assert!(
+                (actual.re - expected.re).abs() <= 1e-14 * (1.0 + expected.re.abs())
+                    && (actual.im - expected.im).abs() <= 1e-14 * (1.0 + expected.im.abs()),
+                "expected {expected:?}, got {actual:?}"
+            );
+        }
+
+        #[test]
+        fn complex_hyperbolic_functions_fix_the_origin() {
+            assert_eq!(complex_cosh(Complex::new(0.0, 0.0)), Complex::new(1.0, 0.0));
+            assert_eq!(complex_sinh(Complex::new(0.0, 0.0)), Complex::new(0.0, 0.0));
+        }
+
+        #[test]
+        fn complex_cosh_and_sinh_reduce_to_real_hyperbolic_functions_on_the_real_axis() {
+            let z = Complex::new(0.7, 0.0);
+            assert_eq!(complex_cosh(z), Complex::new(libm::cosh(0.7), 0.0));
+            assert_eq!(complex_sinh(z), Complex::new(libm::sinh(0.7), 0.0));
+        }
+
+        #[test]
+        fn complex_cosh_and_sinh_map_the_imaginary_axis_to_trigonometric_functions() {
+            let z = Complex::new(0.0, 1.1);
+            assert_eq!(complex_cosh(z), Complex::new(libm::cos(1.1), 0.0));
+            assert_eq!(complex_sinh(z), Complex::new(0.0, libm::sin(1.1)));
+        }
+
+        #[test]
+        fn complex_cosh_is_even_and_complex_sinh_is_odd() {
+            let c = complex_cosh(OFF_AXIS);
+            let s = complex_sinh(OFF_AXIS);
+            assert_close(complex_cosh(-OFF_AXIS), c);
+            assert_close(complex_sinh(-OFF_AXIS), -s);
+        }
+
+        #[test]
+        fn complex_hyperbolic_functions_commute_with_conjugation() {
+            assert_close(complex_cosh(OFF_AXIS.conj()), complex_cosh(OFF_AXIS).conj());
+            assert_close(complex_sinh(OFF_AXIS.conj()), complex_sinh(OFF_AXIS).conj());
+        }
+
+        #[test]
+        fn complex_hyperbolic_functions_satisfy_the_pythagorean_identity() {
+            let c = complex_cosh(OFF_AXIS);
+            let s = complex_sinh(OFF_AXIS);
+            let one = c * c - s * s;
+            assert_close(one, Complex::new(1.0, 0.0));
+        }
+
+        #[test]
+        fn complex_norm_is_the_euclidean_magnitude() {
+            assert!((complex_norm(Complex::new(3.0, 4.0)) - 5.0).abs() < 1e-12);
+            assert_eq!(complex_norm(Complex::new(0.0, 0.0)), 0.0);
+            assert_eq!(complex_norm(Complex::new(-2.5, 0.0)), 2.5);
+        }
+
+        #[test]
+        fn complex_norm_avoids_overflow_for_large_magnitudes() {
+            // `complex_norm` exists for cross-platform determinism, routing
+            // through `libm::hypot` instead of the platform `hypot`; using
+            // `hypot` rather than naive `sqrt(re^2 + im^2)` also preserves
+            // overflow safety here.
+            let big = 1e200;
+            let expected = 2.0_f64.sqrt() * big;
+            let magnitude = complex_norm(Complex::new(big, big));
+            assert!(
+                magnitude.is_finite(),
+                "hypot must not overflow: {magnitude}"
+            );
+            assert!(
+                (magnitude / expected - 1.0).abs() < 1e-12,
+                "hypot magnitude {magnitude} vs {expected}"
+            );
+        }
     }
 
     mod reduction_tests {

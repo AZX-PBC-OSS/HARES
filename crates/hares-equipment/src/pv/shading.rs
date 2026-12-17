@@ -472,25 +472,25 @@ where
 {
     let beta = tilt_deg * DEG_TO_RAD;
     let gamma = azimuth_deg * DEG_TO_RAD;
-    let cos_beta = beta.cos();
-    let sin_beta = beta.sin();
-    let tan_beta = beta.tan();
+    let cos_beta = libm::cos(beta);
+    let sin_beta = libm::sin(beta);
+    let tan_beta = libm::tan(beta);
     let step_deg = 360.0 / steps as f64;
     // A downward-facing surface (tilt > 90 deg) sees sky only where its own
     // plane rises above the horizon. The upward branch keeps the original
-    // floating-point operation order, so its 0-ULP results do not move.
+    // arithmetic operation order; only the libm substitutions can move ULPs.
     let downward = tilt_deg > 90.0;
     let mut sum = 0.0;
     for step in 0..steps {
         let phi_deg = (step as f64 + 0.5) * step_deg;
         let phi = phi_deg * DEG_TO_RAD;
-        let cos_delta = (phi - gamma).cos();
+        let cos_delta = libm::cos(phi - gamma);
         let horizon = (horizon_elevation_deg(phi_deg) * DEG_TO_RAD).max(0.0);
         if downward {
             if cos_delta <= 0.0 {
                 continue;
             }
-            let alpha_self = (-tan_beta * cos_delta).atan();
+            let alpha_self = libm::atan(-tan_beta * cos_delta);
             if horizon >= alpha_self {
                 continue;
             }
@@ -503,7 +503,7 @@ where
         let alpha_self = if tilt_deg >= 90.0 && cos_delta < 0.0 {
             HALF_PI
         } else {
-            (-tan_beta * cos_delta).atan().max(0.0)
+            libm::atan(-tan_beta * cos_delta).max(0.0)
         };
         let alpha = horizon.max(alpha_self);
         sum += antiderivative(cos_beta, sin_beta, cos_delta, alpha);
@@ -522,8 +522,8 @@ where
 /// at `alpha_upper`.
 #[inline]
 fn antiderivative(cos_beta: f64, sin_beta: f64, cos_delta: f64, alpha: f64) -> f64 {
-    let sin_alpha = alpha.sin();
-    let cos_alpha = alpha.cos();
+    let sin_alpha = libm::sin(alpha);
+    let cos_alpha = libm::cos(alpha);
     cos_beta * cos_alpha * cos_alpha
         + sin_beta * cos_delta * (HALF_PI - alpha - sin_alpha * cos_alpha)
 }
@@ -580,8 +580,11 @@ mod tests {
         );
     }
 
-    /// The original upward-plane expression, retained as a numerical
-    /// reference for the zero-ULP compatibility contract.
+    /// The upward-plane expression the production quadrature must match
+    /// bit for bit, written out independently so an accidental rewrite of
+    /// the operation order in `tilted_sky_view_ratio` fails here. Its
+    /// transcendental calls mirror the production `libm` substitutions;
+    /// anything else would shift results by ULPs and break the contract.
     fn upward_sky_view_reference<F>(
         tilt_deg: f64,
         azimuth_deg: f64,
@@ -592,23 +595,23 @@ mod tests {
     {
         let beta = tilt_deg * DEG_TO_RAD;
         let gamma = azimuth_deg * DEG_TO_RAD;
-        let cos_beta = beta.cos();
-        let sin_beta = beta.sin();
-        let tan_beta = beta.tan();
+        let cos_beta = libm::cos(beta);
+        let sin_beta = libm::sin(beta);
+        let tan_beta = libm::tan(beta);
         let step_deg = 360.0 / SKY_VIEW_QUADRATURE_STEPS as f64;
         let mut sum = 0.0;
         for step in 0..SKY_VIEW_QUADRATURE_STEPS {
             let phi_deg = (step as f64 + 0.5) * step_deg;
             let phi = phi_deg * DEG_TO_RAD;
-            let cos_delta = (phi - gamma).cos();
+            let cos_delta = libm::cos(phi - gamma);
             let alpha_self = if tilt_deg >= 90.0 && cos_delta < 0.0 {
                 HALF_PI
             } else {
-                (-tan_beta * cos_delta).atan().max(0.0)
+                libm::atan(-tan_beta * cos_delta).max(0.0)
             };
             let alpha = (horizon_elevation_deg(phi_deg) * DEG_TO_RAD).max(alpha_self);
-            let sin_alpha = alpha.sin();
-            let cos_alpha = alpha.cos();
+            let sin_alpha = libm::sin(alpha);
+            let cos_alpha = libm::cos(alpha);
             sum += cos_beta * cos_alpha * cos_alpha
                 + sin_beta * cos_delta * (HALF_PI - alpha - sin_alpha * cos_alpha);
         }
@@ -918,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn upward_tilt_results_are_bit_identical_to_the_original_expression() {
+    fn upward_tilt_results_match_the_independent_quadrature_bit_for_bit() {
         for tilt in [0.0, 15.0, 30.0, 45.0, 60.0, 89.0, 90.0] {
             for azimuth in [0.0, 90.0, 180.0, 270.0] {
                 let horizon = |az| {

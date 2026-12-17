@@ -9,7 +9,7 @@ use nalgebra::DVector;
 
 use crate::longwave_radiation::{
     CELSIUS_TO_KELVIN, ExteriorSurface, InteriorSurface, STEFAN_BOLTZMANN, beta_factor,
-    exterior_longwave_w, interior_longwave_linearised_w_into, sky_view_factor,
+    exterior_longwave_w, fourth_power, interior_longwave_linearised_w_into, sky_view_factor,
 };
 
 use hares_physics::film_coefficients::H_OUT_ASHRAE_PEAK;
@@ -91,9 +91,9 @@ impl ThermalSolver {
         // Hoisted per-step constants (env-derived, surface-independent).
         // When T_sky is invalid the effective sky temperature is T_air, which
         // collapses the sky term onto the air term in every branch below.
-        let t_air_k4 = (t_ext + CELSIUS_TO_KELVIN).powi(4);
+        let t_air_k4 = fourth_power(t_ext + CELSIUS_TO_KELVIN);
         let t_sky_eff_k4 = if t_sky_valid {
-            (t_sky_raw + CELSIUS_TO_KELVIN).powi(4)
+            fourth_power(t_sky_raw + CELSIUS_TO_KELVIN)
         } else {
             t_air_k4
         };
@@ -280,7 +280,7 @@ impl ThermalSolver {
                     * ((1.0 - prep.beta_f_sky) * t_air_k4 + prep.beta_f_sky * t_sky_eff_k4);
 
                 // Linearised radiation coefficient [W/K].
-                let h_rad = 4.0 * e_factor * t_surf_k.powi(3);
+                let h_rad = 4.0 * e_factor * (t_surf_k * t_surf_k * t_surf_k);
 
                 // Effective radiative temperature [°C].
                 // T_eff_k = (h_lwr_inj + 3·e_factor·T_surf_k⁴) / h_rad
@@ -375,7 +375,7 @@ impl ThermalSolver {
             let mut converged = false;
 
             for _ in 0..info.n_iter {
-                let lwr = h_lwr_inj - e_factor * (t_surf + CELSIUS_TO_KELVIN).powi(4);
+                let lwr = h_lwr_inj - e_factor * fourth_power(t_surf + CELSIUS_TO_KELVIN);
                 let t_new = t_surf_init + (solar_w + lwr) * info.rad_res_k_w;
                 let t_new = t_new.clamp(t_surf - 2.0, t_surf + 2.0);
                 let t_next = t_surf + 0.5 * (t_new - t_surf) + 0.1 * (t_surf - t_surf_prev);
@@ -392,7 +392,7 @@ impl ThermalSolver {
 
             self.exterior_surface_temps[i] = t_surf;
 
-            let q_lw = h_lwr_inj - e_factor * (t_surf + CELSIUS_TO_KELVIN).powi(4);
+            let q_lw = h_lwr_inj - e_factor * fourth_power(t_surf + CELSIUS_TO_KELVIN);
             let injected = (solar_w + q_lw) * info.rad_frac;
             u[info.input_index] += injected;
 

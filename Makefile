@@ -86,7 +86,13 @@ lint: check-version check-workspace-lints check-numeric-changes check-no-magic-c
 	cargo fmt --check --all
 	cargo fmt --check --manifest-path tools/panic_hook_gate/Cargo.toml
 	cargo fmt --check --manifest-path fuzz/Cargo.toml
-	cargo clippy --workspace --all-targets --locked -- -D warnings
+	# The all-targets lane keeps every warning fatal except the two
+	# determinism lints, which the test and bench analytical oracles need.
+	# The strict --lib --bins lanes guard production code alone.
+	cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
+	cargo clippy --workspace --lib --bins --locked -- -D warnings
+	cargo clippy --workspace --lib --bins --locked --all-features -- -D warnings
+	cargo clippy --workspace --lib --bins --locked --release -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 	uv run --no-sync ruff check .
 	uv run --no-sync pyright

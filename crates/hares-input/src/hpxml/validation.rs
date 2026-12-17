@@ -911,8 +911,10 @@ fn haversine_km(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> f
 
     let dlat = lat2 - lat1;
     let dlon = lon2 - lon1;
-    let a = libm::sin(dlat / 2.0).powi(2)
-        + libm::cos(lat1) * libm::cos(lat2) * libm::sin(dlon / 2.0).powi(2);
+    let sin_half_dlat = libm::sin(dlat / 2.0);
+    let sin_half_dlon = libm::sin(dlon / 2.0);
+    let a = (sin_half_dlat * sin_half_dlat)
+        + libm::cos(lat1) * libm::cos(lat2) * (sin_half_dlon * sin_half_dlon);
     let c = 2.0 * libm::asin(a.sqrt());
     6_371.0 * c
 }

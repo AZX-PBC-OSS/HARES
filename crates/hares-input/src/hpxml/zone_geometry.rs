@@ -461,7 +461,8 @@ const GABLE_END_RATIO_MIN: f64 = 0.98;
 /// (`BuildResidentialHPXML/resources/options/geometry_eaves.tsv`).
 fn gable_end_ratio_max(span_m: f64) -> f64 {
     const EAVES_DEPTH_MAX_M: f64 = 5.0 * 0.3048;
-    (1.0 + 2.0 * EAVES_DEPTH_MAX_M / span_m).powi(2)
+    let eave_ratio = 1.0 + 2.0 * EAVES_DEPTH_MAX_M / span_m;
+    eave_ratio * eave_ratio
 }
 
 /// The short and long sides of the rectangle under the attic: area the
@@ -624,7 +625,7 @@ fn span_unknown<T>(warnings: &mut Vec<Warning>, reason: &str) -> Option<T> {
 }
 
 fn round_to(value: f64, places: i32) -> f64 {
-    let scale = 10f64.powi(places);
+    let scale = libm::pow(10.0, f64::from(places));
     (value * scale).round() / scale
 }
 
@@ -701,4 +702,27 @@ pub(super) fn default_conditioned_volume_m3(
     Ok(conv::volume_ft3_to_m3(
         (cfa_ft2 * conv::length_m_to_ft(average_ceiling_height_m) + crawl_ft3).round(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_to;
+
+    #[test]
+    fn two_decimal_rounding_preserves_legacy_scaling_bit_for_bit() {
+        let legacy_scale = 10_f64.powi(2);
+        assert_eq!(
+            libm::pow(10.0, f64::from(2)).to_bits(),
+            100.0_f64.to_bits(),
+            "the migrated two-place scale must be exactly 100.0"
+        );
+        for value in [0.0, 8.0, 8.004, 8.005, 8.006, 12.345, 123.456] {
+            let expected = (value * legacy_scale).round() / legacy_scale;
+            assert_eq!(
+                round_to(value, 2).to_bits(),
+                expected.to_bits(),
+                "two-place rounding changed for {value}"
+            );
+        }
+    }
 }

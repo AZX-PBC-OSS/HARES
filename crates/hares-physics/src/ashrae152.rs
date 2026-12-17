@@ -328,10 +328,12 @@ fn parse_climate_csv() -> Vec<ClimateStation> {
 fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let dlat = (lat2 - lat1).to_radians();
     let dlon = (lon2 - lon1).to_radians();
-    let a = libm::sin(dlat / 2.0).powi(2)
+    let sin_half_dlat = libm::sin(dlat / 2.0);
+    let sin_half_dlon = libm::sin(dlon / 2.0);
+    let a = (sin_half_dlat * sin_half_dlat)
         + libm::cos(lat1.to_radians())
             * libm::cos(lat2.to_radians())
-            * libm::sin(dlon / 2.0).powi(2);
+            * (sin_half_dlon * sin_half_dlon);
     let c = 2.0 * libm::atan2(a.sqrt(), (1.0 - a).sqrt());
     6_373.0 * c
 }
