@@ -2426,6 +2426,59 @@ mod tests {
         }
     }
 
+    /// A ducted ideal request reaches the shared cooling core through the
+    /// production registry and the ASHP cooler's config mapping.
+    #[test]
+    fn ducted_ideal_cooling_reaches_ashp_cooler_wrapper() {
+        let mut typed = base_config()
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        typed.common.duct = crate::DuctConfig {
+            dse_cool: Some(0.8),
+            duct_zone_id: Some(2),
+            ..Default::default()
+        };
+        typed.common.fan_power_w = Some(0.0);
+        typed.common.capacity_biquadratic_coeffs = Some("[[1,0,0,0,0,0]]".to_string());
+        typed.common.eir_biquadratic_coeffs = Some("[[1,0,0,0,0,0]]".to_string());
+        let cfg = EquipmentConfig::from_typed(
+            "ducted HP cooler".to_string(),
+            "ASHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut env = cooling_env(26.0, 35.0);
+        env.time_res = ChronoDuration::seconds(900);
+        let mut eq = EquipmentRegistry::new()
+            .create("ASHP Cooler", cfg.clone())
+            .unwrap();
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -4_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let coil_w = eq
+            .telemetry()
+            .get(tk::COIL_SENSIBLE_COOLING_W)
+            .unwrap_or(0.0)
+            + eq.telemetry().get(tk::COIL_LATENT_COOLING_W).unwrap_or(0.0);
+        let served_w = eq.telemetry().get(tk::SENSIBLE_COOLING_W).unwrap_or(0.0)
+            + eq.telemetry().get(tk::LATENT_COOLING_W).unwrap_or(0.0);
+        assert!(
+            (coil_w - 5_000.0).abs() < 1e-6,
+            "the wrapper must preserve the duct mapping and invert to 5000 W, got {coil_w} W"
+        );
+        assert!(
+            (served_w - 4_000.0).abs() < 1e-6,
+            "the served zone must receive the solved 4000 W, got {served_w} W"
+        );
+    }
+
     /// The heat-pump cooler config at `sf`, for the conservation sweep.
     fn heat_pump_cooler_at(class: &str, sf: f64) -> EquipmentConfig {
         let mut cfg = EquipmentConfig::from_typed(

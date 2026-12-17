@@ -401,6 +401,11 @@ struct CoilCapacityPoint {
     /// The variable-speed ideal reselection's `(speed_index, speed_frac)` to
     /// write back, or `None` when the bracket was not reselected.
     reselected_speed: Option<(usize, f64)>,
+    /// The ideal request inverted to pre-DSE terms (the total sensible plus
+    /// latent cooling capacity before economizer credit), signed like the
+    /// request. Computed for every mode but read only by the variable-speed
+    /// ideal delivery.
+    gross_ideal_capacity_w: f64,
     /// The selected bracket's curve-corrected steady capacity.
     steady_capacity_w: f64,
     /// Whether the ideal variable-speed path reselected its bracket this step.
@@ -2639,14 +2644,23 @@ impl CoolingCore {
 
         let is_variable_speed =
             self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
+        // The ideal request is a post-DSE served-zone demand: invert it to the
+        // pre-DSE total cooling capacity before economizer credit. A
+        // non-positive DSE inverts to zero, so every branch below holds the
+        // coil off together.
+        let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
         // The variable-speed ideal path (solver request present) is the one
         // path that reselects its bracket and delivers the request itself; the
         // reselection and the delivery below must key off the same condition.
-        // Only a cooling-sign request (negative) selects a variable-speed
-        // bracket: a wrong-sign positive request must not enter
-        // `curve_corrected_selection` and draw fan power for zero delivery.
-        let is_ideal_variable_speed =
-            is_variable_speed && self.use_ideal && self.ideal_capacity_w < -f64::EPSILON;
+        // Only a raw cooling-sign request (negative) that also inverts to a
+        // cooling-sign pre-DSE demand selects a variable-speed bracket: a
+        // wrong-sign or sub-epsilon request, and a request that fails closed
+        // to zero, must not enter `curve_corrected_selection` and draw fan
+        // power for zero delivery.
+        let is_ideal_variable_speed = is_variable_speed
+            && self.use_ideal
+            && self.ideal_capacity_w < -f64::EPSILON
+            && gross_ideal_capacity_w < -f64::EPSILON;
         let (mut speed_index, speed_frac) =
             if is_variable_speed || self.use_ideal || self.preview_thermostat_mode.is_none() {
                 (
@@ -2718,7 +2732,7 @@ impl CoolingCore {
         let reselected_speed = if is_ideal_variable_speed {
             let (selection, max_capacity_w) = self.hvac.curve_corrected_selection(
                 false,
-                self.ideal_capacity_w,
+                gross_ideal_capacity_w,
                 coil_entering_wb_c,
                 source_temp_c,
                 self.flow_fraction_correction,
@@ -2795,10 +2809,12 @@ impl CoolingCore {
         }
         // An arrived ideal request is authoritative: a zero or wrong-sign
         // request holds the coil off rather than falling through to the
-        // committed thermostat duty.
+        // committed thermostat duty. A cooling-sign request whose routing
+        // inverts to zero (a non-positive DSE) holds off the same way.
         let ideal_request_holds_off = self.use_ideal
-            && self.ideal_capacity_signal_arrived
-            && self.ideal_capacity_w >= -f64::EPSILON;
+            && ((self.ideal_capacity_signal_arrived && self.ideal_capacity_w >= -f64::EPSILON)
+                || (self.ideal_capacity_w < -f64::EPSILON
+                    && gross_ideal_capacity_w >= -f64::EPSILON));
         let (plr, duty_cycle) = if ideal_request_holds_off {
             (0.0, 0.0)
         } else if is_variable_speed {
@@ -2810,11 +2826,13 @@ impl CoolingCore {
             (variable_plr, duty_cycle)
         } else if self.use_ideal && self.ideal_capacity_w < -f64::EPSILON {
             // Solver-provided ideal capacity (negative for cooling): derive PLR
-            // from biquadratic-corrected capacity at current conditions.
-            // Use 1% of nominal as floor to prevent near-zero denominators
-            // when biquadratic evaluates near zero at extreme conditions.
+            // from biquadratic-corrected capacity at current conditions. The
+            // PLR follows the pre-DSE demand so routed coil plus economizer
+            // delivery matches the request before fan heat. Use 1% of nominal
+            // as the floor to prevent near-zero denominators when biquadratic
+            // evaluates near zero at extreme conditions.
             let min_cap = (stage_cap_w * 0.01).max(1.0);
-            let p = (-self.ideal_capacity_w / steady_capacity_w.max(min_cap)).clamp(0.0, 1.0);
+            let p = (-gross_ideal_capacity_w / steady_capacity_w.max(min_cap)).clamp(0.0, 1.0);
             (p, p)
         } else {
             (
@@ -2836,6 +2854,7 @@ impl CoolingCore {
             plr,
             duty_cycle,
             reselected_speed,
+            gross_ideal_capacity_w,
             steady_capacity_w,
             is_ideal_variable_speed,
             variable_speed_max_capacity_w,
@@ -2926,7 +2945,7 @@ impl CoolingCore {
             } else {
                 1.0
             };
-            (-self.ideal_capacity_w).clamp(0.0, ideal_ceiling) * startup_multiplier
+            (-point.gross_ideal_capacity_w).clamp(0.0, ideal_ceiling) * startup_multiplier
         } else {
             (staged_capacity_w * plr).max(0.0).min(capacity_ceiling)
         };
@@ -3505,10 +3524,13 @@ impl CoolingCore {
         }
         // An arrived ideal request is authoritative: a zero or wrong-sign
         // request holds the coil off rather than falling through to the
-        // committed thermostat duty.
+        // committed thermostat duty. A cooling-sign request whose routing
+        // inverts to zero (a non-positive DSE) holds off the same way.
+        let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
         if self.use_ideal
-            && self.ideal_capacity_signal_arrived
-            && self.ideal_capacity_w >= -f64::EPSILON
+            && ((self.ideal_capacity_signal_arrived && self.ideal_capacity_w >= -f64::EPSILON)
+                || (self.ideal_capacity_w < -f64::EPSILON
+                    && gross_ideal_capacity_w >= -f64::EPSILON))
         {
             self.rest_staging();
             self.operating_mode = OperatingMode::Off;
@@ -11291,12 +11313,15 @@ mod ideal_capacity_tests {
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
-        ControlSignal, EnvironmentState, GridState, HumidityAccumulator, PortSlots,
+        ControlSignal, EnvironmentState, GridState, HumidityAccumulator, OperatingMode, PortSlots,
         ThermalAccumulator, WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
     };
 
     use super::AirConditioner;
-    use crate::{Equipment, EquipmentConfig, HvacSetpointConfig};
+    use crate::hvac::oa_damper::{EconomizerConfig, OaDamperConfig};
+    use crate::{
+        CentralAirConditionerConfig, DuctConfig, Equipment, EquipmentConfig, HvacSetpointConfig,
+    };
 
     /// Build an `EnvironmentState` with a configurable zone temperature and time resolution.
     fn make_env(zone_temp_c: f64, time_res_s: i64) -> EnvironmentState {
@@ -11766,6 +11791,457 @@ mod ideal_capacity_tests {
             (ac_sp - rac_sp).abs() < 0.01,
             "AirConditioner setpoint ({ac_sp:.3}°C) and RoomAC setpoint ({rac_sp:.3}°C) must match"
         );
+    }
+
+    // ── Ducted ideal cooling ────────────────────────────────────────────────
+
+    /// A ducted central AC with a distinct duct zone (2) so the served zone
+    /// receives `dse` of the gross coil output. The capacity and EIR curves
+    /// are flat, so the delivered coil capacity is the rated stage times its
+    /// part-load ratio exactly.
+    fn ducted_ideal_ac_config(dse: f64) -> EquipmentConfig {
+        ducted_ideal_ac_config_with(dse, |_| {})
+    }
+
+    fn ducted_ideal_ac_config_with(
+        dse: f64,
+        mutator: impl FnOnce(&mut CentralAirConditionerConfig),
+    ) -> EquipmentConfig {
+        let mut typed = super::typed_ac_test_config(0.33)
+            .typed::<CentralAirConditionerConfig>()
+            .unwrap();
+        typed.duct = DuctConfig {
+            dse_cool: Some(dse),
+            duct_zone_id: Some(2),
+            ..DuctConfig::default()
+        };
+        // Flat single-speed curves: the delivered coil capacity is the rated
+        // stage times its part-load ratio exactly, so the assertions are
+        // deterministic. The variable-speed fixture overrides these.
+        typed.capacity_biquadratic_coeffs = Some("[[1,0,0,0,0,0]]".to_string());
+        typed.eir_biquadratic_coeffs = Some("[[1,0,0,0,0,0]]".to_string());
+        mutator(&mut typed);
+        EquipmentConfig::from_typed(
+            "AC ducted ideal".to_string(),
+            "Air Conditioner".to_string(),
+            typed,
+        )
+        .unwrap()
+    }
+
+    /// A ducted variable-speed central AC with a flat `[2, 4, 6, 8] kW` ladder,
+    /// so a pre-DSE request brackets deterministically between two stages.
+    fn ducted_variable_speed_ideal_ac_config(dse: f64) -> EquipmentConfig {
+        ducted_variable_speed_ideal_ac_config_with(dse, |_| {})
+    }
+
+    fn ducted_variable_speed_ideal_ac_config_with(
+        dse: f64,
+        mutator: impl FnOnce(&mut CentralAirConditionerConfig),
+    ) -> EquipmentConfig {
+        ducted_ideal_ac_config_with(dse, |typed| {
+            typed.number_of_speeds = 4;
+            typed.stage_capacities_w = Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]);
+            typed.stage_eirs = Some(vec![0.25; 4]);
+            typed.stage_shrs = Some(vec![0.75; 4]);
+            typed.fan_power_w = Some(0.0);
+            typed.startup_cd = Some(0.0);
+            typed.hysteresis_c = Some(hares_types::MIN_THERMOSTAT_BAND_C);
+            typed.capacity_biquadratic_coeffs =
+                Some("[[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0]]".to_string());
+            typed.eir_biquadratic_coeffs =
+                Some("[[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0]]".to_string());
+            mutator(typed);
+        })
+    }
+
+    /// The coil's delivered capacity before the served-zone routing, the
+    /// pre-DSE demand the inversion sizes the unit against.
+    fn coil_cooling_w(eq: &AirConditioner) -> f64 {
+        eq.telemetry()
+            .get(tk::COIL_SENSIBLE_COOLING_W)
+            .unwrap_or(0.0)
+            + eq.telemetry().get(tk::COIL_LATENT_COOLING_W).unwrap_or(0.0)
+    }
+
+    /// The served-zone coil cooling after DSE routing, before fan-heat and
+    /// economizer netting.
+    fn served_cooling_w(eq: &AirConditioner) -> f64 {
+        eq.telemetry().get(tk::SENSIBLE_COOLING_W).unwrap_or(0.0)
+            + eq.telemetry().get(tk::LATENT_COOLING_W).unwrap_or(0.0)
+    }
+
+    fn served_zone_sensible_w(ports: &PortSlots, zone: ZoneId) -> f64 {
+        ports
+            .thermal
+            .iter()
+            .find(|thermal| thermal.zone == zone)
+            .map(|thermal| thermal.sensible_gain_w)
+            .unwrap_or(0.0)
+    }
+
+    fn served_zone_latent_w(ports: &PortSlots, zone: ZoneId) -> f64 {
+        ports
+            .thermal
+            .iter()
+            .find(|thermal| thermal.zone == zone)
+            .map(|thermal| thermal.latent_gain_w)
+            .unwrap_or(0.0)
+    }
+
+    /// A ducted single-speed ideal request is inverted to pre-DSE terms, so
+    /// the coil carries the gross demand, the part-load ratio follows it, and
+    /// the reported post-DSE coil cooling matches the request.
+    #[test]
+    fn ducted_single_speed_ideal_cooling_delivers_the_post_dse_request() {
+        const RATED_W: f64 = 8_000.0;
+        const DSE: f64 = 0.8;
+        const REQUEST_W: f64 = 4_000.0;
+        let cfg = ducted_ideal_ac_config(DSE);
+        let env = make_env(26.0, 900);
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let gross_w = REQUEST_W / DSE;
+        assert!(
+            (coil_cooling_w(&eq) - gross_w).abs() < 1e-6,
+            "the ducted coil must carry the pre-DSE {gross_w:.1} W, got {:.1} W",
+            coil_cooling_w(&eq)
+        );
+        assert!(
+            (served_cooling_w(&eq) - REQUEST_W).abs() < 1e-6,
+            "the post-DSE coil cooling must match the requested total {REQUEST_W:.1} W, got {:.1} W",
+            served_cooling_w(&eq)
+        );
+        let plr = eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap_or(0.0);
+        assert!(
+            (plr - gross_w / RATED_W).abs() < 1e-9,
+            "the part-load ratio must follow the pre-DSE demand ({:.4}), got {plr:.4}",
+            gross_w / RATED_W
+        );
+        // The served-zone port carries the DSE-scaled coil delivery net of the
+        // fan's waste heat, proving the inversion reaches the routing surface.
+        let fan_heat_w = eq.telemetry().get(tk::FAN_HEAT_W).unwrap_or(0.0);
+        let zone_total_w =
+            served_zone_sensible_w(&ports, ZoneId(1)) + served_zone_latent_w(&ports, ZoneId(1));
+        assert!(
+            (zone_total_w - (-gross_w + fan_heat_w) * DSE).abs() < 1e-6,
+            "the served zone must receive the routed coil delivery, got {zone_total_w:.1} W"
+        );
+    }
+
+    /// A ducted variable-speed request selects its bracket against the pre-DSE
+    /// demand and delivers that demand, so the reported post-DSE coil cooling
+    /// matches the request.
+    #[test]
+    fn ducted_variable_speed_ideal_cooling_brackets_and_delivers_the_pre_dse_request() {
+        const DSE: f64 = 0.8;
+        const REQUEST_W: f64 = 5_000.0;
+        let cfg = ducted_variable_speed_ideal_ac_config(DSE);
+        let env = make_env(26.0, 900);
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let gross_w = REQUEST_W / DSE;
+        // Flat ladder [2000, 4000, 6000, 8000] W: the 6250 W pre-DSE demand
+        // brackets at stage 2, fraction (6250 - 6000) / (8000 - 6000) = 0.125.
+        let index = eq.telemetry().get(tk::SPEED_INDEX).unwrap_or(-1.0);
+        let frac = eq.telemetry().get(tk::SPEED_FRAC).unwrap_or(-1.0);
+        assert!(
+            index == 2.0 && (frac - 0.125).abs() < 1e-12,
+            "the pre-DSE request must bracket at stage 2 fraction 0.125; \
+             got index {index}, fraction {frac}"
+        );
+        assert!(
+            (coil_cooling_w(&eq) - gross_w).abs() < 1e-6,
+            "the ducted coil must deliver the pre-DSE {gross_w:.1} W, got {:.1} W",
+            coil_cooling_w(&eq)
+        );
+        assert!(
+            (served_cooling_w(&eq) - REQUEST_W).abs() < 1e-6,
+            "the post-DSE coil cooling must match the requested total {REQUEST_W:.1} W, got {:.1} W",
+            served_cooling_w(&eq)
+        );
+    }
+
+    /// A unity-DSE unit is unchanged by the inversion: every published surface
+    /// matches an otherwise identical unit with no duct declaration, bit for bit.
+    #[test]
+    fn unity_dse_ideal_cooling_matches_the_post_dse_request_bit_for_bit() {
+        const REQUEST_W: f64 = 4_000.0;
+        let env = make_env(26.0, 900);
+        let run = |cfg: EquipmentConfig| {
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -REQUEST_W,
+                degraded: false,
+            })
+            .unwrap();
+            eq.update_control(&env);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+            (eq, ports)
+        };
+        let (unity, unity_ports) = run(ducted_ideal_ac_config(1.0));
+        let (unducted, unducted_ports) = run(ducted_ideal_ac_config_with(1.0, |typed| {
+            typed.duct = DuctConfig::default();
+        }));
+
+        assert_eq!(
+            coil_cooling_w(&unity).to_bits(),
+            REQUEST_W.to_bits(),
+            "a unity-DSE unit must carry the request bit-for-bit, got {}",
+            coil_cooling_w(&unity)
+        );
+        assert_eq!(served_cooling_w(&unity), REQUEST_W);
+        assert_eq!(
+            unity.telemetry().get(tk::PART_LOAD_RATIO),
+            Some(0.5),
+            "the unity-DSE part-load ratio is request / rated"
+        );
+        assert_eq!(unity.telemetry(), unducted.telemetry());
+        assert_eq!(unity.core_output(), unducted.core_output());
+        assert_eq!(unity_ports, unducted_ports);
+        assert_eq!(unity.save_state().unwrap(), unducted.save_state().unwrap());
+    }
+
+    /// When the inverted request exceeds the coil's nameplate, both speed
+    /// paths saturate at the pre-DSE rating rather than at the raw request.
+    #[test]
+    fn ducted_ideal_cooling_saturates_at_the_pre_dse_nameplate() {
+        type ConfigFor = fn(f64) -> EquipmentConfig;
+        let configs: [(&str, ConfigFor); 2] = [
+            ("single speed", ducted_ideal_ac_config),
+            ("variable speed", ducted_variable_speed_ideal_ac_config),
+        ];
+        for (speed_label, config_for) in configs {
+            let cfg = config_for(0.5);
+            let env = make_env(26.0, 900);
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -7_000.0,
+                degraded: false,
+            })
+            .unwrap();
+            eq.update_control(&env);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+            assert_eq!(
+                coil_cooling_w(&eq),
+                8_000.0,
+                "{speed_label}: the coil must saturate at its 8000 W nameplate"
+            );
+            assert_eq!(
+                served_cooling_w(&eq),
+                4_000.0,
+                "{speed_label}: the served zone must receive nameplate * DSE"
+            );
+            assert_eq!(
+                eq.telemetry().get(tk::PART_LOAD_RATIO),
+                Some(1.0),
+                "{speed_label}: saturation must hold full duty"
+            );
+        }
+    }
+
+    /// Zero, wrong-sign, and sub-epsilon negative requests hold every cooling
+    /// component off for both single-speed and variable-speed units. The
+    /// sub-epsilon case uses a small DSE so an unguarded division would
+    /// inflate the noise past `f64::EPSILON`.
+    #[test]
+    fn ducted_ideal_cooling_holds_off_zero_wrong_sign_and_sub_epsilon_requests() {
+        type ConfigFor = fn(f64) -> EquipmentConfig;
+        let configs: [(&str, ConfigFor); 2] = [
+            ("single speed", ducted_ideal_ac_config),
+            ("variable speed", ducted_variable_speed_ideal_ac_config),
+        ];
+        for (speed_label, config_for) in configs {
+            for (label, request_w, dse) in [
+                ("zero", 0.0, 0.8),
+                ("wrong sign", 1_000.0, 0.8),
+                (
+                    "sub-epsilon negative noise at small DSE",
+                    -f64::EPSILON / 2.0,
+                    1e-8,
+                ),
+            ] {
+                let cfg = config_for(dse);
+                let env = make_env(26.0, 900);
+                let mut eq = AirConditioner::new(cfg.clone());
+                eq.init(&cfg, &env).unwrap();
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: request_w,
+                    degraded: false,
+                })
+                .unwrap();
+                eq.update_control(&env);
+                let mut ports = PortSlots::from_declarations(eq.ports());
+                eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+                for key in [
+                    tk::COIL_SENSIBLE_COOLING_W,
+                    tk::COIL_LATENT_COOLING_W,
+                    tk::SENSIBLE_COOLING_W,
+                    tk::LATENT_COOLING_W,
+                    tk::COMPRESSOR_KW,
+                    tk::FAN_KW,
+                ] {
+                    let value = eq.telemetry().get(key).unwrap_or(f64::NAN);
+                    assert!(
+                        value.abs() < 1e-9,
+                        "{speed_label} {label}: {key} must hold off, got {value}"
+                    );
+                }
+                assert_eq!(
+                    served_zone_sensible_w(&ports, ZoneId(1)),
+                    0.0,
+                    "{speed_label} {label}: the served zone must receive no sensible cooling"
+                );
+                assert_eq!(
+                    served_zone_latent_w(&ports, ZoneId(1)),
+                    0.0,
+                    "{speed_label} {label}: the served zone must receive no latent cooling"
+                );
+            }
+        }
+    }
+
+    /// A post-dispatch reconciliation holds a zero-DSE unit off and rests its
+    /// economizer damper, even after a control pass opened it.
+    #[test]
+    fn ducted_refresh_ideal_capacity_staging_holds_off_at_zero_dse() {
+        let cfg = ducted_ideal_ac_config_with(0.0, |typed| {
+            typed.economizer = Some(changeover_only_economizer_config());
+        });
+        // Cold outdoor air below the changeover would open the damper on a
+        // served call; the zero-DSE refresh must rest it again.
+        let mut env = make_env(26.0, 900);
+        env.weather.outdoor_temp_c = 9.0;
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        assert_eq!(
+            eq.core.damper_position_fraction, 1.0,
+            "the cooling call below the changeover opens the damper"
+        );
+        assert_eq!(
+            eq.core.hvac.runtime.duty_cycle, 1.0,
+            "the single-speed ideal control pass commits full duty"
+        );
+
+        eq.refresh_ideal_capacity_staging(&env);
+        assert_eq!(
+            eq.core.operating_mode,
+            OperatingMode::Off,
+            "a zero-DSE unit must stay off through refresh"
+        );
+        assert_eq!(eq.core.hvac.runtime.duty_cycle, 0.0);
+        assert_eq!(eq.core.hvac.runtime.last_speed_index, 0);
+        assert_eq!(
+            eq.core.damper_position_fraction,
+            eq.core
+                .economizer
+                .as_ref()
+                .unwrap()
+                .minimum_position_fraction,
+            "refresh must rest the economizer damper at its minimum position"
+        );
+    }
+
+    /// A zero effective DSE fails every cooling output closed, including with
+    /// an economizer whose damper the cooling call would otherwise open.
+    #[test]
+    fn ducted_zero_dse_ideal_cooling_fails_closed_with_economizer() {
+        for (speed_label, cfg) in [
+            (
+                "single speed",
+                ducted_ideal_ac_config_with(0.0, |typed| {
+                    typed.economizer = Some(changeover_only_economizer_config());
+                }),
+            ),
+            (
+                "variable speed",
+                ducted_variable_speed_ideal_ac_config_with(0.0, |typed| {
+                    typed.economizer = Some(changeover_only_economizer_config());
+                }),
+            ),
+        ] {
+            // Cold outdoor air below the changeover would open the damper and
+            // deliver free cooling if the zero-DSE unit did not hold off.
+            let mut env = make_env(26.0, 900);
+            env.weather.outdoor_temp_c = 9.0;
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -5_000.0,
+                degraded: false,
+            })
+            .unwrap();
+            assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+            assert_eq!(
+                eq.core.damper_position_fraction, 1.0,
+                "{speed_label}: the cooling call below the changeover arms the economizer"
+            );
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+            for key in [
+                tk::COIL_SENSIBLE_COOLING_W,
+                tk::COIL_LATENT_COOLING_W,
+                tk::SENSIBLE_COOLING_W,
+                tk::LATENT_COOLING_W,
+                tk::COMPRESSOR_KW,
+                tk::FAN_KW,
+                tk::ECONOMIZER_FREE_COOLING_W,
+            ] {
+                assert_eq!(
+                    eq.telemetry().get(key).unwrap_or(f64::NAN),
+                    0.0,
+                    "{speed_label}: a zero-DSE unit must hold {key} at zero"
+                );
+            }
+            assert_eq!(served_zone_sensible_w(&ports, ZoneId(1)), 0.0);
+            assert_eq!(served_zone_latent_w(&ports, ZoneId(1)), 0.0);
+        }
+    }
+
+    /// The economizer fixture for the ducted ideal tests: the minimum position
+    /// passes 0.05 m3/s, the design flow is 0.5 m3/s, and no lockout holds the
+    /// damper shut, so the dry-bulb changeover alone decides the position.
+    fn changeover_only_economizer_config() -> EconomizerConfig {
+        EconomizerConfig {
+            changeover_setpoint_c: 10.0,
+            damper: OaDamperConfig {
+                minimum_oa_flow_m3_s: 0.05,
+                design_oa_flow_m3_s: 0.5,
+                max_oa_dew_point_c: None,
+                min_oa_temp_c: None,
+            },
+        }
     }
 }
 
