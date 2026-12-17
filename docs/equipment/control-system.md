@@ -202,7 +202,7 @@ signal = ControlSignal.power_setpoint(active_power_w=5_000.0, reactive_power_var
 signal = ControlSignal.thermal_setpoint(heat_c=20.0, cool_c=25.0)
 signal = ControlSignal.demand_response(level=DRLevel.High, duration_s=3600.0)
 
-# From dict (all 16 variants)
+# From dict
 signal = ControlSignal.from_dict({
     "type": "DemandResponse",
     "level": "Critical",

@@ -356,7 +356,8 @@ def test_infer_signal_type_covers_the_expanded_vocabulary():
     assert _infer_signal_type(["var"]) == "ReactiveSetpoint"
     assert _infer_signal_type(["mode"]) == "ModeOverride"
     assert _infer_signal_type(["level"]) == "DemandResponse"
-    assert _infer_signal_type(["duration_s"]) == "DemandResponse"
+    with pytest.raises(ValueError, match='requires a "level" field'):
+        _infer_signal_type(["duration_s"])
     assert (
         _infer_signal_type(["duration_s_present", "duration_s", "level"])
         == "DemandResponse"
@@ -407,6 +408,163 @@ def test_build_control_signal_covers_the_expanded_vocabulary():
         {"level": float(DRLevel.High.code), "duration_s": 600.0, "duration_s_present": 0.0},
     ).to_dict()
     assert dr_absent == {"type": "DemandResponse", "level": "High"}
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"level": 2.5},
+        {"level": 2.0, "duration_s": 600.0, "duration_s_present": 0.5},
+        {"level": 2.0, "duration_s": 600.0, "duration_s_present": 2.0},
+    ],
+    ids=["fractional-level", "fractional-presence", "out-of-range-presence"],
+)
+def test_build_control_signal_rejects_invalid_discrete_values(values):
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError):
+        build_control_signal("DemandResponse", values)
+
+
+@pytest.mark.parametrize(
+    ("values", "reason"),
+    [
+        ({"duration_s": 600.0}, 'requires a "level" field'),
+        (
+            {"level": 1.0, "duration_s_present": 1.0},
+            "without a duration_s field",
+        ),
+    ],
+    ids=["missing-level", "presence-without-duration"],
+)
+def test_build_control_signal_requires_a_complete_demand_response(values, reason):
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError, match=reason):
+        build_control_signal("DemandResponse", values)
+
+
+def test_build_control_signal_requires_a_mode():
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError, match='requires a "mode" field'):
+        build_control_signal("ModeOverride", {})
+
+
+def test_reactive_setpoint_rejects_an_unknown_field():
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError, match="unsupported ReactiveSetpoint field"):
+        build_control_signal("ReactiveSetpoint", {"var": 100.0, "unknown": 1.0})
+    with pytest.raises(ValueError, match="unsupported ReactiveSetpoint field"):
+        DwellingGymEnv(
+            config=_DWELLING_CONFIG,
+            observation_fields=_OBS_FIELDS,
+            action_space_config={"Gas Furnace": ["var", "unknown"]},
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+
+
+def test_single_env_rejects_an_incomplete_demand_response_layout():
+    for fields, reason in (
+        (["duration_s"], "level"),
+        (["level", "duration_s_present"], "without a duration_s field"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            DwellingGymEnv(
+                config=_DWELLING_CONFIG,
+                observation_fields=_OBS_FIELDS,
+                action_space_config={"Gas Furnace": fields},
+                reward_fn=None,
+                episode_length=timedelta(minutes=5),
+            )
+
+
+def test_single_env_rejects_discrete_actions_instead_of_clipping_them():
+    env = DwellingGymEnv(
+        config=_DWELLING_CONFIG,
+        observation_fields=_OBS_FIELDS,
+        action_space_config={"Gas Furnace": ["mode"]},
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    env.reset(seed=0)
+
+    for raw in (2.5, 13.0, -2.0):
+        with pytest.raises(ValueError, match="mode"):
+            env.step(np.array([raw], dtype=np.float64))
+        assert env.dwelling.telemetry().timestep_index == 0
+
+
+def test_python_vector_path_rejects_discrete_actions_before_clipping(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import hares.rl.vec_env as vec_env_module
+
+    monkeypatch.setattr(vec_env_module, "rust_batch_step", None)
+    dwelling = _make_dwelling()
+    env = VecDwellingGymEnv(
+        dwellings=[dwelling],
+        observation_fields=_OBS_FIELDS,
+        action_space_config={"Gas Furnace": ["mode"]},
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    env.reset(seed=0)
+
+    for raw in (13.0, -2.0, 2.5):
+        with pytest.raises(ValueError, match="mode"):
+            env.step(np.array([[raw]], dtype=np.float64))
+        assert dwelling.telemetry().timestep_index == 0
+
+
+@pytest.mark.parametrize("vector", [False, True], ids=["single", "python-vector"])
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [("level", 5.0), ("duration_s_present", 2.0)],
+)
+def test_python_action_paths_reject_demand_response_codes_before_clipping(
+    vector: bool,
+    field: str,
+    bad_value: float,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Out-of-range DR codes must not clip into a different valid code."""
+    fields = ["level"] if field == "level" else ["level", "duration_s", "duration_s_present"]
+    values = {"level": 1.0, "duration_s": 600.0, "duration_s_present": 1.0}
+    values[field] = bad_value
+    action = np.array([values[name] for name in sorted(fields)], dtype=np.float64)
+    action_space_config = {"Gas Furnace": fields}
+
+    if vector:
+        import hares.rl.vec_env as vec_env_module
+
+        monkeypatch.setattr(vec_env_module, "rust_batch_step", None)
+        dwelling = _make_dwelling()
+        env = VecDwellingGymEnv(
+            dwellings=[dwelling],
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_space_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+        env.reset(seed=0)
+        with pytest.raises(ValueError, match=field):
+            env.step(action.reshape(1, -1))
+        assert dwelling.telemetry().timestep_index == 0
+    else:
+        env = DwellingGymEnv(
+            config=_DWELLING_CONFIG,
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_space_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+        env.reset(seed=0)
+        with pytest.raises(ValueError, match=field):
+            env.step(action)
+        assert env.dwelling.telemetry().timestep_index == 0
 
 
 def test_vec_gym_step_batch_shape():

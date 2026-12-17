@@ -392,6 +392,24 @@ name; a unit that names none fails when the dwelling is built.
   `hpwh_winter_cop_under_the_vapour_conserving_blend_against_the_rh_average`
   test in `hares-equipment`).
 
+## Resolved zone metadata
+
+Every dwelling read-back names its zones the same way, so a consumer can
+tell conditioned living zones from unconditioned spaces (attics, garages,
+foundations) without re-deriving the rule. `Dwelling.resolved_model()` and
+`DwellingBlueprint.validate()` carry a `zones` list sorted by ascending
+zone id, one entry per zone with its `id`, canonical `name`
+(`"Indoor"` for the conditioned zone, `"Zone<N>"` otherwise), `zone_type`
+label, `is_conditioned` flag, assembled `volume_m3` and resolved
+`floor_area_m2` (`None` when the HPXML geometry resolution neither
+declares nor derives one). The same identity
+rides `Dwelling.latest_env()["zones"]` (`zone_type` and `is_conditioned`
+looked up by id from the resolved model) and `Telemetry.zone()`, whose
+`ids`, `zone_types` and `is_conditioned` vectors align index-for-index
+with `names` and the per-zone `temperature_c`. A conditioned attic,
+garage or foundation merges into the conditioned zone at parse, so only
+the `Conditioned` zone type reports `is_conditioned == True`.
+
 ## Equipment overrides
 
 The `overrides` keyword on `Dwelling.from_hpxml`, `DwellingBlueprint.from_hpxml`
@@ -783,12 +801,10 @@ wrappers compose). Both paths clip each continuous action value to the
 declared bounds of its column before the value reaches the dwelling, and
 the clipped values are counted on the acting dwelling's run health in every
 build; the count is exposed with the run's `RunResult`, alongside the other
-run-total counters. On the native batch paths, a discrete action column
-(`mode`, `level`, `duration_s_present`) is validated by the precompiled
-`ActionPlan` as an exact integer within its declared bounds and is never
-clamped. The single-dwelling environment and the pure-Python vector
-fallback retain the legacy behavior of clipping every column before signal
-construction. The reward contract is one default on both environments:
+run-total counters. On every path, a discrete action column (`mode`,
+`level`, `duration_s_present`) is validated as an exact integer within its
+declared bounds and is never clipped; an invalid value is refused before
+any dwelling steps. The reward contract is one default on both environments:
 `reward_fn=None` pays minus the step's net electric power in **kW**,
 converted once from the step dict's `net_electric_power_w` in **W** (a 1 kW
 step pays -1.0), and a custom `reward_fn` reads the same context's watts

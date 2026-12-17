@@ -287,6 +287,15 @@ fn callback_error_fails_the_run_naming_the_report() {
         other => panic!("expected a callback error, got: {other:?}"),
     }
 
+    let telemetry = run.telemetry().expect("telemetry remains readable");
+    let gas = telemetry
+        .to_observation_vec(&["gas_power_w"])
+        .expect("the gas observation resolves");
+    assert!(
+        gas[0].is_nan(),
+        "a failed output phase must not publish the attempted step's diagnostics"
+    );
+
     // The budget semantics: the run stays ended, and the failed callback
     // is not called again.
     let calls_after_failure = sink.lock().expect("sink lock").len();

@@ -6,7 +6,9 @@ use chrono::{DateTime, FixedOffset};
 use hares_input::hpxml::ZoneType;
 use hares_types::{BusId, EquipmentId, EvConnectionState, HaresError, ZoneId};
 
-use crate::observation::{ObservationPlan, ObservationSurface, telemetry_observe_into};
+use crate::observation::{
+    MissingFieldPolicy, ObservationPlan, ObservationSurface, telemetry_observe_into,
+};
 
 /// The volume-weighted mean air temperature (C) across a dwelling's
 /// conditioned zones. A single conditioned zone returns its own temperature
@@ -302,7 +304,8 @@ impl DwellingTelemetry {
         if !self.initialized {
             return Ok(vec![f64::NAN; fields.len()]);
         }
-        let plan = ObservationPlan::from_telemetry(self, fields, warned)?;
+        let plan =
+            ObservationPlan::from_telemetry(self, fields, warned, MissingFieldPolicy::Error)?;
         let mut out = vec![0.0; fields.len()];
         telemetry_observe_into(self, &plan, &mut out)?;
 
@@ -374,7 +377,7 @@ impl DwellingTelemetry {
 mod tests {
     use super::DwellingTelemetry;
     use super::ObservationWarnOnce;
-    use crate::observation::HeatFlowChannel;
+    use crate::observation::{HeatFlowChannel, MissingFieldPolicy};
     use chrono::{FixedOffset, TimeZone};
     use std::collections::BTreeMap;
 
@@ -612,6 +615,7 @@ mod tests {
             &t,
             &["equipment_power[Battery]"],
             &mut warned,
+            MissingFieldPolicy::Error,
         )
         .expect("the equipment field resolves");
         let mut out = vec![0.0_f64; 1];
@@ -621,6 +625,57 @@ mod tests {
             1000.0_f64.to_bits(),
             "equipment_power[Battery] publishes the 1 kW load as 1000 W, on bits"
         );
+    }
+
+    /// The lenient plan policy fills an absent binding with its channel's
+    /// placeholder instead of refusing the whole plan: an absent EV's
+    /// connection is unknown (NaN) while an absent unit's power carries no
+    /// flow (0.0), and each keeps the field's declared SI unit.
+    #[test]
+    fn lenient_policy_fills_absent_bindings_by_channel() {
+        let t = sample();
+        let mut warned = ObservationWarnOnce::default();
+        let plan = crate::observation::ObservationPlan::from_telemetry(
+            &t,
+            &["ev_connected", "equipment_power[Absent]"],
+            &mut warned,
+            MissingFieldPolicy::NaN,
+        )
+        .expect("the lenient policy resolves the absent bindings");
+        assert_eq!(
+            plan.field_units(),
+            vec![hares_types::Unit::Boolean, hares_types::Unit::Watt]
+        );
+        let mut out = vec![0.0_f64; 2];
+        crate::observation::telemetry_observe_into(&t, &plan, &mut out).expect("the read succeeds");
+        assert!(out[0].is_nan(), "an absent EV connection is unknown");
+        assert_eq!(out[1], 0.0, "an absent power channel carries no flow");
+    }
+
+    /// Leniency covers an absent binding, not an ambiguous one: a multi-EV
+    /// surface still requires the named channel form.
+    #[test]
+    fn lenient_policy_still_rejects_an_ambiguous_ev_alias() {
+        let mut t = sample();
+        t.equipment_names = vec!["EV1".to_string(), "EV2".to_string()];
+        t.equipment_modes = vec![0.0, 0.0];
+        t.equipment_soc = vec![0.4, 0.5];
+        t.equipment_power_w = vec![0.0, 0.0];
+        t.equipment_der1547_tripped = vec![0.0, 0.0];
+        t.equipment_ev_connected = vec![Some(1.0), Some(1.0)];
+        t.equipment_ev_connected_soc = vec![Some(0.4), Some(0.5)];
+        for field in ["ev_connected", "ev_connected_soc"] {
+            let mut warned = ObservationWarnOnce::default();
+            let err = crate::observation::ObservationPlan::from_telemetry(
+                &t,
+                &[field],
+                &mut warned,
+                MissingFieldPolicy::NaN,
+            )
+            .err()
+            .expect("an ambiguous alias is not an absent binding");
+            assert!(err.to_string().contains("ambiguous"), "{field}: {err}");
+        }
     }
 
     #[test]

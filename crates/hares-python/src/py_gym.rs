@@ -896,7 +896,9 @@ fn batch_step_impl(
         .map(|plan| Arc::clone(&plan.bind(py).borrow().plan))
         .collect();
     let n_fields = plan_handles.first().map(|plan| plan.len()).unwrap_or(0);
-    if plan_handles.iter().any(|plan| plan.len() != n_fields) {
+    if let Some(first) = plan_handles.first()
+        && plan_handles.iter().any(|plan| !plan.has_same_fields(first))
+    {
         return Err(PyValueError::new_err(
             "the plans must freeze the same field list: one observation buffer serves the batch",
         ));

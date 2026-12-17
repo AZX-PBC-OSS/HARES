@@ -2,7 +2,7 @@
 and the precompiled ``ActionPlan`` + ``batch_step_with_plan``.
 
 Lives outside test_gym_env.py because ``batch_step`` needs neither numpy nor
-gymnasium — these tests must run even where those optional deps are absent.
+gymnasium, so these tests must run even where those optional deps are absent.
 The batch's observations are read into the caller's own buffer through its
 buffer protocol, so every call here passes a stdlib ``array.array('d')``
 buffer: the same protocol a numpy array exposes, without numpy. The actions
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import traceback
 from array import array
+from typing import TYPE_CHECKING
 
 import pytest
 from conftest import (
@@ -26,6 +27,9 @@ from conftest import (
     make_dwelling,
     make_raising_custom_equipment_dwelling,
 )
+
+if TYPE_CHECKING:
+    from hares import SimulationConfig
 
 _OBS_FIELDS = ["total_power_w", "outdoor_temp"]
 _SETPOINT_BOUNDS = [(-50.0, 80.0)]
@@ -1220,6 +1224,31 @@ def test_batch_step_refuses_an_observation_buffer_with_the_wrong_shape(use_plan)
     assert all(dwelling.telemetry().timestep_index == 0 for dwelling in args[0])
 
 
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_batch_step_refuses_mismatched_observation_fields(use_plan):
+    """Equal-width plans still must describe one shared observation schema."""
+    from hares._hares import ActionPlan, batch_step, batch_step_with_plan
+
+    dwellings = [make_dwelling(duration_s=600) for _ in range(2)]
+    plans = [
+        _plan(dwellings[0], ["total_power_w"]),
+        _plan(dwellings[1], ["outdoor_temp"]),
+    ]
+    buffer = _zero_buffer(2, 1)
+    before = bytes(buffer)
+
+    with pytest.raises(ValueError, match="same field list"):
+        if use_plan:
+            batch_step_with_plan(
+                dwellings, None, plans, ActionPlan([], {}, []), buffer, False
+            )
+        else:
+            batch_step(dwellings, None, plans, [], {}, [], buffer, False)
+
+    assert bytes(buffer) == before
+    assert all(dwelling.telemetry().timestep_index == 0 for dwelling in dwellings)
+
+
 def test_empty_action_and_observation_buffers_are_supported():
     """Zero-width buffers are valid buffer-protocol inputs, including an
     empty observation plan, without constructing a raw slice from a null buffer pointer."""
@@ -1863,3 +1892,403 @@ def test_observation_plan_rejects_an_unknown_end_use() -> None:
     dwelling = make_dwelling(duration_s=600)
     with pytest.raises(RuntimeError, match="unknown end use"):
         _plan(dwelling, ["end_use_electric_w[not_an_end_use]"])
+
+
+def test_observation_plan_rejects_an_unknown_mass_node() -> None:
+    dwelling = make_dwelling(duration_s=600)
+    with pytest.raises(RuntimeError, match="unknown RC mass node"):
+        _plan(dwelling, ["mass_node_temp[999999]"])
+
+
+# ---------------------------------------------------------------------------
+# The assembled loop: one real PV+battery home carrying the zone metadata,
+# the expanded SI observation vocabulary, the expanded action vocabulary and
+# the checkpoint restore semantics together, through the production entry
+# points only.
+#
+# The vector-environment test imports numpy: a base dependency of the
+# package, and the one dependency VecDwellingGymEnv needs. The tests below
+# still pass their buffers as stdlib ``array.array('d')``, the same
+# protocol a numpy array exposes.
+# ---------------------------------------------------------------------------
+
+# The PV+battery example home resolves two zones (the conditioned Indoor
+# zone and the unconditioned attic) and carries a gas furnace, an electric
+# resistance water heater and a battery, so one dwelling reaches every
+# surface the assembled loop exercises. The battery's bms_mode is the
+# declaration its HPXML omits (a construction error without it); the bare
+# "Manual" makes the battery follow the queued PowerSetpoint, so the SOC
+# window is observable in its telemetry.
+_ASSEMBLED_HPXML = ROOT / "data" / "examples" / "pv_battery_example.xml"
+_ASSEMBLED_OVERRIDES = {"Battery": {"bms_mode": "Manual"}}
+_ASSEMBLED_BATTERY = "Battery"
+_ASSEMBLED_HEATER = "Electric Resistance Water Heater"
+# Node 1000 is one of the fixture's assembled non-air RC mass nodes (the
+# ids are assembly-stable per fixture); a plan naming a node the network
+# does not carry fails closed at build, so a fixture change cannot pass
+# silently.
+_ASSEMBLED_FIELDS = [
+    "gas_power_w",
+    "conditioned_living_air_temp_c",
+    "mass_node_temp[1000]",
+    "aux_strip_frac",
+    "ev_connected",
+    "ev_connected_soc",
+    "end_use_electric_w[battery]",
+    "end_use_fuel_w[hvac_heating]",
+    "heat_flow[wall]",
+    "total_power_w",
+]
+
+
+def _assembled_sim_config() -> SimulationConfig:
+    from hares import SimulationConfig
+
+    return SimulationConfig(
+        start_time="2019-07-01T12:00:00",
+        duration=5400,
+        time_res=900,
+        master_seed=42,
+    )
+
+
+def _assembled_dwelling(bldg_id: int = 1, *, with_ev: bool = True):
+    """The assembled PV+battery home, built and initialized over the shared
+    inputs. The Manual-driver EV joins by default, so the EV connection
+    channels have hardware to read; its departure follows the schedule."""
+    from hares import Dwelling
+
+    dwelling = Dwelling.from_hpxml(
+        str(_ASSEMBLED_HPXML),
+        str(SCHEDULE),
+        str(WEATHER),
+        config=_assembled_sim_config(),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=bldg_id,
+        overrides=_ASSEMBLED_OVERRIDES,
+    )
+    dwelling.initialize()
+    if with_ev:
+        from hares import EV, EvDriverMode
+
+        dwelling.add_ev(
+            EV(
+                "EV1",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.5,
+                battery_temp_c=20.0,
+                driver_mode=EvDriverMode.Manual,
+            )
+        )
+    return dwelling
+
+
+def _assembled_equipment_soc(dwelling, name: str = _ASSEMBLED_BATTERY) -> float:
+    """The equipment's physical SOC, read from its own telemetry."""
+    for equipment in dwelling.equipment():
+        if equipment.name == name:
+            soc = equipment.telemetry()["soc"]
+            assert soc is not None
+            return float(soc)
+    raise AssertionError(f"{name!r} is not in the assembled dwelling's roster")
+
+
+def test_assembled_zone_metadata_agrees_across_every_read_back():
+    """One assembled home, four read-backs: the resolved model, the
+    blueprint's validation, the live env and the telemetry all report the
+    same conditioned and unconditioned zones in ascending zone-id order."""
+    from hares import DwellingBlueprint
+
+    blueprint = DwellingBlueprint.from_hpxml(
+        str(_ASSEMBLED_HPXML),
+        str(SCHEDULE),
+        str(WEATHER),
+        config=_assembled_sim_config(),
+        defaults=str(HARES_DEFAULTS),
+        overrides=_ASSEMBLED_OVERRIDES,
+    )
+    validated = blueprint.validate()
+    dwelling = _assembled_dwelling()
+    model = dwelling.resolved_model()
+
+    signature = [
+        (zone["id"], zone["zone_type"], zone["is_conditioned"])
+        for zone in model["zones"]
+    ]
+    assert signature == [
+        (1, "Conditioned", True),
+        (2, "Attic", False),
+    ]
+    assert [dict(zone) for zone in validated["zones"]] == [
+        dict(zone) for zone in model["zones"]
+    ]
+    assert [
+        (zone["id"], zone["zone_type"], zone["is_conditioned"])
+        for zone in dwelling.latest_env()["zones"]
+    ] == signature
+
+    zones = dwelling.telemetry().zone()
+    assert zones["ids"] == [1, 2]
+    assert zones["zone_types"] == ["Conditioned", "Attic"]
+    assert zones["is_conditioned"] == [True, False]
+
+
+def test_assembled_loop_dispatches_the_expanded_signal_vocabulary():
+    """A multi-step loop drives every expanded action signal through the
+    real precompiled plans: the battery's narrowed SOC window and reactive
+    var, and the water heater's mode overrides and demand-response levels
+    built from the canonical integer codes. Every step dispatches without
+    a rejection, advances the clock, and leaves the expanded SI channels
+    finite where the fixture has hardware."""
+    import math
+
+    from hares import DRLevel, Mode
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    dwelling = _assembled_dwelling()
+    plan = dwelling.observation_plan(list(_ASSEMBLED_FIELDS))
+    # Each assembled field carries its declared SI unit, in plan order.
+    assert plan.field_units == [
+        "W",
+        "C",
+        "C",
+        "fraction",
+        "bool",
+        "fraction",
+        "W",
+        "W",
+        "W",
+        "W",
+    ]
+    battery_mode_plan = ActionPlan(
+        [
+            (_ASSEMBLED_BATTERY, "active_power_w"),
+            (_ASSEMBLED_BATTERY, "min_soc"),
+            (_ASSEMBLED_BATTERY, "max_soc"),
+            (_ASSEMBLED_HEATER, "mode"),
+        ],
+        {_ASSEMBLED_BATTERY: "PowerSetpoint", _ASSEMBLED_HEATER: "ModeOverride"},
+        [(-1.0e6, 1.0e6), (0.0, 1.0), (0.0, 1.0), (-1.0, 12.0)],
+    )
+    var_level_plan = ActionPlan(
+        [(_ASSEMBLED_BATTERY, "var"), (_ASSEMBLED_HEATER, "level")],
+        {_ASSEMBLED_BATTERY: "ReactiveSetpoint", _ASSEMBLED_HEATER: "DemandResponse"},
+        [(-1.0e6, 1.0e6), (0.0, 4.0)],
+    )
+
+    # The canonical codes are the loop's own action values: dispatching
+    # them through the plan is what pins the codes against the engine's
+    # operating-mode vocabulary.
+    assert Mode.Defrost.code == 3
+    assert Mode.Standby.code == 4
+    assert DRLevel.GridEmergency.code == 4
+    assert DRLevel.Normal.code == 0
+
+    loop = [
+        (battery_mode_plan, [-1000.0, 0.2, 0.8, float(Mode.Defrost.code)]),
+        (var_level_plan, [250.0, float(DRLevel.GridEmergency.code)]),
+        (battery_mode_plan, [-1000.0, 0.2, 0.8, float(Mode.Standby.code)]),
+        (battery_mode_plan, [-1000.0, 0.2, 0.8, float(ActionPlan.MODE_RELEASE)]),
+        (var_level_plan, [0.0, float(DRLevel.Normal.code)]),
+    ]
+    buffer = _zero_buffer(1, len(_ASSEMBLED_FIELDS))
+    for step_index, (action_plan, actions) in enumerate(loop):
+        rows = batch_step_with_plan(
+            [dwelling], array("d", actions), [plan], action_plan, buffer, True
+        )
+        row = rows[0]
+        assert row["info"].get("error_msg") is None, (step_index, row["info"])
+        assert row["step"] is not None
+        assert dwelling.telemetry().timestep_index == step_index + 1
+
+    # The EV reads through the connection channels: the fixture's EV is
+    # home and plugged in across the loop's window, so the connected-only
+    # SOC is the EV's own physical SOC.
+    values = dict(zip(_ASSEMBLED_FIELDS, buffer, strict=True))
+    assert values["ev_connected"] == 1.0
+    assert 0.0 <= values["ev_connected_soc"] <= 1.0
+    assert values["ev_connected_soc"] == _assembled_equipment_soc(dwelling, "EV1")
+    # The fixture has hardware for the rest: the furnace's fuel pathway,
+    # the battery's end use, the envelope's wall flow and the state-backed
+    # temperatures all read finite after the loop.
+    for field in (
+        "gas_power_w",
+        "conditioned_living_air_temp_c",
+        "mass_node_temp[1000]",
+        "end_use_electric_w[battery]",
+        "end_use_fuel_w[hvac_heating]",
+        "heat_flow[wall]",
+    ):
+        assert math.isfinite(values[field]), field
+
+
+def test_assembled_loop_rejects_bad_actions_without_touching_the_dwelling():
+    """Mid-loop, an inverted SOC window and a fractional mode are both
+    refused atomically: the call raises, the observation buffer keeps its
+    bytes and the dwelling's clock does not move, and the loop continues
+    from the same state afterwards."""
+    from hares import Mode
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    dwelling = _assembled_dwelling()
+    plan = dwelling.observation_plan(list(_ASSEMBLED_FIELDS))
+    action_plan = ActionPlan(
+        [
+            (_ASSEMBLED_BATTERY, "active_power_w"),
+            (_ASSEMBLED_BATTERY, "min_soc"),
+            (_ASSEMBLED_BATTERY, "max_soc"),
+            (_ASSEMBLED_HEATER, "mode"),
+        ],
+        {_ASSEMBLED_BATTERY: "PowerSetpoint", _ASSEMBLED_HEATER: "ModeOverride"},
+        [(-1.0e6, 1.0e6), (0.0, 1.0), (0.0, 1.0), (-1.0, 12.0)],
+    )
+    buffer = _zero_buffer(1, len(_ASSEMBLED_FIELDS))
+
+    def dispatch(actions):
+        return batch_step_with_plan(
+            [dwelling], array("d", actions), [plan], action_plan, buffer, True
+        )
+
+    dispatch([-1000.0, 0.2, 0.8, float(Mode.Defrost.code)])
+    frozen = bytes(buffer)
+    clock = dwelling.telemetry().timestep_index
+
+    with pytest.raises(ValueError, match="must be < max_soc"):
+        dispatch([-1000.0, 0.9, 0.2, 3.0])
+    with pytest.raises(ValueError, match="must be an exact integer"):
+        dispatch([-1000.0, 0.2, 0.8, 2.5])
+
+    assert bytes(buffer) == frozen
+    assert dwelling.telemetry().timestep_index == clock
+
+    rows = dispatch([-1000.0, 0.2, 0.8, float(Mode.Defrost.code)])
+    assert rows[0]["info"].get("error_msg") is None
+    assert dwelling.telemetry().timestep_index == clock + 1
+
+
+def test_assembled_vec_env_rows_match_the_caller_buffer_bitwise():
+    """VecDwellingGymEnv steps its assembled dwellings through the
+    extension's precompiled plan path, and every returned observation row
+    is bitwise the read a caller-owned buffer produces through its own
+    ObservationPlan for the same dwelling at the same step."""
+    import struct
+    from datetime import timedelta
+
+    import numpy as np
+
+    from hares.rl import VecDwellingGymEnv
+    from hares.rl.gym_env import observation_field_bounds
+
+    dwellings = [
+        _assembled_dwelling(bldg_id=1, with_ev=True),
+        _assembled_dwelling(bldg_id=2, with_ev=True),
+    ]
+    env = VecDwellingGymEnv(
+        dwellings=dwellings,
+        observation_fields=list(_ASSEMBLED_FIELDS),
+        action_space_config={_ASSEMBLED_BATTERY: ["active_power_w", "min_soc", "max_soc"]},
+        reward_fn=lambda ctx: -ctx["total_power_w"],
+        episode_length=timedelta(hours=1),
+    )
+    env.reset(seed=0)
+    # The env's action layout is sorted, so the columns run
+    # active_power_w, max_soc, min_soc in that order.
+    actions = np.array([[-1000.0, 0.8, 0.2], [500.0, 0.9, 0.1]], dtype=np.float64)
+    plans = [dwelling.observation_plan(list(_ASSEMBLED_FIELDS)) for dwelling in dwellings]
+    for _ in range(2):
+        obs, _, _, _, _ = env.step(actions)
+        for index, dwelling in enumerate(dwellings):
+            mine = array("d", bytes(8 * len(_ASSEMBLED_FIELDS)))
+            dwelling.observe_into(plans[index], mine)
+            assert [
+                struct.pack("<d", float(value)) for value in obs[index]
+            ] == [struct.pack("<d", value) for value in mine], (
+                f"env {index}'s observation row is not the plan's own read"
+            )
+            for field, value in zip(_ASSEMBLED_FIELDS, obs[index], strict=True):
+                if np.isfinite(value):
+                    low, high = observation_field_bounds(field)
+                    assert low <= value <= high, (field, value, low, high)
+
+
+def test_assembled_checkpoint_restore_reports_nan_until_the_next_step():
+    """The dwelling checkpoint keeps its wire version and fails closed:
+    after a restore the step- and port-derived channels read NaN until the
+    next completed step, the state-backed channels stay valid, and the
+    battery's narrowed SOC window still clamps a hard discharge exactly on
+    its floor."""
+    import json
+    import math
+
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    dwelling = _assembled_dwelling()
+    plan = dwelling.observation_plan(list(_ASSEMBLED_FIELDS))
+    step_derived = [
+        "gas_power_w",
+        "end_use_electric_w[battery]",
+        "end_use_fuel_w[hvac_heating]",
+        "heat_flow[wall]",
+    ]
+    state_backed = ["conditioned_living_air_temp_c", "mass_node_temp[1000]"]
+
+    def observe():
+        row = array("d", bytes(8 * len(_ASSEMBLED_FIELDS)))
+        dwelling.observe_into(plan, row)
+        return dict(zip(_ASSEMBLED_FIELDS, row, strict=True))
+
+    windowed_plan = ActionPlan(
+        [
+            (_ASSEMBLED_BATTERY, "active_power_w"),
+            (_ASSEMBLED_BATTERY, "min_soc"),
+            (_ASSEMBLED_BATTERY, "max_soc"),
+        ],
+        {_ASSEMBLED_BATTERY: "PowerSetpoint"},
+        [(-1.0e6, 1.0e6), (0.0, 1.0), (0.0, 1.0)],
+    )
+    unbounded_plan = ActionPlan(
+        [(_ASSEMBLED_BATTERY, "active_power_w")],
+        {_ASSEMBLED_BATTERY: "PowerSetpoint"},
+        [(-1.0e6, 1.0e6)],
+    )
+
+    def dispatch_battery(actions, action_plan):
+        return batch_step_with_plan(
+            [dwelling],
+            array("d", actions),
+            [plan],
+            action_plan,
+            _zero_buffer(1, len(_ASSEMBLED_FIELDS)),
+            False,
+        )
+
+    floor = _assembled_equipment_soc(dwelling) - 0.05
+    dispatch_battery([-1000.0, floor, 1.0], windowed_plan)
+    row = observe()
+    for field in step_derived:
+        assert math.isfinite(row[field]), field
+
+    checkpoint = dwelling.save_checkpoint()
+    assert json.loads(checkpoint)["format_version"] == 33
+
+    # Move the pack without naming any bounds, then restore. The hard
+    # discharge after the restore is unbounded too: landing on the saved
+    # floor proves the checkpoint restored the window rather than the call
+    # supplying it again.
+    dispatch_battery([-6000.0], unbounded_plan)
+    dwelling.restore_state(checkpoint)
+    row = observe()
+    for field in step_derived:
+        assert math.isnan(row[field]), f"{field} must fail closed after the restore"
+    for field in state_backed:
+        assert math.isfinite(row[field]), field
+
+    # The next step makes the diagnostics valid again, and the battery's
+    # restored window governs an unbounded hard discharge exactly on min_soc.
+    rows = dispatch_battery([-6000.0], unbounded_plan)
+    assert rows[0]["info"].get("error_msg") is None
+    row = observe()
+    for field in step_derived:
+        assert math.isfinite(row[field]), field
+    assert _assembled_equipment_soc(dwelling) == floor

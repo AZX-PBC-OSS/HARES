@@ -509,3 +509,98 @@ def test_concurrent_step_snapshot_restore_do_not_corrupt() -> None:
     forward = [_step_keys(fleet) for _ in range(2)]
     fleet.restore_state(state)
     assert [_step_keys(fleet) for _ in range(2)] == forward
+
+
+def _pv_battery_config(bldg_id: int) -> DwellingConfig:
+    """The PV+battery example home: a gas furnace (so the fuel diagnostic
+    has a real port to read), an electric resistance water heater and a
+    battery whose HPXML omits the required bms_mode declaration. The bare
+    "Manual" makes the battery follow the queued PowerSetpoint, so a
+    narrowed SOC window is observable in its telemetry."""
+    return DwellingConfig(
+        hpxml=str(EXAMPLES / "pv_battery_example.xml"),
+        schedule=str(EXAMPLES / "BEopt_example_schedule.csv"),
+        weather=str(EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        config=SimulationConfig(
+            start_time="2019-07-01T12:00:00", duration=7200, time_res=900
+        ),
+        defaults=str(ROOT / "python" / "hares" / "defaults"),
+        bldg_id=bldg_id,
+        overrides={"Battery": {"bms_mode": "Manual"}},
+    )
+
+
+def _battery_soc(fleet: SteppableFleet, dwelling_index: int) -> float:
+    equipment = fleet.telemetry(dwelling_index).equipment()
+    socs = equipment["soc"]
+    assert socs is not None
+    return float(socs[equipment["names"].index("Battery")])
+
+
+def test_snapshot_restore_invalidates_the_gas_diagnostic_until_the_next_step() -> None:
+    """The fuel diagnostic fails closed across a fleet restore: straight
+    after ``restore_state`` the restored home's ``Telemetry.gas_power_w``
+    reads NaN (never a plausible stale value), and the next completed step
+    makes it finite again."""
+    fleet = SteppableFleet.from_configs([_pv_battery_config(1)], n_threads=0)
+    fleet.step()
+    state = fleet.snapshot_state()
+
+    fleet.step()
+    assert fleet.telemetry(0).gas_power_w >= 0.0, "a completed step's fuel is valid"
+
+    fleet.restore_state(state)
+    gas_w = fleet.telemetry(0).gas_power_w
+    assert gas_w != gas_w, "the restored home's fuel diagnostic is NaN, not stale"
+
+    entries = fleet.step()
+    assert entries[0].get("ok") is True
+    assert fleet.telemetry(0).gas_power_w >= 0.0, "the next step revalidates the fuel"
+
+
+def test_snapshot_restore_preserves_the_battery_soc_bounds() -> None:
+    """The restored battery still follows a queued PowerSetpoint's narrowed
+    SOC window: a hard discharge after the restore lands exactly on
+    min_soc, and a hard charge afterwards stays exactly at max_soc."""
+    fleet = SteppableFleet.from_configs([_pv_battery_config(1)], n_threads=0)
+    fleet.step()
+    entry_soc = _battery_soc(fleet, 0)
+    floor = entry_soc - 0.05
+    ceiling = floor + 0.03
+
+    # Save the narrowed window itself. An idle setpoint stores it without
+    # driving the pack toward either bound.
+    fleet.apply_control(
+        0,
+        "Battery",
+        ControlSignal.power_setpoint(
+            active_power_w=0.0, min_soc=floor, max_soc=ceiling
+        ),
+    )
+    fleet.step()
+    state = fleet.snapshot_state()
+    snapshot_soc = _battery_soc(fleet, 0)
+
+    # A windowless discharge moves the pack; the restore puts it back on
+    # the snapshot's SOC bitwise.
+    fleet.apply_control(
+        0, "Battery", ControlSignal.power_setpoint(active_power_w=-6000.0)
+    )
+    fleet.step()
+    fleet.restore_state(state)
+    assert _battery_soc(fleet, 0) == snapshot_soc
+
+    # Neither later command redeclares the window. The restored floor and
+    # ceiling must govern these unbounded commands, proving the snapshot
+    # preserved them rather than the test supplying them again.
+    fleet.apply_control(
+        0, "Battery", ControlSignal.power_setpoint(active_power_w=-6000.0)
+    )
+    fleet.step()
+    assert _battery_soc(fleet, 0) == floor
+
+    fleet.apply_control(
+        0, "Battery", ControlSignal.power_setpoint(active_power_w=6000.0)
+    )
+    fleet.step()
+    assert _battery_soc(fleet, 0) == ceiling

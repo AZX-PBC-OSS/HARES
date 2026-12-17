@@ -862,6 +862,105 @@ fn ev_connection_channels_distinguish_home_away_and_disconnected() {
     }
 }
 
+/// Bare connection aliases require one unambiguous EV: no EV and two EVs
+/// are plan-build errors, while the named forms disambiguate a multi-EV home
+/// on both the live and snapshot executors.
+#[test]
+fn ev_connection_aliases_require_one_unambiguous_ev() {
+    let dwelling = Dwelling::from_config(base_xml_config()).expect("the no-EV dwelling loads");
+    for field in ["ev_connected", "ev_connected_soc"] {
+        let err = dwelling
+            .observation_plan(&[field.to_string()])
+            .err()
+            .expect("a bare alias without an EV must fail at plan build");
+        assert!(err.to_string().contains("requires an EV"), "{err}");
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let src =
+        std::fs::read_to_string(project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"))
+            .expect("base.xml must read");
+    let injected = common::inject_published_ev(&src, "ObservationEV", "ObservationEVCharger");
+    let second_vehicle = "<Vehicle>\
+         <SystemIdentifier id=\"SecondEV\"/>\
+         <VehicleType><BatteryElectricVehicle>\
+         <Battery><NominalCapacity><Units>kWh</Units><Value>75</Value></NominalCapacity></Battery>\
+         <ConnectedCharger idref=\"SecondEVCharger\"/>\
+         </BatteryElectricVehicle></VehicleType>\
+         </Vehicle>";
+    let second_charger = "<ElectricVehicleCharger>\
+         <SystemIdentifier id=\"SecondEVCharger\"/>\
+         <ChargingLevel>2</ChargingLevel>\
+         <ChargingPower>11500</ChargingPower>\
+         </ElectricVehicleCharger>";
+    let injected = injected
+        .replace("</Vehicles>", &format!("{second_vehicle}</Vehicles>"))
+        .replace(
+            "</ElectricVehicleChargers>",
+            &format!("{second_charger}</ElectricVehicleChargers>"),
+        );
+    let path = dir.path().join("base_with_two_evs.xml");
+    std::fs::write(&path, injected).expect("write the two-EV HPXML");
+    let mut config = base_xml_config();
+    config.hpxml = InputSource::Path(path);
+    let mut dwelling = Dwelling::from_config(config).expect("the two-EV dwelling loads");
+    dwelling.step().expect("step");
+
+    for field in ["ev_connected", "ev_connected_soc"] {
+        let err = dwelling
+            .observation_plan(&[field.to_string()])
+            .err()
+            .expect("a bare alias with two EVs must be ambiguous");
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+        let snapshot_err = dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .to_observation_vec(&[field])
+            .expect_err("the snapshot's bare alias is ambiguous too");
+        assert!(
+            snapshot_err.to_string().contains("ambiguous"),
+            "{snapshot_err}"
+        );
+    }
+
+    let telemetry = dwelling.telemetry().expect("telemetry builds");
+    let ev_names: Vec<&str> = telemetry
+        .equipment_names
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| telemetry.equipment_ev_connected[*position].is_some())
+        .map(|(_, name)| name.as_str())
+        .collect();
+    assert_eq!(ev_names.len(), 2, "both injected vehicles are EV equipment");
+    let fields: Vec<String> = ev_names
+        .iter()
+        .flat_map(|name| {
+            [
+                format!("ev_connected[{name}]"),
+                format!("ev_connected_soc[{name}]"),
+            ]
+        })
+        .collect();
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("the named forms resolve each EV");
+    let mut live = vec![0.0_f64; fields.len()];
+    dwelling
+        .observe_into(&plan, &mut live)
+        .expect("the named live reads succeed");
+    let snapshot = telemetry
+        .to_observation_vec(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+        .expect("the named snapshot reads succeed");
+    for (index, (live_value, snapshot_value)) in live.iter().zip(&snapshot).enumerate() {
+        assert_eq!(live_value.to_bits(), snapshot_value.to_bits());
+        if index % 2 == 0 {
+            assert_eq!(*live_value, 1.0, "each named EV is home plugged in");
+        } else {
+            assert!(live_value.is_finite(), "each named EV reports its SOC");
+        }
+    }
+}
+
 /// The legacy `ev_soc` alias retains physical SOC when the connected-only
 /// channel withholds it, using the alias's canonical equipment name.
 #[test]

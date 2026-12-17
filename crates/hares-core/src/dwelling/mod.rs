@@ -120,8 +120,8 @@ use crate::health::{RejectionGate, RunHealth};
 use crate::invariants::InvariantChecker;
 use crate::invariants::check_basement_lighting_foundation;
 use crate::observation::{
-    HeatFlowChannel, ObservationKind, ObservationPlan, ObservationSource, ObservationSurface,
-    SetpointSide, fractional_hour,
+    HeatFlowChannel, MissingFieldPolicy, ObservationKind, ObservationPlan, ObservationSource,
+    ObservationSurface, SetpointSide, fractional_hour,
 };
 use crate::result::{
     BuildInfo, EquipmentProvenance, Provenance, ReportOutput, ReportResult, RunMetrics, RunResult,
@@ -5733,7 +5733,7 @@ impl Dwelling {
         };
         let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
         let mut warned = ObservationWarnOnce::default();
-        ObservationPlan::from_surface(&surface, &refs, &mut warned)
+        ObservationPlan::from_surface(&surface, &refs, &mut warned, MissingFieldPolicy::Error)
     }
 
     /// Writes the planned observation into `out`, allocation-free: the
@@ -5789,7 +5789,7 @@ impl Dwelling {
                     self.electrical_solver.net_active_w()
                 }
             }
-            ObservationKind::Islanded => self.latest_env.grid.islanded() as u8 as f64,
+            ObservationKind::Islanded => self.latest_env.grid.any_bus_islanded() as u8 as f64,
             ObservationKind::BusVoltagePu => self
                 .latest_env
                 .grid
@@ -5879,6 +5879,7 @@ impl Dwelling {
             ObservationKind::ActorBare { channel } => {
                 self.bare_actor_value(channel, field, plan)?
             }
+            ObservationKind::Missing { fill, .. } => fill.value(),
         })
     }
 

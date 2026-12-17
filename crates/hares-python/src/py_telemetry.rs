@@ -165,8 +165,8 @@ impl PyTelemetry {
         self.inner.grid_interchange_w
     }
 
-    /// True when the dwelling is islanded: the utility is out and an
-    /// on-site source holds the bus energized.
+    /// True when any bus is islanded: the utility is out and an on-site
+    /// source holds at least one main or backed sub-bus energized.
     #[getter]
     pub fn islanded(&self) -> bool {
         self.inner.islanded

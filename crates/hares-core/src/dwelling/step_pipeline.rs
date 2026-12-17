@@ -337,7 +337,12 @@ impl StepPipeline {
         self.phase_clock
             .enter(&mut d.profiling, ProfilePhase::Output);
 
-        self.leg_output_and_accounting(d, record_output, out)?;
+        if let Err(err) = self.leg_output_and_accounting(d, record_output, out) {
+            // The state snapshot staged new diagnostics, but the step did
+            // not complete. Do not publish them as the last completed step.
+            d.step_diagnostics_valid = false;
+            return Err(err);
+        }
         // Closes the `accounting` phase (billing, electrical summary, clock
         // advance) and records `step_total` from entry to return.
         #[cfg(feature = "profiling")]
