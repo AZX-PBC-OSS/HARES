@@ -3769,6 +3769,138 @@ mod tests {
         ));
     }
 
+    /// In ScriptF mode the garage joins the enclosed-zone radiosity: its
+    /// material surface inputs receive their area-and-emissivity-weighted
+    /// share of the zone's radiant gain. Production StarMesh keeps its
+    /// conditioned-only surface wiring, so there the gain stays on the zone
+    /// air input (pinned by
+    /// `scriptf_wires_unconditioned_and_inter_zone_faces_without_column_collisions`).
+    #[cfg(feature = "experimental-scriptf")]
+    #[test]
+    fn scriptf_garage_radiant_gain_reaches_material_surface_inputs() {
+        use hares_types::{PortSlots, ThermalAccumulator};
+
+        let xml = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/hpxml/ochre_samples/base-enclosure-garage.xml"),
+        )
+        .expect("the garage fixture reads");
+        let building = hares_input::hpxml::parse_hpxml_str(&xml)
+            .expect("the garage fixture parses through the production HPXML boundary");
+        let garage_idx = building
+            .zones
+            .iter()
+            .position(|zone| zone.zone_type == ZoneType::Garage)
+            .expect("the fixture has a garage");
+        let garage_zone = ZoneId(u16::try_from(garage_idx + 1).unwrap());
+        let env = env_with_zone_temps(&vec![20.0; building.zones.len()]);
+        let defaults = hares_input::DefaultsStore::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
+        )
+        .expect("the production defaults load");
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 10.0,
+            wsf: None,
+        };
+        let build = |warnings: &mut crate::dwelling::WarningLog| {
+            super::build_default_solvers(
+                &env,
+                &hourly_sim_config(),
+                super::SolverInputs {
+                    building: &building,
+                    defaults: &defaults,
+                    weather_avgs: &weather_avgs,
+                    equipment_specs: &[],
+                    overrides: None,
+                    natural_ventilation: None,
+                    site_elevation_m: 0.0,
+                    envelope_scales: &hares_input::EnvelopeScales::default(),
+                    interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
+                },
+                warnings,
+            )
+            .expect("the production ScriptF garage dwelling assembles")
+        };
+        // Two independent solvers so both `prepare_inputs` calls start from the
+        // same ScriptF interior fixed-point warm start: the difference then
+        // isolates the port radiant distribution from the warm start's drift.
+        let mut zero = build(&mut crate::dwelling::WarningLog::new());
+        let mut loaded = build(&mut crate::dwelling::WarningLog::new());
+
+        let air_idx = zero.thermal.wiring().zone_sensible_input_indices[&garage_zone];
+        let garage_surfaces = zero
+            .thermal
+            .config()
+            .interior_lwr_zones
+            .iter()
+            .find(|zone| zone.zone_id == garage_zone)
+            .expect("the garage has an interior radiosity")
+            .surfaces
+            .clone();
+        assert!(
+            garage_surfaces.len() > 1,
+            "the real garage fixture has several radiant-receiving surfaces"
+        );
+        assert!(
+            garage_surfaces
+                .iter()
+                .any(|surface| surface.input_index != air_idx),
+            "ScriptF must wire the garage's material surface inputs, not only the air input"
+        );
+
+        let zero_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(garage_zone)],
+            ..Default::default()
+        };
+        let mut loaded_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(garage_zone)],
+            ..Default::default()
+        };
+        loaded_ports.thermal[0].radiant_gain_w = 100.0;
+
+        zero.thermal
+            .prepare_inputs(&zero_ports, &env)
+            .expect("the zero-gain inputs prepare");
+        loaded
+            .thermal
+            .prepare_inputs(&loaded_ports, &env)
+            .expect("the garage radiant-gain inputs prepare");
+        let baseline = zero.thermal.last_u_debug();
+        let radiant = loaded.thermal.last_u_debug();
+
+        let material_delta_w: f64 = radiant
+            .iter()
+            .zip(baseline)
+            .enumerate()
+            .filter(|(idx, _)| *idx != air_idx)
+            .map(|(_, (after, before))| after - before)
+            .sum();
+        assert!(
+            material_delta_w > 0.0,
+            "the garage's radiant gain must reach its material surface inputs in ScriptF"
+        );
+        let total_weight: f64 = garage_surfaces
+            .iter()
+            .filter(|surface| surface.driving_temp.is_none())
+            .map(|surface| surface.area_m2 * surface.emissivity)
+            .sum();
+        let expected_material_w: f64 = garage_surfaces
+            .iter()
+            .filter(|surface| surface.driving_temp.is_none() && surface.input_index != air_idx)
+            .map(|surface| {
+                let weight = surface.area_m2 * surface.emissivity;
+                100.0 * weight / total_weight * surface.radiation_frac
+            })
+            .sum();
+        assert!(
+            (material_delta_w - expected_material_w).abs() < 1e-9,
+            "the garage's material surface inputs must receive the area-and-emissivity-weighted \
+             share {expected_material_w} W, got {material_delta_w} W"
+        );
+    }
+
     /// Outdoor-, ground- and adjacent-unit-facing interior faces are not
     /// radiation-enclosure surfaces.
     #[test]

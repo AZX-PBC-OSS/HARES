@@ -4348,3 +4348,73 @@ autosizing (`autosize_design_day_heating` / `autosize_design_day_cooling`)
 runs the same projection and ideal-capacity fold against a scratch copy of
 the solver, so design-day sizing includes the upward transfer the runtime
 delivers (the linear `dc_gain_autosize` entry points stay unchanged).
+
+## An inter-zone boundary's exterior face radiates to the adjacent zone's star node, and the enclosed-zone ScriptF wiring includes the garage
+
+In the production StarMesh assembly every enclosed zone carries a star
+node, and each surface's interior face connects to it with the linearised
+radiative conductance `G_rad = h_rad(e) * A`. The StarMesh loop, however,
+connected only the boundaries whose interior side sits in the zone; a
+non-same-zone inter-zone boundary's exterior face (a foundation ceiling, an
+attic floor, a garage ceiling, or a garage wall facing another enclosed
+zone) kept the convection-only exterior film `1 / h_conv` with no longwave
+term. The crawlspace floor's reduced A-matrix resistance therefore read
+`1.888 m^2*K/W` where the combined convection-plus-longwave film reads
+`0.997 m^2*K/W` (about 1.9x too insulating), the garage walls were
+similarly over-insulating, and the roof-to-attic-floor longwave path
+(including a radiant barrier's effect) was severed.
+
+The exterior face now connects its `outer_surface_node` to the adjacent
+zone's `star_node` with the same linearised conductance, at the resolved
+exterior emissivity: `0.90` for an opaque face, `0.84` for fenestration,
+and `0.05` for an attic face behind a radiant barrier. Both nodes are
+capacitance-free floating nodes, reduced out by `reduce_floating_nodes()`,
+so the production StarMesh change adds zero RC state variables and composes
+with the floating-node Schur partition. The exterior film splits into a
+convection half plus the floating radiation edge exactly as the interior
+film already did; `r_outer_half_m2_k_w` mirrors the interior film fold so
+the reported half-resistance stays exact, and `n_cap_nodes` subtracts the
+outer surface node alongside the interior one so
+`BoundaryDiagnostic::n_rc_nodes` stays exact and an all-massless inter-zone
+boundary assembles without panicking. The reported `r_total_m2_k_w` and the
+`ResolvedBoundary::r_effective_m2k_w` / `films_m2k_w` read-back remain the
+convection-only conduction series; the longwave conductance rides only the
+assembled A-matrix.
+
+Source: in its optional `internal_radiation_method="linear"` mode, OCHRE
+connects every surface to its zone's `-rad` star node with
+`radiation_res = 1 / (4 * e_factor * t_ref^3)` at `t_ref = 20 C` and
+removes the star node by the star-mesh transform
+(`vendors/OCHRE/ochre/Models/Envelope.py:522-523, 1056-1059`), with the
+exterior emissivity defaulting to `0.05` for an attic radiant barrier and
+`0.90` otherwise (`Envelope.py:220-228`). OCHRE's default mode (and the
+mode used to generate the parity corpus) is
+`internal_radiation_method="full"` (full `T^4` interior radiation).
+EnergyPlus forms the surface-to-star longwave exchange in
+`InitInteriorRadExchange`. HARES's pre-change path omitted the edge on the
+exterior side, so this change aligns HARES with both references rather than
+diverging from them.
+
+The direction of the delta: the restored longwave coupling raises the
+effective conductance across every non-same-zone inter-zone boundary, so a
+conditioned zone loses more heat to its unconditioned neighbour in winter
+and gains more in summer. The nine default manifests with an enclosed
+unconditioned zone and the DST manifest re-capture; `fleet_same_offset_300s`
+(no enclosed unconditioned zone) and `resstock_2025_fleet` stay bitwise
+identical. The measured movements are in `docs/python.md`.
+
+The enclosed-zone predicate `include_interior_lwr` now also matches
+`ZoneType::Garage`, so a garage joins the attic and the foundation as an
+enclosed zone. In the experimental `ScriptF` path this wires the garage's
+material nodes and its inter-zone exterior faces, so its radiant and solar
+gain distributes area-weighted to its surfaces. Production `StarMesh`
+keeps its conditioned-only surface wiring: an unconditioned zone's
+surfaces share the zone sensible input, so the runtime internal-gain
+distribution still lands on the zone air input there and the production
+`last_u` layout is unchanged. The experimental `ScriptF` interior-LWR path
+is completed alongside: unconditioned material nodes receive their
+`inner_wiring` and inter-zone boundaries their `outer_wiring` `B_c` columns
+and `surfaces_by_zone` registration; and
+`BoundaryDiagnosticInfo::RCNode`, `interior_convection_injections`, and
+`schur_slabs` guard explicitly on `is_conditioned_interior` so the extended
+wiring never leaks unconditioned surfaces into conditioned diagnostics.

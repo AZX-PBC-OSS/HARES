@@ -367,7 +367,7 @@ def test_parity(
 # 1.9e-14, the Other aggregate), and the end uses below differ because OCHRE
 # deviates from the reference:
 #
-# - Water Heating: OCHRE 1.008 kWh against HARES 11.550 kWh (11.5x). OCHRE's
+# - Water Heating: OCHRE 1.008 kWh against HARES 11.367 kWh (11.3x). OCHRE's
 #   tank never receives its fixtures' hot-water draw: its schedule builder
 #   emits the fixtures column as "Water Fixtures (L/min)"
 #   (ochre/utils/schedule.py:47, convert_water_column at :350-368) while its
@@ -378,7 +378,7 @@ def test_parity(
 #   40.6 C delivery temperature is 8.1 kWh of delivered enthalpy, plus the
 #   tank's standby and the appliances' draws (whose daily volumes follow
 #   OpenStudio-HPXML's cycles rule, not OCHRE's older equations).
-# - HVAC Heating: HARES 23.516 kWh against OCHRE's 30.997 kWh (-24.1%).
+# - HVAC Heating: HARES 23.749 kWh against OCHRE's 30.997 kWh (-23.4%).
 #   HARES resolves the single-speed HSPF to its 47 F gross rated compressor
 #   COP through the OpenStudio-HPXML regression, while OCHRE 0.9.2 keeps the
 #   seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is
@@ -442,16 +442,24 @@ def test_parity(
 # ideal-mode backup element now fills the exact thermal residual): the 24 h
 # heating draw fell 33.4769 to 23.5162 kWh and the total 56.0176 to 46.0570
 # kWh (the OCHRE side and the water heating record are unchanged).
+# Re-captured 2026-12-16 for the inter-zone StarMesh exterior-face
+# longwave fix (a non-same-zone inter-zone boundary's exterior face now
+# radiates to the adjacent zone's star node instead of carrying the
+# convection-only film; DIVERGENCES D-051): the BEopt attic floor's
+# changed coupling to the attic moved the 24 h run slightly, so the
+# heating draw rose 23.5162 to 23.7491 kWh, the total 46.0570 to
+# 46.1065 kWh, and the water heating record fell 11.5501 to 11.3668 kWh
+# (the OCHRE side is the vendor's own, unmoved).
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
-PARITY_24H_HEATING_HARES_KWH = 23.5162
+PARITY_24H_HEATING_HARES_KWH = 23.7491
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
-PARITY_24H_WATER_HEATING_HARES_KWH = 11.5501
+PARITY_24H_WATER_HEATING_HARES_KWH = 11.3668
 PARITY_24H_TOTAL_OCHRE_KWH = 43.0500
-PARITY_24H_TOTAL_HARES_KWH = 46.0570
+PARITY_24H_TOTAL_HARES_KWH = 46.1065
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 23.516 kWh over 24 h (-24.1%): HARES "
+        "OCHRE 30.997 kWh against HARES 23.749 kWh over 24 h (-23.4%): HARES "
         "converts the single-speed HSPF to its 47 F gross rated compressor COP "
         "through the OpenStudio-HPXML regression while OCHRE 0.9.2 keeps the "
         "seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is "
@@ -461,7 +469,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "ISO 13370 ground model (DIVERGENCES D-043) widen the gap"
     ),
     "Water Heating Electric Power (kW)": (
-        "OCHRE 1.008 kWh against HARES 11.550 kWh over 24 h (11.5x): OCHRE's tank "
+        "OCHRE 1.008 kWh against HARES 11.367 kWh over 24 h (11.3x): OCHRE's tank "
         "never receives the fixtures draw (schedule.py:47 names the column Water "
         "Fixtures (L/min); Water.py:287 reads Water Heating (L/min)); HARES keeps "
         "the reference draw (DIVERGENCES D-017)"
@@ -473,7 +481,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 46.057 kWh over 24 h: the sum of the "
+        "OCHRE 43.050 kWh against HARES 46.106 kWh over 24 h: the sum of the "
         "three declared end-use divergences above"
     ),
 }

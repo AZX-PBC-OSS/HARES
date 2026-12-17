@@ -13,6 +13,39 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: inter-zone exterior-face longwave radiation and enclosed-zone
+  ScriptF wiring. A non-same-zone inter-zone boundary (a foundation
+  ceiling, an attic floor, a garage ceiling, or a garage wall facing
+  another enclosed zone) now radiates from its exterior face to the
+  adjacent zone's star node instead of carrying a convection-only exterior
+  film with no longwave term. The crawlspace floor's reduced A-matrix
+  resistance drops from `1.888` to `0.997 m^2*K/W`, the garage walls lose
+  their excess insulation, and the roof-to-attic-floor longwave path
+  (including a radiant barrier's effect) is restored; the exterior
+  emissivity follows the resolved face (`0.90` opaque, `0.84`
+  fenestration, `0.05` radiant-barrier attic). The outer surface node and
+  the adjacent star node are capacitance-free floating nodes, so no RC
+  state variable is added. The experimental `ScriptF` interior-LWR path is
+  completed alongside: the enclosed-zone predicate now includes `Garage`,
+  so its material nodes and inter-zone exterior faces are wired and its
+  radiant and solar gain distributes area-weighted to its surfaces there,
+  and the conditioned-interior diagnostics guard explicitly. Production
+  `StarMesh` keeps its conditioned-only surface wiring, so an unconditioned
+  zone's internal gain still lands on the zone air input (its surfaces
+  share the zone sensible input), exactly as for the attic and the
+  foundation. Nine of the eleven default `frame_golden` manifests re-capture:
+  `consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`, and
+  `weather_wrap_900s`. The DST `full_year_900s_dst` also re-captures;
+  `fleet_same_offset_300s` and `resstock_2025_fleet` stay bitwise identical.
+  `CHECKPOINT_VERSION` moves from `33` to `34` (the production StarMesh change
+  adds no state variable,
+  while the experimental `ScriptF` snapshot shapes move), so a v33
+  checkpoint is refused. See [docs/python.md](docs/python.md) under
+  "Numeric changes", [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md),
+  and [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-051.
+
 - Fixed: `CoreOutput.latent_cooling_w` now reports a running dehumidifier's
   latent removal and a restored cooling `IdealHvac`'s sensible/latent split
   instead of `None`. A dehumidifier step publishes `-latent_removal_w`

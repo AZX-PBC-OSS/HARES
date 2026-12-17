@@ -27,7 +27,7 @@
   ├────────────────────────────────────────┼───────┼─────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────┤
   │ Garage zone                            │ Yes   │ Yes     │ Separate unconditioned zone                                                                              │
   ├────────────────────────────────────────┼───────┼─────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-  │ Adjacent space heat transfer           │ Yes   │ Partial │ HARES has generic inter-zone boundaries but no explicit "adjacent conditioned/unconditioned" distinction │
+  │ Adjacent space heat transfer           │ Yes   │ Yes     │ Inter-zone boundaries carry combined convection and longwave to the adjacent enclosed zone's star node   │
   └────────────────────────────────────────┴───────┴─────────┴──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
   Internal Gains
@@ -53,9 +53,9 @@
   ├──────────────────────────┼────────────┼───────┼──────────────────────────────────────────────────────────┤
   │ Water heater skin losses │ Yes        │ Yes   │ Stratified tank model with per-node UA                   │
   ├──────────────────────────┼────────────┼───────┼──────────────────────────────────────────────────────────┤
-  │ Generator waste heat     │ Stubbed    │ Yes   │ HARES exceeds — full CHP with fluid loop                 │
+  │ Generator waste heat     │ Stubbed    │ Yes   │ HARES exceeds: full CHP with fluid loop                 │
   ├──────────────────────────┼────────────┼───────┼──────────────────────────────────────────────────────────┤
-  │ Battery waste heat       │ Simplified │ Yes   │ HARES exceeds — OCV electrochemical + thermal mass model │
+  │ Battery waste heat       │ Simplified │ Yes   │ HARES exceeds: OCV electrochemical + thermal mass model │
   ├──────────────────────────┼────────────┼───────┼──────────────────────────────────────────────────────────┤
   │ EV charger losses        │ Yes        │ Yes   │ AC-DC conversion loss to zone                            │
   └──────────────────────────┴────────────┴───────┴──────────────────────────────────────────────────────────┘
@@ -71,7 +71,7 @@
   ├──────────────────────────┼─────────┼───────┼────────────────────────────────────────────────────────────────────────────┤
   │ Baseboard (electric)     │ Yes     │ Yes   │ Direct zone delivery, no duct losses                                       │
   ├──────────────────────────┼─────────┼───────┼────────────────────────────────────────────────────────────────────────────┤
-  │ Boiler (gas + electric)  │ Stubbed │ Yes   │ HARES exceeds — condensing efficiency curve                                │
+  │ Boiler (gas + electric)  │ Stubbed │ Yes   │ HARES exceeds: condensing efficiency curve                                │
   ├──────────────────────────┼─────────┼───────┼────────────────────────────────────────────────────────────────────────────┤
   │ Air conditioner          │ Yes     │ Yes   │ Biquadratic EER/SEER curves, SHR                                           │
   ├──────────────────────────┼─────────┼───────┼────────────────────────────────────────────────────────────────────────────┤
@@ -93,6 +93,6 @@
   Summary
 
   - 29 of 31 phenomena fully implemented in HARES
-  - 2 partial: cooking gains (bundled in event loads) and adjacent space distinction
+  - 2 partial: cooking gains and wet appliances (both bundled in event loads)
   - 0 missing entirely
   - HARES exceeds OCHRE in: generator CHP, boiler condensing, battery thermal modeling, heat pump defrost, interior LWR linearisation, and solar (Perez diffuse + IAM)

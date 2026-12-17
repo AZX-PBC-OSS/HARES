@@ -1074,9 +1074,10 @@ pub struct BoundaryInput {
     /// Interior-facing longwave emissivity [-] for this boundary surface.
     ///
     /// Used by the star-mesh interior LWR conductance to compute
-    /// `g = 4·ε·σ·A·T_ref³` per surface. For ALL interior surfaces
-    /// (including windows), ASHRAE 140-2017 §5.3.1.9 specifies
-    /// ε_ir = 0.9. Attic-zone surfaces with radiant barriers use 0.05.
+    /// `g = 4·ε·σ·A·T_ref³` per surface: the default 0.90 for opaque surfaces
+    /// (ASHRAE 140-2017 §5.3.1.9), 0.84 (`EMISSIVITY_WINDOW`) for fenestration
+    /// so the star edge and film decomposition reconstruct the rated window
+    /// film, and 0.05 for attic-zone surfaces with radiant barriers.
     ///
     /// Populated from the building's boundary emissivity data by
     /// `building_to_boundary_inputs` in `hares-core`.
@@ -2040,12 +2041,33 @@ pub fn assemble_building_rc_with_schur_targets(
                     let r_conv_abs = r_film_conv / a;
                     graph.add_resistance(interior_node, window_node, r_conv_abs.max(1e-6));
 
-                    // window_node ↔ outdoor via glass + exterior film.
-                    // fallback_r is glass-only R (Ro,w subtracted per E+ Step 1);
-                    // r_film_ext = Ro,w is the standard winter exterior film.
-                    // Together they reconstruct 1/U − Ri,w.
-                    let r_glass_ext_abs = (bd.fallback_r_m2_k_w + bd.r_film_exterior_m2_k_w) / a;
-                    graph.add_resistance(window_node, exterior_node, r_glass_ext_abs.max(1e-6));
+                    // window_node ↔ outdoor/adjacent zone via glass + exterior
+                    // film. An inter-zone window splits that film into a
+                    // convection-only edge plus a floating exterior glass node,
+                    // matching the opaque fallback path, so the adjacent-facing
+                    // glass also joins that zone's radiation star.
+                    if inter_zone {
+                        let o_node = graph.alloc_node_no_cap();
+                        let r_glass_abs = bd.fallback_r_m2_k_w / a;
+                        // Ro,w already combines exterior convection and
+                        // radiation at the glass emissivity, so the floating
+                        // exterior node carries only the convection share; the
+                        // adjacent zone's star edge below supplies the radiative
+                        // share. Together they reconstruct Ro,w instead of adding
+                        // h_rad on top of the combined film.
+                        let h_conv_ext = (1.0 / bd.r_film_exterior_m2_k_w - h_rad_glass).max(0.1);
+                        let r_film_ext_abs = (1.0 / h_conv_ext) / a;
+                        graph.add_resistance(window_node, o_node, r_glass_abs.max(1e-6));
+                        graph.add_resistance(o_node, exterior_node, r_film_ext_abs.max(1e-6));
+                        floating_exterior_surface_nodes.push((bd_idx, o_node));
+                    } else {
+                        // fallback_r is glass-only R (Ro,w subtracted per E+ Step 1);
+                        // r_film_ext = Ro,w is the standard winter exterior film.
+                        // Together they reconstruct 1/U − Ri,w.
+                        let r_glass_ext_abs =
+                            (bd.fallback_r_m2_k_w + bd.r_film_exterior_m2_k_w) / a;
+                        graph.add_resistance(window_node, exterior_node, r_glass_ext_abs.max(1e-6));
+                    }
 
                     // Store for star-mesh section (window_node <-> star_node edge).
                     floating_surface_nodes.push((bd_idx, window_node));
@@ -5866,6 +5888,54 @@ mod tests {
                 area_m2 / r_conv_only
             );
         }
+    }
+
+    /// Inter-zone fenestration connects its exterior glass to the adjacent
+    /// zone's radiation star without counting the U-factor's combined exterior
+    /// film as convection-only and adding its radiative share a second time.
+    #[test]
+    fn inter_zone_fenestration_exterior_face_conducts_through_combined_convection_and_lwr() {
+        let caps = inter_zone_zone_capacitances();
+        let area_m2 = 20.0;
+        let emissivity = crate::longwave_radiation::EMISSIVITY_WINDOW;
+        let h_rad = hares_physics::constants::linearised_h_rad(emissivity, 293.15);
+        let (r_glass, r_film_interior, r_film_exterior) =
+            hares_physics::solar::window_u_factor_decomposition(2.0).unwrap();
+        assert!(1.0 / r_film_interior > h_rad);
+        assert!(1.0 / r_film_exterior > h_rad);
+        // With one conditioned-side surface its star reduces away, leaving the
+        // decomposed convective film on that side of the series. On the exterior
+        // side, Ro,w already combines convection and radiation: splitting out
+        // only its convective share and adding the star edge must reconstruct
+        // Ro,w, not a lower resistance with h_rad added twice.
+        let r_film_convection = 1.0 / (1.0 / r_film_interior - h_rad);
+        let g_expected = area_m2 / (r_film_convection + r_glass + r_film_exterior);
+        let r_ext_double_counted = 1.0 / (1.0 / r_film_exterior + h_rad);
+        let g_double_counted = area_m2 / (r_film_convection + r_glass + r_ext_double_counted);
+        assert!(g_double_counted > g_expected);
+
+        let mut boundary = make_boundary(area_m2, 0, ExteriorTarget::Zone(1), Vec::new(), r_glass);
+        boundary.r_film_interior_m2_k_w = r_film_interior;
+        boundary.r_film_exterior_m2_k_w = r_film_exterior;
+        boundary.interior_emissivity = emissivity;
+        boundary.exterior_emissivity = emissivity;
+        let (rc, _) = assemble_building_rc(
+            &[boundary, inter_zone_guard_surface()],
+            2,
+            &caps,
+            InteriorLwrMethod::StarMesh,
+        )
+        .unwrap();
+        let g =
+            dc_conductance_between_nodes_w_per_k(&rc, rc.zone_state_rows[0], rc.zone_state_rows[1]);
+        // The finite guard surface approximates the ideal series to a few
+        // parts per million; this stays well below the double-counting signal.
+        assert!(
+            (g / g_expected - 1.0).abs() <= 1e-4,
+            "inter-zone fenestration conductance {g} W/K must preserve the rated \
+             combined exterior film in the series {g_expected} W/K, not double-count \
+             its radiative share as {g_double_counted} W/K"
+        );
     }
 
     /// An inter-zone StarMesh boundary reports only its capacitance-bearing RC

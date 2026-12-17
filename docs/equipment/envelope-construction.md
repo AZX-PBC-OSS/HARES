@@ -392,11 +392,12 @@ The raw B_c from RC assembly is augmented with additional input columns for the 
 ```
 Column layout:
 [0..n_ext)                            → External driving (outdoor temp, ground temp)
-[n_ext..n_ext+n_ext_surface_inputs)   → Per-exterior-surface solar/LWR injection (gain = 1/C_outer_node)
-[n_ext+n_ext_surface_inputs..n_total) → Zone sensible heat inputs (gain = 1/C_zone)
+[n_ext..n_ext+n_ext_surface_inputs)   → Outdoor and ScriptF inter-zone outer-face injections (gain = 1/C_outer_node)
+[n_ext+n_ext_surface_inputs..+n_int_surface_inputs) → Interior-face injections (gain = 1/C_inner_node)
+[zone_input_offset..+n_zones)         → Zone sensible heat inputs (gain = 1/C_zone)
 ```
 
-Note: `n_ext_surface_inputs` is the count of exterior-facing boundaries that have RC layer nodes (an outer material node to inject into). Boundaries that fell through to the pure-resistor fallback (no material layers, no precomputed RC) do NOT get a dedicated injection column; their solar gains are routed through the zone sensible heat column instead.
+Note: `n_ext_surface_inputs` counts outdoor boundaries and, in ScriptF mode, non-same-zone inter-zone boundaries with RC layer nodes. `n_int_surface_inputs` counts conditioned-interior boundaries in StarMesh mode and every enclosed-zone interior boundary in ScriptF mode. Boundaries that fell through to the pure-resistor fallback (no material layers, no precomputed RC) do NOT get a dedicated injection column; their solar gains are routed through the zone sensible heat column instead.
 
 ### Output Mapping (C Matrix)
 

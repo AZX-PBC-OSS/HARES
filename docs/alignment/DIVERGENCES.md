@@ -2715,3 +2715,88 @@ the references' differing scopes.
   `conditioned_attic_roof_does_not_inflate_infiltration_attic_height`,
   `conditioned_surface_labels_preserve_compartmentalization`,
   `parse_hpwh_wall_heat_fraction_is_explicit_per_location`).
+
+## D-051: An inter-zone boundary's exterior face carries the combined convection-plus-longwave film
+
+- **Quantity:** the exterior-side film of a non-same-zone inter-zone
+  boundary (a foundation ceiling, an attic floor, a garage ceiling, or a
+  garage wall facing another enclosed zone), and which zones the enclosed
+  ScriptF wiring treats as a radiation enclosure.
+- **Reference behavior:** in its optional `internal_radiation_method="linear"`
+  mode, OCHRE connects every surface to its zone's `-rad` star node with
+  `radiation_res = 1 / (4 * e_factor * t_ref^3)` at `t_ref = 20 C` and
+  removes the star node by the star-mesh transform
+  (`vendors/OCHRE/ochre/Models/Envelope.py:522-523, 1056-1059`), and it
+  resolves the exterior emissivity to `0.05` for an attic radiant barrier
+  and `0.90` otherwise (`Envelope.py:220-228`). OCHRE's default mode (and
+  the mode used to generate the parity corpus) is
+  `internal_radiation_method="full"` (full `T^4` interior radiation).
+  EnergyPlus forms the surface-to-star longwave exchange in
+  `InitInteriorRadExchange`.
+- **HARES behavior (since this change):** the StarMesh loop connected only
+  the boundaries whose interior side sits in the zone, so a non-same-zone
+  inter-zone boundary's exterior face kept the convection-only film
+  `1 / h_conv` with no longwave term. The crawlspace floor's reduced
+  A-matrix resistance read `1.888 m^2*K/W` where the combined film reads
+  `0.997 m^2*K/W`; the garage walls were over-insulating and the
+  roof-to-attic-floor path was severed. The exterior face now connects its
+  `outer_surface_node` to the adjacent zone's `star_node` with
+  `G_rad = linearised_h_rad(e, T_REF_K) * A` at the resolved emissivity
+  (`0.90` opaque, `0.84` fenestration, `0.05` radiant-barrier attic). Both
+  nodes are capacitance-free floating nodes reduced out by
+  `reduce_floating_nodes()`, so no RC state variable is added. The
+  enclosed-zone predicate now also includes `Garage`: in the experimental
+  `ScriptF` path its material nodes and inter-zone exterior faces are
+  wired and its radiant and solar gain distributes area-weighted to its
+  surfaces, while production `StarMesh` keeps its conditioned-only surface
+  wiring, so an unconditioned zone's internal gain still lands on the zone
+  air input (its surfaces share the zone sensible input) and the production
+  `last_u` layout is unchanged.
+- **Justification:** class (b). The missing exterior-side longwave edge was
+  a HARES defect; the deeper upstream reference is EnergyPlus's
+  `InitInteriorRadExchange` and OCHRE's per-surface star-node resistances,
+  and the same-zone interior face already carried the edge, so the omission
+  was an asymmetry rather than a modelling choice.
+- **Measured impact:** the inter-zone coupling re-captures nine of the
+  eleven default manifests and the DST `full_year_900s_dst`. The restored
+  coupling raises the effective conductance across every inter-zone
+  boundary, so a conditioned zone loses more heat to its unconditioned
+  neighbour in winter and gains more in summer:
+  `consumer_shape_900s` heating `1430.25` to `2214.81 kWh`
+  and cooling `4506.39` to `3377.94 kWh`; `full_year_hourly` heating
+  `7955.35` to `8010.31 kWh` and cooling `566.28` to `587.60 kWh`;
+  `full_year_900s_dst` heating `9984.69` to `10029.81 kWh` and cooling
+  `384.70` to `409.40 kWh`; `economizer_shoulder_season` heating `219.53`
+  to `220.76 kWh`; `month_boundary_billing_3600s` heating `648.93` to
+  `653.99 kWh`; `weather_wrap_900s` heating `282.72` to `283.39 kWh`;
+  `leap_year_february_900s` heating `191.97` to `192.84 kWh`;
+  `der_pv_battery_ev_900s` heating `7.94` to `7.82 kWh` and cooling `18.59`
+  to `19.64 kWh`; `der_pv_battery_900s` cooling `2.39` to `2.46 kWh`; and
+  `fleet_mixed_offset` home 2 heating `45.95` to `82.07 kWh`.
+  `fleet_same_offset_300s` and `resstock_2025_fleet` stay bitwise
+  identical. The OCHRE parity corpus stays at 63 passed and 6 declared
+  xfails, with the 24 h HARES records and the BEopt thermal-trace records
+  re-captured to their measured values and the Python comparison tolerances
+  unchanged. The Rust `cz4a_ashp_hpwh_active` unconditioned-attic metric
+  uses a fixture-specific `1.2 C` band for the measured linearization
+  residual rather than the default `0.5 C` band. The `cz4a_ashp_hpwh`
+  pinned diagnostics snapshot re-captures with the coupling (its zone
+  temperatures and `opaque_solar_lwr_w` shift).
+- **Pinning tests:** `crates/hares-envelope/src/boundary_rc.rs`
+  (`inter_zone_exterior_face_conducts_through_combined_convection_and_lwr`,
+  `inter_zone_fenestration_exterior_face_conducts_through_combined_convection_and_lwr`,
+  `inter_zone_star_mesh_reports_exact_rc_nodes_and_outer_half`,
+  `inter_zone_star_mesh_adds_no_rc_state_variables`,
+  `inter_zone_boundary_composes_with_slab_schur_maps`,
+  `inter_zone_radiant_barrier_emissivity_suppresses_the_adjacent_zone_star_edge`),
+  `crates/hares-core/src/dwelling/solver_builder.rs`
+  (`scriptf_wires_unconditioned_and_inter_zone_faces_without_column_collisions`,
+  `scriptf_registers_the_radiant_barrier_attic_face_with_the_barrier_emissivity`,
+  `garage_interior_surfaces_participate_in_lwr`,
+  `scriptf_garage_radiant_gain_reaches_material_surface_inputs`,
+  `non_enclosed_interior_zones_are_excluded_from_lwr`),
+  `crates/hares-core/tests/wiring_properties.rs` (the assembled ScriptF and
+  StarMesh multi-zone run), `tests/parity/mod.rs` (the 13
+  OCHRE fixtures), `tests/python/test_ochre_parity.py` and
+  `tests/python/test_thermal_trace.py` (the measured records), and
+  `frame_golden compare-all` (default and `-F dst`).

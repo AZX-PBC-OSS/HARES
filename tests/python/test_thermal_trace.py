@@ -351,8 +351,8 @@ def test_output_columns_present(
 # inclusive) hold each measured pair so the reasons cannot go stale.
 # ---------------------------------------------------------------------------
 
-TRACE_WORST_6H_C = 2.1805
-TRACE_MEAN_48H_C = 0.4107
+TRACE_WORST_6H_C = 2.1654
+TRACE_MEAN_48H_C = 0.4102
 TRACE_HEATING_OCHRE_KWH = 47.052
 # OVERNIGHT_WORST_C updated by the opaque-R precedence row (the
 # numeric-fixes ledger's opaque-R precedence entry, 2026-10-16): the declared
@@ -440,9 +440,18 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # 0.4124 C), the mean window solar ratio fell 0.9885 to 0.7393 and the
 # worst window solar step error rose 0.0918 to 0.3913 (the OCHRE side is
 # the vendor's own, unmoved).
-TRACE_HEATING_HARES_KWH = 22.5923
-OVERNIGHT_WORST_C = 1.0323
-OVERNIGHT_MEAN_C = 0.4124
+# Re-captured 2026-12-16 for the inter-zone StarMesh exterior-face
+# longwave fix (a non-same-zone inter-zone boundary's exterior face now
+# radiates to the adjacent zone's star node instead of carrying the
+# convection-only film; DIVERGENCES D-051): the attic floor's changed
+# coupling to the attic moved the overnight trace, so the worst overnight
+# divergence rose 1.0323 to 1.0704 C (the overnight mean 0.4124 to
+# 0.4112 C), the worst-6 h divergence fell 2.1805 to 2.1654 C, the 48 h
+# mean 0.4107 to 0.4102 C, and the 48 h heating draw rose 22.5923 to
+# 22.7786 kWh (the OCHRE side is the vendor's own, unmoved at 47.052 kWh).
+TRACE_HEATING_HARES_KWH = 22.7786
+OVERNIGHT_WORST_C = 1.0704
+OVERNIGHT_MEAN_C = 0.4112
 SOLAR_MEAN_RATIO = 0.7393
 SOLAR_WORST_REL_ERR = 0.3913
 
