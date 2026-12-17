@@ -844,22 +844,16 @@ impl IdealHvac {
         // Ideal HVAC tracks a single active target temperature; always populate
         // setpoint_c from current_target_c (HAS_SETPOINT requires Some per contract).
         let active_setpoint_c = self.current_target_c;
+        let (thermal_output_w, sensible_cooling_w, latent_cooling_w) =
+            Self::cooling_flows_for_delivered(capacity_w, self.shr);
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(fan_w)),
                 reactive_power_var: Some(reactive_power_var),
                 fuel_w: None,
-                thermal_output_w: Some(capacity_w),
-                sensible_cooling_w: if capacity_w < 0.0 {
-                    Some(capacity_w * self.shr)
-                } else {
-                    None
-                },
-                latent_cooling_w: if capacity_w < 0.0 && self.shr < 1.0 {
-                    Some(capacity_w * (1.0 - self.shr))
-                } else {
-                    None
-                },
+                thermal_output_w,
+                sensible_cooling_w,
+                latent_cooling_w,
             },
             state: CoreState {
                 operating_mode: Some(operating_mode),
@@ -881,6 +875,18 @@ impl IdealHvac {
         }
 
         Ok(())
+    }
+    /// Derives `(thermal_output_w, sensible_cooling_w, latent_cooling_w)` from
+    /// a delivered thermal output (`delivered_w`, negative = cooling) and the
+    /// already-clamped sensible heat ratio (`shr` in `[0.0, 1.0]`).
+    fn cooling_flows_for_delivered(
+        delivered_w: f64,
+        shr: f64,
+    ) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let thermal_w = if delivered_w == 0.0 { 0.0 } else { delivered_w };
+        let sensible_cooling_w = (thermal_w < 0.0).then_some(thermal_w * shr);
+        let latent_cooling_w = (thermal_w < 0.0 && shr < 1.0).then_some(thermal_w * (1.0 - shr));
+        (Some(thermal_w), sensible_cooling_w, latent_cooling_w)
     }
 }
 
@@ -1416,43 +1422,54 @@ impl Equipment for IdealHvac {
         let _ = self.control_error.take();
         self.thermostat_fsm
             .restore_hysteresis(decoded.thermostat_hysteresis_c)?;
-        // Rebuild the restore-instant output from the persisted values —
-        // mirroring the step's own literal. `ideal_capacity_w` (the
-        // persisted thermal output) and `current_target_c` (the
-        // HAS_SETPOINT-required setpoint) are both checkpointed; the
-        // electric fan power is not, so its contribution publishes as 0.
-        // The operating mode is derived from the persisted thermal sign
-        // exactly as the step derives it (capacity > 0 → heating, < 0 →
-        // cooling, 0 → Off). The pair is guard-consistent by
-        // construction: nonzero thermal → an active mode; zero thermal →
-        // `Off`. `CoreOutput::default()` (all fields `None`) violates the
-        // presence rules for every declared capability
-        // (ELECTRIC/HAS_MODE/THERMAL/HAS_SETPOINT/REACTIVE) — the restore
-        // contract is that a checkpoint restores a state
-        // `validate_core_contract` accepts.
-        let restored_mode = match (decoded.mode, decoded.ideal_capacity_w) {
-            // The step's own mapping (mode × capacity sign, with the
-            // un-checkpointed fan power at 0): an active thermostat mode
-            // with zero delivered capacity resolves to `Standby` (on but
-            // nothing flowing) — not `Off` — so `update_control` (which
-            // reports the FSM mode) and the published output agree on the
-            // restore-instant state.
-            (ThermostatMode::Heating, c) if c > 0.0 => OperatingMode::Heating,
-            (ThermostatMode::Cooling, c) if c < 0.0 => OperatingMode::Cooling,
-            (ThermostatMode::Deadband, c) if c > 0.0 => OperatingMode::Heating,
-            (ThermostatMode::Deadband, c) if c < 0.0 => OperatingMode::Cooling,
-            (ThermostatMode::Deadband, _) => OperatingMode::Off,
-            (_, 0.0) => OperatingMode::Standby,
-            (_, _) => OperatingMode::Standby,
+        // Rebuild the restore-instant output from the persisted values,
+        // mirroring `step_inner()`. `ideal_capacity_w` is scaled by the
+        // persisted runtime `ctrl_load_fraction` (and gated by static
+        // `space_fraction <= 0.0`) so `thermal_output_w`, `sensible_cooling_w`,
+        // `latent_cooling_w`, and `operating_mode` match the delivered
+        // capacity of the step that produced this checkpoint. Electric fan
+        // power is not checkpointed and publishes as 0. The restored output
+        // satisfies `validate_core_contract`.
+        let mut delivered_w = if self.space_fraction <= 0.0 || self.ctrl_load_fraction <= 0.0 {
+            0.0
+        } else {
+            let scaled = decoded.ideal_capacity_w * self.ctrl_load_fraction;
+            if scaled == 0.0 { 0.0 } else { scaled }
         };
+        if self.use_ideal_cached
+            && delivered_w.abs() > 0.0
+            && delivered_w.abs() < self.capacity_min_w
+        {
+            delivered_w = delivered_w.signum() * self.capacity_min_w;
+        }
+        let declared_standby = self.space_fraction <= 0.0 && self.ctrl_load_fraction > 0.0;
+        let restored_mode = if declared_standby {
+            OperatingMode::Standby
+        } else {
+            match (decoded.mode, delivered_w) {
+                // Mirror the step's mode mapping with the un-checkpointed fan
+                // power at 0: an active thermostat mode with zero delivered
+                // capacity resolves to `Standby` rather than `Off`, so
+                // `update_control` and the published output agree on the
+                // restore-instant state.
+                (ThermostatMode::Heating, c) if c > 0.0 => OperatingMode::Heating,
+                (ThermostatMode::Cooling, c) if c < 0.0 => OperatingMode::Cooling,
+                (ThermostatMode::Deadband, c) if c > 0.0 => OperatingMode::Heating,
+                (ThermostatMode::Deadband, c) if c < 0.0 => OperatingMode::Cooling,
+                (ThermostatMode::Deadband, _) => OperatingMode::Off,
+                (_, _) => OperatingMode::Standby,
+            }
+        };
+        let (thermal_output_w, sensible_cooling_w, latent_cooling_w) =
+            Self::cooling_flows_for_delivered(delivered_w, self.shr);
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(0.0)),
                 reactive_power_var: Some(0.0),
                 fuel_w: None,
-                thermal_output_w: Some(decoded.ideal_capacity_w),
-                sensible_cooling_w: None,
-                latent_cooling_w: None,
+                thermal_output_w,
+                sensible_cooling_w,
+                latent_cooling_w,
             },
             state: CoreState {
                 operating_mode: Some(restored_mode),
@@ -2191,6 +2208,152 @@ mod tests {
             &mut Vec::new(),
         )
         .expect("an ideal HVAC checkpoint must restore a contract-valid output");
+        // The restored 4200 W is heating, so neither cooling flow is set.
+        assert_eq!(restored.core_output().flows.sensible_cooling_w, None);
+        assert_eq!(restored.core_output().flows.latent_cooling_w, None);
+    }
+
+    fn assert_opt_f64_bits_eq(actual: Option<f64>, expected: Option<f64>, label: &str) {
+        assert_eq!(
+            actual.map(f64::to_bits),
+            expected.map(f64::to_bits),
+            "{label}: restored={actual:?}, expected={expected:?}"
+        );
+    }
+
+    /// Restores a checkpoint with `capacity_w`, `shr`, and optional runtime
+    /// `load_fraction`, asserting bit-for-bit agreement with the source step
+    /// across thermal, sensible, latent flows, and operating mode, and
+    /// returning `(thermal_output_w, sensible_cooling_w, latent_cooling_w)`.
+    fn restored_flows_after(
+        capacity_w: f64,
+        shr: f64,
+        load_fraction: Option<f64>,
+    ) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let cfg = typed_config(crate::IdealHvacConfig {
+            zone_id: Some(1),
+            heating_capacity_w: Some(10_000.0),
+            cooling_capacity_w: Some(10_000.0),
+            setpoint: crate::hvac::heating_config::HvacSetpointConfig {
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: Some(24.0),
+                ..Default::default()
+            },
+            shr: Some(shr),
+            ideal_capacity_mode: Some(crate::hvac::heating_config::IdealCapacityModeConfig::On),
+            ..Default::default()
+        });
+        // A heating capacity is saved from a heating call, a cooling or
+        // zero capacity from a cooling call: the restored mode must match
+        // the capacity sign for the core contract to accept the pair.
+        let zone_temp_c = if capacity_w > 0.0 { 18.0 } else { 28.0 };
+        let environment = env(zone_temp_c, 300, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.update_control(&environment);
+        if let Some(fraction) = load_fraction {
+            eq.apply_control_unchecked(&ControlSignal::LoadFraction { fraction })
+                .unwrap();
+        }
+        eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
+            capacity_w,
+            degraded: false,
+        })
+        .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        let expected_thermal = eq.core_output().flows.thermal_output_w;
+        let expected_sensible = eq.core_output().flows.sensible_cooling_w;
+        let expected_latent = eq.core_output().flows.latent_cooling_w;
+        let expected_mode = eq.core_output().state.operating_mode;
+        let state = eq.save_state().unwrap();
+
+        let mut restored = IdealHvac::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        restored.load_state(&state).unwrap();
+        hares_types::validate_core_contract(
+            restored.descriptor(),
+            restored.core_output(),
+            &mut Vec::new(),
+        )
+        .expect("a restored checkpoint must satisfy the core contract");
+        let restored_thermal = restored.core_output().flows.thermal_output_w;
+        let restored_sensible = restored.core_output().flows.sensible_cooling_w;
+        let restored_latent = restored.core_output().flows.latent_cooling_w;
+        assert_opt_f64_bits_eq(
+            restored_thermal,
+            expected_thermal,
+            "restore must preserve the delivered thermal_output_w bit-for-bit",
+        );
+        assert_opt_f64_bits_eq(
+            restored_sensible,
+            expected_sensible,
+            "restore must preserve sensible_cooling_w bit-for-bit",
+        );
+        assert_opt_f64_bits_eq(
+            restored_latent,
+            expected_latent,
+            "restore must preserve latent_cooling_w bit-for-bit",
+        );
+        assert_eq!(
+            restored.core_output().state.operating_mode,
+            expected_mode,
+            "restore must preserve the operating mode published by the source step"
+        );
+        (restored_thermal, restored_sensible, restored_latent)
+    }
+
+    /// A restored checkpoint republishes the same sensible/latent split the
+    /// step would have: the persisted `ideal_capacity_w` and the clamped
+    /// `shr` reproduce `step_inner()`'s cooling flows, while heating and
+    /// zero-capacity (sequential hold-off) restores publish neither.
+    #[test]
+    fn restored_checkpoint_flows_match_the_restored_capacity_and_shr() {
+        assert_eq!(
+            restored_flows_after(-5_000.0, 0.75, None),
+            (Some(-5_000.0), Some(-3_750.0), Some(-1_250.0))
+        );
+        assert_eq!(
+            restored_flows_after(-5_000.0, 1.0, None),
+            (Some(-5_000.0), Some(-5_000.0), None)
+        );
+        assert_eq!(
+            restored_flows_after(4_000.0, 0.75, None),
+            (Some(4_000.0), None, None)
+        );
+        assert_eq!(
+            restored_flows_after(0.0, 0.75, None),
+            (Some(0.0), None, None)
+        );
+    }
+
+    /// A restored checkpoint scales armed `ideal_capacity_w` by the persisted
+    /// runtime `ctrl_load_fraction` before deriving thermal, sensible, and
+    /// latent flows so DR curtailment and occupant load limiting match the
+    /// source step bit-for-bit.
+    #[test]
+    fn restored_checkpoint_flows_scale_with_runtime_load_fraction() {
+        assert_eq!(
+            restored_flows_after(-5_000.0, 0.75, Some(0.5)),
+            (Some(-2_500.0), Some(-1_875.0), Some(-625.0))
+        );
+        assert_eq!(
+            restored_flows_after(-5_000.0, 1.0, Some(0.5)),
+            (Some(-2_500.0), Some(-2_500.0), None)
+        );
+        assert_eq!(
+            restored_flows_after(4_000.0, 0.75, Some(0.5)),
+            (Some(2_000.0), None, None)
+        );
+        assert_eq!(
+            restored_flows_after(-5_000.0, 0.75, Some(0.0)),
+            (Some(0.0), None, None)
+        );
     }
 
     #[test]

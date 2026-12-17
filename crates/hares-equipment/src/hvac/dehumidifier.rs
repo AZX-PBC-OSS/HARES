@@ -1104,6 +1104,16 @@ impl Equipment for Dehumidifier {
             tk::INLET_AIR_TEMP_C,
             zone.temperature_c,
         );
+        // Publish the latent removal on the core output under the documented
+        // sign convention (negative = moisture condensed from zone air),
+        // matching the thermal port's `latent_gain_w`. The canonical positive
+        // zero avoids an IEEE-754 `-0.0` on a zero-removal step and keeps the
+        // value non-positive for `validate_core_contract`.
+        let latent_cooling_w = if snapshot.latent_removal_w > 0.0 {
+            -snapshot.latent_removal_w
+        } else {
+            0.0
+        };
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(electric_w)),
@@ -1111,7 +1121,7 @@ impl Equipment for Dehumidifier {
                 fuel_w: None,
                 thermal_output_w: None,
                 sensible_cooling_w: None,
-                latent_cooling_w: None,
+                latent_cooling_w: Some(latent_cooling_w),
             },
             state: CoreState {
                 operating_mode: Some(published_mode),
@@ -1224,7 +1234,10 @@ impl Equipment for Dehumidifier {
                 fuel_w: None,
                 thermal_output_w: None,
                 sensible_cooling_w: None,
-                latent_cooling_w: None,
+                // The zero-flow restore instant reports the dehumidifier's
+                // declared latent flow at canonical zero, matching its
+                // zeroed electric and reactive flows.
+                latent_cooling_w: Some(0.0),
             },
             state: CoreState {
                 operating_mode: Some(self.operating_mode),
@@ -1551,6 +1564,19 @@ mod tests {
         }
     }
 
+    fn assert_canonical_zero_latent(eq: &Dehumidifier) {
+        let latent = eq
+            .core_output()
+            .flows
+            .latent_cooling_w
+            .expect("dehumidifier publishes its declared latent flow");
+        assert_eq!(latent, 0.0);
+        assert!(
+            !latent.is_sign_negative(),
+            "zero latent removal must publish canonical positive zero"
+        );
+    }
+
     #[test]
     fn off_outputs_are_zero() {
         let cfg = config();
@@ -1568,6 +1594,7 @@ mod tests {
         assert_eq!(slots.electrical.load_power_w, 0.0);
         assert_eq!(slots.thermal[0].sensible_gain_w, 0.0);
         assert_eq!(slots.thermal[0].latent_gain_w, 0.0);
+        assert_canonical_zero_latent(&eq);
     }
 
     /// Grid outage (de-energized bus): compressor/fan have no supply -
@@ -1592,6 +1619,7 @@ mod tests {
         assert_eq!(slots.electrical.load_power_w, 0.0);
         assert_eq!(slots.thermal[0].sensible_gain_w, 0.0);
         assert_eq!(slots.thermal[0].latent_gain_w, 0.0);
+        assert_canonical_zero_latent(&eq);
 
         // Islanded: bus energized by a backup source → runs again.
         let mut env_islanded = env(0.60);
@@ -1781,6 +1809,21 @@ mod tests {
             partial.1.electrical.load_power_w,
             full.1.electrical.load_power_w * 0.5,
         );
+        let full_latent = full
+            .0
+            .core_output()
+            .flows
+            .latent_cooling_w
+            .expect("the full-availability step publishes its latent cooling");
+        let partial_latent = partial
+            .0
+            .core_output()
+            .flows
+            .latent_cooling_w
+            .expect("the partial-availability step publishes its latent cooling");
+        assert!(full_latent < 0.0);
+        approx_eq(partial_latent, full_latent * 0.5);
+        approx_eq(partial_latent, partial.1.thermal[0].latent_gain_w);
     }
 
     #[test]
@@ -1802,6 +1845,21 @@ mod tests {
         approx_eq(slots.electrical.load_power_w, electric_power_w);
         approx_eq(slots.thermal[0].sensible_gain_w, sensible_gain_w);
         approx_eq(slots.thermal[0].latent_gain_w, -latent_removal_w);
+
+        let latent_cooling_w = eq
+            .core_output()
+            .flows
+            .latent_cooling_w
+            .expect("an active step publishes its latent cooling");
+        assert!(latent_cooling_w < 0.0);
+        approx_eq(latent_cooling_w, -latent_removal_w);
+        approx_eq(latent_cooling_w, slots.thermal[0].latent_gain_w);
+        // A dehumidifier adds net sensible heat, so it declares no thermal
+        // capability: the cooling flows stay latent-only.
+        assert_eq!(eq.core_output().flows.thermal_output_w, None);
+        assert_eq!(eq.core_output().flows.sensible_cooling_w, None);
+        hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new())
+            .expect("an active dehumidifier step must satisfy the core contract");
     }
 
     /// Checkpoint restore publishes zero committed power and an idle mode that
@@ -1829,6 +1887,7 @@ mod tests {
             &mut Vec::new(),
         )
         .expect("a dehumidifier checkpoint must restore a contract-valid output");
+        assert_canonical_zero_latent(&restored);
 
         // The restore instant publishes no draw, so it carries no assembled
         // base: a used instance's pre-restore base must not survive into
@@ -1890,6 +1949,20 @@ mod tests {
             restored.telemetry().get(tk::SENSIBLE_GAIN_W).unwrap(),
             eq.telemetry().get(tk::SENSIBLE_GAIN_W).unwrap(),
         );
+
+        let restored_latent = restored
+            .core_output()
+            .flows
+            .latent_cooling_w
+            .expect("the post-restore active step publishes its latent cooling");
+        let direct_latent = eq
+            .core_output()
+            .flows
+            .latent_cooling_w
+            .expect("the direct active step publishes its latent cooling");
+        assert!(direct_latent < 0.0);
+        approx_eq(restored_latent, direct_latent);
+        approx_eq(restored_latent, slots_b.thermal[0].latent_gain_w);
     }
 
     #[test]
@@ -3485,6 +3558,7 @@ mod tests {
         let mut slots = ports();
         eq.step(&cold, Duration::from_secs(60), &mut slots).unwrap();
         assert_eq!(eq.telemetry().get(tk::WATER_REMOVAL_L_DAY), Some(0.0));
+        assert_canonical_zero_latent(&eq);
         assert!(eq.is_on);
 
         assert_eq!(eq.update_control(&warm), OperatingMode::Cooling);
@@ -3660,6 +3734,7 @@ mod tests {
         assert_eq!(eq.telemetry().get(tk::PART_LOAD_RATIO), Some(0.0));
         assert_eq!(eq.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
         assert_eq!(eq.telemetry().get(tk::PARASITIC_ELECTRIC_W), Some(0.0));
+        assert_canonical_zero_latent(&eq);
         hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new())
             .expect("zeroed outage step must satisfy the core contract");
     }
@@ -3686,6 +3761,10 @@ mod tests {
         assert!(
             eq.core_output().flows.electric_w.is_none(),
             "a failed step must not commit a core output"
+        );
+        assert!(
+            eq.core_output().flows.latent_cooling_w.is_none(),
+            "a failed step must not commit a latent cooling flow"
         );
         assert_eq!(eq.nominal_electric_draw_w(), None);
         assert_eq!(

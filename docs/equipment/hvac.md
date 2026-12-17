@@ -492,6 +492,7 @@ Minimum cycle time prevents rapid cycling via `last_mode_switch_at` timestamp.
 - Latent removal: `Q_lat = water_removal_kg_s * latent_heat_vaporization`
 - Sensible: dehumidifier heats zone (motor/fan dissipation + latent recovery)
 - Net: dehumidification + heat input (cooling system may be needed to offset)
+- Core output: `CoreOutput.flows.latent_cooling_w` publishes `-latent_removal_w` (canonical `0.0` while inactive and immediately after checkpoint restore before the next step runs); `thermal_output_w` and `sensible_cooling_w` stay `None` because the unit adds net sensible heat and declares no thermal capability.
 
 **Telemetry**: `water_removal_l_day`, `electric_power_w`, `latent_removal_w`, `reactive_power_kvar`
 

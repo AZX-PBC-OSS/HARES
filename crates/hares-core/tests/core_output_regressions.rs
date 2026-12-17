@@ -1,3 +1,4 @@
+use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use std::path::PathBuf;
@@ -8,7 +9,8 @@ use hares_core::{Actor, Dwelling, DwellingConfig, StepResult};
 use hares_input::SimulationConfig;
 use hares_types::{
     BmsMode, ControlSignal, CoreOutput, CoreState, ElectricalSummary, EndUse, EquipmentId,
-    GridExportRule, Soc, telemetry_keys::FUEL_INPUT_W,
+    GridExportRule, Soc, telemetry_keys::FUEL_INPUT_W, telemetry_keys::LATENT_REMOVAL_W,
+    validate_core_contract,
 };
 
 fn approx_eq(left: f64, right: f64, context: &str) {
@@ -353,4 +355,199 @@ fn actors_observe_previous_equipment_core_snapshot() {
         out.is_empty(),
         "actor must react to the updated equipment_core snapshot rather than a stale one"
     );
+}
+
+/// A dehumidifier's latent removal reaches the real `Dwelling` assembled
+/// from its HPXML sample as a strictly negative `CoreOutput.flows.
+/// latent_cooling_w` matching the delivered latent removal, and the
+/// checkpoint round trip republishes the restore-instant zero before the
+/// next active step restores consistent telemetry.
+#[test]
+fn dehumidifier_latent_cooling_flows_through_dwelling_and_checkpoint() {
+    let config = dehumidifier_dwelling_config();
+    let mut dwelling =
+        Dwelling::from_config(config.clone()).expect("the dehumidifier dwelling builds");
+
+    // Force the humidistat well below the ambient so the unit is
+    // unambiguously active regardless of the weather file's indoor humidity.
+    let name = dehumidifier_name(&dwelling);
+    dwelling
+        .apply_control_validated(
+            &name,
+            ControlSignal::HumiditySetpoint {
+                target_rh: 0.1,
+                min_rh: Some(0.05),
+                max_rh: Some(0.15),
+            },
+            None,
+        )
+        .expect("the dehumidifier accepts a humidity setpoint");
+
+    dwelling.step().expect("the dwelling steps");
+
+    let dehum_id = dehumidifier(&dwelling).descriptor().id;
+    let latent_removal_w = dehumidifier(&dwelling)
+        .telemetry()
+        .get(LATENT_REMOVAL_W)
+        .expect("the active dehumidifier reports its latent removal");
+    assert!(
+        latent_removal_w > 0.0,
+        "the dehumidifier must actively remove latent heat, got {latent_removal_w}"
+    );
+    let latent_cooling_w = dehumidifier(&dwelling)
+        .core_output()
+        .flows
+        .latent_cooling_w
+        .expect("the active dehumidifier publishes its latent cooling");
+    assert!(
+        latent_cooling_w < 0.0,
+        "an active dehumidifier's latent cooling must be negative, got {latent_cooling_w}"
+    );
+    approx_eq(
+        latent_cooling_w,
+        -latent_removal_w,
+        "latent cooling matches the delivered latent removal",
+    );
+    let env_latent_cooling_w = dwelling
+        .latest_env()
+        .equipment_core
+        .get(&dehum_id)
+        .expect("the actor-facing environment snapshot includes the dehumidifier")
+        .flows
+        .latent_cooling_w
+        .expect("the environment snapshot preserves the dehumidifier's latent cooling");
+    assert_eq!(
+        env_latent_cooling_w.to_bits(),
+        latent_cooling_w.to_bits(),
+        "dwelling.latest_env().equipment_core must carry the active latent cooling"
+    );
+
+    // The checkpoint validates and preserves the actor-facing snapshot, and
+    // restoring it republishes the restore-instant zero latent flow on the
+    // equipment before the next active step.
+    let checkpoint = dwelling.save_checkpoint().expect("the checkpoint saves");
+    checkpoint
+        .validate_for_json()
+        .expect("a live dehumidifier checkpoint is JSON-valid");
+    let checkpoint_latent_cooling_w = checkpoint
+        .env_equipment_core
+        .get(&dehum_id)
+        .expect("the checkpoint snapshot includes the dehumidifier")
+        .flows
+        .latent_cooling_w
+        .expect("the checkpoint preserves the dehumidifier's latent cooling");
+    assert_eq!(
+        checkpoint_latent_cooling_w.to_bits(),
+        latent_cooling_w.to_bits(),
+        "checkpoint.env_equipment_core must preserve the active latent cooling"
+    );
+
+    let mut restored = Dwelling::from_config(config).expect("the restore dwelling builds");
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("the checkpoint restores");
+    let restored_dehumidifier = dehumidifier(&restored);
+    assert_eq!(
+        restored_dehumidifier.core_output().flows.latent_cooling_w,
+        Some(0.0),
+        "the restore instant publishes the zero latent flow"
+    );
+    validate_core_contract(
+        restored_dehumidifier.descriptor(),
+        restored_dehumidifier.core_output(),
+        &mut Vec::new(),
+    )
+    .expect("the restore instant must satisfy the core contract");
+
+    restored.step().expect("the restored dwelling steps");
+    let restored_removal_w = dehumidifier(&restored)
+        .telemetry()
+        .get(LATENT_REMOVAL_W)
+        .expect("the restored dehumidifier reports its latent removal");
+    let restored_cooling_w = dehumidifier(&restored)
+        .core_output()
+        .flows
+        .latent_cooling_w
+        .expect("the post-restore active step publishes its latent cooling");
+    assert!(restored_cooling_w < 0.0);
+    approx_eq(
+        restored_cooling_w,
+        -restored_removal_w,
+        "post-restore latent cooling matches the delivered latent removal",
+    );
+    let post_restore_env_latent = restored
+        .latest_env()
+        .equipment_core
+        .get(&dehum_id)
+        .expect("the post-restore environment snapshot includes the dehumidifier")
+        .flows
+        .latent_cooling_w
+        .expect("the post-restore environment snapshot preserves latent cooling");
+    assert_eq!(
+        post_restore_env_latent.to_bits(),
+        restored_cooling_w.to_bits(),
+        "post-restore dwelling.latest_env().equipment_core must carry the active latent cooling"
+    );
+}
+
+fn dehumidifier(dwelling: &Dwelling) -> &dyn hares_equipment::Equipment {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().end_use == EndUse::DEHUMIDIFIER)
+        .expect("the fixture dwelling holds a dehumidifier")
+        .as_ref()
+}
+
+fn dehumidifier_name(dwelling: &Dwelling) -> String {
+    dehumidifier(dwelling).descriptor().name.clone()
+}
+
+fn dehumidifier_dwelling_config() -> DwellingConfig {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    DwellingConfig {
+        hpxml: InputSource::Path(
+            root.join("tests/fixtures/hpxml/ochre_samples/base-appliances-dehumidifier.xml"),
+        ),
+        schedule: None,
+        weather: WeatherInput::Path(
+            root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(dehumidifier_sim_config(), None, 1, None),
+    }
+}
+
+fn dehumidifier_sim_config() -> SimulationConfig {
+    let tz_offset = FixedOffset::west_opt(7 * 3600).expect("UTC-7 offset is valid");
+    let start_time = tz_offset
+        .with_ymd_and_hms(2023, 7, 15, 10, 0, 0)
+        .single()
+        .expect("valid start time");
+    SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+        daylight_saving: hares_input::DaylightSavingMode::default(),
+        grid: Default::default(),
+        max_memory_rows: None,
+        scenario_seed: None,
+        schedule_diversity: Default::default(),
+        start_time,
+        duration: Duration::hours(6),
+        time_res: Duration::seconds(300),
+        reports: Vec::new(),
+        diagnostics: false,
+        metrics: false,
+        output_chunk_size: 1024,
+        setpoint_deadband_c: None,
+        master_seed: 0,
+        civil_timezone: None,
+        site_location: hares_input::SiteLocationOverride::default(),
+        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+        health_policy: hares_input::HealthPolicy::default(),
+        first_hour_interpolation: Default::default(),
+        weather_year: hares_input::WeatherYear::default(),
+        warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
+    }
 }
