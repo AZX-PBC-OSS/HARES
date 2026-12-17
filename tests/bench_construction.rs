@@ -645,6 +645,42 @@ fn bench_measure_with_reset_resets_each_iteration_and_drops_output() {
     );
 }
 
+/// Criterion can call a benchmark's timing routine for warm-up and every
+/// sample, but the roster behind it must be constructed only on the first
+/// call and then retain its state for the later calls.
+#[test]
+fn bench_state_constructs_once_and_reuses_mutated_state() {
+    use std::cell::Cell;
+
+    let state = bench_common::BenchState::new();
+    let constructions = Cell::new(0usize);
+
+    let first = state.with(
+        || {
+            constructions.set(constructions.get() + 1);
+            1usize
+        },
+        |value| {
+            *value += 1;
+            *value
+        },
+    );
+    let second = state.with(
+        || {
+            constructions.set(constructions.get() + 1);
+            100usize
+        },
+        |value| {
+            *value += 1;
+            *value
+        },
+    );
+
+    assert_eq!(first, 2);
+    assert_eq!(second, 3, "the second call must reuse the first state");
+    assert_eq!(constructions.get(), 1, "construction must run only once");
+}
+
 /// The reset helper refuses a roster whose checkpoints do not line up with
 /// its dwellings rather than restoring a partial roster.
 #[test]

@@ -116,15 +116,16 @@ fn bench_record_and_ewt(c: &mut Criterion) {
                         || template.clone(),
                         // Each timed call borrows its own model, adds exactly
                         // one step, and excludes model destruction from the
-                        // timing. LargeInput keeps at most iters/1000 clones
-                        // resident; each clone is small because the history
-                        // aggregates to O(log steps) blocks.
+                        // timing. Fixed 256-model batches keep each clone
+                        // batch L2-resident (under 600 KB at 35,040 steps)
+                        // while amortizing batch timer overhead on short
+                        // histories.
                         |model| {
                             model.record_heat_rate(black_box(load_w), black_box(dt_s));
                             let ewt = model.compute_entering_water_temp(black_box(&env));
                             black_box(ewt);
                         },
-                        BatchSize::LargeInput,
+                        BatchSize::NumIterations(256),
                     );
                 },
             );
