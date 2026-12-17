@@ -353,6 +353,11 @@ impl StepPipeline {
     /// the externally queued signals) under a fresh cross-pass ledger.
     #[allow(clippy::too_many_lines)]
     fn leg_environment_and_control(&mut self, d: &mut Dwelling) -> Result<()> {
+        // The step's port- and step-derived diagnostics are stale from here
+        // until `leg_invariants_and_state_snapshot` commits the new step, so
+        // the observation vocabulary's gated channels fail closed to NaN for
+        // any read during the step.
+        d.step_diagnostics_valid = false;
         // Advance the dwelling RNG on every timestep so checkpoint captures
         // reflect simulation progress.  The value is intentionally discarded;
         // stochastic components use independent sub-RNGs derived from the
@@ -3450,6 +3455,13 @@ impl StepPipeline {
         }
 
         let gas_power_w = total_combustion_fuel_w(&d.ports);
+        // The completed step's diagnostics are now valid: the fuel flow is
+        // captured directly from the live ports (before `ports.zero()` in
+        // the output leg) and the component gains were read above. Both
+        // gate the observation vocabulary's step-derived channels until the
+        // next step starts or a restore clears them.
+        d.step_gas_power_w = gas_power_w;
+        d.step_diagnostics_valid = true;
 
         // The step result written in place: the zone temperatures copy
         // through `clone_from`, which reuses the buffer's allocation

@@ -101,6 +101,34 @@ impl EndUse {
     /// Default fallback/other end use.
     pub const OTHER: Self = Self::new("other");
 
+    /// Every standard end use, in the canonical order the per-end-use
+    /// observation channels and rollups index by. One source of truth:
+    /// [`EndUse::is_standard`] and the observation plan both read it, so a
+    /// new standard end use is added here once.
+    pub const STANDARD_END_USES: &[EndUse] = &[
+        Self::HVAC_HEATING,
+        Self::HVAC_COOLING,
+        Self::WATER_HEATING,
+        Self::LIGHTING,
+        Self::PLUG_LOADS,
+        Self::REFRIGERATION,
+        Self::VENTILATION,
+        Self::BATTERY,
+        Self::PV,
+        Self::EV,
+        Self::GENERATOR,
+        Self::COOKING,
+        Self::LAUNDRY,
+        Self::DISHWASHER,
+        Self::POOL_PUMP,
+        Self::POOL_HEATER,
+        Self::SPA_PUMP,
+        Self::SPA_HEATER,
+        Self::CEILING_FAN,
+        Self::DEHUMIDIFIER,
+        Self::OTHER,
+    ];
+
     /// Creates a new end use from a string.
     #[inline]
     pub const fn new(s: &'static str) -> Self {
@@ -133,30 +161,9 @@ impl EndUse {
 
     /// Checks if this is a standard predefined end use.
     pub fn is_standard(&self) -> bool {
-        matches!(
-            self.0.as_ref(),
-            "hvac_heating"
-                | "hvac_cooling"
-                | "water_heating"
-                | "lighting"
-                | "plug_loads"
-                | "refrigeration"
-                | "ventilation"
-                | "battery"
-                | "pv"
-                | "ev"
-                | "generator"
-                | "cooking"
-                | "laundry"
-                | "dishwasher"
-                | "pool_pump"
-                | "pool_heater"
-                | "spa_pump"
-                | "spa_heater"
-                | "ceiling_fan"
-                | "dehumidifier"
-                | "other"
-        )
+        Self::STANDARD_END_USES
+            .iter()
+            .any(|end_use| end_use == self)
     }
 
     /// The end uses whose equipment carries the HVAC-or-water-heating
@@ -2165,30 +2172,12 @@ mod tests {
     /// classifier.
     #[test]
     fn end_use_display_name_round_trips_all_standard_variants() {
-        let standard: [&EndUse; 21] = [
-            &EndUse::HVAC_HEATING,
-            &EndUse::HVAC_COOLING,
-            &EndUse::WATER_HEATING,
-            &EndUse::LIGHTING,
-            &EndUse::PLUG_LOADS,
-            &EndUse::REFRIGERATION,
-            &EndUse::VENTILATION,
-            &EndUse::BATTERY,
-            &EndUse::PV,
-            &EndUse::EV,
-            &EndUse::GENERATOR,
-            &EndUse::COOKING,
-            &EndUse::LAUNDRY,
-            &EndUse::DISHWASHER,
-            &EndUse::POOL_PUMP,
-            &EndUse::POOL_HEATER,
-            &EndUse::SPA_PUMP,
-            &EndUse::SPA_HEATER,
-            &EndUse::CEILING_FAN,
-            &EndUse::DEHUMIDIFIER,
-            &EndUse::OTHER,
-        ];
-        for end_use in standard {
+        assert_eq!(
+            EndUse::STANDARD_END_USES.len(),
+            21,
+            "the standard end-use table is the single source of truth"
+        );
+        for end_use in EndUse::STANDARD_END_USES {
             let display = end_use.display_name();
             let round = EndUse::from_display(display)
                 .unwrap_or_else(|| panic!("'{display}' must reverse to its end use"));

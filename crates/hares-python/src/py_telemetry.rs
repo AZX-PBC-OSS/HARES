@@ -132,6 +132,19 @@ impl PyTelemetry {
         self.inner.total_power_w
     }
 
+    /// The step's total combustion fuel power (W). `NaN` when the last
+    /// completed step's diagnostics are not valid (before the first step or
+    /// after a restore), never a plausible stale zero; 0.0 on a dwelling
+    /// with no fuel equipment.
+    #[getter]
+    pub fn gas_power_w(&self) -> f64 {
+        if self.inner.diagnostics_valid {
+            self.inner.gas_power_w
+        } else {
+            f64::NAN
+        }
+    }
+
     #[getter]
     pub fn reactive_power_var(&self) -> f64 {
         self.inner.reactive_power_var

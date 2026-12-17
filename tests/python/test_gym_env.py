@@ -922,6 +922,25 @@ def test_observation_field_bounds_case_insensitive():
         )
 
 
+def test_expanded_observation_field_bounds():
+    """The expanded SI channels use their physical ranges, not the fallback."""
+    cases = {
+        "gas_power_w": (0.0, 1.0e6),
+        "conditioned_living_air_temp_c": (-80.0, 50.0),
+        "mass_node_temp[1000]": (-80.0, 50.0),
+        "aux_strip_frac": (0.0, 1.0),
+        "ev_connected": (0.0, 1.0),
+        "ev_connected[EV]": (0.0, 1.0),
+        "ev_connected_soc": (0.0, 1.0),
+        "ev_connected_soc[EV]": (0.0, 1.0),
+        "end_use_electric_w[battery]": (-100_000.0, 100_000.0),
+        "end_use_fuel_w[water_heating]": (0.0, 1.0e6),
+        "heat_flow[wall]": (-1.0e6, 1.0e6),
+    }
+    for field, expected in cases.items():
+        assert observation_field_bounds(field) == expected, field
+
+
 def test_observation_field_bounds_grid_frequency():
     """The frequency observation channels carry their own service bands: the
     instantaneous frequency spans the hard `[40, 80] Hz` override envelope,

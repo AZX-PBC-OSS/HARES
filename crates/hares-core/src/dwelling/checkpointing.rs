@@ -748,6 +748,11 @@ impl Dwelling {
         self.latest_env.equipment_telemetry = env_equipment_telemetry;
         self.latest_env.equipment_core = env_equipment_core;
         self.restored_from_checkpoint = true;
+        // A restored run's port- and step-derived diagnostics are not the
+        // rebuilt run's: clear the validity guard so the observation
+        // vocabulary's gated channels report NaN until the next completed
+        // step, never a plausible stale value from the replaced run.
+        self.step_diagnostics_valid = false;
         self.step_failed.fill(false);
         // The restore replaces all of a run's state, the finished-run latch
         // included: without this, a finished dwelling that loads a mid-run
@@ -920,6 +925,10 @@ impl Dwelling {
         self.sync_grid_sub_buses_with_topology();
         self.prior_electrical_summary = cp.prior_electrical_summary.clone();
         self.clock.current_step = 0;
+        // The segment re-runs from step 0, so the replaced run's port- and
+        // step-derived diagnostics are invalid until its own first completed
+        // step; clear the guard beside the clock reset.
+        self.step_diagnostics_valid = false;
         self.snapshot_equipment_state();
         for (recorder, spec) in self.recorders.iter_mut().zip(self.reports.iter()) {
             recorder.reset_for_rerun().map_err(|err| {

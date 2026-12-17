@@ -263,6 +263,14 @@ macro_rules! delegate_equipment {
                 self.$inner.pv_generation_ac_w()
             }
 
+            fn ev_connection_state(&self) -> Option<hares_types::EvConnectionState> {
+                self.$inner.ev_connection_state()
+            }
+
+            fn aux_strip_power_and_rating_w(&self) -> Option<(f64, f64)> {
+                self.$inner.aux_strip_power_and_rating_w()
+            }
+
             fn publishes_declared_telemetry_columns(&self) -> bool {
                 self.$inner.publishes_declared_telemetry_columns()
             }

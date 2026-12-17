@@ -526,7 +526,9 @@ def test_humidity_port_changes_zone_humidity():
     assert humidifier.humidity_ratios[1] > baseline_sensor.humidity_ratios[1]
 
 
-def test_fuel_port_reaches_the_gas_meter():
+def test_fuel_port_reaches_the_gas_meter_and_observation_rollups():
+    from array import array
+
     bp = make_blueprint()
     for name in bp.equipment_names():
         bp.remove_equipment(name)
@@ -537,6 +539,11 @@ def test_fuel_port_reaches_the_gas_meter():
     burner_output = next(eq for eq in burner.equipment() if eq.name == "PyBurner")
     assert burner_output.core_output.fuel_w == pytest.approx(2000.0)
     assert burner_gas == pytest.approx(2000.0)
+
+    plan = burner.observation_plan(["gas_power_w", "end_use_fuel_w[other]"])
+    observed = array("d", [0.0, 0.0])
+    burner.observe_into(plan, observed)
+    assert observed.tolist() == pytest.approx([2000.0, 2000.0])
 
 
 def test_selected_telemetry_uses_display_units_and_arrow_metadata():

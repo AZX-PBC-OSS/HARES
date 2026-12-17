@@ -260,6 +260,15 @@ struct HeatPumpHeaterCore {
     /// response it reports. `None` when the step drew nothing (or no finite
     /// positive nominal exists, e.g. a de-energized bus).
     last_nominal_draw_w: Option<f64>,
+    /// The most recent successful step's electric-resistance backup power
+    /// [W]. Transient: cleared by `init` and `load_state` and by the start
+    /// of every `step`, set only when the step commits, and never
+    /// serialized into the checkpoint. The observation vocabulary's
+    /// `aux_strip_frac` reads it through
+    /// [`Equipment::aux_strip_power_and_rating_w`]; a `None` numerator
+    /// fails closed to `NaN`, so a stale fraction can never be reported
+    /// before the first step or after a restore.
+    last_backup_er_w: Option<f64>,
     telemetry_caches: HeaterTelemetryCaches,
 }
 
@@ -622,6 +631,19 @@ impl Equipment for HeatPumpHeaterCore {
         self.last_nominal_draw_w
     }
 
+    fn aux_strip_power_and_rating_w(&self) -> Option<(f64, f64)> {
+        // Only an electric strip heater reports: fuel-fired backup is not a
+        // strip, and a unit with no electric backup capacity has no strip.
+        if self.backup_fuel_type.is_some() {
+            return None;
+        }
+        let rated_electric_w = self.backup_capacity_w * self.backup_eir;
+        if rated_electric_w <= 0.0 || rated_electric_w.is_nan() {
+            return None;
+        }
+        Some((self.last_backup_er_w.unwrap_or(f64::NAN), rated_electric_w))
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         self.save_state()
     }
@@ -899,6 +921,7 @@ impl HeatPumpHeaterCore {
             fan_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
+            last_backup_er_w: None,
             telemetry_caches: HeaterTelemetryCaches::default(),
         }
     }
@@ -925,6 +948,7 @@ impl HeatPumpHeaterCore {
         self.er_soft_lockout = false;
         self.soft_lockout_elapsed_s = 0.0;
         self.step_er_allowed_by_lockout = false;
+        self.last_backup_er_w = None;
         self.hp_available = env.weather.outdoor_temp_c >= self.hp_lockout_temp_c;
         self.run_time_s = 0.0;
         self.cycle_on_steps = 0;
@@ -1708,6 +1732,10 @@ impl HeatPumpHeaterCore {
         dt: Duration,
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
+        // The strip's delivered power is per-step transient: cleared before
+        // the fallible work so a failed step fails closed to a `NaN`
+        // numerator, set only when the step commits.
+        self.last_backup_er_w = None;
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
@@ -2270,6 +2298,9 @@ impl HeatPumpHeaterCore {
             );
         }
 
+        // The committed step's electric-resistance strip delivery, read by
+        // the observation vocabulary's `aux_strip_frac` until the next step.
+        self.last_backup_er_w = Some(step.backup_er_w);
         Ok(())
     }
 
@@ -3932,6 +3963,9 @@ impl HeatPumpHeaterCore {
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
         self.ctrl_load_fraction = 1.0;
+        // The electric-resistance strip's delivered power belongs to the
+        // attempted step only: cleared before the work, set on commit.
+        self.last_backup_er_w = None;
         let _ = self.hvac.take_control_error();
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
@@ -15812,6 +15846,67 @@ mod ideal_capacity_tests {
         assert!(
             eq.ideal_capacity_has_delivery(&env, 21.0, REQUEST_W),
             "the forced-mode interlock must resolve the pre-DSE residual above the compressor"
+        );
+    }
+
+    /// The observation vocabulary's `aux_strip_frac` reads the strip
+    /// heater's delivered power and rating through this hook: electric
+    /// backup reports `(delivered_w, rated_w)`, the numerator fails closed
+    /// to `NaN` before the first committed step and after a restore, and
+    /// fuel-fired backup reports no strip.
+    #[test]
+    fn aux_strip_hook_reports_electric_backup_and_fails_closed_after_restore() {
+        let cfg = heater_config_with_er();
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = 0.0;
+            e
+        };
+        eq.init(&cfg, &env).unwrap();
+        let (delivered_w, rated_w) = eq
+            .aux_strip_power_and_rating_w()
+            .expect("the electric element is hardware");
+        assert!(
+            delivered_w.is_nan(),
+            "no committed step yet: the numerator fails closed"
+        );
+        assert_eq!(
+            rated_w, 4_000.0,
+            "the rating is the element capacity times its EIR"
+        );
+
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 8_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+        let (delivered_w, rated_w) = eq
+            .aux_strip_power_and_rating_w()
+            .expect("the electric element is hardware");
+        assert!(delivered_w > 0.0, "the strip delivered heat this step");
+        assert_eq!(rated_w, 4_000.0);
+
+        let blob = eq.save_state().unwrap();
+        eq.load_state(&blob).unwrap();
+        let (delivered_w, _) = eq
+            .aux_strip_power_and_rating_w()
+            .expect("the electric element is hardware");
+        assert!(
+            delivered_w.is_nan(),
+            "a restored unit has no committed step reading"
+        );
+
+        // A fuel-fired backup is not a strip: the hook reports nothing.
+        let fuel_cfg = ideal_er_ashp_config(4_000.0, 0.0, 1, Some(FuelType::Gas));
+        let mut fuel_eq = ASHPHeater::new(fuel_cfg.clone());
+        fuel_eq.init(&fuel_cfg, &env).unwrap();
+        assert!(
+            fuel_eq.aux_strip_power_and_rating_w().is_none(),
+            "fuel-fired backup reports no electric strip"
         );
     }
 }

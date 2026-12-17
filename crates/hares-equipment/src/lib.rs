@@ -43,8 +43,8 @@ use std::time::Duration;
 
 use hares_types::{
     BmsMode, BusId, ChargingStrategy, ControlSignal, CoreCapabilities, ElectricalService,
-    EnvironmentState, EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, GridExportRule,
-    HaresError, OperatingMode, PlugInPolicy, PortDeclaration, PortSlots, Warning,
+    EnvironmentState, EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, EvConnectionState,
+    GridExportRule, HaresError, OperatingMode, PlugInPolicy, PortDeclaration, PortSlots, Warning,
     ensure_signal_supported,
 };
 
@@ -1112,6 +1112,30 @@ pub trait Equipment: Send + Sync {
     /// charge converted at the inverter efficiency, so a dispatch actor
     /// reads the array's usable solar even while the pack is charging.
     fn pv_generation_ac_w(&self) -> Option<f64> {
+        None
+    }
+
+    /// This equipment's home/away/disconnected connection state, or `None`
+    /// for equipment that is not a vehicle. The observation vocabulary's
+    /// `ev_connected` channels read it: only [`EvConnectionState::HomePluggedIn`]
+    /// counts as connected, while away charging and a disconnected vehicle do
+    /// not. The default is `None`, so non-EV equipment and the Python
+    /// `CustomEquipment` adapter inherit it without a breaking change.
+    fn ev_connection_state(&self) -> Option<EvConnectionState> {
+        None
+    }
+
+    /// The electric-resistance strip heater's delivered power and rated
+    /// capacity this step, `(delivered_w, rated_w)`, or `None` for
+    /// equipment with no electric backup hardware. The observation
+    /// vocabulary's `aux_strip_frac` reads it: the delivered numerator is
+    /// `f64::NAN` before the first step and after a restore (the transient
+    /// `last_backup_er_w` is cleared), so a stale fraction can never be
+    /// reported. Fuel-fired backup reports `None` (it is not a strip
+    /// heater). The default is `None`, so non-heater equipment and the
+    /// Python `CustomEquipment` adapter inherit it without a breaking
+    /// change.
+    fn aux_strip_power_and_rating_w(&self) -> Option<(f64, f64)> {
         None
     }
 

@@ -2,25 +2,33 @@
 //!
 //! The plan is built once per episode from the environment's field list
 //! against a built dwelling; every step reads through it into a
-//! caller-owned buffer. Three contracts are pinned here:
+//! caller-owned buffer. The contracts pinned here:
 //!
 //! - `observe_into_allocates_nothing_after_the_first_step`: after the
 //!   executor's first pass, 96 `observe_into` calls allocate nothing
 //!   (the counting allocator installed on this test binary);
-//! - `observation_plan_labels_reactive_power_as_si_var`: `reactive_power_var`
-//!   carries the base SI `var` unit and matches `DwellingTelemetry.reactive_power_var`
-//!   on bits;
+//! - `observation_plan_labels_reactive_power_as_si_var` and
+//!   `expanded_channels_carry_their_declared_si_units`: every channel
+//!   reports its declared SI unit through `ObservationPlan::field_units`;
 //! - `observation_plan_matches_to_observation_vec`: the plan's values
 //!   equal `to_observation_vec`'s on bits, on the dwelling-direct and the
 //!   telemetry-snapshot executors, including the NaN row before the first
-//!   step.
+//!   step;
+//! - the conditioned living-air, RC mass-node, EV connection and end-use
+//!   channels read the values their contracts name, and the step-derived
+//!   channels fail closed to NaN after both `load_checkpoint` and
+//!   `SteppableFleet::restore_state` until the next completed step.
 
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration};
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
+use hares_fleet::SteppableFleet;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
+use hares_types::{ControlSignal, EvConnectionState};
+
+mod common;
 
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
@@ -78,8 +86,10 @@ fn base_xml_config() -> DwellingConfig {
 }
 
 /// Every observation field kind the base.xml dwelling can answer: the
-/// scalar keys, the zone and equipment brackets, the temporal encoding
-/// and the DR actor's channels (dot and bare name).
+/// scalar keys, the zone and equipment brackets, the temporal encoding,
+/// the DR actor's channels (dot and bare name), and the expanded SI
+/// channels (fuel power, conditioned living air, RC mass nodes, aux strip,
+/// per-end-use electric and fuel rollups, and the envelope heat flows).
 fn base_observation_fields(dwelling: &Dwelling) -> Vec<String> {
     let mut fields: Vec<String> = [
         "outdoor_temp",
@@ -88,14 +98,17 @@ fn base_observation_fields(dwelling: &Dwelling) -> Vec<String> {
         "reactive_power_var",
         "grid_frequency_hz",
         "nominal_frequency_hz",
+        "gas_power_w",
+        "conditioned_living_air_temp_c",
+        "aux_strip_frac",
         "time_sin",
         "time_cos",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let zone_names = dwelling.telemetry().expect("telemetry builds").zone_names;
-    for name in &zone_names {
+    let telemetry = dwelling.telemetry().expect("telemetry builds");
+    for name in &telemetry.zone_names {
         for prefix in [
             "zone_temp",
             "setpoint_heat",
@@ -105,13 +118,36 @@ fn base_observation_fields(dwelling: &Dwelling) -> Vec<String> {
             fields.push(format!("{prefix}[{name}]"));
         }
     }
-    let equipment_names = dwelling
-        .telemetry()
-        .expect("telemetry builds")
-        .equipment_names;
-    for name in &equipment_names {
+    for name in &telemetry.equipment_names {
         fields.push(format!("equipment_soc[{name}]"));
         fields.push(format!("equipment_power[{name}]"));
+    }
+    for id in dwelling.thermal_solver().mass_node_ids() {
+        fields.push(format!("mass_node_temp[{}]", id.0));
+    }
+    for (position, connected) in telemetry.equipment_ev_connected.iter().enumerate() {
+        if connected.is_some() {
+            let name = &telemetry.equipment_names[position];
+            fields.push(format!("ev_connected[{name}]"));
+            fields.push(format!("ev_connected_soc[{name}]"));
+        }
+    }
+    for end_use in hares_types::EndUse::STANDARD_END_USES {
+        fields.push(format!("end_use_electric_w[{}]", end_use.as_str()));
+        fields.push(format!("end_use_fuel_w[{}]", end_use.as_str()));
+    }
+    for channel in [
+        "window_conduction",
+        "window_solar",
+        "wall",
+        "floor",
+        "roof",
+        "infiltration",
+        "ventilation",
+        "natural_ventilation",
+        "internal_gains",
+    ] {
+        fields.push(format!("heat_flow[{channel}]"));
     }
     fields
 }
@@ -120,11 +156,19 @@ fn base_observation_fields(dwelling: &Dwelling) -> Vec<String> {
 /// nothing on the counting allocator.
 #[test]
 fn observe_into_allocates_nothing_after_the_first_step() {
-    let mut dwelling = Dwelling::from_config(base_xml_config()).expect("base.xml must load");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut dwelling = Dwelling::from_config(base_xml_config_with_ev(dir.path()))
+        .expect("the EV dwelling must load so its connection channels join the read");
     dwelling
         .step()
         .expect("step past the uninitialized NaN row");
     let fields = base_observation_fields(&dwelling);
+    assert!(
+        fields
+            .iter()
+            .any(|field| field.starts_with("ev_connected[")),
+        "the allocation read must include the EV connection channels"
+    );
 
     let plan = dwelling
         .observation_plan(&fields)
@@ -227,4 +271,682 @@ fn observation_plan_matches_to_observation_vec() {
             "initialized values must match on bits"
         );
     }
+}
+
+/// A base.xml dwelling with a published EV injected into its `<Systems>`
+/// block, written beside the temp dir so the EV reaches the engine through
+/// the same real assembly path as any other equipment.
+fn base_xml_config_with_ev(dir: &std::path::Path) -> DwellingConfig {
+    let src =
+        std::fs::read_to_string(project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"))
+            .expect("base.xml must read");
+    let injected = common::inject_published_ev(&src, "ObservationEV", "ObservationEVCharger");
+    let path = dir.join("base_with_ev.xml");
+    std::fs::write(&path, injected).expect("write the EV-injected HPXML");
+    let mut config = base_xml_config();
+    config.hpxml = InputSource::Path(path);
+    config
+}
+
+/// A cold-weather dwelling with an electric heat-pump backup element.
+fn ashp_xml_config() -> DwellingConfig {
+    let mut config = base_xml_config();
+    config.hpxml =
+        InputSource::Path(project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml"));
+    config.weather =
+        WeatherInput::Path(project_root().join("tests/fixtures/weather/test_location.epw"));
+    config.settings.sim_config.start_time =
+        DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00").expect("valid start time");
+    config.settings.sim_config.duration = Duration::hours(48);
+    config.settings.sim_config.time_res = Duration::hours(1);
+    config
+}
+
+/// The single conditioned zone's own temperature is the
+/// `conditioned_living_air_temp_c` channel on bits, on both executors.
+#[test]
+fn conditioned_living_air_temp_matches_the_single_conditioned_zone() {
+    let mut dwelling = Dwelling::from_config(base_xml_config()).expect("base.xml must load");
+    dwelling.step().expect("step");
+    let fields = vec![
+        "conditioned_living_air_temp_c".to_string(),
+        "zone_temp[Indoor]".to_string(),
+    ];
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("the fields resolve");
+    let mut out = vec![0.0_f64; fields.len()];
+    dwelling
+        .observe_into(&plan, &mut out)
+        .expect("the observation read succeeds");
+    assert_eq!(
+        out[0].to_bits(),
+        out[1].to_bits(),
+        "a single conditioned zone's living-air channel is 0-ULP with zone_temp[Indoor]"
+    );
+    let snapshot = dwelling
+        .telemetry()
+        .expect("telemetry builds")
+        .to_observation_vec(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+        .expect("the snapshot read succeeds");
+    assert_eq!(snapshot[0].to_bits(), out[0].to_bits());
+}
+
+/// An end use the dwelling has no equipment for reads exactly 0.0, and an
+/// unknown end-use key is rejected at plan build.
+#[test]
+fn end_use_channels_zero_for_absent_and_reject_unknown() {
+    let mut dwelling = Dwelling::from_config(base_xml_config()).expect("base.xml must load");
+    dwelling.step().expect("step");
+    let fields = vec![
+        "end_use_electric_w[spa_heater]".to_string(),
+        "end_use_fuel_w[spa_heater]".to_string(),
+    ];
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("the fields resolve");
+    let mut out = vec![0.0_f64; fields.len()];
+    dwelling
+        .observe_into(&plan, &mut out)
+        .expect("the observation read succeeds");
+    assert_eq!(out, vec![0.0, 0.0], "an absent end use reads exactly 0.0");
+
+    let err = dwelling
+        .observation_plan(&["end_use_electric_w[not_an_end_use]".to_string()])
+        .err()
+        .expect("an unknown end use must fail at plan build");
+    assert!(
+        err.to_string().contains("unknown end use"),
+        "the error names the unknown end use, got: {err}"
+    );
+}
+
+/// Every RC mass node temperature the plan resolves equals the solver's
+/// state vector for that node on bits, on both executors.
+#[test]
+fn mass_node_temperatures_match_the_solver_state_vector() {
+    let mut dwelling = Dwelling::from_config(base_xml_config()).expect("base.xml must load");
+    dwelling.step().expect("step");
+    let ids = dwelling.thermal_solver().mass_node_ids();
+    assert!(
+        !ids.is_empty(),
+        "the base dwelling carries non-air RC thermal mass nodes"
+    );
+    let fields: Vec<String> = ids
+        .iter()
+        .map(|id| format!("mass_node_temp[{}]", id.0))
+        .collect();
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("the fields resolve");
+    let mut out = vec![0.0_f64; fields.len()];
+    dwelling
+        .observe_into(&plan, &mut out)
+        .expect("the observation read succeeds");
+    for (slot, id) in out.iter().zip(&ids) {
+        let expected = dwelling
+            .thermal_solver()
+            .node_temperature(*id)
+            .expect("the node is in the solver");
+        assert_eq!(
+            slot.to_bits(),
+            expected.to_bits(),
+            "mass node {} matches the state vector on bits",
+            id.0
+        );
+    }
+}
+
+/// Every heat-flow label reads its own envelope component-gain field on
+/// both executors, rather than merely agreeing with a shared mis-mapping.
+#[test]
+fn heat_flow_channels_match_the_envelope_component_gains() {
+    let mut dwelling = Dwelling::from_config(base_xml_config()).expect("base.xml must load");
+    dwelling.step().expect("step");
+    let gains = dwelling.thermal_solver().component_gains();
+    let cases = [
+        ("window_conduction", gains.window_heat_gain_w),
+        ("window_solar", gains.window_solar_w),
+        ("wall", gains.wall_heat_gain_w),
+        ("floor", gains.floor_heat_gain_w),
+        ("roof", gains.roof_heat_gain_w),
+        ("infiltration", gains.infiltration_w),
+        ("ventilation", gains.ventilation_w),
+        ("natural_ventilation", gains.natural_ventilation_w),
+        ("internal_gains", gains.internal_gain_w),
+    ];
+    let fields: Vec<String> = cases
+        .iter()
+        .map(|(label, _)| format!("heat_flow[{label}]"))
+        .collect();
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("every heat-flow path resolves");
+    let mut live = vec![0.0_f64; fields.len()];
+    dwelling
+        .observe_into(&plan, &mut live)
+        .expect("the live read succeeds");
+    let snapshot = dwelling
+        .telemetry()
+        .expect("telemetry builds")
+        .to_observation_vec(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+        .expect("the snapshot read succeeds");
+    for (idx, (label, expected)) in cases.iter().enumerate() {
+        assert_eq!(
+            live[idx].to_bits(),
+            expected.to_bits(),
+            "heat_flow[{label}] reads its component gain on bits"
+        );
+        assert_eq!(
+            snapshot[idx].to_bits(),
+            expected.to_bits(),
+            "the snapshot's heat_flow[{label}] reads its component gain on bits"
+        );
+    }
+}
+
+/// Whole-home fuel power is the completed step's own value, and each fuel
+/// rollup reads only equipment declaring that standard end use.
+#[test]
+fn fuel_channels_match_step_output_and_typed_end_use_membership() {
+    let mut dwelling = Dwelling::from_config(base_xml_config()).expect("base.xml must load");
+    let end_uses = hares_types::EndUse::STANDARD_END_USES;
+    let mut fields = vec!["gas_power_w".to_string()];
+    fields.extend(
+        end_uses
+            .iter()
+            .map(|end_use| format!("end_use_fuel_w[{}]", end_use.as_str())),
+    );
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("the fuel fields resolve");
+    let mut live = vec![0.0_f64; fields.len()];
+    let mut saw_combustion = false;
+    for _ in 0..60 {
+        let step = dwelling.step().expect("step");
+        dwelling
+            .observe_into(&plan, &mut live)
+            .expect("the live read succeeds");
+        assert_eq!(
+            live[0].to_bits(),
+            step.gas_power_w.to_bits(),
+            "gas_power_w is the completed step's fuel power on bits"
+        );
+        let snapshot = dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .to_observation_vec(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+            .expect("the snapshot read succeeds");
+        for (position, end_use) in end_uses.iter().enumerate() {
+            let expected: f64 = dwelling
+                .equipment()
+                .iter()
+                .filter(|eq| eq.descriptor().end_use == *end_use)
+                .map(|eq| {
+                    eq.core_output()
+                        .flows
+                        .fuel_w
+                        .map_or(0.0, |fuel| fuel.consumption_w)
+                })
+                .sum();
+            assert_eq!(
+                live[position + 1],
+                expected,
+                "the {} fuel rollup matches its typed equipment membership",
+                end_use.as_str()
+            );
+            assert_eq!(
+                snapshot[position + 1].to_bits(),
+                live[position + 1].to_bits(),
+                "the {} fuel rollup matches on both executors",
+                end_use.as_str()
+            );
+        }
+        saw_combustion |= step.gas_power_w > 0.0;
+        if saw_combustion {
+            break;
+        }
+    }
+    assert!(
+        saw_combustion,
+        "the winter fixture must exercise a firing combustion device"
+    );
+}
+
+/// The aggregate strip fraction is delivered electric backup power divided
+/// by its rating, and a checkpoint restore invalidates it until the next step.
+#[test]
+fn aux_strip_fraction_matches_delivery_and_fails_closed_after_restore() {
+    let mut dwelling = Dwelling::from_config(ashp_xml_config()).expect("the ASHP dwelling loads");
+    let fields = vec!["aux_strip_frac".to_string()];
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("the strip field resolves");
+    let mut live = vec![0.0_f64];
+    let mut saw_delivery = false;
+    for _ in 0..24 {
+        dwelling.step().expect("the ASHP dwelling steps");
+        dwelling
+            .observe_into(&plan, &mut live)
+            .expect("the live read succeeds");
+        let (delivered_w, rated_w) = dwelling
+            .equipment()
+            .iter()
+            .filter_map(|eq| eq.aux_strip_power_and_rating_w())
+            .fold(
+                (0.0, 0.0),
+                |(delivered, rated), (unit_delivered, unit_rated)| {
+                    (delivered + unit_delivered, rated + unit_rated)
+                },
+            );
+        assert!(rated_w > 0.0, "the fixture has electric backup hardware");
+        let expected = (delivered_w / rated_w).clamp(0.0, 1.0);
+        assert_eq!(
+            live[0].to_bits(),
+            expected.to_bits(),
+            "the aggregate is delivered strip power divided by rated strip power"
+        );
+        let snapshot = dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .to_observation_vec(&["aux_strip_frac"])
+            .expect("the snapshot read succeeds");
+        assert_eq!(snapshot[0].to_bits(), live[0].to_bits());
+        saw_delivery |= live[0] > 0.0;
+        if saw_delivery {
+            break;
+        }
+    }
+    assert!(
+        saw_delivery,
+        "the cold fixture must run its electric backup element"
+    );
+
+    let checkpoint = dwelling.save_checkpoint().expect("save the checkpoint");
+    dwelling.load_checkpoint(checkpoint).expect("restore");
+    dwelling
+        .observe_into(&plan, &mut live)
+        .expect("the restored read succeeds");
+    assert!(
+        live[0].is_nan(),
+        "a restored dwelling has no committed strip delivery"
+    );
+    dwelling.step().expect("the post-restore step");
+    dwelling
+        .observe_into(&plan, &mut live)
+        .expect("the post-restore read succeeds");
+    assert!(
+        live[0].is_finite(),
+        "the next completed step restores a valid strip fraction"
+    );
+}
+
+/// After `load_checkpoint`, the step-derived channels fail closed to NaN
+/// until the next completed step, while state-backed channels stay valid.
+#[test]
+fn load_checkpoint_fails_step_derived_channels_closed_until_the_next_step() {
+    let mut source = Dwelling::from_config(base_xml_config()).expect("source loads");
+    for _ in 0..2 {
+        source.step().expect("source step");
+    }
+    let checkpoint = source.save_checkpoint().expect("save the checkpoint");
+
+    let mut target = Dwelling::from_config(base_xml_config()).expect("target loads");
+    target.step().expect("target step");
+
+    let gated = [
+        "gas_power_w",
+        "end_use_electric_w[hvac_heating]",
+        "end_use_fuel_w[hvac_heating]",
+        "heat_flow[wall]",
+    ];
+    let gated_fields: Vec<String> = gated.iter().map(|field| (*field).to_string()).collect();
+    let gated_plan = target
+        .observation_plan(&gated_fields)
+        .expect("the gated fields resolve before restore");
+    let state_backed = ["zone_temp[Indoor]", "conditioned_living_air_temp_c"];
+    let state_fields: Vec<String> = state_backed
+        .iter()
+        .map(|field| (*field).to_string())
+        .collect();
+    let state_plan = target
+        .observation_plan(&state_fields)
+        .expect("the state-backed fields resolve before restore");
+    target.load_checkpoint(checkpoint).expect("restore");
+    let mut direct = vec![0.0_f64; gated.len()];
+    target
+        .observe_into(&gated_plan, &mut direct)
+        .expect("the live restored read succeeds");
+    for value in direct {
+        assert!(
+            value.is_nan(),
+            "a live post-restore step-derived channel must be NaN, got {value}"
+        );
+    }
+    let restored = target
+        .telemetry()
+        .expect("telemetry builds")
+        .to_observation_vec(&gated)
+        .expect("the snapshot read succeeds");
+    for value in restored {
+        assert!(
+            value.is_nan(),
+            "a post-restore step-derived channel must be NaN, got {value}"
+        );
+    }
+
+    let mut direct_state = vec![0.0_f64; state_backed.len()];
+    target
+        .observe_into(&state_plan, &mut direct_state)
+        .expect("the live state-backed restored read succeeds");
+    for value in direct_state {
+        assert!(
+            value.is_finite(),
+            "a live state-backed channel stays valid after restore, got {value}"
+        );
+    }
+    let restored = target
+        .telemetry()
+        .expect("telemetry builds")
+        .to_observation_vec(&state_backed)
+        .expect("the snapshot read succeeds");
+    for value in restored {
+        assert!(
+            value.is_finite(),
+            "a state-backed channel stays valid after a restore, got {value}"
+        );
+    }
+
+    target.step().expect("the post-restore step");
+    let mut direct = vec![0.0_f64; gated.len()];
+    target
+        .observe_into(&gated_plan, &mut direct)
+        .expect("the live post-restore step read succeeds");
+    for value in direct {
+        assert!(
+            value.is_finite(),
+            "a live step-derived channel is valid after a completed step, got {value}"
+        );
+    }
+    let after = target
+        .telemetry()
+        .expect("telemetry builds")
+        .to_observation_vec(&gated)
+        .expect("the snapshot read succeeds");
+    for value in after {
+        assert!(
+            value.is_finite(),
+            "a step-derived channel is valid after a completed step, got {value}"
+        );
+    }
+}
+
+/// The public warm-up entry rewinds to production step 0 without publishing
+/// the replay's last-step diagnostics as production's initial state.
+#[test]
+fn public_warmup_rewind_invalidates_step_diagnostics() {
+    let mut config = base_xml_config();
+    config.settings.sim_config.duration = Duration::hours(24);
+    config.settings.sim_config.time_res = Duration::hours(1);
+    let mut dwelling = Dwelling::from_config(config).expect("the dwelling loads");
+    dwelling
+        .run_warmup_converged(&hares_input::WarmupConfig {
+            max_days: 1,
+            ..Default::default()
+        })
+        .expect("the public warm-up completes");
+
+    assert!(
+        !dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .diagnostics_valid,
+        "the warm-up replay's diagnostics must not be valid at production step 0"
+    );
+}
+
+/// `SteppableFleet::restore_state` takes the same fail-closed path: the
+/// restored home's step-derived channels report NaN until its next step.
+#[test]
+fn fleet_restore_fails_step_derived_channels_closed_until_the_next_step() {
+    let (mut fleet, build_errors) =
+        SteppableFleet::from_configs(vec![base_xml_config()], 1).expect("the fleet builds");
+    assert!(
+        build_errors.is_empty(),
+        "every config builds: {build_errors:?}"
+    );
+    for _ in 0..2 {
+        fleet.step().expect("fleet step");
+    }
+    let snapshot = fleet.snapshot_state(None).expect("snapshot the fleet");
+    fleet
+        .restore_state(&snapshot, None)
+        .expect("restore the fleet");
+
+    let gated = [
+        "gas_power_w",
+        "end_use_electric_w[hvac_heating]",
+        "end_use_fuel_w[hvac_heating]",
+        "heat_flow[wall]",
+    ];
+    let restored = fleet
+        .telemetry(0)
+        .expect("telemetry builds")
+        .to_observation_vec(&gated)
+        .expect("the snapshot read succeeds");
+    for value in restored {
+        assert!(
+            value.is_nan(),
+            "a fleet-restored step-derived channel must be NaN, got {value}"
+        );
+    }
+
+    fleet.step().expect("the post-restore fleet step");
+    let after = fleet
+        .telemetry(0)
+        .expect("telemetry builds")
+        .to_observation_vec(&gated)
+        .expect("the snapshot read succeeds");
+    for value in after {
+        assert!(
+            value.is_finite(),
+            "a fleet step-derived channel is valid after a completed step, got {value}"
+        );
+    }
+}
+
+/// The EV channels distinguish `HomePluggedIn` from `AwayPluggedIn` and
+/// `Disconnected`, while the legacy SOC channels stay physical, and the
+/// live and snapshot executors match on bits.
+#[test]
+fn ev_connection_channels_distinguish_home_away_and_disconnected() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut dwelling =
+        Dwelling::from_config(base_xml_config_with_ev(dir.path())).expect("the EV dwelling loads");
+    dwelling.step().expect("step");
+    let telemetry = dwelling.telemetry().expect("telemetry builds");
+    let position = telemetry
+        .equipment_ev_connected
+        .iter()
+        .position(|connected| connected.is_some())
+        .expect("the dwelling carries an EV");
+    let ev_name = telemetry.equipment_names[position].clone();
+
+    let fields = vec![
+        format!("ev_connected[{ev_name}]"),
+        format!("ev_connected_soc[{ev_name}]"),
+        format!("equipment_soc[{ev_name}]"),
+        "ev_connected".to_string(),
+        "ev_connected_soc".to_string(),
+    ];
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("the fields resolve");
+    let units: Vec<&str> = plan
+        .field_units()
+        .iter()
+        .map(|unit| unit.symbol())
+        .collect();
+    assert_eq!(
+        units,
+        vec!["bool", "fraction", "fraction", "bool", "fraction"]
+    );
+    let mut out = vec![0.0_f64; fields.len()];
+
+    dwelling
+        .observe_into(&plan, &mut out)
+        .expect("the home read succeeds");
+    assert_eq!(out[0], 1.0, "a home-plugged EV is connected");
+    let home_soc = out[1];
+    assert!(home_soc.is_finite(), "a home-plugged EV reports its SOC");
+    assert_eq!(
+        out[2].to_bits(),
+        home_soc.to_bits(),
+        "the legacy equipment_soc keeps the physical SOC"
+    );
+    assert_eq!(out[3], 1.0, "the bare alias reads the same EV");
+    assert_eq!(out[4].to_bits(), home_soc.to_bits());
+
+    dwelling
+        .apply_control_validated(
+            &ev_name,
+            ControlSignal::EvPlugIn {
+                state: EvConnectionState::Disconnected,
+            },
+            None,
+        )
+        .expect("the disconnect is accepted");
+    dwelling
+        .observe_into(&plan, &mut out)
+        .expect("the disconnected read succeeds");
+    assert_eq!(out[0], 0.0, "a disconnected EV is not connected");
+    assert!(
+        out[1].is_nan(),
+        "a disconnected EV has no connected-only SOC"
+    );
+    assert!(
+        out[2].is_finite(),
+        "the legacy SOC stays physical while disconnected"
+    );
+
+    dwelling
+        .apply_control_validated(
+            &ev_name,
+            ControlSignal::EvPlugIn {
+                state: EvConnectionState::AwayPluggedIn,
+            },
+            None,
+        )
+        .expect("the away transition is accepted after disconnecting");
+    dwelling
+        .observe_into(&plan, &mut out)
+        .expect("the away read succeeds");
+    assert_eq!(out[0], 0.0, "an away-charging EV is not connected");
+    assert!(out[1].is_nan(), "an away EV has no connected-only SOC");
+    assert!(
+        out[2].is_finite(),
+        "the legacy SOC stays physical while away"
+    );
+
+    let snapshot = dwelling
+        .telemetry()
+        .expect("telemetry builds")
+        .to_observation_vec(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+        .expect("the snapshot read succeeds");
+    for (live, snap) in out.iter().zip(&snapshot) {
+        assert_eq!(
+            live.to_bits(),
+            snap.to_bits(),
+            "the live and snapshot EV channels match on bits"
+        );
+    }
+}
+
+/// The legacy `ev_soc` alias retains physical SOC when the connected-only
+/// channel withholds it, using the alias's canonical equipment name.
+#[test]
+fn legacy_ev_soc_alias_stays_physical_while_disconnected() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut dwelling =
+        Dwelling::from_config(base_xml_config_with_ev(dir.path())).expect("the EV dwelling loads");
+    dwelling.step().expect("step");
+    let telemetry = dwelling.telemetry().expect("telemetry builds");
+    let position = telemetry
+        .equipment_ev_connected
+        .iter()
+        .position(|connected| connected.is_some())
+        .expect("the dwelling carries an EV");
+    let mut ev = dwelling
+        .remove_equipment(&telemetry.equipment_names[position])
+        .expect("the EV removes for its canonical rename");
+    ev.rename("Electric Vehicle".to_string());
+    dwelling
+        .add_equipment(ev)
+        .expect("the canonically named EV rejoins");
+
+    let fields = vec![
+        "ev_soc".to_string(),
+        "ev_connected_soc[Electric Vehicle]".to_string(),
+    ];
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("the legacy alias and connected-only field resolve");
+    let mut out = vec![0.0_f64; fields.len()];
+    dwelling
+        .observe_into(&plan, &mut out)
+        .expect("the home read succeeds");
+    assert_eq!(out[0].to_bits(), out[1].to_bits());
+
+    dwelling
+        .apply_control_validated(
+            "Electric Vehicle",
+            ControlSignal::EvPlugIn {
+                state: EvConnectionState::Disconnected,
+            },
+            None,
+        )
+        .expect("the disconnect is accepted");
+    dwelling
+        .observe_into(&plan, &mut out)
+        .expect("the disconnected read succeeds");
+    assert!(out[0].is_finite(), "the legacy alias keeps physical SOC");
+    assert!(out[1].is_nan(), "connected-only SOC is withheld");
+}
+
+/// Every expanded channel carries its declared SI unit in `field_units`,
+/// the same vocabulary the catalogue reports with.
+#[test]
+fn expanded_channels_carry_their_declared_si_units() {
+    let mut dwelling = Dwelling::from_config(base_xml_config()).expect("base.xml must load");
+    dwelling.step().expect("step");
+    let fields = vec![
+        "gas_power_w".to_string(),
+        "conditioned_living_air_temp_c".to_string(),
+        "aux_strip_frac".to_string(),
+        "end_use_electric_w[hvac_heating]".to_string(),
+        "end_use_fuel_w[hvac_heating]".to_string(),
+        "heat_flow[wall]".to_string(),
+    ];
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("the fields resolve");
+    let units: Vec<&str> = plan
+        .field_units()
+        .iter()
+        .map(|unit| unit.symbol())
+        .collect();
+    assert_eq!(
+        units,
+        vec!["W", "C", "fraction", "W", "W", "W"],
+        "the expanded channels report their declared SI units"
+    );
+
+    let ids = dwelling.thermal_solver().mass_node_ids();
+    let id = ids
+        .first()
+        .expect("the base dwelling carries RC thermal mass");
+    let plan = dwelling
+        .observation_plan(&[format!("mass_node_temp[{}]", id.0)])
+        .expect("the mass node field resolves");
+    assert_eq!(plan.field_units()[0].symbol(), "C");
 }

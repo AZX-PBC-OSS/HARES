@@ -1401,3 +1401,69 @@ def test_batch_step_keeps_the_health_policy_exception_for_a_clamp_limit():
             _zero_buffer(1, len(_OBS_FIELDS)),
             False,
         )
+
+
+def test_observation_plan_exposes_field_units() -> None:
+    """The plan reports each field's SI unit symbol in plan order, the same
+    vocabulary the catalogue uses, so a caller can label every column
+    without re-deriving it from the field name."""
+    dwelling = make_dwelling(duration_s=600)
+    plan = _plan(
+        dwelling,
+        [
+            "outdoor_temp",
+            "total_power_w",
+            "conditioned_living_air_temp_c",
+            "islanded",
+            "aux_strip_frac",
+            "gas_power_w",
+        ],
+    )
+    assert plan.fields == [
+        "outdoor_temp",
+        "total_power_w",
+        "conditioned_living_air_temp_c",
+        "islanded",
+        "aux_strip_frac",
+        "gas_power_w",
+    ]
+    assert plan.field_units == ["C", "W", "C", "bool", "fraction", "W"]
+
+
+def test_observe_into_reads_the_expanded_si_channels() -> None:
+    """The expanded channels resolve and read: the step-derived ones are NaN
+    before the first step and finite after, an absent end use is exactly
+    0.0, and the fixture's lack of electric backup makes aux_strip_frac
+    NaN."""
+    import math
+
+    dwelling = make_dwelling(duration_s=600)
+    fields = [
+        "gas_power_w",
+        "conditioned_living_air_temp_c",
+        "aux_strip_frac",
+        "heat_flow[wall]",
+        "end_use_electric_w[spa_heater]",
+        "end_use_fuel_w[spa_heater]",
+    ]
+    plan = _plan(dwelling, fields)
+
+    before = array("d", bytes(8 * len(fields)))
+    dwelling.observe_into(plan, before)
+    assert all(math.isnan(v) for v in before), "step 0 is the all-NaN row"
+
+    dwelling.step()
+    after = array("d", bytes(8 * len(fields)))
+    dwelling.observe_into(plan, after)
+    assert math.isfinite(after[0]), "gas_power_w is finite after a step"
+    assert math.isfinite(after[1]), "the conditioned living-air channel is finite"
+    assert math.isfinite(after[3]), "heat_flow[wall] is finite after a step"
+    assert math.isnan(after[2]), "no electric backup hardware: aux_strip_frac is NaN"
+    assert after[4] == 0.0, "an absent end use reads exactly 0.0"
+    assert after[5] == 0.0, "an absent end use reads exactly 0.0"
+
+
+def test_observation_plan_rejects_an_unknown_end_use() -> None:
+    dwelling = make_dwelling(duration_s=600)
+    with pytest.raises(RuntimeError, match="unknown end use"):
+        _plan(dwelling, ["end_use_electric_w[not_an_end_use]"])

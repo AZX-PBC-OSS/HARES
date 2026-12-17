@@ -44,6 +44,18 @@ impl PyObservationPlan {
         self.plan.field_names()
     }
 
+    /// The fields' SI unit symbols, in plan order: the same unit
+    /// vocabulary the catalogue reports with, so a caller can label each
+    /// observation column without re-deriving it from the field name.
+    #[getter]
+    pub fn field_units(&self) -> Vec<String> {
+        self.plan
+            .field_units()
+            .into_iter()
+            .map(|unit| unit.symbol().to_string())
+            .collect()
+    }
+
     fn __repr__(&self) -> String {
         format!("ObservationPlan(n_fields={})", self.plan.len())
     }

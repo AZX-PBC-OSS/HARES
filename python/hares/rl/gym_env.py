@@ -404,6 +404,16 @@ def observation_field_bounds(field: str) -> tuple[float, float]:
         return (0.0, 0.1)
     if key == "total_power_w":
         return (-100_000.0, 100_000.0)
+    if key == "gas_power_w":
+        return (0.0, _BROAD_HIGH)
+    if key == "conditioned_living_air_temp_c":
+        return (-80.0, 50.0)
+    if key == "aux_strip_frac":
+        return (0.0, 1.0)
+    if key == "ev_connected":
+        return (0.0, 1.0)
+    if key == "ev_connected_soc":
+        return (0.0, 1.0)
     if key == "reactive_power_var":
         return (-100_000.0, 100_000.0)
     if key == "grid_frequency_hz":
@@ -422,6 +432,18 @@ def observation_field_bounds(field: str) -> tuple[float, float]:
         return (0.0, 1.0)
     if _bracket_name(key, "equipment_power") is not None:
         return (-100_000.0, 100_000.0)
+    if _bracket_name(key, "mass_node_temp") is not None:
+        return (-80.0, 50.0)
+    if _bracket_name(key, "ev_connected") is not None:
+        return (0.0, 1.0)
+    if _bracket_name(key, "ev_connected_soc") is not None:
+        return (0.0, 1.0)
+    if _bracket_name(key, "end_use_electric_w") is not None:
+        return (-100_000.0, 100_000.0)
+    if _bracket_name(key, "end_use_fuel_w") is not None:
+        return (0.0, _BROAD_HIGH)
+    if _bracket_name(key, "heat_flow") is not None:
+        return (_BROAD_LOW, _BROAD_HIGH)
     if key in {"battery_soc", "ev_soc"}:
         return (0.0, 1.0)
     if key in {"time_sin", "time_cos"}:

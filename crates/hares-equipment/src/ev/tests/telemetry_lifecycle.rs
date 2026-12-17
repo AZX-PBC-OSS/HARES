@@ -1124,3 +1124,38 @@ fn ev_departure_at_step_boundary() {
     );
     assert!(ev.soc <= 1.0, "SOC must not exceed 1.0, got {}", ev.soc);
 }
+
+/// The `Equipment::ev_connection_state` hook mirrors the connection-state
+/// telemetry the observation vocabulary reads: the three states map to
+/// their own values, so `ev_connected` / `ev_connected_soc` can
+/// distinguish them without parsing the numeric telemetry code.
+#[test]
+fn ev_connection_state_hook_matches_the_published_state() {
+    let config = ev_config(base_raw());
+    let mut ev = Ev::new(config.clone());
+    let env = sample_env();
+    ev.init(&config, &env).unwrap();
+
+    assert_eq!(
+        crate::Equipment::ev_connection_state(&ev),
+        Some(EvConnectionState::HomePluggedIn)
+    );
+
+    ev.apply_control_unchecked(&ControlSignal::EvPlugIn {
+        state: EvConnectionState::Disconnected,
+    })
+    .unwrap();
+    assert_eq!(
+        crate::Equipment::ev_connection_state(&ev),
+        Some(EvConnectionState::Disconnected)
+    );
+
+    ev.apply_control_unchecked(&ControlSignal::EvPlugIn {
+        state: EvConnectionState::AwayPluggedIn,
+    })
+    .unwrap();
+    assert_eq!(
+        crate::Equipment::ev_connection_state(&ev),
+        Some(EvConnectionState::AwayPluggedIn)
+    );
+}

@@ -861,6 +861,30 @@ hour, in [0, 24), the same instant the step dict's `timestamp` carries),
 `clock_day` (that instant's local date's day of year) and `clock_step`
 (the dwelling's step index).
 
+The plan also labels each field's unit through
+`ObservationPlan.field_units` (the same unit vocabulary the output
+catalogue uses; an actor telemetry channel carries the empty unit because
+the engine does not know its unit), and its channel vocabulary covers
+whole-home fuel power
+(`gas_power_w`), the volume-weighted conditioned living-air temperature
+(`conditioned_living_air_temp_c`), the non-air RC thermal mass nodes
+(`mass_node_temp[<node_id>]`), the electric-resistance strip fraction
+(`aux_strip_frac`), EV home-connection status and connected-only SOC
+(`ev_connected` / `ev_connected[Name]` and `ev_connected_soc` /
+`ev_connected_soc[Name]`), per-standard-end-use electric and fuel rollups
+(`end_use_electric_w[<end_use>]` / `end_use_fuel_w[<end_use>]`), and the
+envelope heat-flow pathways (`heat_flow[<path>]`, one of
+`window_conduction`, `window_solar`, `wall`, `floor`, `roof`,
+`infiltration`, `ventilation`, `natural_ventilation`, `internal_gains`).
+The step- and port-derived channels (`gas_power_w`, `aux_strip_frac`,
+`end_use_*`, `heat_flow[*]`) report NaN before the first step and after
+any restore, until the next completed step. State-backed channels
+(`zone_temp`, `conditioned_living_air_temp_c`, `mass_node_temp`) stay
+valid after a restore to an initialized step; the step-0 observation row
+is all NaN, including after a restore to step 0.
+`Telemetry.gas_power_w` exposes the same completed-step fuel power and
+the same validity guard.
+
 The extension's `batch_step` takes the actions as a C-contiguous
 `(n_envs, n_actions)` float64 buffer (read in place, one row per dwelling;
 `None` steps every dwelling with no actions) and builds no step dicts

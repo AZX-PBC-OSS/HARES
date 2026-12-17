@@ -865,6 +865,50 @@ impl ThermalSolver {
         self.x.as_slice()
     }
 
+    /// The non-air RC thermal mass node ids this solver's state vector
+    /// carries, sorted ascending: the wall, floor, roof and interior-mass
+    /// nodes with positive capacitance, keyed by the solver's stable
+    /// [`crate::NodeId`]. Zone air nodes and zero-capacitance surface
+    /// nodes are excluded, so the observation vocabulary's
+    /// `mass_node_temp[...]` channels read genuine thermal mass rather than
+    /// the air state the zone channels already expose.
+    #[must_use]
+    pub fn mass_node_ids(&self) -> Vec<crate::NodeId> {
+        let zone_air: HashSet<usize> = self.wiring.zone_state_indices.values().copied().collect();
+        let mut ids: Vec<crate::NodeId> = self
+            .wiring
+            .node_index
+            .iter()
+            .filter(|(id, idx)| {
+                !zone_air.contains(idx)
+                    && self
+                        .wiring
+                        .node_capacitances
+                        .get(id)
+                        .copied()
+                        .unwrap_or(0.0)
+                        > 0.0
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids
+    }
+
+    /// The temperature of one RC thermal mass node by its stable
+    /// [`crate::NodeId`], or `None` when the id names no node of this
+    /// solver's state vector. Reads the state row the wiring precomputed,
+    /// so the live observation executor resolves a planned node without
+    /// sorting or allocating.
+    #[must_use]
+    pub fn node_temperature(&self, id: crate::NodeId) -> Option<f64> {
+        self.wiring
+            .node_index
+            .get(&id)
+            .and_then(|&idx| self.x.get(idx))
+            .copied()
+    }
+
     /// Returns current zone temperatures [°C] derived from the state vector,
     /// using the `zone_state_indices` wiring (zone air is a state node).
     pub fn zone_temperatures_c(&self) -> Vec<(ZoneId, f64)> {

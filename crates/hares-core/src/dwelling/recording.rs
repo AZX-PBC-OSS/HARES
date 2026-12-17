@@ -29,11 +29,55 @@ use hares_output::recording::{DiagnosticsBindings, OutputRowBindings, ZoneColumn
 use hares_output::{
     MetricsCalculator, OutputError, RowPlan, RowWriter, StreamingRecorder, unmet_hvac_load_c,
 };
-use hares_types::{EnvironmentState, HaresError, PortSlots, ZoneId};
+use hares_types::{EndUse, EnvironmentState, HaresError, PortSlots, ZoneId};
 
 use crate::Actor;
 
 use super::{Result, StepResult};
+
+/// The electric power (W) one equipment books to the `end_use` column this
+/// step: the shared hybrid DC-PV/Battery attribution the per-end-use
+/// observation channels and the recorder's aggregate columns both read.
+///
+/// A hybrid battery reports a power attribution: its grid-facing AC flow
+/// plus the balanced internal DC transfer books to the battery end use, and
+/// the utilized solar negated books to the PV end use, so the two legs
+/// cancel in the premise total while the battery round-trip efficiency stays
+/// physical. Every other equipment books its net consumption to its own end
+/// use and 0.0 to every other column. `end_use` is the queried column.
+pub(crate) fn attributed_end_use_electric_w(eq: &dyn Equipment, end_use: &EndUse) -> f64 {
+    if let Some(attribution) = eq.power_attribution() {
+        if *end_use == EndUse::BATTERY {
+            return attribution.primary_ac_w + attribution.dc_pv_to_battery_w;
+        }
+        if *end_use == EndUse::PV {
+            return -(attribution.dc_pv_ac_generation_w + attribution.dc_pv_to_battery_w);
+        }
+        return 0.0;
+    }
+    if eq.descriptor().end_use == *end_use {
+        eq.core_output()
+            .flows
+            .electric_w
+            .map_or(0.0, |electric| electric.net_consumption_w())
+    } else {
+        0.0
+    }
+}
+
+/// The fuel power (W) one equipment books to the `end_use` column this step:
+/// its reported fuel consumption when its declared end use matches, 0.0 for
+/// every other column. Fuel has no hybrid split.
+pub(crate) fn attributed_end_use_fuel_w(eq: &dyn Equipment, end_use: &EndUse) -> f64 {
+    if eq.descriptor().end_use == *end_use {
+        eq.core_output()
+            .flows
+            .fuel_w
+            .map_or(0.0, |fuel| fuel.consumption_w)
+    } else {
+        0.0
+    }
+}
 
 /// One frozen envelope column: the gain term that produces its value and
 /// the slot it writes.
@@ -595,19 +639,19 @@ impl RecordingLayer {
             // PV leg is written (matching how frozen schemas omit unmapped
             // mid-run equipment). A PV-only projection has no premise total
             // to balance and keeps the hybrid's utilized solar directly.
-            if let Some(attribution) = eq.power_attribution()
+            if eq.power_attribution().is_some()
                 && let Some(pv_idx) = self.bindings.pv_end_use_slot
                 && (agg_idx_opt.is_some() || dwelling_columns.total_electric.is_none())
             {
                 if let Some(idx) = agg_idx_opt {
                     writer.add(
                         idx,
-                        attribution.primary_ac_w + attribution.dc_pv_to_battery_w,
+                        attributed_end_use_electric_w(eq.as_ref(), &eq.descriptor().end_use),
                     );
                 }
                 writer.add(
                     pv_idx,
-                    -(attribution.dc_pv_ac_generation_w + attribution.dc_pv_to_battery_w),
+                    attributed_end_use_electric_w(eq.as_ref(), &EndUse::PV),
                 );
             } else if let Some(idx) = agg_idx_opt {
                 writer.add(
