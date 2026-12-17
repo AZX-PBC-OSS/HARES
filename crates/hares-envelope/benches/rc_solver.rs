@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::hint::black_box;
+use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use hares_envelope::{
@@ -353,9 +354,12 @@ fn bench_coupled_step_identity(c: &mut Criterion) {
     });
 }
 
-criterion_group!(
-    benches,
-    bench_state_space_step,
+criterion_group! {
+    name = benches;
+    config = Criterion::default()
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2));
+    targets = bench_state_space_step,
     bench_state_space_step_12node,
     bench_discretize,
     bench_discretize_auto,
@@ -363,5 +367,5 @@ criterion_group!(
     bench_full_construction,
     bench_state_space_output,
     bench_coupled_step_identity,
-);
+}
 criterion_main!(benches);

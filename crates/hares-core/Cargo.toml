@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+bench = false
+
 [features]
 # The allocation census's reader (the dwelling's profiling summary) sits
 # in this crate's profiling-gated code, and the counting allocator it

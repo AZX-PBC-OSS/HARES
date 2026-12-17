@@ -182,9 +182,24 @@ impl LoadBlock {
 /// `l + 1`. Walking levels from 0 upward with each level in reverse therefore
 /// visits the whole history newest to oldest, which is exactly the order the
 /// g-function convolution needs.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct AggregatedLoadHistory {
     levels: Vec<VecDeque<LoadBlock>>,
+}
+
+impl Clone for AggregatedLoadHistory {
+    fn clone(&self) -> Self {
+        // Preserve spare capacity as well as the blocks. The benchmark clones
+        // a prepared model immediately before timing one more record, which
+        // must see the same allocation behavior as the continuous model.
+        let mut levels = Vec::with_capacity(self.levels.capacity());
+        levels.extend(self.levels.iter().map(|level| {
+            let mut cloned = VecDeque::with_capacity(level.capacity());
+            cloned.extend(level.iter().copied());
+            cloned
+        }));
+        Self { levels }
+    }
 }
 
 impl AggregatedLoadHistory {
@@ -731,6 +746,28 @@ impl BoreholeGFunctionModel {
             .write()
             .expect("borehole history RwLock poisoned")
             .push(heat_rate_w, dt_s);
+    }
+}
+
+/// A deep copy of the model's immutable configuration and its accumulated
+/// thermal history. `RwLock` is not `Clone`, so the lock is rebuilt around
+/// a copy of the guarded history (read under the same poison convention as
+/// the model's readers). The clone shares nothing with the original: both
+/// histories can be recorded into without affecting the other.
+impl Clone for BoreholeGFunctionModel {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            history: RwLock::new(
+                self.history
+                    .read()
+                    .expect("borehole history RwLock poisoned")
+                    .clone(),
+            ),
+            ts_s: self.ts_s,
+            rb_over_h: self.rb_over_h,
+            rb_per_unit_length: self.rb_per_unit_length,
+        }
     }
 }
 
@@ -1617,6 +1654,65 @@ mod tests {
                  expected={expected_ewt}, tol={tol_ewt}"
             );
         }
+    }
+
+    // --- Clone behavior ---
+
+    /// A clone of a pre-populated, non-default model computes the same
+    /// entering water temperature after the same next load, bit for bit, and
+    /// the two histories then mutate independently.
+    #[test]
+    fn clone_preserves_history_and_mutates_independently() {
+        let env = make_test_env(10.0, 0.0, 35.0, 182.0);
+        let config = BoreholeConfig {
+            borehole_depth_m: 90.0,
+            borehole_radius_m: 0.08,
+            number_of_boreholes: 3,
+            pipe_conductivity_w_per_m_k: 0.5,
+            ..BoreholeConfig::default()
+        };
+        let original = BoreholeGFunctionModel::new(config);
+        for step in 0..200 {
+            original.record_heat_rate(-1_000.0 - step as f64, 3600.0);
+        }
+
+        let clone = original.clone();
+        original.record_heat_rate(-50_000.0, 3600.0);
+        clone.record_heat_rate(-50_000.0, 3600.0);
+        let original_before = original.compute_entering_water_temp(&env);
+        let clone_before = clone.compute_entering_water_temp(&env);
+        assert_eq!(
+            original_before.to_bits(),
+            clone_before.to_bits(),
+            "a clone must preserve its configuration and history through the next load"
+        );
+
+        // Recording into the original leaves the clone's history untouched.
+        original.record_heat_rate(-10_000.0, 3600.0);
+        assert_eq!(
+            clone_before.to_bits(),
+            clone.compute_entering_water_temp(&env).to_bits(),
+            "recording into the original must leave the clone's history unchanged"
+        );
+        let original_after = original.compute_entering_water_temp(&env);
+        assert_ne!(
+            original_before.to_bits(),
+            original_after.to_bits(),
+            "the original's own history must reflect the new load"
+        );
+
+        // Recording into the clone leaves the original where it was.
+        clone.record_heat_rate(50_000.0, 3600.0);
+        assert_eq!(
+            original_after.to_bits(),
+            original.compute_entering_water_temp(&env).to_bits(),
+            "recording into the clone must leave the original's history unchanged"
+        );
+        assert_ne!(
+            clone_before.to_bits(),
+            clone.compute_entering_water_temp(&env).to_bits(),
+            "the clone's own history must reflect the new load"
+        );
     }
 
     // --- helpers ---

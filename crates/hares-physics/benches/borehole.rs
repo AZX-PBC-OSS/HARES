@@ -3,12 +3,15 @@
 //! Measures the combined per-step work of `record_heat_rate` and
 //! `compute_entering_water_temp` over pre-populated load histories at
 //! 60, 8,760, and 35,040 recorded steps for both a 60 s and a 3600 s
-//! timestep. History construction runs in the untimed setup, so the timed
-//! routine measures the steady-state record and convolution cost at the
-//! target history size rather than history construction.
+//! timestep. One template model per `(steps, dt_s)` is built once outside
+//! `bench_function`, so the untimed setup clones an already-populated
+//! history rather than rebuilding it on every batch; the timed routine
+//! measures the steady-state record and convolution cost at the target
+//! history size.
 
 use std::f64::consts::TAU;
 use std::hint::black_box;
+use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
@@ -91,31 +94,38 @@ fn bench_record_and_ewt(c: &mut Criterion) {
             // rather than inside the timed routine: only record_heat_rate and
             // compute_entering_water_temp are measured.
             let load_w = diurnal_load_w(steps, dt_s);
+            // The pre-populated template, built once per `(steps, dt_s)`
+            // outside `bench_function`. The history's binary aggregation
+            // makes the model's `Clone` O(log steps), so the untimed setup
+            // copies it cheaply instead of re-recording every step on every
+            // batch.
+            let template = {
+                let model = BoreholeGFunctionModel::new(BoreholeConfig::default());
+                for step in 0..steps {
+                    model.record_heat_rate(diurnal_load_w(step, dt_s), dt_s);
+                }
+                model
+            };
             group.bench_function(
                 BenchmarkId::new("record_and_ewt", format!("{steps}_steps_dt_{dt_s}s")),
                 |b| {
                     b.iter_batched_ref(
-                        // Untimed setup: pre-populate the full history so the
-                        // timed routine measures the steady-state cost at the
-                        // target step count, never history construction.
-                        || {
-                            let model = BoreholeGFunctionModel::new(BoreholeConfig::default());
-                            for step in 0..steps {
-                                model.record_heat_rate(diurnal_load_w(step, dt_s), dt_s);
-                            }
-                            model
-                        },
-                        // SmallInput amortizes the batch timer over iters/10
-                        // calls (a sub-microsecond routine needs it) and holds
-                        // that many pre-populated models per batch. Each timed
-                        // call borrows its own model, adds exactly one step,
-                        // and excludes model destruction from the timing.
+                        // Untimed setup: clone the pre-populated template so
+                        // the timed routine measures the steady-state cost at
+                        // the target step count, never history construction.
+                        || template.clone(),
+                        // Each timed call borrows its own model, adds exactly
+                        // one step, and excludes model destruction from the
+                        // timing. Fixed 256-model batches keep each clone
+                        // batch L2-resident (under 600 KB at 35,040 steps)
+                        // while amortizing batch timer overhead on short
+                        // histories.
                         |model| {
                             model.record_heat_rate(black_box(load_w), black_box(dt_s));
                             let ewt = model.compute_entering_water_temp(black_box(&env));
                             black_box(ewt);
                         },
-                        BatchSize::SmallInput,
+                        BatchSize::NumIterations(256),
                     );
                 },
             );
@@ -124,5 +134,11 @@ fn bench_record_and_ewt(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_record_and_ewt);
+criterion_group! {
+    name = benches;
+    config = Criterion::default()
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2));
+    targets = bench_record_and_ewt
+}
 criterion_main!(benches);

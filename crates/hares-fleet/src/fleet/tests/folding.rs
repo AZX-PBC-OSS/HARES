@@ -142,6 +142,32 @@ fn fleet_peak_live_home_results_bounded_by_chunk() {
     }
 }
 
+/// Reusing one fleet for another simulation repeats the complete result:
+/// the benchmark hoists the fleet rather than rebuilding it per iteration,
+/// so no invocation-scoped state may leak into the next run.
+#[test]
+fn fleet_reuse_repeats_the_same_result() {
+    let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let fleet = golden_fleet();
+    let report = minutes_15();
+
+    let first = fleet
+        .simulate(&report, 2, chunk(64))
+        .expect("the first run executes");
+    let second = fleet
+        .simulate(&report, 2, chunk(64))
+        .expect("the reused fleet runs again");
+
+    assert_eq!(first.aggregate, second.aggregate);
+    assert_eq!(first.covered_weight, second.covered_weight);
+    assert_eq!(first.homes, second.homes);
+    assert_eq!(first.coverage, second.coverage);
+    assert_eq!(first.n_succeeded, second.n_succeeded);
+    assert_eq!(first.peak_live_home_results, second.peak_live_home_results);
+}
+
 /// The pool cache's identity contract: the same thread count returns
 /// the same process-wide pool, a different count its own. A deleted
 /// cache fails the pointer equality; a cache keyed by anything else

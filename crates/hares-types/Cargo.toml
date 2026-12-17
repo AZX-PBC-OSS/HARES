@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+bench = false
+
 [features]
 observe = []
 # The allocation census's counting allocator: `alloc_count` is compiled

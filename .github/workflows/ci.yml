@@ -216,7 +216,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: bench-check
-      - run: cargo bench --no-run --workspace --locked
+      # The gate compiles the 15 managed bench targets with explicit
+      # -p/--bench selection, so no lib or bin test harness is linked.
+      # CARGO_BUILD_JOBS overrides .cargo/config.toml's committed jobs = 8,
+      # which oversubscribes the 4-vCPU runner once ThinLTO links.
+      - run: CARGO_BUILD_JOBS="$(nproc)" bash .github/scripts/bench-gate.sh check-all-benches
 
   bench-gate-selftest:
     name: "bench gate statistic self-test"
@@ -224,6 +228,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: bash -n .github/scripts/bench-gate.sh
+      - name: Install shellcheck when the runner lacks it
+        run: |
+          if ! command -v shellcheck >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq shellcheck
+          fi
+      - run: shellcheck .github/scripts/bench-gate.sh
       # jq and bash only: the gate's statistic (median), its interleaved
       # pairing and its confirmation logic carry their own proof,
       # including the recorded false positive (a runner stall poisoning a
@@ -552,7 +564,12 @@ jobs:
   bench:
     name: "benchmark regression"
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    # The cheap static and format lanes fail first, so a broken tree does not
+    # pay for the tens-of-minutes benchmark lane. Both are sub-minute gates
+    # with no `if:` condition of their own, so neither can skip and leave the
+    # dependency unmet.
+    needs: [static-checks, format]
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -565,6 +582,11 @@ jobs:
           # so it would restore a stale critcmp after a version bump and the
           # install guard below would then skip the new one.
           cache-bin: false
+      # .cargo/config.toml commits jobs = 8, which oversubscribes the 4-vCPU
+      # runner while ThinLTO links; the environment override matches Cargo's
+      # job count to the runner's cores for both binary builds and the rounds.
+      - name: Match Cargo's job count to the runner's cores
+        run: echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
       # critcmp is pinned and cached rather than compiled from source on every
       # PR: an unpinned `cargo install critcmp` re-resolves and rebuilds the
       # tool on each run, and a newer critcmp export schema would silently
@@ -576,14 +598,28 @@ jobs:
           key: critcmp-0.1.8-${{ runner.os }}
       - name: Install critcmp
         run: command -v critcmp >/dev/null || cargo install critcmp --version 0.1.8 --locked
+      # The base SHA is validated here rather than shortened for logging: a
+      # 40-character commit is what `git checkout` needs, and a truncated value
+      # must be caught before checkout. Empty remains the no-baseline case.
       - name: Resolve baseline commit
         run: |
+          set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            BASE_SHA=$(git ls-remote origin "refs/heads/$BASE_REF" | cut -f1 | cut -c1-10)
+            BASE_SHA=$(git ls-remote origin "refs/heads/$BASE_REF" | cut -f1)
           elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            BASE_SHA=$(git rev-parse "$BEFORE" | cut -c1-10)
+            BASE_SHA=$(git rev-parse "$BEFORE")
           else
             BASE_SHA=""
+          fi
+          if [ -n "$BASE_SHA" ]; then
+            if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::resolved baseline '$BASE_SHA' is not a full 40-character commit SHA"
+              exit 1
+            fi
+            if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+              echo "::error::baseline commit '$BASE_SHA' does not resolve to a commit"
+              exit 1
+            fi
           fi
           echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
         env:
@@ -620,8 +656,12 @@ jobs:
         run: bash .github/scripts/bench-gate.sh build-binaries "$PWD/target/head-bench"
       - name: Run the interleaved paired rounds
         run: |
-          if [ -z "$(ls -A target/base-bench 2>/dev/null)" ]; then
-            echo "::notice::No baseline benchmark binaries could be built at the base commit: comparison skipped"
+          # The baseline commit is the single source of truth: an empty
+          # BASE_SHA skips the comparison even when the shared cache
+          # restored an earlier target/base-bench. baseline-ready owns
+          # that decision (and the nonempty baseline whose build produced
+          # nothing) so the self-test exercises it.
+          if ! bash .github/scripts/bench-gate.sh baseline-ready "$BASE_SHA"; then
             exit 0
           fi
 

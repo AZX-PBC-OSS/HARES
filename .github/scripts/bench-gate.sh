@@ -43,21 +43,41 @@
 #
 # Subcommands:
 #   build-binaries <out-dir>
-#       Build every benchmark target and copy each executable into
-#       <out-dir> under its target name. Run from the tree whose
-#       binaries are wanted. One parallel workspace build is attempted
-#       first, so codegen and linking run across the machine's cores;
-#       only when that build fails does it fall back to one build per
-#       target (so one unbuildable target cannot take the others'
-#       binaries with it). A target the tree cannot build is a warning
-#       (the base's own fixtures may predate it) and its benchmarks are
-#       reported unpaired, never silently compared.
+#       Build every managed runtime benchmark target this tree declares
+#       and copy each executable into <out-dir> under its target name. Run from the
+#       tree whose binaries are wanted. The targets and their owning
+#       packages come from the tree's own cargo metadata, and the build
+#       passes one explicit -p per package and one --bench per target:
+#       never a workspace-wide selector, so the lib/bin test harnesses a
+#       bare `cargo bench` links are not built. One parallel build is
+#       attempted first, so codegen and linking run across the machine's
+#       cores; only when that build fails does it fall back to one build
+#       per target over the same package set (so one unbuildable target
+#       cannot take the others' binaries with it). A target the tree does
+#       not declare is a warning (an older base's fixtures may predate it)
+#       and its benchmarks are reported unpaired, never silently compared.
+#   check-all-benches
+#       Compile every managed bench target (the runtime targets plus the
+#       compile-only ones) with the same explicit -p/--bench selection.
+#       Fails closed when cargo metadata fails, when two packages declare
+#       the same bench name, when a managed target is absent, or when
+#       cargo metadata declares a bench target not classified in
+#       BENCH_TARGETS or COMPILE_ONLY_BENCH_TARGETS.
+#   baseline-ready <base-sha>
+#       Exit zero when the paired comparison has a baseline to run
+#       against, nonzero (a skip, not a failure) with the reason when it
+#       does not: an empty <base-sha> is a run with no baseline commit,
+#       which never compares even when target/base-bench still holds
+#       executables restored from a target cache, and a nonempty
+#       baseline whose build produced no executable is the other skip.
 #   rounds <first> <count> [filter]
 #       Run <count> interleaved rounds, starting at round number <first>,
 #       of every benchmark in target/base-bench and target/head-bench,
 #       alternating the two sides per benchmark and flipping their order
-#       each round. Each round saves the criterion baselines base-r<k>
-#       and head-r<k> and exports them to
+#       each round. Every run passes --noplot (Criterion's discarded
+#       SVG/HTML plots are not rendered) and logs a UTC ISO-8601 start and
+#       end line naming the round, side, and target. Each round saves the
+#       criterion baselines base-r<k> and head-r<k> and exports them to
 #       target/bench-rounds/{base,head}-r<k>.json. The optional filter is
 #       criterion's positional FILTER (the confirmation re-runs only the
 #       flagged ids). A base-side binary may be absent or fail on an older
@@ -109,28 +129,26 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The benchmark targets the gate runs, in the order cargo benches them.
 # One list, owned here, so the workflow names none of them.
 BENCH_TARGETS=(
-    single_building fleet rl_step rc_solver metrics_request
+    single_building fleet fleet_snapshot rl_step rc_solver metrics_request
     rl_episode output_row_plan diagnostics_report thermal_step checkpoint
     invariant_cost borehole psychrometrics
 )
+
+# The bench targets the gate compiles but never runs: they prove the
+# workspace's bench set stays compilable (the Python extension's benches),
+# and no gated round measures them.
+COMPILE_ONLY_BENCH_TARGETS=(rl_batch_step python_equipment)
 
 # The per-target accepted ceilings: the ratio a target's benchmarks may
 # hold before the gate calls it a regression. Every target absent from
 # this map gates at the default THRESHOLD_RATIO above.
 #
-# The map holds no entries now. Row 83's acceptance recorded the RC split
-# rule's bench cost here (rl_episode and rl_step at 2.30: the rule's
-# diffusion-length resolution took the synthetic path's state count from
-# 6 to 91 per assembly, the measured medians up to 2.077x over three
-# rounds at a rel stddev under 1 percent), and the model-reduction row
-# reclaimed it: the assembled layer chains condense to five-node
-# band-limited ladders matched to their own ISO 13786 propagator
-# response, the state count falls to 31, and the paired medians measure
-# 0.64x to 1.00x against the accepted-cost base - every benchmark inside
-# the default the map's absence restores. The mechanism stays as the
-# operator's disposition path for a future hot-path cost: an entry
-# records the measured cost and the row that bought it, the way row
-# 83's did.
+# The map holds no entries now. Previously, the RC layer-splitting change
+# carried a temporary ceiling here for rl_episode and rl_step (2.30) until
+# ISO 13786 ladder model reduction reclaimed that cost and brought every
+# benchmark back within the default threshold. The mechanism stays as the
+# disposition path for any future deliberate hot-path cost: an entry
+# records the measured ratio and the justification for accepting it.
 declare -A ACCEPTED_RATIOS=()
 
 # One target's ceiling: its accepted ratio from ACCEPTED_RATIOS, the
@@ -156,6 +174,7 @@ ceiling_map() {
 # The one ratio program both comparisons share. $stat selects the
 # estimate (median in the gate, mean only in the test matrix to show the
 # old false positive).
+# shellcheck disable=SC2016 # the single-quoted jq program's $stat/$base/$curr are jq variables, not shell
 JQ_RATIOS='
 def median:
   sort as $s
@@ -325,6 +344,28 @@ cmd_paired() {
     run_paired "$@"
 }
 
+# Extract every bench target this tree declares, one `name<TAB>package`
+# line per target, from the tree's own cargo metadata. The owning package
+# is what `-p` needs; a name two packages share cannot be selected by
+# `--bench <name>`, so it is an error rather than a silent pick. A
+# metadata failure fails closed: the gate never guesses its target set.
+discover_bench_targets() {
+    local metadata
+    if ! metadata="$(cargo metadata --locked --no-deps --format-version 1)"; then
+        echo "::error::cargo metadata failed: cannot discover this tree's bench targets" >&2
+        return 1
+    fi
+    jq -r '
+        [ .packages[] | .name as $pkg
+          | .targets[] | select(.kind | index("bench"))
+          | { name: .name, package: $pkg } ]
+        | ([ .[].name ] | group_by(.) | map(select(length > 1) | .[0])) as $dups
+        | if ($dups | length) > 0
+          then error("duplicate bench target name(s) across packages: \($dups | join(", "))")
+          else . end
+        | .[] | "\(.name)\t\(.package)"' <<<"$metadata"
+}
+
 # Extract the executable each named target's bench compiler-artifact
 # record carries from one cargo JSON message stream and copy it into
 # <out> under the target's name. A target the stream does not carry is a
@@ -360,8 +401,8 @@ cmd_build_binaries() {
     mkdir -p "$out"
 
     # The output directory can be restored from a target cache. Remove every
-    # managed name up front so a target this tree does not produce stays
-    # unpaired instead of running an earlier tree's executable.
+    # managed name before any fallible discovery so a failed build cannot
+    # leave an earlier tree's executable available for a paired round.
     local target
     for target in "${BENCH_TARGETS[@]}"; do
         if ! rm -f "$out/$target"; then
@@ -369,6 +410,21 @@ cmd_build_binaries() {
             return 1
         fi
     done
+
+    # This tree's own bench targets: the base checkout can predate a target
+    # the head adds, and only the targets the tree declares can be built
+    # here. The mapping also fails closed on a name two packages share,
+    # which no `--bench <name>` selection could disambiguate.
+    local discovery
+    if ! discovery="$(discover_bench_targets)"; then
+        return 1
+    fi
+    local -A package_of=()
+    local name package
+    while IFS=$'\t' read -r name package; do
+        [ -n "$name" ] || continue
+        package_of["$name"]="$package"
+    done <<<"$discovery"
 
     # On x86_64, stabilize function, loop, and branch alignment to 64-byte
     # cache/op-cache lines symmetrically across both base and head binaries so
@@ -379,23 +435,47 @@ cmd_build_binaries() {
         bench_rustflags="${bench_rustflags:+$bench_rustflags }-C llvm-args=--align-all-functions=6 -C llvm-args=--align-loops=64 -C llvm-args=--x86-align-branch-boundary=32 -C llvm-args=--x86-align-branch=fused+jcc+jmp"
     fi
 
-    # Fast path: one parallel workspace build. cargo benches every target
-    # in one invocation, so LLVM codegen and the link steps run across the
-    # machine's cores instead of once per target serially.
+    # The present runtime targets and the deduplicated packages that own
+    # them, in BENCH_TARGETS order. A target this tree does not declare is
+    # warned here, once, and never enters either flag list: an older base
+    # keeps the remaining targets on the parallel fast path.
+    local present_targets=() pkg_flags=() bench_flags=() seen_pkgs=" "
+    for target in "${BENCH_TARGETS[@]}"; do
+        if [ -z "${package_of[$target]:-}" ]; then
+            echo "::warning::bench target '$target' does not exist here: its benchmarks are unpaired" >&2
+            continue
+        fi
+        present_targets+=("$target")
+        bench_flags+=(--bench "$target")
+        package="${package_of[$target]}"
+        case "$seen_pkgs" in
+            *" $package "*) ;;
+            *) seen_pkgs="$seen_pkgs$package "; pkg_flags+=(-p "$package") ;;
+        esac
+    done
+
+    if [ "${#present_targets[@]}" -eq 0 ]; then
+        echo "no managed bench target exists in this tree: nothing to build" >&2
+        return 1
+    fi
+
+    # Fast path: one parallel build of every present target. Both this path
+    # and the fallback below pass the same deduplicated -p package set, so
+    # feature unification cannot diverge between them; cargo selects the
+    # named bench targets from those packages.
     local manifest copied=0
-    if manifest="$(RUSTFLAGS="$bench_rustflags" cargo bench --workspace --no-run --message-format=json --locked)"; then
-        if ! copied="$(copy_bench_binaries "$manifest" "$out" "${BENCH_TARGETS[@]}")"; then
+    if manifest="$(RUSTFLAGS="$bench_rustflags" cargo bench --no-run --message-format=json --locked "${pkg_flags[@]}" "${bench_flags[@]}")"; then
+        if ! copied="$(copy_bench_binaries "$manifest" "$out" "${present_targets[@]}")"; then
             return 1
         fi
     else
-        # Fallback: a workspace build one target's failure takes down (an
-        # older base tree's fixture, say) must not take the other targets'
-        # binaries with it. Build and extract one target at a time; a
-        # target that does not build is a warning and its benchmarks are
-        # reported unpaired.
+        # Fallback: a build one target's failure takes down must not take
+        # the other targets' binaries with it. Build and extract one target
+        # at a time over the same package set; a target that does not build
+        # is a warning and its benchmarks are reported unpaired.
         local target_copied
-        for target in "${BENCH_TARGETS[@]}"; do
-            if ! manifest="$(RUSTFLAGS="$bench_rustflags" cargo bench --no-run --message-format=json --bench "$target" --locked)"; then
+        for target in "${present_targets[@]}"; do
+            if ! manifest="$(RUSTFLAGS="$bench_rustflags" cargo bench --no-run --message-format=json --locked "${pkg_flags[@]}" --bench "$target")"; then
                 echo "::warning::bench target '$target' does not build here: its benchmarks are unpaired" >&2
                 continue
             fi
@@ -413,6 +493,86 @@ cmd_build_binaries() {
     echo "built $copied benchmark binaries into $out"
 }
 
+# Compile the workspace's whole managed bench set with the same explicit
+# -p/--bench selection build-binaries uses, and nothing else: no alignment
+# RUSTFLAGS, no binary copying, and no lib or bin test harness. This is the
+# cheap bench-check gate, so a missing managed target, an unclassified
+# metadata bench target, or a metadata failure all fail closed rather than
+# silently narrowing what compiled.
+cmd_check_all_benches() {
+    local discovery
+    if ! discovery="$(discover_bench_targets)"; then
+        return 1
+    fi
+    local -A package_of=()
+    local name package
+    while IFS=$'\t' read -r name package; do
+        [ -n "$name" ] || continue
+        package_of["$name"]="$package"
+    done <<<"$discovery"
+
+    local managed=("${BENCH_TARGETS[@]}" "${COMPILE_ONLY_BENCH_TARGETS[@]}")
+    local -A is_managed=()
+    local missing=()
+    local target
+    for target in "${managed[@]}"; do
+        is_managed["$target"]=1
+        if [ -z "${package_of[$target]:-}" ]; then
+            missing+=("$target")
+        fi
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        echo "::error::managed bench target(s) absent from cargo metadata: ${missing[*]}" >&2
+        return 1
+    fi
+
+    local unclassified=()
+    for name in "${!package_of[@]}"; do
+        if [ -z "${is_managed[$name]:-}" ]; then
+            unclassified+=("$name")
+        fi
+    done
+    if [ "${#unclassified[@]}" -gt 0 ]; then
+        local sorted_unclassified
+        sorted_unclassified="$(printf '%s\n' "${unclassified[@]}" | sort | tr '\n' ' ')"
+        sorted_unclassified="${sorted_unclassified% }"
+        echo "::error::unclassified bench target(s) in cargo metadata (add each to BENCH_TARGETS or COMPILE_ONLY_BENCH_TARGETS): $sorted_unclassified" >&2
+        return 1
+    fi
+
+    local pkg_flags=() bench_flags=() seen_pkgs=" "
+    for target in "${managed[@]}"; do
+        bench_flags+=(--bench "$target")
+        package="${package_of[$target]}"
+        case "$seen_pkgs" in
+            *" $package "*) ;;
+            *) seen_pkgs="$seen_pkgs$package "; pkg_flags+=(-p "$package") ;;
+        esac
+    done
+
+    cargo bench --no-run --locked "${pkg_flags[@]}" "${bench_flags[@]}"
+}
+
+# Whether this run has a baseline to compare against. The baseline's
+# commit is the single source of truth: a run with no baseline commit (an
+# empty BASE_SHA on workflow_dispatch or an all-zero push BEFORE) never
+# compares, even when target/base-bench still holds executables restored
+# from a target cache. A nonempty baseline whose build produced no
+# executable is the other skip. Prints the reason and returns nonzero to
+# skip, zero to compare.
+cmd_baseline_ready() {
+    local base_sha="${1:-}"
+    if [ -z "$base_sha" ]; then
+        echo "::notice::No baseline commit for this run: comparison skipped"
+        return 1
+    fi
+    if [ -z "$(find target/base-bench -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+        echo "::notice::No baseline benchmark binaries could be built at the base commit: comparison skipped"
+        return 1
+    fi
+    return 0
+}
+
 cmd_rounds() {
     local first="${1:?rounds needs a first round number}"
     local count="${2:?rounds needs a round count}"
@@ -424,11 +584,12 @@ cmd_rounds() {
     [ -d "$bin_dir_base" ] || { echo "no base bench binaries at $bin_dir_base" >&2; return 2; }
     mkdir -p "$out"
 
-    local k r side target
+    local k r side target last
+    last=$((first + count - 1))
     # rust-cache restores target/criterion. Remove only the baselines this
     # invocation owns so a missing or failed run cannot export an earlier
     # sitting's numbers; unrelated local baselines stay untouched.
-    for r in $(seq "$first" $((first + count - 1))); do
+    for ((r = first; r <= last; r++)); do
         if [ -d target/criterion ]; then
             find target/criterion -type d \
                 \( -name "base-r$r" -o -name "head-r$r" \) \
@@ -436,7 +597,7 @@ cmd_rounds() {
         fi
     done
 
-    for k in $(seq "$first" $((first + count - 1))); do
+    for ((k = first; k <= last; k++)); do
         for target in "${BENCH_TARGETS[@]}"; do
             # Odd rounds run base then head, even rounds the reverse: a
             # positional effect (the sitting's own warm-up, a co-tenant
@@ -459,7 +620,7 @@ cmd_rounds() {
         done
     done
 
-    for r in $(seq "$first" $((first + count - 1))); do
+    for ((r = first; r <= last; r++)); do
         for side in base head; do
             local f="$out/$side-r$r.json"
             # A critcmp that exits 0 having recorded nothing (a truncated
@@ -476,7 +637,7 @@ cmd_rounds() {
             fi
         done
     done
-    echo "wrote the base and head exports for rounds $(seq -s, "$first" $((first + count - 1))) to $out"
+    echo "wrote the base and head exports for rounds $(seq -s, "$first" "$last") to $out"
 }
 
 run_round() {
@@ -492,12 +653,18 @@ run_round() {
         echo "::warning::base/$target has no binary: its benchmarks are unpaired this round" >&2
         return 0
     fi
-    local args=(--bench --save-baseline "$side-r$round")
+    local args=(--bench --noplot --save-baseline "$side-r$round")
     if [ -n "$filter" ]; then
         args+=("$filter")
     fi
-    echo "== round $round $side/$target"
-    if ! "$bin" "${args[@]}"; then
+    # One UTC ISO-8601 start and end line per (round, side, target): the pair
+    # is the per-target duration record, so a slow or stalled target is
+    # auditable from the job log instead of inferred from the whole step.
+    printf '== %s round %s start %s/%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$round" "$side" "$target"
+    local rc=0
+    "$bin" "${args[@]}" || rc=$?
+    printf '== %s round %s end %s/%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$round" "$side" "$target"
+    if [ "$rc" -ne 0 ]; then
         if [ "$side" = head ]; then
             echo "::error::head/$target failed in round $round: the current benchmark did not run" >&2
             return 1
@@ -518,8 +685,10 @@ cmd_table() {
     local payload="${1:-$(cat)}"
     echo '| benchmark | baseline median (ns) | current median (ns) | delta | per-round (head/base) | rel stddev | rel MAD |'
     echo '|---|---:|---:|---:|---|---:|---:|'
-    jq -r '.regressions[] |
-      "| `\(.name)` | \(.baseline_ns) | \(.current_ns) | +\(.pct_slower)% | \((.per_round_pct // []) as $r | if ($r | length) == 0 then "n/a" else ([$r[] | select(. != null) | "+\(.)%"] | join(", ")) end) | \(if .rel_stddev_pct == null then "n/a" else "\(.rel_stddev_pct)%" end) | \(if .rel_mad_pct == null then "n/a" else "\(.rel_mad_pct)%" end) |"' <<<"$payload"
+    jq -r '
+      def signed_pct: if . >= 0 then "+\(.)%" else "\(.)%" end;
+      .regressions[] |
+      "| `\(.name)` | \(.baseline_ns) | \(.current_ns) | \(.pct_slower | signed_pct) | \((.per_round_pct // []) as $r | if ($r | length) == 0 then "n/a" else ([$r[] | select(. != null) | signed_pct] | join(", ")) end) | \(if .rel_stddev_pct == null then "n/a" else "\(.rel_stddev_pct)%" end) | \(if .rel_mad_pct == null then "n/a" else "\(.rel_mad_pct)%" end) |"' <<<"$payload"
 }
 
 cmd_test() {
@@ -729,6 +898,20 @@ cmd_test() {
     check "table renders the rel stddev column" 1 \
         "$(grep -c 'rel stddev' <<<"$table_out")"
 
+    # 9b. A per-round ratio below 1.00 is a negative delta and must carry
+    #     one sign: the old formatter rendered "+-2.3%". The payload is a
+    #     real confirmed regression with one round's ratio moved below 1.
+    local neg_payload neg_table
+    neg_payload="$(jq '.regressions[0].per_round_pct = [-2.3, 4] | .regressions[0].pct_slower = 3' \
+        <<<"$real_confirmed")"
+    neg_table="$(cmd_table <<<"$neg_payload")"
+    check "table formats a negative per-round delta with one sign" 1 \
+        "$(grep -cF '| -2.3%' <<<"$neg_table")"
+    check "table never renders a doubled sign" 0 \
+        "$(grep -cE '\+-[0-9]' <<<"$neg_table")"
+    check "table still renders the positive delta with a plus" 1 \
+        "$(grep -cF '| +3%' <<<"$neg_table")"
+
     # 10. The round's export guard: a critcmp that exits 0 having recorded
     #     nothing (a truncated write) or a document whose shape it cannot
     #     read leaves no count, and the round fails. Stub binaries in a
@@ -786,10 +969,12 @@ STUB
     ( cd "$stub" && PATH="$scratch/bin:$PATH" \
         STUB_CRITCMP_EXPORT="$fx/clean-baseline.json" \
         bash "$SCRIPT_DIR/bench-gate.sh" rounds 1 1 ) \
-        >/dev/null 2>"$scratch/head-failure-err" || stub_rc=$?
+        >"$scratch/head-failure-out" 2>"$scratch/head-failure-err" || stub_rc=$?
     check "a failed head benchmark fails even with restored exports" 1 "$stub_rc"
     check "the failed head benchmark names the failing side and target" 1 \
         "$(grep -c 'head/fleet failed in round 1' "$scratch/head-failure-err")"
+    check "a failed head benchmark still logs its UTC end" 1 \
+        "$(grep -cE '^== [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z round 1 end head/fleet$' "$scratch/head-failure-out")"
     check "the round's stale base and head baselines are removed" 0 \
         "$(find "$stub/target/criterion" -type d \( -name base-r1 -o -name head-r1 \) | wc -l)"
     check "an unrelated Criterion baseline survives the cleanup" 1 \
@@ -802,11 +987,67 @@ STUB
     #     side of its own round instead of accumulating on one side. The
     #     stub workspace's own log names each run in order.
     local flip_log first_target="${BENCH_TARGETS[0]}"
-    flip_log="$( cd "$stub" && bash "$SCRIPT_DIR/bench-gate.sh" rounds 1 2 2>/dev/null || true )"
-    check "an odd round runs the base side first" "== round 1 base/$first_target" \
-        "$(grep -m1 '^== round 1 ' <<<"$flip_log")"
-    check "an even round runs the head side first" "== round 2 head/$first_target" \
-        "$(grep -m1 '^== round 2 ' <<<"$flip_log")"
+    flip_log="$( cd "$stub" && bash "$SCRIPT_DIR/bench-gate.sh" rounds 1 2 2>/dev/null )" || true
+    check "an odd round runs the base side first" 1 \
+        "$(grep -cE "^== .* round 1 start base/$first_target\$" <<<"$flip_log")"
+    check "an even round runs the head side first" 1 \
+        "$(grep -cE "^== .* round 2 start head/$first_target\$" <<<"$flip_log")"
+    check "every run logs a UTC ISO-8601 start and end stamp" \
+        "$(grep -c '^== ' <<<"$flip_log")" \
+        "$(grep -cE '^== [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z round [12] (start|end) ' <<<"$flip_log")"
+
+    # 11b. run_round's own contract: the benchmark executable gets
+    #      --noplot beside --bench and --save-baseline, and each run is
+    #      bracketed by a UTC start and end line. A logging stub records
+    #      the argv it was handed.
+    local rr_dir="$scratch/rr" rr_log="$scratch/rr-args.log" rr_out="$scratch/rr-out.log"
+    mkdir -p "$rr_dir/target/head-bench"
+    cat > "$rr_dir/target/head-bench/rl_step" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$STUB_BIN_LOG"
+exit 0
+STUB
+    chmod +x "$rr_dir/target/head-bench/rl_step"
+    : > "$rr_log"
+    ( cd "$rr_dir" && export STUB_BIN_LOG="$rr_log" && run_round head rl_step 2 ) >"$rr_out" 2>&1
+    check "run_round passes --bench --noplot --save-baseline <side-round>" \
+        "--bench --noplot --save-baseline head-r2" "$(cat "$rr_log")"
+    check "run_round logs a UTC ISO-8601 start line per (round, side, target)" 1 \
+        "$(grep -cE '^== [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z round 2 start head/rl_step$' "$rr_out")"
+    check "run_round logs a UTC ISO-8601 end line per (round, side, target)" 1 \
+        "$(grep -cE '^== [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z round 2 end head/rl_step$' "$rr_out")"
+
+    # 11c. The baseline guard: the baseline commit is the single source of
+    #      truth, so an empty BASE_SHA skips the comparison even when
+    #      target/base-bench still holds executables restored from a target
+    #      cache. The workflow branches on this command, so the cached
+    #      directory must not reach cmd_rounds. A nonempty baseline whose
+    #      build produced nothing is the other skip.
+    local cached_sha="0123456789abcdef0123456789abcdef01234567"
+    local guard_rc
+    rm -rf "$stub/target/bench-rounds"
+    ( cd "$stub" && if bash "$SCRIPT_DIR/bench-gate.sh" baseline-ready ""; then
+        bash "$SCRIPT_DIR/bench-gate.sh" rounds 1 1
+    fi ) >/dev/null 2>&1 || true
+    check "an empty baseline never runs a round against cached base binaries" 0 \
+        "$(test -e "$stub/target/bench-rounds" && echo 1 || echo 0)"
+    guard_rc=0
+    ( cd "$stub" && bash "$SCRIPT_DIR/bench-gate.sh" baseline-ready "" ) \
+        >"$scratch/empty-sha-err" 2>&1 || guard_rc=$?
+    check "an empty baseline skips the comparison" 1 "$guard_rc"
+    check "an empty baseline names the reason" 1 \
+        "$(grep -c 'No baseline commit for this run' "$scratch/empty-sha-err")"
+    guard_rc=0
+    ( cd "$stub" && bash "$SCRIPT_DIR/bench-gate.sh" baseline-ready "$cached_sha" ) \
+        >/dev/null 2>&1 || guard_rc=$?
+    check "a nonempty baseline with cached binaries compares" 0 "$guard_rc"
+    guard_rc=0
+    mkdir -p "$scratch/empty-base/target/base-bench"
+    ( cd "$scratch/empty-base" && bash "$SCRIPT_DIR/bench-gate.sh" baseline-ready "$cached_sha" ) \
+        >"$scratch/no-bins-err" 2>&1 || guard_rc=$?
+    check "a nonempty baseline whose build produced nothing skips" 1 "$guard_rc"
+    check "a failed baseline build names the reason" 1 \
+        "$(grep -c 'No baseline benchmark binaries could be built' "$scratch/no-bins-err")"
 
     # 12. The comparison's read: an export whose estimates it cannot read
     #     (a criterion schema the critcmp export no longer carries under
@@ -826,7 +1067,7 @@ STUB
 
     # 13. The per-target accepted ceilings: a benchmark is judged by its
     #     OWN target's ceiling, not one global threshold. The map holds
-    #     no entries now (the model-reduction row reclaimed the split
+    #     no entries now (ladder model reduction reclaimed the split
     #     rule's accepted cost), so the default path pins with the
     #     fixtures as they stand: the past-ceiling pair and the ~1.5x
     #     pair both flag, and the flag records the default 1.20 it
@@ -853,6 +1094,7 @@ STUB
     check "the default governs: the ~1.5x pair flags too" 3 \
         "$(count <<<"$ceiling_pass")"
 
+    # shellcheck disable=SC2034 # dynamic scope carries into threshold_for via run_flag
     local -A ACCEPTED_RATIOS=([rl_episode]="2.30")
     ceiling_flag="$(run_flag "$fx/accepted-ceiling-baseline.json" \
         "$fx/accepted-ceiling-flag-current.json" median)"
@@ -875,14 +1117,40 @@ STUB
         "$(run_flag "$scratch/mr-ceiling-baseline.json" \
             "$scratch/mr-ceiling-pass-current.json" median | count)"
 
-    # 14. build-binaries: the parallel workspace fast path and the
-    #     per-target fallback. A stub cargo stands in for the real build:
-    #     the workspace invocation emits one compiler-artifact record per
-    #     BENCH_TARGETS entry, and each per-target invocation emits one.
-    #     jq and bash only: no Rust build. The fast-path case fails every
-    #     per-target invocation, so it passes only when the one workspace
-    #     build produced the binaries; the fallback case fails the
-    #     workspace build, so it passes only when the per-target loop ran.
+    # 14. build-binaries and check-all-benches: the target set and its
+    #     owning packages come from cargo metadata, and every build passes
+    #     explicit -p/--bench flags (never a workspace-wide selector). A
+    #     stub cargo supplies the metadata and records each invocation's
+    #     argv; the fast path fails a multi-target invocation and the
+    #     fallback a single-target one, so each test proves which path ran.
+    #     jq and bash only: no Rust build.
+    stub_metadata() {
+        jq -n --arg pairs "$1" '
+          ($pairs | split(" ")
+            | map(split(":") | {name: .[0], package: .[1]})
+            | group_by(.package)
+            | map({ name: .[0].package,
+                   targets: [ .[] | { name: .name, kind: ["bench"] } ] })) as $packages
+          | { packages: $packages }'
+    }
+    argv_pkgs() {
+        # The argument is one recorded argv line; word-splitting it is the point.
+        # shellcheck disable=SC2086
+        printf '%s\n' $1 | awk 'p{print; p=0} $0=="-p"{p=1}' | sort -u | tr '\n' ' '
+    }
+    argv_benches() {
+        # The argument is one recorded argv line; word-splitting it is the point.
+        # shellcheck disable=SC2086
+        printf '%s\n' $1 | awk 'p{print; p=0} $0=="--bench"{p=1}' | sort | tr '\n' ' '
+    }
+    broad_selector() {
+        grep -cE -- '--workspace|--benches|--all-targets|--lib|--bins|--tests' <<<"$1" || true
+    }
+
+    local benches_pairs metadata_full
+    benches_pairs="single_building:hares-core fleet:hares-core fleet_snapshot:hares-core rl_step:hares-core metrics_request:hares-core rl_episode:hares-core output_row_plan:hares-core diagnostics_report:hares-core checkpoint:hares-core invariant_cost:hares-core rc_solver:hares-envelope thermal_step:hares-envelope borehole:hares-physics psychrometrics:hares-physics rl_batch_step:hares-python python_equipment:hares-python"
+    metadata_full="$(stub_metadata "$benches_pairs")"
+
     local build_execs="$scratch/build-execs"
     mkdir -p "$build_execs"
     local target
@@ -890,93 +1158,185 @@ STUB
         printf '#!/bin/sh\nexit 0\n' > "$build_execs/$target"
         chmod +x "$build_execs/$target"
     done
+
     cat > "$scratch/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-workspace=0
-bench_target=""
+printf 'cargo %s\n' "$*" >> "$STUB_CARGO_LOG"
+sub="${1:-}"
+shift || true
+if [ "$sub" = "metadata" ]; then
+    if [ "${STUB_CARGO_METADATA_FAIL:-0}" = "1" ]; then
+        echo "stub cargo: metadata failed" >&2
+        exit 1
+    fi
+    printf '%s\n' "$STUB_CARGO_METADATA"
+    exit 0
+fi
+benches=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --workspace) workspace=1 ;;
-        --bench) shift; bench_target="$1" ;;
+        --bench) shift; benches+=("${1:-}") ;;
     esac
-    shift
+    shift || true
 done
-emit() {
-    printf '{"reason":"compiler-artifact","executable":"%s/%s","target":{"name":"%s","kind":["bench"]}}\n' \
-        "$STUB_CARGO_EXEC_DIR" "$1" "$1"
-}
-if [ "$workspace" -eq 1 ]; then
-    if [ "${STUB_CARGO_WORKSPACE_OK:-0}" != "1" ]; then
-        echo "stub cargo: the workspace build fails" >&2
-        exit 1
-    fi
-    for t in $STUB_CARGO_TARGETS; do
-        if [ "${STUB_CARGO_SKIP_TARGET:-}" != "$t" ]; then emit "$t"; fi
-    done
-else
-    if [ "${STUB_CARGO_FAIL_BENCH:-0}" = "1" ]; then
-        echo "stub cargo: the per-target build is not the fast path" >&2
-        exit 1
-    fi
-    if [ "${STUB_CARGO_FAIL_TARGET:-}" = "$bench_target" ]; then
-        echo "stub cargo: $bench_target fails" >&2
-        exit 1
-    fi
-    emit "$bench_target"
+if [ "${#benches[@]}" -gt 1 ] && [ "${STUB_CARGO_FASTPATH_FAIL:-0}" = "1" ]; then
+    echo "stub cargo: the parallel build fails" >&2
+    exit 1
 fi
+if [ "${#benches[@]}" -eq 1 ] && [ "${STUB_CARGO_FALLBACK_FAIL:-0}" = "1" ]; then
+    echo "stub cargo: per-target builds are disabled" >&2
+    exit 1
+fi
+for t in "${benches[@]}"; do
+    if [ -n "${STUB_CARGO_SKIP_TARGET:-}" ] && [ "$t" = "$STUB_CARGO_SKIP_TARGET" ]; then
+        continue
+    fi
+    if [ -n "${STUB_CARGO_FAIL_TARGET:-}" ] && [ "$t" = "$STUB_CARGO_FAIL_TARGET" ]; then
+        echo "stub cargo: $t fails to build" >&2
+        exit 1
+    fi
+    printf '{"reason":"compiler-artifact","executable":"%s/%s","target":{"name":"%s","kind":["bench"]}}\n' \
+        "$STUB_CARGO_EXEC_DIR" "$t" "$t"
+done
 STUB
     chmod +x "$scratch/bin/cargo"
 
-    local build_out="$scratch/build-out" build_rc
-    local targets_line="${BENCH_TARGETS[*]}"
+    local build_out="$scratch/build-out" build_rc build_log="$scratch/cargo-args.log"
 
-    # Fast path: the workspace build succeeds and every per-target build
-    # fails, so the binaries exist only if the one parallel build made them.
-    rm -rf "$build_out"
+    # Fast path: the parallel build succeeds and per-target builds are
+    # disabled, so the binaries exist only if the one parallel build made
+    # them, and its argv is the one to inspect.
+    rm -rf "$build_out"; : > "$build_log"
     build_rc=0
     (
-        export PATH="$scratch/bin:$PATH"
-        export STUB_CARGO_EXEC_DIR="$build_execs"
-        export STUB_CARGO_TARGETS="$targets_line"
-        export STUB_CARGO_WORKSPACE_OK=1
-        export STUB_CARGO_FAIL_BENCH=1
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$build_log" \
+        STUB_CARGO_METADATA="$metadata_full" \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
+        STUB_CARGO_FALLBACK_FAIL=1 \
         cmd_build_binaries "$build_out"
     ) >/dev/null 2>&1 || build_rc=$?
-    check "build-binaries: the workspace fast path succeeds" 0 "$build_rc"
-    check "build-binaries: the fast path copies every target" "${#BENCH_TARGETS[@]}" \
+    check "build-binaries: the parallel fast path succeeds" 0 "$build_rc"
+    check "build-binaries: the fast path copies every runtime target" "${#BENCH_TARGETS[@]}" \
         "$(find "$build_out" -maxdepth 1 -type f | wc -l)"
+    local fast_argv
+    fast_argv="$(grep '^cargo bench' "$build_log" | head -1)"
+    check "build-binaries: metadata is locked and excludes dependencies" \
+        "cargo metadata --locked --no-deps --format-version 1" \
+        "$(grep '^cargo metadata' "$build_log")"
+    check "build-binaries: the fast path names no broad selector" 0 \
+        "$(broad_selector "$fast_argv")"
+    check "build-binaries: the fast path deduplicates the owning packages" \
+        "hares-core hares-envelope hares-physics " "$(argv_pkgs "$fast_argv")"
+    check "build-binaries: the fast path names exactly the runtime targets" \
+        "$(printf '%s\n' "${BENCH_TARGETS[@]}" | sort | tr '\n' ' ')" \
+        "$(argv_benches "$fast_argv")"
+    check "build-binaries: the fast path makes one build call" 1 \
+        "$(grep -c '^cargo bench' "$build_log")"
 
-    # Fallback: the workspace build fails, so the per-target loop builds
-    # and extracts one target at a time and every target still lands.
-    rm -rf "$build_out"
+    # Fallback: the parallel build fails, so each target lands from its own
+    # invocation, every invocation carries the fast path's package set, and
+    # no invocation carries a broad selector.
+    rm -rf "$build_out"; : > "$build_log"
     build_rc=0
     (
-        export PATH="$scratch/bin:$PATH"
-        export STUB_CARGO_EXEC_DIR="$build_execs"
-        export STUB_CARGO_TARGETS="$targets_line"
-        export STUB_CARGO_WORKSPACE_OK=0
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$build_log" \
+        STUB_CARGO_METADATA="$metadata_full" \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
+        STUB_CARGO_FASTPATH_FAIL=1 \
         cmd_build_binaries "$build_out"
     ) >/dev/null 2>&1 || build_rc=$?
     check "build-binaries: the per-target fallback succeeds" 0 "$build_rc"
-    check "build-binaries: the fallback copies every target" "${#BENCH_TARGETS[@]}" \
+    check "build-binaries: the fallback copies every runtime target" "${#BENCH_TARGETS[@]}" \
         "$(find "$build_out" -maxdepth 1 -type f | wc -l)"
+    local fb_sets fb_counts
+    fb_sets="$(grep '^cargo bench' "$build_log" | tail -n +2 | while read -r line; do argv_pkgs "$line"; echo; done | sort -u)"
+    fb_counts="$(grep '^cargo bench' "$build_log" | tail -n +2 | awk '{n=0; for (i=1;i<=NF;i++) if ($i=="--bench") n++; print n}' | sort -u | tr '\n' ',')"
+    check "build-binaries: every fallback invocation passes one package set" 1 \
+        "$(wc -l <<<"$fb_sets" | tr -d ' ')"
+    check "build-binaries: the fallback package set matches the fast path's" \
+        "hares-core hares-envelope hares-physics " "$(head -1 <<<"$fb_sets")"
+    check "build-binaries: every fallback invocation names one target" "1," "$fb_counts"
+    check "build-binaries: the fallback names no broad selector" 0 \
+        "$(broad_selector "$(grep '^cargo bench' "$build_log")")"
 
-    # The fallback's reason: one target that fails to build must not take
-    # the other targets' binaries with it.
-    rm -rf "$build_out"
+    # One target that fails to build must not take the others' binaries
+    # with it, and only that target is missing.
+    rm -rf "$build_out"; : > "$build_log"
     build_rc=0
     (
-        export PATH="$scratch/bin:$PATH"
-        export STUB_CARGO_EXEC_DIR="$build_execs"
-        export STUB_CARGO_TARGETS="$targets_line"
-        export STUB_CARGO_WORKSPACE_OK=0
-        export STUB_CARGO_FAIL_TARGET="fleet"
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$build_log" \
+        STUB_CARGO_METADATA="$metadata_full" \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
+        STUB_CARGO_FASTPATH_FAIL=1 \
+        STUB_CARGO_FAIL_TARGET="fleet" \
         cmd_build_binaries "$build_out"
     ) >/dev/null 2>&1 || build_rc=$?
     check "build-binaries: the fallback tolerates one unbuildable target" 0 "$build_rc"
     check "build-binaries: the unbuildable target is the only one missing" \
         "$(( ${#BENCH_TARGETS[@]} - 1 ))" "$(find "$build_out" -maxdepth 1 -type f | wc -l)"
+
+    # An older base tree lacks a target: warn once, and keep the remaining
+    # targets on the parallel fast path rather than forcing the fallback.
+    local partial_metadata
+    partial_metadata="$(stub_metadata "$(tr ' ' '\n' <<<"$benches_pairs" | grep -v '^fleet:' | tr '\n' ' ')")"
+    rm -rf "$build_out"; : > "$build_log"
+    build_rc=0
+    (
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$build_log" \
+        STUB_CARGO_METADATA="$partial_metadata" \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
+        STUB_CARGO_FALLBACK_FAIL=1 \
+        cmd_build_binaries "$build_out"
+    ) >"$scratch/absent-out" 2>"$scratch/absent-err" || build_rc=$?
+    check "build-binaries: an absent target does not fail the build" 0 "$build_rc"
+    check "build-binaries: the absent target is warned about" 1 \
+        "$(grep -c "bench target 'fleet' does not exist here" "$scratch/absent-err")"
+    check "build-binaries: the absent target keeps the rest on the fast path" 1 \
+        "$(grep -c '^cargo bench' "$build_log")"
+    check "build-binaries: the present targets are copied" "$(( ${#BENCH_TARGETS[@]} - 1 ))" \
+        "$(find "$build_out" -maxdepth 1 -type f | wc -l)"
+    check "build-binaries: the absent target leaves no binary" 0 \
+        "$(test -e "$build_out/fleet" && echo 1 || echo 0)"
+
+    # A cargo metadata failure is not a narrower target set: fail closed.
+    # The output directory may have been restored from a cache, so failure
+    # must still remove a stale executable rather than leaving it pairable.
+    rm -rf "$build_out"; : > "$build_log"
+    mkdir -p "$build_out"
+    printf 'stale executable\n' > "$build_out/fleet"
+    chmod +x "$build_out/fleet"
+    build_rc=0
+    (
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$build_log" \
+        STUB_CARGO_METADATA_FAIL=1 \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
+        cmd_build_binaries "$build_out"
+    ) >/dev/null 2>"$scratch/mdfail-err" || build_rc=$?
+    check "build-binaries: a cargo metadata failure fails closed" 1 "$build_rc"
+    check "build-binaries: the metadata failure is reported" 1 \
+        "$(grep -c 'cargo metadata failed' "$scratch/mdfail-err")"
+    check "build-binaries: a metadata failure leaves no stale binary" 0 \
+        "$(test -e "$build_out/fleet" && echo 1 || echo 0)"
+
+    # A bench name two packages both declare cannot be selected by name.
+    rm -rf "$build_out"
+    build_rc=0
+    (
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$build_log" \
+        STUB_CARGO_METADATA="$(stub_metadata "$benches_pairs fleet:hares-other")" \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
+        cmd_build_binaries "$build_out"
+    ) >/dev/null 2>"$scratch/dup-err" || build_rc=$?
+    check "build-binaries: a duplicated bench name fails closed" 1 "$build_rc"
+    check "build-binaries: the duplicate names the offending target" 1 \
+        "$(grep -c 'duplicate bench target name' "$scratch/dup-err")"
 
     # A restored target directory can carry an earlier run's executable.
     # A target absent from this build must be unpaired, not run stale code.
@@ -986,17 +1346,16 @@ STUB
     chmod +x "$build_out/fleet"
     build_rc=0
     (
-        export PATH="$scratch/bin:$PATH"
-        export STUB_CARGO_EXEC_DIR="$build_execs"
-        export STUB_CARGO_TARGETS="$targets_line"
-        export STUB_CARGO_WORKSPACE_OK=1
-        export STUB_CARGO_SKIP_TARGET="fleet"
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$build_log" \
+        STUB_CARGO_METADATA="$metadata_full" \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
+        STUB_CARGO_SKIP_TARGET="fleet" \
         cmd_build_binaries "$build_out"
     ) >/dev/null 2>&1 || build_rc=$?
     check "build-binaries: a missing artifact does not leave a stale binary" 0 "$build_rc"
-    local stale_fleet=0
-    if [ -e "$build_out/fleet" ]; then stale_fleet=1; fi
-    check "build-binaries: the missing target's stale binary is removed" 0 "$stale_fleet"
+    check "build-binaries: the missing target's stale binary is removed" 0 \
+        "$(test -e "$build_out/fleet" && echo 1 || echo 0)"
 
     # cp runs inside a command substitution, where bash does not inherit
     # errexit by default. A failed copy must still fail the build explicitly.
@@ -1005,14 +1364,71 @@ STUB
     rm -rf "$build_out"
     build_rc=0
     (
-        export PATH="$scratch/bin:$PATH"
-        export STUB_CARGO_EXEC_DIR="$build_execs"
-        export STUB_CARGO_TARGETS="$targets_line"
-        export STUB_CARGO_WORKSPACE_OK=1
-        export STUB_CARGO_SKIP_TARGET=""
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$build_log" \
+        STUB_CARGO_METADATA="$metadata_full" \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
         cmd_build_binaries "$build_out"
     ) >/dev/null 2>&1 || build_rc=$?
     check "build-binaries: an executable copy failure fails the build" 1 "$build_rc"
+
+    # 15. check-all-benches: the compile-only gate names every managed
+    #     target across their four packages, and fails closed when a
+    #     managed target is absent or when metadata carries an
+    #     unclassified bench target.
+    local cab_log="$scratch/cab-args.log" cab_rc
+    : > "$cab_log"
+    cab_rc=0
+    (
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$cab_log" \
+        STUB_CARGO_METADATA="$metadata_full" \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
+        cmd_check_all_benches
+    ) >/dev/null 2>&1 || cab_rc=$?
+    check "check-all-benches: the managed targets compile" 0 "$cab_rc"
+    local cab_argv cab_benches managed_count
+    managed_count=$(( ${#BENCH_TARGETS[@]} + ${#COMPILE_ONLY_BENCH_TARGETS[@]} ))
+    cab_argv="$(grep '^cargo bench' "$cab_log" | head -1)"
+    check "check-all-benches: one build call" 1 "$(grep -c '^cargo bench' "$cab_log")"
+    check "check-all-benches: names no broad selector" 0 "$(broad_selector "$cab_argv")"
+    check "check-all-benches: the four owning packages" \
+        "hares-core hares-envelope hares-physics hares-python " "$(argv_pkgs "$cab_argv")"
+    cab_benches="$(argv_benches "$cab_argv")"
+    check "check-all-benches: all managed targets" \
+        "$(printf '%s\n' "${BENCH_TARGETS[@]}" "${COMPILE_ONLY_BENCH_TARGETS[@]}" | sort | tr '\n' ' ')" \
+        "$cab_benches"
+    local cab_flag_count
+    # shellcheck disable=SC2086 # $cab_argv is a recorded argv line, split on purpose
+    cab_flag_count="$(printf '%s\n' $cab_argv | grep -c -- '^--bench$' || true)"
+    check "check-all-benches: exact managed bench flag count" "$managed_count" "$cab_flag_count"
+
+    cab_rc=0
+    (
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$cab_log" \
+        STUB_CARGO_METADATA="$(stub_metadata "$(tr ' ' '\n' <<<"$benches_pairs" | grep -v '^python_equipment:' | tr '\n' ' ')")" \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
+        cmd_check_all_benches
+    ) >/dev/null 2>"$scratch/cab-missing-err" || cab_rc=$?
+    check "check-all-benches: a missing managed target fails closed" 1 "$cab_rc"
+    check "check-all-benches: the missing target is named" 1 \
+        "$(grep -c 'python_equipment' "$scratch/cab-missing-err")"
+
+    : > "$cab_log"
+    cab_rc=0
+    (
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$cab_log" \
+        STUB_CARGO_METADATA="$(stub_metadata "$benches_pairs unclassified_bench:hares-core")" \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
+        cmd_check_all_benches
+    ) >/dev/null 2>"$scratch/cab-unclassified-err" || cab_rc=$?
+    check "check-all-benches: an unclassified metadata bench target fails closed" 1 "$cab_rc"
+    check "check-all-benches: the unclassified target is named with ::error::" 1 \
+        "$(grep -c '^::error::unclassified bench target(s) in cargo metadata.*unclassified_bench' "$scratch/cab-unclassified-err")"
+    check "check-all-benches: an unclassified target stops before compiling" 0 \
+        "$(grep -c '^cargo bench' "$cab_log" || true)"
 
     echo ""
     if [ "$failures" -gt 0 ]; then
@@ -1023,12 +1439,14 @@ STUB
 }
 
 case "${1:-}" in
-    build-binaries) shift; cmd_build_binaries "$@" ;;
-    rounds)         shift; cmd_rounds "$@" ;;
-    paired)         shift; cmd_paired "$@" ;;
-    flag)           shift; cmd_flag "$@" ;;
-    filter)         shift; cmd_filter "$@" ;;
-    table)          shift; cmd_table "$@" ;;
-    test)           shift; cmd_test "$@" ;;
-    *) echo "usage: bench-gate.sh {build-binaries <out> | rounds <first> <count> [filter] | paired <base-1> <head-1> [...] | flag <base> <curr> [median|mean] | filter <regressions.json> | table <regressions.json> | test}" >&2; exit 2 ;;
+    baseline-ready)    shift; cmd_baseline_ready "$@" ;;
+    build-binaries)    shift; cmd_build_binaries "$@" ;;
+    check-all-benches) shift; cmd_check_all_benches "$@" ;;
+    rounds)            shift; cmd_rounds "$@" ;;
+    paired)            shift; cmd_paired "$@" ;;
+    flag)              shift; cmd_flag "$@" ;;
+    filter)            shift; cmd_filter "$@" ;;
+    table)             shift; cmd_table "$@" ;;
+    test)              shift; cmd_test "$@" ;;
+    *) echo "usage: bench-gate.sh {baseline-ready <base-sha> | build-binaries <out> | check-all-benches | rounds <first> <count> [filter] | paired <base-1> <head-1> [...] | flag <base> <curr> [median|mean] | filter <regressions.json> | table <regressions.json> | test}" >&2; exit 2 ;;
 esac

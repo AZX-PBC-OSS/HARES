@@ -7,6 +7,7 @@
 //! representative indoor and outdoor conditions.
 
 use std::hint::black_box;
+use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use hares_physics::psychrometrics::{
@@ -56,5 +57,11 @@ fn bench_psychrometrics(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_psychrometrics);
+criterion_group! {
+    name = benches;
+    config = Criterion::default()
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2));
+    targets = bench_psychrometrics
+}
 criterion_main!(benches);

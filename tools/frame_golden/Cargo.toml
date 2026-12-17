@@ -5,6 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+bench = false
+
+[[bin]]
+name = "frame_golden"
+path = "src/main.rs"
+bench = false
+
 [features]
 dst = ["hares-core/dst"]
 observe = ["hares-core/observe"]

@@ -21,6 +21,7 @@ profiling = [
 [lib]
 name = "_hares"
 crate-type = ["cdylib", "rlib"]
+bench = false
 
 [[bench]]
 name = "rl_batch_step"

@@ -155,8 +155,14 @@ fn bench_fleet(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(5));
 
     for n in [10usize, 100usize] {
-        group.bench_with_input(BenchmarkId::new("simulate_dwellings", n), &n, |b, &n| {
-            b.iter_batched(
+        // The fleet is built once per size, on the benchmark's first sample,
+        // and `simulate` borrows it, so an iteration times the fold alone.
+        // `measure_with_reset` drops the returned fold result after the timer
+        // stops, so the fleet's drop and the result's drop both stay out of
+        // the measurement and at most one result is resident.
+        let state: common::BenchState<Fleet> = common::BenchState::new();
+        group.bench_with_input(BenchmarkId::new("simulate_dwellings", n), &n, |b, _n| {
+            state.with(
                 || {
                     let configs = (0..n)
                         .map(|idx| {
@@ -174,10 +180,19 @@ fn bench_fleet(c: &mut Criterion) {
                         .expect("no reserved report or shared destination")
                 },
                 |fleet| {
-                    let results = fleet.simulate(&fold_report(Frequency::Hourly), 4, chunk(64));
-                    std::hint::black_box(&results);
+                    b.iter_custom(|iters| {
+                        common::measure_with_reset(
+                            iters,
+                            fleet,
+                            |_fleet| {},
+                            |fleet| {
+                                fleet
+                                    .simulate(&fold_report(Frequency::Hourly), 4, chunk(64))
+                                    .expect("the fleet bench's simulate runs")
+                            },
+                        )
+                    })
                 },
-                criterion::BatchSize::LargeInput,
             );
         });
     }
@@ -219,9 +234,14 @@ fn bench_fleet_fold(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(3));
 
     for n in fleet_sizes {
+        // The fleet is built once per size, on the first chunk's first
+        // sample; both chunkings borrow it, so an iteration times the fold
+        // alone and `measure_with_reset` drops each iteration's fold result
+        // after the timer stops (bounded retention at 1,000 homes).
+        let state: common::BenchState<Fleet> = common::BenchState::new();
         for (chunk_label, chunk_size) in [("chunk_64", 64usize), ("chunk_1000", 1000usize)] {
-            group.bench_with_input(BenchmarkId::new(chunk_label, n), &n, |b, &n| {
-                b.iter_batched(
+            group.bench_with_input(BenchmarkId::new(chunk_label, n), &n, |b, _n| {
+                state.with(
                     || {
                         let configs = (0..n)
                             .map(|idx| {
@@ -246,11 +266,23 @@ fn bench_fleet_fold(c: &mut Criterion) {
                             .expect("no reserved report or shared destination")
                     },
                     |fleet| {
-                        let results =
-                            fleet.simulate(&fold_report(Frequency::Hourly), 8, chunk(chunk_size));
-                        std::hint::black_box(&results);
+                        b.iter_custom(|iters| {
+                            common::measure_with_reset(
+                                iters,
+                                fleet,
+                                |_fleet| {},
+                                |fleet| {
+                                    fleet
+                                        .simulate(
+                                            &fold_report(Frequency::Hourly),
+                                            8,
+                                            chunk(chunk_size),
+                                        )
+                                        .expect("the fleet bench's simulate runs")
+                                },
+                            )
+                        })
                     },
-                    criterion::BatchSize::LargeInput,
                 );
             });
         }
