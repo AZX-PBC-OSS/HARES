@@ -38,6 +38,7 @@
 //! curve is re-anchored once at equipment init, and the runtime only evaluates
 //! the resulting biquadratic.
 
+use hares_physics::biquadratic::biquadratic;
 use hares_physics::units::temperature_f_to_c;
 
 /// The AHRI 210/240 rated outdoor dry-bulb: 47 F in Celsius.
@@ -123,7 +124,7 @@ impl CapacityRetention {
     /// indoor dry-bulb and `T_o` the outdoor dry-bulb.
     #[must_use]
     pub fn rated_ratio(coeffs: &[f64; 6]) -> f64 {
-        evaluate(coeffs, RATED_INDOOR_TEMP_C, RATED_OUTDOOR_TEMP_C)
+        biquadratic(coeffs, RATED_INDOOR_TEMP_C, RATED_OUTDOOR_TEMP_C)
     }
 
     /// Evaluate the pre-pivot capacity ratio at the rated indoor and the
@@ -132,7 +133,7 @@ impl CapacityRetention {
     /// [`Self::reanchor_ladder`].
     #[must_use]
     fn pre_pivot_ratio(self, coeffs: &[f64; 6]) -> f64 {
-        evaluate(coeffs, RATED_INDOOR_TEMP_C, self.temp_c)
+        biquadratic(coeffs, RATED_INDOOR_TEMP_C, self.temp_c)
     }
 
     /// Re-anchor a capacity-stage ladder in place.
@@ -148,15 +149,18 @@ impl CapacityRetention {
     /// positive capacity (below that the whole ladder clamps to zero together).
     ///
     /// Returns the maximum stage's pre-pivot ratio for the init-time deviation
-    /// diagnostic, or `None` (leaving `curves` untouched) when the ladder is
-    /// empty or any stage's rated ratio is not finite and positive. The maximum
-    /// stage needs a positive anchor, and every lower stage must remain a
-    /// positive multiple of it.
-    ///
-    /// The caller validates the anchor through [`Self::validate`] first; an
-    /// out-of-domain anchor still yields a finite curve here, but the declared
-    /// contract is the validated domain.
+    /// diagnostic, or `None` (leaving `curves` untouched) when the anchor is
+    /// non-finite or sits on the 47 F pivot (`|R - temp_c| <= f64::EPSILON`),
+    /// when the ladder is empty, or when any stage's rated ratio is not finite
+    /// and positive. The caller validates domain bounds through
+    /// [`Self::validate`] first.
     pub fn reanchor_ladder(self, curves: &mut [[f64; 6]]) -> Option<LadderReanchor> {
+        if !self.fraction.is_finite()
+            || !self.temp_c.is_finite()
+            || (RATED_OUTDOOR_TEMP_C - self.temp_c).abs() <= f64::EPSILON
+        {
+            return None;
+        }
         let (maximum, lower_stages) = curves.split_last_mut()?;
         let reference_rated_ratio = Self::rated_ratio(maximum);
         if !reference_rated_ratio.is_finite() || reference_rated_ratio <= 0.0 {
@@ -187,22 +191,12 @@ impl CapacityRetention {
 /// slope that hits `fraction` at `temp_c` at the rated indoor dry-bulb:
 /// `C_new(T_i, T_o) = C_old(T_i, R) + (C_old(T_i_rated, R) - fraction)/(R - temp_c) * (T_o - R)`.
 fn reanchor_curve(coeffs: &mut [f64; 6], fraction: f64, temp_c: f64) {
-    let rated_capacity = evaluate(coeffs, RATED_INDOOR_TEMP_C, RATED_OUTDOOR_TEMP_C);
+    let rated_capacity = biquadratic(coeffs, RATED_INDOOR_TEMP_C, RATED_OUTDOOR_TEMP_C);
     let slope = (rated_capacity - fraction) / (RATED_OUTDOOR_TEMP_C - temp_c);
     let [a, b, c, d, e, f] = *coeffs;
     let rated_outdoor = RATED_OUTDOOR_TEMP_C;
     let anchor = a + d * rated_outdoor + e * rated_outdoor * rated_outdoor - slope * rated_outdoor;
     *coeffs = [anchor, b + f * rated_outdoor, c, slope, 0.0, 0.0];
-}
-
-/// Evaluate a biquadratic `[a, b, c, d, e, f]` at `(t_indoor_c, t_outdoor_c)`.
-fn evaluate(coeffs: &[f64; 6], t_indoor_c: f64, t_outdoor_c: f64) -> f64 {
-    let [a, b, c, d, e, f] = *coeffs;
-    a + b * t_indoor_c
-        + c * t_indoor_c * t_indoor_c
-        + d * t_outdoor_c
-        + e * t_outdoor_c * t_outdoor_c
-        + f * t_indoor_c * t_outdoor_c
 }
 
 #[cfg(test)]
@@ -231,7 +225,7 @@ mod tests {
         stage_ratios
             .iter()
             .zip(curves.iter())
-            .map(|(ratio, curve)| (ratio * evaluate(curve, t_indoor_c, t_outdoor_c)).max(0.0))
+            .map(|(ratio, curve)| (ratio * biquadratic(curve, t_indoor_c, t_outdoor_c)).max(0.0))
             .collect()
     }
 
@@ -253,8 +247,8 @@ mod tests {
                     .reanchor_ladder(&mut reanchored)
                     .expect("a positive rated ratio");
                 for t_indoor_c in [15.0, RATED_INDOOR_TEMP_C, 24.0] {
-                    let before = evaluate(&original, t_indoor_c, RATED_OUTDOOR_TEMP_C);
-                    let after = evaluate(&reanchored[0], t_indoor_c, RATED_OUTDOOR_TEMP_C);
+                    let before = biquadratic(&original, t_indoor_c, RATED_OUTDOOR_TEMP_C);
+                    let after = biquadratic(&reanchored[0], t_indoor_c, RATED_OUTDOOR_TEMP_C);
                     assert!(
                         rel_error(after, before) < 1e-12,
                         "fraction={fraction} temp_c={temp_c} t_i={t_indoor_c}: \
@@ -274,7 +268,7 @@ mod tests {
                 anchor
                     .reanchor_ladder(&mut reanchored)
                     .expect("a positive rated ratio");
-                let got = evaluate(&reanchored[0], RATED_INDOOR_TEMP_C, temp_c);
+                let got = biquadratic(&reanchored[0], RATED_INDOOR_TEMP_C, temp_c);
                 assert!(
                     rel_error(got, fraction) < 1e-12,
                     "fraction={fraction} temp_c={temp_c}: curve hit {got} at the \
@@ -300,10 +294,10 @@ mod tests {
         // Equal outdoor steps from the pivot give equal capacity steps: the
         // cold-outdoor bowing a uniform coefficient scaling leaves is gone.
         let t_indoor_c = RATED_INDOOR_TEMP_C;
-        let step_1 = evaluate(&reanchored[0], t_indoor_c, RATED_OUTDOOR_TEMP_C - 10.0)
-            - evaluate(&reanchored[0], t_indoor_c, RATED_OUTDOOR_TEMP_C);
-        let step_2 = evaluate(&reanchored[0], t_indoor_c, RATED_OUTDOOR_TEMP_C - 20.0)
-            - evaluate(&reanchored[0], t_indoor_c, RATED_OUTDOOR_TEMP_C - 10.0);
+        let step_1 = biquadratic(&reanchored[0], t_indoor_c, RATED_OUTDOOR_TEMP_C - 10.0)
+            - biquadratic(&reanchored[0], t_indoor_c, RATED_OUTDOOR_TEMP_C);
+        let step_2 = biquadratic(&reanchored[0], t_indoor_c, RATED_OUTDOOR_TEMP_C - 20.0)
+            - biquadratic(&reanchored[0], t_indoor_c, RATED_OUTDOOR_TEMP_C - 10.0);
         assert!(
             rel_error(step_1, step_2) < 1e-12,
             "equal outdoor steps must give equal capacity steps; got {step_1} and {step_2}"
@@ -324,7 +318,7 @@ mod tests {
         .reanchor_ladder(&mut from_general)
         .expect("a positive rated ratio");
         assert_eq!(from_17f, from_general);
-        let hit = evaluate(&from_17f[0], RATED_INDOOR_TEMP_C, H3_OUTDOOR_TEMP_C);
+        let hit = biquadratic(&from_17f[0], RATED_INDOOR_TEMP_C, H3_OUTDOOR_TEMP_C);
         assert!(
             rel_error(hit, 0.6) < 1e-12,
             "17 F anchor hit {hit}, not 0.6"
@@ -478,6 +472,39 @@ mod tests {
             assert!(
                 CapacityRetention { fraction, temp_c }.validate().is_err(),
                 "({fraction}, {temp_c}) must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn reanchor_skips_non_finite_and_pivot_valued_anchors() {
+        for anchor in [
+            CapacityRetention {
+                fraction: 0.6,
+                temp_c: RATED_OUTDOOR_TEMP_C,
+            },
+            CapacityRetention {
+                fraction: f64::NAN,
+                temp_c: H3_OUTDOOR_TEMP_C,
+            },
+            CapacityRetention {
+                fraction: f64::INFINITY,
+                temp_c: H3_OUTDOOR_TEMP_C,
+            },
+            CapacityRetention {
+                fraction: 0.6,
+                temp_c: f64::NAN,
+            },
+        ] {
+            let mut curves = [MSHP_CAPACITY];
+            let original = curves;
+            assert!(
+                anchor.reanchor_ladder(&mut curves).is_none(),
+                "anchor {anchor:?} must fail closed"
+            );
+            assert_eq!(
+                curves, original,
+                "failed reanchor must leave curves untouched"
             );
         }
     }

@@ -3205,6 +3205,27 @@ fn try_build_heat_pump_heater_config(
             {
                 d.resistive_defrost_capacity_w = v;
             }
+            if let Some(raw) = params.get("resistive_defrost_zone_fraction") {
+                let v = raw.as_f64().ok_or_else(|| HpxmlError::InvalidField {
+                    path: "resistive_defrost_zone_fraction",
+                    system_kind: "heat pump",
+                    system_id: name.to_string(),
+                    value_received: raw.to_string(),
+                    reason: "resistive_defrost_zone_fraction must be a finite number in [0.0, 1.0]"
+                        .into(),
+                })?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(HpxmlError::InvalidField {
+                        path: "resistive_defrost_zone_fraction",
+                        system_kind: "heat pump",
+                        system_id: name.to_string(),
+                        value_received: format!("{v}"),
+                        reason: "resistive_defrost_zone_fraction must be finite and in [0.0, 1.0]"
+                            .into(),
+                    });
+                }
+                d.resistive_defrost_zone_fraction = v;
+            }
             d
         },
     };
@@ -4260,6 +4281,11 @@ pub(super) fn resolve_hvac(
             parse_value_with_units(heat_pump.child(&HEATING_CAPACITY_17_F), ValueKind::Power)?
         {
             let system_id = element_id(heat_pump).unwrap_or_else(|| heater_name.to_string());
+            reject_source_loop_capacity_retention(
+                &heat_pump_type,
+                "HeatPump/HeatingCapacity17F",
+                &system_id,
+            )?;
             let cap_w = params
                 .get("heating_capacity_w")
                 .and_then(Value::as_f64)
@@ -4706,8 +4732,31 @@ fn insert_capacity_param(params: &mut Map<String, Value>, capacity_w: Option<f64
     }
 }
 
-/// Parse a heat pump's `<HeatingCapacityRetention>` wrapper into the
-/// `heating_capacity_retention_fraction` / `heating_capacity_retention_temp_c`
+/// Reject outdoor-air heating capacity retention on ground- or water-source
+/// heat pumps whose capacity follows source-loop temperature instead.
+fn reject_source_loop_capacity_retention(
+    heat_pump_type: &str,
+    path: &'static str,
+    system_id: &str,
+) -> Result<(), HpxmlError> {
+    if matches!(
+        heat_pump_type,
+        "ground-to-air" | "water-loop-to-air" | "water-to-air"
+    ) {
+        return Err(HpxmlError::InvalidField {
+            path,
+            system_kind: "heat pump",
+            system_id: system_id.to_string(),
+            value_received: heat_pump_type.to_string(),
+            reason: "heating capacity retention is an outdoor-air rating; a ground- or \
+                     water-source heat pump's capacity follows its source loop temperature"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+/// Extract HPXML `<HeatingCapacityRetention>` into the heat-pump heater's
 /// params.
 ///
 /// Accepts the canonical HPXML v4.0/v4.2
@@ -4759,20 +4808,7 @@ fn insert_capacity_retention_params(
             .into(),
         ));
     }
-    if matches!(
-        heat_pump_type,
-        "ground-to-air" | "water-loop-to-air" | "water-to-air"
-    ) {
-        return Err(HpxmlError::InvalidField {
-            path: retention_path,
-            system_kind: "heat pump",
-            system_id,
-            value_received: heat_pump_type.to_string(),
-            reason: "heating capacity retention is an outdoor-air rating; a ground- or \
-                     water-source heat pump's capacity follows its source loop temperature"
-                .into(),
-        });
-    }
+    reject_source_loop_capacity_retention(heat_pump_type, retention_path, &system_id)?;
     let wrapper = direct
         .first()
         .or_else(|| extension.first())
@@ -14899,24 +14935,72 @@ mod tests {
     #[test]
     fn ground_and_water_source_heat_pumps_reject_heating_capacity_retention() {
         for heat_pump_type in ["ground-to-air", "water-loop-to-air", "water-to-air"] {
-            let systems = format!(
-                r#"<HVAC><HVACPlant><HeatPump>
-                    <SystemIdentifier id="hp1"/>
-                    <HeatPumpType>{heat_pump_type}</HeatPumpType>
-                    <HeatPumpFuel>electricity</HeatPumpFuel>
-                    <HeatingCapacity>36000</HeatingCapacity>
-                    <extension><HeatingCapacityRetention><Fraction>0.425</Fraction>\
-                     <Temperature>5.0</Temperature></HeatingCapacityRetention></extension>
-                    <AnnualHeatingEfficiency><Units>HSPF</Units><Value>8.5</Value></AnnualHeatingEfficiency>
-                </HeatPump></HVACPlant></HVAC>"#
-            );
-            let err = resolve_systems(&systems)
-                .expect_err("a source-loop heat pump must reject outdoor-air retention");
-            let message = err.to_string();
+            for (label, element) in [
+                (
+                    "HeatingCapacityRetention",
+                    "<extension><HeatingCapacityRetention><Fraction>0.425</Fraction>\
+                     <Temperature>5.0</Temperature></HeatingCapacityRetention></extension>",
+                ),
+                (
+                    "HeatingCapacity17F",
+                    "<HeatingCapacity17F>21600</HeatingCapacity17F>",
+                ),
+            ] {
+                let systems = format!(
+                    r#"<HVAC><HVACPlant><HeatPump>
+                        <SystemIdentifier id="hp1"/>
+                        <HeatPumpType>{heat_pump_type}</HeatPumpType>
+                        <HeatPumpFuel>electricity</HeatPumpFuel>
+                        <HeatingCapacity>36000</HeatingCapacity>
+                        {element}
+                        <AnnualHeatingEfficiency><Units>HSPF</Units><Value>8.5</Value></AnnualHeatingEfficiency>
+                    </HeatPump></HVACPlant></HVAC>"#
+                );
+                let err = resolve_systems(&systems)
+                    .expect_err("a source-loop heat pump must reject outdoor-air retention");
+                let message = err.to_string();
+                assert!(
+                    matches!(&err, HpxmlError::InvalidField { .. })
+                        && message.contains("outdoor-air rating"),
+                    "{heat_pump_type} ({label}): got: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resistive_defrost_zone_fraction_reaches_typed_config_and_fails_closed_out_of_bounds() {
+        let mut params = Map::new();
+        params.insert("heating_capacity_w".into(), json!(10_000.0));
+        params.insert("heating_eir".into(), json!(0.3));
+        params.insert("defrost_control".into(), json!("OnDemand"));
+        params.insert("defrost_strategy".into(), json!("Resistive"));
+        params.insert("resistive_defrost_capacity_w".into(), json!(2_000.0));
+        params.insert("resistive_defrost_zone_fraction".into(), json!(0.35));
+
+        let duct_params = DuctDseParams::default();
+        let ec = try_build_heat_pump_heater_config("ASHP Heater", &params, &duct_params, false)
+            .expect("valid resistive_defrost_zone_fraction resolves");
+        let cfg = ec
+            .require_typed::<HeatPumpHeaterConfig>("ASHP Heater")
+            .expect("typed heater config");
+        assert_eq!(cfg.defrost.resistive_defrost_capacity_w, 2_000.0);
+        assert_eq!(cfg.defrost.resistive_defrost_zone_fraction, 0.35);
+
+        for invalid in [json!(-0.01), json!(1.01), json!("0.5")] {
+            let mut bad = params.clone();
+            bad.insert("resistive_defrost_zone_fraction".into(), invalid.clone());
+            let err = try_build_heat_pump_heater_config("ASHP Heater", &bad, &duct_params, false)
+                .expect_err("invalid resistive_defrost_zone_fraction must fail closed");
             assert!(
-                matches!(&err, HpxmlError::InvalidField { .. })
-                    && message.contains("outdoor-air rating"),
-                "{heat_pump_type}: got: {message}"
+                matches!(
+                    err,
+                    HpxmlError::InvalidField {
+                        path: "resistive_defrost_zone_fraction",
+                        ..
+                    }
+                ),
+                "invalid value {invalid}: expected InvalidField, got {err}"
             );
         }
     }

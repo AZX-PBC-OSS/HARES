@@ -562,7 +562,7 @@ impl DefrostResult {
 /// interlock previews recompute it through the same function, so every
 /// consumer reads one frost state and the psychrometric solve runs at most
 /// once per evaluation.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct DefrostWeatherEval {
     /// Whether defrost conditions hold: outdoor below the activation threshold
     /// and a positive rated capacity. The caller gates this on the compressor
@@ -575,7 +575,7 @@ pub(crate) struct DefrostWeatherEval {
     /// Power multiplier from the defrost penalty.
     pub(crate) power_multiplier: f64,
     /// Melt term at the rated capacity [W]. Reverse-cycle capacity subtracts
-    /// this term; a timed resistive element's negative zone share is composed
+    /// this term; a resistive element's negative zone share is composed
     /// separately from compressor capacity.
     pub(crate) q_defrost_w: f64,
     /// Runtime-scaled defrost power at unit runtime fraction [W].
@@ -589,9 +589,12 @@ impl DefrostWeatherEval {
     pub(crate) fn inactive() -> Self {
         Self {
             active: false,
+            time_fraction: 0.0,
             capacity_multiplier: 1.0,
             power_multiplier: 1.0,
-            ..Self::default()
+            q_defrost_w: 0.0,
+            runtime_scaled_power_w: 0.0,
+            fixed_power_w: 0.0,
         }
     }
 
@@ -616,17 +619,16 @@ impl DefrostWeatherEval {
         if !self.active || current_capacity_w <= 0.0 {
             return DefrostResult::inactive();
         }
-        // The resistive element's zone share scales with the runtime fraction,
-        // so its melt term is recomposed here; every other strategy's melt term
-        // is fixed by the weather and rated capacity.
-        let q_defrost_w = if config.control == DefrostControl::Timed
-            && config.strategy == DefrostStrategy::Resistive
-        {
+        // The resistive element's zone share scales with the runtime fraction
+        // in both Timed and OnDemand control modes, so its melt term is
+        // recomposed here; reverse-cycle melt terms depend only on weather and
+        // rated capacity.
+        let q_defrost_w = if config.strategy == DefrostStrategy::Resistive {
             let (zone_w, _) = resistive_defrost_destination(
                 config.resistive_defrost_capacity_w * self.time_fraction * runtime_fraction,
                 config.resistive_defrost_zone_fraction,
             );
-            -zone_w
+            if zone_w > 0.0 { -zone_w } else { 0.0 }
         } else {
             self.q_defrost_w
         };
@@ -736,17 +738,37 @@ pub(crate) fn evaluate_defrost_weather(
             let power_multiplier =
                 DEFROST_POWER_MULTIPLIER_NUMERATOR / DEFROST_CAPACITY_MULTIPLIER_BASE;
 
-            let q_defrost_w = DEFROST_Q_MULTIPLIER
-                * time_fraction
-                * (DEFROST_REFERENCE_TEMP_C - outdoor_db_c)
-                * (rated_capacity_w / DEFROST_CAPACITY_UNIT_FACTOR);
+            let (q_defrost_w, runtime_scaled_power_w) = match config.strategy {
+                DefrostStrategy::ReverseCycle => {
+                    let q = DEFROST_Q_MULTIPLIER
+                        * time_fraction
+                        * (DEFROST_REFERENCE_TEMP_C - outdoor_db_c)
+                        * (rated_capacity_w / DEFROST_CAPACITY_UNIT_FACTOR);
 
-            // EnergyPlus DXCoils.cc:11367, 11514: the reverse-cycle defrost draw
-            // is `DefrostEIRTempModFac * (RatedCap / 1.01667) * FractionalDefrostTime`
-            // and is later scaled by the compressor runtime fraction.
-            let runtime_scaled_power_w = DEFROST_EIR_TEMP_MODIFIER
-                * (rated_capacity_w / DEFROST_CAPACITY_UNIT_FACTOR)
-                * time_fraction;
+                    // EnergyPlus DXCoils.cc:11354, 11501: the reverse-cycle defrost draw
+                    // is `DefrostEIRTempModFac * (RatedCap / 1.01667) * FractionalDefrostTime`
+                    // and is later scaled by the compressor runtime fraction.
+                    let power = DEFROST_EIR_TEMP_MODIFIER
+                        * (rated_capacity_w / DEFROST_CAPACITY_UNIT_FACTOR)
+                        * time_fraction;
+                    (q, power)
+                }
+                DefrostStrategy::Resistive => {
+                    // EnergyPlus DXCoils.cc:11355-11357, 11501: resistive defrost
+                    // has zero reverse-cycle melt load and draws
+                    // `DefrostCapacity * FractionalDefrostTime * RTF` regardless of
+                    // Timed vs OnDemand control. HARES splits the element's output
+                    // through `resistive_defrost_destination`; negative q_defrost_w
+                    // carries the cabinet-leakage zone share to the separate
+                    // resistive-delivery path (recomposed with RTF in `resolve`).
+                    let (zone_w, _) = resistive_defrost_destination(
+                        config.resistive_defrost_capacity_w * time_fraction,
+                        config.resistive_defrost_zone_fraction,
+                    );
+                    let q = if zone_w > 0.0 { -zone_w } else { 0.0 };
+                    (q, config.resistive_defrost_capacity_w * time_fraction)
+                }
+            };
 
             Ok(DefrostWeatherEval {
                 active,
@@ -814,7 +836,8 @@ pub(crate) fn evaluate_defrost_weather(
                         config.resistive_defrost_capacity_w * time_fraction,
                         config.resistive_defrost_zone_fraction,
                     );
-                    (-zone_w, config.resistive_defrost_capacity_w * time_fraction)
+                    let q = if zone_w > 0.0 { -zone_w } else { 0.0 };
+                    (q, config.resistive_defrost_capacity_w * time_fraction)
                 }
             };
 
@@ -2335,5 +2358,75 @@ mod defrost_tests {
                 "{label}: an unused wet-bulb must not change the result"
             );
         }
+    }
+
+    /// OnDemand + Resistive follows EnergyPlus DXCoils.cc:11355-11357, 11501:
+    /// `DefrostPower = DefrostCapacity * FractionalDefrostTime * RTF`, zero
+    /// reverse-cycle melt loss, and negative `q_defrost_w` carrying the
+    /// cabinet-leakage zone share when `resistive_defrost_zone_fraction > 0`.
+    #[test]
+    fn on_demand_resistive_defrost_scales_element_power_and_zone_share() {
+        let make_cfg = |element_w: f64, zone_fraction: f64| DefrostConfig {
+            control: DefrostControl::OnDemand,
+            strategy: DefrostStrategy::Resistive,
+            resistive_defrost_capacity_w: element_w,
+            resistive_defrost_zone_fraction: zone_fraction,
+            ..DefrostConfig::on_demand(1.0, 0.0)
+        };
+        let inputs = |rtf: f64| DefrostInputs {
+            outdoor_db_c: -10.0,
+            outdoor_humidity_ratio: 0.0016,
+            pressure_pa: P_PA,
+            inlet_wb_c: None,
+            rated_capacity_w: 10_000.0,
+            current_capacity_w: 10_000.0,
+            runtime_fraction: rtf,
+        };
+
+        let big_cfg = make_cfg(5_000.0, 0.5);
+        let small_cfg = make_cfg(1_000.0, 0.5);
+        assert!(big_cfg.validate().is_ok());
+        assert!(small_cfg.validate().is_ok());
+
+        let big = evaluate_defrost(&big_cfg, inputs(1.0));
+        let small = evaluate_defrost(&small_cfg, inputs(1.0));
+        assert!(big.active && small.active);
+        assert_eq!(big.time_fraction, small.time_fraction);
+
+        let tf = big.time_fraction;
+        assert!(tf > 0.0);
+        assert!(
+            (big.extra_power_w - 5_000.0 * tf).abs() < 1e-9,
+            "5 kW element draw must equal 5000 * time_fraction; got {}",
+            big.extra_power_w
+        );
+        assert!(
+            (small.extra_power_w - 1_000.0 * tf).abs() < 1e-9,
+            "1 kW element draw must equal 1000 * time_fraction; got {}",
+            small.extra_power_w
+        );
+        assert!(
+            (big.q_defrost_w - (-5_000.0 * tf * 0.5)).abs() < 1e-9,
+            "5 kW element with 0.5 zone fraction must carry -zone_w; got {}",
+            big.q_defrost_w
+        );
+
+        // Zero zone fraction produces exact zero melt load (EnergyPlus default).
+        let zero_zone = evaluate_defrost(&make_cfg(5_000.0, 0.0), inputs(1.0));
+        assert_eq!(zero_zone.q_defrost_w, 0.0);
+        assert!((zero_zone.extra_power_w - 5_000.0 * tf).abs() < 1e-9);
+
+        // Runtime fraction scales both element draw and zone heat linearly.
+        let part_load = evaluate_defrost(&big_cfg, inputs(0.6));
+        assert!(
+            (part_load.extra_power_w - 5_000.0 * tf * 0.6).abs() < 1e-9,
+            "part-load draw must scale with RTF; got {}",
+            part_load.extra_power_w
+        );
+        assert!(
+            (part_load.q_defrost_w - (-5_000.0 * tf * 0.6 * 0.5)).abs() < 1e-9,
+            "part-load zone heat must scale with RTF; got {}",
+            part_load.q_defrost_w
+        );
     }
 }

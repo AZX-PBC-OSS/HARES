@@ -2916,9 +2916,12 @@ the references' differing scopes.
   coil defrost; OCHRE's controls-first scope leaves the element unread and
   keeps its older cycling equations, and HARES follows the deeper
   reference.
-- **Measured impact:** the retention-declaring ResStock fixtures
-  (`bldg0000004`, `bldg0000006`, `bldg0000008`, `bldg0442669`) resolve a
-  pivoted cold capacity HARES would otherwise miss. The ASHP-bearing
+- **Measured impact:** the retention-declaring ResStock 2025.1 fixtures
+  (`2025.1/bldg0000004/home.xml`, exercised by the committed
+  `fleet_mixed_offset` golden manifest and the `resolve_hvac.rs` parser test,
+  and `2025.1/bldg0442669/home.xml`, which declares the pair without a
+  committed golden manifest) resolve a pivoted cold capacity HARES would
+  otherwise miss. The ASHP-bearing
   goldens re-captured (`full_year_900s_dst`, `weather_wrap_900s`,
   `leap_year_february_900s`, `fleet_mixed_offset`); the other eight
   manifests stay bitwise identical. The 24 h OCHRE parity heating record
@@ -2928,8 +2931,9 @@ the references' differing scopes.
   `crates/hares-equipment/src/hvac/heat_pump/capacity_retention.rs` (the
   pivot, ladder, and domain tests),
   `crates/hares-equipment/src/hvac/heat_pump/heater.rs`
-  (`ideal_mode_defrost_clamps_to_post_defrost_ceiling`,
-  `ideal_mode_frost_triggers_backup_when_available_capacity_drops_below_the_request`,
+  (`ideal_mode_defrost_clamps_to_post_defrost_ceiling`),
+  `crates/hares-equipment/src/hvac/heat_pump/heater/tests/defrost_power_tests.rs`
+  (`ideal_mode_frost_triggers_backup_when_available_capacity_drops_below_the_request`,
   `ideal_mode_on_demand_defrost_uses_the_energyplus_input_power_multiplier`,
   `ideal_mode_zero_backup_residual_canonicalizes_to_heating_hp`),
   `crates/hares-input/src/hpxml/resolve_hvac.rs` (the retention parse and

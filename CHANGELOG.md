@@ -32,9 +32,16 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   declared outdoor temperature, where the previous uniform coefficient
   scaling drifted the rated capacity and left cold-outdoor quadratic
   bowing. Invalid retention input (a partial pair, a conflict with
-  `<HeatingCapacity17F>`, a non-finite or out-of-domain value, or a
-  ground- or water-source heat pump) fails closed at both the HPXML parse
-  and the typed configuration boundary. Four ASHP-bearing golden manifests
+  `<HeatingCapacity17F>`, a non-finite or out-of-domain value, or either
+  retention form on a ground- or water-source heat pump) fails closed at
+  both the HPXML parse and the typed configuration boundary.
+  `<HeatingCapacity17F>` now also requires a finite, positive
+  `<HeatingCapacity>` so its retained-capacity ratio can be resolved
+  (previously it was silently ignored on autosized units without a declared
+  rated capacity); to migrate an autosized HPXML document that declares
+  `<HeatingCapacity17F>`, either declare a finite positive
+  `<HeatingCapacity>` or remove `<HeatingCapacity17F>` (or switch to
+  `<HeatingCapacityRetention>`). Four ASHP-bearing golden manifests
   re-capture (the movements are recorded in the numeric log under
   [docs/python.md](docs/python.md)); the other eight, including
   `resstock_2025_fleet`, stay bitwise identical. No checkpoint version
