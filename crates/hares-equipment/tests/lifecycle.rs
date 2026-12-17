@@ -44,7 +44,7 @@ use hares_types::{
     telemetry_keys as tk, validate_core_contract,
 };
 
-use common::{default_env, env_with_zone_temp};
+use common::{default_env, env_builder, env_with_zone_temp};
 
 // ---------------------------------------------------------------------------
 // Generic lifecycle harness
@@ -1460,6 +1460,11 @@ fn env_for_class(class: &str) -> EnvironmentState {
         "Air Conditioner" | "Room AC" | "ASHP Cooler" | "MSHP Cooler"
     ) {
         env_with_zone_temp(30.0)
+    } else if class == "Dehumidifier" {
+        // A high-RH zone so the dehumidifier's humidistat unambiguously
+        // calls for latent removal; the default env sits just below its
+        // deadband and would leave the latent-flow assertion vacuous.
+        env_builder().humidity_ratio(0.014).build()
     } else {
         default_env()
     }
@@ -1653,6 +1658,35 @@ fn all_registered_equipment_core_output_matches_capabilities_and_ports() {
                 (core_kw - port_w).abs() < 1.0,
                 "core_output vs electrical ports mismatch for '{class}': core={core_kw}, ports={port_w}"
             );
+        }
+
+        // Any cooling-family equipment that writes latent removal to its
+        // thermal ports must publish the same latent cooling on its core
+        // output; a `None` or mismatched value is invisible to actors
+        // reading `EnvironmentState::equipment_core`.
+        if desc.end_use.is_cooling_family() {
+            let port_latent_w: f64 = ports.thermal.iter().map(|t| t.latent_gain_w).sum();
+            if class == "Dehumidifier" {
+                assert!(
+                    port_latent_w < 0.0,
+                    "the dehumidifier fixture must run latent removal so the \
+                     latent-flow check is non-vacuous, got {port_latent_w} W"
+                );
+            }
+            if port_latent_w < 0.0 {
+                let core_latent_w = co.flows.latent_cooling_w.unwrap_or_else(|| {
+                    panic!(
+                        "'{class}' writes negative latent thermal port flow \
+                         ({port_latent_w} W) but publishes no \
+                         CoreOutput.flows.latent_cooling_w"
+                    )
+                });
+                assert!(
+                    (core_latent_w - port_latent_w).abs() < 1.0,
+                    "core_output vs thermal latent ports mismatch for '{class}': \
+                     core={core_latent_w}, ports={port_latent_w}"
+                );
+            }
         }
     }
 }

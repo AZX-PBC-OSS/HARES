@@ -1451,8 +1451,20 @@ impl Equipment for IdealHvac {
                 reactive_power_var: Some(0.0),
                 fuel_w: None,
                 thermal_output_w: Some(decoded.ideal_capacity_w),
-                sensible_cooling_w: None,
-                latent_cooling_w: None,
+                // Mirror `step_inner()`'s cooling split from the restored
+                // capacity and the already-clamped SHR. Heating and
+                // zero-capacity (sequential hold-off) checkpoints publish
+                // `None` for both, exactly as the step does.
+                sensible_cooling_w: if decoded.ideal_capacity_w < 0.0 {
+                    Some(decoded.ideal_capacity_w * self.shr)
+                } else {
+                    None
+                },
+                latent_cooling_w: if decoded.ideal_capacity_w < 0.0 && self.shr < 1.0 {
+                    Some(decoded.ideal_capacity_w * (1.0 - self.shr))
+                } else {
+                    None
+                },
             },
             state: CoreState {
                 operating_mode: Some(restored_mode),
@@ -2191,6 +2203,66 @@ mod tests {
             &mut Vec::new(),
         )
         .expect("an ideal HVAC checkpoint must restore a contract-valid output");
+        // The restored 4200 W is heating, so neither cooling flow is set.
+        assert_eq!(restored.core_output().flows.sensible_cooling_w, None);
+        assert_eq!(restored.core_output().flows.latent_cooling_w, None);
+    }
+
+    /// Restores a checkpoint with `capacity_w` and `shr`, returning the
+    /// restored sensible/latent cooling flows after contract validation.
+    fn restored_flows_after(capacity_w: f64, shr: f64) -> (Option<f64>, Option<f64>) {
+        let cfg = typed_config(crate::IdealHvacConfig {
+            zone_id: Some(1),
+            heating_capacity_w: Some(10_000.0),
+            cooling_capacity_w: Some(10_000.0),
+            setpoint: crate::hvac::heating_config::HvacSetpointConfig {
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: Some(24.0),
+                ..Default::default()
+            },
+            shr: Some(shr),
+            ideal_capacity_mode: Some(crate::hvac::heating_config::IdealCapacityModeConfig::On),
+            ..Default::default()
+        });
+        // A heating capacity is saved from a heating call, a cooling or
+        // zero capacity from a cooling call: the restored mode must match
+        // the capacity sign for the core contract to accept the pair.
+        let zone_temp_c = if capacity_w > 0.0 { 18.0 } else { 28.0 };
+        let environment = env(zone_temp_c, 300, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.update_control(&environment);
+        eq.ideal_capacity_w = capacity_w;
+        let state = eq.save_state().unwrap();
+
+        let mut restored = IdealHvac::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        restored.load_state(&state).unwrap();
+        hares_types::validate_core_contract(
+            restored.descriptor(),
+            restored.core_output(),
+            &mut Vec::new(),
+        )
+        .expect("a restored checkpoint must satisfy the core contract");
+        (
+            restored.core_output().flows.sensible_cooling_w,
+            restored.core_output().flows.latent_cooling_w,
+        )
+    }
+
+    /// A restored checkpoint republishes the same sensible/latent split the
+    /// step would have: the persisted `ideal_capacity_w` and the clamped
+    /// `shr` reproduce `step_inner()`'s cooling flows, while heating and
+    /// zero-capacity (sequential hold-off) restores publish neither.
+    #[test]
+    fn restored_checkpoint_flows_match_the_restored_capacity_and_shr() {
+        assert_eq!(
+            restored_flows_after(-5_000.0, 0.75),
+            (Some(-3_750.0), Some(-1_250.0))
+        );
+        assert_eq!(restored_flows_after(-5_000.0, 1.0), (Some(-5_000.0), None));
+        assert_eq!(restored_flows_after(4_000.0, 0.75), (None, None));
+        assert_eq!(restored_flows_after(0.0, 0.75), (None, None));
     }
 
     #[test]

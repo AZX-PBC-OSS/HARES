@@ -13,6 +13,14 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: `CoreOutput.latent_cooling_w` now reports a running dehumidifier's
+  latent removal and a restored cooling `IdealHvac`'s sensible/latent split
+  instead of `None`. A dehumidifier step publishes `-latent_removal_w`
+  (canonical `0.0` while inactive), its restore publishes the zero-flow
+  `0.0`, and a restored ideal HVAC cooling checkpoint republishes the same
+  sensible and latent split its step would. No checkpoint version, output
+  column, or golden digest moves.
+
 - Changed: PV roof attachment and mount location. A PV array now attaches
   to the roof with the largest remaining area among the roofs tied on the
   smallest summed orientation difference, instead of the first roof in

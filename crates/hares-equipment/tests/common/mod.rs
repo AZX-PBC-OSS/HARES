@@ -54,6 +54,11 @@ impl EnvBuilder {
         self
     }
 
+    pub fn humidity_ratio(mut self, ratio: f64) -> Self {
+        self.humidity_ratio = ratio;
+        self
+    }
+
     pub fn build(self) -> EnvironmentState {
         EnvironmentState {
             ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
