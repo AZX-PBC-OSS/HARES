@@ -1081,6 +1081,18 @@ pub struct BoundaryInput {
     /// Populated from the building's boundary emissivity data by
     /// `building_to_boundary_inputs` in `hares-core`.
     pub interior_emissivity: f64,
+    /// Exterior-facing longwave emissivity [-] for this boundary surface.
+    ///
+    /// Used by the star-mesh exterior LWR conductance when the exterior side
+    /// faces another zone: `g = 4·ε·σ·A·T_ref³`. Matches OCHRE's exterior
+    /// surface emissivity (Envelope.py:220-228): the default 0.90 for opaque
+    /// surfaces, 0.84 for fenestration, and 0.05 for an attic radiant barrier.
+    ///
+    /// Populated from the building's boundary emissivity data by
+    /// `building_to_boundary_inputs` in `hares-core`. Unused for boundaries
+    /// whose exterior side faces outdoor air or ground, which carry no star
+    /// mesh on that side.
+    pub exterior_emissivity: f64,
     /// Centroid depth of the boundary below grade (m).
     ///
     /// For ground-contacting boundaries (`ExteriorTarget::Ground`), this is the
@@ -1660,6 +1672,11 @@ pub fn assemble_building_rc_with_schur_targets(
     // and consumed in the star-mesh section to add surface_node <-> star_node
     // edges.
     let mut floating_surface_nodes: Vec<(usize, NodeId)> = Vec::new();
+    // Non-same-zone inter-zone boundaries whose exterior film is decomposed
+    // into a convection-only edge plus a floating exterior surface node in
+    // StarMesh mode. Consumed in the star-mesh section to add
+    // outer_surface_node <-> adjacent-zone-star edges.
+    let mut floating_exterior_surface_nodes: Vec<(usize, NodeId)> = Vec::new();
 
     for (bd_idx, bd) in boundaries.iter().enumerate() {
         if bd.area_m2 <= 0.0 {
@@ -1690,11 +1707,16 @@ pub fn assemble_building_rc_with_schur_targets(
             ExteriorTarget::Zone(_) => {}
         }
 
+        let inter_zone = match bd.exterior {
+            ExteriorTarget::Zone(idx) => idx != bd.interior_zone_idx,
+            ExteriorTarget::Outdoor | ExteriorTarget::Ground => false,
+        };
         let bp = BoundaryParams {
             boundary_area: bd.area_m2,
             interior_node,
             exterior_node,
             same_zone,
+            inter_zone,
             r_film_interior: bd.r_film_interior_m2_k_w,
             r_film_exterior: bd.r_film_exterior_m2_k_w,
             interior_lwr_method,
@@ -1726,10 +1748,15 @@ pub fn assemble_building_rc_with_schur_targets(
             {
                 floating_surface_nodes.push((bd_idx, s_node));
             }
+            if let Some(o_node) = built.outer_surface_node {
+                floating_exterior_surface_nodes.push((bd_idx, o_node));
+            }
             // n_nodes counts capacitance-bearing RC nodes only.
-            // surface_node (floating, no cap) must be excluded.
+            // surface_node and outer_surface_node (floating, no cap) must be
+            // excluded.
             let n_cap_nodes = (graph.next_layer_id - nodes_before) as usize
-                - if built.surface_node.is_some() { 1 } else { 0 };
+                - usize::from(built.surface_node.is_some())
+                - usize::from(built.outer_surface_node.is_some());
             let r_total = bd.reported_r_total_m2_k_w.unwrap_or(
                 built.r_fin_m2_k_w
                     + bd.r_film_interior_m2_k_w
@@ -1846,10 +1873,15 @@ pub fn assemble_building_rc_with_schur_targets(
                     },
                 );
             }
+            if let Some(o_node) = built.outer_surface_node {
+                floating_exterior_surface_nodes.push((bd_idx, o_node));
+            }
             // n_nodes counts capacitance-bearing RC nodes only.
-            // surface_node (floating, no cap) must be excluded.
+            // surface_node and outer_surface_node (floating, no cap) must be
+            // excluded.
             let n_cap_nodes = (graph.next_layer_id - nodes_before) as usize
-                - if built.surface_node.is_some() { 1 } else { 0 };
+                - usize::from(built.surface_node.is_some())
+                - usize::from(built.outer_surface_node.is_some());
             let r_total = built.r_fin_m2_k_w
                 + bd.r_film_interior_m2_k_w
                 + if same_zone {
@@ -2035,9 +2067,21 @@ pub fn assemble_building_rc_with_schur_targets(
                     let r_conv_abs = bd.r_film_interior_m2_k_w / a;
                     graph.add_resistance(interior_node, surface_node, r_conv_abs.max(1e-6));
 
-                    // surface_node ↔ outdoor via assembly + exterior film.
-                    let r_rest_abs = (bd.fallback_r_m2_k_w + bd.r_film_exterior_m2_k_w) / a;
-                    graph.add_resistance(surface_node, exterior_node, r_rest_abs.max(1e-6));
+                    // surface_node ↔ outdoor/adjacent zone via assembly plus
+                    // exterior film. A non-same-zone inter-zone boundary splits
+                    // the film into a convection-only edge plus a floating
+                    // exterior surface node that joins the adjacent zone star.
+                    if inter_zone {
+                        let o_node = graph.alloc_node_no_cap();
+                        let r_material_abs = bd.fallback_r_m2_k_w / a;
+                        let r_film_ext_abs = bd.r_film_exterior_m2_k_w / a;
+                        graph.add_resistance(surface_node, o_node, r_material_abs.max(1e-6));
+                        graph.add_resistance(o_node, exterior_node, r_film_ext_abs.max(1e-6));
+                        floating_exterior_surface_nodes.push((bd_idx, o_node));
+                    } else {
+                        let r_rest_abs = (bd.fallback_r_m2_k_w + bd.r_film_exterior_m2_k_w) / a;
+                        graph.add_resistance(surface_node, exterior_node, r_rest_abs.max(1e-6));
+                    }
 
                     // Store for star-mesh section (surface_node <-> star_node edge).
                     floating_surface_nodes.push((bd_idx, surface_node));
@@ -2142,50 +2186,43 @@ pub fn assemble_building_rc_with_schur_targets(
     if interior_lwr_method == InteriorLwrMethod::StarMesh {
         const T_REF_K: f64 = 293.15; // 20°C operating point (OCHRE, TRNSYS, ESP-r)
 
-        // Build lookup from bd_idx to floating surface node (windows,
-        // fallback-R, and all-massless precomputed boundaries).
+        // Lookups from bd_idx to a boundary's floating surface nodes:
+        // interior (windows, fallback-R, and all-massless precomputed
+        // boundaries) and exterior (non-same-zone inter-zone boundaries).
         let floating_node_map: HashMap<usize, NodeId> = floating_surface_nodes
             .iter()
             .map(|&(bd_idx, sn)| (bd_idx, sn))
             .collect();
+        let exterior_node_map: HashMap<usize, NodeId> = floating_exterior_surface_nodes
+            .iter()
+            .map(|&(bd_idx, sn)| (bd_idx, sn))
+            .collect();
 
-        for zone_idx in 0..n_zones {
-            let star_node = graph.alloc_node_no_cap();
+        // One radiation star per enclosed zone. The floating node is
+        // eliminated by reduce_floating_nodes(); a zone with no radiating
+        // surface leaves its star isolated and the reduction drops it.
+        let star_nodes: Vec<NodeId> = (0..n_zones).map(|_| graph.alloc_node_no_cap()).collect();
 
-            for (bd_idx, bd) in boundaries.iter().enumerate() {
-                if bd.area_m2 <= 0.0 || bd.interior_zone_idx != zone_idx {
-                    continue;
-                }
-                // Only connect interior-facing surfaces with nonzero emissivity.
-                // Same-zone (internal mass) boundaries are excluded because their
-                // inner_node connects to the same zone air — they don't face
-                // the radiation enclosure.
-                let is_same_zone = match bd.exterior {
-                    ExteriorTarget::Zone(idx) => idx == zone_idx,
-                    _ => false,
-                };
-                if is_same_zone {
-                    continue;
-                }
+        for (bd_idx, bd) in boundaries.iter().enumerate() {
+            if bd.area_m2 <= 0.0 {
+                continue;
+            }
+            let a = bd.area_m2;
+            let is_same_zone = match bd.exterior {
+                ExteriorTarget::Zone(idx) => idx == bd.interior_zone_idx,
+                _ => false,
+            };
 
-                let e = bd.interior_emissivity;
-                let a = bd.area_m2;
-                if e <= 0.0 || a <= 0.0 {
-                    continue;
-                }
-
-                // Look up the surface_node for this boundary.
-                // Priority: surface_node from layer_info (RC-layer boundaries),
-                // then floating_node_map (windows, fallback-R, and massless
-                // precomputed boundaries).
+            // Interior face: every non-same-zone surface facing its own zone
+            // joins that zone's star. Same-zone (internal mass) boundaries are
+            // excluded because their inner_node connects to the same zone air,
+            // so they do not face the radiation enclosure.
+            if !is_same_zone && bd.interior_zone_idx < n_zones {
                 let surface_node = layer_info
                     .get(&bd_idx)
                     .and_then(|info| info.surface_node)
                     .or_else(|| floating_node_map.get(&bd_idx).copied());
-
                 if let Some(s_node) = surface_node {
-                    // Surface has a surface_node (from StarMesh decomposition).
-                    //
                     // Inter-surface radiation via star node:
                     //    surface_node ↔ star_node, G = 4·ε·σ·A·T_ref³
                     //
@@ -2202,16 +2239,28 @@ pub fn assemble_building_rc_with_schur_targets(
                     //
                     // Reference: OCHRE Envelope.py:1053
                     //   `R = 1 / (4 * emissivity * sigma * area * T_ref**3)`
-                    // Reference: E+ Eng.Ref §Inside Surface Heat Balance uses
-                    //   h_c (convection-only) for surface-to-air coupling, with
-                    //   LWR handled separately by ScriptF / star-mesh.
-                    let g = hares_physics::constants::linearised_h_rad(e, T_REF_K) * a;
+                    let g =
+                        hares_physics::constants::linearised_h_rad(bd.interior_emissivity, T_REF_K)
+                            * a;
                     if g > 0.0 {
-                        graph.add_resistance(s_node, star_node, 1.0 / g);
+                        graph.add_resistance(s_node, star_nodes[bd.interior_zone_idx], 1.0 / g);
                     }
                 }
-                // Boundaries without surface_node (same-zone or ScriptF mode)
-                // do not participate in the star-mesh radiation network.
+            }
+
+            // Exterior face: a non-same-zone inter-zone boundary also radiates
+            // to the adjacent zone's star through its floating exterior surface
+            // node. Reference: OCHRE Envelope.py:1056-1059.
+            if let ExteriorTarget::Zone(ext_idx) = bd.exterior
+                && ext_idx != bd.interior_zone_idx
+                && ext_idx < n_zones
+                && let Some(o_node) = exterior_node_map.get(&bd_idx).copied()
+            {
+                let g =
+                    hares_physics::constants::linearised_h_rad(bd.exterior_emissivity, T_REF_K) * a;
+                if g > 0.0 {
+                    graph.add_resistance(o_node, star_nodes[ext_idx], 1.0 / g);
+                }
             }
         }
     }
@@ -2930,11 +2979,25 @@ impl RcGraphState {
 
         // Outermost node (exterior-facing) → exterior node (film R + half-layer R).
         // Film R folded into the edge, matching OCHRE's Boundary.__init__ which
-        // prepends/appends film R to the resistance list.
+        // prepends/appends film R to the resistance list. For a non-same-zone
+        // inter-zone boundary in StarMesh mode the film is split out into a
+        // floating exterior surface node that joins the adjacent zone's star
+        // (see the assembler's star-mesh section).
         let outer_area = plan_layers[0].area_m2;
+        let mut outer_surface_node: Option<NodeId> = None;
         if !params.same_zone {
-            let r_ext = params.r_film_exterior / outer_area + edges_abs[0];
-            self.add_resistance(params.exterior_node, layer_nodes[0], r_ext);
+            let split_exterior_film =
+                params.inter_zone && params.interior_lwr_method == InteriorLwrMethod::StarMesh;
+            if split_exterior_film {
+                let o_node = self.alloc_node_no_cap();
+                let r_film_ext_abs = params.r_film_exterior / outer_area;
+                self.add_resistance(params.exterior_node, o_node, r_film_ext_abs.max(1e-6));
+                self.add_resistance(o_node, layer_nodes[0], edges_abs[0].max(1e-6));
+                outer_surface_node = Some(o_node);
+            } else {
+                let r_ext = params.r_film_exterior / outer_area + edges_abs[0];
+                self.add_resistance(params.exterior_node, layer_nodes[0], r_ext);
+            }
         }
 
         // Adjacent node connections.
@@ -2981,6 +3044,7 @@ impl RcGraphState {
             r_fin_m2_k_w,
             r_inner_half_m2_k_w: Some(r_inner_half),
             r_outer_half_m2_k_w: Some(r_outer_half),
+            outer_surface_node,
         })
     }
 
@@ -3126,11 +3190,25 @@ impl RcGraphState {
                 // StarMesh boundaries' topology.
                 let s_node = self.alloc_node_no_cap();
                 let r_conv_abs = params.r_film_interior / params.boundary_area;
-                let r_material_abs = (total_r + params.r_film_exterior) / params.boundary_area;
                 self.add_resistance(params.interior_node, s_node, r_conv_abs.max(1e-6));
-                self.add_resistance(s_node, params.exterior_node, r_material_abs.max(1e-6));
+                let outer_surface_node = if params.inter_zone {
+                    // Inter-zone: split the exterior film into a floating
+                    // exterior surface node that joins the adjacent zone's
+                    // star, so the exterior face radiates as well as convects.
+                    let o_node = self.alloc_node_no_cap();
+                    let r_material_abs = total_r / params.boundary_area;
+                    let r_film_ext_abs = params.r_film_exterior / params.boundary_area;
+                    self.add_resistance(s_node, o_node, r_material_abs.max(1e-6));
+                    self.add_resistance(o_node, params.exterior_node, r_film_ext_abs.max(1e-6));
+                    Some(o_node)
+                } else {
+                    let r_material_abs = (total_r + params.r_film_exterior) / params.boundary_area;
+                    self.add_resistance(s_node, params.exterior_node, r_material_abs.max(1e-6));
+                    None
+                };
                 return Ok(BuiltBoundary {
                     surface_node: Some(s_node),
+                    outer_surface_node,
                     r_fin_m2_k_w,
                     ..BuiltBoundary::empty()
                 });
@@ -3169,12 +3247,17 @@ impl RcGraphState {
             .collect();
 
         // Step 6: fold film resistances into first/last layer resistors.
-        // Exterior film folds into the first resistor (exterior-facing edge).
+        // Exterior film folds into the first resistor (exterior-facing edge)
+        // unless it is split out for an inter-zone StarMesh boundary, which
+        // instead wires a floating exterior surface node in Step 7.
         // Interior film handling depends on the LWR method:
         // - ScriptF: fold into the last resistor (combined R_film + R_inner_half).
         // - StarMesh: DO NOT fold into last resistor; instead we split the last
         //   resistor into R_inner_half + surface_node + R_film_conv in Step 7.
-        if !params.same_zone && !res_abs.is_empty() {
+        let split_exterior_film =
+            params.inter_zone && params.interior_lwr_method == InteriorLwrMethod::StarMesh;
+        let fold_film_into_first = !params.same_zone && !split_exterior_film;
+        if fold_film_into_first && !res_abs.is_empty() {
             res_abs[0] += params.r_film_exterior / params.boundary_area;
         }
         let r_film_int_abs = params.r_film_interior / params.boundary_area;
@@ -3188,13 +3271,17 @@ impl RcGraphState {
         // The diagnostic half-resistances the wiring actually produces:
         // the outermost/innermost wired resistors, films removed. A
         // same-zone fin has no exterior-facing wired edge (the cut surface
-        // is adiabatic), so its outer half is absent.
+        // is adiabatic), so its outer half is absent. The exterior film is
+        // subtracted from the first resistor only when it was folded in.
         let r_outer_half_m2_k_w = if params.same_zone {
             None
         } else {
-            Some(
-                (res_abs[0] - params.r_film_exterior / params.boundary_area) * params.boundary_area,
-            )
+            let folded = if fold_film_into_first {
+                params.r_film_exterior / params.boundary_area
+            } else {
+                0.0
+            };
+            Some((res_abs[0] - folded) * params.boundary_area)
         };
         let r_inner_half_m2_k_w = {
             let last = res_abs.len() - 1;
@@ -3218,8 +3305,18 @@ impl RcGraphState {
         // (one fewer than non-same-zone). In that case res_abs[0..n_caps-1] are
         // inter-layer resistors and res_abs[n_caps-1] connects to interior_node.
         let mut surface_node: Option<NodeId> = None;
+        let mut outer_surface_node: Option<NodeId> = None;
         let res_offset = if params.same_zone { 0 } else { 1 };
-        if !params.same_zone && !res_abs.is_empty() {
+        if split_exterior_film && !res_abs.is_empty() {
+            // Split the exterior film into a convection-only edge plus a
+            // floating exterior surface node that joins the adjacent zone's
+            // radiation star (wired by the assembler).
+            let o_node = self.alloc_node_no_cap();
+            let r_film_ext_abs = params.r_film_exterior / params.boundary_area;
+            self.add_resistance(params.exterior_node, o_node, r_film_ext_abs.max(1e-6));
+            self.add_resistance(o_node, layer_nodes[0], res_abs[0].max(1e-6));
+            outer_surface_node = Some(o_node);
+        } else if !params.same_zone && !res_abs.is_empty() {
             self.add_resistance(params.exterior_node, layer_nodes[0], res_abs[0]);
         }
         for i in 0..(n_caps - 1) {
@@ -3256,6 +3353,7 @@ impl RcGraphState {
             r_fin_m2_k_w,
             r_inner_half_m2_k_w,
             r_outer_half_m2_k_w,
+            outer_surface_node,
         })
     }
 }
@@ -3282,6 +3380,11 @@ struct BuiltBoundary {
     r_inner_half_m2_k_w: Option<f64>,
     /// The wired exterior-facing material resistance after subdivision and merging.
     r_outer_half_m2_k_w: Option<f64>,
+    /// The floating exterior surface node in `StarMesh` mode for a non-same-zone
+    /// inter-zone boundary; `None` otherwise. It sits between the convection-only
+    /// exterior film and the outermost material node, and joins the adjacent
+    /// zone's radiation star.
+    outer_surface_node: Option<NodeId>,
 }
 
 impl BuiltBoundary {
@@ -3295,6 +3398,7 @@ impl BuiltBoundary {
             r_fin_m2_k_w: 0.0,
             r_inner_half_m2_k_w: None,
             r_outer_half_m2_k_w: None,
+            outer_surface_node: None,
         }
     }
 }
@@ -3305,6 +3409,10 @@ struct BoundaryParams {
     interior_node: NodeId,
     exterior_node: NodeId,
     same_zone: bool,
+    /// Whether the exterior side faces a different zone. Inter-zone boundaries
+    /// in `StarMesh` mode split the convection-only exterior film into a
+    /// floating exterior surface node that joins the adjacent zone's star.
+    inter_zone: bool,
     r_film_interior: f64,
     r_film_exterior: f64,
     interior_lwr_method: InteriorLwrMethod,
@@ -3434,6 +3542,7 @@ mod tests {
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -4799,6 +4908,7 @@ mod tests {
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -5138,6 +5248,92 @@ mod tests {
             q_into_ground += g_ig * (x[i] - 1.0);
         }
         -q_into_ground
+    }
+
+    /// Controlled-DC conductance [W/K] between two internal nodes, solved on
+    /// the assembled matrices: pin `from_row` to 1 K and `to_row` to 0 K, solve
+    /// `A_c x = 0` for the remaining internal nodes, then sum the heat the
+    /// `from` node must supply to hold 1 K. This measures the network's actual
+    /// steady-state conductance between the two nodes, radiation included.
+    ///
+    /// Only the internal `A_c` system is solved, with no `b_ext` right-hand-side
+    /// term: external driving nodes are held at 0 K, while their conductances
+    /// still contribute to the `A_c` diagonal. This is exactly the enclosure the
+    /// inter-zone boundary's exterior face sees in these tests.
+    fn dc_conductance_between_nodes_w_per_k(
+        rc: &BuildingRC,
+        from_row: usize,
+        to_row: usize,
+    ) -> f64 {
+        let n = rc.a_c.nrows();
+        let unknowns: Vec<usize> = (0..n)
+            .filter(|&row| row != from_row && row != to_row)
+            .collect();
+        let k = unknowns.len();
+        let mut m = DMatrix::<f64>::zeros(k, k);
+        let mut rhs = DVector::<f64>::zeros(k);
+        for (r, &i) in unknowns.iter().enumerate() {
+            for (c, &j) in unknowns.iter().enumerate() {
+                m[(r, c)] = rc.a_c[(i, j)];
+            }
+            rhs[r] = -rc.a_c[(i, from_row)];
+        }
+        let solved = if k == 0 {
+            DVector::<f64>::zeros(0)
+        } else {
+            m.lu()
+                .solve(&rhs)
+                .expect("the controlled-DC system is nonsingular")
+        };
+        let mut x = vec![0.0_f64; n];
+        x[from_row] = 1.0;
+        for (r, &i) in unknowns.iter().enumerate() {
+            x[i] = solved[r];
+        }
+        let c_from = rc.node_capacitances[&rc.internal_node_order[from_row]];
+        let mut q = 0.0;
+        for j in 0..n {
+            if j == from_row {
+                continue;
+            }
+            q += rc.a_c[(from_row, j)] * c_from * (x[from_row] - x[j]);
+        }
+        q
+    }
+
+    /// Two-zone capacitance fixture: a conditioned zone 0 and an adjacent
+    /// unconditioned zone 1 (crawlspace, attic, or garage).
+    fn inter_zone_zone_capacitances() -> Vec<f64> {
+        derive_zone_capacitances(
+            &[
+                ZoneInput {
+                    floor_area_m2: Some(100.0),
+                    volume_m3: Some(250.0),
+                    temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+                },
+                ZoneInput {
+                    floor_area_m2: Some(60.0),
+                    volume_m3: Some(120.0),
+                    temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+                },
+            ],
+            hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+        )
+        .unwrap()
+    }
+
+    /// A large, thin, near-isothermal surface in zone 1. Its convection and
+    /// material conductance dwarf the inter-zone boundary's radiation
+    /// coupling, so it holds zone 1's radiation star at the zone air
+    /// temperature and the tested boundary sees a full enclosure.
+    fn inter_zone_guard_surface() -> BoundaryInput {
+        make_boundary(
+            1.0e5,
+            1,
+            ExteriorTarget::Outdoor,
+            vec![make_layer(0.001, 10.0, 1000.0, 800.0, 0.0)],
+            2.5,
+        )
     }
 
     /// An all-massless precomputed boundary (a dirt crawlspace floor's massless
@@ -5577,6 +5773,371 @@ mod tests {
         }
     }
 
+    /// Every non-same-zone inter-zone boundary in StarMesh mode conducts to
+    /// the adjacent zone through the combined exterior convection plus
+    /// star-mesh longwave radiation, not convection alone. Verified across the
+    /// three assembly paths: an all-massless precomputed stack (crawlspace dirt
+    /// floor), a material-layer stack, and a fallback-R stack.
+    #[test]
+    fn inter_zone_exterior_face_conducts_through_combined_convection_and_lwr() {
+        let caps = inter_zone_zone_capacitances();
+        let area_m2 = 20.0;
+        // A vertical inter-zone face: both films are the convection-only
+        // interior film (1 / 3.076 W/(m2 K)). Keeping the interior film below
+        // h_rad_glass keeps the fallback path's opaque branch (a real
+        // inter-zone opaque boundary never triggers the window decomposition).
+        let r_film_interior = 0.325;
+        let r_film_exterior = 0.325;
+        let r_material = 0.5;
+        let emissivity = crate::longwave_radiation::EMISSIVITY_DEFAULT;
+        let h_rad_ext = hares_physics::constants::linearised_h_rad(emissivity, 293.15);
+        let r_ext_combined = 1.0 / (1.0 / r_film_exterior + h_rad_ext);
+        let r_expected = r_film_interior + r_material + r_ext_combined;
+        let g_expected = area_m2 / r_expected;
+        let r_conv_only = r_film_interior + r_material + r_film_exterior;
+        assert!(
+            r_conv_only - r_expected > 0.01 * r_conv_only,
+            "the combined exterior film must differ materially from convection \
+             only for this test to have teeth"
+        );
+
+        let massless_precomputed = make_precomputed_boundary(
+            area_m2,
+            0,
+            ExteriorTarget::Zone(1),
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: r_material,
+                capacitance_kj_m2_k: 0.0,
+            }],
+            2.5,
+        );
+        let mixed_mass_precomputed = make_precomputed_boundary(
+            area_m2,
+            0,
+            ExteriorTarget::Zone(1),
+            vec![
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: 0.2,
+                    capacitance_kj_m2_k: 0.0,
+                },
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: 0.3,
+                    capacitance_kj_m2_k: 20.0,
+                },
+            ],
+            2.5,
+        );
+        let material = make_boundary(
+            area_m2,
+            0,
+            ExteriorTarget::Zone(1),
+            vec![make_layer(0.05, 0.1, 50.0, 900.0, 0.0)],
+            2.5,
+        );
+        let fallback = make_boundary(area_m2, 0, ExteriorTarget::Zone(1), Vec::new(), r_material);
+
+        for (label, mut boundary) in [
+            ("all-massless precomputed", massless_precomputed),
+            ("mixed-mass precomputed", mixed_mass_precomputed),
+            ("material layer", material),
+            ("fallback R", fallback),
+        ] {
+            boundary.r_film_interior_m2_k_w = r_film_interior;
+            boundary.r_film_exterior_m2_k_w = r_film_exterior;
+            boundary.interior_emissivity = emissivity;
+            boundary.exterior_emissivity = emissivity;
+            let (rc, _) = assemble_building_rc(
+                &[boundary, inter_zone_guard_surface()],
+                2,
+                &caps,
+                InteriorLwrMethod::StarMesh,
+            )
+            .unwrap();
+            let g = dc_conductance_between_nodes_w_per_k(
+                &rc,
+                rc.zone_state_rows[0],
+                rc.zone_state_rows[1],
+            );
+            assert!(
+                (g / g_expected - 1.0).abs() <= 0.01,
+                "{label}: the inter-zone conductance {g} W/K must match the \
+                 combined exterior convection plus LWR series {g_expected} W/K, \
+                 not the convection-only series {} W/K",
+                area_m2 / r_conv_only
+            );
+        }
+    }
+
+    /// An inter-zone StarMesh boundary reports only its capacitance-bearing RC
+    /// nodes (the floating interior and exterior surface nodes are not RC
+    /// nodes), and its exterior-facing material half excludes the exterior
+    /// film that is split out into the floating exterior surface node. An
+    /// all-massless inter-zone boundary assembles without panicking and reports
+    /// zero RC nodes.
+    #[test]
+    fn inter_zone_star_mesh_reports_exact_rc_nodes_and_outer_half() {
+        let caps = inter_zone_zone_capacitances();
+        let area_m2 = 20.0;
+        let r_film_exterior = 0.325;
+        let r0 = 0.4;
+        let r1 = 0.6;
+        let mut boundary = make_precomputed_boundary(
+            area_m2,
+            0,
+            ExteriorTarget::Zone(1),
+            vec![
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: r0,
+                    capacitance_kj_m2_k: 30.0,
+                },
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: r1,
+                    capacitance_kj_m2_k: 30.0,
+                },
+            ],
+            2.5,
+        );
+        boundary.r_film_exterior_m2_k_w = r_film_exterior;
+        let (_rc, diag) = assemble_building_rc(
+            &[boundary, inter_zone_guard_surface()],
+            2,
+            &caps,
+            InteriorLwrMethod::StarMesh,
+        )
+        .unwrap();
+        assert_eq!(diag.boundaries[0].n_rc_nodes, 2);
+        // Step 2 averages the padded resistances: the exterior-facing half is
+        // r0 / 2, with the exterior film excluded because it was split out.
+        assert!(
+            (diag.boundaries[0].r_outer_half_m2_k_w.unwrap() - r0 / 2.0).abs() < 1e-12,
+            "got {:?}",
+            diag.boundaries[0].r_outer_half_m2_k_w
+        );
+        // The reported total stays the convection-only conduction series: the
+        // star-mesh LWR rides the A-matrix, not the read-back resistance.
+        assert!(
+            (diag.boundaries[0].r_total_m2_k_w - (r0 + r1 + 0.12 + r_film_exterior)).abs() < 1e-12,
+            "got {}",
+            diag.boundaries[0].r_total_m2_k_w
+        );
+
+        // All-massless inter-zone boundary: no capacitor node, no panic.
+        let mut massless = make_precomputed_boundary(
+            area_m2,
+            0,
+            ExteriorTarget::Zone(1),
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: r0,
+                capacitance_kj_m2_k: 0.0,
+            }],
+            2.5,
+        );
+        massless.r_film_exterior_m2_k_w = r_film_exterior;
+        let (_rc_massless, diag_massless) = assemble_building_rc(
+            &[massless, inter_zone_guard_surface()],
+            2,
+            &caps,
+            InteriorLwrMethod::StarMesh,
+        )
+        .expect("an all-massless inter-zone boundary must assemble");
+        assert_eq!(diag_massless.boundaries[0].n_rc_nodes, 0);
+    }
+
+    /// StarMesh's floating interior and exterior surface nodes add no RC state
+    /// variables: the assembled state count equals the ScriptF assembly's for
+    /// the same inter-zone fixture.
+    #[test]
+    fn inter_zone_star_mesh_adds_no_rc_state_variables() {
+        let caps = inter_zone_zone_capacitances();
+        let mut boundary = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(1),
+            vec![
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: 0.4,
+                    capacitance_kj_m2_k: 30.0,
+                },
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: 0.6,
+                    capacitance_kj_m2_k: 30.0,
+                },
+            ],
+            2.5,
+        );
+        boundary.r_film_exterior_m2_k_w = 0.325;
+        let boundaries = [boundary, inter_zone_guard_surface()];
+        let (star, _) =
+            assemble_building_rc(&boundaries, 2, &caps, InteriorLwrMethod::StarMesh).unwrap();
+        let (script, _) =
+            assemble_building_rc(&boundaries, 2, &caps, InteriorLwrMethod::ScriptF).unwrap();
+        assert_eq!(star.a_c.nrows(), script.a_c.nrows());
+        assert_eq!(star.a_c.nrows(), star.node_capacitances.len());
+    }
+
+    /// A slab's floating surface Schur map still conserves and reconstructs
+    /// uniform temperature when an inter-zone boundary shares its zone: the
+    /// exterior surface node joins the same radiation star, and the slab's
+    /// Thevenin equivalent is computed over the whole reduced block.
+    #[test]
+    fn inter_zone_boundary_composes_with_slab_schur_maps() {
+        let caps = inter_zone_zone_capacitances();
+        let mut attic_floor = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(1),
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 0.5,
+                capacitance_kj_m2_k: 0.0,
+            }],
+            2.5,
+        );
+        attic_floor.r_film_exterior_m2_k_w = 0.325;
+        let mut dark_attic_floor = attic_floor.clone();
+        dark_attic_floor.exterior_emissivity = 0.0;
+        let assemble = |attic_floor| {
+            assemble_building_rc(
+                &[schur_test_slab(), attic_floor, inter_zone_guard_surface()],
+                2,
+                &caps,
+                InteriorLwrMethod::StarMesh,
+            )
+            .unwrap()
+            .0
+        };
+        let rc = assemble(attic_floor);
+        let dark_rc = assemble(dark_attic_floor);
+        let map = rc
+            .surface_schur_maps
+            .get(&0)
+            .expect("the slab carries a Schur map beside the inter-zone boundary");
+        let dark_map = dark_rc
+            .surface_schur_maps
+            .get(&0)
+            .expect("the convection-only control carries the same slab map");
+        assert!(
+            map.r_th_k_w < dark_map.r_th_k_w,
+            "the exterior star edge must lower the slab's Thevenin resistance: \
+             radiant={} dark={}",
+            map.r_th_k_w,
+            dark_map.r_th_k_w
+        );
+        let state_sum: f64 = map.state_weights.iter().map(|(_, w)| w).sum();
+        let ext_sum: f64 = map.ext_weights.iter().map(|(_, w)| w).sum();
+        assert!(
+            (state_sum + ext_sum - 1.0).abs() < 1e-12,
+            "the slab weights must conserve: {state_sum} + {ext_sum}"
+        );
+        let t = 19.0_f64;
+        let reconstructed: f64 = map.state_weights.iter().map(|(_, w)| w * t).sum::<f64>()
+            + map.ext_weights.iter().map(|(_, w)| w * t).sum::<f64>();
+        assert!(
+            (reconstructed - t).abs() < 1e-12,
+            "uniform-temperature reconstruction must be exact: {reconstructed} vs {t}"
+        );
+    }
+
+    /// A same-zone (internal mass) boundary is excluded from the radiation
+    /// star: its floating surface node has no star edge and reduces to the
+    /// same series the ScriptF assembly wires, so the two A-matrices agree.
+    #[test]
+    fn same_zone_internal_mass_stays_out_of_the_star_mesh() {
+        let caps = schur_test_zone_capacitances();
+        let boundary = make_boundary(
+            25.0,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![
+                make_layer(0.05, 0.5, 50.0, 800.0, 0.0),
+                make_layer(0.10, 1.0, 50.0, 900.0, 0.0),
+            ],
+            2.5,
+        );
+        // A second surface makes an erroneous same-zone star edge observable:
+        // with only one surface on a star, that edge would reduce away and the
+        // comparison would pass even if the same-zone exclusion were deleted.
+        let other_surface = make_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Outdoor,
+            vec![make_layer(0.1, 0.5, 1000.0, 800.0, 0.0)],
+            2.5,
+        );
+        let boundaries = [boundary, other_surface];
+        let (star, _) =
+            assemble_building_rc(&boundaries, 1, &caps, InteriorLwrMethod::StarMesh).unwrap();
+        let (script, _) =
+            assemble_building_rc(&boundaries, 1, &caps, InteriorLwrMethod::ScriptF).unwrap();
+        assert_eq!(star.a_c.nrows(), script.a_c.nrows());
+        for i in 0..star.a_c.nrows() {
+            for j in 0..star.a_c.ncols() {
+                assert!(
+                    (star.a_c[(i, j)] - script.a_c[(i, j)]).abs() <= 1e-12,
+                    "same-zone boundary must not enter the star mesh: ({i}, {j}) \
+                     star={} script={}",
+                    star.a_c[(i, j)],
+                    script.a_c[(i, j)]
+                );
+            }
+        }
+    }
+
+    /// A radiant-barrier attic floor's exterior star-mesh edge uses the
+    /// radiant-barrier emissivity (0.05), which suppresses radiative coupling
+    /// to the attic star relative to the default (0.90), so its zone-to-zone
+    /// conductance falls to the convection-only series.
+    #[test]
+    fn inter_zone_radiant_barrier_emissivity_suppresses_the_adjacent_zone_star_edge() {
+        let caps = inter_zone_zone_capacitances();
+        let area_m2 = 20.0;
+        let r_film_interior = 0.325;
+        let r_film_exterior = 0.325;
+        let r_material = 0.5;
+        let build = |exterior_emissivity: f64| {
+            let mut boundary = make_precomputed_boundary(
+                area_m2,
+                0,
+                ExteriorTarget::Zone(1),
+                vec![PrecomputedRCLayer {
+                    resistance_m2_k_w: r_material,
+                    capacitance_kj_m2_k: 0.0,
+                }],
+                2.5,
+            );
+            boundary.r_film_interior_m2_k_w = r_film_interior;
+            boundary.r_film_exterior_m2_k_w = r_film_exterior;
+            boundary.exterior_emissivity = exterior_emissivity;
+            let (rc, _) = assemble_building_rc(
+                &[boundary, inter_zone_guard_surface()],
+                2,
+                &caps,
+                InteriorLwrMethod::StarMesh,
+            )
+            .unwrap();
+            dc_conductance_between_nodes_w_per_k(&rc, rc.zone_state_rows[0], rc.zone_state_rows[1])
+        };
+        let default_g = build(crate::longwave_radiation::EMISSIVITY_DEFAULT);
+        let barrier_g = build(crate::longwave_radiation::EMISSIVITY_RADIANT_BARRIER);
+        assert!(
+            barrier_g < default_g,
+            "a radiant barrier must suppress the exterior star edge: \
+             barrier={barrier_g} default={default_g}"
+        );
+        // With near-zero radiative coupling the exterior film is essentially
+        // convection only, unlike the default-emissivity case.
+        let g_conv_only = area_m2 / (r_film_interior + r_material + r_film_exterior);
+        assert!(
+            (barrier_g / g_conv_only - 1.0).abs() < 0.05,
+            "the radiant-barrier conductance {barrier_g} must be close to the \
+             convection-only {g_conv_only}"
+        );
+        assert!(
+            default_g / g_conv_only - 1.0 > 0.1,
+            "the default-emissivity conductance {default_g} must be well above \
+             the convection-only {g_conv_only} for this test to have teeth"
+        );
+    }
+
     /// A zero-resistance capacitive exterior layer puts the cut target at
     /// zero. The retained interior resistance is massless, so the fin has no
     /// node and must not wire a forbidden zone-to-zone self-loop.
@@ -5697,6 +6258,7 @@ mod tests {
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -5758,6 +6320,7 @@ mod tests {
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -7155,6 +7718,7 @@ mod tests {
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -7175,6 +7739,7 @@ mod tests {
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
             framing_factor: Some(0.25),
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -7446,6 +8011,7 @@ mod tests {
             r_film_exterior_m2_k_w: 0.0,
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -7497,6 +8063,7 @@ mod tests {
             r_film_exterior_m2_k_w: 0.0,
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -7548,6 +8115,7 @@ mod tests {
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -7598,6 +8166,7 @@ mod tests {
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -7647,6 +8216,7 @@ mod tests {
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -7691,6 +8261,7 @@ mod tests {
             r_film_exterior_m2_k_w: r_film_ext,
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
+            exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -7758,6 +8329,7 @@ mod tests {
                 r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
                 framing_factor: None,
                 interior_emissivity: emissivity,
+                exterior_emissivity: emissivity,
                 foundation_depth_m: 0.0,
                 reported_r_total_m2_k_w: None,
                 #[cfg(feature = "observe")]

@@ -209,6 +209,7 @@ fn run_to_steady_state(
         r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
         framing_factor: None,
         interior_emissivity: EMISSIVITY_DEFAULT,
+        exterior_emissivity: EMISSIVITY_DEFAULT,
         foundation_depth_m: 0.0,
         reported_r_total_m2_k_w: None,
         #[cfg(feature = "observe")]
@@ -368,6 +369,7 @@ fn skin_solve_is_timestep_independent_across_dt() {
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
             framing_factor: None,
             interior_emissivity: EMISSIVITY_DEFAULT,
+            exterior_emissivity: EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
@@ -633,6 +635,7 @@ fn fallback_r_exterior_wall_steady_state_matches_exact_skin_balance() {
         r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
         framing_factor: None,
         interior_emissivity: EMISSIVITY_DEFAULT,
+        exterior_emissivity: EMISSIVITY_DEFAULT,
         foundation_depth_m: 0.0,
         reported_r_total_m2_k_w: None,
         #[cfg(feature = "observe")]

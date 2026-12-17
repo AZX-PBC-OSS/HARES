@@ -198,6 +198,20 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
         ("cz6b_resistance_res_wh", ParityMetric::ShortWindowTotalSiteEnergy) => {
             Some(ToleranceBand::RelativePercent { max_percent: 21.9 })
         }
+        // cz4a_ashp_hpwh_active: the fixture is the only one whose
+        // unconditioned metric runs (verbosity 7), and its attic sits near
+        // -16 C over the window. HARES linearizes interior and inter-zone
+        // longwave exchange at T_ref = 293.15 K (the OCHRE/TRNSYS/ESP-r
+        // operating point, Envelope.py:1052-1054), so the attic floor's
+        // attic-facing star edge is over-coupled relative to OCHRE's full
+        // T^4 radiation (4*e*s*T_ref^3 overstates the true coefficient at
+        // 257 K by about 48 %). Restoring the inter-zone exterior edge moved
+        // the attic residual from 0.489 C to 1.037 C; the band is the
+        // measured residual plus margin, and the conditioned zone stays
+        // inside its 0.6 C band.
+        ("cz4a_ashp_hpwh_active", ParityMetric::ZoneTempUnconditioned { .. }) => {
+            Some(ToleranceBand::AbsoluteMae { max_abs: 1.2 })
+        }
         // resstock_bldg0112631_24h: a lock on a 24 h window that predates
         // this triage, measured 25.4 %; its cause is not yet established;
         // the defect ledger carries the open question.

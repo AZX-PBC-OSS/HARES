@@ -405,6 +405,7 @@ fn make_boundary(
         r_film_exterior_m2_k_w: hares_envelope::boundary_rc::R_FILM_EXTERIOR_M2_K_W,
         framing_factor: None,
         interior_emissivity: hares_envelope::EMISSIVITY_DEFAULT,
+        exterior_emissivity: hares_envelope::EMISSIVITY_DEFAULT,
         foundation_depth_m: 0.0,
         reported_r_total_m2_k_w: None,
         #[cfg(feature = "observe")]
