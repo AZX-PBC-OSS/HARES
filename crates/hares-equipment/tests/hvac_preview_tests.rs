@@ -401,7 +401,7 @@ fn ideal_delivery_predicates_respect_conditioned_zone_routing() {
             21.0,
             5_000.0,
             OperatingMode::HeatingHP,
-            false,
+            true,
         ),
         (
             "Air Conditioner",
