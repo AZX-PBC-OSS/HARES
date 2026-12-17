@@ -2564,6 +2564,78 @@ fn heat_pump_continuous_defrost_delivery_matches_commit_across_power_limits() {
     }
 }
 
+/// Non-ideal cycling prices the compressor's actual part-load draw in the
+/// delivery preview, not its saturated draw, when defrost and backup share a cap.
+#[test]
+fn heat_pump_cycling_defrost_preview_prices_part_load_compressor_draw() {
+    fn run(power_limit_w: Option<f64>) -> (bool, f64, f64, f64) {
+        let base = ashp_heater_lockout_config("ashp_cycling_defrost_cap", 8_000.0, -100.0, 0.0);
+        let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+        typed.er_lockout_temp_c = Some(100.0);
+        typed.er_setpoint_offset_c = Some(0.0);
+        typed.common.backup_eir = Some(1.0);
+        typed.common.backup_fuel = Some(hares_types::FuelType::Electric);
+        typed.common.setpoint.heating_setpoint_c = Some(21.0);
+        typed.defrost.control = hares_equipment::DefrostControl::Timed;
+        typed.defrost.strategy = hares_equipment::DefrostStrategy::ReverseCycle;
+        typed.defrost.defrost_discrete_cycle = false;
+        let cfg = EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed)
+            .unwrap();
+        let mut env = env_with_timestep(20.5, 60);
+        env.weather.outdoor_temp_c = 0.0;
+        env.weather.outdoor_humidity_ratio = 0.011;
+        let mut eq = EquipmentRegistry::new()
+            .create("ASHP Heater", cfg.clone())
+            .unwrap();
+        eq.init(&cfg, &env).unwrap();
+        let mut prime_env = env.clone();
+        prime_env.zones[0].temperature_c = 20.0;
+        eq.update_control(&prime_env);
+        env.current_time += ChronoDuration::seconds(60);
+        if let Some(max_power_w) = power_limit_w {
+            eq.apply_control(&ControlSignal::PowerLimit {
+                max_power_w,
+                ramp_rate_w_per_s: None,
+            })
+            .unwrap();
+        }
+        eq.prepare_control(&env);
+        let preview = eq.preview_hvac_call(&env);
+        eq.update_control(&env);
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        (
+            preview,
+            ports.thermal[0].sensible_gain_w,
+            eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0),
+            eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap_or(0.0),
+        )
+    }
+
+    let (uncapped_preview, uncapped_heat_w, uncapped_electric_w, part_load_ratio) = run(None);
+    assert!(
+        uncapped_preview && uncapped_heat_w > 0.0,
+        "the uncapped cycling call must preview and deliver: preview={uncapped_preview}, \
+         heat={uncapped_heat_w} W, electric={uncapped_electric_w} W"
+    );
+    assert!(
+        uncapped_electric_w > 8_000.0,
+        "the compressor and backup must both draw in this fixture: \
+         heat={uncapped_heat_w} W, electric={uncapped_electric_w} W"
+    );
+    assert!(
+        part_load_ratio > 0.0 && part_load_ratio < 1.0,
+        "the fixture must exercise cycling, got PLR={part_load_ratio}"
+    );
+    let (capped_preview, capped_heat_w, capped_electric_w, _) = run(Some(uncapped_electric_w));
+    assert!(
+        capped_preview,
+        "a cap equal to the committing draw must not be rejected from a saturated preview"
+    );
+    assert_eq!(capped_heat_w, uncapped_heat_w);
+    assert_eq!(capped_electric_w, uncapped_electric_w);
+}
+
 /// An HP lockout suppresses the defrost element as well as the compressor, so
 /// its draw must not make the delivery predicate shed an ER-only call.
 #[test]

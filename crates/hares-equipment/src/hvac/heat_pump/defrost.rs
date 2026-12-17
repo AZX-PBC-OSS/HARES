@@ -574,9 +574,9 @@ pub(crate) struct DefrostWeatherEval {
     pub(crate) capacity_multiplier: f64,
     /// Power multiplier from the defrost penalty.
     pub(crate) power_multiplier: f64,
-    /// Melt term at the rated capacity [W], the term the post-defrost ceiling
-    /// subtracts (or, for the resistive strategy, adds when the element's zone
-    /// share heats the zone).
+    /// Melt term at the rated capacity [W]. Reverse-cycle capacity subtracts
+    /// this term; a timed resistive element's negative zone share is composed
+    /// separately from compressor capacity.
     pub(crate) q_defrost_w: f64,
     /// Runtime-scaled defrost power at unit runtime fraction [W].
     pub(crate) runtime_scaled_power_w: f64,
@@ -806,10 +806,10 @@ pub(crate) fn evaluate_defrost_weather(
                 DefrostStrategy::Resistive => {
                     // The element heats the outdoor coil; the configured zone
                     // fraction is cabinet leakage. A negative q_defrost_w
-                    // adds the zone share when the heater applies
-                    // `capacity * multiplier - q_defrost_w`; the remainder is
-                    // frost-melt loss. The zone share scales with the runtime
-                    // fraction and is recomposed in `resolve`.
+                    // carries the zone share to the heater's separate
+                    // resistive-delivery path; the remainder is frost-melt
+                    // loss. The zone share scales with the runtime fraction
+                    // and is recomposed in `resolve`.
                     let (zone_w, _) = resistive_defrost_destination(
                         config.resistive_defrost_capacity_w * time_fraction,
                         config.resistive_defrost_zone_fraction,
@@ -2051,10 +2051,9 @@ mod defrost_tests {
     }
 
     /// The continuous Resistive path routes the configured zone fraction to
-    /// the zone as a negative q_defrost_w (the heater applies
-    /// `capacity * multiplier - q_defrost_w`), leaving the metered defrost
-    /// power untouched. With the default fraction the path stays exactly at
-    /// zero zone heat.
+    /// the heater's separate delivery path as a negative q_defrost_w, leaving
+    /// compressor capacity and the metered defrost power untouched. With the
+    /// default fraction the path stays exactly at zero zone heat.
     #[test]
     fn timed_resistive_zone_fraction_reaches_the_zone_as_negative_q() {
         let inputs = DefrostInputs {

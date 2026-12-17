@@ -1002,11 +1002,17 @@ frost-shortened compressor calls for backup whenever the post-defrost
 available capacity falls below the pre-duct-loss request; the backup
 residual subtracts the post-defrost compressor capacity, the blower heat,
 and any resistive-defrost zone share. The ideal part-load ratio divides
-the request by the un-curtailed post-defrost capacity when the compressor
-is on control (the emergency-resistance-only arm keeps the backup
-capacity as its denominator and the variable-speed arm keeps its bracket
-duty cycle), so demand-response curtailment and frost loss do not create
-a saturation discontinuity. The OnDemand defrost electric draw follows
+the request, net of the continuous resistive-defrost element's
+runtime-scaled zone heat, by the un-curtailed post-defrost capacity when
+the compressor is on control; because the element's runtime fraction
+tracks the compressor's, the split is solved from their combined delivery
+so the coil and element together close the request rather than stack on
+it. The emergency-resistance-only arm keeps the backup capacity as its
+denominator. The variable-speed arm keeps its selected bracket while
+solving its duty from the same balance and pricing compressor power from
+the selected pre-defrost capacity. Neither
+demand-response curtailment nor frost loss therefore creates a saturation
+discontinuity. The OnDemand defrost electric draw follows
 EnergyPlus (`DXCoils.cc:11354, 11501`),
 `0.1528 * (rated_capacity_w / 1.01667) * time_fraction * rtf +
 config.defrost_power_w`, with `rtf = (plr / plf).clamp(0.0, 1.0)`; the
@@ -1024,7 +1030,7 @@ low-ambient rating) or through the general
 anchor: the fraction of the 47 F rated capacity the unit holds at a
 declared outdoor dry-bulb. HARES re-anchors the heating capacity
 biquadratic to OpenStudio-HPXML's `calc_heat_cap_ft_spec` line
-(`hvac.rb:2372-2383`), linear in outdoor temperature with the
+(`hvac.rb:2348-2370`), linear in outdoor temperature with the
 outdoor-quadratic and indoor-outdoor cross terms zero:
 
 `C_new(T_i, T_o) = C_old(T_i, R) + (C_old(T_i_rated, R) - F_ret) / (R - T_ret) * (T_o - R)`
@@ -1056,7 +1062,7 @@ no serialized or mutable checkpoint state (`CHECKPOINT_VERSION` stays at
 
 Source: EnergyPlus `DXCoils.cc:11338, 11354, 11501` and the
 `Coil:Heating:DX` defrost reference; OpenStudio-HPXML v1.8.1
-`HPXMLtoOpenStudio/resources/hvac.rb:2372-2383`; OCHRE
+`HPXMLtoOpenStudio/resources/hvac.rb:2348-2370`; OCHRE
 `Equipment/HVAC.py:1141-1172` for the non-ideal cycling equations HARES
 preserves.
 

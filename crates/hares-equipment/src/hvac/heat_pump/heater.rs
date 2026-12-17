@@ -447,14 +447,16 @@ struct HeaterStep {
     fan_w: f64,
     backup_er_w: f64,
     pan_heater_w: f64,
+    /// Compressor-coil heat, excluding any resistive-defrost zone share.
     hp_capacity_w: f64,
+    /// Backup and resistive-defrost element heat.
     er_capacity_w: f64,
     /// Backup-element heat, excluding any resistive-defrost zone share.
     backup_thermal_w: f64,
     /// Number of ER stages active (0 when ER is off or when fan heat already
     /// covers the ideal-mode residual; in ideal mode this is the minimum stage
-    /// count covering the continuous residual `er_capacity_w`, not a quantized
-    /// heat output).
+    /// count covering the continuous residual `backup_thermal_w`, not a
+    /// quantized heat output).
     er_stages_on: u8,
     defrost_active: bool,
     defrost_time_fraction: f64,
@@ -528,6 +530,10 @@ struct HpOperatingPoint {
 struct StepDefrostDelivery {
     zone_heat_w: f64,
     motor_electric_w: f64,
+    /// Continuous resistive-element draw, which follows the compressor's
+    /// external load curtailment but the element's own voltage response.
+    continuous_resistive_electric_w: f64,
+    /// Discrete resistive-element draw, which is exempt from load curtailment.
     resistive_electric_w: f64,
 }
 
@@ -1980,7 +1986,7 @@ impl HeatPumpHeaterCore {
         // Eskilson's convention). Only the heat-pump coil draws from the
         // ground; fan waste heat and backup resistance heat are indoor-side
         // gains and must not increase the recorded extraction.
-        let borehole_heat_w = -(served_hp_capacity_w - step.compressor_w);
+        let borehole_heat_w = -(step.hp_capacity_w - step.compressor_w);
         self.source_temp
             .record_source_heat_rate(borehole_heat_w, dt_s);
 
@@ -2544,16 +2550,119 @@ impl HeatPumpHeaterCore {
             .defrost_config
             .capacity_reduction_factor
             .clamp(0.0, 1.0);
-        (curve_capacity_w * capacity_multiplier - step.weather.q_defrost_w).max(0.0) * crf
+        // A timed resistive element's zone share is separate delivery, not
+        // compressor capacity. In the continuous model its runtime-scaled heat
+        // joins the thermal step below instead of being scaled by the
+        // compressor's PLR and startup ramp a second time here.
+        let capacity_q_w = if self.defrost_config.control == DefrostControl::Timed
+            && self.defrost_config.strategy == DefrostStrategy::Resistive
+        {
+            0.0
+        } else {
+            step.weather.q_defrost_w
+        };
+        (curve_capacity_w * capacity_multiplier - capacity_q_w).max(0.0) * crf
+    }
+
+    /// The continuous timed resistive-defrost element's zone heat at full
+    /// compressor runtime fraction: its rated capacity scaled by the defrost
+    /// time fraction and the zone-leakage share. Zero for any other defrost
+    /// configuration or an inactive step. This is the element's contribution
+    /// per unit runtime, so the ideal allocation can reserve it before sizing
+    /// the compressor. Pure.
+    fn continuous_defrost_element_capacity_w(&self, step: Option<&StepDefrost>) -> f64 {
+        let Some(step) = step else {
+            return 0.0;
+        };
+        if step.discrete_cycle
+            || step.discrete_defrosting
+            || !step.weather.active
+            || self.defrost_config.control != DefrostControl::Timed
+            || self.defrost_config.strategy != DefrostStrategy::Resistive
+        {
+            return 0.0;
+        }
+        let (zone_w, _) = resistive_defrost_destination(
+            self.defrost_config.resistive_defrost_capacity_w * step.weather.time_fraction,
+            self.defrost_config.resistive_defrost_zone_fraction,
+        );
+        zone_w
+    }
+
+    /// The ideal part-load ratio that closes `request_w` across compressor-coil
+    /// heat and any continuous resistive-defrost element heat. The compressor
+    /// delivers `denominator_w * plr`; the element
+    /// delivers `element_capacity_w * (plr / plf)`, so `compressor + element =
+    /// request` is solved at the actual coil capacity (the element's runtime
+    /// fraction tracks the compressor's). `stage_capacity_w` sets the legacy
+    /// denominator floor only when there is no element heat to allocate. Pure,
+    /// so the preview, staging, and delivery predicates agree with the
+    /// committing pass.
+    fn ideal_part_load_ratio(
+        &self,
+        request_w: f64,
+        denominator_w: f64,
+        element_capacity_w: f64,
+        stage_capacity_w: f64,
+        speed_index: usize,
+    ) -> f64 {
+        let coil_capacity_w = denominator_w.max(0.0);
+        let request_w = request_w.max(0.0);
+        if request_w <= 0.0 {
+            return 0.0;
+        }
+        if element_capacity_w <= 0.0 {
+            let min_denominator_w = (stage_capacity_w * 0.01).max(1.0);
+            return (request_w / denominator_w.max(min_denominator_w)).clamp(0.0, 1.0);
+        }
+        let delivered_w = |plr: f64| {
+            let plf = self.hvac.part_load_factor_at(plr, speed_index);
+            let runtime_fraction = if plf > 0.0 {
+                (plr / plf).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            coil_capacity_w * plr + element_capacity_w * runtime_fraction
+        };
+        if request_w >= delivered_w(1.0) {
+            return 1.0;
+        }
+        // Solve the actual delivered-heat equation rather than dividing by the
+        // legacy denominator floor: at a zero coil ceiling that floor would
+        // reserve phantom compressor heat and starve the element-only request.
+        // Physical part-load delivery is non-decreasing, so bisection needs no
+        // contraction assumption and remains bounded for every valid PLF curve.
+        let mut low = 0.0;
+        let mut high = 1.0;
+        for _ in 0..48 {
+            let mid = (low + high) * 0.5;
+            let delivered_w = delivered_w(mid);
+            if delivered_w == request_w {
+                return mid;
+            }
+            if delivered_w < request_w {
+                low = mid;
+            } else {
+                high = mid;
+            }
+            if high - low <= 1e-12 {
+                break;
+            }
+        }
+        // The upper bracket covers the request. Returning the lower bracket
+        // could manufacture a tiny backup call at the exact staging boundary.
+        high
     }
 
     /// The post-defrost, startup-degraded heating capacity and part-load ratio
     /// at current conditions for a curve-corrected capacity. When
     /// `ideal_request_w` is present, returns the operating point at that
-    /// request; otherwise returns the saturated ceiling. `stage_capacity_w` is
+    /// request; otherwise returns the selected duty's operating point (or the
+    /// saturated ceiling when no duty was selected). `stage_capacity_w` is
     /// the selected nominal stage capacity used by the committing PLR floor.
-    /// `selected_plr` is the variable-speed bracket's duty cycle; other modes
-    /// derive PLR from the un-curtailed post-defrost denominator. The discrete
+    /// `selected_plr` supplies variable-speed duty when no continuous element
+    /// allocation is needed. Requests with that element and non-variable ideal
+    /// requests use the shared delivered-heat solve. The discrete
     /// cycle and startup ramp are previewed on stack copies, and the external
     /// capacity limit composes exactly as in `compute_step`. Pure.
     fn hp_available_operating_point(
@@ -2578,11 +2687,53 @@ impl HeatPumpHeaterCore {
         };
         let variable_speed =
             self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
+        let element_capacity_w = self.continuous_defrost_element_capacity_w(step_defrost.as_ref());
+        let allocation_curve_w =
+            if variable_speed && ideal_request_w.is_some() && element_capacity_w > 0.0 {
+                let cap_eval = self.hvac.interpolated_biquadratic(
+                    speed_index * 2,
+                    self.hvac.curve_interpolation_frac(speed_frac),
+                    self.hvac.config.heating_capacities_w.len().max(1),
+                    zone_temp_c,
+                    self.source_temp.compute(env),
+                    1.0,
+                );
+                (stage_capacity_w * cap_eval.flow_adjusted).max(0.0)
+            } else {
+                curve_capacity_w
+            };
+        let allocation_post_defrost_w =
+            if variable_speed && ideal_request_w.is_some() && element_capacity_w > 0.0 {
+                step_defrost.as_ref().map_or(allocation_curve_w, |step| {
+                    self.post_defrost_capacity_w(step, allocation_curve_w)
+                })
+            } else {
+                post_defrost_w
+            };
         let part_load_ratio = if variable_speed {
-            selected_plr.unwrap_or(1.0).clamp(0.0, 1.0)
+            if let Some(request_w) = ideal_request_w {
+                if element_capacity_w > 0.0 {
+                    self.ideal_part_load_ratio(
+                        request_w,
+                        allocation_post_defrost_w,
+                        element_capacity_w,
+                        stage_capacity_w,
+                        speed_index,
+                    )
+                } else {
+                    selected_plr.unwrap_or(1.0).clamp(0.0, 1.0)
+                }
+            } else {
+                selected_plr.unwrap_or(1.0).clamp(0.0, 1.0)
+            }
         } else if let Some(request_w) = ideal_request_w {
-            let min_denominator_w = (stage_capacity_w * 0.01).max(1.0);
-            (request_w.max(0.0) / post_defrost_w.max(min_denominator_w)).clamp(0.0, 1.0)
+            self.ideal_part_load_ratio(
+                request_w,
+                post_defrost_w,
+                element_capacity_w,
+                stage_capacity_w,
+                speed_index,
+            )
         } else if let Some(plr) = selected_plr {
             plr.clamp(0.0, 1.0)
         } else {
@@ -2590,19 +2741,40 @@ impl HeatPumpHeaterCore {
         };
         let mut startup = self.hvac.runtime.startup;
         let startup_multiplier = startup.capacity_multiplier(true, dt_s / 60.0);
+        // The variable-speed ideal arm delivers the request directly, so it
+        // reserves the continuous resistive-defrost element's runtime-scaled
+        // zone heat before sizing the coil, exactly as `compute_step` does.
+        // The element's runtime fraction tracks the bracket duty cycle.
+        let variable_speed_element_heat_w = if variable_speed && element_capacity_w > 0.0 {
+            let plf = self.hvac.part_load_factor_at(part_load_ratio, speed_index);
+            let runtime_fraction = if plf > 0.0 {
+                (part_load_ratio / plf).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            element_capacity_w * runtime_fraction
+        } else {
+            0.0
+        };
         let delivered_capacity = |steady_w: f64| -> f64 {
             let external_ceiling_w = steady_w * self.hvac.control.max_capacity_fraction;
             if variable_speed {
                 ideal_request_w.map_or(external_ceiling_w, |request_w| {
-                    request_w.clamp(0.0, external_ceiling_w)
+                    (request_w - variable_speed_element_heat_w)
+                        .max(0.0)
+                        .clamp(0.0, external_ceiling_w)
                 }) * startup_multiplier
-            } else if ideal_request_w.is_some() {
-                (steady_w * startup_multiplier * part_load_ratio).min(external_ceiling_w)
             } else {
-                (steady_w * startup_multiplier).min(external_ceiling_w)
+                (steady_w * startup_multiplier * part_load_ratio).min(external_ceiling_w)
             }
         };
-        let power_capacity_w = delivered_capacity(curve_capacity_w);
+        let power_capacity_w =
+            if variable_speed && ideal_request_w.is_some() && element_capacity_w > 0.0 {
+                (allocation_curve_w * startup_multiplier * part_load_ratio)
+                    .min(allocation_curve_w * self.hvac.control.max_capacity_fraction)
+            } else {
+                delivered_capacity(curve_capacity_w)
+            };
         let capacity_w = if post_defrost_w <= 0.0 {
             0.0
         } else {
@@ -2792,6 +2964,11 @@ impl HeatPumpHeaterCore {
         } else {
             steady_capacity_w
         };
+        let ideal_element_capacity_w = if hp_on_control {
+            self.continuous_defrost_element_capacity_w(step_defrost.as_ref())
+        } else {
+            0.0
+        };
         // The bracket's duty cycle describes the compressor's operating point.
         // When the compressor is off (ER-only), the fan must instead follow the
         // delivered ER load, so the ER-only case falls through to the
@@ -2800,10 +2977,20 @@ impl HeatPumpHeaterCore {
             self.hvac.runtime.duty_cycle = 0.0;
             0.0
         } else if ideal_variable_speed_call && hp_on_control {
-            // The variable-speed selection already bracketed the request after
-            // applying the external capacity limit. Re-deriving PLR from the
-            // uncapped request here would erase lowest-stage cycling.
-            self.hvac.runtime.duty_cycle.clamp(0.0, 1.0)
+            if ideal_element_capacity_w > 0.0 {
+                // The gross-request bracket supplies the curves, but its duty
+                // must close coil plus element heat rather than coil alone.
+                self.ideal_part_load_ratio(
+                    gross_ideal_capacity_w,
+                    ideal_post_defrost_steady_w,
+                    ideal_element_capacity_w,
+                    stage_capacity_w,
+                    speed_index,
+                )
+            } else {
+                // Without a continuous element, preserve the bracket's duty.
+                self.hvac.runtime.duty_cycle.clamp(0.0, 1.0)
+            }
         } else if self.use_ideal && self.ideal_capacity_signal_arrived {
             // An arrived ideal request is authoritative: derive PLR from
             // biquadratic-corrected capacity at current conditions. A zero or
@@ -2816,8 +3003,13 @@ impl HeatPumpHeaterCore {
             } else {
                 ideal_post_defrost_steady_w
             };
-            let min_cap = (stage_capacity_w * 0.01).max(1.0);
-            let p = (gross_ideal_capacity_w / hp_denominator.max(min_cap)).clamp(0.0, 1.0);
+            let p = self.ideal_part_load_ratio(
+                gross_ideal_capacity_w,
+                hp_denominator,
+                ideal_element_capacity_w,
+                stage_capacity_w,
+                speed_index,
+            );
             // Write back so telemetry and RTF reporting see the solver-derived value.
             self.hvac.runtime.duty_cycle = p;
             p
@@ -2876,12 +3068,27 @@ impl HeatPumpHeaterCore {
             1.0
         };
         let ideal_variable_speed_delivery = hp_on && ideal_variable_speed_call;
+        // The continuous resistive-defrost element's zone heat at the
+        // operating point's runtime fraction. Both ideal arms derive duty
+        // through `ideal_part_load_ratio`; the variable-speed path also nets
+        // this heat from its direct compressor-delivery request.
+        let continuous_defrost_heat_w = if ideal_variable_speed_delivery {
+            ideal_element_capacity_w
+                * if plf > 0.0 {
+                    (plr / plf).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+        } else {
+            0.0
+        };
         let mut defrost_power_capacity_w = None;
         let mut hp_capacity_w = if ideal_variable_speed_delivery {
             // The bracket supplies the EIR/PLF operating point; ideal control
             // delivers the request itself. Interpolating nominal capacity and
             // its ratio separately can make their product differ from that
             // request, so the selected bracket cannot be the delivery ceiling.
+            // The compressor fills only the request the element does not cover.
             let max_speed_index = num_speeds - 1;
             let max_stage_capacity_w = HvacEquipment::capacity_at_stage(
                 &self.hvac.config.heating_capacities_w,
@@ -2896,18 +3103,25 @@ impl HeatPumpHeaterCore {
                 1.0,
             );
             let max_capacity_w = (max_stage_capacity_w * max_cap_eval.flow_adjusted).max(0.0);
+            let compressor_request_w =
+                (gross_ideal_capacity_w - continuous_defrost_heat_w).max(0.0);
             if ideal_defrost_active {
-                let pre_defrost_ceiling = max_capacity_w * self.hvac.control.max_capacity_fraction;
-                defrost_power_capacity_w = Some(
-                    gross_ideal_capacity_w.clamp(0.0, pre_defrost_ceiling) * startup_multiplier,
-                );
+                defrost_power_capacity_w = if ideal_element_capacity_w > 0.0 {
+                    let pre_defrost_ceiling =
+                        steady_capacity_w * self.hvac.control.max_capacity_fraction;
+                    Some((steady_capacity_w * startup_multiplier * plr).min(pre_defrost_ceiling))
+                } else {
+                    let pre_defrost_ceiling =
+                        max_capacity_w * self.hvac.control.max_capacity_fraction;
+                    Some(compressor_request_w.clamp(0.0, pre_defrost_ceiling) * startup_multiplier)
+                };
             }
             let max_post_defrost_w = match step_defrost {
                 Some(step) => self.post_defrost_capacity_w(&step, max_capacity_w),
                 None => max_capacity_w,
             };
             let ideal_ceiling = max_post_defrost_w * self.hvac.control.max_capacity_fraction;
-            gross_ideal_capacity_w.clamp(0.0, ideal_ceiling) * startup_multiplier
+            compressor_request_w.clamp(0.0, ideal_ceiling) * startup_multiplier
         } else if hp_on {
             if ideal_defrost_active {
                 let pre_defrost_staged_w = steady_capacity_w * startup_multiplier;
@@ -3085,10 +3299,15 @@ impl HeatPumpHeaterCore {
                             .defrost_config
                             .capacity_reduction_factor
                             .clamp(0.0, 1.0);
-                        hp_capacity_w = (hp_capacity_w * accumulating_multiplier
-                            - defrost.q_defrost_w)
-                            .max(0.0)
-                            * crf;
+                        let capacity_q_w = if self.defrost_config.control == DefrostControl::Timed
+                            && self.defrost_config.strategy == DefrostStrategy::Resistive
+                        {
+                            0.0
+                        } else {
+                            defrost.q_defrost_w
+                        };
+                        hp_capacity_w =
+                            (hp_capacity_w * accumulating_multiplier - capacity_q_w).max(0.0) * crf;
                     }
 
                     hp_electric_w *= power_multiplier;
@@ -3104,10 +3323,16 @@ impl HeatPumpHeaterCore {
                             .defrost_config
                             .capacity_reduction_factor
                             .clamp(0.0, 1.0);
-                        hp_capacity_w = (hp_capacity_w * defrost.capacity_multiplier
-                            - defrost.q_defrost_w)
-                            .max(0.0)
-                            * crf;
+                        let capacity_q_w = if self.defrost_config.control == DefrostControl::Timed
+                            && self.defrost_config.strategy == DefrostStrategy::Resistive
+                        {
+                            0.0
+                        } else {
+                            defrost.q_defrost_w
+                        };
+                        hp_capacity_w =
+                            (hp_capacity_w * defrost.capacity_multiplier - capacity_q_w).max(0.0)
+                                * crf;
                     }
 
                     hp_electric_w = hp_electric_w * power_multiplier + defrost.extra_power_w;
@@ -3143,6 +3368,20 @@ impl HeatPumpHeaterCore {
             (0.0, 0.0)
         };
 
+        // A continuous timed resistive element delivers its runtime-scaled zone
+        // share outside the compressor's capacity, startup, and PLR composition.
+        // Discrete events already carry their zone share separately above.
+        let continuous_resistive_defrost = !discrete_cycle
+            && !is_discrete_defrosting
+            && defrost.active
+            && self.defrost_config.control == DefrostControl::Timed
+            && self.defrost_config.strategy == DefrostStrategy::Resistive;
+        let mut continuous_defrost_thermal_w = if continuous_resistive_defrost {
+            (-defrost.q_defrost_w).max(0.0)
+        } else {
+            0.0
+        };
+
         // Ideal mode treats the solver's request as a continuous thermal target:
         // the element fills the exact residual after HP capacity and indoor fan
         // heat (both delivered to the zone), clamped to the rated backup capacity.
@@ -3161,7 +3400,8 @@ impl HeatPumpHeaterCore {
             let residual_w = (gross_ideal_capacity_w.max(0.0)
                 - hp_capacity_w
                 - fan_power_w
-                - defrost_resistive_thermal_w)
+                - defrost_resistive_thermal_w
+                - continuous_defrost_thermal_w)
                 .max(0.0);
             er_capacity_w = residual_w.min(self.backup_capacity_w);
             // `er_stage_capacity_w` is strictly positive whenever `er_capacity_w`
@@ -3227,6 +3467,16 @@ impl HeatPumpHeaterCore {
         let mut er_electric_w = if backup_is_fuel { 0.0 } else { er_power_w };
         let mut fuel_w = if backup_is_fuel { er_power_w } else { 0.0 };
 
+        // Continuous resistive-defrost draw belongs to the element rather than
+        // the compressor. Accumulating discrete operation meters no average
+        // event draw, so only the non-discrete path has a component to split.
+        let mut continuous_defrost_electric_w = if continuous_resistive_defrost {
+            hp_electric_w -= defrost.extra_power_w;
+            defrost.extra_power_w
+        } else {
+            0.0
+        };
+
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the compressor motor evaluates the unit row at
         // the ACTUAL bus voltage: the recorded Hajagos & Danai row, as
@@ -3249,10 +3499,14 @@ impl HeatPumpHeaterCore {
         er_electric_w *= resistive_multiplier;
         pan_heater_w *= resistive_multiplier;
         defrost_resistive_electric_w *= resistive_multiplier;
+        continuous_defrost_thermal_w *= resistive_multiplier;
+        continuous_defrost_electric_w *= resistive_multiplier;
         // Keep the published defrost component on the same served basis as
-        // the electric sum. A continuous event is part of the compressor's
-        // motor response; a discrete resistive event follows its element.
-        if is_discrete_defrosting && self.defrost_config.strategy == DefrostStrategy::Resistive {
+        // the electric sum. Reverse-cycle draw follows the compressor motor;
+        // every resistive element follows its own impedance response.
+        if (is_discrete_defrosting && self.defrost_config.strategy == DefrostStrategy::Resistive)
+            || continuous_resistive_defrost
+        {
             defrost_extra_power_w *= resistive_multiplier;
         } else {
             defrost_extra_power_w *= motor_multiplier;
@@ -3261,8 +3515,10 @@ impl HeatPumpHeaterCore {
         // Gross output including fan waste heat (OCHRE HVAC.py line 543).
         // zone_heat_fractions (set from duct_dse during init) distributes
         // this to conditioned and duct zones in write_zone_thermal_contributions.
-        let mut thermal_output_w = hp_capacity_w + er_capacity_w + fan_power_w;
+        let mut thermal_output_w =
+            hp_capacity_w + continuous_defrost_thermal_w + er_capacity_w + fan_power_w;
         let mut electric_w = hp_electric_w
+            + continuous_defrost_electric_w
             + er_electric_w
             + fan_power_w
             + pan_heater_w
@@ -3274,32 +3530,37 @@ impl HeatPumpHeaterCore {
         let mut backup_er_w = er_electric_w;
         let mut step_pan_heater_w = pan_heater_w;
         let mut step_hp_capacity_w = hp_capacity_w;
+        let mut step_continuous_defrost_thermal_w = continuous_defrost_thermal_w;
         let mut step_er_capacity_w = er_capacity_w;
         let mut step_backup_thermal_w = backup_thermal_w;
 
         // Apply control multipliers: DutyCycle (sticky) × LoadFraction (transient)
         // × DR load fraction × DR duty cycle.
         // ER is on/off -- not modulatable -- so only compressor and fan are scaled.
-        // The resistive defrost element is likewise a protective, deterministic
-        // draw (it must fully clear the outdoor coil): like ER it is on/off and
-        // exempt from duty-cycle curtailment. Its thermal output is already
-        // carried unscaled inside er_capacity_w (see the Resistive branch above),
-        // so the electric side must stay unscaled too.
+        // The discrete resistive defrost element is likewise a protective,
+        // deterministic draw (it must fully clear the outdoor coil): like ER it
+        // is on/off and exempt from duty-cycle curtailment. Its thermal output
+        // is already carried unscaled inside er_capacity_w (see the Resistive
+        // branch above), so the electric side must stay unscaled too. The
+        // continuous element follows the compressor's load curtailment and is
+        // included in the modulated groups above.
         let effective_load = self.ctrl_duty_cycle
             * self.ctrl_load_fraction
             * self.dr_load_fraction
             * self.dr_duty_cycle;
         if effective_load < 1.0 {
-            let hp_thermal = hp_capacity_w + fan_power_w;
+            let hp_thermal = hp_capacity_w + continuous_defrost_thermal_w + fan_power_w;
             let er_thermal = er_capacity_w;
             thermal_output_w = hp_thermal * effective_load + er_thermal;
-            let hp_electric = hp_electric_w + fan_power_w + pan_heater_w;
+            let hp_electric =
+                hp_electric_w + continuous_defrost_electric_w + fan_power_w + pan_heater_w;
             let er_electric = er_electric_w + defrost_resistive_electric_w;
             electric_w = hp_electric * effective_load + er_electric;
             compressor_w *= effective_load;
             fan_w *= effective_load;
             step_pan_heater_w *= effective_load;
             step_hp_capacity_w *= effective_load;
+            step_continuous_defrost_thermal_w *= effective_load;
             if !(is_discrete_defrosting
                 && self.defrost_config.strategy == DefrostStrategy::Resistive)
             {
@@ -3317,6 +3578,8 @@ impl HeatPumpHeaterCore {
         // composition on these nominal components rather than divide the
         // capped values back through their rows.
         let compressor_nominal_w = compressor_w / motor_multiplier;
+        let continuous_defrost_nominal_w =
+            continuous_defrost_electric_w * effective_load / resistive_multiplier;
         let fan_nominal_w = fan_w / fan_multiplier;
         let pan_nominal_w = step_pan_heater_w / resistive_multiplier;
         let backup_nominal_w = backup_er_w / resistive_multiplier;
@@ -3357,6 +3620,7 @@ impl HeatPumpHeaterCore {
                     fan_w *= ratio;
                     step_pan_heater_w *= ratio;
                     step_hp_capacity_w *= ratio;
+                    step_continuous_defrost_thermal_w *= ratio;
                     defrost_extra_power_w *= ratio;
                 }
             }
@@ -3379,7 +3643,10 @@ impl HeatPumpHeaterCore {
         // in any mode (GitHub issue #7440); this model extends beyond EnergyPlus
         // to capture the small but non-zero defrost-recovery moisture effect.
         // OCHRE also uses SHR=1.0 for all heating (HVAC.py:458-462).
-        if defrost_active && self.heating_shr < 1.0 {
+        if defrost_active
+            && self.defrost_config.strategy == DefrostStrategy::ReverseCycle
+            && self.heating_shr < 1.0
+        {
             latent_gain_w = step_hp_capacity_w * (1.0 - self.heating_shr) * defrost_time_fraction;
         }
 
@@ -3423,8 +3690,11 @@ impl HeatPumpHeaterCore {
             &crate::hvac::reactive::LOOP_PUMP_ZIP,
             bus_voltage_pu,
         );
-        let hp_only_nominal_w =
-            compressor_nominal_w + fan_nominal_w + pan_nominal_w + defrost_nominal_w;
+        let hp_only_nominal_w = compressor_nominal_w
+            + continuous_defrost_nominal_w
+            + fan_nominal_w
+            + pan_nominal_w
+            + defrost_nominal_w;
         let total_nominal_w = hp_only_nominal_w + backup_nominal_w;
         let reference_electric_w = if self.ctrl_power_limit_w.is_finite()
             && total_nominal_w + fuel_nominal_w > self.ctrl_power_limit_w
@@ -3439,6 +3709,7 @@ impl HeatPumpHeaterCore {
             // at the reference voltage it is the step's published draw
             // bitwise and the response is exactly 1.0.
             compressor_nominal_w
+                + continuous_defrost_nominal_w
                 + backup_nominal_w
                 + fan_nominal_w
                 + pan_nominal_w
@@ -3459,7 +3730,7 @@ impl HeatPumpHeaterCore {
             backup_er_w: backup_er_w.max(0.0),
             pan_heater_w: step_pan_heater_w.max(0.0),
             hp_capacity_w: step_hp_capacity_w.max(0.0),
-            er_capacity_w: step_er_capacity_w.max(0.0),
+            er_capacity_w: (step_er_capacity_w + step_continuous_defrost_thermal_w).max(0.0),
             backup_thermal_w: step_backup_thermal_w.max(0.0),
             er_stages_on,
             defrost_active,
@@ -3707,23 +3978,22 @@ impl HeatPumpHeaterCore {
                         speed.speed_frac,
                     )
                 };
-                gross_ideal_capacity_w
-                    > self
-                        .hp_available_operating_point(
-                            env,
-                            HpCurveSelection {
-                                curve_capacity_w,
-                                stage_capacity_w: self
-                                    .stage_nominal_capacity_w(speed.speed_index, speed.speed_frac),
-                                speed_index: speed.speed_index,
-                                speed_frac: speed.speed_frac,
-                                zone_temp_c,
-                                selected_plr: variable_speed_max_capacity_w
-                                    .map(|_| speed.part_load_ratio),
-                            },
-                            Some(gross_ideal_capacity_w),
-                        )
-                        .capacity_w
+                let operating_point = self.hp_available_operating_point(
+                    env,
+                    HpCurveSelection {
+                        curve_capacity_w,
+                        stage_capacity_w: self
+                            .stage_nominal_capacity_w(speed.speed_index, speed.speed_frac),
+                        speed_index: speed.speed_index,
+                        speed_frac: speed.speed_frac,
+                        zone_temp_c,
+                        selected_plr: variable_speed_max_capacity_w.map(|_| speed.part_load_ratio),
+                    },
+                    Some(gross_ideal_capacity_w),
+                );
+                let available_heat_w = operating_point.capacity_w
+                    + self.step_defrost_delivery(&operating_point).zone_heat_w;
+                gross_ideal_capacity_w > available_heat_w
             } else {
                 gross_ideal_capacity_w > f64::EPSILON
             }
@@ -3962,6 +4232,9 @@ impl HeatPumpHeaterCore {
         let fan_electric_w = fan_heat_w.max(0.0) * self.compressor_load_fraction() * fan_multiplier;
         let defrost_electric_w =
             defrost.motor_electric_w * self.compressor_load_fraction() * motor_multiplier
+                + defrost.continuous_resistive_electric_w
+                    * self.compressor_load_fraction()
+                    * resistive_multiplier
                 + defrost.resistive_electric_w * resistive_multiplier;
         let pan_electric_w = if matches!(self.variant, HeaterVariant::Minisplit)
             && env.grid.bus_energized(self.electrical_bus_id())
@@ -4061,12 +4334,23 @@ impl HeatPumpHeaterCore {
         } else {
             defrost.extra_power_w
         };
+        let continuous_resistive = !step.discrete_cycle
+            && self.defrost_config.control == DefrostControl::Timed
+            && self.defrost_config.strategy == DefrostStrategy::Resistive;
+        let (motor_extra_w, continuous_resistive_electric_w, zone_heat_w) = if continuous_resistive
+        {
+            (0.0, extra_power_w, (-defrost.q_defrost_w).max(0.0))
+        } else {
+            (extra_power_w, 0.0, 0.0)
+        };
         StepDefrostDelivery {
+            zone_heat_w,
             motor_electric_w: point.power_capacity_w
                 * point.stage_eir
                 * point.eir_ratio
                 * power_multiplier
-                + extra_power_w,
+                + motor_extra_w,
+            continuous_resistive_electric_w,
             ..StepDefrostDelivery::default()
         }
     }
@@ -4165,7 +4449,12 @@ impl HeatPumpHeaterCore {
         {
             return true;
         }
-        if defrost.zone_heat_w > 0.0
+        let defrost_zone_heat_delivers = defrost.zone_heat_w > 0.0
+            && (operating_point
+                .defrost
+                .is_some_and(|step| step.discrete_defrosting)
+                || self.compressor_load_fraction() > 0.0);
+        if defrost_zone_heat_delivers
             && hp_available
             && compressor_has_duty
             && self.ctrl_power_limit_w > 0.0
@@ -4286,7 +4575,12 @@ impl HeatPumpHeaterCore {
         } else {
             StepDefrostDelivery::default()
         };
-        if control.hp_on && defrost.zone_heat_w > 0.0 && self.ctrl_power_limit_w > 0.0 {
+        let defrost_zone_heat_delivers = defrost.zone_heat_w > 0.0
+            && (compressor_operating_point
+                .and_then(|point| point.defrost)
+                .is_some_and(|step| step.discrete_defrosting)
+                || self.compressor_load_fraction() > 0.0);
+        if control.hp_on && defrost_zone_heat_delivers && self.ctrl_power_limit_w > 0.0 {
             return true;
         }
         if !control.er_on {
@@ -12813,6 +13107,364 @@ mod tests {
         );
     }
 
+    /// Continuous resistive-defrost power and zone heat follow the element's
+    /// resistive voltage response, not the compressor motor's response.
+    #[test]
+    fn continuous_resistive_defrost_follows_resistive_voltage_response() {
+        for use_ideal in [false, true] {
+            fn run(
+                voltage_pu: f64,
+                zone_fraction: f64,
+                use_ideal: bool,
+            ) -> (f64, f64, f64, f64, f64, f64, f64) {
+                let mut cfg = heater_config_with(|typed| {
+                    typed.common.heating_capacity_w = Some(6_000.0);
+                    typed.common.backup_capacity_w = Some(0.0);
+                    typed.common.fan_power_w = Some(0.0);
+                    typed.heating_shr = Some(0.95);
+                    typed.defrost.control = DefrostControl::Timed;
+                    typed.defrost.strategy = DefrostStrategy::Resistive;
+                    typed.defrost.defrost_discrete_cycle = false;
+                    typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+                    typed.defrost.resistive_defrost_zone_fraction = zone_fraction;
+                });
+                if use_ideal {
+                    cfg.test_extras_mut()
+                        .insert("use_ideal_capacity".to_string(), true.into());
+                }
+
+                let mut environment = env(18.0, -5.0, 0.005);
+                environment.grid.voltage_pu = voltage_pu;
+                let mut eq = ASHPHeater::new(cfg.clone());
+                eq.init(&cfg, &environment).unwrap();
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: 5_000.0,
+                    degraded: false,
+                })
+                .unwrap();
+                eq.update_control(&environment);
+                let mut ports = PortSlots {
+                    thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                    ..PortSlots::default()
+                };
+                eq.step(&environment, Duration::from_secs(900), &mut ports)
+                    .unwrap();
+                (
+                    eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W).unwrap_or(0.0),
+                    eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0),
+                    eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0),
+                    eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0),
+                    eq.telemetry().get(tk::COMPRESSOR_KW).unwrap_or(0.0),
+                    eq.core_output().performance.cop.unwrap_or(0.0),
+                    eq.telemetry().get(tk::HEATING_LATENT_W).unwrap_or(0.0),
+                )
+            }
+
+            let (
+                reference_extra_w,
+                reference_without_zone_w,
+                reference_coil_without_zone_w,
+                reference_electric_w,
+                reference_compressor_w,
+                reference_cop,
+                reference_latent_w,
+            ) = run(1.0, 0.0, use_ideal);
+            let (
+                _,
+                reference_with_zone_w,
+                reference_coil_with_zone_w,
+                _,
+                _,
+                reference_zone_cop,
+                reference_zone_latent_w,
+            ) = run(1.0, 0.5, use_ideal);
+            let (
+                sag_extra_w,
+                sag_without_zone_w,
+                sag_coil_without_zone_w,
+                sag_electric_w,
+                sag_compressor_w,
+                sag_cop,
+                sag_latent_w,
+            ) = run(0.8, 0.0, use_ideal);
+            let (_, sag_with_zone_w, sag_coil_with_zone_w, _, _, sag_zone_cop, sag_zone_latent_w) =
+                run(0.8, 0.5, use_ideal);
+            let reference_zone_heat_w = reference_with_zone_w - reference_without_zone_w;
+            let sag_zone_heat_w = sag_with_zone_w - sag_without_zone_w;
+
+            assert!(reference_extra_w > 0.0 && reference_zone_heat_w > 0.0);
+            assert!(
+                reference_coil_without_zone_w == reference_coil_with_zone_w
+                    && sag_coil_without_zone_w == sag_coil_with_zone_w,
+                "resistive-defrost heat must not be reported as compressor-coil capacity"
+            );
+            assert!(
+                (sag_extra_w - reference_extra_w * 0.8_f64 * 0.8).abs() < 1e-6,
+                "resistive-defrost draw must follow V^2: got {sag_extra_w:.6} W, expected {:.6} W",
+                reference_extra_w * 0.8_f64 * 0.8
+            );
+            assert!(
+                (sag_zone_heat_w - reference_zone_heat_w * 0.8_f64 * 0.8).abs() < 1e-6,
+                "resistive-defrost zone heat must follow its element draw: got \
+             {sag_zone_heat_w:.6} W, expected {:.6} W",
+                reference_zone_heat_w * 0.8_f64 * 0.8
+            );
+            assert!(
+                (reference_cop - reference_zone_cop).abs() < 1e-9
+                    && (sag_cop - sag_zone_cop).abs() < 1e-9,
+                "resistive-defrost zone heat must not enter compressor-only COP \
+                 (ideal={use_ideal}): reference {reference_cop} vs {reference_zone_cop}, \
+                 sag {sag_cop} vs {sag_zone_cop}"
+            );
+            assert!(
+                [
+                    reference_latent_w,
+                    reference_zone_latent_w,
+                    sag_latent_w,
+                    sag_zone_latent_w
+                ]
+                .into_iter()
+                .all(|latent_w| latent_w == 0.0),
+                "resistive defrost must not create reverse-cycle latent recovery \
+                 (ideal={use_ideal}): reference {reference_latent_w} vs \
+                 {reference_zone_latent_w}, sag {sag_latent_w} vs {sag_zone_latent_w}"
+            );
+            for (electric_w, compressor_w, extra_w) in [
+                (
+                    reference_electric_w,
+                    reference_compressor_w,
+                    reference_extra_w,
+                ),
+                (sag_electric_w, sag_compressor_w, sag_extra_w),
+            ] {
+                assert!(
+                    (electric_w - compressor_w - extra_w).abs() < 1e-6,
+                    "the resistive element is not compressor input (ideal={use_ideal}): \
+                 total {electric_w:.6} W, compressor {compressor_w:.6} W, \
+                 defrost element {extra_w:.6} W"
+                );
+            }
+        }
+    }
+
+    /// The continuous resistive element's nominal draw includes the same load
+    /// curtailment as its metered draw at reference voltage.
+    #[test]
+    fn continuous_resistive_defrost_nominal_draw_follows_load_curtailment() {
+        let cfg = heater_config_with(|typed| {
+            typed.common.heating_capacity_w = Some(6_000.0);
+            typed.common.backup_capacity_w = Some(0.0);
+            typed.common.fan_power_w = Some(0.0);
+            typed.defrost.control = DefrostControl::Timed;
+            typed.defrost.strategy = DefrostStrategy::Resistive;
+            typed.defrost.defrost_discrete_cycle = false;
+            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+        });
+        let environment = env(18.0, -5.0, 0.005);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.update_control(&environment);
+        eq.apply_control(&ControlSignal::LoadFraction { fraction: 0.5 })
+            .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(900), &mut ports)
+            .unwrap();
+
+        let electric_w = eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0);
+        let nominal_w = eq.nominal_electric_draw_w().unwrap_or(0.0);
+        assert!(eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W).unwrap_or(0.0) > 0.0);
+        assert!(
+            (nominal_w - electric_w).abs() < 1e-6,
+            "reference-voltage nominal draw must include load curtailment: \
+             nominal={nominal_w:.6} W, metered={electric_w:.6} W"
+        );
+    }
+
+    /// Step an ideal request through continuous timed resistive defrost with
+    /// enough backup available to expose how the request is allocated.
+    fn continuous_resistive_ideal_step(request_w: f64) -> (OperatingMode, ASHPHeater) {
+        let mut cfg = heater_config_with(|typed| {
+            typed.common.heating_capacity_w = Some(6_000.0);
+            typed.common.backup_capacity_w = Some(8_000.0);
+            typed.common.fan_power_w = Some(0.0);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.defrost.control = DefrostControl::Timed;
+            typed.defrost.strategy = DefrostStrategy::Resistive;
+            typed.defrost.defrost_discrete_cycle = false;
+            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+            typed.defrost.resistive_defrost_zone_fraction = 0.5;
+        });
+        cfg.test_extras_mut()
+            .insert("use_ideal_capacity".to_string(), true.into());
+
+        let environment = env(18.0, -5.0, 0.005);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: request_w,
+            degraded: false,
+        })
+        .unwrap();
+
+        let mode = eq.update_control(&environment);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(900), &mut ports)
+            .unwrap();
+        (mode, eq)
+    }
+
+    /// Continuous resistive-defrost heat counts toward the request before
+    /// staging decides to energize backup.
+    #[test]
+    fn continuous_resistive_defrost_heat_suppresses_unneeded_backup_call() {
+        let (mode, eq) = continuous_resistive_ideal_step(3_050.0);
+        assert_eq!(
+            mode,
+            OperatingMode::HeatingHP,
+            "the coil plus resistive-defrost heat must cover the request without an ER call: \
+             hp={} W, defrost_q={} W, er={} W",
+            eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0),
+            eq.telemetry().get(tk::DEFROST_Q_W).unwrap_or(0.0),
+            eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0),
+        );
+        // The element's zone share scales with the solved compressor runtime
+        // fraction (`PLR / PLF`), so it reports just below its full 29 W while
+        // still covering the coil's shortfall.
+        let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        let element_share_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+        assert!(
+            element_share_w > 0.0 && element_share_w < 29.0,
+            "the continuous element's runtime-scaled zone share must be present and below \
+             its full 29 W: got {element_share_w} W"
+        );
+        assert!(
+            hp_w < 3_050.0,
+            "the coil alone must fall short of the request so the element's share matters: \
+             hp={hp_w} W"
+        );
+        assert_eq!(eq.telemetry().get(tk::BACKUP_ER_KW), Some(0.0));
+    }
+
+    /// The compressor and resistive element together close an attainable
+    /// fan-free ideal request instead of each delivering against the full request.
+    #[test]
+    fn continuous_resistive_defrost_does_not_overshoot_ideal_request() {
+        for request_w in [1_000.0, 3_050.0] {
+            let (mode, eq) = continuous_resistive_ideal_step(request_w);
+            assert_eq!(mode, OperatingMode::HeatingHP, "fixture needs no backup");
+            let delivered_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0)
+                + eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+            assert!(
+                (delivered_w - request_w).abs() < 1e-6,
+                "coil plus resistive-defrost heat must meet rather than overshoot the ideal \
+                 request: delivered={delivered_w:.6} W, expected={request_w:.6} W"
+            );
+            if request_w == 1_000.0 {
+                assert!(
+                    eq.telemetry().get(tk::PART_LOAD_FACTOR).unwrap_or(1.0) < 0.9,
+                    "the low request must exercise part-load degradation, not just the \
+                     near-saturated allocation boundary"
+                );
+            }
+        }
+    }
+
+    /// A zero coil ceiling must not make the element allocation count phantom
+    /// compressor heat from the legacy denominator floor.
+    #[test]
+    fn continuous_resistive_defrost_zero_coil_closes_an_element_only_request() {
+        let mut cfg = heater_config_with(|typed| {
+            typed.common.heating_capacity_w = Some(6_000.0);
+            typed.common.backup_capacity_w = Some(0.0);
+            typed.common.fan_power_w = Some(0.0);
+            typed.defrost.control = DefrostControl::Timed;
+            typed.defrost.strategy = DefrostStrategy::Resistive;
+            typed.defrost.defrost_discrete_cycle = false;
+            typed.defrost.capacity_reduction_factor = 0.0;
+            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+            typed.defrost.resistive_defrost_zone_fraction = 0.5;
+        });
+        cfg.test_extras_mut()
+            .insert("use_ideal_capacity".to_string(), true.into());
+
+        let environment = env(18.0, 0.0, 0.004);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 10.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&environment), OperatingMode::HeatingHP);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(900), &mut ports)
+            .unwrap();
+
+        assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+        let element_heat_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+        assert!(
+            (element_heat_w - 10.0).abs() < 1e-6,
+            "the element alone must close the attainable request without phantom coil heat: \
+             delivered={element_heat_w:.6} W, expected=10.000000 W"
+        );
+    }
+
+    /// Discrete accumulating operation delivers no resistive-defrost event heat
+    /// or draw; only the later Defrosting phase delivers the element's output.
+    #[test]
+    fn discrete_accumulating_resistive_defrost_does_not_deliver_event_heat() {
+        let mut cfg = heater_config_with(|typed| {
+            typed.common.heating_capacity_w = Some(6_000.0);
+            typed.common.backup_capacity_w = Some(8_000.0);
+            typed.common.fan_power_w = Some(0.0);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.defrost.control = DefrostControl::Timed;
+            typed.defrost.strategy = DefrostStrategy::Resistive;
+            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+            typed.defrost.resistive_defrost_zone_fraction = 0.5;
+        });
+        cfg.test_extras_mut()
+            .insert("use_ideal_capacity".to_string(), true.into());
+
+        let environment = env(18.0, -5.0, 0.005);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 3_050.0,
+            degraded: false,
+        })
+        .unwrap();
+
+        let mode = eq.update_control(&environment);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        assert_eq!(eq.telemetry().get(tk::DEFROST_CYCLE_STATE), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W), Some(0.0));
+        assert_eq!(
+            mode,
+            OperatingMode::HeatingHPAndER,
+            "accumulating frost must not count the later event's heat toward backup staging"
+        );
+        assert!(
+            eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0) > 0.0,
+            "backup must fill the small coil residual without phantom defrost heat"
+        );
+    }
+
     /// A zero external capacity ceiling stops the compressor and its defrost
     /// draw rather than merely zeroing delivered coil heat.
     #[test]
@@ -14326,6 +14978,42 @@ mod tests {
             far_field,
             "a zero-fraction heating call must not perturb the ground model"
         );
+    }
+
+    /// Resistive-defrost zone heat is not ground-source coil extraction.
+    #[test]
+    fn gshp_resistive_defrost_zone_heat_does_not_change_ground_load() {
+        fn run(zone_fraction: f64) -> f64 {
+            let mut typed = gshp_typed_config();
+            typed.common.fan_power_w = Some(0.0);
+            typed.defrost.control = DefrostControl::Timed;
+            typed.defrost.strategy = DefrostStrategy::Resistive;
+            typed.defrost.defrost_discrete_cycle = false;
+            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+            typed.defrost.resistive_defrost_zone_fraction = zone_fraction;
+            let cfg = EquipmentConfig::from_typed(
+                "gshp_resistive_defrost".to_string(),
+                "GSHP Heater".to_string(),
+                typed,
+            )
+            .unwrap();
+            let environment = env(18.0, -5.0, 0.005);
+            let mut eq = GshpHeater::new(cfg.clone());
+            eq.init(&cfg, &environment).unwrap();
+            eq.update_control(&environment);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            if zone_fraction > 0.0 {
+                assert!(eq.telemetry().get(tk::DEFROST_Q_W).unwrap_or(0.0) < 0.0);
+            }
+            eq.core.source_temp.compute(&environment)
+        }
+
+        assert_eq!(run(0.0), run(0.5));
     }
 
     /// Real GSHP heating wiring: stepping a production-constructed
@@ -15866,6 +16554,99 @@ mod ideal_capacity_tests {
             (electric_w - expected_w).abs() < 1e-6,
             "variable-speed draw must use pre-defrost capacity: \
              got {electric_w:.6} W, expected {expected_w:.6} W"
+        );
+    }
+
+    /// The variable-speed ideal path closes a continuous resistive-defrost
+    /// request exactly instead of stacking the element's zone heat on top of
+    /// the full request.
+    #[test]
+    fn variable_speed_ideal_continuous_resistive_defrost_closes_the_request() {
+        use crate::hvac::heat_pump::defrost::{DefrostControl, DefrostStrategy};
+
+        let cfg = variable_speed_heating_config_with(|typed| {
+            typed.common.fan_power_w = Some(0.0);
+            typed.defrost.control = DefrostControl::Timed;
+            typed.defrost.strategy = DefrostStrategy::Resistive;
+            typed.defrost.defrost_discrete_cycle = false;
+            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+            typed.defrost.resistive_defrost_zone_fraction = 0.5;
+        });
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = 0.0;
+            e
+        };
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 4_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&env),
+            OperatingMode::HeatingHP,
+            "the coil plus element must cover the request without a backup call"
+        );
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+
+        let tel = eq.telemetry();
+        assert!(
+            tel.get(tk::DEFROST_Q_W).unwrap_or(0.0) < 0.0,
+            "the fixture must activate continuous resistive defrost: defrost_q={} W",
+            tel.get(tk::DEFROST_Q_W).unwrap_or(0.0)
+        );
+        let delivered_w =
+            tel.get(tk::HP_CAPACITY_W).unwrap_or(0.0) + tel.get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+        assert!(
+            (delivered_w - 4_000.0).abs() < 1e-6,
+            "coil plus element must close the request: delivered={delivered_w:.6} W, \
+             expected=4000.000000 W"
+        );
+    }
+
+    /// A zero post-defrost coil ceiling must not leave the variable-speed
+    /// element sized from a phantom compressor request.
+    #[test]
+    fn variable_speed_ideal_continuous_resistive_defrost_zero_coil_closes_request() {
+        use crate::hvac::heat_pump::defrost::{DefrostControl, DefrostStrategy};
+
+        let cfg = variable_speed_heating_config_with(|typed| {
+            typed.common.backup_capacity_w = Some(0.0);
+            typed.common.fan_power_w = Some(0.0);
+            typed.defrost.control = DefrostControl::Timed;
+            typed.defrost.strategy = DefrostStrategy::Resistive;
+            typed.defrost.defrost_discrete_cycle = false;
+            typed.defrost.capacity_reduction_factor = 0.0;
+            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+            typed.defrost.resistive_defrost_zone_fraction = 0.5;
+        });
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = 0.0;
+            e.weather.outdoor_humidity_ratio = 0.004;
+            e
+        };
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 10.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+
+        let tel = eq.telemetry();
+        assert_eq!(tel.get(tk::HP_CAPACITY_W), Some(0.0));
+        let element_heat_w = tel.get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+        assert!(
+            (element_heat_w - 10.0).abs() < 1e-6,
+            "the variable-speed element alone must close the attainable request: \
+             delivered={element_heat_w:.6} W, expected=10.000000 W"
         );
     }
 

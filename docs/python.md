@@ -1296,10 +1296,11 @@ Maturin builds against the Python in the active virtualenv. Verify with
   request and before evaluating the emergency-resistance demand, so a
   frost-shortened compressor calls for backup and the residual subtracts
   the post-defrost capacity and blower heat; the ideal part-load ratio
-  divides by the un-curtailed post-defrost capacity when the compressor is
-  on control, and the OnDemand defrost draw follows EnergyPlus's
-  `0.1528 * (rated / 1.01667) * time_fraction * rtf` with the input-power
-  multiplier `0.954 * (1 - time_fraction)`. HPXML
+  divides the request, net of the continuous resistive-defrost element's
+  runtime-scaled zone heat, by the un-curtailed post-defrost capacity when
+  the compressor is on control, and the OnDemand defrost draw follows
+  EnergyPlus's `0.1528 * (rated / 1.01667) * time_fraction * rtf` with the
+  input-power multiplier `0.954 * (1 - time_fraction)`. HPXML
   `<HeatingCapacityRetention>` now re-anchors the heating capacity curve
   to the OpenStudio-HPXML 47 F-preserving line (linear in outdoor
   temperature, exact at the 47 F rating, hitting the declared fraction at

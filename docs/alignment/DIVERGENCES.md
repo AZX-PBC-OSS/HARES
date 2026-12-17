@@ -2891,7 +2891,7 @@ the references' differing scopes.
   `<HeatingCapacityRetention>` fraction/temperature pair implies, and the
   ideal-mode OnDemand defrost electric draw.
 - **Reference behavior:** OpenStudio-HPXML v1.8.1 `calc_heat_cap_ft_spec`
-  (`HPXMLtoOpenStudio/resources/hvac.rb:2372-2383`) builds the capacity
+  (`HPXMLtoOpenStudio/resources/hvac.rb:2348-2370`) builds the capacity
   curve from the pair with a slope linear in outdoor temperature and zero
   outdoor-quadratic and indoor-outdoor cross terms, anchored so the curve
   holds the 47 F rated capacity exactly and hits the declared fraction at
