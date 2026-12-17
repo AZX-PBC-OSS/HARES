@@ -4343,10 +4343,10 @@ mod tests {
         let e = env(23.5);
         let mut eq = ElectricFurnace::new(cfg.clone());
         eq.init(&cfg, &e).unwrap();
-        // A schedule pair inside the required deadband: the runtime collision
-        // the init's static check cannot see.
+        // An inverted schedule pair: the runtime collision the init's
+        // static check cannot see.
         eq.hvac.thermostat_fsm.schedule_setpoints = Some(crate::hvac::ScheduleSetpoints {
-            heating_c: Some(23.5),
+            heating_c: Some(24.5),
             cooling_c: Some(24.0),
             ..Default::default()
         });

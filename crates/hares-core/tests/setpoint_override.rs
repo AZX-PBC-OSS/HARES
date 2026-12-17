@@ -185,7 +185,7 @@ fn both_named_constant_deadband_violation_is_a_construction_error() {
     let err = build_err(Some(json!({
         "Gas Furnace": {"setpoint": {
             "heating_setpoint_c": 25.0,
-            "cooling_setpoint_c": 25.0,
+            "cooling_setpoint_c": 24.0,
         }},
     })));
     let message = err.to_string();
@@ -194,7 +194,7 @@ fn both_named_constant_deadband_violation_is_a_construction_error() {
         "the error names the equipment: {message}"
     );
     assert!(
-        message.contains("heating setpoint 25") && message.contains("cooling setpoint 25"),
+        message.contains("heating setpoint 25") && message.contains("cooling setpoint 24"),
         "the error names both constants: {message}"
     );
     assert!(
@@ -203,15 +203,15 @@ fn both_named_constant_deadband_violation_is_a_construction_error() {
     );
 }
 
-/// A heating override against a schedule cooling column whose value sits
-/// below it: the constant is the heating tier and the column the surviving
-/// cooling tier, and the run delivers heating and cooling on the same
-/// steps (the two units' tiers cross). The init's static check cannot see
-/// the surviving schedule, so the run warns once at the first
-/// simultaneous-delivery step, naming the equipment and both tiers, and
-/// counts every such step in the run health.
+/// A heating override above the surviving cooling tier: the constant is the
+/// heating tier and the HPXML profile the surviving cooling tier, and the
+/// run delivers heating and cooling on the same steps (the furnace's tiers
+/// cross, while the schedule column keeps the air conditioner cooling). The
+/// init's static check cannot see the surviving schedule, so the run warns
+/// once at the first simultaneous-delivery step, naming the equipment and
+/// both tiers, and counts every such step in the run health.
 #[test]
-fn a_heating_override_across_the_schedule_cooling_column_warns_once_and_counts() {
+fn a_heating_override_across_the_surviving_cooling_tier_warns_once_and_counts() {
     let dir = tempfile::tempdir().expect("temp dir");
     let schedule_path = dir.path().join("schedule.csv");
     let mut csv = String::from(
@@ -251,7 +251,7 @@ destination = "memory"
         settings: DwellingSettings::new(
             hares_input::SimulationConfig::from_toml(&sim_toml).expect("the config parses"),
             Some(json!({
-                "Gas Furnace": {"setpoint": {"heating_setpoint_c": 25.0}},
+                "Gas Furnace": {"setpoint": {"heating_setpoint_c": 26.0}},
             })),
             1,
             None,
@@ -279,9 +279,8 @@ destination = "memory"
 
     // The warnings: each unit whose tiers cross warns once per run,
     // naming the equipment and both tiers. The furnace's surviving
-    // cooling tier is the HPXML profile (78 F, 25.5556 C) the override
-    // crosses; the air conditioner's surviving heating tier meets the
-    // schedule column's 68 F (20 C) at the same value.
+    // cooling tier is the HPXML profile (78 F, 25.5556 C) below the
+    // override's 26 C heating tier.
     let cross_tier: Vec<_> = run
         .warnings
         .iter()
@@ -289,7 +288,7 @@ destination = "memory"
         .collect();
     assert!(
         cross_tier.iter().any(|w| w.source.as_ref() == "Gas Furnace"
-            && w.message.contains("heating setpoint 25")
+            && w.message.contains("heating setpoint 26")
             && w.message.contains("cooling setpoint 25.5555")),
         "the furnace's override crosses its surviving HPXML cooling tier: {:?}",
         cross_tier
@@ -297,27 +296,24 @@ destination = "memory"
             .map(|w| (&w.source, &w.message))
             .collect::<Vec<_>>()
     );
+    let furnace_warnings = cross_tier
+        .iter()
+        .filter(|w| w.source.as_ref() == "Gas Furnace")
+        .count();
+    assert_eq!(
+        furnace_warnings, 1,
+        "the collision warns once per run for the crossed unit"
+    );
     assert!(
-        cross_tier
+        !cross_tier
             .iter()
-            .any(|w| w.source.as_ref() == "Air Conditioner"
-                && w.message.contains("cooling setpoint 20")),
-        "the schedule column's cooling tier is named: {:?}",
+            .any(|w| w.source.as_ref() == "Air Conditioner"),
+        "the air conditioner's non-inverted pair is not a collision: {:?}",
         cross_tier
             .iter()
             .map(|w| (&w.source, &w.message))
             .collect::<Vec<_>>()
     );
-    for source in ["Gas Furnace", "Air Conditioner"] {
-        let count = cross_tier
-            .iter()
-            .filter(|w| w.source.as_ref() == source)
-            .count();
-        assert!(
-            count <= 1,
-            "the collision warns once per run per equipment: {source} warned {count} times"
-        );
-    }
     for warning in &cross_tier {
         assert!(
             warning.step_index.is_some(),
@@ -325,13 +321,13 @@ destination = "memory"
         );
     }
 
-    // The count: every collision step of both crossed units, exactly once
-    // per step per unit. The single-commit control pass resolves each unit's
-    // setpoint pair once, so the run counts 96 steps x 2 units = 192; the
-    // former two-pass pipeline double-counted each step.
+    // The count: every collision step of the crossed unit, exactly once
+    // per step. The single-commit control pass resolves the unit's setpoint
+    // pair once, so the run counts 96 steps; the former two-pass pipeline
+    // double-counted each step.
     assert_eq!(
-        run.health.cross_tier_deadband_events, 192,
-        "the run health must count each crossed unit once per step (96 x 2)"
+        run.health.cross_tier_deadband_events, 96,
+        "the run health must count the crossed unit once per step (96)"
     );
 }
 

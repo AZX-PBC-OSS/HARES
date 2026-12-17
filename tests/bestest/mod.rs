@@ -434,7 +434,7 @@ fn bestest_case_640() {
 /// targeted a different thermostat than the standard's. The fixture declares
 /// `deadband_c = 0.0` with the setpoints, so the pair's own band is zero
 /// width and the pair is valid untouched
-/// (`ThermalSetpoints::validate_for_deadband` with hysteresis 0).
+/// (`ThermalSetpoints::validate_for_deadband` with a zero minimum gap).
 #[test]
 fn synthetic_fixtures_declared_setpoints_reach_the_equipment() {
     for (id, heating_c, cooling_c) in [("195", 20.0, 20.0), ("395", 20.0, 27.0)] {

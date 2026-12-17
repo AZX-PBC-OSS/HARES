@@ -802,8 +802,8 @@ impl HvacEquipment {
         let message = format!(
             "{equipment_name}: the resolved heating setpoint {heating_c} °C and cooling \
              setpoint {cooling_c} °C sit {gap} °C apart, below the required deadband \
-             {required_gap_c} °C: the constant override and the surviving schedule tier \
-             cross, and the run can deliver heating and cooling on the same step",
+             {required_gap_c} °C: the resolved heating and cooling tiers cross, and the \
+             run can deliver heating and cooling on the same step",
             gap = cooling_c - heating_c
         );
         tracing::warn!(
@@ -940,7 +940,7 @@ impl HvacEquipment {
             .thermostat_fsm
             .static_setpoints
             .reconcile_for_deadband_keeping_named(
-                self.thermostat_fsm.thermostat.hysteresis_c,
+                self.thermostat_fsm.thermostat.min_setpoint_gap_c(),
                 heating_named,
                 cooling_named,
             )?;
@@ -2040,9 +2040,9 @@ mod tests {
 
     #[test]
     fn thermostat_setpoint_deadband_reconciled_when_too_close() {
-        // Both sides named by constants whose gap sits below the required
-        // deadband: the construction error, since named constants never
-        // move and no unnamed axis exists to open the gap on.
+        // Both sides named by an inverted pair: the construction error,
+        // since named constants never move and no unnamed axis exists to
+        // open the gap on.
         let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
         let mut config = EquipmentConfig::default();
         config
@@ -2050,41 +2050,91 @@ mod tests {
             .insert("hysteresis_c".to_string(), 1.0.into());
         config
             .test_extras_mut()
-            .insert("heating_setpoint_c".to_string(), 21.0.into());
+            .insert("heating_setpoint_c".to_string(), 22.0.into());
         config
             .test_extras_mut()
-            .insert("cooling_setpoint_c".to_string(), 22.0.into());
+            .insert("cooling_setpoint_c".to_string(), 21.0.into());
         let err = hvac
             .init(&config, &env(20.0, 60, 0))
-            .expect_err("the both-named violation cannot reconcile");
+            .expect_err("the both-named inversion cannot reconcile");
         assert!(
-            err.to_string().contains("21") && err.to_string().contains("22"),
+            err.to_string().contains("22") && err.to_string().contains("21"),
             "the error names both constants: {err}"
         );
 
-        // With no axis named, the statics' too-close pair still re-centers
-        // at init: the default statics are too close only when a test
-        // builder made them so, and the pair the config did not name is
-        // the engine's to keep sane.
+        // With no axis named, an inverted pair still re-centers on its
+        // midpoint at init: the default statics are inverted only when a
+        // test builder made them so, and the pair the config did not name
+        // is the engine's to keep sane.
         let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
         let mut config = EquipmentConfig::default();
         config
             .test_extras_mut()
             .insert("hysteresis_c".to_string(), 1.0.into());
         hvac.thermostat_fsm.static_setpoints = ThermalSetpoints {
-            heating_c: 21.0,
-            cooling_c: 22.0,
+            heating_c: 22.0,
+            cooling_c: 21.0,
         };
         hvac.init(&config, &env(20.0, 60, 0))
             .expect("the unnamed pair re-centers");
         let gap = hvac.thermostat_fsm.static_setpoints.cooling_c
             - hvac.thermostat_fsm.static_setpoints.heating_c;
-        assert!(gap >= 2.0, "reconciled gap must be >= 2.0 C, got {gap:.3}");
+        assert!(gap >= 0.0, "reconciled gap must be >= 0.0 C, got {gap:.3}");
         assert_eq!(
-            hvac.thermostat_fsm.static_setpoints.heating_c, 20.5,
-            "the unnamed pair re-centers on its midpoint: 21 and 22 to 20.5 and 22.5"
+            hvac.thermostat_fsm.static_setpoints.heating_c, 21.5,
+            "the unnamed pair re-centers on its midpoint: 22 and 21 to 21.5 and 21.5"
         );
-        assert_eq!(hvac.thermostat_fsm.static_setpoints.cooling_c, 22.5);
+        assert_eq!(hvac.thermostat_fsm.static_setpoints.cooling_c, 21.5);
+
+        // Above a 0.5 offset the required separation is exact: an unnamed
+        // pair below the analytical gap opens to it about its midpoint.
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        let mut config = EquipmentConfig::default();
+        config
+            .test_extras_mut()
+            .insert("hysteresis_c".to_string(), 1.0.into());
+        config
+            .test_extras_mut()
+            .insert("deadband_offset".to_string(), 0.75.into());
+        hvac.thermostat_fsm.static_setpoints = ThermalSetpoints {
+            heating_c: 21.0,
+            cooling_c: 21.3,
+        };
+        hvac.init(&config, &env(20.0, 60, 0))
+            .expect("the unnamed pair opens to the exact gap");
+        let gap = hvac.thermostat_fsm.static_setpoints.cooling_c
+            - hvac.thermostat_fsm.static_setpoints.heating_c;
+        assert!(
+            (gap - 0.5).abs() < 1e-12,
+            "the 0.75 offset requires exactly 0.5 C, got {gap:.6}"
+        );
+        assert_eq!(hvac.thermostat_fsm.static_setpoints.heating_c, 20.9);
+        assert_eq!(hvac.thermostat_fsm.static_setpoints.cooling_c, 21.4);
+    }
+
+    #[test]
+    fn narrow_non_inverted_named_setpoints_survive_init_unchanged() {
+        // At the default offset, equal and narrow non-inverted named pairs
+        // already satisfy the minimum and must survive init verbatim.
+        for cooling_c in [21.0, 21.5] {
+            let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+            let mut config = EquipmentConfig::default();
+            config
+                .test_extras_mut()
+                .insert("heating_setpoint_c".to_string(), 21.0.into());
+            config
+                .test_extras_mut()
+                .insert("cooling_setpoint_c".to_string(), cooling_c.into());
+            hvac.init(&config, &env(20.0, 60, 0))
+                .expect("a non-inverted pair satisfies the zero minimum gap");
+            assert_eq!(
+                hvac.effective_setpoints(),
+                ThermalSetpoints {
+                    heating_c: 21.0,
+                    cooling_c,
+                }
+            );
+        }
     }
 
     /// The constant setpoints the config names (`heating_setpoint_c=` on

@@ -12,8 +12,8 @@ use hares_equipment::{
     CentralAirConditionerConfig, DefrostConfig, DefrostControl, DefrostStrategy, DuctConfig,
     ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig, EquipmentConfig,
     EquipmentRegistry, GasBoilerConfig, GasFurnaceConfig, HeatPumpCommonConfig,
-    HeatPumpCoolerConfig, HeatPumpHeaterConfig, HvacSetpointConfig, RejectUnknownKeys,
-    RoomAcConfig, SecondaryMotorPfConfig, hvac::ThermostatConfig,
+    HeatPumpCoolerConfig, HeatPumpHeaterConfig, HvacSetpointConfig, IdealHvacConfig,
+    RejectUnknownKeys, RoomAcConfig, SecondaryMotorPfConfig, hvac::ThermostatConfig,
 };
 use hares_physics::constants::KW_TO_W;
 use hares_types::{
@@ -1939,6 +1939,111 @@ fn fsm_both_paths_stay_off_in_deadband() {
         OperatingMode::Off,
         "IdealHvac must be Off in deadband at {zone_temp}°C; got {mode_ideal:?}"
     );
+}
+
+// FSM-2b: A non-inverted pair up to 0.5 C apart is overlap-free. The shared
+// thermostat has a non-empty deadband, so a zone inside it is neither heated
+// nor cooled, a cold zone heats, and a hot zone cools, never both. Proved
+// through the real cycling (Gas Furnace) and ideal (Ideal HVAC) equipment at
+// both the 60 s cycling and 900 s ideal resolutions.
+#[test]
+fn fsm_narrow_non_inverted_pair_never_calls_heating_and_cooling_together() {
+    let registry = EquipmentRegistry::new();
+    for time_res_s in [60, 900] {
+        for gap in [0.0, 0.5] {
+            let heating_c = 21.0;
+            let cooling_c = 21.0 + gap;
+
+            let furnace_cfg = EquipmentConfig::from_typed(
+                "furnace_narrow".to_string(),
+                "Gas Furnace".to_string(),
+                GasFurnaceConfig {
+                    zone_id: Some(1),
+                    afue: 0.80,
+                    fuel_type: FuelType::Gas,
+                    capacity_w: 10_000.0,
+                    fan_power_w: Some(0.0),
+                    setpoint: HvacSetpointConfig {
+                        heating_setpoint_c: Some(heating_c),
+                        cooling_setpoint_c: Some(cooling_c),
+                        ..HvacSetpointConfig::default()
+                    },
+                    ..GasFurnaceConfig::default()
+                },
+            )
+            .unwrap();
+            let ideal_cfg = EquipmentConfig::from_typed(
+                "ideal_narrow".to_string(),
+                "Ideal HVAC".to_string(),
+                IdealHvacConfig {
+                    zone_id: Some(1),
+                    setpoint: HvacSetpointConfig {
+                        heating_setpoint_c: Some(heating_c),
+                        cooling_setpoint_c: Some(cooling_c),
+                        ..HvacSetpointConfig::default()
+                    },
+                    heating_capacity_w: Some(10_000.0),
+                    cooling_capacity_w: Some(10_000.0),
+                    ideal_capacity_mode: Some(IdealCapacityModeConfig::Auto),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            for (class, cfg) in [("Gas Furnace", furnace_cfg), ("Ideal HVAC", ideal_cfg)] {
+                let label = format!("{class} gap={gap} res={time_res_s}s");
+
+                let mut eq = registry.create(class, cfg.clone()).unwrap();
+                eq.init(&cfg, &env_with_timestep(21.25, time_res_s))
+                    .unwrap_or_else(|err| panic!("{label} init: {err}"));
+                let setpoints = eq
+                    .thermostat_setpoint_state()
+                    .expect("HVAC equipment exposes its setpoint tiers");
+                assert_eq!(
+                    setpoints.effective_heating_c(),
+                    Some(heating_c),
+                    "{label}: init preserves the valid heating setpoint"
+                );
+                assert_eq!(
+                    setpoints.effective_cooling_c(),
+                    (class == "Ideal HVAC").then_some(cooling_c),
+                    "{label}: init preserves a served cooling setpoint and reports an unserved axis as None"
+                );
+                assert_eq!(
+                    eq.update_control(&env_with_timestep(21.25, time_res_s)),
+                    OperatingMode::Off,
+                    "{label}: a zone inside the deadband is neither heated nor cooled"
+                );
+
+                let mut cold = registry.create(class, cfg.clone()).unwrap();
+                cold.init(&cfg, &env_with_timestep(18.0, time_res_s))
+                    .unwrap();
+                assert_eq!(
+                    cold.update_control(&env_with_timestep(18.0, time_res_s)),
+                    OperatingMode::Heating,
+                    "{label}: a cold zone heats"
+                );
+
+                let mut hot = registry.create(class, cfg.clone()).unwrap();
+                hot.init(&cfg, &env_with_timestep(26.0, time_res_s))
+                    .unwrap();
+                let hot_mode = hot.update_control(&env_with_timestep(26.0, time_res_s));
+                if class == "Ideal HVAC" {
+                    assert_eq!(
+                        hot_mode,
+                        OperatingMode::Cooling,
+                        "{label}: a hot zone cools through the ideal unit"
+                    );
+                } else {
+                    assert_eq!(
+                        hot_mode,
+                        OperatingMode::Off,
+                        "{label}: a heating-only furnace never cools a hot zone"
+                    );
+                }
+            }
+        }
+    }
 }
 
 // FSM-3: min_cycle_time debounce — both paths must suppress a mode change

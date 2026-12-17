@@ -22,10 +22,10 @@
 use std::collections::HashMap;
 
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
-use hares_equipment::hvac::ThermalSetpoints;
+use hares_equipment::hvac::{ThermalSetpoints, ThermostatConfig};
 use hares_types::{
     ControlCapabilities, ControlSignal, EnvironmentState, EquipmentId, HaresError, Telemetry,
-    TelemetryField, TelemetrySlotCache,
+    TelemetryField, TelemetrySlotCache, ThermostatBandClass,
 };
 use serde::{Deserialize, Serialize};
 
@@ -77,11 +77,11 @@ impl OverrideState {
     ///
     /// # Panics
     ///
-    /// Panics if `heating_c >= cooling_c` — physically impossible setpoint inversion.
+    /// Panics if `heating_c > cooling_c`, a strict setpoint inversion.
     pub fn dual(heating_c: f64, cooling_c: f64) -> Self {
         assert!(
-            heating_c < cooling_c,
-            "heating setpoint ({heating_c}°C) must be below cooling setpoint ({cooling_c}°C)"
+            heating_c <= cooling_c,
+            "heating setpoint ({heating_c}°C) must not exceed cooling setpoint ({cooling_c}°C)"
         );
         Self {
             heating_setpoint_c: Some(heating_c),
@@ -158,10 +158,13 @@ pub struct IdealThermostat {
     /// Per-channel slot caches for the hot-loop telemetry writes, so a
     /// steady-state `decide` resolves each dense slot without hashing its key.
     telemetry_cache: IdealThermostatTelemetryCache,
-    /// Equipment hysteresis/deadband half-width (°C), used by `decide()` to
-    /// validate setpoint ordering via `ThermalSetpoints::validate_for_deadband`.
-    /// Defaults to 1.0 °C (matches `ThermostatConfig::default()`).
-    hysteresis_c: f64,
+    /// The thermostat band model the actor validates its setpoint pairs
+    /// against: the configured hysteresis and deadband offset. The
+    /// required separation is
+    /// [`ThermostatConfig::min_setpoint_gap_c`], or the override's own
+    /// `deadband_c` when it names one. Defaults to
+    /// [`ThermostatConfig::default`] with the ideal band class.
+    thermostat: ThermostatConfig,
     /// First deadband-violating override seen in `decide()`: the actor
     /// reports unhealthy and the step fails at the post-decide health check.
     override_violation: Option<String>,
@@ -210,7 +213,10 @@ impl IdealThermostat {
             override_state: OverrideState::default(),
             telemetry,
             telemetry_cache: IdealThermostatTelemetryCache::default(),
-            hysteresis_c: 1.0,
+            thermostat: ThermostatConfig {
+                band_class: ThermostatBandClass::Ideal,
+                ..ThermostatConfig::default()
+            },
             override_violation: None,
             missing_target: None,
         }
@@ -244,11 +250,11 @@ impl IdealThermostat {
     ///
     /// # Panics
     ///
-    /// Panics if `heating_c >= cooling_c` — physically impossible setpoint inversion.
+    /// Panics if `heating_c > cooling_c`, a strict setpoint inversion.
     pub fn with_setpoints(mut self, heating_c: f64, cooling_c: f64) -> Self {
         assert!(
-            heating_c < cooling_c,
-            "heating setpoint ({heating_c}°C) must be below cooling setpoint ({cooling_c}°C)"
+            heating_c <= cooling_c,
+            "heating setpoint ({heating_c}°C) must not exceed cooling setpoint ({cooling_c}°C)"
         );
         self.override_state.heating_setpoint_c = Some(heating_c);
         self.override_state.cooling_setpoint_c = Some(cooling_c);
@@ -261,12 +267,20 @@ impl IdealThermostat {
         self
     }
 
-    /// Sets the equipment hysteresis/deadband half-width (°C) used for
-    /// setpoint deadband validation during `decide()`.
+    /// Sets the equipment hysteresis (°C) used for setpoint deadband
+    /// validation during `decide()`.
     ///
     /// Defaults to 1.0 °C (matching `ThermostatConfig::default`).
     pub fn with_hysteresis(mut self, hysteresis_c: f64) -> Self {
-        self.hysteresis_c = hysteresis_c;
+        self.thermostat.hysteresis_c = hysteresis_c;
+        self
+    }
+
+    /// Sets the deadband offset the required separation is derived from.
+    ///
+    /// Defaults to 0.2 (matching `ThermostatConfig::default`).
+    pub fn with_deadband_offset(mut self, deadband_offset: f64) -> Self {
+        self.thermostat.deadband_offset = deadband_offset;
         self
     }
 
@@ -278,8 +292,8 @@ impl IdealThermostat {
     /// Updates the override state, rejecting a strictly inverted setpoint
     /// pair and any state whose signal the control-signal validator rejects
     /// (a deadband without a named setpoint, a band outside a thermostat's
-    /// range). Deadband violations against the equipment hysteresis
-    /// (cooling - heating < 2 * hysteresis_c) are caught in `decide()`.
+    /// range). Deadband violations against the actor's configured minimum
+    /// separation are caught in `decide()`.
     ///
     /// # Errors
     /// A typed error naming the actor and the rejected state.
@@ -287,11 +301,11 @@ impl IdealThermostat {
         state.signal().validate_numeric_bounds()?;
         if let (Some(heating_c), Some(cooling_c)) =
             (state.heating_setpoint_c, state.cooling_setpoint_c)
-            && heating_c >= cooling_c
+            && heating_c > cooling_c
         {
             return Err(HaresError::Dwelling(format!(
                 "setpoint inversion in set_override() for IdealThermostat '{}': \
-                     heating={heating_c}°C >= cooling={cooling_c}°C",
+                     heating={heating_c}°C > cooling={cooling_c}°C",
                 self.name,
             )));
         }
@@ -389,9 +403,11 @@ impl Actor for IdealThermostat {
         }
 
         // Validate setpoint ordering when both heating and cooling are set.
-        // Uses the deadband-aware invariant: cooling_c - heating_c >= 2 * hysteresis_c.
-        // This catches setpoint inversion (heating >= cooling) as well as setpoints
-        // that are too close together to maintain a meaningful deadband.
+        // The required separation is the override's own `deadband_c` when it
+        // names one, else the configured hysteresis's analytical overlap-free
+        // minimum: any non-inverted pair is valid at the default offset, so
+        // only a strictly inverted pair (or a named band the pair cannot
+        // keep) is rejected.
         if let (Some(heat), Some(cool)) = (
             self.override_state.heating_setpoint_c,
             self.override_state.cooling_setpoint_c,
@@ -400,7 +416,11 @@ impl Actor for IdealThermostat {
                 heating_c: heat,
                 cooling_c: cool,
             };
-            if setpoints.validate_for_deadband(self.hysteresis_c).is_err() {
+            let min_gap_c = self
+                .override_state
+                .deadband_c
+                .unwrap_or_else(|| self.thermostat.min_setpoint_gap_c());
+            if setpoints.validate_for_deadband(min_gap_c).is_err() {
                 // The override violates the deadband: the actor is marked
                 // unhealthy (the step fails at the post-decide health check
                 // with a typed error) and the emission is rejected with the
@@ -413,10 +433,9 @@ impl Actor for IdealThermostat {
                 );
                 self.override_violation = Some(format!(
                     "setpoint deadband violation in IdealThermostat '{}': \
-                     heating={heat}°C, cooling={cool}°C, gap={gap:.2}°C < required {required:.2}°C",
+                     heating={heat}°C, cooling={cool}°C, gap={gap:.2}°C < required {min_gap_c:.2}°C",
                     self.name,
                     gap = cool - heat,
-                    required = 2.0 * self.hysteresis_c,
                 ));
                 return;
             }
@@ -747,13 +766,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "heating setpoint (30°C) must be below cooling setpoint (25°C)")]
+    #[should_panic(expected = "heating setpoint (30°C) must not exceed cooling setpoint (25°C)")]
     fn dual_inverted_setpoints_panics() {
         let _ = OverrideState::dual(30.0, 25.0);
     }
 
     #[test]
-    #[should_panic(expected = "heating setpoint (30°C) must be below cooling setpoint (25°C)")]
+    #[should_panic(expected = "heating setpoint (30°C) must not exceed cooling setpoint (25°C)")]
     fn with_setpoints_inverted_panics() {
         let _ = IdealThermostat::new("HVAC").with_setpoints(30.0, 25.0);
     }
@@ -785,17 +804,16 @@ mod tests {
 
     #[test]
     fn decide_rejects_deadband_violation_and_marks_unhealthy() {
-        let mut thermostat = IdealThermostat::new("HVAC");
-        // Default hysteresis_c=1.0 requires a gap >= 2.0°C.
-        // These setpoints (20.0, 21.0) are not inverted but violate the
-        // deadband constraint. set_override() accepts them (heating < cooling
-        // passes the basic check), but decide() must reject emission and
-        // mark the actor unhealthy (the step fails at the post-decide
-        // health check).
+        let mut thermostat = IdealThermostat::new("HVAC").with_deadband_offset(0.75);
+        // Offset 0.75 requires a 0.5 C separation. These setpoints (20.0,
+        // 20.3) are not inverted but violate the required gap. set_override()
+        // accepts them (heating < cooling passes the basic check), but
+        // decide() must reject emission and mark the actor unhealthy (the
+        // step fails at the post-decide health check).
         thermostat
             .set_override(OverrideState {
                 heating_setpoint_c: Some(20.0),
-                cooling_setpoint_c: Some(21.0),
+                cooling_setpoint_c: Some(20.3),
                 deadband_c: None,
             })
             .expect("not inverted, so set_override accepts");
@@ -813,19 +831,58 @@ mod tests {
     }
 
     #[test]
-    fn custom_hysteresis_relaxes_deadband_check() {
-        let mut thermostat = IdealThermostat::new("HVAC").with_hysteresis(0.5);
-        // With hysteresis_c=0.5, required gap is 1.0°C.
-        // 20.0 and 21.0: gap=1.0 >= 2*0.5=1.0 — should pass.
+    fn decide_honours_an_explicit_override_deadband() {
+        // `with_override` bypasses `set_override`'s signal validator, so the
+        // pair reaches `decide` for the actor's own check.
+        let mut thermostat = IdealThermostat::new("HVAC").with_override(OverrideState {
+            heating_setpoint_c: Some(20.0),
+            cooling_setpoint_c: Some(21.0),
+            deadband_c: Some(2.0),
+        });
+        // The override's own deadband is the required separation: a 1 C gap
+        // is below the 2 C band and is rejected even though the configured
+        // minimum separation is zero at the default offset.
+        let env = test_env().build();
+        let mut requests = Vec::new();
+        thermostat.decide(&env, &mut requests);
+        assert!(
+            requests.is_empty(),
+            "the 1 C gap is below the 2 C override band"
+        );
+        assert!(!thermostat.healthy());
+    }
+
+    #[test]
+    fn equal_setpoints_are_accepted_at_the_default_zero_minimum_gap() {
+        let mut thermostat = IdealThermostat::new("HVAC");
         thermostat
-            .set_override(OverrideState::dual(20.0, 21.0))
-            .unwrap();
-        assert!(thermostat.has_override());
+            .set_override(OverrideState::dual(20.0, 20.0))
+            .expect("equal setpoints are not inverted");
 
         let env = test_env().build();
         let mut requests = Vec::new();
         thermostat.decide(&env, &mut requests);
         assert_eq!(requests.len(), 1);
+        assert!(thermostat.healthy());
+    }
+
+    #[test]
+    fn a_default_offset_accepts_a_tight_non_inverted_pair() {
+        let mut thermostat = IdealThermostat::new("HVAC");
+        // The default 0.2 offset requires no separation: a 0.5 C gap is a
+        // valid non-inverted pair the ideal controller holds.
+        thermostat
+            .set_override(OverrideState::dual(20.0, 20.5))
+            .unwrap();
+        let env = test_env().build();
+        let mut requests = Vec::new();
+        thermostat.decide(&env, &mut requests);
+        assert_eq!(
+            requests.len(),
+            1,
+            "the default offset requires no separation"
+        );
+        assert!(thermostat.healthy());
     }
 
     #[test]
