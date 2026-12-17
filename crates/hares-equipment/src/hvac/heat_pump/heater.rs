@@ -1031,6 +1031,21 @@ impl HeatPumpHeaterCore {
     ) -> crate::Result<()> {
         let cfg = config.require_typed::<HeatPumpHeaterConfig>("Heat Pump Heater")?;
         cfg.validate()?;
+        // A ground- or water-source unit's capacity follows its source-loop
+        // temperature, not outdoor air, so an outdoor-air retention anchor is
+        // meaningless there and is refused rather than silently re-anchoring a
+        // source-temperature curve.
+        if matches!(self.variant, HeaterVariant::Gshp | HeaterVariant::Wshp)
+            && (cfg.heating_capacity_retention_fraction.is_some()
+                || cfg.heating_capacity_retention_temp_c.is_some())
+        {
+            return Err(HaresError::Equipment(format!(
+                "{}: heating_capacity_retention_fraction/temp_c is not applicable; a \
+                 ground- or water-source heat pump's capacity follows its source loop \
+                 temperature, not outdoor air",
+                config.name
+            )));
+        }
         // The `pump` override applies only to ground- and water-source units;
         // an air-source or mini-split heat pump has no circulation pump.
         if let Some(pf) = &cfg.common.secondary_pf
@@ -1450,65 +1465,89 @@ impl HeatPumpHeaterCore {
             self.defrost_config = cfg.defrost;
         }
 
-        // Anchor capacity biquadratic to manufacturer-specified capacity at the
-        // AHRI 210/240 H3 low-ambient rating point (17°F / -8.33°C).
-        // When the HeatingCapacity17F / HeatingCapacity ratio was parsed from HPXML:
-        // 1. Evaluate the biquadratic at H3 conditions and compute the deviation.
-        // 2. Warn when the pre-scaling deviation exceeds 10% (curve was substantially off).
-        // 3. Scale all capacity-curve coefficients linearly so the H3 evaluation
-        //    matches the manufacturer ratio. EIR curves are not scaled — efficiency
-        //    vs temperature is independent of the raw capacity anchor point.
-        if let Some(expected_ratio) = cfg.capacity_ratio_at_17f {
-            let n_pairs = self.hvac.config.biquadratic_coeffs.len() / 2;
-            if n_pairs > 0 {
-                // AHRI 210/240 H3 test: indoor 70°F (21.11°C) dry-bulb,
-                // outdoor 17°F (-8.33°C) dry-bulb, rated airflow.
-                let t_indoor_c = 21.11;
-                let t_outdoor_c = -8.33;
-                let rated_curve_idx = (n_pairs - 1) * 2;
-                let (raw_ratio, _) = self.hvac.evaluate_biquadratic_with_flow(
-                    rated_curve_idx,
-                    t_indoor_c,
-                    t_outdoor_c,
-                    1.0,
+        // Re-anchor the heating capacity ladder to the declared retention
+        // point through the 47 F-preserving pivot. Both the
+        // `HeatingCapacity17F` ratio and the general
+        // `HeatingCapacityRetention` fraction/temperature pair narrow to one
+        // anchor; a config declaring both, a partial pair, or an out-of-domain
+        // value has already failed `cfg.validate()` above. The ladder is
+        // pivoted as a whole so its strictly ascending stage ordering survives
+        // wherever the ladder delivers positive capacity. EIR curves (odd
+        // indices) are left untouched: efficiency versus temperature is
+        // independent of the capacity anchor point.
+        if let Some(retention) = cfg.capacity_retention()? {
+            let (x1_min, x1_max) = self.hvac.config.biquadratic_x1_bounds;
+            if !(x1_min..=x1_max).contains(&crate::hvac::heat_pump::RATED_INDOOR_TEMP_C) {
+                return Err(HaresError::Equipment(format!(
+                    "{}: heating capacity retention requires the rated indoor temperature {} C \
+                     within biquadratic_x1 bounds [{x1_min}, {x1_max}] C",
+                    config.name,
+                    crate::hvac::heat_pump::RATED_INDOOR_TEMP_C,
+                )));
+            }
+            let (x2_min, x2_max) = self.hvac.config.biquadratic_x2_bounds;
+            if [
+                crate::hvac::heat_pump::RATED_OUTDOOR_TEMP_C,
+                retention.temp_c,
+            ]
+            .into_iter()
+            .any(|temp_c| !(x2_min..=x2_max).contains(&temp_c))
+            {
+                return Err(HaresError::Equipment(format!(
+                    "{}: heating capacity retention requires the 47 F and declared retention \
+                     temperatures within biquadratic_x2 bounds [{x2_min}, {x2_max}] C; \
+                     retention temperature is {} C",
+                    config.name, retention.temp_c,
+                )));
+            }
+
+            let mut capacity_curves: Vec<[f64; 6]> = self
+                .hvac
+                .config
+                .biquadratic_coeffs
+                .iter()
+                .step_by(2)
+                .copied()
+                .collect();
+            if let Some((stage, ratio)) = capacity_curves
+                .iter()
+                .map(crate::hvac::heat_pump::CapacityRetention::rated_ratio)
+                .enumerate()
+                .find(|(_, ratio)| !ratio.is_finite() || *ratio <= 0.0)
+            {
+                return Err(HaresError::Equipment(format!(
+                    "{}: heating capacity retention requires a finite, positive rated curve \
+                     ratio at every stage; stage {stage} evaluates to {ratio}",
+                    config.name,
+                )));
+            }
+            let outcome = retention
+                .reanchor_ladder(&mut capacity_curves)
+                .ok_or_else(|| {
+                    HaresError::Equipment(format!(
+                        "{}: heating capacity retention requires a non-empty capacity ladder \
+                         with a positive maximum-stage rated curve ratio",
+                        config.name,
+                    ))
+                })?;
+            let rel_error =
+                (outcome.pre_pivot_ratio - retention.fraction).abs() / retention.fraction.max(1e-6);
+            if rel_error > 0.10 {
+                tracing::warn!(
+                    fraction = retention.fraction,
+                    curve_ratio = outcome.pre_pivot_ratio,
+                    rel_error_pct = rel_error * 100.0,
+                    temp_c = retention.temp_c,
+                    "heating capacity curve ratio {:.3} deviates from the declared \
+                     retention fraction {:.3} by {:.1}% at the retention \
+                     temperature; re-anchoring the ladder",
+                    outcome.pre_pivot_ratio,
+                    retention.fraction,
+                    rel_error * 100.0,
                 );
-                let rel_error = (raw_ratio - expected_ratio).abs() / expected_ratio.max(1e-6);
-                if rel_error > 0.10 {
-                    tracing::warn!(
-                        expected_ratio,
-                        curve_ratio = raw_ratio,
-                        rel_error_pct = rel_error * 100.0,
-                        "HeatingCapacity17F ratio {:.3} deviates from biquadratic \
-                         curve ratio {:.3} by {:.1}% at 17°F; scaling curve to match",
-                        expected_ratio,
-                        raw_ratio,
-                        rel_error * 100.0,
-                    );
-                }
-                // Linear scaling of all capacity-curve coefficients so the curve
-                // matches the manufacturer ratio at H3. Multiplying every [c0..c5]
-                // by the same factor is equivalent to multiplying the output by
-                // that factor — the biquadratic polynomial is homogeneous in its
-                // coefficients. EIR curves (odd indices) are left unchanged.
-                if raw_ratio.abs() > 1e-9 {
-                    let scale = expected_ratio / raw_ratio;
-                    let n = self.hvac.config.biquadratic_coeffs.len();
-                    for i in (0..n).step_by(2) {
-                        self.hvac.config.biquadratic_coeffs[i]
-                            .iter_mut()
-                            .for_each(|c| *c *= scale);
-                    }
-                    if rel_error > 1e-6 {
-                        tracing::info!(
-                            expected_ratio,
-                            curve_ratio = raw_ratio,
-                            scale,
-                            "Scaled ASHP heating capacity biquadratic curve(s) by {:.4}x \
-                             to match HeatingCapacity17F ratio at AHRI H3 conditions",
-                            scale,
-                        );
-                    }
-                }
+            }
+            for (stage, curve) in capacity_curves.iter().enumerate() {
+                self.hvac.config.biquadratic_coeffs[stage * 2] = *curve;
             }
         }
 
@@ -4746,6 +4785,8 @@ mod tests {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         }
     }
@@ -4812,6 +4853,8 @@ mod tests {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         }
     }
@@ -13373,13 +13416,14 @@ mod tests {
         );
     }
 
-    // Regression: verify that capacity_ratio_at_17f scales the biquadratic
-    // curve coefficients so that H3 evaluation matches the manufacturer ratio.
-    // Without this scaling, cold-climate capacity extrapolation is unreliable.
+    // Regression: both HPXML retention forms re-anchor the capacity
+    // biquadratic through the shared 47 F-preserving pivot, so the H3
+    // evaluation matches the manufacturer ratio and the rated 47 F point is
+    // preserved exactly.
     #[test]
-    fn ashp_heating_capacity_ratio_at_17f_scales_biquadratic_to_match_h3() {
-        // Build a config with capacity_ratio_at_17f = 0.6 and a
-        // biquadratic that evaluates to 0.5 at any condition (including H3).
+    fn ashp_heating_capacity_ratio_at_17f_reanchors_curve_preserving_47f() {
+        // Build a config with capacity_ratio_at_17f = 0.6 and a capacity
+        // biquadratic that evaluates to 0.5 at any condition.
         let mut cfg = heater_config_with(|typed| typed.capacity_ratio_at_17f = Some(0.6));
         cfg.test_extras_mut().insert(
             "biquadratic_coeffs".to_string(),
@@ -13393,17 +13437,24 @@ mod tests {
         let coeffs = &eq.core.hvac.config.biquadratic_coeffs;
         assert_eq!(coeffs.len(), 2, "single-speed => 2 coefficient entries");
 
-        // Capacity curve: [0.5,0,0,0,0,0] scaled by 0.6/0.5 = 1.2 → [0.6,0,0,0,0,0]
+        // The pivot anchors at C_old(70 F, 47 F) = 0.5 and slopes toward 0.6 at
+        // 17 F: slope = (0.5 - 0.6) / (8.3333 - (-8.3333)) = -0.006, so
+        // c0 = 0.5 - slope * 8.3333 = 0.55 and c3 = slope = -0.006.
         assert!(
-            (coeffs[0][0] - 0.6).abs() < 1e-9,
-            "capacity c0 must be scaled to 0.6; got {}",
+            (coeffs[0][0] - 0.55).abs() < 1e-9,
+            "capacity c0 must be re-anchored to 0.55; got {}",
             coeffs[0][0]
         );
-        for (j, &val) in coeffs[0].iter().enumerate().skip(1) {
+        assert!(
+            (coeffs[0][3] + 0.006).abs() < 1e-9,
+            "capacity outdoor slope c3 must be -0.006; got {}",
+            coeffs[0][3]
+        );
+        for j in [1, 2, 4, 5] {
             assert!(
-                val.abs() < 1e-12,
-                "capacity coeff[{j}] must remain zero; got {}",
-                val
+                coeffs[0][j].abs() < 1e-12,
+                "capacity coeff[{j}] must be zero after the pivot; got {}",
+                coeffs[0][j]
             );
         }
 
@@ -13421,17 +13472,274 @@ mod tests {
             );
         }
 
-        // Verify the scaled curve actually evaluates to ~0.6 at H3.
+        // The re-anchored curve hits the declared ratio at AHRI H3.
         let (raw_h3, _) = eq.core.hvac.evaluate_biquadratic_with_flow(
             0,     // capacity curve index
             21.11, // AHRI H3 indoor dry-bulb
-            -8.33, // AHRI H3 outdoor dry-bulb
+            crate::hvac::heat_pump::H3_OUTDOOR_TEMP_C,
             1.0,
         );
         assert!(
             (raw_h3 - 0.6).abs() < 1e-9,
             "H3 evaluation must match capacity_ratio_at_17f=0.6; got {raw_h3}"
         );
+
+        // The rated 47 F capacity is preserved exactly: the pivot must not
+        // drift the curve at the rated outdoor dry-bulb.
+        let (raw_47f, _) = eq.core.hvac.evaluate_biquadratic_with_flow(
+            0,
+            21.11,
+            crate::hvac::heat_pump::RATED_OUTDOOR_TEMP_C,
+            1.0,
+        );
+        assert!(
+            (raw_47f - 0.5).abs() < 1e-9,
+            "47 F rated capacity must stay 0.5; got {raw_47f}"
+        );
+    }
+
+    // The general `<HeatingCapacityRetention>` pair re-anchors the capacity
+    // curve through the same pivot as the 17 F ratio: it hits the declared
+    // fraction at the declared temperature and preserves the rated 47 F point.
+    #[test]
+    fn ashp_heating_capacity_retention_pair_reanchors_curve() {
+        let mut cfg = heater_config_with(|typed| {
+            typed.heating_capacity_retention_fraction = Some(0.5);
+            typed.heating_capacity_retention_temp_c = Some(-15.0);
+        });
+        cfg.test_extras_mut().insert(
+            "biquadratic_coeffs".to_string(),
+            "[[1.0,0,0,0.02,0,0],[1.0,0,0,0,0,0]]".into(),
+        );
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let env = env(18.0, 0.0, 0.003);
+        eq.init(&cfg, &env).unwrap();
+
+        let (at_retention, _) =
+            eq.core
+                .hvac
+                .evaluate_biquadratic_with_flow(0, 21.111_111_111_111_11, -15.0, 1.0);
+        assert!(
+            (at_retention - 0.5).abs() < 1e-9,
+            "retention pair must hit 0.5 at -15 C; got {at_retention}"
+        );
+        let (at_47f, _) = eq.core.hvac.evaluate_biquadratic_with_flow(
+            0,
+            21.111_111_111_111_11,
+            crate::hvac::heat_pump::RATED_OUTDOOR_TEMP_C,
+            1.0,
+        );
+        let original_at_47f = 1.0 + 0.02 * crate::hvac::heat_pump::RATED_OUTDOOR_TEMP_C;
+        assert!(
+            (at_47f - original_at_47f).abs() < 1e-9,
+            "47 F rated capacity must stay {original_at_47f}; got {at_47f}"
+        );
+    }
+
+    #[test]
+    fn ashp_init_rejects_retention_outside_the_curve_evaluation_domain() {
+        let cfg = heater_config_with(|typed| {
+            typed.capacity_ratio_at_17f = Some(0.6);
+            typed.common.biquadratic_x2_max = Some(0.0);
+        });
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &env(18.0, 0.0, 0.003))
+            .expect_err("a 47 F anchor outside the curve bounds must fail closed");
+        assert!(
+            err.to_string().contains("biquadratic_x2"),
+            "the error must name the incompatible bounds, got: {err}"
+        );
+    }
+
+    #[test]
+    fn ashp_init_rejects_retention_without_a_positive_rated_curve() {
+        let mut cfg = heater_config_with(|typed| typed.capacity_ratio_at_17f = Some(0.6));
+        cfg.test_extras_mut().insert(
+            "biquadratic_coeffs".to_string(),
+            "[[0.0,0,0,0,0,0],[1.0,0,0,0,0,0]]".into(),
+        );
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &env(18.0, 0.0, 0.003))
+            .expect_err("retention cannot be applied to a zero rated curve");
+        assert!(
+            err.to_string().contains("rated curve ratio"),
+            "the error must identify the missing rated anchor, got: {err}"
+        );
+    }
+
+    /// A config declaring both retention forms, a lone fraction or
+    /// temperature, or an out-of-domain value fails closed at the typed-config
+    /// boundary rather than silently choosing an anchor.
+    #[test]
+    fn heat_pump_init_rejects_invalid_retention_configs() {
+        type Mutator = fn(&mut HeatPumpHeaterConfig);
+        let invalid: [(&str, Mutator); 6] = [
+            ("conflict with 17 F", |typed| {
+                typed.capacity_ratio_at_17f = Some(0.6);
+                typed.heating_capacity_retention_fraction = Some(0.5);
+                typed.heating_capacity_retention_temp_c = Some(-15.0);
+            }),
+            ("lone fraction", |typed| {
+                typed.heating_capacity_retention_fraction = Some(0.5);
+            }),
+            ("lone temperature", |typed| {
+                typed.heating_capacity_retention_temp_c = Some(-15.0);
+            }),
+            ("fraction below domain", |typed| {
+                typed.heating_capacity_retention_fraction = Some(0.0);
+                typed.heating_capacity_retention_temp_c = Some(-15.0);
+            }),
+            ("fraction above domain", |typed| {
+                typed.heating_capacity_retention_fraction = Some(1.6);
+                typed.heating_capacity_retention_temp_c = Some(-15.0);
+            }),
+            ("temperature above the pivot", |typed| {
+                typed.heating_capacity_retention_fraction = Some(0.5);
+                typed.heating_capacity_retention_temp_c = Some(8.0);
+            }),
+        ];
+        for (label, mutate) in invalid {
+            let cfg = heater_config_with(mutate);
+            let mut eq = ASHPHeater::new(cfg.clone());
+            let env = env(18.0, 0.0, 0.003);
+            let err = eq
+                .init(&cfg, &env)
+                .expect_err(&format!("{label} must fail closed"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("retention") || msg.contains("retention_fraction"),
+                "{label}: error must name the retention field, got: {msg}"
+            );
+        }
+    }
+
+    /// A ground- or water-source heat pump's capacity follows its source loop,
+    /// not outdoor air, so an outdoor-air retention anchor is refused.
+    #[test]
+    fn gshp_rejects_outdoor_air_retention() {
+        let cfg = outdoor_retention_source_config("GSHP Heater");
+        let mut eq = GshpHeater::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &env(18.0, 0.0, 0.003))
+            .expect_err("an outdoor-air retention anchor must be refused on a GSHP");
+        assert!(
+            err.to_string().contains("not applicable"),
+            "unexpected GSHP error: {err}"
+        );
+    }
+
+    #[test]
+    fn wshp_rejects_outdoor_air_retention() {
+        let cfg = outdoor_retention_source_config("WSHP Heater");
+        let mut eq = WshpHeater::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &env(18.0, 0.0, 0.003))
+            .expect_err("an outdoor-air retention anchor must be refused on a WSHP");
+        assert!(
+            err.to_string().contains("not applicable"),
+            "unexpected WSHP error: {err}"
+        );
+    }
+
+    fn outdoor_retention_source_config(class: &str) -> EquipmentConfig {
+        let mut typed = heater_typed_config();
+        typed.heating_capacity_retention_fraction = Some(0.5);
+        typed.heating_capacity_retention_temp_c = Some(-15.0);
+        EquipmentConfig::from_typed("hp".to_string(), class.to_string(), typed).unwrap()
+    }
+
+    /// The mini-split init path runs the same re-anchor: a four-stage fallback
+    /// ladder re-anchored to a retention point keeps its strictly ascending
+    /// curve-corrected capacities at every outdoor temperature.
+    #[test]
+    fn minisplit_init_reanchors_the_four_stage_ladder_in_order() {
+        let mut typed = mshp_typed_config(10_000.0);
+        typed.heating_capacity_retention_fraction = Some(0.425);
+        typed.heating_capacity_retention_temp_c = Some(-15.0);
+        let cfg = EquipmentConfig::from_typed("mshp".to_string(), "MSHP Heater".to_string(), typed)
+            .expect("typed config");
+        let mut eq = MinisplitHeater::new(cfg.clone());
+        let env = env(18.0, 0.0, 0.003);
+        eq.init(&cfg, &env)
+            .expect("a mini-split with a retention anchor inits");
+
+        assert_eq!(
+            eq.core.hvac.config.heating_capacities_w.len(),
+            4,
+            "a mini-split with no stage table expands to the four-stage fallback ladder"
+        );
+        for t_outdoor_c in [-50.0, -30.0, -15.0, -8.33, 0.0, 7.0] {
+            let (corrected, n) =
+                eq.core
+                    .hvac
+                    .curve_corrected_ladder(true, 21.111, t_outdoor_c, 1.0);
+            let max = corrected[n - 1];
+            if max <= 0.0 {
+                continue;
+            }
+            let fractions: Vec<f64> = corrected[..n].iter().map(|c| c / max).collect();
+            assert!(
+                fractions.windows(2).all(|w| w[1] > w[0]),
+                "t_outdoor={t_outdoor_c}: the re-anchored MSHP ladder must stay \
+                 strictly ascending, got {fractions:?}"
+            );
+        }
+    }
+
+    /// The shipped 4-stage ASHP variable-speed curves differ per stage, so
+    /// the production init path must re-anchor the ladder as a whole: a low
+    /// H3 ratio at off-rated entering air must not let a higher stage fall
+    /// past a lower one. The config supplies no curves, so the four distinct
+    /// curves come from the production default substitution.
+    #[test]
+    fn ashp_init_reanchors_the_four_stage_ladder_in_order() {
+        let mut typed = heater_typed_config();
+        typed.capacity_ratio_at_17f = Some(0.2628);
+        typed.common.number_of_speeds = 4;
+        typed.common.stage_heating_capacities_w = Some(vec![3_300.0, 5_600.0, 10_000.0, 11_700.0]);
+        typed.common.stage_heating_eirs = Some(vec![0.33; 4]);
+        let cfg =
+            EquipmentConfig::from_typed("HP Heater".to_string(), "ASHP Heater".to_string(), typed)
+                .expect("typed config");
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let env = env(18.0, 0.0, 0.003);
+        eq.init(&cfg, &env).expect("a four-stage ASHP inits");
+
+        assert_eq!(eq.core.hvac.config.heating_capacities_w.len(), 4);
+        let capacity_curves: Vec<[f64; 6]> = eq
+            .core
+            .hvac
+            .config
+            .biquadratic_coeffs
+            .iter()
+            .step_by(2)
+            .copied()
+            .collect();
+        assert!(
+            capacity_curves.windows(2).any(|pair| pair[0] != pair[1]),
+            "the four-stage ASHP default must carry distinct per-stage capacity curves, \
+             otherwise the ordering assertion is vacuous"
+        );
+        for t_indoor_c in [15.0, 21.111, 24.0] {
+            for t_outdoor_c in [-50.0, -30.0, -15.0, -8.33, 0.0, 7.0] {
+                let (corrected, n) =
+                    eq.core
+                        .hvac
+                        .curve_corrected_ladder(true, t_indoor_c, t_outdoor_c, 1.0);
+                let max = corrected[n - 1];
+                if max <= 0.0 {
+                    continue;
+                }
+                let fractions: Vec<f64> = corrected[..n].iter().map(|c| c / max).collect();
+                assert!(
+                    fractions.windows(2).all(|w| w[1] > w[0]),
+                    "t_i={t_indoor_c} t_o={t_outdoor_c}: the re-anchored ASHP ladder must \
+                     stay strictly ascending, got {fractions:?}"
+                );
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -13497,6 +13805,8 @@ mod tests {
                 er_soft_lockout_time_s: None,
                 heating_shr: None,
                 capacity_ratio_at_17f: None,
+                heating_capacity_retention_fraction: None,
+                heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
             },
         )
@@ -14360,6 +14670,8 @@ mod ideal_capacity_tests {
                 er_soft_lockout_time_s: None,
                 heating_shr: None,
                 capacity_ratio_at_17f: None,
+                heating_capacity_retention_fraction: None,
+                heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
             },
         )
@@ -14595,6 +14907,8 @@ mod ideal_capacity_tests {
                 er_soft_lockout_time_s: None,
                 heating_shr: None,
                 capacity_ratio_at_17f: None,
+                heating_capacity_retention_fraction: None,
+                heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
             },
         )
@@ -14800,6 +15114,8 @@ mod ideal_capacity_tests {
                 er_soft_lockout_time_s: None,
                 heating_shr: None,
                 capacity_ratio_at_17f: None,
+                heating_capacity_retention_fraction: None,
+                heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
             },
         )
@@ -14938,6 +15254,8 @@ mod ideal_capacity_tests {
                 er_soft_lockout_time_s: None,
                 heating_shr: None,
                 capacity_ratio_at_17f: None,
+                heating_capacity_retention_fraction: None,
+                heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
             },
         )

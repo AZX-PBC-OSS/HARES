@@ -1,11 +1,16 @@
 //! Air-source and minisplit heat-pump models.
 
+pub mod capacity_retention;
 pub mod constants;
 mod cooler;
 pub mod defrost;
 mod heater;
 mod heater_config;
 mod mini_split;
+
+pub use capacity_retention::{
+    CapacityRetention, H3_OUTDOOR_TEMP_C, RATED_INDOOR_TEMP_C, RATED_OUTDOOR_TEMP_C,
+};
 
 pub use cooler::{GshpCooler, HpCooler, WshpCooler};
 pub use heater::{ASHPHeater, GshpHeater, MinisplitHeater, WshpHeater};

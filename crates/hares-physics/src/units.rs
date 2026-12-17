@@ -241,7 +241,7 @@ pub fn volume_l_to_m3(l: f64) -> f64 {
 /// 21.1111111111112 instead of 21.111111111111114, 25 ulps high; found
 /// by the Fahrenheit setpoint test's independent bit pin).
 #[inline]
-pub fn temperature_f_to_c(f: f64) -> f64 {
+pub const fn temperature_f_to_c(f: f64) -> f64 {
     (f - 32.0) * 5.0 / 9.0
 }
 

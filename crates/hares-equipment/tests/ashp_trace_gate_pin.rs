@@ -110,6 +110,8 @@ fn ashp_heater_config() -> EquipmentConfig {
         er_soft_lockout_time_s: None,
         heating_shr: None,
         capacity_ratio_at_17f: None,
+        heating_capacity_retention_fraction: None,
+        heating_capacity_retention_temp_c: None,
         defrost: DefrostConfig::default(),
     };
     EquipmentConfig::from_typed(

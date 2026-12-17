@@ -244,10 +244,6 @@ mod tests {
             ),
             ("Skylight", "a skylight; no checked-in fixture carries one"),
             (
-                "Temperature",
-                "the tank temperature element beside HotWaterTemperature; every fixture's tank declares the other form",
-            ),
-            (
                 "TotalAnnualPowerConsumptionInStandbyMode",
                 "a spa's standby energy; no fixture declares a spa",
             ),
