@@ -145,14 +145,14 @@ def test_batch_step_refusal_reaches_no_dwelling(use_plan):
     before the valid first dwelling is controlled, stepped, or observed."""
     from hares._hares import ActionPlan, batch_step, batch_step_with_plan
 
-    first, second = make_dwelling(duration_s=600), make_dwelling(duration_s=600)
-    layout = [("Gas Furnace", "cool_c")]
+    first, second, untouched = (make_dwelling(duration_s=600) for _ in range(3))
+    layout = [("Gas Furnace", "heat_c")]
     signal_types = {"Gas Furnace": "ThermalSetpoint"}
     buffer = array("d", [41.0]) * (2 * len(_OBS_FIELDS))
     before = bytes(buffer)
     args = (
         [first, second],
-        array("d", [70.0, float("nan")]),
+        array("d", [27.0, float("nan")]),
         [_plan(first), _plan(second)],
     )
 
@@ -178,6 +178,9 @@ def test_batch_step_refusal_reaches_no_dwelling(use_plan):
     assert first.telemetry().timestep_index == 0
     assert second.telemetry().timestep_index == 0
     first.step()
+    untouched.step()
+    assert _furnace_heating_setpoint(first) == _furnace_heating_setpoint(untouched)
+    assert _furnace_heating_setpoint(first) != 27.0
     assert not any("control apply failed" in w for w in first.take_warnings())
 
 
@@ -400,31 +403,52 @@ def test_batch_step_info_reports_zero_warnings_on_clean_step():
 
 
 def test_batch_step_surfaces_rejected_control_signal_in_info():
-    """A control signal that passes queue-time capability validation but is
-    rejected at dispatch time (numeric bounds) must show up in step info so
-    RL loops see it without polling take_warnings()."""
+    """An equipment-specific rejection at dispatch appears in step info so
+    RL callers see it without polling the dwelling's warning queue."""
     from hares._hares import batch_step
 
     dwelling = make_dwelling(duration_s=600)
-    # cooling_setpoint_c = 70 is inside the gym clip range (-50, 80) but
-    # outside ControlSignal numeric bounds ([0, 60] degC), so it passes the
-    # queue-time capability check and is rejected by Equipment::apply_control
-    # during dispatch -- the silent-warning path this test guards.
+    # Equal heating and cooling setpoints pass central numeric validation but
+    # violate the furnace's equipment-specific gap rule at dispatch.
     results = batch_step(
         [dwelling],
-        array("d", [70.0]),
+        array("d", [21.0, 21.0]),
         [_plan(dwelling)],
-        [("Gas Furnace", "cool_c")],
+        [("Gas Furnace", "cool_c"), ("Gas Furnace", "heat_c")],
         {"Gas Furnace": "ThermalSetpoint"},
-        _SETPOINT_BOUNDS,
+        _SETPOINT_BOUNDS * 2,
         _zero_buffer(1, len(_OBS_FIELDS)),
     )
     info = results[0]["info"]
     assert info["warning_count"] >= 1
     assert any("control apply failed" in w for w in info["warnings"])
     assert any("Gas Furnace" in w for w in info["warnings"])
-    # The messages were drained into info -- a subsequent poll is empty.
     assert dwelling.take_warnings() == []
+
+
+def test_batch_step_refuses_out_of_bounds_numeric_control_before_stepping():
+    """A finite action outside the signal's numeric bounds is refused during
+    Phase-1 validation, before the dwelling steps or the observation write."""
+    from hares._hares import batch_step
+
+    dwelling = make_dwelling(duration_s=600)
+    buffer = _zero_buffer(1, len(_OBS_FIELDS))
+    before = bytes(buffer)
+    # cooling_setpoint_c = 70 is inside the gym clip range (-50, 80) but
+    # outside ControlSignal numeric bounds ([0, 60] degC).
+    with pytest.raises(ValueError, match="cooling_setpoint_c invalid"):
+        batch_step(
+            [dwelling],
+            array("d", [70.0]),
+            [_plan(dwelling)],
+            [("Gas Furnace", "cool_c")],
+            {"Gas Furnace": "ThermalSetpoint"},
+            _SETPOINT_BOUNDS,
+            buffer,
+        )
+
+    assert bytes(buffer) == before
+    assert dwelling.telemetry().timestep_index == 0
 
 
 # The multi-zone fixture: the PV+battery example's home resolves to zones

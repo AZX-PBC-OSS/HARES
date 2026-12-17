@@ -21,7 +21,7 @@ use hares_types::{
     EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType,
     GridExportRule, HaresError, IslandTransfer, OperatingMode, PortContribution, PortDeclaration,
     PortSlots, Soc, Telemetry, TelemetryField, TelemetrySlotCache, ThermalCategory, Warning,
-    ZoneId, demand_response_command,
+    ZoneId, demand_response_command, ensure_signal_supported,
 };
 use serde::{Deserialize, Serialize};
 
@@ -346,6 +346,18 @@ struct BypassStepPreflight {
     loss_adjusted_w: f64,
     loss_unserved_w: f64,
     ac_recharge_cap_w: f64,
+}
+
+/// The validated state a `SOCTarget` resolves to: the effective window and
+/// the target clamped strictly inside it.
+#[derive(Clone, Copy, Debug)]
+struct ResolvedSocTarget {
+    target: f64,
+    window_min: f64,
+    window_max: f64,
+    /// True when the raw target had to be clamped into the window (drives the
+    /// clamp warning); false when it already lay strictly inside.
+    clamped: bool,
 }
 
 /// How the battery pack topology (n_series, n_parallel) was determined.
@@ -1992,8 +2004,11 @@ impl Battery {
         if self.capacity_j > 0.0 {
             self.soc += cell_request * dt_s / self.capacity_j;
         }
+        // Symmetric against `soc_before`, as in `commit_ac_dispatch`: a pack
+        // that enters above the ceiling is not teleported down to it.
         let soc_floor = eff_min_soc.min(soc_before);
-        self.soc = self.soc.clamp(soc_floor, eff_max_soc);
+        let soc_ceiling = eff_max_soc.max(soc_before);
+        self.soc = self.soc.clamp(soc_floor, soc_ceiling);
 
         // -- Publish the hybrid channels --
         let mean_irradiance_w_m2 = output.mean_irradiance_w_m2;
@@ -2588,11 +2603,14 @@ impl Battery {
             self.soc += energy_delta_j / self.capacity_j;
         }
         // The operating bounds govern the power-driven update: the floor
-        // stops discharge, the ceiling stops charge. Neither bound lifts a
-        // pack that enters below the floor: a SOC eased below it by the
-        // passive loss must not be recharged by the clamp.
+        // stops discharge, the ceiling stops charge. Both are made symmetric
+        // against `soc_before` so the clamp never reverses the step's own SOC
+        // movement: neither bound lifts a pack that enters below the floor (a
+        // passive loss must not be recharged by the clamp), nor teleports a
+        // pack that enters above the ceiling down to it (a phantom discharge).
         let soc_floor = eff_min_soc.min(soc_before);
-        self.soc = self.soc.clamp(soc_floor, eff_max_soc);
+        let soc_ceiling = eff_max_soc.max(soc_before);
+        self.soc = self.soc.clamp(soc_floor, soc_ceiling);
         // Recompute the actual grid power and ohmic loss if SOC was clamped.
         // A step that transferred no cell energy (a bound clamp) or moved
         // negligible AC power delivers nothing: report zero flow and loss.
@@ -2840,6 +2858,101 @@ impl Battery {
             tk::PASS_THROUGH_POWER_KW,
             pass_through_w,
         );
+    }
+
+    /// The SOC window an optional `min_soc`/`max_soc` pair narrows the pack
+    /// to, validated and hardware-narrowed before any state changes.
+    ///
+    /// Each supplied bound must be finite and inside `[0.0, 1.0]`, and a pair
+    /// must be ordered (`min_soc < max_soc`). The raw bounds are then narrowed
+    /// against the pack's physical limits (`eff_min = max(min_soc, physical
+    /// min)`, `eff_max = min(max_soc, physical max)`), and a window that
+    /// collapses to `eff_min >= eff_max` after narrowing is rejected.
+    /// `Ok(None)` means both bounds are absent: the prior window is preserved.
+    fn resolve_power_setpoint_window(
+        &self,
+        min_soc: Option<f64>,
+        max_soc: Option<f64>,
+    ) -> crate::Result<Option<(f64, f64)>> {
+        if min_soc.is_none() && max_soc.is_none() {
+            return Ok(None);
+        }
+        for (label, value) in [("min_soc", min_soc), ("max_soc", max_soc)] {
+            if let Some(v) = value
+                && (!v.is_finite() || !(0.0..=1.0).contains(&v))
+            {
+                return Err(HaresError::Control(format!(
+                    "Battery PowerSetpoint {label} invalid: {v}, expected [0, 1]"
+                )));
+            }
+        }
+        if let (Some(lo), Some(hi)) = (min_soc, max_soc)
+            && lo >= hi
+        {
+            return Err(HaresError::Control(format!(
+                "Battery PowerSetpoint min_soc ({lo}) must be < max_soc ({hi})"
+            )));
+        }
+        let eff_min = min_soc.map_or(self.min_soc, |v| v.max(self.min_soc));
+        let eff_max = max_soc.map_or(self.max_soc, |v| v.min(self.max_soc));
+        if eff_min >= eff_max {
+            return Err(HaresError::Control(format!(
+                "Battery PowerSetpoint window collapsed after hardware narrowing: \
+                 min_soc ({eff_min}) must be < max_soc ({eff_max})"
+            )));
+        }
+        Ok(Some((eff_min, eff_max)))
+    }
+
+    /// Resolve and validate a `SOCTarget` without mutating: the effective
+    /// window and the target clamped strictly inside it. `apply_signal` and
+    /// `validate_signal` share this so the read-only pre-flight accepts
+    /// exactly what the apply arm would.
+    fn resolve_soc_target(
+        &self,
+        target_soc: f64,
+        min_soc: Option<f64>,
+        max_soc: Option<f64>,
+    ) -> crate::Result<ResolvedSocTarget> {
+        // When bounds are unspecified, fall back to the battery's physical
+        // min_soc/max_soc: never narrow the operational window with ad-hoc
+        // defaults that are tighter than the battery's hardware limits.
+        let eff_min = min_soc.unwrap_or(self.min_soc);
+        let eff_max = max_soc.unwrap_or(self.max_soc);
+
+        // Reject if the bounds themselves are fundamentally invalid.
+        if eff_min >= eff_max {
+            return Err(HaresError::Control(format!(
+                "SOCTarget bounds invalid: min_soc ({eff_min}) must be < max_soc ({eff_max})"
+            )));
+        }
+
+        // Clamp target_soc between effective bounds.
+        let clamped_target = target_soc.clamp(eff_min, eff_max);
+
+        // Reject if after clamping the ordering is still invalid
+        // (target equals a bound or bounds are still broken).
+        if clamped_target <= eff_min || clamped_target >= eff_max {
+            return Err(HaresError::Control(format!(
+                "SOCTarget ordering invalid after clamping: \
+                 target_soc={clamped_target} not in ({eff_min}, {eff_max}); \
+                 raw target_soc={target_soc}",
+            )));
+        }
+
+        // Reject NaN / infinite target.
+        if !clamped_target.is_finite() {
+            return Err(HaresError::Control(format!(
+                "SOCTarget target_soc must be finite, got {target_soc}"
+            )));
+        }
+
+        Ok(ResolvedSocTarget {
+            target: clamped_target,
+            window_min: eff_min,
+            window_max: eff_max,
+            clamped: (clamped_target - target_soc).abs() > f64::EPSILON,
+        })
     }
 }
 
@@ -3736,6 +3849,30 @@ impl Equipment for Battery {
         Ok(())
     }
 
+    /// Read-only pre-flight: the capability gate plus the same state-dependent
+    /// SOC window checks the apply arm runs, so the windows `check_control`
+    /// accepts are exactly the windows `apply_signal` would store. The central
+    /// numeric bounds are enforced before this runs.
+    fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
+        ensure_signal_supported(self.descriptor().control_capabilities, signal)?;
+        match signal {
+            ControlSignal::PowerSetpoint {
+                min_soc, max_soc, ..
+            } => {
+                self.resolve_power_setpoint_window(*min_soc, *max_soc)?;
+            }
+            ControlSignal::SOCTarget {
+                target_soc,
+                min_soc,
+                max_soc,
+            } => {
+                self.resolve_soc_target(*target_soc, *min_soc, *max_soc)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn apply_signal(&mut self, signal: &ControlSignal) -> crate::Result<()> {
         match signal {
             ControlSignal::PowerSetpoint {
@@ -3744,29 +3881,37 @@ impl Equipment for Battery {
                 min_soc,
                 max_soc,
             } => {
-                if min_soc.is_some() || max_soc.is_some() {
-                    return Err(HaresError::Control(
-                        "Battery PowerSetpoint must not carry min_soc/max_soc; SOC window constraints arrive via SOCTarget".to_string(),
-                    ));
-                }
-                // Self-contained guard: `apply_control_unchecked` bypasses the
-                // central signal validation, and a non-finite setpoint would
-                // poison every downstream power calculation.
+                // Validate every field before touching `self`: a rejected
+                // signal must leave the prior control state exactly as it
+                // was. The window check is state-dependent (it narrows
+                // against the pack's physical limits), so it runs here rather
+                // than relying on the central numeric bounds alone.
                 if !active_power_w.is_finite() {
                     return Err(HaresError::Control(
                         "Battery PowerSetpoint active_power_w must be finite".to_string(),
                     ));
                 }
+                if let Some(q) = reactive_power_var
+                    && !q.is_finite()
+                {
+                    return Err(HaresError::Control(
+                        "Battery PowerSetpoint reactive_power_var must be finite".to_string(),
+                    ));
+                }
+                let window = self.resolve_power_setpoint_window(*min_soc, *max_soc)?;
+
                 self.power_setpoint_w = Some(*active_power_w);
                 self.soc_target = None;
                 self.self_consumption_enabled = false;
                 if let Some(q) = reactive_power_var {
-                    if !q.is_finite() {
-                        return Err(HaresError::Control(
-                            "Battery PowerSetpoint reactive_power_var must be finite".to_string(),
-                        ));
-                    }
                     self.q_setpoint_var = Some(*q);
+                }
+                // A supplied window narrows the operating SOC window; an
+                // absent one preserves the prior window (0-ULP with
+                // SelfConsumption and existing checkpoints).
+                if let Some((eff_min, eff_max)) = window {
+                    self.soc_target_min = Some(eff_min);
+                    self.soc_target_max = Some(eff_max);
                 }
             }
             ControlSignal::SOCTarget {
@@ -3777,58 +3922,23 @@ impl Equipment for Battery {
                 let raw_target = *target_soc;
                 let raw_min = *min_soc;
                 let raw_max = *max_soc;
+                let resolved = self.resolve_soc_target(raw_target, raw_min, raw_max)?;
 
-                // When bounds are unspecified, fall back to the battery's
-                // physical min_soc/max_soc — never narrow the operational
-                // window with ad-hoc defaults that are tighter than the
-                // battery's hardware limits.
-                let eff_min = raw_min.unwrap_or(self.min_soc);
-                let eff_max = raw_max.unwrap_or(self.max_soc);
-
-                // Reject if the bounds themselves are fundamentally invalid.
-                if eff_min >= eff_max {
-                    return Err(HaresError::Control(format!(
-                        "SOCTarget bounds invalid: min_soc ({}) must be < max_soc ({})",
-                        eff_min, eff_max,
-                    )));
-                }
-
-                // Clamp target_soc between effective bounds.
-                let clamped_target = raw_target.clamp(eff_min, eff_max);
-
-                // Reject if after clamping the ordering is still invalid
-                // (target equals a bound or bounds are still broken).
-                if clamped_target <= eff_min || clamped_target >= eff_max {
-                    return Err(HaresError::Control(format!(
-                        "SOCTarget ordering invalid after clamping: \
-                         target_soc={clamped_target} not in ({eff_min}, {eff_max}); \
-                         raw target_soc={raw_target}",
-                    )));
-                }
-
-                // Reject NaN / infinite target.
-                if !clamped_target.is_finite() {
-                    return Err(HaresError::Control(format!(
-                        "SOCTarget target_soc must be finite, got {raw_target}"
-                    )));
-                }
-
-                let was_clamped = (clamped_target - raw_target).abs() > f64::EPSILON;
-
-                self.soc_target = Some(clamped_target);
+                self.soc_target = Some(resolved.target);
                 // Store as operational window -- do NOT mutate physical
                 // min_soc/max_soc which are hardware limits set at init.
-                self.soc_target_min = Some(eff_min);
-                self.soc_target_max = Some(eff_max);
+                self.soc_target_min = Some(resolved.window_min);
+                self.soc_target_max = Some(resolved.window_max);
                 self.power_setpoint_w = None;
                 self.self_consumption_enabled = false;
 
-                if was_clamped {
+                if resolved.clamped {
+                    let (eff_min, eff_max) = (resolved.window_min, resolved.window_max);
                     tracing::warn!(
                         raw_target_soc = raw_target,
                         raw_min_soc = raw_min,
                         raw_max_soc = raw_max,
-                        clamped_target_soc = clamped_target,
+                        clamped_target_soc = resolved.target,
                         effective_min = eff_min,
                         effective_max = eff_max,
                         "SOCTarget target_soc clamped to satisfy {eff_min} < target < {eff_max}",
@@ -5625,26 +5735,52 @@ mod tests {
         );
     }
 
+    /// Non-finite active or reactive power is rejected by the direct arm
+    /// before it writes any control field; the gated entry points agree.
     #[test]
-    fn power_setpoint_rejects_non_finite_active_power_on_unchecked_path() {
-        // apply_control_unchecked bypasses the central signal validation;
-        // the arm must stay self-safe (it already re-checks the reactive
-        // component — this mirrors that guard for the active component).
+    fn power_setpoint_rejects_non_finite_power_without_mutation() {
         let config = typed_battery_config(None, None);
         let mut bat = Battery::new(config.clone());
         bat.init(&config, &base_env()).unwrap();
-        let err = bat
-            .apply_control_unchecked(&ControlSignal::PowerSetpoint {
+        bat.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: 1_500.0,
+            reactive_power_var: Some(250.0),
+            min_soc: Some(0.3),
+            max_soc: Some(0.8),
+        })
+        .unwrap();
+        let before = control_state(&bat);
+
+        let invalid = [
+            ControlSignal::PowerSetpoint {
                 active_power_w: f64::NAN,
-                reactive_power_var: None,
-                min_soc: None,
-                max_soc: None,
-            })
-            .expect_err("non-finite active setpoint must be rejected");
-        assert!(
-            format!("{err:?}").contains("active_power_w"),
-            "error must name the offending field, got {err:?}"
-        );
+                reactive_power_var: Some(500.0),
+                min_soc: Some(0.4),
+                max_soc: Some(0.7),
+            },
+            ControlSignal::PowerSetpoint {
+                active_power_w: 2_000.0,
+                reactive_power_var: Some(f64::INFINITY),
+                min_soc: Some(0.4),
+                max_soc: Some(0.7),
+            },
+        ];
+        for signal in invalid {
+            assert!(bat.apply_signal(&signal).is_err(), "direct arm: {signal:?}");
+            assert!(
+                bat.apply_control(&signal).is_err(),
+                "apply_control: {signal:?}"
+            );
+            assert!(
+                bat.apply_control_unchecked(&signal).is_err(),
+                "apply_control_unchecked: {signal:?}"
+            );
+            assert_eq!(
+                control_state(&bat),
+                before,
+                "a rejected power setpoint must not mutate control state: {signal:?}"
+            );
+        }
     }
 
     #[test]
@@ -10028,11 +10164,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hybrid_zero_capacity_pack_cannot_exchange_energy() {
-        let mut cfg = battery_config_fields();
-        cfg.standby_power_w = Some(0.0);
-        cfg.dc_pv = Some(crate::pv::config::DcPvConfig {
+    /// The 5 kW DC-coupled PV array the hybrid battery tests share.
+    fn hybrid_dc_pv() -> crate::pv::config::DcPvConfig {
+        crate::pv::config::DcPvConfig {
             capacity_w: 5_000.0,
             tilt_deg: Some(30.0),
             azimuth_deg: Some(180.0),
@@ -10049,17 +10183,18 @@ mod tests {
             iam: None,
             bifacial: None,
             arrays: None,
-        });
-        cfg.inverter_ac_limit_w = Some(5_000.0);
-        let orientation = cfg
-            .dc_pv
-            .as_ref()
-            .unwrap()
+        }
+    }
+
+    /// `base_env` plus the array's zero-irradiance surface, so a hybrid
+    /// battery initializes against the same geometry the config declares.
+    /// Tests that isolate the pack from PV set `prepared_harvest_w` to zero
+    /// before stepping.
+    fn env_with_pv_surface(dc_pv: &crate::pv::config::DcPvConfig) -> EnvironmentState {
+        let orientation = dc_pv
             .as_harvest_spec()
             .irradiance_orientations("Test Battery")
             .unwrap()[0];
-        let config =
-            EquipmentConfig::from_typed("Test Battery".into(), "Battery".into(), cfg).unwrap();
         let mut env = base_env();
         env.weather
             .solar_irradiance
@@ -10070,10 +10205,22 @@ mod tests {
                 reflected_w_m2: 0.0,
                 angle_of_incidence_rad: 0.0,
             });
+        env
+    }
+
+    #[test]
+    fn hybrid_zero_capacity_pack_cannot_exchange_energy() {
+        let dc_pv = hybrid_dc_pv();
+        let mut cfg = battery_config_fields();
+        cfg.standby_power_w = Some(0.0);
+        cfg.inverter_ac_limit_w = Some(5_000.0);
+        cfg.dc_pv = Some(dc_pv.clone());
+        let config =
+            EquipmentConfig::from_typed("Test Battery".into(), "Battery".into(), cfg).unwrap();
+        let env = env_with_pv_surface(&dc_pv);
         let mut bat = Battery::new(config.clone());
         bat.init(&config, &env).unwrap();
         bat.capacity_j_nominal = 0.0;
-
         for power_w in [5_000.0, -5_000.0] {
             bat.apply_control(&ControlSignal::PowerSetpoint {
                 active_power_w: power_w,
@@ -10336,6 +10483,333 @@ mod tests {
                 "after 100 random steps, SOC bounds must be ordered: min={stored_min}, max={stored_max}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // PowerSetpoint SOC window tests
+    // -----------------------------------------------------------------------
+
+    /// A hybrid (DC-coupled PV) battery at 10 kWh with physical bounds
+    /// `[0.15, 0.95]`, no standby or self-discharge, and a 5 kW shared
+    /// inverter, plus the environment carrying the array's zero-irradiance
+    /// surface. Tests set `prepared_harvest_w` to zero before each step so
+    /// the pack is isolated from PV and only the control path moves SOC.
+    fn hybrid_battery() -> (EquipmentConfig, EnvironmentState) {
+        let dc_pv = hybrid_dc_pv();
+        let mut cfg = battery_config_fields();
+        cfg.standby_power_w = Some(0.0);
+        cfg.self_discharge_pct_per_day = Some(0.0);
+        cfg.min_soc = Some(0.15);
+        cfg.max_soc = Some(0.95);
+        cfg.initial_soc = Some(0.5);
+        cfg.inverter_ac_limit_w = Some(5_000.0);
+        let env = env_with_pv_surface(&dc_pv);
+        cfg.dc_pv = Some(dc_pv);
+        let config =
+            EquipmentConfig::from_typed("Test Battery".into(), "Battery".into(), cfg).unwrap();
+        (config, env)
+    }
+
+    fn power_setpoint(
+        active_power_w: f64,
+        min_soc: Option<f64>,
+        max_soc: Option<f64>,
+    ) -> ControlSignal {
+        ControlSignal::PowerSetpoint {
+            active_power_w,
+            reactive_power_var: None,
+            min_soc,
+            max_soc,
+        }
+    }
+
+    /// The control state a rejected signal must leave untouched: the manual
+    /// setpoint, absolute target, SOC window, reactive latch, and
+    /// self-consumption latch.
+    fn control_state(bat: &Battery) -> ([Option<f64>; 5], bool) {
+        (
+            [
+                bat.power_setpoint_w,
+                bat.soc_target,
+                bat.soc_target_min,
+                bat.soc_target_max,
+                bat.q_setpoint_var,
+            ],
+            bat.self_consumption_enabled,
+        )
+    }
+
+    /// A supplied PowerSetpoint window narrows the operating SOC window, is
+    /// accepted by the read-only pre-flight, and is preserved by a later
+    /// unbounded PowerSetpoint and by SelfConsumption (0-ULP with the
+    /// pre-window control path).
+    #[test]
+    fn power_setpoint_window_narrows_and_is_preserved_when_absent() {
+        let config = battery_config(&[
+            (KEY_INITIAL_SOC, 0.5),
+            (KEY_STANDBY_POWER_W, 0.0),
+            (KEY_SELF_DISCHARGE_PCT_PER_DAY, 0.0),
+        ]);
+        let mut bat = Battery::new(config.clone());
+        bat.init(&config, &base_env()).unwrap();
+
+        let windowed = power_setpoint(1_000.0, Some(0.30), Some(0.80));
+        bat.validate_signal(&windowed)
+            .expect("a valid window passes the pre-flight");
+        bat.apply_control(&windowed).unwrap();
+        assert_eq!(bat.soc_target_min, Some(0.30));
+        assert_eq!(bat.soc_target_max, Some(0.80));
+
+        // A later unbounded PowerSetpoint preserves the window.
+        bat.apply_control(&power_setpoint(-1_000.0, None, None))
+            .unwrap();
+        assert_eq!(bat.soc_target_min, Some(0.30));
+        assert_eq!(bat.soc_target_max, Some(0.80));
+
+        // SelfConsumption never touches the window either.
+        bat.apply_control(&ControlSignal::SelfConsumption {
+            enabled: true,
+            solar_only_charging: false,
+        })
+        .unwrap();
+        assert_eq!(bat.soc_target_min, Some(0.30));
+        assert_eq!(bat.soc_target_max, Some(0.80));
+    }
+
+    /// The window narrows against the pack's physical limits: a bound looser
+    /// than the hardware is clamped to it, and the stored window is the
+    /// effective one.
+    #[test]
+    fn power_setpoint_window_narrows_against_physical_limits() {
+        let config = battery_config(&[
+            (KEY_INITIAL_SOC, 0.5),
+            (KEY_MIN_SOC, 0.20),
+            (KEY_MAX_SOC, 0.90),
+            (KEY_STANDBY_POWER_W, 0.0),
+        ]);
+        let mut bat = Battery::new(config.clone());
+        bat.init(&config, &base_env()).unwrap();
+
+        bat.apply_control(&power_setpoint(1_000.0, Some(0.0), Some(1.0)))
+            .unwrap();
+        assert_eq!(
+            bat.soc_target_min,
+            Some(0.20),
+            "the floor is lifted to the physical min"
+        );
+        assert_eq!(
+            bat.soc_target_max,
+            Some(0.90),
+            "the ceiling is lowered to the physical max"
+        );
+    }
+
+    /// Every malformed window is rejected by `validate_signal`, `apply_signal`
+    /// and `apply_control` with zero control-state mutation: a rejected signal
+    /// leaves the prior power setpoint, target, window, and self-consumption
+    /// latch exactly as they were.
+    #[test]
+    fn power_setpoint_window_rejects_invalid_bounds_without_mutation() {
+        let config = battery_config(&[
+            (KEY_INITIAL_SOC, 0.5),
+            (KEY_STANDBY_POWER_W, 0.0),
+            (KEY_SELF_DISCHARGE_PCT_PER_DAY, 0.0),
+        ]);
+        let mut bat = Battery::new(config.clone());
+        bat.init(&config, &base_env()).unwrap();
+
+        // Seed a known control state so a rejected signal's failure to mutate
+        // is observable on every field the arm writes.
+        bat.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: 1_500.0,
+            reactive_power_var: Some(250.0),
+            min_soc: Some(0.30),
+            max_soc: Some(0.80),
+        })
+        .unwrap();
+        let before = control_state(&bat);
+
+        let invalid = [
+            ("nan_min", power_setpoint(2_000.0, Some(f64::NAN), None)),
+            (
+                "infinite_max",
+                power_setpoint(2_000.0, None, Some(f64::INFINITY)),
+            ),
+            ("above_one", power_setpoint(2_000.0, None, Some(1.5))),
+            ("negative", power_setpoint(2_000.0, Some(-0.1), None)),
+            (
+                "inverted_raw",
+                power_setpoint(2_000.0, Some(0.8), Some(0.2)),
+            ),
+            ("empty_raw", power_setpoint(2_000.0, Some(0.5), Some(0.5))),
+            (
+                "collapsed_below_physical_min",
+                // Both bounds pass the central [0, 1] and ordering checks, but
+                // the ceiling lies below the pack's physical floor.
+                power_setpoint(2_000.0, Some(0.0), Some(0.1)),
+            ),
+            (
+                "collapsed_above_physical_max",
+                power_setpoint(2_000.0, Some(0.96), None),
+            ),
+        ];
+        for (name, mut signal) in invalid {
+            if let ControlSignal::PowerSetpoint {
+                reactive_power_var, ..
+            } = &mut signal
+            {
+                *reactive_power_var = Some(500.0);
+            }
+            assert!(
+                bat.validate_signal(&signal).is_err(),
+                "{name}: validate_signal must reject"
+            );
+            assert!(
+                bat.apply_signal(&signal).is_err(),
+                "{name}: apply_signal must reject"
+            );
+            assert!(
+                bat.apply_control(&signal).is_err(),
+                "{name}: apply_control must reject"
+            );
+            assert_eq!(
+                control_state(&bat),
+                before,
+                "{name}: a rejected window must not mutate control state"
+            );
+        }
+    }
+
+    /// A PowerSetpoint window constrains a commanded charge to the narrowed
+    /// ceiling and a commanded discharge to the narrowed floor.
+    #[test]
+    fn power_setpoint_window_constrains_charge_and_discharge() {
+        let config = battery_config(&[
+            (KEY_INITIAL_SOC, 0.5),
+            (KEY_STANDBY_POWER_W, 0.0),
+            (KEY_SELF_DISCHARGE_PCT_PER_DAY, 0.0),
+            (KEY_INVERTER_EFFICIENCY, 1.0),
+            (KEY_CHARGE_EFFICIENCY, 1.0),
+            (KEY_DISCHARGE_EFFICIENCY, 1.0),
+            (KEY_CELL_RESISTANCE_OHM, 0.0),
+        ]);
+        let env = base_env();
+
+        let mut charge = Battery::new(config.clone());
+        charge.init(&config, &env).unwrap();
+        charge
+            .apply_control(&power_setpoint(4_000.0, None, Some(0.60)))
+            .unwrap();
+        for _ in 0..40 {
+            let mut ports = default_ports();
+            charge
+                .step(&env, Duration::from_secs(300), &mut ports)
+                .unwrap();
+        }
+        assert!(
+            charge.soc <= 0.60 + 1e-9,
+            "charge must stop at the narrowed ceiling 0.60, got {}",
+            charge.soc
+        );
+        assert!(charge.soc > 0.5, "the charge reached the ceiling");
+
+        let mut discharge = Battery::new(config.clone());
+        discharge.init(&config, &env).unwrap();
+        discharge
+            .apply_control(&power_setpoint(-4_000.0, Some(0.40), None))
+            .unwrap();
+        for _ in 0..40 {
+            let mut ports = default_ports();
+            discharge
+                .step(&env, Duration::from_secs(300), &mut ports)
+                .unwrap();
+        }
+        assert!(
+            discharge.soc >= 0.40 - 1e-9,
+            "discharge must stop at the narrowed floor 0.40, got {}",
+            discharge.soc
+        );
+        assert!(discharge.soc < 0.5, "the discharge reached the floor");
+    }
+
+    /// A pack that enters an AC-coupled step above a narrowed ceiling must not
+    /// be teleported down to it: the charge command is refused and SOC holds
+    /// at `soc_before` instead of dropping (phantom discharge).
+    #[test]
+    fn ac_coupled_pack_above_window_ceiling_does_not_teleport() {
+        let config = battery_config(&[
+            (KEY_INITIAL_SOC, 0.5),
+            (KEY_STANDBY_POWER_W, 0.0),
+            (KEY_SELF_DISCHARGE_PCT_PER_DAY, 0.0),
+        ]);
+        let env = base_env();
+        let mut bat = Battery::new(config.clone());
+        bat.init(&config, &env).unwrap();
+
+        // The window ceiling (0.4) sits below the pack's current 0.5 SOC.
+        bat.apply_control(&power_setpoint(3_000.0, None, Some(0.4)))
+            .unwrap();
+        let soc_before = bat.soc;
+        let mut ports = default_ports();
+        bat.step(&env, Duration::from_secs(300), &mut ports)
+            .unwrap();
+
+        assert_eq!(
+            bat.soc, soc_before,
+            "a charge command above the narrowed ceiling must hold SOC, not teleport it down"
+        );
+        let active_kw = bat.telemetry().get(tk::ACTIVE_POWER_KW).unwrap_or(0.0);
+        assert!(
+            active_kw <= 1e-9,
+            "no charge may be delivered above the ceiling, got {active_kw} kW"
+        );
+    }
+
+    /// The hybrid commit clamp is symmetric too: a pack that enters above a
+    /// narrowed ceiling holds SOC instead of being teleported down.
+    #[test]
+    fn hybrid_pack_above_window_ceiling_does_not_teleport() {
+        let (config, env) = hybrid_battery();
+        let mut bat = Battery::new(config.clone());
+        bat.init(&config, &env).unwrap();
+
+        bat.apply_control(&power_setpoint(3_000.0, None, Some(0.4)))
+            .unwrap();
+        bat.prepared_harvest_w = Some(0.0);
+        let soc_before = bat.soc;
+        let mut ports = default_ports();
+        bat.step(&env, Duration::from_secs(300), &mut ports)
+            .unwrap();
+
+        assert_eq!(
+            bat.soc, soc_before,
+            "a hybrid pack above the narrowed ceiling must hold SOC, not teleport it down"
+        );
+    }
+
+    /// A PowerSetpoint window survives a checkpoint round-trip unchanged; the
+    /// window rides on the already-serialized target fields, so no schema
+    /// version bump is needed.
+    #[test]
+    fn power_setpoint_window_survives_checkpoint_round_trip() {
+        let config = battery_config(&[
+            (KEY_INITIAL_SOC, 0.5),
+            (KEY_STANDBY_POWER_W, 0.0),
+            (KEY_SELF_DISCHARGE_PCT_PER_DAY, 0.0),
+        ]);
+        let env = base_env();
+        let mut bat = Battery::new(config.clone());
+        bat.init(&config, &env).unwrap();
+        bat.apply_control(&power_setpoint(1_000.0, Some(0.25), Some(0.75)))
+            .unwrap();
+
+        let state = bat.save_state().unwrap();
+        let mut restored = Battery::new(config.clone());
+        restored.init(&config, &env).unwrap();
+        restored.load_state(&state).unwrap();
+
+        assert_eq!(restored.soc_target_min, Some(0.25));
+        assert_eq!(restored.soc_target_max, Some(0.75));
     }
 
     // -----------------------------------------------------------------

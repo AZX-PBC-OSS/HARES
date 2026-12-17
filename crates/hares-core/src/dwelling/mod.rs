@@ -4485,13 +4485,21 @@ impl Dwelling {
     /// Checks, changing nothing, that the named equipment exists and accepts
     /// `signal` in its current state: the whole of what
     /// [`Self::apply_control_validated`] checks before it queues a signal
-    /// that is not an immediate state update.
+    /// that is not an immediate state update. The central numeric bounds run
+    /// first, so a numerically invalid payload is rejected before any
+    /// equipment-specific check.
     ///
     /// # Errors
     ///
+    /// `HaresError::Control` when the signal fails the central numeric bounds;
     /// `HaresError::Equipment` when no equipment has the name; the
     /// equipment's refusal of the signal otherwise.
     pub fn check_control(&self, name: &str, signal: &ControlSignal) -> Result<()> {
+        // Reject numerically invalid payloads at this Phase-1 boundary before
+        // any equipment-specific check runs, so a batch that fails validation
+        // is atomic across every equipment (built-in or Python
+        // `CustomEquipment`) rather than leaving earlier members applied.
+        signal.validate_numeric_bounds()?;
         self.equipment
             .iter()
             .find(|e| e.descriptor().name == name)

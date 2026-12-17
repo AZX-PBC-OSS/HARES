@@ -184,7 +184,7 @@ External controllers (Python, RL agents) push `DispatchRequest` objects into a q
 pub enum ControlSignal {
     ThermalSetpoint   { heating_setpoint_c: Option<f64>, cooling_setpoint_c: Option<f64>, deadband_c: Option<f64> },
     HumiditySetpoint  { target_rh: f64, min_rh: Option<f64>, max_rh: Option<f64> },
-    PowerSetpoint     { active_power_w: f64, reactive_power_var: Option<f64> },
+    PowerSetpoint     { active_power_w: f64, reactive_power_var: Option<f64>, min_soc: Option<f64>, max_soc: Option<f64> },
     PowerLimit        { max_power_w: f64, ramp_rate_w_per_s: Option<f64> },
     SOCTarget         { target_soc: f64, min_soc: Option<f64>, max_soc: Option<f64> },
     ModeOverride      { mode: OperatingMode },
