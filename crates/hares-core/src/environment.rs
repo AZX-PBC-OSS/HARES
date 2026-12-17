@@ -2845,6 +2845,16 @@ fn determine_initial_indoor_temp_c(
 
     match (heating_sp, cooling_sp) {
         (Some(h), Some(c)) => {
+            // An inverted hour-0 pair (`cooling < heating`) reconciles to its
+            // OpenStudio-HPXML midpoint before the outdoor-temperature rule
+            // selects a side: the raw pair would start the zone above
+            // `cool_turn_on` and trigger a spurious step-0 cooling call.
+            let (h, c) = hares_equipment::hvac::ThermalSetpoints {
+                heating_c: h,
+                cooling_c: c,
+            }
+            .reconcile_inverted_to_midpoint()
+            .map_or((h, c), |midpoint| (midpoint.heating_c, midpoint.cooling_c));
             if outdoor_temp_c > OUTDOOR_HEATING_COOLING_THRESHOLD_C {
                 if let Some(rng) = initial_rng.as_mut() {
                     select_with_noise(c, rng)
@@ -4688,6 +4698,52 @@ mod tests {
         b.heating_weekend_setpoints_c = Some(vec![20.0; 24]);
         let result = determine_initial_indoor_temp_c(&b, 0.0, 0, false, None, None);
         assert!((result - 20.0).abs() < 1e-10, "expected 20.0, got {result}");
+    }
+
+    /// An inverted hour-0 pair reconciles to its OpenStudio-HPXML midpoint
+    /// before the outdoor rule selects a side: the raw 72 F / 68 F heating
+    /// value (22.222 C) would start the zone above the cooling turn-on and
+    /// trigger a spurious step-0 cooling call in cold outdoor air.
+    #[test]
+    fn inverted_hour_zero_pair_initializes_at_the_midpoint() {
+        let mut b = building(None);
+        let heating_f = 72.0;
+        let cooling_f = 68.0;
+        b.heating_weekday_setpoints_c =
+            Some(vec![
+                hares_physics::units::temperature_f_to_c(heating_f);
+                24
+            ]);
+        b.heating_weekend_setpoints_c =
+            Some(vec![
+                hares_physics::units::temperature_f_to_c(heating_f);
+                24
+            ]);
+        b.cooling_weekday_setpoints_c =
+            Some(vec![
+                hares_physics::units::temperature_f_to_c(cooling_f);
+                24
+            ]);
+        b.cooling_weekend_setpoints_c =
+            Some(vec![
+                hares_physics::units::temperature_f_to_c(cooling_f);
+                24
+            ]);
+
+        let expected_midpoint_c = 0.5
+            * (hares_physics::units::temperature_f_to_c(heating_f)
+                + hares_physics::units::temperature_f_to_c(cooling_f));
+        // Cold outdoor air selects the heating side; the reconciled pair has
+        // one midpoint, so the selection cannot start above cool_turn_on.
+        let result = determine_initial_indoor_temp_c(&b, 0.0, 0, false, None, None);
+        assert!(
+            (result - expected_midpoint_c).abs() < 1e-10,
+            "expected the midpoint {expected_midpoint_c}, got {result}"
+        );
+        assert!(
+            result < hares_physics::units::temperature_f_to_c(heating_f),
+            "the inverted pair must not initialize at the raw heating setpoint, got {result}"
+        );
     }
 
     /// A profile hour carrying the engine's disabled setpoint declares that

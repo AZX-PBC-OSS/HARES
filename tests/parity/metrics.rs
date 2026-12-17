@@ -57,6 +57,17 @@ const HVAC_PREFIXES: &[&str] = &[
 const RESSTOCK_WH_RECORDED_ACTUAL_KWH: f64 = 13.364_038_917_333_597;
 const RESSTOCK_WH_RECORDED_REFERENCE_KWH: f64 = 4.084_585_877_656_337;
 
+/// The recorded anchors for the `resstock_bldg0112631_24h` HVAC divergence
+/// (D-052): OCHRE reconciles the fixture's inverted 72 F / 68 F pair with its
+/// 1 C gap while OpenStudio-HPXML (and HARES) uses the exact midpoint, so the
+/// reference's HVAC energy and peak power sit well below HARES' over the
+/// 24 h window. The lock catches a drift of either side independently
+/// rather than pretending they agree.
+const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 59.322_825_342_801_94;
+const RESSTOCK_HVAC_RECORDED_REFERENCE_KWH: f64 = 44.649_261_038_425_84;
+const RESSTOCK_HVAC_RECORDED_ACTUAL_PEAK_KW: f64 = 1.070_243_074_510_320_6;
+const RESSTOCK_HVAC_RECORDED_REFERENCE_PEAK_KW: f64 = 0.514_664_062_500_000_1;
+
 /// One instance's side of the reconciliation, from the dwelling's own
 /// roster: the column prefix (the instance name the columns are written
 /// under), the typed end use the rollup and metric derivation group by,
@@ -213,11 +224,27 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
         ("cz4a_ashp_hpwh_active", ParityMetric::ZoneTempUnconditioned { .. }) => {
             Some(ToleranceBand::AbsoluteMae { max_abs: 1.2 })
         }
-        // resstock_bldg0112631_24h: a lock on a 24 h window that predates
-        // this triage, measured 25.4 %; its cause is not yet established;
-        // the defect ledger carries the open question.
+        // resstock_bldg0112631_24h HVAC energy and peak power: the fixture's
+        // inverted 72 F / 68 F pair. OCHRE separates the pair by its fixed
+        // 1 C minimum (20.611 / 21.611 C) while OpenStudio-HPXML and HARES
+        // reconcile it to the exact midpoint (21.111 / 21.111 C), a genuine
+        // reference divergence (D-052) rather than a HARES defect. The
+        // two-sided locks hold each side within 2 % of its recorded value
+        // independently, so a drift of either side fails even as the raw
+        // divergence moves.
+        ("resstock_bldg0112631_24h", ParityMetric::ShortWindowHvacEnergy) => {
+            Some(ToleranceBand::RecordedDivergence {
+                recorded_actual: RESSTOCK_HVAC_RECORDED_ACTUAL_KWH,
+                recorded_reference: RESSTOCK_HVAC_RECORDED_REFERENCE_KWH,
+                max_drift_percent: 2.0,
+            })
+        }
         ("resstock_bldg0112631_24h", ParityMetric::PeakHvacPower) => {
-            Some(ToleranceBand::RelativePercent { max_percent: 25.7 })
+            Some(ToleranceBand::RecordedDivergence {
+                recorded_actual: RESSTOCK_HVAC_RECORDED_ACTUAL_PEAK_KW,
+                recorded_reference: RESSTOCK_HVAC_RECORDED_REFERENCE_PEAK_KW,
+                max_drift_percent: 2.0,
+            })
         }
         // resstock_bldg0112631_24h: the zone temperature band is re-sized to
         // the observed residual plus margin. The fixture's
@@ -671,13 +698,30 @@ fn evaluate_metric(
                 fixture_id,
                 ParquetSide::Reference,
             )?;
-            let max_percent = relative_band_max(band, fixture_id, METRIC_SHORT_WINDOW_HVAC_ENERGY)?;
-            Ok(check_relative_percent(
-                METRIC_SHORT_WINDOW_HVAC_ENERGY,
-                actual_kwh,
-                reference_kwh,
-                max_percent,
-            ))
+            match band {
+                ToleranceBand::RecordedDivergence {
+                    recorded_actual,
+                    recorded_reference,
+                    max_drift_percent,
+                } => Ok(check_recorded_divergence(
+                    METRIC_SHORT_WINDOW_HVAC_ENERGY,
+                    actual_kwh,
+                    reference_kwh,
+                    recorded_actual,
+                    recorded_reference,
+                    max_drift_percent,
+                )),
+                ToleranceBand::RelativePercent { max_percent } => Ok(check_relative_percent(
+                    METRIC_SHORT_WINDOW_HVAC_ENERGY,
+                    actual_kwh,
+                    reference_kwh,
+                    max_percent,
+                )),
+                ToleranceBand::AbsoluteMae { .. } => Err(format!(
+                    "fixture={fixture_id} metric={METRIC_SHORT_WINDOW_HVAC_ENERGY}: an absolute \
+                     MAE band does not apply to a fuel-total comparison"
+                )),
+            }
         }
         ParityMetric::WaterHeaterEnergy => {
             let actual_kwh = water_heating_energy_kwh(
@@ -765,13 +809,30 @@ fn evaluate_metric(
                 peak_hvac_power(actual, expected_rows, fixture_id, ParquetSide::Actual)?;
             let reference_peak =
                 peak_hvac_power(reference, expected_rows, fixture_id, ParquetSide::Reference)?;
-            let max_percent = relative_band_max(band, fixture_id, METRIC_PEAK_HVAC_POWER)?;
-            Ok(check_relative_percent(
-                METRIC_PEAK_HVAC_POWER,
-                actual_peak,
-                reference_peak,
-                max_percent,
-            ))
+            match band {
+                ToleranceBand::RecordedDivergence {
+                    recorded_actual,
+                    recorded_reference,
+                    max_drift_percent,
+                } => Ok(check_recorded_divergence(
+                    METRIC_PEAK_HVAC_POWER,
+                    actual_peak,
+                    reference_peak,
+                    recorded_actual,
+                    recorded_reference,
+                    max_drift_percent,
+                )),
+                ToleranceBand::RelativePercent { max_percent } => Ok(check_relative_percent(
+                    METRIC_PEAK_HVAC_POWER,
+                    actual_peak,
+                    reference_peak,
+                    max_percent,
+                )),
+                ToleranceBand::AbsoluteMae { .. } => Err(format!(
+                    "fixture={fixture_id} metric={METRIC_PEAK_HVAC_POWER}: an absolute MAE band \
+                     does not apply to a power comparison"
+                )),
+            }
         }
         ParityMetric::EvSoc => {
             let actual_series = require_finite_series(
@@ -1482,6 +1543,29 @@ mod parity_metric_contract_tests {
             ),
             "the resstock water-heating rule must be a two-sided recorded divergence: {rule:?}"
         );
+    }
+
+    /// The inverted-pair fixture locks its HVAC energy and peak power to
+    /// recorded anchors too: the OpenStudio-HPXML midpoint against OCHRE's
+    /// 1 C separation is a documented divergence, not a band to widen.
+    #[test]
+    fn resstock_hvac_uses_two_sided_recorded_divergences() {
+        for metric in [
+            ParityMetric::ShortWindowHvacEnergy,
+            ParityMetric::PeakHvacPower,
+        ] {
+            let rule = fixture_rule("resstock_bldg0112631_24h", metric);
+            assert!(
+                matches!(
+                    rule,
+                    Some(ToleranceBand::RecordedDivergence {
+                        max_drift_percent,
+                        ..
+                    }) if max_drift_percent == 2.0
+                ),
+                "the resstock {metric:?} rule must be a two-sided recorded divergence: {rule:?}"
+            );
+        }
     }
 
     #[test]

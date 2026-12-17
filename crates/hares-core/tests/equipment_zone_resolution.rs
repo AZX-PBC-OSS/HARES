@@ -1645,13 +1645,32 @@ fn same_zone_duct_configuration_delivers_full_gross_and_passes_step_validation()
             "{name}: same-zone ducts with nominal DSE 0.8 must meter full gross thermal_output_w \
              identical to DSE 1.0"
         );
-        assert!(
-            solver_duct.iter().all(|w| *w == 0.0),
-            "{name}: solver must record zero unconditioned DuctLoss, got {solver_duct:?}"
-        );
-        assert!(
-            equip_duct.iter().all(|w| *w == 0.0),
-            "{name}: equipment telemetry must record zero DUCT_LOSS_W, got {equip_duct:?}"
-        );
+        // The solver's DuctLoss is the dwelling total, so another ducted
+        // unit (the fixture's furnace) can contribute on steps this unit is
+        // idle. Scope the assertion to the steps the targeted unit operates,
+        // where its same-zone ducts must route every watt back to the served
+        // zone.
+        for (step, ((served_w, solver_w), equip_w)) in
+            served.iter().zip(&solver_duct).zip(&equip_duct).enumerate()
+        {
+            let operating = if is_cooling {
+                *served_w < -1.0
+            } else {
+                *served_w > 1.0
+            };
+            if !operating {
+                continue;
+            }
+            assert_eq!(
+                *solver_w, 0.0,
+                "{name}: step {step}: solver must record zero unconditioned DuctLoss while the \
+                 unit operates, got {solver_w}"
+            );
+            assert_eq!(
+                *equip_w, 0.0,
+                "{name}: step {step}: equipment telemetry must record zero DUCT_LOSS_W while the \
+                 unit operates, got {equip_w}"
+            );
+        }
     }
 }

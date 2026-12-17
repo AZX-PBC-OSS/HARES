@@ -665,6 +665,39 @@ fn an_implausible_hpxml_setpoint_fails_construction() {
     );
 }
 
+/// Reconciliation must not launder invalid input into a plausible midpoint:
+/// 160 F heating and 40 F cooling are individually outside the 5 to 40 C
+/// band, even though their strict-inversion midpoint is inside it.
+#[test]
+fn inverted_implausible_hpxml_setpoints_are_rejected_before_reconciliation() {
+    let xml =
+        std::fs::read_to_string(repo_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"))
+            .expect("the base HPXML reads")
+            .replace(
+                "<SetpointTempHeatingSeason>68.0</SetpointTempHeatingSeason>",
+                "<SetpointTempHeatingSeason>160.0</SetpointTempHeatingSeason>",
+            )
+            .replace(
+                "<SetpointTempCoolingSeason>78.0</SetpointTempCoolingSeason>",
+                "<SetpointTempCoolingSeason>40.0</SetpointTempCoolingSeason>",
+            );
+    let building = hares_input::hpxml::building::parse_building(&xml).expect("the HPXML parses");
+    let error = resolve_equipment(
+        &building,
+        None,
+        None,
+        &repo_defaults(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect_err("the original out-of-band setpoints must fail before their midpoint is accepted");
+    let message = error.to_string();
+    assert!(
+        message.contains("heating") && (message.contains("71.11") || message.contains("71.1")),
+        "the error names the original invalid heating value: {message}"
+    );
+}
+
 /// The Ideal HVAC path takes the same building setpoint profiles every
 /// heating system takes (`apply_building_setpoint_profiles` hands the
 /// Ideal HVAC its heating and cooling sources from the HVACControl), so

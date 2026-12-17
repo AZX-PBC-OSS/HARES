@@ -5,6 +5,7 @@
 use serde_json::{Map, Value, json};
 
 use hares_equipment::hvac::SpeedControlMode;
+use hares_equipment::hvac::ThermalSetpoints;
 use hares_equipment::hvac::cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
 };
@@ -3873,22 +3874,7 @@ pub(super) fn resolve_hvac(
         for (k, v) in &setpoint_params {
             params.insert(k.clone(), v.clone());
         }
-        // The declared band is the unit's own: the Ideal HVAC's gap follows
-        // the fixture's `deadband_c` (the ASHRAE 140 cases declare 0.0 so
-        // the standard's "20,20 bang-bang" pair passes through verbatim);
-        // an undeclared band keeps the default hysteresis's 2 °C gap.
-        let required_gap_c = if name == "Ideal HVAC" {
-            2.0 * building.hvac_deadband_c.unwrap_or(1.0)
-        } else {
-            2.0
-        };
-        apply_building_setpoint_profiles(
-            building,
-            &mut params,
-            true,
-            name == "Ideal HVAC",
-            required_gap_c,
-        )?;
+        apply_building_setpoint_profiles(building, &mut params, true, name == "Ideal HVAC")?;
         if name == "Ideal HVAC"
             && let Some(deadband) = building.hvac_deadband_c
         {
@@ -4129,7 +4115,7 @@ pub(super) fn resolve_hvac(
         for (k, v) in &setpoint_params {
             params.insert(k.clone(), v.clone());
         }
-        apply_building_setpoint_profiles(building, &mut params, false, true, 2.0)?;
+        apply_building_setpoint_profiles(building, &mut params, false, true)?;
         // Room AC and MSHP Cooler are ductless — skip duct params.
         if name != "Room AC" && name != "MSHP Cooler" {
             duct_params.insert_into_map(&mut params);
@@ -4416,7 +4402,7 @@ pub(super) fn resolve_hvac(
         for (k, v) in &setpoint_params {
             params.insert(k.clone(), v.clone());
         }
-        apply_building_setpoint_profiles(building, &mut params, true, true, 2.0)?;
+        apply_building_setpoint_profiles(building, &mut params, true, true)?;
         if heat_pump_type != "mini-split" {
             duct_params.insert_into_map(&mut params);
         }
@@ -6426,10 +6412,6 @@ fn parse_hvac_setpoint_params(
         return Ok(out);
     };
 
-    // The controls' consuming systems resolve without a declared band, so
-    // the default hysteresis's 2 °C gap governs the pair here.
-    let required_gap_c = 2.0;
-
     let mut heating: Option<([f64; 24], [f64; 24])> = None;
     let mut cooling: Option<([f64; 24], [f64; 24])> = None;
     for (hvac_type, slot) in [("Heating", &mut heating), ("Cooling", &mut cooling)] {
@@ -6445,26 +6427,12 @@ fn parse_hvac_setpoint_params(
         }
     }
 
-    if let (Some((h_wd, h_we)), Some((c_wd, c_we))) = (heating.as_mut(), cooling.as_mut()) {
-        let mut reconciliations = Vec::<SetpointReconciliation>::new();
-        if let Some(r) = reconcile_setpoint_pair(h_wd, c_wd, "weekday", required_gap_c) {
-            reconciliations.push(r);
-        }
-        if let Some(r) = reconcile_setpoint_pair(h_we, c_we, "weekend", required_gap_c) {
-            reconciliations.push(r);
-        }
-        if !reconciliations.is_empty() {
-            let v = serde_json::to_value(&reconciliations)
-                .expect("SetpointReconciliation must serialize");
-            out.push(("setpoints_reconciled".to_string(), v));
-        }
-    }
-
-    // Each side validates where it resolves, before the source can reach
-    // any spec: every system kind (the Ideal HVAC included) takes these
-    // params, so an out-of-band profile fails here, naming the side, the
-    // HVACControl elements and the value, instead of reaching a
-    // thermostat that no name list happens to cover.
+    // Validate the declared values before reconciliation: an invalid pair
+    // must not become acceptable merely because its midpoint is in band.
+    // Every system kind (the Ideal HVAC included) takes these params, so an
+    // out-of-band profile fails here, naming the side, the HVACControl
+    // elements and the value, instead of reaching a thermostat that no name
+    // list happens to cover.
     if let Some((wd, we)) = heating.as_ref() {
         validate_setpoint_profile("heating", &wd[..])?;
         validate_setpoint_profile("heating", &we[..])?;
@@ -6472,6 +6440,21 @@ fn parse_hvac_setpoint_params(
     if let Some((wd, we)) = cooling.as_ref() {
         validate_setpoint_profile("cooling", &wd[..])?;
         validate_setpoint_profile("cooling", &we[..])?;
+    }
+
+    if let (Some((h_wd, h_we)), Some((c_wd, c_we))) = (heating.as_mut(), cooling.as_mut()) {
+        let mut reconciliations = Vec::<SetpointReconciliation>::new();
+        if let Some(r) = reconcile_setpoint_pair(h_wd, c_wd, "weekday") {
+            reconciliations.push(r);
+        }
+        if let Some(r) = reconcile_setpoint_pair(h_we, c_we, "weekend") {
+            reconciliations.push(r);
+        }
+        if !reconciliations.is_empty() {
+            let v = serde_json::to_value(&reconciliations)
+                .expect("SetpointReconciliation must serialize");
+            out.push(("setpoints_reconciled".to_string(), v));
+        }
     }
 
     if let Some((wd, we)) = heating {
@@ -6490,48 +6473,42 @@ fn parse_hvac_setpoint_params(
     Ok(out)
 }
 
-/// Clip inverted or too-close heating/cooling setpoint pairs to the daily
-/// midpoint with a symmetric offset, matching OCHRE's reconciliation
-/// (see `vendors/OCHRE/ochre/utils/schedule.py:617-625`).
-///
-/// The required gap is the consuming thermostat's own band:
-/// `cooling - heating >= 2 * hysteresis_c` (`ThermalSetpoints::validate_for_deadband`).
-/// A unit that declares no band runs the default hysteresis of 1 °C, so the
-/// default gap is 2.0 °C; a unit that declares a narrower band (the ASHRAE
-/// 140 cases' `deadband_c = 0.0` "20,20 bang-bang", the case definition
-/// itself) satisfies the invariant at gap 0 and the pair passes through
-/// verbatim. Clipping re-centres a violating pair on `avg ± gap/2` so the
-/// post-clip pair always satisfies the thermostat invariant.
+/// Reconcile strictly inverted heating/cooling setpoint pairs to their
+/// midpoint, matching OpenStudio-HPXML's rule (`hvac.rb`): a pair is
+/// inverted when `cooling < heating` for the hour, and only then do both
+/// axes move to `0.5 * (heating + cooling)`. Equal and non-inverted pairs
+/// pass through verbatim, so a valid narrow pair (such as 75 F / 78 F) is
+/// never widened, and the consuming thermostat's own deadband handles any
+/// remaining overlap.
 fn reconcile_setpoint_pair(
     heating: &mut [f64; 24],
     cooling: &mut [f64; 24],
     day_label: &str,
-    required_gap_c: f64,
 ) -> Option<SetpointReconciliation> {
     let original_heating = *heating;
     let original_cooling = *cooling;
 
-    let half_gap = 0.5 * required_gap_c;
-    let mut violated_hours = 0_u32;
+    let mut inverted_hours = 0_u32;
     let mut worst_inversion_c = 0.0_f64;
     for h in 0..24 {
-        let gap = cooling[h] - heating[h];
-        if gap < required_gap_c {
-            violated_hours += 1;
-            worst_inversion_c = worst_inversion_c.max(-gap);
-            let avg = 0.5 * (heating[h] + cooling[h]);
-            heating[h] = avg - half_gap;
-            cooling[h] = avg + half_gap;
+        let pair = ThermalSetpoints {
+            heating_c: heating[h],
+            cooling_c: cooling[h],
+        };
+        if let Some(midpoint) = pair.reconcile_inverted_to_midpoint() {
+            inverted_hours += 1;
+            worst_inversion_c = worst_inversion_c.max(heating[h] - cooling[h]);
+            heating[h] = midpoint.heating_c;
+            cooling[h] = midpoint.cooling_c;
         }
     }
-    if violated_hours > 0 {
+    if inverted_hours > 0 {
         tracing::warn!(
             day = day_label,
-            violated_hours,
+            inverted_hours,
             worst_inversion_c,
-            gap_c = required_gap_c,
-            "heating/cooling setpoints too close or inverted for the unit's own \
-             band; clipped to midpoint with the band's separation"
+            "heating/cooling setpoints inverted (cooling below heating); \
+             reconciled to the OpenStudio-HPXML midpoint"
         );
         Some(SetpointReconciliation {
             day: day_label.to_string(),
@@ -6550,7 +6527,6 @@ fn apply_building_setpoint_profiles(
     params: &mut Map<String, Value>,
     include_heating: bool,
     include_cooling: bool,
-    required_gap_c: f64,
 ) -> std::result::Result<(), HpxmlError> {
     let mut heating = building.heating_weekday_setpoints_c.as_ref().map(|wd| {
         let mut weekday = [0.0; 24];
@@ -6581,12 +6557,28 @@ fn apply_building_setpoint_profiles(
         (weekday, weekend)
     });
 
+    // Each included side validates its declared values before
+    // reconciliation, so an invalid pair cannot midpoint itself into the
+    // plausible band. This is the distribution point every
+    // setpoint-consuming spec takes (the Ideal HVAC included, whose heating
+    // and cooling sources both ride it), so an out-of-band profile fails
+    // the construction naming the side, the HVACControl elements and the
+    // value, whatever spec the next new system type resolves into.
+    if include_heating && let Some((weekday, weekend)) = heating.as_ref() {
+        validate_setpoint_profile("heating", weekday)?;
+        validate_setpoint_profile("heating", weekend)?;
+    }
+    if include_cooling && let Some((weekday, weekend)) = cooling.as_ref() {
+        validate_setpoint_profile("cooling", weekday)?;
+        validate_setpoint_profile("cooling", weekend)?;
+    }
+
     if let (Some((h_wd, h_we)), Some((c_wd, c_we))) = (heating.as_mut(), cooling.as_mut()) {
         let mut reconciliations = Vec::<SetpointReconciliation>::new();
-        if let Some(r) = reconcile_setpoint_pair(h_wd, c_wd, "weekday", required_gap_c) {
+        if let Some(r) = reconcile_setpoint_pair(h_wd, c_wd, "weekday") {
             reconciliations.push(r);
         }
-        if let Some(r) = reconcile_setpoint_pair(h_we, c_we, "weekend", required_gap_c) {
+        if let Some(r) = reconcile_setpoint_pair(h_we, c_we, "weekend") {
             reconciliations.push(r);
         }
         if !reconciliations.is_empty() {
@@ -6596,23 +6588,13 @@ fn apply_building_setpoint_profiles(
         }
     }
 
-    // Each included side validates before the source reaches a spec: this
-    // is the distribution point every setpoint-consuming spec takes (the
-    // Ideal HVAC included, whose heating and cooling sources both ride
-    // it), so an out-of-band profile fails the construction naming the
-    // side, the HVACControl elements and the value, whatever spec the
-    // next new system type resolves into.
     if include_heating && let Some((weekday, weekend)) = heating {
-        validate_setpoint_profile("heating", &weekday)?;
-        validate_setpoint_profile("heating", &weekend)?;
         params.insert(
             "heating_setpoint_source".to_string(),
             daily_profile_source(weekday, weekend),
         );
     }
     if include_cooling && let Some((weekday, weekend)) = cooling {
-        validate_setpoint_profile("cooling", &weekday)?;
-        validate_setpoint_profile("cooling", &weekend)?;
         params.insert(
             "cooling_setpoint_source".to_string(),
             daily_profile_source(weekday, weekend),
@@ -10147,10 +10129,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_hvac_setpoint_params_reconciles_inverted_setpoints() {
+    fn parse_hvac_setpoint_params_reconciles_inverted_setpoints_to_midpoint() {
         // Inverted setpoints: heating=72°F (22.2 °C), cooling=68°F (20.0 °C).
-        // Reconciler must clip to midpoint ± 1 °C so cooling − heating ≥ 2 °C
-        // (matches thermostat validate_for_deadband with default 1 °C hysteresis).
+        // OpenStudio-HPXML moves both axes to the exact midpoint (21.111 °C).
         let xml = r#"
             <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
               <Building>
@@ -10214,52 +10195,124 @@ mod tests {
             other => panic!("expected cooling DailyProfile source, got {other:?}"),
         };
 
-        // Midpoint of 72 °F (22.222 °C) and 68 °F (20.0 °C) is 21.111 °C.
-        // After reconciliation with a 2 °C gap: heating = midpoint − 1, cooling = midpoint + 1.
+        // Midpoint of 72 °F (22.222 °C) and 68 °F (20.0 °C) is 21.111 °C, and
+        // both axes move to it.
         let expected_midpoint_c =
             0.5 * (conv::temperature_f_to_c(72.0) + conv::temperature_f_to_c(68.0));
-        let expected_heating_c = expected_midpoint_c - 1.0;
-        let expected_cooling_c = expected_midpoint_c + 1.0;
 
         for h in 0..24 {
             assert!(
-                (heating_weekday[h] - expected_heating_c).abs() < 1e-9,
+                (heating_weekday[h] - expected_midpoint_c).abs() < 1e-9,
                 "weekday hour {h}: heating={} expected={}",
                 heating_weekday[h],
-                expected_heating_c,
+                expected_midpoint_c,
             );
             assert!(
-                (cooling_weekday[h] - expected_cooling_c).abs() < 1e-9,
+                (cooling_weekday[h] - expected_midpoint_c).abs() < 1e-9,
                 "weekday hour {h}: cooling={} expected={}",
                 cooling_weekday[h],
-                expected_cooling_c,
+                expected_midpoint_c,
             );
             assert!(
-                (heating_weekend[h] - expected_heating_c).abs() < 1e-9,
+                (heating_weekend[h] - expected_midpoint_c).abs() < 1e-9,
                 "weekend hour {h}: heating={} expected={}",
                 heating_weekend[h],
-                expected_heating_c,
+                expected_midpoint_c,
             );
             assert!(
-                (cooling_weekend[h] - expected_cooling_c).abs() < 1e-9,
+                (cooling_weekend[h] - expected_midpoint_c).abs() < 1e-9,
                 "weekend hour {h}: cooling={} expected={}",
                 cooling_weekend[h],
-                expected_cooling_c,
+                expected_midpoint_c,
+            );
+        }
+    }
+
+    /// A valid non-inverted pair narrower than the thermostat's old 2 °C
+    /// hardcoded gap passes through verbatim: only strict inversions move.
+    #[test]
+    fn parse_hvac_setpoint_params_preserves_narrow_non_inverted_setpoints() {
+        // 75 F / 78 F on bldg0352714: gap ~1.67 °C, not inverted.
+        let xml = r#"
+            <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
+              <Building>
+                <BuildingDetails>
+                  <HVACPlant>
+                    <HVACControl>
+                      <extension>
+                        <WeekdaySetpointTempsHeatingSeason>
+                          75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75
+                        </WeekdaySetpointTempsHeatingSeason>
+                        <WeekendSetpointTempsHeatingSeason>
+                          75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75,75
+                        </WeekendSetpointTempsHeatingSeason>
+                        <WeekdaySetpointTempsCoolingSeason>
+                          78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78
+                        </WeekdaySetpointTempsCoolingSeason>
+                        <WeekendSetpointTempsCoolingSeason>
+                          78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78,78
+                        </WeekendSetpointTempsCoolingSeason>
+                      </extension>
+                    </HVACControl>
+                  </HVACPlant>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+        "#;
+        let root = parse_xml_document(xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details node must exist");
+
+        let params = parse_hvac_setpoint_params(details).expect("setpoints parse");
+        let map: Map<String, Value> = params.into_iter().collect();
+        assert!(
+            !map.contains_key("setpoints_reconciled"),
+            "a non-inverted pair must not record a reconciliation"
+        );
+
+        let heating_source: ScheduleSourceConfig = serde_json::from_value(
+            map.get("heating_setpoint_source")
+                .cloned()
+                .expect("heating_setpoint_source must be present"),
+        )
+        .expect("heating_setpoint_source must deserialize");
+        let cooling_source: ScheduleSourceConfig = serde_json::from_value(
+            map.get("cooling_setpoint_source")
+                .cloned()
+                .expect("cooling_setpoint_source must be present"),
+        )
+        .expect("cooling_setpoint_source must deserialize");
+        let (heating_weekday, _) = match heating_source {
+            ScheduleSourceConfig::DailyProfile {
+                weekday, weekend, ..
+            } => (weekday, weekend),
+            other => panic!("expected heating DailyProfile source, got {other:?}"),
+        };
+        let (cooling_weekday, _) = match cooling_source {
+            ScheduleSourceConfig::DailyProfile {
+                weekday, weekend, ..
+            } => (weekday, weekend),
+            other => panic!("expected cooling DailyProfile source, got {other:?}"),
+        };
+
+        let heating_c = conv::temperature_f_to_c(75.0);
+        let cooling_c = conv::temperature_f_to_c(78.0);
+        for h in 0..24 {
+            assert!(
+                (heating_weekday[h] - heating_c).abs() < 1e-9,
+                "weekday hour {h}: the 75 F heating setpoint must pass through verbatim",
             );
             assert!(
-                cooling_weekday[h] - heating_weekday[h] >= 2.0 - 1e-9,
-                "weekday hour {h}: gap < 2 °C",
-            );
-            assert!(
-                cooling_weekend[h] - heating_weekend[h] >= 2.0 - 1e-9,
-                "weekend hour {h}: gap < 2 °C",
+                (cooling_weekday[h] - cooling_c).abs() < 1e-9,
+                "weekday hour {h}: the 78 F cooling setpoint must pass through verbatim",
             );
         }
     }
 
     #[test]
-    fn apply_building_setpoint_profiles_reconciles_inverted_setpoints() {
-        // Swapped: heating=22 °C, cooling=20 °C -- must reconcile to midpoint ± 1 °C.
+    fn apply_building_setpoint_profiles_reconciles_inverted_setpoints_to_midpoint() {
+        // Swapped: heating=22 °C, cooling=20 °C -- both move to the midpoint 21 °C.
         let heating_weekday = [22.0f64; 24];
         let heating_weekend = [22.0f64; 24];
         let cooling_weekday = [20.0f64; 24];
@@ -10272,7 +10325,7 @@ mod tests {
         );
 
         let mut params = Map::new();
-        apply_building_setpoint_profiles(&building, &mut params, true, true, 2.0)
+        apply_building_setpoint_profiles(&building, &mut params, true, true)
             .expect("the in-band profiles distribute");
 
         let heating_source: ScheduleSourceConfig = serde_json::from_value(
@@ -10303,19 +10356,11 @@ mod tests {
             } = cooling_source
             {
                 for h in 0..24 {
-                    assert!(
-                        c_wd[h] - h_wd[h] >= 2.0 - 1e-9,
-                        "weekday hour {h}: cooling − heating < 2 °C",
-                    );
-                    assert!(
-                        c_we[h] - h_we[h] >= 2.0 - 1e-9,
-                        "weekend hour {h}: cooling − heating < 2 °C",
-                    );
-                    // Midpoint preserved.
-                    assert!((0.5 * (h_wd[h] + c_wd[h]) - 21.0).abs() < 1e-9);
-                    assert!((0.5 * (h_we[h] + c_we[h]) - 21.0).abs() < 1e-9);
-                    assert!(h_wd[h] <= c_wd[h] - 1.0);
-                    assert!(h_we[h] <= c_we[h] - 1.0);
+                    // Both axes moved to the exact midpoint 21 °C.
+                    assert!((h_wd[h] - 21.0).abs() < 1e-9);
+                    assert!((c_wd[h] - 21.0).abs() < 1e-9);
+                    assert!((h_we[h] - 21.0).abs() < 1e-9);
+                    assert!((c_we[h] - 21.0).abs() < 1e-9);
                 }
             } else {
                 panic!("expected cooling DailyProfile source");
@@ -10339,7 +10384,7 @@ mod tests {
         );
 
         let mut params = Map::new();
-        apply_building_setpoint_profiles(&building, &mut params, true, true, 2.0)
+        apply_building_setpoint_profiles(&building, &mut params, true, true)
             .expect("the in-band profiles distribute");
 
         let heating_source: ScheduleSourceConfig = serde_json::from_value(
@@ -10637,7 +10682,7 @@ mod tests {
             building_with_setpoint_profiles([20.0; 24], [19.0; 24], [26.0; 24], [25.0; 24]);
         let mut params = Map::new();
         params.insert("heating_capacity_w".to_string(), json!(9_000.0));
-        apply_building_setpoint_profiles(&building, &mut params, true, true, 2.0)
+        apply_building_setpoint_profiles(&building, &mut params, true, true)
             .expect("the in-band profiles distribute");
         let ec = try_build_ideal_hvac_config("Ideal HVAC", &params)
             .expect("Ideal HVAC typed config should be built");
@@ -11383,23 +11428,23 @@ mod tests {
     // Setpoint reconciliation machine-readable signal
     // -----------------------------------------------------------------------
 
-    /// When heating/cooling setpoints are too close (gap < 2 °C), the
-    /// reconciler widens them to satisfy the thermostat deadband invariant and
-    /// emits a machine-readable `SetpointReconciliation` record under the
-    /// `"setpoints_reconciled"` key in the params map so downstream consumers
-    /// can detect and report the mutation.
+    /// A strictly inverted pair (`cooling < heating`) moves both axes to the
+    /// OpenStudio-HPXML midpoint and emits a machine-readable
+    /// `SetpointReconciliation` record under the `"setpoints_reconciled"` key
+    /// in the params map so downstream consumers can detect and report the
+    /// mutation.
     #[test]
-    fn reconcile_setpoint_pair_narrow_gap_emits_reconciliation_record() {
-        // Heating 21 °C, cooling 22 °C — gap is 1 °C, below the 2 °C minimum.
+    fn reconcile_setpoint_pair_inverted_emits_reconciliation_record() {
+        // Inverted: heating 22 °C, cooling 21 °C.
         let building = building_with_setpoint_profiles(
-            [21.0f64; 24],
-            [21.0f64; 24],
             [22.0f64; 24],
             [22.0f64; 24],
+            [21.0f64; 24],
+            [21.0f64; 24],
         );
 
         let mut params = Map::new();
-        apply_building_setpoint_profiles(&building, &mut params, true, true, 2.0)
+        apply_building_setpoint_profiles(&building, &mut params, true, true)
             .expect("the in-band profiles distribute");
 
         let reconciliations = params
@@ -11412,8 +11457,8 @@ mod tests {
 
         assert!(!arr.is_empty(), "reconciliations array must be non-empty");
 
-        // Both weekday and weekend had the same 1 °C gap, so both should be
-        // reconciled.
+        // Both weekday and weekend are inverted by the same 1 °C, so both
+        // carry a reconciliation record.
         assert_eq!(
             arr.len(),
             2,
@@ -11448,52 +11493,60 @@ mod tests {
             .collect();
 
         // Original values preserved in record.
-        assert!(original_h.iter().all(|&v| (v - 21.0).abs() < 1e-9));
-        assert!(original_c.iter().all(|&v| (v - 22.0).abs() < 1e-9));
+        assert!(original_h.iter().all(|&v| (v - 22.0).abs() < 1e-9));
+        assert!(original_c.iter().all(|&v| (v - 21.0).abs() < 1e-9));
 
-        // Adjusted values widened to midpoint ± 1 °C.
-        let expected_midpoint = 0.5 * (21.0 + 22.0); // 21.5 °C
-        let expected_heating = expected_midpoint - 1.0; // 20.5 °C
-        let expected_cooling = expected_midpoint + 1.0; // 22.5 °C
+        // Both axes move to the exact midpoint 21.5 °C.
+        let expected_midpoint = 0.5 * (22.0 + 21.0);
         assert!(
             adjusted_h
                 .iter()
-                .all(|&v| (v - expected_heating).abs() < 1e-9)
+                .all(|&v| (v - expected_midpoint).abs() < 1e-9)
         );
         assert!(
             adjusted_c
                 .iter()
-                .all(|&v| (v - expected_cooling).abs() < 1e-9)
+                .all(|&v| (v - expected_midpoint).abs() < 1e-9)
         );
-
-        // Post-reconciliation gap is ≥ 2 °C for every hour.
-        for h in 0..24 {
-            assert!(adjusted_c[h] - adjusted_h[h] >= 2.0 - 1e-9);
-        }
     }
 
+    /// A narrow but non-inverted pair passes through verbatim: only strict
+    /// inversions are reconciled, so a valid 1 °C gap is never widened to 2 °C.
     #[test]
-    fn reconcile_setpoint_pair_wide_gap_produces_no_reconciliation_key() {
-        // Heating 18 °C, cooling 26 °C — gap is 8 °C, well above 2 °C minimum.
+    fn reconcile_setpoint_pair_narrow_non_inverted_produces_no_reconciliation_key() {
+        // Heating 21 °C, cooling 22 °C: a 1 °C gap, below the old 2 °C floor.
         let building = building_with_setpoint_profiles(
-            [18.0f64; 24],
-            [18.0f64; 24],
-            [26.0f64; 24],
-            [26.0f64; 24],
+            [21.0f64; 24],
+            [21.0f64; 24],
+            [22.0f64; 24],
+            [22.0f64; 24],
         );
 
         let mut params = Map::new();
-        apply_building_setpoint_profiles(&building, &mut params, true, true, 2.0)
+        apply_building_setpoint_profiles(&building, &mut params, true, true)
             .expect("the in-band profiles distribute");
 
         assert!(
             !params.contains_key("setpoints_reconciled"),
-            "setpoints_reconciled key must NOT be present when no reconciliation occurred"
+            "a non-inverted pair must not be reconciled"
         );
+        let heating_source: ScheduleSourceConfig = serde_json::from_value(
+            params
+                .get("heating_setpoint_source")
+                .cloned()
+                .expect("heating_setpoint_source must be present"),
+        )
+        .expect("heating_setpoint_source must deserialize");
+        match heating_source {
+            ScheduleSourceConfig::DailyProfile { weekday, .. } => {
+                assert_eq!(weekday[0], 21.0, "the heating setpoint must be unchanged");
+            }
+            other => panic!("expected heating DailyProfile source, got {other:?}"),
+        }
     }
 
     #[test]
-    fn parse_hvac_setpoint_params_narrow_gap_emits_reconciliation_record() {
+    fn parse_hvac_setpoint_params_inverted_pair_emits_reconciliation_record() {
         let xml = r#"
             <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
               <Building>
@@ -11502,16 +11555,16 @@ mod tests {
                     <HVACControl>
                       <extension>
                         <WeekdaySetpointTempsHeatingSeason>
-                          70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70
+                          72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72
                         </WeekdaySetpointTempsHeatingSeason>
                         <WeekendSetpointTempsHeatingSeason>
-                          70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70
+                          72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72
                         </WeekendSetpointTempsHeatingSeason>
                         <WeekdaySetpointTempsCoolingSeason>
-                          72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72
+                          70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70
                         </WeekdaySetpointTempsCoolingSeason>
                         <WeekendSetpointTempsCoolingSeason>
-                          72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72
+                          70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70,70
                         </WeekendSetpointTempsCoolingSeason>
                       </extension>
                     </HVACControl>
@@ -11538,8 +11591,8 @@ mod tests {
             if k == "setpoints_reconciled" {
                 let arr = v.as_array().expect("setpoints_reconciled must be an array");
                 assert!(!arr.is_empty(), "reconciliations array must be non-empty");
-                // 70 °F → 21.11 °C, 72 °F → 22.22 °C, gap ≈ 1.11 °C < 2 °C
-                // so both weekday and weekend should be reconciled.
+                // 72 °F → 22.22 °C heating, 70 °F → 21.11 °C cooling: inverted,
+                // so both weekday and weekend are reconciled to the midpoint.
                 assert_eq!(arr.len(), 2);
                 // Verify record fields exist.
                 for rec in arr {

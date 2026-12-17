@@ -20,7 +20,7 @@ use hares_input::{defaults::DefaultsStore, hpxml::ZoneType};
 use hares_types::{EndUse, telemetry_keys as tk};
 use metrics::{
     INDOOR_TEMPERATURE_COLUMN, ReconciledInstance, compare_metrics, integrate_kw_series,
-    required_metrics,
+    require_finite_series, required_metrics,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
@@ -424,6 +424,14 @@ fn run_fixture_columns(
     fixture: &ParityFixture,
     extra: Option<serde_json::Value>,
 ) -> Result<BTreeMap<String, Vec<Option<f64>>>, String> {
+    run_fixture_columns_with_verbosity(fixture, extra, None)
+}
+
+fn run_fixture_columns_with_verbosity(
+    fixture: &ParityFixture,
+    extra: Option<serde_json::Value>,
+    verbosity: Option<u8>,
+) -> Result<BTreeMap<String, Vec<Option<f64>>>, String> {
     let config_contents = fs::read_to_string(&fixture.config_toml).map_err(|err| {
         format!(
             "failed to read fixture config '{}': {err}",
@@ -431,7 +439,12 @@ fn run_fixture_columns(
         )
     })?;
     let config = parse_fixture_config(&config_contents)?;
-    let sim_config = parse_simulation_config(&config_contents, &config)?;
+    let mut sim_config = parse_simulation_config(&config_contents, &config)?;
+    if let Some(verbosity) = verbosity {
+        for report in &mut sim_config.reports {
+            report.selection = Selection::Verbosity(verbosity);
+        }
+    }
     let output_dir =
         tempfile::tempdir().map_err(|err| format!("failed to create output directory: {err}"))?;
     let frame_path = output_dir.path().join(format!("{}.parquet", fixture.id));
@@ -446,6 +459,55 @@ fn run_fixture_columns(
         .iter()
         .find_map(|report| report.path().cloned());
     read_parquet_option_columns(timeseries_path.as_deref().unwrap_or(frame_path.as_path()))
+}
+
+/// The inverted 72 F / 68 F fixture starts at its reconciled midpoint, not
+/// above the raw cooling pair's turn-on threshold. Its first step delivers
+/// no cooling, and no later step delivers heating and cooling together.
+#[test]
+fn inverted_setpoint_fixture_avoids_spurious_and_simultaneous_cooling() {
+    let fixture = discover_fixtures()
+        .expect("failed to discover parity fixtures")
+        .into_iter()
+        .find_map(|fixture| match fixture {
+            DiscoveredFixture::Complete(complete) if complete.id == "resstock_bldg0112631_24h" => {
+                Some(complete)
+            }
+            _ => None,
+        })
+        .expect("the resstock_bldg0112631_24h parity fixture is committed");
+    let columns = run_fixture_columns_with_verbosity(&fixture, None, Some(4))
+        .expect("the inverted-setpoint fixture runs with delivered-HVAC telemetry");
+    let expected_rows = columns.values().next().map_or(0, Vec::len);
+    let heating = require_finite_series(
+        &columns,
+        "HVAC Heating Delivered (W)",
+        expected_rows,
+        &fixture.id,
+        "delivered_hvac",
+        "actual",
+    )
+    .expect("delivered heating is complete and finite");
+    let cooling = require_finite_series(
+        &columns,
+        "HVAC Cooling Delivered (W)",
+        expected_rows,
+        &fixture.id,
+        "delivered_hvac",
+        "actual",
+    )
+    .expect("delivered cooling is complete and finite");
+    assert_eq!(
+        cooling[0], 0.0,
+        "the midpoint start must not call for cooling on step 0"
+    );
+    for (step, (heating_w, cooling_w)) in heating.iter().zip(&cooling).enumerate() {
+        assert!(
+            !(*heating_w > 0.0 && *cooling_w > 0.0),
+            "step {step}: heating and cooling must not be delivered together: \
+             heating={heating_w} W, cooling={cooling_w} W"
+        );
+    }
 }
 
 /// The fixture's declared MELs `UsageMultiplier` (its `PlugLoad1`

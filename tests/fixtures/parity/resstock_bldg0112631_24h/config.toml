@@ -24,7 +24,7 @@ destination = "memory"
 # within half the deadband, master_seed 0), to which the reference
 # generator pins OCHRE's otherwise unseeded starting draw.
 [ochre]
-initial_temp_setpoint_c = 21.971915604829032
+initial_temp_setpoint_c = 20.860804493717858
 
 [property_parity]
 equipment_count = 13
