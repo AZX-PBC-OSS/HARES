@@ -1238,6 +1238,61 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-16: inter-zone exterior-face longwave radiation and enclosed-zone
+  ScriptF wiring. A non-same-zone inter-zone boundary's exterior face (a
+  foundation ceiling, an attic floor, a garage ceiling, or a garage wall
+  facing another enclosed zone) now radiates to the adjacent zone's star
+  node with `G_rad = linearised_h_rad(e, T_REF_K) * A` instead of carrying
+  the convection-only exterior film with zero longwave. The outer surface
+  node and the star node are capacitance-free floating nodes reduced out by
+  `reduce_floating_nodes()`, so the change adds no RC state variable; the
+  exterior-face emissivity follows the resolved face (`0.90` opaque, `0.84`
+  fenestration, and `0.05` for a radiant-barrier attic face). The
+  enclosed-zone predicate now also includes `Garage`, which completes the
+  experimental `ScriptF` wiring: in ScriptF the garage's material nodes are
+  wired and its radiant and solar gain distributes area-weighted to its
+  surfaces. Production StarMesh keeps its conditioned-only surface wiring,
+  so an unconditioned zone's internal gain still lands on the zone air
+  input there, exactly as for the attic and the foundation.
+
+  Nine of the eleven default manifests re-capture against the v34 tree:
+  `consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, and `weather_wrap_900s`; the DST
+  `full_year_900s_dst` re-captures under `-F dst`. `fleet_same_offset_300s`
+  (no enclosed unconditioned zone) and `resstock_2025_fleet` stay bitwise
+  identical. Measured base-to-head envelope-load movements:
+  `consumer_shape_900s` heating `1442.20` to `2226.78 kWh`, cooling
+  `4451.14` to `3336.12 kWh`, and `opaque_conduction_kwh` `-3568.60` to
+  `-4969.63 kWh`; `full_year_hourly` heating `7955.35` to `8010.31 kWh`,
+  cooling `566.28` to `587.60 kWh`, and `opaque_conduction_kwh` `-3113.38`
+  to `-3128.86 kWh`; `full_year_900s_dst` heating `9984.69` to
+  `10029.81 kWh`, cooling `384.70` to `409.40 kWh`, and
+  `opaque_conduction_kwh` `-3525.55` to `-3536.20 kWh`;
+  `economizer_shoulder_season` heating `219.53` to `220.76 kWh` and
+  `opaque_conduction_kwh` `-80.14` to `-80.57 kWh`;
+  `month_boundary_billing_3600s` heating `648.93` to `653.99 kWh` and
+  `opaque_conduction_kwh` `-235.12` to `-237.36 kWh`; `weather_wrap_900s`
+  heating `282.72` to `283.39 kWh` and `opaque_conduction_kwh` `-101.15`
+  to `-102.16 kWh`; `leap_year_february_900s` heating `191.97` to
+  `192.84 kWh` and `opaque_conduction_kwh` `-71.66` to `-72.04 kWh`;
+  `der_pv_battery_ev_900s` heating `7.94` to `7.82 kWh`, cooling `18.59`
+  to `19.64 kWh`, and `opaque_conduction_kwh` `-23.82` to `-23.34 kWh`;
+  `der_pv_battery_900s` cooling `2.39` to `2.46 kWh` and
+  `opaque_conduction_kwh` `-41.66` to `-41.67 kWh`; and
+  `fleet_mixed_offset` home 2 heating `46.28` to `82.44 kWh`
+  (`opaque_conduction_kwh` `-15.66` to `-43.82 kWh`). The
+  `cz4a_ashp_hpwh` pinned diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) re-captures
+  with the coupling: the unconditioned zone-2 temperature moves from
+  `-3.7437` to `-4.0957 C` and `opaque_solar_lwr_w` deepens (`-10143.5` to
+  `-10145.5 W` on the first step). `CHECKPOINT_VERSION` moves from `33` to
+  `34` (the production StarMesh change adds no state variable, while the
+  experimental `ScriptF` `last_u` and nested LWR snapshot shapes move), so a
+  v33 checkpoint is refused. The physics is recorded in `docs/PHYSICS_DECISIONS.md` and
+  `docs/alignment/DIVERGENCES.md` D-051.
+
 - 2026-12-16: PV roof attachment follows the envelope's own orientation.
   A PV array now attaches to the roof with the largest remaining area among
   the roofs tied on the smallest summed orientation difference (previously

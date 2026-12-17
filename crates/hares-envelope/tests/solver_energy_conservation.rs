@@ -802,6 +802,7 @@ fn massless_window_direct_external_path_closes_energy_accounts() {
         r_film_exterior_m2_k_w: 0.03,
         framing_factor: None,
         interior_emissivity: 0.9,
+        exterior_emissivity: 0.9,
         foundation_depth_m: 0.0,
         reported_r_total_m2_k_w: None,
         #[cfg(feature = "observe")]

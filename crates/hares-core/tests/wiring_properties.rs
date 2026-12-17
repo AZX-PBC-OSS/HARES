@@ -2,7 +2,7 @@
 //! solver, checked over real shipped fixtures. These catch mis-wired
 //! topology in milliseconds — duplicate surface registration, out-of-range
 //! indices, and coupling parameters that are not a valid eliminated-skin
-//! coupling — without running a simulation.
+//! coupling. The multi-zone cases also step and checkpoint real dwellings.
 //!
 //! The self-consistency check encodes the `SkinCoupling` construction
 //! (`hares_envelope::skin_rad_coupling`): from any valid coupling pair,
@@ -34,6 +34,57 @@ fn write_inputs() -> (TempDir, PathBuf, PathBuf) {
 /// there instead of erroring.
 fn repo_defaults_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults")
+}
+
+/// The dwelling config the wiring tests share: one simulated hour at one
+/// minute resolution over the given HPXML, schedule, and weather, with the
+/// repo's defaults directory.
+fn wiring_dwelling_config(
+    hpxml: PathBuf,
+    schedule_path: PathBuf,
+    weather_path: PathBuf,
+) -> DwellingConfig {
+    DwellingConfig {
+        hpxml: InputSource::Path(hpxml),
+        schedule: Some(InputSource::Path(schedule_path)),
+        weather: WeatherInput::Path(weather_path),
+        defaults: DefaultsSource::directory(repo_defaults_path()),
+        settings: DwellingSettings::new(
+            SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+                daylight_saving: hares_input::DaylightSavingMode::default(),
+                grid: Default::default(),
+                max_memory_rows: None,
+                scenario_seed: None,
+                schedule_diversity: Default::default(),
+                start_time: FixedOffset::east_opt(0)
+                    .expect("UTC offset")
+                    .with_ymd_and_hms(2026, 3, 21, 12, 0, 0)
+                    .unwrap(),
+                duration: Duration::hours(1),
+                time_res: Duration::minutes(1),
+                reports: Vec::new(),
+                diagnostics: false,
+                metrics: false,
+                output_chunk_size: 128,
+                setpoint_deadband_c: None,
+                master_seed: 0,
+                civil_timezone: None,
+                site_location: hares_input::SiteLocationOverride::default(),
+                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+                health_policy: hares_input::HealthPolicy::default(),
+                first_hour_interpolation: Default::default(),
+                weather_year: hares_input::WeatherYear::default(),
+                warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
+            },
+            None,
+            1,
+            None,
+        ),
+    }
 }
 
 fn build_schedule_csv() -> String {
@@ -117,47 +168,11 @@ fn build_epw_8760() -> String {
 fn assert_wiring_invariants(label: &str, config_path: &str) {
     let (_inputs, schedule_path, weather_path) = write_inputs();
 
-    let config = DwellingConfig {
-        hpxml: InputSource::Path(PathBuf::from(config_path)),
-        schedule: Some(InputSource::Path(schedule_path.clone())),
-        weather: WeatherInput::Path(weather_path.clone()),
-        defaults: DefaultsSource::directory(repo_defaults_path()),
-        settings: DwellingSettings::new(
-            SimulationConfig {
-                metrics_min_hvac_runtime_fraction:
-                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-                daylight_saving: hares_input::DaylightSavingMode::default(),
-                grid: Default::default(),
-                max_memory_rows: None,
-                scenario_seed: None,
-                schedule_diversity: Default::default(),
-                start_time: FixedOffset::east_opt(0)
-                    .expect("UTC offset")
-                    .with_ymd_and_hms(2026, 3, 21, 12, 0, 0)
-                    .unwrap(),
-                duration: Duration::hours(1),
-                time_res: Duration::minutes(1),
-                reports: Vec::new(),
-                diagnostics: false,
-                metrics: false,
-                output_chunk_size: 128,
-                setpoint_deadband_c: None,
-                master_seed: 0,
-                civil_timezone: None,
-                site_location: hares_input::SiteLocationOverride::default(),
-                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-                health_policy: hares_input::HealthPolicy::default(),
-                first_hour_interpolation: Default::default(),
-                weather_year: hares_input::WeatherYear::default(),
-                warmup: hares_input::Warmup::Disabled,
-                strict_envelope_lut: false,
-            },
-            None,
-            1,
-            None,
-        ),
-    };
+    let config = wiring_dwelling_config(
+        PathBuf::from(config_path),
+        schedule_path.clone(),
+        weather_path.clone(),
+    );
 
     let engine = SimulationEngine::new();
     let result = engine.run(config).expect("engine run should succeed");
@@ -166,47 +181,11 @@ fn assert_wiring_invariants(label: &str, config_path: &str) {
     // The engine consumed the dwelling; rebuild a dwelling directly to
     // inspect the assembled solver (the structural properties are
     // construction-invariant).
-    let config2 = DwellingConfig {
-        hpxml: InputSource::Path(PathBuf::from(config_path)),
-        schedule: Some(InputSource::Path(schedule_path.clone())),
-        weather: WeatherInput::Path(weather_path.clone()),
-        defaults: DefaultsSource::directory(repo_defaults_path()),
-        settings: DwellingSettings::new(
-            SimulationConfig {
-                metrics_min_hvac_runtime_fraction:
-                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-                daylight_saving: hares_input::DaylightSavingMode::default(),
-                grid: Default::default(),
-                max_memory_rows: None,
-                scenario_seed: None,
-                schedule_diversity: Default::default(),
-                start_time: FixedOffset::east_opt(0)
-                    .expect("UTC offset")
-                    .with_ymd_and_hms(2026, 3, 21, 12, 0, 0)
-                    .unwrap(),
-                duration: Duration::hours(1),
-                time_res: Duration::minutes(1),
-                reports: Vec::new(),
-                diagnostics: false,
-                metrics: false,
-                output_chunk_size: 128,
-                setpoint_deadband_c: None,
-                master_seed: 0,
-                civil_timezone: None,
-                site_location: hares_input::SiteLocationOverride::default(),
-                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-                health_policy: hares_input::HealthPolicy::default(),
-                first_hour_interpolation: Default::default(),
-                weather_year: hares_input::WeatherYear::default(),
-                warmup: hares_input::Warmup::Disabled,
-                strict_envelope_lut: false,
-            },
-            None,
-            1,
-            None,
-        ),
-    };
+    let config2 = wiring_dwelling_config(
+        PathBuf::from(config_path),
+        schedule_path.clone(),
+        weather_path.clone(),
+    );
     let dwelling = hares_core::Dwelling::from_config(config2).expect("dwelling builds");
     let solver = dwelling.thermal_solver();
     let (n_states, n_inputs, _) = solver.model_dims();
@@ -313,47 +292,7 @@ fn indoor_zone_has_exactly_one_beam_receiving_floor_on_ochre_base() {
 
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/hpxml/ochre_samples/base.xml");
-    let config = DwellingConfig {
-        hpxml: InputSource::Path(base),
-        schedule: Some(InputSource::Path(schedule_path.clone())),
-        weather: WeatherInput::Path(weather_path.clone()),
-        defaults: DefaultsSource::directory(repo_defaults_path()),
-        settings: DwellingSettings::new(
-            SimulationConfig {
-                metrics_min_hvac_runtime_fraction:
-                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-                daylight_saving: hares_input::DaylightSavingMode::default(),
-                grid: Default::default(),
-                max_memory_rows: None,
-                scenario_seed: None,
-                schedule_diversity: Default::default(),
-                start_time: FixedOffset::east_opt(0)
-                    .expect("UTC offset")
-                    .with_ymd_and_hms(2026, 3, 21, 12, 0, 0)
-                    .unwrap(),
-                duration: Duration::hours(1),
-                time_res: Duration::minutes(1),
-                reports: Vec::new(),
-                diagnostics: false,
-                metrics: false,
-                output_chunk_size: 128,
-                setpoint_deadband_c: None,
-                master_seed: 0,
-                civil_timezone: None,
-                site_location: hares_input::SiteLocationOverride::default(),
-                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-                health_policy: hares_input::HealthPolicy::default(),
-                first_hour_interpolation: Default::default(),
-                weather_year: hares_input::WeatherYear::default(),
-                warmup: hares_input::Warmup::Disabled,
-                strict_envelope_lut: false,
-            },
-            None,
-            1,
-            None,
-        ),
-    };
+    let config = wiring_dwelling_config(base, schedule_path.clone(), weather_path.clone());
 
     let dwelling = hares_core::Dwelling::from_config(config).expect("dwelling builds");
     let solver = dwelling.thermal_solver();
@@ -456,47 +395,7 @@ fn attic_floor_never_takes_the_exterior_sky_exposed_path() {
 
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/hpxml/ochre_samples/base.xml");
-    let config = DwellingConfig {
-        hpxml: InputSource::Path(base),
-        schedule: Some(InputSource::Path(schedule_path.clone())),
-        weather: WeatherInput::Path(weather_path.clone()),
-        defaults: DefaultsSource::directory(repo_defaults_path()),
-        settings: DwellingSettings::new(
-            SimulationConfig {
-                metrics_min_hvac_runtime_fraction:
-                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-                daylight_saving: hares_input::DaylightSavingMode::default(),
-                grid: Default::default(),
-                max_memory_rows: None,
-                scenario_seed: None,
-                schedule_diversity: Default::default(),
-                start_time: FixedOffset::east_opt(0)
-                    .expect("UTC offset")
-                    .with_ymd_and_hms(2026, 3, 21, 12, 0, 0)
-                    .unwrap(),
-                duration: Duration::hours(1),
-                time_res: Duration::minutes(1),
-                reports: Vec::new(),
-                diagnostics: false,
-                metrics: false,
-                output_chunk_size: 128,
-                setpoint_deadband_c: None,
-                master_seed: 0,
-                civil_timezone: None,
-                site_location: hares_input::SiteLocationOverride::default(),
-                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-                health_policy: hares_input::HealthPolicy::default(),
-                first_hour_interpolation: Default::default(),
-                weather_year: hares_input::WeatherYear::default(),
-                warmup: hares_input::Warmup::Disabled,
-                strict_envelope_lut: false,
-            },
-            None,
-            1,
-            None,
-        ),
-    };
+    let config = wiring_dwelling_config(base, schedule_path.clone(), weather_path.clone());
 
     let dwelling = hares_core::Dwelling::from_config(config).expect("dwelling builds");
     let cfg = dwelling.thermal_solver().config();
@@ -546,4 +445,314 @@ fn wiring_properties_hold_on_resstock_building() {
     let schedule = home.parent().expect("bldg dir").join("in.schedules.csv");
     let _ = &schedule; // schedule discovery via DwellingConfig fields below
     assert_wiring_invariants("resstock-bldg0000002", home.to_str().expect("utf8 path"));
+}
+
+/// The multi-zone garage fixture built for the experimental interior-LWR
+/// study: the same config the OCHRE sample wiring tests use, over the
+/// garage fixture (conditioned living space, unvented attic, garage).
+#[cfg(feature = "experimental-scriptf")]
+fn garage_dwelling_config(schedule_path: PathBuf, weather_path: PathBuf) -> DwellingConfig {
+    let hpxml = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/hpxml/ochre_samples/base-enclosure-garage.xml");
+    wiring_dwelling_config(hpxml, schedule_path, weather_path)
+}
+
+/// End-to-end on the multi-zone garage fixture: ScriptF builds an interior
+/// radiosity for the unconditioned enclosed zones (attic and garage) with
+/// two-sided exchange across every non-same-zone inter-zone boundary, while
+/// the StarMesh control keeps its baked-in A-matrix radiation and the same
+/// sky-exposed exterior surfaces. Steps both dwellings and proves the
+/// ScriptF run injects nonzero interior LWR with finite state evolution
+/// while the StarMesh control injects none.
+#[cfg(feature = "experimental-scriptf")]
+#[test]
+fn scriptf_wires_two_sided_inter_zone_lwr_on_a_multi_zone_dwelling() {
+    use hares_envelope::InteriorLwrMethod;
+    use std::collections::{HashMap, HashSet};
+
+    let (_inputs, schedule_path, weather_path) = write_inputs();
+    let mut scriptf = hares_core::Dwelling::from_config_with_interior_lwr_method(
+        garage_dwelling_config(schedule_path.clone(), weather_path.clone()),
+        InteriorLwrMethod::ScriptF,
+    )
+    .expect("the multi-zone dwelling builds in ScriptF mode");
+    let mut star_mesh = hares_core::Dwelling::from_config_with_interior_lwr_method(
+        garage_dwelling_config(schedule_path, weather_path),
+        InteriorLwrMethod::StarMesh,
+    )
+    .expect("the multi-zone dwelling builds in StarMesh mode");
+
+    let script_cfg = scriptf.thermal_solver().config().clone();
+    let star_cfg = star_mesh.thermal_solver().config().clone();
+    assert_eq!(script_cfg.interior_lwr_method, InteriorLwrMethod::ScriptF);
+    assert_eq!(star_cfg.interior_lwr_method, InteriorLwrMethod::StarMesh);
+
+    // ScriptF builds a radiosity for the unconditioned enclosed zones
+    // (attic and garage) beside the conditioned zone; StarMesh bakes its
+    // radiation into the A-matrix, so it carries none.
+    let script_lwr_zones: HashSet<hares_types::ZoneId> = script_cfg
+        .interior_lwr_zones
+        .iter()
+        .map(|zone| zone.zone_id)
+        .collect();
+    assert!(
+        script_lwr_zones.len() >= 3,
+        "ScriptF must build radiosities for the conditioned zone, attic, and \
+         garage, got {script_lwr_zones:?}"
+    );
+    assert!(
+        star_cfg.interior_lwr_zones.is_empty(),
+        "StarMesh bakes radiation into the A-matrix and builds no per-step zones"
+    );
+
+    // The inter-zone exterior faces are registered for the adjacent zone, so
+    // ScriptF's per-zone surface list is strictly larger than the StarMesh
+    // control's.
+    let script_solar_surfaces: usize = script_cfg
+        .interior_solar_zones
+        .iter()
+        .map(|zone| zone.surfaces.len())
+        .sum();
+    let star_solar_surfaces: usize = star_cfg
+        .interior_solar_zones
+        .iter()
+        .map(|zone| zone.surfaces.len())
+        .sum();
+    assert!(
+        script_solar_surfaces > star_solar_surfaces,
+        "ScriptF registers the inter-zone exterior faces in the adjacent \
+         zones: {script_solar_surfaces} surfaces against StarMesh's \
+         {star_solar_surfaces}"
+    );
+
+    // Match opposite faces across every pair of enclosures, including the
+    // garage-to-attic boundary, and retain both faces' positions in the
+    // per-surface LWR diagnostics. This checks radiation on each boundary
+    // itself rather than activity elsewhere in either zone.
+    let mut diag_offsets = Vec::with_capacity(script_cfg.interior_lwr_zones.len());
+    let mut diag_offset = 0usize;
+    for zone in &script_cfg.interior_lwr_zones {
+        diag_offsets.push(diag_offset);
+        diag_offset += zone.surfaces.len();
+    }
+    let mut inter_zone_face_diagnostics = Vec::new();
+    for (zone_idx, zone) in script_cfg.interior_lwr_zones.iter().enumerate() {
+        for (other_zone_idx, other_zone) in script_cfg
+            .interior_lwr_zones
+            .iter()
+            .enumerate()
+            .skip(zone_idx + 1)
+        {
+            for (face_idx, face) in zone.surfaces.iter().enumerate() {
+                let opposite_tilt = 180.0 - face.tilt_deg;
+                let opposite_azimuth = (face.azimuth_deg + 180.0).rem_euclid(360.0);
+                if let Some((other_face_idx, _)) =
+                    other_zone
+                        .surfaces
+                        .iter()
+                        .enumerate()
+                        .find(|(_, candidate)| {
+                            (candidate.area_m2 - face.area_m2).abs() < 1e-9
+                                && (candidate.tilt_deg - opposite_tilt).abs() < 1e-9
+                                && (candidate.azimuth_deg - opposite_azimuth).abs() < 1e-9
+                        })
+                {
+                    inter_zone_face_diagnostics.push((
+                        diag_offsets[zone_idx] + face_idx,
+                        diag_offsets[other_zone_idx] + other_face_idx,
+                    ));
+                }
+            }
+        }
+    }
+    inter_zone_face_diagnostics.sort_unstable();
+    inter_zone_face_diagnostics.dedup();
+    assert!(
+        inter_zone_face_diagnostics.len() >= 3,
+        "the conditioned, attic, and garage inter-zone faces must form opposite \
+         pairs, got diagnostic pairs {inter_zone_face_diagnostics:?}"
+    );
+
+    // No inter-zone leak into the sky-exposed exterior surfaces: the two
+    // modes carry the same outdoor-facing surface set.
+    let script_ext: HashSet<u32> = script_cfg
+        .exterior_surfaces
+        .iter()
+        .map(|surface| surface.surface_id)
+        .collect();
+    let star_ext: HashSet<u32> = star_cfg
+        .exterior_surfaces
+        .iter()
+        .map(|surface| surface.surface_id)
+        .collect();
+    assert_eq!(
+        script_ext, star_ext,
+        "inter-zone faces must never enter the sky-exposed exterior list"
+    );
+
+    // The conditioned-only guards hold: the unconditioned boundaries stay
+    // out of the conditioned diagnostics, the per-step TARP injections and
+    // the buoyancy projection.
+    assert_eq!(
+        script_cfg.boundary_diagnostics.len(),
+        star_cfg.boundary_diagnostics.len(),
+        "unconditioned boundaries must not enter the conditioned diagnostics"
+    );
+    assert_eq!(
+        script_cfg.interior_convection_injections.len(),
+        star_cfg.interior_convection_injections.len(),
+        "unconditioned boundaries must not enter the conditioned convection injections"
+    );
+    // ScriptF carries no floating-surface Schur maps, so it wires no exact
+    // Schur buoyancy surface at all; the conditioned-only guard on the Schur
+    // slab filter keeps an unconditioned slab out of it if one ever did.
+    assert!(
+        script_cfg.floor_buoyancy_surfaces.len() <= star_cfg.floor_buoyancy_surfaces.len(),
+        "ScriptF must not add an unconditioned floor-buoyancy surface"
+    );
+
+    // Step both dwellings: the ScriptF run injects nonzero interior LWR with
+    // finite zone temperatures; the StarMesh control injects none (its
+    // radiation is baked into the A-matrix).
+    let mut unconditioned_lwr_activity: HashMap<hares_types::ZoneId, f64> = script_lwr_zones
+        .iter()
+        .copied()
+        .filter(|zone_id| *zone_id != script_cfg.indoor_zone_id)
+        .map(|zone_id| (zone_id, 0.0))
+        .collect();
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    let mut inter_zone_face_activity = vec![(0.0_f64, 0.0_f64); inter_zone_face_diagnostics.len()];
+    let mut star_lwr_activity = 0.0_f64;
+    let mut script_finite = true;
+    let mut star_finite = true;
+    let steps = scriptf.clock.total_steps();
+    assert!(steps > 0, "the run has at least one step");
+    for _ in 0..steps {
+        let step = scriptf.step().expect("the ScriptF dwelling steps");
+        let gains = scriptf.thermal_solver().component_gains();
+        for (zone_id, activity) in &gains.interior_lwr_by_zone {
+            if let Some(total) = unconditioned_lwr_activity.get_mut(zone_id) {
+                *total += activity.abs();
+            }
+        }
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        for ((first_activity, second_activity), &(first_diag, second_diag)) in
+            inter_zone_face_activity
+                .iter_mut()
+                .zip(&inter_zone_face_diagnostics)
+        {
+            *first_activity += gains.int_surface_diag[first_diag].lwr_flux_w.abs();
+            *second_activity += gains.int_surface_diag[second_diag].lwr_flux_w.abs();
+        }
+        for (_, temp_c) in &step.zone_temperatures_c {
+            script_finite &= temp_c.is_finite();
+        }
+
+        let step = star_mesh.step().expect("the StarMesh dwelling steps");
+        star_lwr_activity += star_mesh
+            .thermal_solver()
+            .component_gains()
+            .interior_lwr_w
+            .abs();
+        for (_, temp_c) in &step.zone_temperatures_c {
+            star_finite &= temp_c.is_finite();
+        }
+    }
+    assert!(
+        script_finite,
+        "the ScriptF run's zone temperatures must stay finite"
+    );
+    assert!(
+        star_finite,
+        "the StarMesh control's zone temperatures must stay finite"
+    );
+    assert!(
+        unconditioned_lwr_activity
+            .values()
+            .all(|activity| *activity > 0.0),
+        "every unconditioned enclosure must exchange interior LWR, got \
+         {unconditioned_lwr_activity:?}"
+    );
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    assert!(
+        inter_zone_face_activity
+            .iter()
+            .all(|(first, second)| *first > 0.0 && *second > 0.0),
+        "both faces of every inter-zone boundary must exchange nonzero LWR, got \
+         per-face activity {inter_zone_face_activity:?} over diagnostic pairs \
+         {inter_zone_face_diagnostics:?}"
+    );
+    assert_eq!(
+        star_lwr_activity, 0.0,
+        "the StarMesh control injects no per-step interior LWR"
+    );
+}
+
+/// A persisted ScriptF dwelling restores the enlarged input vector and every
+/// enclosed zone's radiation warm start, so its continuation is bitwise the
+/// uninterrupted run's rather than merely accepted by the version gate.
+#[cfg(feature = "experimental-scriptf")]
+#[test]
+fn scriptf_checkpoint_restores_enclosed_zone_radiation_state() {
+    use hares_envelope::InteriorLwrMethod;
+
+    let (_inputs, schedule_path, weather_path) = write_inputs();
+    let build = || {
+        hares_core::Dwelling::from_config_with_interior_lwr_method(
+            garage_dwelling_config(schedule_path.clone(), weather_path.clone()),
+            InteriorLwrMethod::ScriptF,
+        )
+        .expect("the multi-zone ScriptF dwelling builds")
+    };
+    let mut continuous = build();
+    for _ in 0..5 {
+        continuous.step().expect("the continuous dwelling steps");
+    }
+
+    let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
+    assert!(
+        checkpoint.thermal.interior_surface_temps.len() >= 3,
+        "the checkpoint must carry the conditioned, attic, and garage warm starts"
+    );
+    let json = checkpoint.to_json_bytes().expect("checkpoint serializes");
+    let persisted = hares_core::DwellingCheckpoint::deserialize_gated(&json)
+        .expect("the persisted checkpoint passes its gates");
+    let mut restored = build();
+    restored
+        .load_checkpoint(persisted)
+        .expect("the ScriptF checkpoint restores");
+
+    for _ in 0..5 {
+        let expected = continuous.step().expect("the continuous dwelling steps");
+        let actual = restored.step().expect("the restored dwelling steps");
+        assert_eq!(
+            actual.zone_temperatures_c.len(),
+            expected.zone_temperatures_c.len(),
+            "the restored run keeps every thermal zone"
+        );
+        for (zone_id, expected_temp) in expected.zone_temperatures_c {
+            let actual_temp = actual
+                .zone_temperatures_c
+                .iter()
+                .find(|(id, _)| *id == zone_id)
+                .map(|(_, temp)| *temp)
+                .expect("the restored run keeps the continuous run's zone id");
+            assert_eq!(
+                actual_temp.to_bits(),
+                expected_temp.to_bits(),
+                "zone {zone_id:?} diverged after the ScriptF checkpoint restore"
+            );
+        }
+
+        let expected_u = continuous.thermal_solver().last_u_debug();
+        let actual_u = restored.thermal_solver().last_u_debug();
+        assert_eq!(actual_u.len(), expected_u.len());
+        for (idx, (&actual, &expected)) in actual_u.iter().zip(expected_u).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "thermal input {idx} diverged after the ScriptF checkpoint restore"
+            );
+        }
+    }
 }

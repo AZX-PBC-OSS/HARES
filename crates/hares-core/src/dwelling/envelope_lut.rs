@@ -416,6 +416,23 @@ pub fn convert_building_boundaries(
             bd.emittance.unwrap_or(EMISSIVITY_DEFAULT)
         };
 
+        // Exterior-facing longwave emissivity, used by the star-mesh exterior
+        // edge when this boundary's exterior side faces another zone. OCHRE
+        // applies the same emissivity rule to both faces (Envelope.py:220-228):
+        // the radiant barrier's 0.05 whenever the facing zone is the Attic, and
+        // the glass value for fenestration. Only the radiant-barrier zone side
+        // differs from the interior value, so it keys on `exterior_zone`.
+        let exterior_emissivity = if matches!(
+            bd.boundary_type,
+            BoundaryType::Window | BoundaryType::Skylight
+        ) {
+            EMISSIVITY_WINDOW
+        } else if bd.has_radiant_barrier && bd.exterior_zone.as_ref() == Some(&ZoneType::Attic) {
+            EMISSIVITY_RADIANT_BARRIER
+        } else {
+            bd.emittance.unwrap_or(EMISSIVITY_DEFAULT)
+        };
+
         // Guard: SteelFrame without geometry on LUT-miss path.
         // ASHRAE HoF 2021 Ch. 27 requires the zone method for metal
         // framing. Without explicit <StudSpacing>, <StudWidth>, or
@@ -497,6 +514,7 @@ pub fn convert_building_boundaries(
             r_film_exterior_m2_k_w: r_film_ext,
             framing_factor: bd.framing_factor,
             interior_emissivity,
+            exterior_emissivity,
             foundation_depth_m: slab_ground_depth_m
                 .or(foundation_wall_ground_depth_m)
                 .or(bd.foundation_depth_m)
@@ -1253,7 +1271,10 @@ mod tests {
     use hares_types::HaresError;
 
     use super::super::conversions::tests::{load_defaults_store, minimal_building};
-    use super::{BoundaryConversion, DEFAULT_R_M2_K_W, Result, convert_building_boundaries};
+    use super::{
+        BoundaryConversion, DEFAULT_R_M2_K_W, EMISSIVITY_DEFAULT, EMISSIVITY_RADIANT_BARRIER,
+        Result, convert_building_boundaries,
+    };
 
     const LUT_BOUNDARY_TYPES_HEADER: &str = "Boundary Name,Boundary Type,Finish Type,Construction Type,Insulation Details,Assembly R Value\n";
     const LUT_MATERIALS_HEADER: &str =
@@ -1431,6 +1452,46 @@ mod tests {
             (conversion.inputs[0].r_film_interior_m2_k_w - 1.0 / 3.076).abs() < 1e-12,
             "a wall without a declared tilt keeps the vertical film, got {}",
             conversion.inputs[0].r_film_interior_m2_k_w
+        );
+    }
+
+    /// The exterior star-mesh emissivity keys on the facing zone: an attic
+    /// floor with a radiant barrier takes 0.05 on its attic-facing exterior
+    /// face while its conditioned-side interior emissivity stays the 0.90
+    /// default. OCHRE applies the radiant-barrier override to whichever face
+    /// is the attic (Envelope.py:220-228).
+    #[test]
+    fn radiant_barrier_attic_floor_sets_exterior_emissivity_only() {
+        use hares_input::hpxml::building::FloorOrCeiling;
+
+        let store = load_defaults_store();
+
+        let mut attic_floor = lut_wall("attic-floor-radiant-barrier", None);
+        attic_floor.boundary_type = BoundaryType::Floor;
+        attic_floor.exterior_zone = Some(ZoneType::Attic);
+        attic_floor.floor_or_ceiling = Some(FloorOrCeiling::Ceiling);
+        attic_floor.has_radiant_barrier = true;
+        let mut attic = conditioned_zone();
+        attic.zone_type = ZoneType::Attic;
+        let building = minimal_building(vec![conditioned_zone(), attic], vec![attic_floor]);
+        let conversion = convert_building_boundaries(
+            &building,
+            2,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the radiant-barrier attic floor converts");
+        let input = &conversion.inputs[0];
+        assert_eq!(
+            input.exterior_emissivity, EMISSIVITY_RADIANT_BARRIER,
+            "the attic-facing exterior face takes the radiant-barrier emissivity"
+        );
+        assert_eq!(
+            input.interior_emissivity, EMISSIVITY_DEFAULT,
+            "the conditioned-side interior face keeps the default emissivity"
         );
     }
 

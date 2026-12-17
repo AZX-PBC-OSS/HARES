@@ -8,14 +8,15 @@ construction in `hares-core::dwelling::solver_builder`:
 ```
 [ 0 .. n_ext )                        environmental driving inputs
                                       (ground-node temps…, outdoor air temp)
-[ n_ext .. +n_ext_surface_inputs )    one column per exterior boundary WITH
-                                      RC layers (outer_wiring): opaque
-                                      skin flux injections (solar, LWR),
-                                      gain 1/C_outer_node
-[ … .. +n_int_surface_inputs )        one column per conditioned-interior
-                                      boundary with RC layers
-                                      (inner_wiring): interior solar/LWR
-                                      splits, gain 1/C_inner_node
+[ n_ext .. +n_ext_surface_inputs )    one column per outdoor boundary with
+                                      RC layers, plus each non-same-zone
+                                      inter-zone boundary in ScriptF mode
+                                      (outer_wiring), gain 1/C_outer_node
+[ … .. +n_int_surface_inputs )        StarMesh: one column per conditioned-
+                                      interior boundary with RC layers.
+                                      ScriptF: every enclosed-zone interior
+                                      boundary with RC layers (inner_wiring),
+                                      gain 1/C_inner_node
 [ zone_input_offset .. +n_zones )     per-zone sensible heat: infiltration,
                                       ventilation, HVAC/ports, window solar
                                       air share, interior-LWR air residual,
@@ -27,7 +28,7 @@ Writers per column class (all in `thermal_solver/`):
 | Columns | Writer | Contents |
 |---|---|---|
 | environmental | `apply_outdoor_inputs` | driving temperatures (outdoor, per-depth Kusuda ground) |
-| ext-surface | `apply_exterior_solar_inputs` (rad_frac==0 surfaces), `apply_exterior_longwave_inputs_iterative` (rad_frac>0 surfaces: `(solar+q_lwr)·rad_frac`) | outside-face fluxes; see `docs/physics/exterior-surface-balance.md` |
+| ext-surface | Outdoor columns: `apply_exterior_solar_inputs` (rad_frac==0 surfaces), `apply_exterior_longwave_inputs_iterative` (rad_frac>0 surfaces: `(solar+q_lwr)·rad_frac`). ScriptF inter-zone columns: solar distribution, interior LWR, and radiant port distribution | Outdoor skin fluxes, or adjacent-zone interior flux splits via `radiation_frac`; see `docs/physics/exterior-surface-balance.md` |
 | int-surface | solar distribution deposits (`solar.rs`), interior LWR (ScriptF mode), radiant port distribution | interior flux splits via `radiation_frac` |
 | zone sensible | ports/infiltration/ventilation accumulators, window solar air share, window LWR correction, no-node boundary fallbacks | direct zone-air watts |
 
