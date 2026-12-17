@@ -353,8 +353,10 @@ fn simple_heating_delivery_predicate_tracks_sign_and_forced_off() {
 
 /// Ideal delivery follows the heat actually routed to the conditioned zone,
 /// not merely the coil's solved capacity. A zero duct efficiency sends no
-/// heating or cooling to that zone, so the interlock predicate must agree
-/// with the zero conditioned-zone port even though the equipment is calling.
+/// heating or cooling to the served zone, so the interlock predicate must
+/// agree with the zero served-zone port: a simple-heating unit inverts its
+/// ideal request fail-closed and holds off, while a unit that still calls
+/// routes its whole output to the duct zone.
 #[test]
 fn ideal_delivery_predicates_respect_conditioned_zone_routing() {
     let furnace = {
@@ -382,7 +384,7 @@ fn ideal_delivery_predicates_respect_conditioned_zone_routing() {
     };
 
     let mut failures = Vec::new();
-    for (kind, cfg, mut env, target_c, solved_capacity_w, expected_mode) in [
+    for (kind, cfg, mut env, target_c, solved_capacity_w, expected_mode, fails_closed) in [
         (
             "Electric Furnace",
             furnace,
@@ -390,6 +392,7 @@ fn ideal_delivery_predicates_respect_conditioned_zone_routing() {
             21.0,
             5_000.0,
             OperatingMode::Heating,
+            true,
         ),
         (
             "ASHP Heater",
@@ -398,6 +401,7 @@ fn ideal_delivery_predicates_respect_conditioned_zone_routing() {
             21.0,
             5_000.0,
             OperatingMode::HeatingHP,
+            false,
         ),
         (
             "Air Conditioner",
@@ -406,6 +410,7 @@ fn ideal_delivery_predicates_respect_conditioned_zone_routing() {
             26.0,
             -5_000.0,
             OperatingMode::Cooling,
+            false,
         ),
     ] {
         env.weather.outdoor_temp_c = if kind == "Air Conditioner" {
@@ -439,10 +444,24 @@ fn ideal_delivery_predicates_respect_conditioned_zone_routing() {
         eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
         let delivered_w = ports.thermal[0].sensible_gain_w;
         let duct_zone_w = ports.thermal[1].sensible_gain_w;
-        if preview || predicted || delivered_w.abs() > 1.0 || duct_zone_w.abs() <= 1.0 {
+        if preview || predicted || delivered_w.abs() > 1.0 {
             failures.push(format!(
                 "{kind}: preview={preview}, predicate={predicted}, \
                  conditioned-zone delivery={delivered_w} W, duct-zone delivery={duct_zone_w} W"
+            ));
+        }
+        // A fail-closed unit generates nothing; a still-calling unit must
+        // route its whole output to the duct zone rather than dropping it.
+        if fails_closed && duct_zone_w.abs() > 1.0 {
+            failures.push(format!(
+                "{kind}: a fail-closed zero-DSE unit must generate no output, \
+                 got {duct_zone_w} W in the duct zone"
+            ));
+        }
+        if !fails_closed && duct_zone_w.abs() <= 1.0 {
+            failures.push(format!(
+                "{kind}: a still-calling zero-DSE unit must route its output \
+                 to the duct zone, got {duct_zone_w} W"
             ));
         }
     }

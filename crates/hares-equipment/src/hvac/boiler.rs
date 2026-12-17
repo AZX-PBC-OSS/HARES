@@ -3279,38 +3279,43 @@ mod tests {
     }
 
     #[test]
-    fn electric_boiler_ideal_capacity_control_scales_output() {
-        let cfg = eb_config(8_000.0, 1.0);
-        let mut eq = ElectricBoiler::new(cfg.clone());
-        let env = env(18.0);
-        eq.init(&cfg, &env).unwrap();
-        eq.apply_control(&ControlSignal::ThermalSetpoint {
-            heating_setpoint_c: Some(21.0),
-            cooling_setpoint_c: None,
-            deadband_c: None,
-        })
-        .unwrap();
-        eq.apply_control(&ControlSignal::IdealCapacity {
-            capacity_w: 4_000.0,
-            degraded: false,
-        })
-        .unwrap();
+    fn unity_dse_ideal_capacity_preserves_boiler_output_bits() {
+        for (class, cfg) in [
+            ("Electric Boiler", eb_config(8_000.0, 1.0)),
+            ("Gas Boiler", gb_config(8_000.0, 0.8)),
+        ] {
+            let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+            let env = env(18.0);
+            eq.init(&cfg, &env).unwrap();
+            eq.apply_control(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(21.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            })
+            .unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 4_000.0,
+                degraded: false,
+            })
+            .unwrap();
 
-        let mut ports = PortSlots {
-            thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
-            fluid: vec![hares_types::FluidAccumulator::new(
-                LoopId(1),
-                FluidType::Water,
-            )],
-            ..PortSlots::default()
-        };
-        eq.update_control(&env);
-        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+            let mut ports = PortSlots {
+                thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
+                fluid: vec![hares_types::FluidAccumulator::new(
+                    LoopId(1),
+                    FluidType::Water,
+                )],
+                ..PortSlots::default()
+            };
+            eq.update_control(&env);
+            eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
 
-        assert!(
-            (eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0) - 4_000.0).abs() < 1e-6,
-            "IdealCapacity must scale electric-boiler thermal output to commanded value"
-        );
+            assert_eq!(
+                eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap().to_bits(),
+                4_000.0f64.to_bits(),
+                "{class}: unity-DSE IdealCapacity must preserve the requested output bit-identically"
+            );
+        }
     }
 
     #[test]

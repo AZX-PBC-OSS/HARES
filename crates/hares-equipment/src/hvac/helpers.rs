@@ -519,12 +519,14 @@ pub fn update_heating_control(
 
 /// Apply solver-driven ideal heating capacity for simple heating equipment.
 ///
-/// `capacity_w` is interpreted as delivered heating capacity [W]. The control is
-/// converted to a duty-cycle fraction against the rated thermal capacity. A
-/// `forced_off` unit (a zero declared fraction, a forced mode override, a
-/// GridEmergency shed, a DR-suppressed call, or a step-local
-/// outage/unavailable/safety cutoff) keeps its duty at 0.0: an `IdealCapacity`
-/// signal must never re-arm a unit whose current-step controls forced it off.
+/// `capacity_w` is interpreted as post-DSE delivered heating capacity [W]. The
+/// control inverts the effective duct DSE to recover the pre-DSE capacity the
+/// unit must generate, then converts that to a duty-cycle fraction against the
+/// rated thermal capacity. A `forced_off` unit (a zero declared fraction, a
+/// forced mode override, a GridEmergency shed, a DR-suppressed call, or a
+/// step-local outage/unavailable/safety cutoff) keeps its duty at 0.0: an
+/// `IdealCapacity` signal must never re-arm a unit whose current-step controls
+/// forced it off.
 pub fn apply_simple_heating_ideal_capacity_control(
     hvac: &mut HvacEquipment,
     signal: &ControlSignal,
@@ -535,7 +537,7 @@ pub fn apply_simple_heating_ideal_capacity_control(
         let duty = if forced_off || rated_capacity_w <= 0.0 {
             0.0
         } else {
-            capacity_w.max(0.0) / rated_capacity_w
+            hvac.pre_dse_capacity_w(*capacity_w).max(0.0) / rated_capacity_w
         };
         hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
         hvac.runtime.duty_cycle = duty.clamp(0.0, 1.0);

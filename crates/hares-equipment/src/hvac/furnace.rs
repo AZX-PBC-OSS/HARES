@@ -2994,6 +2994,220 @@ mod tests {
         );
     }
 
+    /// A furnace config with a ducted distribution system: the heat-side DSE,
+    /// an optional external duct zone, and an optional declared load fraction.
+    fn ducted_furnace_config(
+        class: &str,
+        capacity_w: f64,
+        dse: f64,
+        fraction_load_served: Option<f64>,
+        duct_zone_id: Option<u16>,
+    ) -> EquipmentConfig {
+        let ducts = DuctConfig {
+            dse_heat: Some(dse),
+            duct_zone_id,
+            ..DuctConfig::default()
+        };
+        match class {
+            "Gas Furnace" => EquipmentConfig::from_typed(
+                "GF".to_string(),
+                "Gas Furnace".to_string(),
+                GasFurnaceConfig {
+                    afue: 0.8,
+                    capacity_w,
+                    fan_power_w: Some(0.0),
+                    fraction_load_served,
+                    zone_id: Some(1),
+                    ducts,
+                    ..GasFurnaceConfig::default()
+                },
+            )
+            .unwrap(),
+            "Electric Furnace" => EquipmentConfig::from_typed(
+                "EF".to_string(),
+                "Electric Furnace".to_string(),
+                ElectricFurnaceConfig {
+                    eir: 1.0,
+                    capacity_w,
+                    fan_power_w: Some(0.0),
+                    fraction_load_served,
+                    zone_id: Some(1),
+                    ducts,
+                    ..ElectricFurnaceConfig::default()
+                },
+            )
+            .unwrap(),
+            other => panic!("no ducted furnace config for {other}"),
+        }
+    }
+
+    /// What one ducted ideal-capacity step delivered: the served-zone and
+    /// duct-zone sensible gains [W], the delivery predicate the solver
+    /// interlock reads, and the resolved operating mode.
+    struct IdealFurnaceOutcome {
+        served_w: f64,
+        duct_w: f64,
+        has_delivery: bool,
+        operating_mode: OperatingMode,
+    }
+
+    /// Initialize the named furnace class with `cfg`, apply one ideal-capacity
+    /// request, and run a single 60 s step. Zone 1 is the served zone and zone
+    /// 3 the duct zone.
+    fn run_ideal_furnace_step(
+        class: &str,
+        cfg: &EquipmentConfig,
+        requested_capacity_w: f64,
+    ) -> IdealFurnaceOutcome {
+        let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+        let env = env(18.0);
+        eq.init(cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: requested_capacity_w,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        let has_delivery = eq.ideal_capacity_has_delivery(&env, 21.0, requested_capacity_w);
+        let mut ports = PortSlots {
+            thermal: vec![
+                ThermalAccumulator::new(ZoneId(1)),
+                ThermalAccumulator::new(ZoneId(3)),
+            ],
+            ..PortSlots::default()
+        };
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        let mode_code = eq.telemetry().get(tk::OPERATING_MODE).unwrap() as u8;
+        IdealFurnaceOutcome {
+            served_w: ports.thermal[0].sensible_gain_w,
+            duct_w: ports.thermal[1].sensible_gain_w,
+            has_delivery,
+            operating_mode: OperatingMode::try_from(mode_code).unwrap(),
+        }
+    }
+
+    /// A ducted ideal-capacity request is inverted back to pre-DSE capacity so
+    /// the served zone receives the full solved load and the duct zone carries
+    /// only the distribution loss.
+    #[test]
+    fn ducted_ideal_capacity_inverts_duct_dse_across_served_and_duct_zones() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = ducted_furnace_config(class, 10_000.0, 0.80, None, Some(3));
+            let out = run_ideal_furnace_step(class, &cfg, 4_000.0);
+            assert!(
+                (out.served_w - 4_000.0).abs() < 1e-9,
+                "{class}: served zone must receive the solved 4000 W, got {}",
+                out.served_w
+            );
+            assert!(
+                (out.duct_w - 1_000.0).abs() < 1e-9,
+                "{class}: duct zone must receive the 1000 W distribution loss, got {}",
+                out.duct_w
+            );
+            assert!(out.has_delivery, "{class}: the solved load is deliverable");
+        }
+    }
+
+    /// A request above the rated served capacity saturates the pre-DSE output
+    /// at rated capacity instead of inflating the duty cycle past 1.0.
+    #[test]
+    fn ducted_ideal_capacity_saturates_at_rated_capacity() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = ducted_furnace_config(class, 10_000.0, 0.80, None, Some(3));
+            let out = run_ideal_furnace_step(class, &cfg, 20_000.0);
+            assert!(
+                (out.served_w - 8_000.0).abs() < 1e-9,
+                "{class}: saturated served delivery is rated * dse, got {}",
+                out.served_w
+            );
+            assert!(
+                (out.duct_w - 2_000.0).abs() < 1e-9,
+                "{class}: saturated duct loss is rated * (1 - dse), got {}",
+                out.duct_w
+            );
+        }
+    }
+
+    /// The declared load fraction does not scale the ideal request: a unit
+    /// declared to serve half its axis load still delivers the full solved
+    /// served load, matching the roster-frozen sequential allocation contract.
+    #[test]
+    fn ducted_ideal_capacity_ignores_declared_load_fraction() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = ducted_furnace_config(class, 10_000.0, 0.80, Some(0.5), Some(3));
+            let out = run_ideal_furnace_step(class, &cfg, 4_000.0);
+            assert!(
+                (out.served_w - 4_000.0).abs() < 1e-9,
+                "{class}: a 0.5 load fraction must not scale the solved 4000 W, got {}",
+                out.served_w
+            );
+            assert!(out.has_delivery, "{class}");
+        }
+    }
+
+    /// A zero or wrong-sign ideal request holds the unit off: no duty, no
+    /// delivery, and a false delivery predicate.
+    #[test]
+    fn ducted_ideal_capacity_holds_off_on_non_positive_request() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = ducted_furnace_config(class, 10_000.0, 0.80, None, Some(3));
+            for request in [0.0, -4_000.0] {
+                let out = run_ideal_furnace_step(class, &cfg, request);
+                assert_eq!(
+                    out.served_w, 0.0,
+                    "{class}: request {request} serves nothing"
+                );
+                assert_eq!(out.duct_w, 0.0, "{class}: request {request} loses nothing");
+                assert!(
+                    !out.has_delivery,
+                    "{class}: request {request} is not deliverable"
+                );
+            }
+        }
+    }
+
+    /// Unity-DSE furnaces stay bit-identical: the solved load passes through
+    /// the pre-DSE inversion unchanged and lands in the served zone exactly.
+    #[test]
+    fn unity_dse_ideal_capacity_delivers_the_request_bit_identically() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            for (dse, duct_zone_id) in [(1.0, None), (0.80, Some(1))] {
+                // A duct in the served zone forces effective DSE to 1.0 even
+                // when the configured DSE is below 1.0.
+                let cfg = ducted_furnace_config(class, 10_000.0, dse, None, duct_zone_id);
+                let out = run_ideal_furnace_step(class, &cfg, 4_000.0);
+                assert_eq!(
+                    out.served_w.to_bits(),
+                    4_000.0f64.to_bits(),
+                    "{class} (dse={dse}): unity DSE must deliver the request bit-identically, got {}",
+                    out.served_w
+                );
+                assert_eq!(
+                    out.duct_w, 0.0,
+                    "{class} (dse={dse}): no external duct zone"
+                );
+            }
+        }
+    }
+
+    /// A zero duct efficiency fails closed: the delivery predicate is false,
+    /// the step delivers nothing, and the unit resolves to `Standby`.
+    #[test]
+    fn zero_dse_ideal_capacity_fails_closed() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = ducted_furnace_config(class, 10_000.0, 0.0, None, Some(3));
+            let out = run_ideal_furnace_step(class, &cfg, 4_000.0);
+            assert_eq!(out.served_w, 0.0, "{class}: zero DSE serves nothing");
+            assert_eq!(out.duct_w, 0.0, "{class}: zero DSE loses nothing");
+            assert!(!out.has_delivery, "{class}: zero DSE is not deliverable");
+            assert_eq!(
+                out.operating_mode,
+                OperatingMode::Standby,
+                "{class}: a zero-DSE ideal request must hold Standby"
+            );
+        }
+    }
+
     /// The declared load fraction no longer scales a gas furnace's delivered
     /// heat, fuel input, or blower draw: a positive fraction delivers the
     /// same output as the full-fraction reference, and a zero fraction

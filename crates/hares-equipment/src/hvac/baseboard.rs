@@ -859,13 +859,6 @@ mod tests {
             ..PortSlots::default()
         };
         eq.update_control(&env);
-        eprintln!(
-            "SCRATCH duty={} mode={:?} edges={:?} sp={:?}",
-            eq.hvac.runtime.duty_cycle,
-            eq.hvac.thermostat_fsm.mode,
-            eq.hvac.thermostat_fsm.band_edges(),
-            eq.hvac.thermostat_fsm.effective_setpoints()
-        );
         eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
         assert!((ports.electrical.net_active_w() - 3000.0).abs() < 1.0);
         assert!((ports.thermal[0].sensible_gain_w - 3_000.0).abs() < 1e-9);
@@ -994,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn ideal_capacity_control_scales_baseboard_output() {
+    fn unity_dse_ideal_capacity_preserves_baseboard_output_bits() {
         let cfg = config(3_000.0);
         let mut eq = ElectricBaseboard::new(cfg.clone());
         let env = env(18.0);
@@ -1018,9 +1011,10 @@ mod tests {
         eq.update_control(&env);
         eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
 
-        assert!(
-            (ports.thermal[0].sensible_gain_w - 1_500.0).abs() < 1e-6,
-            "IdealCapacity must scale delivered heat to 50% of rated output"
+        assert_eq!(
+            ports.thermal[0].sensible_gain_w.to_bits(),
+            1_500.0f64.to_bits(),
+            "unity-DSE IdealCapacity must preserve the requested output bit-identically"
         );
     }
 
