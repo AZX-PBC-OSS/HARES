@@ -13,9 +13,9 @@ pub mod fold;
 pub mod progress;
 
 pub use fleet::{
-    BatchObservationPlan, DwellingBuildError, FLEET_REPORT_NAME, Fleet, FleetBuildReport,
-    FleetError, FleetObservationPlan, FleetSnapshot, HomeStatus, SimError, SteppableFleet,
-    home_status,
+    BatchObservationPlan, BatchOutput, BatchStepScratch, DwellingBuildError, FLEET_REPORT_NAME,
+    Fleet, FleetBatchFailure, FleetBuildReport, FleetError, FleetObservationPlan, FleetSnapshot,
+    HomeStatus, SimError, SteppableFleet, home_status,
 };
 pub use fold::{
     Alignment, Coverage, FleetClosureTelemetry, FleetReport, FleetResult, HomeClosureTelemetry,

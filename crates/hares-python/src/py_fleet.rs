@@ -569,6 +569,11 @@ fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
         | FleetError::UnresolvedObservationField { .. }
         | FleetError::ObservationPlanRejected { .. }
         | FleetError::PlanFleetMismatch { .. }
+        | FleetError::BatchVoltageLength { .. }
+        | FleetError::BatchActionLength { .. }
+        | FleetError::BatchOutputLength { .. }
+        | FleetError::BatchClampedActionLimit { .. }
+        | FleetError::ActionRowRejected { .. }
         // Batch/construction-only variants: not returned by SteppableFleet
         // runtime methods, listed explicitly so any new FleetError variant
         // forces a deliberate Python classification at compile time.
@@ -1215,6 +1220,49 @@ mod tests {
                 (
                     hares_fleet::FleetError::PlanFleetMismatch { plan: 2, fleet: 3 },
                     "PlanFleetMismatch",
+                ),
+                (
+                    hares_fleet::FleetError::BatchVoltageLength {
+                        expected: 2,
+                        got: 3,
+                    },
+                    "BatchVoltageLength",
+                ),
+                (
+                    hares_fleet::FleetError::BatchActionLength {
+                        dwellings: 2,
+                        width: 1,
+                        got: 3,
+                    },
+                    "BatchActionLength",
+                ),
+                (
+                    hares_fleet::FleetError::BatchOutputLength {
+                        observation_index: 0,
+                        dwellings: 2,
+                        width: 1,
+                        got: 3,
+                    },
+                    "BatchOutputLength",
+                ),
+                (
+                    hares_fleet::FleetError::BatchClampedActionLimit {
+                        index: 1,
+                        bldg_id: 7,
+                    },
+                    "BatchClampedActionLimit",
+                ),
+                (
+                    hares_fleet::FleetError::ActionRowRejected {
+                        index: 1,
+                        bldg_id: 7,
+                        source: hares_core::ActionRowError::Dwelling {
+                            source: HaresError::Equipment(
+                                "equipment 'Thermostat' not found".to_string(),
+                            ),
+                        },
+                    },
+                    "ActionRowRejected",
                 ),
             ] {
                 assert_maps_to::<PyValueError>(py, err, label);

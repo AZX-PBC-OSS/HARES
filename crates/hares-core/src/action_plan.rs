@@ -23,7 +23,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use hares_types::removed_keys::{KeyScope, removed_key};
-use hares_types::{ControlSignal, DRLevel, OperatingMode};
+use hares_types::{ControlSignal, DRLevel, HaresError, OperatingMode};
+
+use crate::dwelling::Dwelling;
 
 /// The action value that releases a stored mode override, the only negative
 /// value a `ModeOverride` column accepts.
@@ -674,6 +676,89 @@ impl ActionPlan {
         Ok(clamped)
     }
 
+    /// Validate one dwelling's raw action row against this plan, writing the
+    /// prepared row into `prepared` and returning how many continuous values
+    /// were clamped. This is the whole of a batch's per-dwelling Phase-1
+    /// check, run before anything is queued: each `deadband_c` column's hold
+    /// against its target's thermostat band in this dwelling, the
+    /// finite/discrete screen and continuous clamp of
+    /// [`Self::prepare_row`], and the queue-time acceptance of every built
+    /// signal. No dwelling state changes, so a refused row leaves the caller
+    /// free to try another.
+    ///
+    /// The prepared row and the clamp count belong to the plan and the raw
+    /// row rather than to the dwelling: bounds belong to the plan, so two
+    /// dwellings handed the same raw row prepare identical values and count
+    /// the same clamps. Only the band hold and the queue-time acceptance are
+    /// per-dwelling, which is why a batch validates one row per home.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionRowError`] naming the first fault.
+    pub fn validate_row(
+        &self,
+        dwelling: &Dwelling,
+        raw: &[f64],
+        prepared: &mut PreparedActionRow,
+    ) -> Result<u64, ActionRowError> {
+        for column in self.deadband_columns() {
+            let band = dwelling
+                .band_range_of(&column.equipment)
+                .map_err(|source| ActionRowError::Dwelling { source })?
+                .ok_or_else(|| ActionRowError::DeadbandWithoutThermostat {
+                    equipment: column.equipment.to_string(),
+                    field: column.field.clone(),
+                })?;
+            let (low, high) = column.bounds;
+            let (band_low, band_high) = band;
+            if low < band_low || high > band_high {
+                return Err(ActionRowError::DeadbandOutsideBand {
+                    equipment: column.equipment.to_string(),
+                    field: column.field.clone(),
+                    low,
+                    high,
+                    band,
+                });
+            }
+        }
+        let clamped = self
+            .prepare_row(raw, prepared)
+            .map_err(ActionRowError::Plan)?;
+        self.try_for_each_signal(prepared, |equipment, signal| {
+            dwelling
+                .check_control(equipment, &signal)
+                .map_err(|source| ActionRowError::Dwelling { source })
+        })?;
+        Ok(clamped)
+    }
+
+    /// Apply a row this plan validated to one dwelling: record the row's
+    /// clamp count against the run's health counters, then queue every
+    /// compiled signal in sorted equipment order. `prepared` and `clamped`
+    /// must be the ones [`Self::validate_row`] produced for this dwelling's
+    /// raw row.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionRowError::Dwelling`] when the run's health policy ends on the
+    /// row's clamp count, or when an equipment that updates its state eagerly
+    /// refuses its signal.
+    pub fn apply_row(
+        &self,
+        dwelling: &mut Dwelling,
+        prepared: &PreparedActionRow,
+        clamped: u64,
+    ) -> Result<(), ActionRowError> {
+        dwelling
+            .record_clamped_actions(clamped)
+            .map_err(|source| ActionRowError::Dwelling { source })?;
+        self.try_for_each_signal(prepared, |equipment, signal| {
+            dwelling
+                .apply_control_validated_arc(Arc::clone(equipment), signal, None)
+                .map_err(|source| ActionRowError::Dwelling { source })
+        })
+    }
+
     /// Build every compiled signal from a prepared row and hand each to `f`
     /// with its shared target name, in sorted equipment order. No per-call
     /// heap allocation: the signals are constructed on the stack.
@@ -906,6 +991,69 @@ impl fmt::Display for ActionPlanError {
 }
 
 impl std::error::Error for ActionPlanError {}
+
+/// The faults a per-dwelling action row reports when it is validated against
+/// a dwelling ([`ActionPlan::validate_row`]) or applied to one
+/// ([`ActionPlan::apply_row`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ActionRowError {
+    /// The row itself was refused: a wrong width, a non-finite value, or a
+    /// fractional or out-of-vocabulary discrete code.
+    Plan(ActionPlanError),
+    /// A `deadband_c` column targets an equipment that takes no thermostat
+    /// band in this dwelling.
+    DeadbandWithoutThermostat { equipment: String, field: String },
+    /// A `deadband_c` column's declared bounds fall outside the band range of
+    /// its target's thermostat in this dwelling.
+    DeadbandOutsideBand {
+        equipment: String,
+        field: String,
+        low: f64,
+        high: f64,
+        band: (f64, f64),
+    },
+    /// The dwelling refused the row: an equipment missing or refusing its
+    /// signal at queue time, or the run's health policy ending the run on the
+    /// row's clamp count.
+    Dwelling { source: HaresError },
+}
+
+impl fmt::Display for ActionRowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plan(err) => write!(f, "{err}"),
+            Self::DeadbandWithoutThermostat { equipment, field } => write!(
+                f,
+                "equipment {equipment:?} has no thermostat band for a {field:?} action"
+            ),
+            Self::DeadbandOutsideBand {
+                equipment,
+                field,
+                low,
+                high,
+                band,
+            } => write!(
+                f,
+                "action_bounds for {equipment}.{field} are ({low}, {high}), outside the \
+                 ({}, {}) band range of its thermostat in this dwelling; bounds belong to \
+                 the plan, so every dwelling's unit must hold them",
+                band.0, band.1
+            ),
+            Self::Dwelling { source } => write!(f, "{source}"),
+        }
+    }
+}
+
+impl std::error::Error for ActionRowError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Plan(err) => Some(err),
+            Self::Dwelling { source } => Some(source),
+            Self::DeadbandWithoutThermostat { .. } | Self::DeadbandOutsideBand { .. } => None,
+        }
+    }
+}
 
 /// One finite `(low, high)` pair with `low <= high` per layout column, so
 /// clipping to it is defined.
@@ -1743,5 +1891,248 @@ mod tests {
         assert_eq!(prepared.values(), [21.0, 24.0]);
         plan.prepare_row(&[19.0, 26.0], &mut prepared).unwrap();
         assert_eq!(prepared.values(), [19.0, 26.0]);
+    }
+
+    /// The dwelling whose one `Furnace` carries the thermostat the row
+    /// checks resolve against: a minimal synthetic home with no weather or
+    /// schedule file and the warm-up disabled, so the fixture is cheap.
+    /// `max_clamped_actions` is the run's health-policy limit on clamped
+    /// actions.
+    fn furnace_dwelling(max_clamped_actions: Option<u64>) -> Dwelling {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("furnace.toml");
+        let limit = max_clamped_actions.map_or_else(String::new, |limit| {
+            format!("\n[simulation.health_policy]\nmax_clamped_actions = {limit}\n")
+        });
+        let toml = format!(
+            r#"building_id = 2003
+
+[simulation]
+start_time = "2024-01-15T00:00:00Z"
+time_res = 3600
+duration = 86400
+output_chunk_size = 1000
+master_seed = 42
+warmup = "disabled"
+{limit}
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.8
+
+[hvac]
+equipment_name = "Furnace"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+
+[weather]
+outdoor_temp_c = 10.0
+dew_point_c = 5.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.0
+
+[schedule]
+occupancy = 1.0
+"#
+        );
+        std::fs::write(&path, toml).expect("write the synthetic TOML");
+        Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+            .expect("the synthetic dwelling builds")
+    }
+
+    /// The synthetic home's single equipment: the HVAC unit the row's
+    /// setpoint and deadband columns resolve against.
+    const FURNACE: &str = "Electric Furnace";
+
+    /// One equipment's plan, on the synthetic home's furnace.
+    fn furnace_plan(kind: &str, fields: &[&str], bounds: &[(f64, f64)]) -> ActionPlan {
+        let plan_layout = layout(
+            &fields
+                .iter()
+                .map(|field| (FURNACE, *field))
+                .collect::<Vec<_>>(),
+        );
+        ActionPlan::compile(&plan_layout, &signal_types(&[(FURNACE, kind)]), bounds)
+            .expect("the plan compiles whatever a dwelling carries")
+    }
+
+    /// The furnace's thermostat setpoint column, with the declared bounds.
+    fn furnace_setpoint_plan(bounds: (f64, f64)) -> ActionPlan {
+        furnace_plan("ThermalSetpoint", &["heating_setpoint_c"], &[bounds])
+    }
+
+    #[test]
+    fn validate_row_accepts_a_valid_row_and_counts_its_clamps() {
+        let dwelling = furnace_dwelling(None);
+        let plan = furnace_setpoint_plan((15.0, 22.0));
+        let mut prepared = PreparedActionRow::new();
+
+        assert_eq!(
+            plan.validate_row(&dwelling, &[21.0], &mut prepared)
+                .expect("an in-band setpoint validates"),
+            0,
+            "an in-band value clamps nothing"
+        );
+        assert_eq!(prepared.values(), [21.0]);
+
+        assert_eq!(
+            plan.validate_row(&dwelling, &[30.0], &mut prepared)
+                .expect("an out-of-band setpoint clamps into the band"),
+            1,
+            "a continuous value outside its bounds counts as one clamp"
+        );
+        assert_eq!(
+            prepared.values(),
+            [22.0],
+            "the prepared row carries the clamped value, which is what the queue-time check sees"
+        );
+    }
+
+    #[test]
+    fn validate_row_refuses_a_deadband_bounds_pair_outside_the_band() {
+        let dwelling = furnace_dwelling(None);
+        let (band_low, band_high) = dwelling
+            .band_range_of(FURNACE)
+            .expect("the furnace resolves")
+            .expect("a furnace's thermostat holds a switching band");
+        let plan = furnace_plan(
+            "ThermalSetpoint",
+            &["heating_setpoint_c", "deadband_c"],
+            &[(-50.0, 80.0), (band_low - 1.0, band_high)],
+        );
+        let mut prepared = PreparedActionRow::new();
+
+        let err = plan
+            .validate_row(&dwelling, &[21.0, band_high], &mut prepared)
+            .expect_err("bounds wider than the thermostat's band are refused");
+        let ActionRowError::DeadbandOutsideBand {
+            equipment, band, ..
+        } = &err
+        else {
+            panic!("expected the band-range fault, got: {err:?}");
+        };
+        assert_eq!(equipment, FURNACE);
+        assert_eq!(*band, (band_low, band_high));
+        assert!(
+            err.to_string().contains("band range of its thermostat"),
+            "{err}"
+        );
+
+        let inside = furnace_plan(
+            "ThermalSetpoint",
+            &["heating_setpoint_c", "deadband_c"],
+            &[(-50.0, 80.0), (band_low, band_high)],
+        );
+        inside
+            .validate_row(&dwelling, &[21.0, band_high], &mut prepared)
+            .expect("bounds inside the thermostat's band validate");
+    }
+
+    #[test]
+    fn validate_row_refuses_non_finite_and_invalid_discrete_values() {
+        let dwelling = furnace_dwelling(None);
+        let mut prepared = PreparedActionRow::new();
+
+        let continuous = furnace_setpoint_plan((15.0, 22.0));
+        let err = continuous
+            .validate_row(&dwelling, &[f64::NAN], &mut prepared)
+            .expect_err("a non-finite value is refused");
+        assert!(
+            matches!(
+                err,
+                ActionRowError::Plan(ActionPlanError::NonFiniteAction { .. })
+            ),
+            "got: {err:?}"
+        );
+
+        let discrete = furnace_plan("ModeOverride", &["mode"], &[(-1.0, 12.0)]);
+        for (raw, expected) in [
+            (3.5, "must be an exact integer"),
+            (13.0, "outside its declared bounds"),
+        ] {
+            let err = discrete
+                .validate_row(&dwelling, &[raw], &mut prepared)
+                .expect_err("an invalid discrete value is refused");
+            assert!(matches!(err, ActionRowError::Plan(_)), "{raw}: got {err:?}");
+            assert!(err.to_string().contains(expected), "{raw}: {err}");
+        }
+    }
+
+    /// A row that names an equipment the dwelling does not carry fails
+    /// closed at the queue-time check, rather than applying to nothing.
+    #[test]
+    fn validate_row_refuses_a_missing_equipment() {
+        let dwelling = furnace_dwelling(None);
+        let layout = layout(&[("NoSuchFurnace", "heating_setpoint_c")]);
+        let plan = ActionPlan::compile(
+            &layout,
+            &signal_types(&[("NoSuchFurnace", "ThermalSetpoint")]),
+            &[(15.0, 22.0)],
+        )
+        .expect("the plan compiles whatever the dwelling carries");
+        let mut prepared = PreparedActionRow::new();
+
+        let err = plan
+            .validate_row(&dwelling, &[21.0], &mut prepared)
+            .expect_err("the dwelling carries no such equipment");
+        assert!(
+            matches!(
+                &err,
+                ActionRowError::Dwelling {
+                    source: HaresError::Equipment(_)
+                }
+            ),
+            "got: {err:?}"
+        );
+        assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    /// Applying a validated row lands its clamp count on the run's health
+    /// counters, and a count that crosses the run's limit ends the run with
+    /// the policy's own error rather than being swallowed.
+    #[test]
+    fn apply_row_records_the_clamp_count_and_its_limit_ends_the_run() {
+        let plan = furnace_setpoint_plan((15.0, 22.0));
+        let mut prepared = PreparedActionRow::new();
+
+        let mut dwelling = furnace_dwelling(None);
+        let clamped = plan
+            .validate_row(&dwelling, &[30.0], &mut prepared)
+            .expect("the clamped row validates");
+        assert_eq!(clamped, 1);
+        plan.apply_row(&mut dwelling, &prepared, clamped)
+            .expect("the validated row applies");
+        assert_eq!(
+            dwelling.health().clamped_actions,
+            1,
+            "the row's clamp count lands on the run's health counters"
+        );
+
+        let mut limited = furnace_dwelling(Some(0));
+        let clamped = plan
+            .validate_row(&limited, &[30.0], &mut prepared)
+            .expect("the clamp count is a row fact, not a policy fact");
+        let err = plan
+            .apply_row(&mut limited, &prepared, clamped)
+            .expect_err("the run ends when the row's clamp count crosses its limit");
+        assert!(
+            matches!(
+                &err,
+                ActionRowError::Dwelling {
+                    source: HaresError::HealthPolicyViolation { .. }
+                }
+            ),
+            "got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("exceeds the limit 0"),
+            "the policy's own error travels with the row's failure: {err}"
+        );
     }
 }

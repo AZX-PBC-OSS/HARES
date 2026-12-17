@@ -352,6 +352,42 @@ impl SteppableFleet {
         Ok(())
     }
 
+    /// Applies one grid voltage override per dwelling, in entry order.
+    ///
+    /// Every value is validated before any dwelling is mutated, so a refused
+    /// value leaves the whole fleet's grid state as it was: a partially
+    /// applied per-home voltage vector would silently mis-energize the homes
+    /// before it. Once each home has recorded its first external-input
+    /// override, the apply allocates nothing, so a caller may offer a fresh
+    /// vector every step.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::BatchVoltageLength`] when the vector holds anything but
+    /// one value per dwelling, [`FleetError::InvalidGridVoltage`] naming the
+    /// first value that is not an accepted override, and
+    /// [`FleetError::CorruptedFleet`] when a prior restore poisoned the
+    /// fleet.
+    pub fn set_grid_voltages(&mut self, voltages_pu: &[f64]) -> Result<()> {
+        self.check_not_poisoned()?;
+        let len = self.dwellings.len();
+        if voltages_pu.len() != len {
+            return Err(FleetError::BatchVoltageLength {
+                expected: len,
+                got: voltages_pu.len(),
+            });
+        }
+        for (index, &voltage_pu) in voltages_pu.iter().enumerate() {
+            if !hares_core::validate_grid_voltage_pu(voltage_pu) {
+                return Err(invalid_grid_voltage(index, voltage_pu));
+            }
+        }
+        for (index, &voltage_pu) in voltages_pu.iter().enumerate() {
+            self.set_grid_voltage(index, voltage_pu)?;
+        }
+        Ok(())
+    }
+
     /// Applies a grid-frequency override to one dwelling.
     ///
     /// # Errors
@@ -558,6 +594,19 @@ impl SteppableFleet {
     #[must_use]
     pub fn current_step(&self) -> u64 {
         self.current_step
+    }
+}
+
+/// The refusal a per-home voltage vector's value outside the engine's
+/// override band produces, shared by every batch entry point that validates
+/// one.
+pub(super) fn invalid_grid_voltage(index: usize, voltage_pu: f64) -> FleetError {
+    FleetError::InvalidGridVoltage {
+        index,
+        message: format!(
+            "{voltage_pu} pu is not an accepted grid voltage override: pass exactly 0.0 for an \
+             outage or a finite per-unit value in the band the engine accepts"
+        ),
     }
 }
 

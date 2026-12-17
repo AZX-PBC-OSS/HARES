@@ -5,7 +5,7 @@
 use super::*;
 use crate::FleetSnapshot;
 use hares_core::ActorInterest;
-use hares_types::{AcrossHomes, ControlCapabilities};
+use hares_types::AcrossHomes;
 
 fn build_fleet(dir: &Path, count: usize, n_threads: usize) -> SteppableFleet {
     let mut configs = build_valid_configs(dir, count);
@@ -20,24 +20,6 @@ fn build_fleet(dir: &Path, count: usize, n_threads: usize) -> SteppableFleet {
         SteppableFleet::from_configs(configs, n_threads).expect("build steppable fleet");
     assert!(errors.is_empty(), "every fixture home builds");
     fleet
-}
-
-/// Each dwelling's checkpoint as a canonical JSON string: a bitwise
-/// comparison key for the physics and decision state (the runtime sidecar's
-/// restore marker is deliberately excluded). `serde_json::Map` is a
-/// `BTreeMap`, so map order is canonical, and `float_roundtrip`'s exact
-/// `f64` formatting (signed zero included) makes the string comparison
-/// 0-ULP.
-fn checkpoints(fleet: &SteppableFleet) -> Vec<String> {
-    fleet
-        .dwellings
-        .iter()
-        .map(|dwelling| {
-            let checkpoint = dwelling.save_checkpoint().expect("the checkpoint saves");
-            let value = serde_json::to_value(&checkpoint).expect("the checkpoint is JSON-safe");
-            serde_json::to_string(&value).expect("the value serializes")
-        })
-        .collect()
 }
 
 /// A stateful, interest-declaring actor whose per-step counter is published
@@ -227,22 +209,6 @@ fn step_counter(fleet: &SteppableFleet, dwelling_index: usize) -> u64 {
             .try_into()
             .expect("the counter state is eight bytes"),
     )
-}
-
-/// The first equipment that accepts a thermostat setpoint, so a queued
-/// control reaches real physics.
-fn thermostat_name(fleet: &SteppableFleet, index: usize) -> String {
-    fleet
-        .equipment_descriptors(index)
-        .expect("the dwelling exists")
-        .into_iter()
-        .find(|descriptor| {
-            descriptor
-                .control_capabilities
-                .contains(ControlCapabilities::THERMAL_SETPOINT)
-        })
-        .expect("the fixture home has a thermostat")
-        .name
 }
 
 fn queued_setpoint() -> ControlSignal {
@@ -568,6 +534,15 @@ fn phase_one_panic_latches_fatal_and_fails_closed() {
         fleet.step().expect("steps run");
     }
     let bytes = fleet.snapshot_state(None).expect("the snapshot encodes");
+    let observation = fleet
+        .observation_plan(&["total_power_w".to_string()])
+        .expect("the batch layout compiles before the fleet is poisoned");
+    let action_plan = ActionPlan::compile(
+        &[("MELs".to_string(), "fraction".to_string())],
+        &HashMap::from([("MELs".to_string(), "LoadFraction".to_string())]),
+        &[(0.0, 1.0)],
+    )
+    .expect("the batch action plan compiles");
 
     let err = fleet
         .restore_state(&bytes, None)
@@ -608,6 +583,11 @@ fn phase_one_panic_latches_fatal_and_fails_closed() {
     ));
     assert!(corrupted(
         fleet
+            .set_grid_voltages(&[1.0, 1.0])
+            .expect_err("batch voltages fail closed")
+    ));
+    assert!(corrupted(
+        fleet
             .set_frequency_all(60.0)
             .expect_err("frequency fails closed")
     ));
@@ -631,6 +611,27 @@ fn phase_one_panic_latches_fatal_and_fails_closed() {
             .apply_control(0, "grid", ControlSignal::thermal_release())
             .expect_err("apply_control fails closed")
     ));
+    let before_batch = checkpoints(&fleet);
+    let step_before_batch = fleet.current_step();
+    let mut batch_rows = vec![0.25; fleet.len()];
+    let mut batch_scratch = BatchStepScratch::default();
+    assert!(corrupted(
+        fleet
+            .step_batch_into(
+                &mut [BatchOutput {
+                    plan: &observation,
+                    out: &mut batch_rows,
+                }],
+                None,
+                Some((&action_plan, &[0.0, 0.0])),
+                &mut batch_scratch,
+            )
+            .expect_err("batch stepping fails closed before applying its action rows")
+    ));
+    assert_eq!(checkpoints(&fleet), before_batch);
+    assert_eq!(fleet.current_step(), step_before_batch);
+    assert!(batch_rows.iter().all(|&value| value == 0.25));
+    assert!(batch_scratch.failures().is_empty());
     assert!(corrupted(
         fleet.snapshot(None).expect_err("snapshot fails closed")
     ));

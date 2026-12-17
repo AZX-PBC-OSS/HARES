@@ -45,7 +45,9 @@ pub mod telemetry;
 #[path = "../../../tests/support/temp_file.rs"]
 mod temp_file;
 
-pub use action_plan::{ActionColumn, ActionPlan, ActionPlanError, PreparedActionRow};
+pub use action_plan::{
+    ActionColumn, ActionPlan, ActionPlanError, ActionRowError, PreparedActionRow,
+};
 pub use actor::{Actor, ActorEquipment, ActorInterest, ActorTarget};
 pub use actor_registry::{ActorConfig, ActorFactory, ActorRegistry};
 pub use checkpoint::CHECKPOINT_VERSION;

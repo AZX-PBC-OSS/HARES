@@ -2084,6 +2084,11 @@ pub struct Dwelling {
     test_panic_on_step: bool,
     #[cfg(debug_assertions)]
     test_assert_panic_on_step: bool,
+    /// Test-only: causes the next observation read
+    /// ([`Dwelling::observe_into`]) to panic, so the caller's per-home
+    /// isolation of a panicking observation can be exercised.
+    #[cfg(any(test, debug_assertions))]
+    test_observe_panic: bool,
     /// Test-only: causes the next thermal invariant check in
     /// [`check_step_invariants`](Self::check_step_invariants) to receive deliberately
     /// broken balance terms, forcing `InvariantViolation { check_name: "thermal_balance" }`.
@@ -3937,6 +3942,8 @@ fn assemble_from_blueprint_with_seed(
         #[cfg(debug_assertions)]
         test_assert_panic_on_step: false,
         #[cfg(any(test, debug_assertions))]
+        test_observe_panic: false,
+        #[cfg(any(test, debug_assertions))]
         test_thermal_invariant_failure: false,
         #[cfg(any(test, debug_assertions))]
         test_hvac_negative_energy_failure: false,
@@ -4390,6 +4397,13 @@ impl Dwelling {
     #[cfg(debug_assertions)]
     pub fn set_test_assert_panic(&mut self) {
         self.test_assert_panic_on_step = true;
+    }
+
+    /// Test-only hook: causes one [`Dwelling::observe_into`] call to panic,
+    /// the fault a batch observation pass isolates per home.
+    #[cfg(any(test, debug_assertions))]
+    pub fn set_test_observe_panic(&mut self) {
+        self.test_observe_panic = true;
     }
 
     /// Test-only hook: causes the thermal invariant check in the next
@@ -5741,6 +5755,11 @@ impl Dwelling {
     /// count, or when a planned actor channel no longer resolves (the
     /// plan froze a field the dwelling's actors no longer publish).
     pub fn observe_into(&self, plan: &ObservationPlan, out: &mut [f64]) -> Result<()> {
+        #[cfg(any(test, debug_assertions))]
+        assert!(
+            !self.test_observe_panic,
+            "test-induced panic in Dwelling::observe_into()"
+        );
         if out.len() != plan.len() {
             return Err(HaresError::Control(format!(
                 "the observation buffer holds {} slots for {} planned fields",

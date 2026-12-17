@@ -3,7 +3,7 @@
 //! for batch simulation, stepping, observation planning, time-grid alignment
 //! and ResStock discovery.
 
-use hares_core::RunResult;
+use hares_core::{ActionRowError, RunResult};
 use hares_types::HaresError;
 use rayon::ThreadPoolBuilder;
 use thiserror::Error;
@@ -12,6 +12,7 @@ mod batch;
 mod observation;
 mod resstock;
 mod snapshot;
+mod step_batch;
 mod steppable;
 mod time_grid;
 
@@ -21,6 +22,7 @@ mod tests;
 pub use batch::Fleet;
 pub use observation::{BatchObservationPlan, FleetObservationPlan};
 pub use snapshot::FleetSnapshot;
+pub use step_batch::{BatchOutput, BatchStepScratch, FleetBatchFailure};
 pub use steppable::SteppableFleet;
 
 /// The report name the fleet appends to every home's config; a home
@@ -253,6 +255,43 @@ pub enum FleetError {
          roster it was compiled over"
     )]
     PlanFleetMismatch { plan: u64, fleet: u64 },
+    #[error(
+        "batch grid voltages hold {got} values for {expected} dwellings: one per-unit voltage \
+         per dwelling"
+    )]
+    BatchVoltageLength { expected: usize, got: usize },
+    #[error(
+        "batch action rows hold {got} values for {dwellings} dwellings of {width} columns: one \
+         row per dwelling"
+    )]
+    BatchActionLength {
+        dwellings: usize,
+        width: usize,
+        got: usize,
+    },
+    #[error(
+        "observation output {observation_index} holds {got} slots for {dwellings} dwellings of \
+         {width} fields: the output holds one row per dwelling"
+    )]
+    BatchOutputLength {
+        observation_index: usize,
+        dwellings: usize,
+        width: usize,
+        got: usize,
+    },
+    #[error(
+        "dwelling {bldg_id} at index {index} configures health_policy.max_clamped_actions: a \
+         batch action row's clamp count lands through that policy, which can end the run \
+         part-way through the batch, so the fleet refuses a batch action row"
+    )]
+    BatchClampedActionLimit { index: usize, bldg_id: i64 },
+    #[error("dwelling {bldg_id} at index {index} refused the action row: {source}")]
+    ActionRowRejected {
+        index: usize,
+        bldg_id: i64,
+        #[source]
+        source: ActionRowError,
+    },
     #[error("restoring dwelling {bldg_id} at index {index} failed: {source}")]
     RestoreFailed {
         index: usize,
