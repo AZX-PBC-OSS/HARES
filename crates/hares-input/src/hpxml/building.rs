@@ -1939,21 +1939,33 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     })
 }
 
-/// Parse HVAC thermostat setpoints from `<HVACControl>`.
+/// Parse and validate HVAC thermostat setpoints from `<HVACControl>`.
 ///
-/// Delegates to the shared `xml_helpers::parse_setpoint_from_control` after
-/// locating the HVACControl node.
+/// Delegates XML extraction to the shared `xml_helpers::parse_setpoint_from_control`
+/// after locating the HVACControl node, and validates every parsed value against
+/// the single-source plausibility band at the HPXML trust boundary so
+/// out-of-band external setpoints fail at parse time rather than entering
+/// `Building` and reaching downstream consumers.
 fn parse_hvac_setpoints(
     details: &XmlNode,
     hvac_type: &str,
     weekday: bool,
 ) -> Result<Option<Vec<f64>>, HpxmlError> {
-    match super::xml_helpers::find_hvac_control(details) {
-        Some(control) => {
-            super::xml_helpers::parse_setpoint_from_control(control, hvac_type, weekday)
-        }
-        None => Ok(None),
-    }
+    let Some(control) = super::xml_helpers::find_hvac_control(details) else {
+        return Ok(None);
+    };
+    let Some(values) =
+        super::xml_helpers::parse_setpoint_from_control(control, hvac_type, weekday)?
+    else {
+        return Ok(None);
+    };
+    let prefix = if hvac_type == "Heating" {
+        "heating"
+    } else {
+        "cooling"
+    };
+    crate::schedule_resolve::validate_setpoint_profile(prefix, &values)?;
+    Ok(Some(values))
 }
 
 fn parse_boundaries(

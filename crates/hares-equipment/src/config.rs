@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 
 mod finite_walk;
 
-/// Machine-readable record of per-hour setpoint widening performed by
-/// HPXML setpoint reconciliation during parsing.  Carried on `EquipmentConfig`
-/// so downstream consumers (dashboards, Python introspection, CSV diagnostics)
+/// Machine-readable record of per-hour strict-inversion midpoint
+/// reconciliation during HPXML parsing. Carried on `EquipmentConfig` so
+/// downstream consumers (dashboards, Python introspection, CSV diagnostics)
 /// can detect and report that the values they see are not the values the user
 /// supplied.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -446,8 +446,8 @@ pub struct EquipmentConfig {
     pub ochre_class: String,
     pub payload: ConfigPayload,
     /// HPXML setpoint reconciliation records for this equipment, if any
-    /// setpoint hours were widened during HPXML parsing.  `None` means
-    /// no reconciliation occurred (all setpoint pairs satisfied the gap).
+    /// strictly inverted hours reconciled to their midpoint during parsing.
+    /// `None` means no hour required reconciliation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setpoints_reconciled: Option<Vec<SetpointReconciliation>>,
     /// ZIP/power-factor sidecar for this equipment instance.

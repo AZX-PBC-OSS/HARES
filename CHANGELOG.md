@@ -13,6 +13,26 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: thermostat setpoint handling for close and inverted heating/
+  cooling pairs. The minimum cooling-minus-heating separation is now the
+  analytical `min_setpoint_gap_c()` (zero for a `deadband_offset` at or
+  below `0.5`, `(2 * offset - 1) * hysteresis` above) instead of a hardcoded
+  `2 * hysteresis` that silently lowered heating setpoints on valid homes
+  and counted false cross-tier deadband events on them, and an HPXML hour
+  whose cooling setpoint sits below its heating setpoint reconciles both
+  axes to the exact midpoint (OpenStudio-HPXML's rule) instead of widening
+  the pair to a symmetric `2 C` band. Construction-time cross-tier setpoint
+  checks no longer emit false warnings for resolver-seeded constants that
+  are shadowed by an active schedule source, and the `IdealThermostat` actor
+  and its registry configuration also accept `deadband_offset` while
+  validating `deadband_c`, `hysteresis_c`, and `deadband_offset` at actor
+  creation, so actor validation uses the same analytical gap as equipment
+  initialization. Three golden manifests are re-captured and the other nine
+  stay bitwise identical, and the OCHRE parity corpus keeps its other twelve
+  fixtures bitwise identical with the inverted fixture's energy and peak
+  divergence from OCHRE's fixed `1 C` gap locked two-sided; the measured
+  deltas are in [docs/python.md](docs/python.md) under "Numeric changes".
+
 - Fixed: ducted ideal-mode HVAC now sizes from the pre-DSE demand. The
   ideal-capacity solve returns the served zone's post-DSE sensible
   demand, while each unit's routing multiplies its delivered air by the

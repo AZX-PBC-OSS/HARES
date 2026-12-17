@@ -185,7 +185,7 @@ fn both_named_constant_deadband_violation_is_a_construction_error() {
     let err = build_err(Some(json!({
         "Gas Furnace": {"setpoint": {
             "heating_setpoint_c": 25.0,
-            "cooling_setpoint_c": 25.0,
+            "cooling_setpoint_c": 24.0,
         }},
     })));
     let message = err.to_string();
@@ -194,7 +194,7 @@ fn both_named_constant_deadband_violation_is_a_construction_error() {
         "the error names the equipment: {message}"
     );
     assert!(
-        message.contains("heating setpoint 25") && message.contains("cooling setpoint 25"),
+        message.contains("heating setpoint 25") && message.contains("cooling setpoint 24"),
         "the error names both constants: {message}"
     );
     assert!(
@@ -203,15 +203,15 @@ fn both_named_constant_deadband_violation_is_a_construction_error() {
     );
 }
 
-/// A heating override against a schedule cooling column whose value sits
-/// below it: the constant is the heating tier and the column the surviving
-/// cooling tier, and the run delivers heating and cooling on the same
-/// steps (the two units' tiers cross). The init's static check cannot see
-/// the surviving schedule, so the run warns once at the first
-/// simultaneous-delivery step, naming the equipment and both tiers, and
-/// counts every such step in the run health.
+/// A heating override above the surviving cooling tier: the constant is the
+/// heating tier and the HPXML profile the surviving cooling tier, and the
+/// run delivers heating and cooling on the same steps (the furnace's tiers
+/// cross, while the schedule column keeps the air conditioner cooling). The
+/// init's static check cannot see the surviving schedule, so the run warns
+/// once at the first simultaneous-delivery step, naming the equipment and
+/// both tiers, and counts every such step in the run health.
 #[test]
-fn a_heating_override_across_the_schedule_cooling_column_warns_once_and_counts() {
+fn a_heating_override_across_the_surviving_cooling_tier_warns_once_and_counts() {
     let dir = tempfile::tempdir().expect("temp dir");
     let schedule_path = dir.path().join("schedule.csv");
     let mut csv = String::from(
@@ -251,7 +251,7 @@ destination = "memory"
         settings: DwellingSettings::new(
             hares_input::SimulationConfig::from_toml(&sim_toml).expect("the config parses"),
             Some(json!({
-                "Gas Furnace": {"setpoint": {"heating_setpoint_c": 25.0}},
+                "Gas Furnace": {"setpoint": {"heating_setpoint_c": 26.0}},
             })),
             1,
             None,
@@ -279,9 +279,8 @@ destination = "memory"
 
     // The warnings: each unit whose tiers cross warns once per run,
     // naming the equipment and both tiers. The furnace's surviving
-    // cooling tier is the HPXML profile (78 F, 25.5556 C) the override
-    // crosses; the air conditioner's surviving heating tier meets the
-    // schedule column's 68 F (20 C) at the same value.
+    // cooling tier is the HPXML profile (78 F, 25.5556 C) below the
+    // override's 26 C heating tier.
     let cross_tier: Vec<_> = run
         .warnings
         .iter()
@@ -289,7 +288,7 @@ destination = "memory"
         .collect();
     assert!(
         cross_tier.iter().any(|w| w.source.as_ref() == "Gas Furnace"
-            && w.message.contains("heating setpoint 25")
+            && w.message.contains("heating setpoint 26")
             && w.message.contains("cooling setpoint 25.5555")),
         "the furnace's override crosses its surviving HPXML cooling tier: {:?}",
         cross_tier
@@ -297,27 +296,24 @@ destination = "memory"
             .map(|w| (&w.source, &w.message))
             .collect::<Vec<_>>()
     );
+    let furnace_warnings = cross_tier
+        .iter()
+        .filter(|w| w.source.as_ref() == "Gas Furnace")
+        .count();
+    assert_eq!(
+        furnace_warnings, 1,
+        "the collision warns once per run for the crossed unit"
+    );
     assert!(
-        cross_tier
+        !cross_tier
             .iter()
-            .any(|w| w.source.as_ref() == "Air Conditioner"
-                && w.message.contains("cooling setpoint 20")),
-        "the schedule column's cooling tier is named: {:?}",
+            .any(|w| w.source.as_ref() == "Air Conditioner"),
+        "the air conditioner's non-inverted pair is not a collision: {:?}",
         cross_tier
             .iter()
             .map(|w| (&w.source, &w.message))
             .collect::<Vec<_>>()
     );
-    for source in ["Gas Furnace", "Air Conditioner"] {
-        let count = cross_tier
-            .iter()
-            .filter(|w| w.source.as_ref() == source)
-            .count();
-        assert!(
-            count <= 1,
-            "the collision warns once per run per equipment: {source} warned {count} times"
-        );
-    }
     for warning in &cross_tier {
         assert!(
             warning.step_index.is_some(),
@@ -325,13 +321,13 @@ destination = "memory"
         );
     }
 
-    // The count: every collision step of both crossed units, exactly once
-    // per step per unit. The single-commit control pass resolves each unit's
-    // setpoint pair once, so the run counts 96 steps x 2 units = 192; the
-    // former two-pass pipeline double-counted each step.
+    // The count: every collision step of the crossed unit, exactly once
+    // per step. The single-commit control pass resolves the unit's setpoint
+    // pair once, so the run counts 96 steps; the former two-pass pipeline
+    // double-counted each step.
     assert_eq!(
-        run.health.cross_tier_deadband_events, 192,
-        "the run health must count each crossed unit once per step (96 x 2)"
+        run.health.cross_tier_deadband_events, 96,
+        "the run health must count the crossed unit once per step (96)"
     );
 }
 
@@ -777,6 +773,107 @@ fn instance_setpoint_override_updates_only_targeted_unit_readback() {
         assert_eq!(
             equipment.heating_setpoint, baseline_equipment.heating_setpoint,
             "{sibling} keeps its baseline source rather than reading the targeted unit's constant"
+        );
+    }
+}
+
+/// The ResStock `bldg0352714` home: a gas furnace whose HPXML `HVACControl`
+/// declares a non-inverted 75 F / 78 F heating/cooling pair (gap ~1.67 C)
+/// over its county weather, with no schedule-file setpoint column.
+fn bldg0352714_dwelling() -> Dwelling {
+    let root = project_root();
+    let sim_toml = r#"
+start_time = "2018-01-01T00:00:00-08:00"
+duration = 86400
+time_res = 900
+warmup = "disabled"
+master_seed = 0
+
+[[reports]]
+name = "frame"
+selection = { verbosity = 8 }
+destination = "memory"
+"#;
+    let config = DwellingConfig {
+        hpxml: InputSource::Path(root.join("tests/fixtures/resstock/2025.1/bldg0352714/home.xml")),
+        schedule: Some(InputSource::Path(
+            root.join("tests/fixtures/resstock/2025.1/bldg0352714/in.schedules.csv"),
+        )),
+        weather: WeatherInput::Path(
+            root.join("tests/fixtures/resstock/2025.1/weather/G5300330_2018.csv"),
+        ),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(
+            hares_input::SimulationConfig::from_toml(sim_toml).expect("the config parses"),
+            None,
+            1,
+            None,
+        ),
+    };
+    Dwelling::from_config(config).expect("the bldg0352714 dwelling builds")
+}
+
+/// `bldg0352714`'s non-inverted 75 F / 78 F pair must survive HPXML
+/// resolution verbatim: the 75 F heating setpoint is the tier the engine
+/// reads, with no reconciliation record and no cross-tier warning. The old
+/// 2 C floor silently lowered this valid pair to 23.72 C.
+#[test]
+fn resstock_non_inverted_setpoints_pass_through_verbatim() {
+    let mut dwelling = bldg0352714_dwelling();
+
+    let expected_heating_c = hares_physics::units::temperature_f_to_c(75.0);
+    let model = dwelling.resolved_model();
+    let furnace = model
+        .equipment
+        .iter()
+        .find(|eq| eq.name == "Gas Furnace")
+        .expect("the bldg0352714 gas furnace assembles");
+    match furnace
+        .heating_setpoint
+        .as_ref()
+        .expect("the furnace reads a heating setpoint")
+    {
+        hares_input::SetpointSource::Hpxml { weekday_c, .. } => {
+            assert!(
+                (weekday_c[0] - expected_heating_c).abs() < 1e-9,
+                "the 75 F heating setpoint must pass through verbatim, got {} C",
+                weekday_c[0]
+            );
+        }
+        other => panic!("expected the HPXML profile source, got {other:?}"),
+    }
+
+    let reconciliations = dwelling
+        .setpoints_reconciled()
+        .get("Gas Furnace")
+        .expect("the furnace's reconciliation slot is recorded");
+    assert!(
+        reconciliations.is_none(),
+        "the non-inverted pair must not be reconciled, got {reconciliations:?}"
+    );
+
+    let warnings = dwelling.take_warnings();
+    assert!(
+        !warnings.iter().any(|w| w.source.as_ref() == "Gas Furnace"),
+        "the non-inverted pair must raise no construction warning: {warnings:?}"
+    );
+
+    // The run reads the same verbatim tier: the furnace's runtime setpoint is
+    // the profile's 75 F on the 75 F hours and 69 F on the setback hours, so
+    // the fix reaches the engine, not only the resolved read-back.
+    dwelling.simulate().expect("the run completes");
+    let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+    let setpoints = column_values(&batches, "Gas Furnace Setpoint (C)");
+    assert_eq!(setpoints.len(), 96, "24 h at 900 s");
+    for (step, value) in setpoints.iter().enumerate() {
+        let hour = (step / 4) % 24;
+        let expected_f = if hour == 0 || hour >= 10 { 75.0 } else { 69.0 };
+        let expected_c = hares_physics::units::temperature_f_to_c(expected_f);
+        assert_eq!(
+            value.to_bits(),
+            expected_c.to_bits(),
+            "step {step} (hour {hour}): the runtime heating setpoint must be the HPXML profile's \
+             {expected_f} F verbatim, got {value} C"
         );
     }
 }

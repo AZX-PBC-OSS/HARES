@@ -10311,12 +10311,13 @@ mod tests {
             });
         }
 
-        // Thermostat: effective setpoints must be physically valid.
+        // Thermostat: effective setpoints must keep the analytical minimum
+        // separation the signal tier enforces.
         let eff = tstat.effective_setpoints();
-        let deadband = 2.0 * tstat.thermostat.hysteresis_c;
+        let deadband = tstat.thermostat.min_setpoint_gap_c();
         assert!(
-            eff.cooling_c > eff.heating_c + deadband,
-            "after 100 random steps, thermostat cooling {} must exceed heating {} + deadband {}",
+            eff.cooling_c >= eff.heating_c + deadband,
+            "after 100 random steps, thermostat cooling {} must be at least heating {} + deadband {}",
             eff.cooling_c,
             eff.heating_c,
             deadband,

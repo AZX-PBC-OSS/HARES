@@ -593,9 +593,9 @@ fn the_setpoint_plausibility_band_is_inclusive_at_its_edges() {
 }
 
 /// The HPXML path's setpoints validate the same way: a heating season
-/// constant that resolves outside the plausible band fails the
-/// construction naming the value, at the equipment resolution where the
-/// profile derives -- before any column could be read.
+/// constant that resolves outside the plausible band fails at the HPXML
+/// parse trust boundary naming the side and the resolved value, before
+/// entering `Building` or any downstream equipment resolver.
 #[test]
 fn an_implausible_hpxml_setpoint_fails_construction() {
     let xml = format!(
@@ -648,16 +648,8 @@ fn an_implausible_hpxml_setpoint_fails_construction() {
 </HPXML>"#,
         offending_f = 160.0,
     );
-    let building = hares_input::hpxml::building::parse_building(&xml).expect("the HPXML parses");
-    let error = resolve_equipment(
-        &building,
-        None,
-        None,
-        &repo_defaults(),
-        None,
-        &mut Vec::new(),
-    )
-    .expect_err("the implausible HPXML setpoint is a construction error");
+    let error = hares_input::hpxml::parse_hpxml_str(&xml)
+        .expect_err("the implausible HPXML setpoint must fail at parse time");
     let message = error.to_string();
     assert!(
         message.contains("heating") && (message.contains("71.11") || message.contains("71.1")),
@@ -665,18 +657,91 @@ fn an_implausible_hpxml_setpoint_fails_construction() {
     );
 }
 
-/// The Ideal HVAC path takes the same building setpoint profiles every
-/// heating system takes (`apply_building_setpoint_profiles` hands the
-/// Ideal HVAC its heating and cooling sources from the HVACControl), so
-/// the plausibility band holds there too: a 160 F heating setpoint that a
-/// gas-furnace home refuses at construction an IdealHVAC home refuses
-/// identically, naming the side, the elements and the value. The ideal
-/// solver would otherwise back-calculate whatever load holds 71.11 C and
-/// run the year silently at it.
+/// Reconciliation must not launder invalid input into a plausible midpoint:
+/// 160 F heating and 40 F cooling are individually outside the 5 to 40 C
+/// band, even though their strict-inversion midpoint is inside it. Both are
+/// rejected at the HPXML parse boundary before entering `Building`.
+#[test]
+fn inverted_implausible_hpxml_setpoints_are_rejected_before_reconciliation() {
+    let xml =
+        std::fs::read_to_string(repo_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"))
+            .expect("the base HPXML reads")
+            .replace(
+                "<SetpointTempHeatingSeason>68.0</SetpointTempHeatingSeason>",
+                "<SetpointTempHeatingSeason>160.0</SetpointTempHeatingSeason>",
+            )
+            .replace(
+                "<SetpointTempCoolingSeason>78.0</SetpointTempCoolingSeason>",
+                "<SetpointTempCoolingSeason>40.0</SetpointTempCoolingSeason>",
+            );
+    let error = hares_input::hpxml::parse_hpxml_str(&xml)
+        .expect_err("the original out-of-band setpoints must fail at parse time");
+    let message = error.to_string();
+    assert!(
+        message.contains("heating") && (message.contains("71.11") || message.contains("71.1")),
+        "the error names the original invalid heating value: {message}"
+    );
+}
+
+/// An HPXML document whose `<HVACControl>` sits outside `<Systems><HVAC>`
+/// (found via `find_hvac_control`'s descendant fallback) must still validate
+/// its building-level setpoint profiles at parse time. Otherwise an
+/// out-of-band inverted pair such as 160 F heating / 40 F cooling (71.11 C /
+/// 4.44 C) would enter `Building` and later be laundered by hour-0 midpoint
+/// reconciliation into 37.78 C, inside the [5, 40] C band.
+#[test]
+fn out_of_band_hpxml_setpoints_outside_systems_hvac_are_rejected() {
+    let inverted_xml = r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+  <Building>
+    <BuildingDetails>
+      <BuildingSummary>
+        <Site><SiteType>suburban</SiteType></Site>
+        <BuildingConstruction>
+          <ConditionedFloorArea units="m2">200</ConditionedFloorArea>
+          <ConditionedBuildingVolume units="m3">500</ConditionedBuildingVolume>
+          <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+          <NumberofBedrooms>3</NumberofBedrooms>
+        </BuildingConstruction>
+      </BuildingSummary>
+      <Enclosure><Walls /></Enclosure>
+      <HVACControl>
+        <SetpointTempHeatingSeason>160.0</SetpointTempHeatingSeason>
+        <SetpointTempCoolingSeason>40.0</SetpointTempCoolingSeason>
+      </HVACControl>
+    </BuildingDetails>
+  </Building>
+</HPXML>"#;
+
+    let error = hares_input::hpxml::parse_hpxml_str(inverted_xml)
+        .expect_err("out-of-band HPXML setpoints outside <Systems><HVAC> must fail at parse time");
+    let message = error.to_string();
+    assert!(
+        message.contains("heating") && (message.contains("71.11") || message.contains("71.1")),
+        "the parse error names the out-of-band heating value: {message}"
+    );
+
+    // Cooling out-of-band alone must also fail at parse time.
+    let cooling_out_of_band_xml = inverted_xml.replace(
+        "<SetpointTempHeatingSeason>160.0</SetpointTempHeatingSeason>",
+        "<SetpointTempHeatingSeason>68.0</SetpointTempHeatingSeason>",
+    );
+    let error = hares_input::hpxml::parse_hpxml_str(&cooling_out_of_band_xml)
+        .expect_err("out-of-band cooling setpoint outside <Systems><HVAC> must fail at parse time");
+    let message = error.to_string();
+    assert!(
+        message.contains("cooling") && (message.contains("4.44") || message.contains("4.4")),
+        "the parse error names the out-of-band cooling value: {message}"
+    );
+}
+
+/// The Ideal HVAC path validates building setpoint profiles both at HPXML
+/// parse time and as resolve-time defense in `apply_building_setpoint_profiles`
+/// when a programmatic `Building` carries an out-of-band profile directly.
 #[test]
 fn an_implausible_hpxml_setpoint_fails_the_ideal_hvac_construction_too() {
-    let xml = format!(
-        r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+    let make_xml = |heating_f: f64| {
+        format!(
+            r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
   <Building>
     <BuildingDetails>
       <BuildingSummary>
@@ -692,7 +757,7 @@ fn an_implausible_hpxml_setpoint_fails_the_ideal_hvac_construction_too() {
       <Systems>
         <HVAC>
           <HVACControl>
-            <SetpointTempHeatingSeason>{offending_f}</SetpointTempHeatingSeason>
+            <SetpointTempHeatingSeason>{heating_f}</SetpointTempHeatingSeason>
           </HVACControl>
           <HVACPlant>
             <HeatingSystem>
@@ -708,10 +773,23 @@ fn an_implausible_hpxml_setpoint_fails_the_ideal_hvac_construction_too() {
     </BuildingDetails>
   </Building>
 </HPXML>"#,
-        offending_f = 160.0,
+        )
+    };
+    let parse_error = hares_input::hpxml::parse_hpxml_str(&make_xml(160.0))
+        .expect_err("the Ideal HVAC home's implausible setpoint fails at parse time");
+    let parse_msg = parse_error.to_string();
+    assert!(
+        parse_msg.contains("heating")
+            && (parse_msg.contains("71.11") || parse_msg.contains("71.1")),
+        "the parse error names the side and the resolved value: {parse_msg}"
     );
-    let building = hares_input::hpxml::building::parse_building(&xml).expect("the HPXML parses");
-    let error = resolve_equipment(
+
+    // Resolve-time defense: a directly mutated `Building` carrying an
+    // out-of-band profile is still rejected when Ideal HVAC resolves it.
+    let mut building = hares_input::hpxml::building::parse_building(&make_xml(68.0))
+        .expect("the valid HPXML parses");
+    building.heating_weekday_setpoints_c = Some(vec![temperature_f_to_c(160.0); 24]);
+    let resolve_error = resolve_equipment(
         &building,
         None,
         None,
@@ -719,11 +797,11 @@ fn an_implausible_hpxml_setpoint_fails_the_ideal_hvac_construction_too() {
         None,
         &mut Vec::new(),
     )
-    .expect_err("the Ideal HVAC home's implausible setpoint is a construction error");
-    let message = error.to_string();
+    .expect_err("the Ideal HVAC resolver rejects an out-of-band building profile");
+    let resolve_msg = resolve_error.to_string();
     assert!(
-        message.contains("heating") && (message.contains("71.11") || message.contains("71.1")),
-        "the error names the side and the resolved value, identically to the \
-         gas-furnace case: {message}"
+        resolve_msg.contains("heating")
+            && (resolve_msg.contains("71.11") || resolve_msg.contains("71.1")),
+        "the resolve error names the side and the resolved value: {resolve_msg}"
     );
 }

@@ -1870,9 +1870,20 @@ pub(crate) fn cross_tier_setpoint_warnings(
     let Some(sp) = data.get(SETPOINT_OBJECT_KEY).and_then(Value::as_object) else {
         return Vec::new();
     };
-    let named_constant = |side: &str| match sp.get(&format!("{side}_setpoint_c")) {
-        None | Some(Value::Null) => None,
-        Some(value) => value.as_f64(),
+    // A `*_setpoint_c` the resolver seeded from the axis's own schedule
+    // source is not a user-named constant: the source is the surviving
+    // tier and the scan reads it directly below. Only an axis with no
+    // active source (a genuine constant, an override's among them) is a
+    // named constant here.
+    let named_constant = |side: &str| {
+        match sp.get(&format!("{side}_setpoint_source")) {
+            None | Some(Value::Null) => {}
+            Some(_) => return None,
+        }
+        match sp.get(&format!("{side}_setpoint_c")) {
+            None | Some(Value::Null) => None,
+            Some(value) => value.as_f64(),
+        }
     };
     let surviving_source = |side: &str| match sp.get(&format!("{side}_setpoint_source")) {
         None | Some(Value::Null) => None,
@@ -4545,6 +4556,50 @@ pub(super) mod tests {
         assert!(
             super::cross_tier_setpoint_warnings("Gas Furnace", &null_source).is_empty(),
             "a null source names no schedule"
+        );
+    }
+
+    /// A resolver-seeded `*_setpoint_c` beside the axis's own active
+    /// `*_setpoint_source` is not a user-named constant: the source is the
+    /// surviving tier, so the pair scan reads it directly and the seeded
+    /// constant never fires a false crossing. On the fleet this was a
+    /// construction warning on every resolved HPXML profile.
+    #[test]
+    fn cross_tier_scan_ignores_resolver_seeded_constant_beside_its_source() {
+        use hares_types::ScheduleSourceConfig;
+
+        let base_cfg = gas_furnace_spec()
+            .typed_config
+            .expect("the spec carries its typed config")
+            .typed::<GasFurnaceConfig>()
+            .expect("the furnace's typed config reads");
+        let profile = |value: f64| ScheduleSourceConfig::DailyProfile {
+            weekday: [value; 24],
+            weekend: [value; 24],
+            month_multipliers: [1.0; 12],
+            max_value: 1.0,
+        };
+        // The resolver stamps both the constant and the source: heating is
+        // seeded at 26 C and the surviving cooling schedule's coldest step is
+        // 18 C, a crossing the scan must not attribute to the constant.
+        let seeded = GasFurnaceConfig {
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: Some(26.0),
+                heating_setpoint_source: Some(profile(26.0)),
+                cooling_setpoint_source: Some(profile(18.0)),
+                ..HvacSetpointConfig::default()
+            },
+            ..base_cfg.clone()
+        };
+        let cfg = hares_equipment::EquipmentConfig::from_typed(
+            "Gas Furnace".to_string(),
+            "Gas Furnace".to_string(),
+            seeded,
+        )
+        .unwrap();
+        assert!(
+            super::cross_tier_setpoint_warnings("Gas Furnace", &cfg).is_empty(),
+            "a resolver-seeded constant beside its active source is not a named constant"
         );
     }
 

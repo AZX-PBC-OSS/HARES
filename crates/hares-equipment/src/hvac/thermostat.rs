@@ -27,7 +27,7 @@ pub struct ThermostatConfig {
     /// - turn_on  = setpoint − hvac_dir × hysteresis × (1 − offset)
     /// - turn_off = setpoint + hvac_dir × hysteresis × offset
     ///
-    /// With offset=0 the thresholds are symmetric (standard hysteresis).
+    /// With offset=0.5 the thresholds are symmetric (standard hysteresis).
     /// With offset=0.2 (default) the setpoint sits near the top of the deadband
     /// for heating, matching lab measurements from OCHRE.
     ///
@@ -64,6 +64,27 @@ impl ThermostatConfig {
     /// Checks a band for this thermostat's class.
     fn validate_band(&self, band_c: f64) -> crate::Result<()> {
         validate_thermostat_band_c(self.band_class, self.band_field(), band_c)
+    }
+
+    /// The minimum cooling-minus-heating separation that prevents simultaneous
+    /// heating and cooling eligibility.
+    ///
+    /// With the threshold convention
+    /// `turn_on = setpoint - dir*hysteresis*(1 - offset)` and
+    /// `turn_off = setpoint + dir*hysteresis*offset`, the heating turn-off
+    /// edge meets the cooling turn-on edge when
+    /// `cooling - heating = (2*offset - 1)*hysteresis`. For
+    /// `offset <= 0.5` that bound is non-positive, so any non-inverted pair
+    /// prevents simultaneous heating and cooling eligibility and the minimum
+    /// gap is zero; for `offset > 0.5` the pair must be separated by at least
+    /// `(2*offset - 1)*hysteresis`.
+    #[must_use]
+    pub fn min_setpoint_gap_c(&self) -> f64 {
+        if self.deadband_offset > 0.5 {
+            (2.0 * self.deadband_offset - 1.0) * self.hysteresis_c
+        } else {
+            0.0
+        }
     }
 
     pub fn validate(&mut self, env: &EnvironmentState) -> crate::Result<()> {
@@ -122,19 +143,36 @@ pub struct ThermalSetpoints {
 }
 
 impl ThermalSetpoints {
-    pub fn validate_for_deadband(self, hysteresis_c: f64) -> crate::Result<()> {
-        if self.cooling_c - self.heating_c < 2.0 * hysteresis_c {
+    /// The strict-inversion reconciliation of the OpenStudio-HPXML rule:
+    /// when the cooling setpoint sits below the heating setpoint, both axes
+    /// move to their midpoint; equal and non-inverted pairs return `None`.
+    #[must_use]
+    pub fn reconcile_inverted_to_midpoint(self) -> Option<Self> {
+        if self.cooling_c < self.heating_c {
+            let midpoint = 0.5 * (self.heating_c + self.cooling_c);
+            Some(Self {
+                heating_c: midpoint,
+                cooling_c: midpoint,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Checks that the cooling-minus-heating separation is at least
+    /// `min_gap_c` (the caller's [`ThermostatConfig::min_setpoint_gap_c`]
+    /// or an explicit override band).
+    pub fn validate_for_deadband(self, min_gap_c: f64) -> crate::Result<()> {
+        if self.cooling_c - self.heating_c < min_gap_c {
             return Err(HaresError::Equipment(format!(
-                "invalid setpoints: cooling-heating must be >= {}C, got {}",
-                2.0 * hysteresis_c,
+                "invalid setpoints: cooling-heating must be >= {min_gap_c}C, got {}",
                 self.cooling_c - self.heating_c
             )));
         }
         Ok(())
     }
 
-    pub fn reconcile_for_deadband(self, hysteresis_c: f64) -> Self {
-        let min_gap = 2.0 * hysteresis_c;
+    pub fn reconcile_for_deadband(self, min_gap: f64) -> Self {
         let gap = self.cooling_c - self.heating_c;
         if gap < min_gap {
             let avg = 0.5 * (self.heating_c + self.cooling_c);
@@ -175,11 +213,10 @@ impl ThermalSetpoints {
     /// band, and the dwelling's init wrapper prefixes the equipment.
     pub fn reconcile_for_deadband_keeping_named(
         self,
-        hysteresis_c: f64,
+        min_gap: f64,
         heating_named: bool,
         cooling_named: bool,
     ) -> crate::Result<Self> {
-        let min_gap = 2.0 * hysteresis_c;
         let gap = self.cooling_c - self.heating_c;
         if gap >= min_gap {
             return Ok(self);
@@ -218,7 +255,7 @@ impl ThermalSetpoints {
                     cooling_c: self.cooling_c,
                 })
             }
-            (false, false) => Ok(self.reconcile_for_deadband(hysteresis_c)),
+            (false, false) => Ok(self.reconcile_for_deadband(min_gap)),
         }
     }
 
@@ -456,6 +493,9 @@ pub struct ThermostatFsm {
     /// The configured band, which the release form restores after a named
     /// signal set the band for an event.
     configured_hysteresis_c: f64,
+    /// An explicitly configured Ideal HVAC deadband. This is derived from the
+    /// equipment config on every init, so it needs no checkpointed field.
+    configured_explicit_band_c: Option<f64>,
     /// Count of deadband collisions where `heat_turn_on >= cool_turn_on`
     /// in `update_mode()`. Gated on `observe` for diagnostic CSV output.
     #[cfg(feature = "observe")]
@@ -528,6 +568,7 @@ impl ThermostatFsm {
             mode_start_at: None,
             last_mode_switch_at: None,
             configured_hysteresis_c: thermostat.hysteresis_c,
+            configured_explicit_band_c: None,
             thermostat,
             static_setpoints,
             schedule_setpoints: None,
@@ -556,6 +597,13 @@ impl ThermostatFsm {
         self.configured_hysteresis_c = self.thermostat.hysteresis_c;
         self.validate_setpoint_band()?;
         Ok(())
+    }
+
+    /// Records the explicit band from the equipment config. Unlike a
+    /// signal-installed event band, this is reconstructed on every init before
+    /// checkpoint restore, so retaining it outside the checkpoint is lossless.
+    pub(crate) fn set_configured_explicit_band_c(&mut self, band_c: Option<f64>) {
+        self.configured_explicit_band_c = band_c;
     }
 
     /// The setpoint plausibility band at the thermostat boundary: every
@@ -727,22 +775,15 @@ impl ThermostatFsm {
 
     /// The runtime cross-tier deadband check: the resolved pair (the
     /// override constants and the surviving schedule tier among them)
-    /// sat below the pair's required deadband, the collision the init's
+    /// sat below the pair's required separation, the collision the init's
     /// static check cannot see because it reads the statics alone. The
-    /// required band follows the pair's provenance: a pair the control
-    /// tier installed was required to satisfy the band it set (the
-    /// hysteresis in force after `apply_thermal_setpoint_signal`), a pair
-    /// the config or the schedule resolves answers to the init's
-    /// `2 x hysteresis` rule. Every violating step counts; the run's
-    /// first also parks the pair for the owning equipment to raise as a
-    /// run warning naming both tiers.
+    /// required separation is an explicitly configured band when present, else
+    /// the analytical minimum separation of the hysteresis in force. Every
+    /// violating step counts; the run's first
+    /// also parks the pair for the owning equipment to raise as a run
+    /// warning naming both tiers.
     fn note_cross_tier_deadband(&mut self, setpoints: &ThermalSetpoints) {
-        let hysteresis_c = self.thermostat.hysteresis_c;
-        let required_gap_c = if self.runtime_setpoints.is_some() {
-            hysteresis_c
-        } else {
-            2.0 * hysteresis_c
-        };
+        let required_gap_c = self.required_setpoint_gap_c();
         if setpoints.cooling_c - setpoints.heating_c >= required_gap_c {
             return;
         }
@@ -752,6 +793,16 @@ impl ThermostatFsm {
             self.pending_cross_tier_warning =
                 Some((setpoints.heating_c, setpoints.cooling_c, required_gap_c));
         }
+    }
+
+    /// The separation the resolved setpoint pair must keep. An explicitly
+    /// configured band wins; otherwise the analytical minimum separation of
+    /// the hysteresis currently in force. A signal that named its own deadband
+    /// validates that pair against the band it carried directly, so the band
+    /// does not need to persist here for later signals.
+    fn required_setpoint_gap_c(&self) -> f64 {
+        self.configured_explicit_band_c
+            .unwrap_or_else(|| self.thermostat.min_setpoint_gap_c())
     }
 
     /// Takes the run's first cross-tier collision's resolved pair, if it
@@ -1223,8 +1274,11 @@ impl ThermostatFsm {
     /// delta carrying neither delta) is stored as is, with no gap check: the
     /// release hands both axes back to the schedule and the band back to its
     /// configured value. Otherwise the effective cooling-heating gap must be
-    /// at least the required deadband: the signal's `deadband_c` when it
-    /// carries one, else `2 × hysteresis_c`. A named axis is never moved.
+    /// at least the required separation: the signal's `deadband_c` when it
+    /// carries one, else an explicitly configured band when present, else the
+    /// analytical [`ThermostatConfig::min_setpoint_gap_c`] of the hysteresis in
+    /// force.
+    /// A named axis is never moved.
     /// When one axis is named, a gap violation moves the other one away from
     /// it, as a thermostat in auto mode pushes the opposite setpoint, and is
     /// logged; when both are named, it is rejected. A `ThermalSetpoint`
@@ -1275,7 +1329,7 @@ impl ThermostatFsm {
         };
 
         if heating_named || cooling_named {
-            let required_gap_c = band_c.unwrap_or(2.0 * self.thermostat.hysteresis_c);
+            let required_gap_c = band_c.unwrap_or_else(|| self.required_setpoint_gap_c());
             let effective = base.with_control_override(Some(candidate));
             let gap_c = effective.cooling_c - effective.heating_c;
             if gap_c < required_gap_c {
@@ -1506,11 +1560,96 @@ pub(super) mod tests {
         err
     }
 
+    /// The analytical minimum separation preventing simultaneous heating and
+    /// cooling eligibility: zero at or below a 0.5 offset (every non-inverted
+    /// pair satisfies it), and the exact edge-meeting separation above it.
+    #[test]
+    fn min_setpoint_gap_c_is_zero_at_or_below_a_half_offset() {
+        for offset in [0.0, 0.2, 0.5] {
+            let config = ThermostatConfig {
+                deadband_offset: offset,
+                ..ThermostatConfig::default()
+            };
+            assert_eq!(config.min_setpoint_gap_c(), 0.0, "offset {offset}");
+        }
+        for (offset, hysteresis, expected) in [(0.75, 1.0, 0.5), (0.6, 2.0, 0.4), (1.0, 0.5, 0.5)] {
+            let config = ThermostatConfig {
+                deadband_offset: offset,
+                hysteresis_c: hysteresis,
+                ..ThermostatConfig::default()
+            };
+            assert!(
+                (config.min_setpoint_gap_c() - expected).abs() < 1e-12,
+                "offset {offset}, hysteresis {hysteresis}: {}",
+                config.min_setpoint_gap_c()
+            );
+        }
+    }
+
+    /// The OpenStudio-HPXML strict-inversion reconciliation: only a cooling
+    /// setpoint below the heating setpoint moves, to the pair's midpoint.
+    #[test]
+    fn reconcile_inverted_to_midpoint_moves_only_strict_inversions() {
+        let inverted = ThermalSetpoints {
+            heating_c: 24.0,
+            cooling_c: 20.0,
+        };
+        assert_eq!(
+            inverted.reconcile_inverted_to_midpoint(),
+            Some(ThermalSetpoints {
+                heating_c: 22.0,
+                cooling_c: 22.0,
+            })
+        );
+        for pair in [
+            ThermalSetpoints {
+                heating_c: 20.0,
+                cooling_c: 24.0,
+            },
+            ThermalSetpoints {
+                heating_c: 21.0,
+                cooling_c: 21.0,
+            },
+        ] {
+            assert_eq!(pair.reconcile_inverted_to_midpoint(), None, "{pair:?}");
+        }
+    }
+
+    /// A non-inverted pair up to a 0.5 C gap prevents simultaneous heating and
+    /// cooling eligibility at the default offset: the heating turn-on stays
+    /// below the cooling turn-on, so the FSM has a non-empty deadband and
+    /// never has both modes eligible at once. Proved at both the 60 s cycling
+    /// and 900 s ideal resolutions.
+    #[test]
+    fn a_narrow_non_inverted_pair_never_overlaps_at_the_default_offset() {
+        for time_res in [ChronoDuration::seconds(60), ChronoDuration::seconds(900)] {
+            for gap in [0.0, 0.5] {
+                let setpoints = ThermalSetpoints {
+                    heating_c: 21.0,
+                    cooling_c: 21.0 + gap,
+                };
+                let mut fsm = ThermostatFsm::new(setpoints);
+                assert_eq!(fsm.thermostat.min_setpoint_gap_c(), 0.0, "gap {gap}");
+                let ((heat_on, heat_off), (cool_on, _)) = fsm.band_edges();
+                assert!(
+                    heat_on < cool_on,
+                    "gap {gap}, {time_res:?}: the heating and cooling bands overlap"
+                );
+                let mut env = env_with_zone_temp(0.5 * (heat_off + cool_on));
+                env.time_res = time_res;
+                let mode = fsm.update_mode(&env, ZoneId(1)).unwrap();
+                assert_eq!(mode, ThermostatMode::Deadband, "gap {gap}, {time_res:?}");
+            }
+        }
+    }
+
     #[test]
     fn both_named_setpoints_violating_the_gap_are_rejected() {
         let mut fsm = fsm_20_24();
-        // Gap 1 against the required 2 x hysteresis (2), and an inversion.
-        for (h, c) in [(23.0, 24.0), (30.0, 25.0)] {
+        // A 0.75 offset requires a 0.5 C gap: a 0.4 gap and an inversion both
+        // reject a both-named signal.
+        fsm.thermostat.deadband_offset = 0.75;
+        for (h, c) in [(23.0, 23.4), (30.0, 25.0)] {
             let err = assert_rejected_without_state_change(
                 &mut fsm,
                 &thermal_setpoint(Some(h), Some(c), None),
@@ -1528,15 +1667,78 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_unbanded_signal_falls_back_to_the_configured_minimum_gap() {
+        let mut fsm = fsm_20_24();
+        // A banded event installs its own band for the pair it carries. At the
+        // default offset the analytical minimum is zero, so a later signal
+        // without a band answers to that minimum, not the event band.
+        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(Some(21.0), None, Some(2.0)))
+            .expect("the banded event applies");
+        assert_eq!(fsm.thermostat.min_setpoint_gap_c(), 0.0);
+
+        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(Some(20.0), Some(21.0), None))
+            .expect("the unbanded signal answers to the configured minimum gap");
+        assert_eq!(
+            fsm.runtime_setpoints,
+            Some(RuntimeSetpointOverride {
+                heating_c: Some(20.0),
+                cooling_c: Some(21.0),
+            })
+        );
+    }
+
+    #[test]
+    fn an_unbanded_signal_answers_to_a_configured_explicit_band() {
+        let mut fsm = fsm_20_24();
+        // An explicit configured band outlives every signal, so an unbanded
+        // signal below it is rejected against the configured band.
+        fsm.set_configured_explicit_band_c(Some(1.0));
+        let err = assert_rejected_without_state_change(
+            &mut fsm,
+            &thermal_setpoint(Some(20.0), Some(20.5), None),
+        );
+        assert!(
+            err.to_string().contains("required deadband 1"),
+            "the configured explicit band is the rejection reason: {err}"
+        );
+    }
+
+    #[test]
+    fn deadband_offset_above_half_scales_the_live_hysteresis_gap() {
+        let mut fsm = fsm_20_24();
+        fsm.thermostat.deadband_offset = 0.75;
+        // A banded event installs its 2 C band as the live hysteresis; the
+        // 0.75 offset then requires exactly (2*0.75 - 1) * 2 = 1 C from a
+        // later unbanded signal.
+        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(Some(21.0), None, Some(2.0)))
+            .expect("the banded event applies");
+        assert_eq!(fsm.thermostat.min_setpoint_gap_c(), 1.0);
+
+        let err = assert_rejected_without_state_change(
+            &mut fsm,
+            &thermal_setpoint(Some(20.0), Some(20.8), None),
+        );
+        assert!(
+            err.to_string().contains("required deadband 1"),
+            "the live hysteresis scales the minimum gap: {err}"
+        );
+        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(Some(20.0), Some(21.0), None))
+            .expect("a pair at the scaled minimum is accepted");
+    }
+
+    #[test]
     fn a_gap_equal_to_the_required_deadband_is_accepted_unchanged() {
         let mut fsm = fsm_20_24();
-        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(Some(21.0), Some(23.0), None))
+        // Offset 0.75 requires 0.5 C; a pair exactly 0.5 apart is accepted as
+        // written.
+        fsm.thermostat.deadband_offset = 0.75;
+        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(Some(21.0), Some(21.5), None))
             .unwrap();
         assert_eq!(
             fsm.runtime_setpoints,
             Some(RuntimeSetpointOverride {
                 heating_c: Some(21.0),
-                cooling_c: Some(23.0),
+                cooling_c: Some(21.5),
             })
         );
     }
@@ -1544,13 +1746,14 @@ pub(super) mod tests {
     #[test]
     fn a_named_heating_setpoint_pushes_the_unnamed_cooling_setpoint() {
         let mut fsm = fsm_20_24();
+        fsm.thermostat.deadband_offset = 0.75;
         fsm.schedule_setpoints = Some(ScheduleSetpoints {
             heating_c: Some(22.0),
             cooling_c: Some(23.0),
             ..ScheduleSetpoints::default()
         });
         // Heating 23 by delta against cooling 23: the named heating stays and
-        // the cooling setpoint moves to keep the 2 x hysteresis gap.
+        // the cooling setpoint moves to keep the required 0.5 C gap.
         fsm.apply_thermal_setpoint_signal(&hares_types::ControlSignal::ThermalSetpointDelta {
             heating_delta_c: Some(1.0),
             cooling_delta_c: None,
@@ -1558,20 +1761,21 @@ pub(super) mod tests {
         .unwrap();
         let effective = fsm.effective_setpoints();
         assert_eq!(effective.heating_c, 23.0);
-        assert_eq!(effective.cooling_c, 25.0);
+        assert_eq!(effective.cooling_c, 23.5);
         assert_eq!(fsm.setpoint_violation_count, 1);
     }
 
     #[test]
     fn a_named_cooling_setpoint_is_honoured_and_pushes_heating_down() {
         let mut fsm = fsm_20_24();
-        // A pre-cool to 21 against heating 20: the named cooling setpoint
-        // holds and heating moves down to keep the gap.
-        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(None, Some(21.0), None))
+        fsm.thermostat.deadband_offset = 0.75;
+        // A pre-cool to 20.3 against heating 20: the named cooling setpoint
+        // holds and heating moves down to keep the required 0.5 C gap.
+        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(None, Some(20.3), None))
             .unwrap();
         let effective = fsm.effective_setpoints();
-        assert_eq!(effective.cooling_c, 21.0);
-        assert_eq!(effective.heating_c, 19.0);
+        assert_eq!(effective.cooling_c, 20.3);
+        assert_eq!(effective.heating_c, 19.8);
 
         // With a named band, the gap is that band and it becomes the
         // hysteresis.
@@ -1607,7 +1811,8 @@ pub(super) mod tests {
     #[test]
     fn reconciliation_keeps_the_named_axis_and_opens_the_gap_on_the_other() {
         // Heating named at 25 C against an unnamed cooling axis seeded at
-        // 25.5556: the cooling axis opens the gap, the named axis stays.
+        // 25.5556: the cooling axis opens the required 1 C gap, the named
+        // axis stays.
         let kept = ThermalSetpoints {
             heating_c: 25.0,
             cooling_c: 25.5556,
@@ -1615,7 +1820,7 @@ pub(super) mod tests {
         .reconcile_for_deadband_keeping_named(1.0, true, false)
         .expect("the one-named case reconciles");
         assert_eq!(kept.heating_c, 25.0);
-        assert_eq!(kept.cooling_c, 27.0);
+        assert_eq!(kept.cooling_c, 26.0);
 
         // Cooling named: the heating axis opens the gap.
         let kept = ThermalSetpoints {
@@ -1624,7 +1829,7 @@ pub(super) mod tests {
         }
         .reconcile_for_deadband_keeping_named(1.0, false, true)
         .expect("the one-named case reconciles");
-        assert_eq!(kept.heating_c, 23.5556);
+        assert_eq!(kept.heating_c, 24.5556);
         assert_eq!(kept.cooling_c, 25.5556);
 
         // No axis named: the midpoint re-center, exactly
@@ -1666,7 +1871,7 @@ pub(super) mod tests {
             "the error names both constants: {message}"
         );
         assert!(
-            message.contains("2"),
+            message.contains("required deadband 1"),
             "the error names the required deadband: {message}"
         );
 
@@ -1684,19 +1889,15 @@ pub(super) mod tests {
 
     #[test]
     fn release_form_hands_control_back_without_touching_anything_else() {
-        // Base 22.5/23.5 as reconciled at init: 22/24, a gap of exactly
-        // 2 x hysteresis.
-        let mut fsm = ThermostatFsm::new(
-            ThermalSetpoints {
-                heating_c: 22.5,
-                cooling_c: 23.5,
-            }
-            .reconcile_for_deadband(ThermostatConfig::default().hysteresis_c),
-        );
+        let base = ThermalSetpoints {
+            heating_c: 20.0,
+            cooling_c: 24.0,
+        };
+        let mut fsm = ThermostatFsm::new(base);
         fsm.apply_thermal_setpoint_signal(&thermal_setpoint(None, None, None))
             .unwrap();
         let effective = fsm.effective_setpoints();
-        assert_eq!(effective.heating_c, 22.0);
+        assert_eq!(effective.heating_c, 20.0);
         assert_eq!(effective.cooling_c, 24.0);
         assert_eq!(
             fsm.runtime_setpoints,
@@ -1820,13 +2021,12 @@ pub(super) mod tests {
         }
     }
 
-    /// A pair the control tier installed answers to the band it set, not
-    /// to twice it: a ThermalSetpoint signal with a band installs a pair
-    /// one band wide and the runtime cross-tier check counts nothing. The
-    /// schedule-resolved pair answers to the init's 2 x hysteresis rule
-    /// and counts.
+    /// A banded signal installs its band as the live hysteresis, whose
+    /// analytical minimum governs the runtime cross-tier check. A schedule
+    /// pair below that minimum counts; the banded signal's own valid pair
+    /// does not.
     #[test]
-    fn the_cross_tier_check_reads_the_pair_provenance() {
+    fn the_cross_tier_check_uses_the_live_analytical_minimum() {
         let env = env_with_zone_temp(21.0);
         let mut fsm = fsm_20_24();
         // The band-setting signal: hysteresis 10 in force, the pair one
@@ -1840,12 +2040,13 @@ pub(super) mod tests {
             "the signal's own pair answers to the band it set"
         );
 
-        // The schedule-resolved pair at the configured hysteresis: the
-        // 2 x hysteresis rule, and the violation counts.
+        // The schedule-resolved pair below the configured hysteresis's
+        // analytical minimum (0.5 at offset 0.75) counts.
         let mut fsm = fsm_20_24();
+        fsm.thermostat.deadband_offset = 0.75;
         fsm.schedule_setpoints = Some(ScheduleSetpoints {
             heating_c: Some(22.0),
-            cooling_c: Some(23.0),
+            cooling_c: Some(22.3),
             ..ScheduleSetpoints::default()
         });
         fsm.update_mode_at(&env, 21.0).expect("the mode updates");
@@ -1856,7 +2057,7 @@ pub(super) mod tests {
         let (heating, cooling, required) = fsm
             .take_cross_tier_warning()
             .expect("the first collision parks the pair");
-        assert_eq!((heating, cooling, required), (22.0, 23.0, 2.0));
+        assert_eq!((heating, cooling, required), (22.0, 22.3, 0.5));
     }
 
     #[test]

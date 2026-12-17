@@ -925,8 +925,9 @@ fn thermostat_deadband_rejects_narrow_setpoints_protecting_fsm() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("deadband-osc.toml");
     // Outdoor at 20 C — warm enough that equipment would normally be in
-    // Deadband. The thermostat pushes heat=21, cool=22 with default
-    // hysteresis_c=1.0: gap = 1.0 < required 2.0 — deadband violation.
+    // Deadband. The thermostat pushes heat=21, cool=21.3 with a 0.75
+    // deadband offset: the required separation is 0.5, so gap = 0.3 is a
+    // deadband violation.
     write_synthetic_toml(&path, 20.0, "electricity", 30.0, 600);
 
     let mut dwelling =
@@ -952,8 +953,10 @@ fn thermostat_deadband_rejects_narrow_setpoints_protecting_fsm() {
     );
     let hvac_name = &hvac_names[0];
 
-    // Add thermostat with setpoints that violate the deadband constraint.
-    let thermostat = IdealThermostat::new(hvac_name).with_setpoints(21.0, 22.0);
+    // Add thermostat with setpoints that violate the required separation.
+    let thermostat = IdealThermostat::new(hvac_name)
+        .with_deadband_offset(0.75)
+        .with_setpoints(21.0, 21.3);
     dwelling.add_actor(Box::new(thermostat)).unwrap();
 
     // Collect pre-step equipment operating modes.

@@ -403,8 +403,8 @@ impl IdealHvac {
         let message = format!(
             "{}: the resolved heating setpoint {heating_c} °C and cooling setpoint \
              {cooling_c} °C sit {gap} °C apart, below the required deadband \
-             {required_gap_c} °C: the constant override and the surviving schedule \
-             tier cross, and the run can deliver heating and cooling on the same step",
+             {required_gap_c} °C: the resolved heating and cooling tiers cross, and the \
+             run can deliver heating and cooling on the same step",
             self.descriptor.name,
             gap = cooling_c - heating_c
         );
@@ -1076,7 +1076,8 @@ impl Equipment for IdealHvac {
         if let Some(cool_cap) = extract_numeric(config, "cooling_capacity_w") {
             self.cooling_capacity_w = cool_cap.max(0.0);
         }
-        if let Some(deadband) = extract_numeric(config, "deadband_c") {
+        let configured_deadband_c = extract_numeric(config, "deadband_c");
+        if let Some(deadband) = configured_deadband_c {
             self.thermostat_fsm.thermostat.hysteresis_c = deadband;
         }
         if let Some(n_speeds) = extract_numeric(config, "n_speeds") {
@@ -1134,19 +1135,30 @@ impl Equipment for IdealHvac {
 
         self.thermostat_fsm.thermostat.band_class = ThermostatBandClass::Ideal;
         self.thermostat_fsm.validate_configuration(env)?;
+        self.thermostat_fsm
+            .set_configured_explicit_band_c(configured_deadband_c);
         // The constant setpoints the config names are named axes and are
         // never moved: the deadband reconciliation opens on the unnamed
         // axis alone (the same rule the cycling units' init applies), and
-        // a both-named violation is the error the control tier raises.
-        let heating_named = typed.setpoint.heating_setpoint_c.is_some();
-        let cooling_named = typed.setpoint.cooling_setpoint_c.is_some();
+        // a both-named violation is the error the control tier raises. A
+        // side whose source seeded the static no longer carries the
+        // config's constant there, so it is not a named axis: a
+        // resolver-seeded hour-0 profile constant is not a user constant.
+        let heating_seeded = matches!(
+            &self.thermostat_fsm.heating_setpoint_source,
+            Some(ScheduleSource::DailyProfile { .. })
+        );
+        let cooling_seeded = matches!(
+            &self.thermostat_fsm.cooling_setpoint_source,
+            Some(ScheduleSource::DailyProfile { .. })
+        );
+        let heating_named = typed.setpoint.heating_setpoint_c.is_some() && !heating_seeded;
+        let cooling_named = typed.setpoint.cooling_setpoint_c.is_some() && !cooling_seeded;
+        let required_gap_c = configured_deadband_c
+            .unwrap_or_else(|| self.thermostat_fsm.thermostat.min_setpoint_gap_c());
         self.thermostat_fsm.static_setpoints = self
             .effective_setpoints()
-            .reconcile_for_deadband_keeping_named(
-                self.thermostat_fsm.thermostat.hysteresis_c,
-                heating_named,
-                cooling_named,
-            )?;
+            .reconcile_for_deadband_keeping_named(required_gap_c, heating_named, cooling_named)?;
         // End-use routing reads the descriptor before the first step: label
         // the unit by the comfort bound its zone starts beyond.
         if let Ok(zone_temp_c) = lookup_zone_temp(env, zone) {
@@ -1986,14 +1998,14 @@ mod tests {
         let before = eq.thermostat_fsm.runtime_setpoints;
 
         let signal = hares_types::ControlSignal::ThermalSetpoint {
-            heating_setpoint_c: Some(24.0),
-            cooling_setpoint_c: Some(25.0),
+            heating_setpoint_c: Some(25.0),
+            cooling_setpoint_c: Some(24.0),
             deadband_c: None,
         };
         let result = eq.apply_control(&signal);
         assert!(
             result.is_err(),
-            "invalid runtime override must return an error"
+            "an inverted runtime override must return an error"
         );
         assert_eq!(
             eq.thermostat_fsm.runtime_setpoints, before,
@@ -3049,6 +3061,45 @@ mod tests {
         );
     }
 
+    /// A resolver-seeded profile pair is not a user-named constant: the
+    /// typed config carries both the profile source and the hour-0 static
+    /// the resolver stamped from it, and an inverted pair must reconcile
+    /// rather than raise the both-named construction error.
+    #[test]
+    fn resolver_seeded_profile_constants_are_not_named_axes() {
+        let typed = crate::IdealHvacConfig {
+            zone_id: Some(1),
+            setpoint: crate::hvac::heating_config::HvacSetpointConfig {
+                heating_setpoint_c: Some(21.0),
+                heating_setpoint_source: Some(hares_types::ScheduleSourceConfig::DailyProfile {
+                    weekday: [21.0; 24],
+                    weekend: [21.0; 24],
+                    month_multipliers: [1.0; 12],
+                    max_value: 1.0,
+                }),
+                cooling_setpoint_c: Some(20.0),
+                cooling_setpoint_source: Some(hares_types::ScheduleSourceConfig::DailyProfile {
+                    weekday: [20.0; 24],
+                    weekend: [20.0; 24],
+                    month_multipliers: [1.0; 12],
+                    max_value: 1.0,
+                }),
+            },
+            ..Default::default()
+        };
+        let cfg = EquipmentConfig::from_typed("IH".to_string(), "Ideal HVAC".to_string(), typed)
+            .expect("the typed config serializes");
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &env(20.0, 60, 0))
+            .expect("the seeded inverted pair reconciles rather than erroring");
+        let sp = eq.thermostat_fsm.static_setpoints;
+        assert_eq!(
+            (sp.heating_c, sp.cooling_c),
+            (20.5, 20.5),
+            "the seeded pair re-centers on its midpoint"
+        );
+    }
+
     #[test]
     fn overlapping_setpoints_reconciled() {
         let mut cfg = config("IH");
@@ -3064,9 +3115,105 @@ mod tests {
         let env = env(20.0, 60, 0);
         eq.init(&cfg, &env)
             .expect("init should succeed with reconciliation");
-        let gap = eq.thermostat_fsm.static_setpoints.cooling_c
-            - eq.thermostat_fsm.static_setpoints.heating_c;
-        assert!(gap >= 2.0, "reconciled gap must be >= 2.0 C, got {gap:.3}");
+        let sp = eq.thermostat_fsm.static_setpoints;
+        assert_eq!(
+            (sp.heating_c, sp.cooling_c),
+            (21.0, 22.0),
+            "the inverted pair re-centers with the explicit 1 C separation"
+        );
+    }
+
+    #[test]
+    fn an_explicit_deadband_sets_the_init_reconciliation_gap() {
+        let mut cfg = config("IH");
+        cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
+        cfg.test_extras_mut()
+            .insert("heating_setpoint_c".into(), 20.0.into());
+        cfg.test_extras_mut()
+            .insert("cooling_setpoint_c".into(), 20.5.into());
+        cfg.test_extras_mut()
+            .insert("deadband_c".into(), 1.0.into());
+
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &env(20.0, 60, 0))
+            .expect("the unnamed pair reconciles to the explicit band");
+        let sp = eq.thermostat_fsm.static_setpoints;
+        assert_eq!(
+            (sp.heating_c, sp.cooling_c),
+            (19.75, 20.75),
+            "the explicit 1 C band overrides the default zero minimum gap"
+        );
+    }
+
+    #[test]
+    fn an_explicit_deadband_governs_runtime_setpoint_checks() {
+        let mut cfg = config("IH");
+        cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
+        cfg.test_extras_mut()
+            .insert("heating_setpoint_c".into(), 20.0.into());
+        cfg.test_extras_mut()
+            .insert("cooling_setpoint_c".into(), 24.0.into());
+        cfg.test_extras_mut()
+            .insert("deadband_c".into(), 1.0.into());
+        let env = env(21.0, 60, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.thermostat_fsm.schedule_setpoints = Some(crate::hvac::ScheduleSetpoints {
+            heating_c: Some(20.0),
+            cooling_c: Some(20.5),
+            ..Default::default()
+        });
+
+        eq.update_control(&env);
+        assert_eq!(eq.thermostat_fsm.cross_tier_deadband_events, 1);
+        let mut warnings = Vec::new();
+        eq.drain_warnings(&mut warnings);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.message.contains("required deadband 1")),
+            "the warning names the explicit band: {warnings:?}"
+        );
+
+        eq.apply_control(&hares_types::ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(20.0),
+            cooling_setpoint_c: Some(20.5),
+            deadband_c: None,
+        })
+        .expect_err("an unbanded signal still answers to the configured explicit band");
+    }
+
+    #[test]
+    fn checkpoint_restore_keeps_the_configured_explicit_deadband() {
+        let mut cfg = config("IH");
+        cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
+        cfg.test_extras_mut()
+            .insert("heating_setpoint_c".into(), 20.0.into());
+        cfg.test_extras_mut()
+            .insert("cooling_setpoint_c".into(), 24.0.into());
+        cfg.test_extras_mut()
+            .insert("deadband_c".into(), 1.0.into());
+        let env = env(21.0, 60, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let state = eq.save_state().unwrap();
+
+        // Restore rebuilds and initializes from the same config before the
+        // checkpoint blob loads. The configured band must still govern an
+        // unbanded signal even though it is not a checkpointed field.
+        let mut restored = IdealHvac::new(cfg.clone());
+        restored.init(&cfg, &env).unwrap();
+        restored.load_state(&state).unwrap();
+        let before = restored.thermostat_fsm.runtime_setpoints;
+        let err = restored
+            .apply_control(&hares_types::ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: Some(20.5),
+                deadband_c: None,
+            })
+            .expect_err("the restored configured band rejects the narrow pair");
+        assert!(err.to_string().contains("required deadband 1"), "{err}");
+        assert_eq!(restored.thermostat_fsm.runtime_setpoints, before);
     }
 
     // Bug 1: current_target_c must update when setpoint changes mid-mode.

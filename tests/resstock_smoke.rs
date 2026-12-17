@@ -360,7 +360,11 @@ mod tests {
     /// whole `hvac_cooling` end use to the central air conditioner's
     /// crankcase heater. The fixture declares a 50 W crankcase heater
     /// (`CrankcaseHeaterPowerWatts` in the `CoolingSystem` extension); the
-    /// compressor never runs in mid-January, so the heater draws its rated
+    /// run pins the cooling setpoint to 40 °C so the compressor never runs
+    /// (OpenStudio-HPXML passes the fixture's non-inverted 69 F / 70 F hours
+    /// verbatim and reconciles its inverted 72 F / 70 F hours to the 71 F
+    /// midpoint, a cooling setpoint low enough that internal gains can call
+    /// for cooling in mid-January), so the heater draws its rated
     /// 50 W on every step whose outdoor dry-bulb is below the 12.78 °C
     /// activation threshold (69 of the 72 steps) and nothing on the three
     /// warm-afternoon steps that reach the threshold. That booking matches
@@ -430,7 +434,9 @@ mod tests {
                     warmup: hares_input::Warmup::default(),
                     strict_envelope_lut: false,
                 },
-                None,
+                Some(serde_json::json!({
+                    "Air Conditioner": {"setpoint": {"cooling_setpoint_c": 40.0}},
+                })),
                 200,
                 None,
             ),

@@ -30,13 +30,16 @@ use std::sync::Arc;
 
 use hares_control::DispatchTarget;
 use hares_equipment::config::ConfigValue;
-use hares_types::{BmsMode, DRLevel, EndUse, GridExportRule, HaresError};
+use hares_types::{
+    BmsMode, DRLevel, EndUse, GridExportRule, HaresError, ThermostatBandClass,
+    validate_thermostat_band_c,
+};
 
 use crate::Actor;
 use crate::actors::{
     AlwaysComply, BatteryManagementActor, BmsParams, DrAction, DrCompliance, EquipmentBehavior,
-    EvDriverActor, EvDriverParams, IdealThermostat, Occupant, Presence, Probabilistic,
-    SafetyMonitor,
+    EvDriverActor, EvDriverParams, IdealThermostat, Occupant, OverrideState, Presence,
+    Probabilistic, SafetyMonitor,
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -209,6 +212,11 @@ const IDEAL_THERMOSTAT_PARAMS: ActorParamSchema = &[
     },
     ActorParamDecl {
         name: "hysteresis_c",
+        kind: ActorParamKind::F64,
+        required: false,
+    },
+    ActorParamDecl {
+        name: "deadband_offset",
         kind: ActorParamKind::F64,
         required: false,
     },
@@ -668,17 +676,32 @@ impl ActorRegistry {
                 if let (Some(heat), Some(cool)) =
                     (config.get_f64("heating_c"), config.get_f64("cooling_c"))
                 {
-                    actor = actor.with_setpoints(heat, cool);
+                    actor.set_override(OverrideState {
+                        heating_setpoint_c: Some(heat),
+                        cooling_setpoint_c: Some(cool),
+                        deadband_c: None,
+                    })?;
                 } else if let Some(heat) = config.get_f64("heating_c") {
                     actor = actor.with_heating_setpoint(heat);
                 } else if let Some(cool) = config.get_f64("cooling_c") {
                     actor = actor.with_cooling_setpoint(cool);
                 }
                 if let Some(deadband) = config.get_f64("deadband_c") {
+                    validate_thermostat_band_c(ThermostatBandClass::Ideal, "deadband_c", deadband)?;
                     actor = actor.with_deadband(deadband);
                 }
                 if let Some(h) = config.get_f64("hysteresis_c") {
+                    validate_thermostat_band_c(ThermostatBandClass::Ideal, "hysteresis_c", h)?;
                     actor = actor.with_hysteresis(h);
+                }
+                if let Some(offset) = config.get_f64("deadband_offset") {
+                    if !offset.is_finite() || !(0.0..=1.0).contains(&offset) {
+                        return Err(HaresError::Control(format!(
+                            "parameter 'deadband_offset' on actor type IdealThermostat must be \
+                             finite and within [0, 1], got {offset}"
+                        )));
+                    }
+                    actor = actor.with_deadband_offset(offset);
                 }
                 Ok(Box::new(actor))
             }),
@@ -1267,27 +1290,136 @@ mod tests {
     }
 
     #[test]
-    fn actor_registry_ideal_thermostat_hysteresis_from_config() {
+    fn actor_registry_ideal_thermostat_band_config_reaches_decide() {
         let registry = ActorRegistry::new();
-        // With hysteresis_c=0.5, required gap is 1.0°C.
-        // setpoints 20.0/21.0 have gap=1.0 which meets the threshold.
+        let env = crate::actor::testing::test_env().build();
+
+        // With deadband_offset=0.75, hysteresis_c=0.5 requires a 0.25 C gap.
+        // The 0.3 C pair passes only when the configured hysteresis reaches
+        // the actor; the default 1 C hysteresis would require 0.5 C.
         let config = ActorConfig::new("Thermostat", "IdealThermostat")
             .with_param("target", ConfigValue::Text("MainHVAC".into()))
             .with_param("heating_c", ConfigValue::Float(20.0))
-            .with_param("cooling_c", ConfigValue::Float(21.0))
-            .with_param("hysteresis_c", ConfigValue::Float(0.5));
+            .with_param("cooling_c", ConfigValue::Float(20.3))
+            .with_param("hysteresis_c", ConfigValue::Float(0.5))
+            .with_param("deadband_offset", ConfigValue::Float(0.75));
         let mut actor = registry.create(config).expect("create actor");
+        let mut requests = Vec::new();
+        actor.decide(&env, &mut requests);
+        assert_eq!(
+            requests.len(),
+            1,
+            "gap=0.3 with a 0.25 required gap should pass validation"
+        );
+
+        // The default hysteresis makes the same pair invalid at this offset.
+        // This fails if registry construction drops the offset, because the
+        // actor's default offset accepts every non-inverted pair.
+        let config = ActorConfig::new("Thermostat", "IdealThermostat")
+            .with_param("target", ConfigValue::Text("MainHVAC".into()))
+            .with_param("heating_c", ConfigValue::Float(20.0))
+            .with_param("cooling_c", ConfigValue::Float(20.3))
+            .with_param("deadband_offset", ConfigValue::Float(0.75));
+        let mut actor = registry.create(config).expect("create actor");
+        let mut requests = Vec::new();
+        actor.decide(&env, &mut requests);
+        assert!(requests.is_empty());
+        assert!(!actor.healthy());
+    }
+
+    #[test]
+    fn actor_registry_ideal_thermostat_accepts_equal_setpoints() {
+        let registry = ActorRegistry::new();
+        let config = ActorConfig::new("Thermostat", "IdealThermostat")
+            .with_param("target", ConfigValue::Text("MainHVAC".into()))
+            .with_param("heating_c", ConfigValue::Float(20.0))
+            .with_param("cooling_c", ConfigValue::Float(20.0));
+        let mut actor = registry
+            .create(config)
+            .expect("equal setpoints satisfy the default zero minimum gap");
+
         let env = crate::actor::testing::test_env().build();
         let mut requests = Vec::new();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            actor.decide(&env, &mut requests);
-        }));
-        if result.is_ok() {
-            assert_eq!(
-                requests.len(),
-                1,
-                "gap=1.0 with hysteresis=0.5 should pass validation"
+        actor.decide(&env, &mut requests);
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[test]
+    fn actor_registry_ideal_thermostat_rejects_inverted_setpoints() {
+        let registry = ActorRegistry::new();
+        let config = ActorConfig::new("Thermostat", "IdealThermostat")
+            .with_param("target", ConfigValue::Text("MainHVAC".into()))
+            .with_param("heating_c", ConfigValue::Float(21.0))
+            .with_param("cooling_c", ConfigValue::Float(20.0));
+        let err = registry
+            .create(config)
+            .err()
+            .expect("an inverted pair must be a configuration error");
+        assert!(
+            err.to_string().contains("heating") && err.to_string().contains("cooling"),
+            "the error names the rejected setpoints: {err}"
+        );
+    }
+
+    #[test]
+    fn actor_registry_ideal_thermostat_rejects_invalid_deadband_offsets() {
+        let registry = ActorRegistry::new();
+        for offset in [-0.1, 1.1, f64::NAN] {
+            let config = ActorConfig::new("Thermostat", "IdealThermostat")
+                .with_param("target", ConfigValue::Text("MainHVAC".into()))
+                .with_param("deadband_offset", ConfigValue::Float(offset));
+            let err = registry
+                .create(config)
+                .err()
+                .expect("deadband_offset must be finite and within [0, 1]");
+            assert!(
+                err.to_string().contains("deadband_offset"),
+                "the error names the invalid parameter: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn actor_registry_ideal_thermostat_rejects_invalid_hysteresis() {
+        let registry = ActorRegistry::new();
+        for hysteresis_c in [-0.1, 10.1, f64::INFINITY, f64::NAN] {
+            let config = ActorConfig::new("Thermostat", "IdealThermostat")
+                .with_param("target", ConfigValue::Text("MainHVAC".into()))
+                .with_param("hysteresis_c", ConfigValue::Float(hysteresis_c));
+            let err = registry
+                .create(config)
+                .err()
+                .expect("hysteresis_c must be finite and within the ideal thermostat's band range");
+            assert!(
+                err.to_string().contains("hysteresis_c"),
+                "the error names the invalid parameter: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn actor_registry_ideal_thermostat_rejects_invalid_deadband() {
+        let registry = ActorRegistry::new();
+        for deadband_c in [-0.1, 10.1, f64::INFINITY, f64::NAN] {
+            let config = ActorConfig::new("Thermostat", "IdealThermostat")
+                .with_param("target", ConfigValue::Text("MainHVAC".into()))
+                .with_param("deadband_c", ConfigValue::Float(deadband_c));
+            let err = registry
+                .create(config)
+                .err()
+                .expect("deadband_c must be finite and within the ideal thermostat's band range");
+            assert!(
+                err.to_string().contains("deadband_c"),
+                "the error names the invalid parameter: {err}"
+            );
+        }
+        for valid in [0.0, 1.5, 10.0] {
+            let config = ActorConfig::new("Thermostat", "IdealThermostat")
+                .with_param("target", ConfigValue::Text("MainHVAC".into()))
+                .with_param("deadband_c", ConfigValue::Float(valid));
+            registry
+                .create(config)
+                .expect("valid ideal deadband_c values must construct");
         }
     }
 

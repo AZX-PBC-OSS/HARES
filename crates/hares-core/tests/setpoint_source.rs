@@ -518,23 +518,22 @@ fn hpxml_setpoints_used_without_a_column() {
 /// heating profiles (home.xml:837-838): weekday 67 F at hours 0 to 2 and 5
 /// to 12, 70 F at hours 3, 4 and 13 to 17; weekend 70 F from hour 3 to hour
 /// 17 and 67 F around it; the cooling profiles the constant 67 F arrays
-/// (home.xml:839-840). The home schedules heating and cooling at the same
-/// temperatures, so the resolution's setpoint-pair rule (the 2 C gap the
-/// thermostat requires, matching OCHRE's reconciliation) re-centers each
-/// hour's pair on the midpoint with a symmetric 1 C offset; the expectation
-/// applies the same rule to the converted values, and the 70 F hours stay
-/// visible as the higher branch of both sides.
+/// (home.xml:839-840). The home's cooling is the constant 67 F, so the
+/// resolution's strict-inversion rule moves the 70 F hours (whose cooling
+/// sits below their heating) to the 68.5 F midpoint on both sides, while
+/// the 67 F hours are equal and pass through verbatim; the expectation
+/// applies the same rule to the converted values.
 #[test]
 fn generated_schedule_keeps_the_hpxml_setpoint_profile() {
-    // The resolution's pair rule: a gap below 2 C re-centers the hour's pair
-    // on the midpoint with a symmetric 1 C offset (the average built from
-    // the heating and cooling values in that order).
+    // The resolution's strict-inversion rule: an hour whose cooling setpoint
+    // sits below its heating setpoint moves both axes to the midpoint; equal
+    // and non-inverted pairs pass through verbatim.
     let cooling_profile_c = temperature_f_to_c(67.0);
     let reconcile = |heat_f: f64| -> (f64, f64) {
         let heat_c = temperature_f_to_c(heat_f);
-        if cooling_profile_c - heat_c < 2.0 {
-            let avg = 0.5 * (heat_c + cooling_profile_c);
-            (avg - 1.0, avg + 1.0)
+        if cooling_profile_c < heat_c {
+            let midpoint = 0.5 * (heat_c + cooling_profile_c);
+            (midpoint, midpoint)
         } else {
             (heat_c, cooling_profile_c)
         }
