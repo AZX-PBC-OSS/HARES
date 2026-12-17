@@ -28,11 +28,10 @@ _OBS_FIELDS = ["total_power_w", "outdoor_temp"]
 
 # heat_c = 21 degC is a valid setpoint: the clean-step baseline.
 _CLEAN_ACTION_CONFIG = {"Gas Furnace": ["heat_c"]}
-# cool_c = 70 degC is inside the gym clip range (-50, 80) but outside
-# ControlSignal numeric bounds ([0, 60] degC), so it passes the queue-time
-# capability check and is rejected by Equipment::apply_control during
-# dispatch — the silent-warning path these tests guard.
-_REJECTED_ACTION_CONFIG = {"Gas Furnace": ["cool_c"]}
+# A cooling setpoint on a water heater passes central numeric validation
+# ([0, 60] degC) and capability validation, then fails at dispatch because a
+# water heater has no cooling setpoint.
+_REJECTED_ACTION_CONFIG = {"Electric Resistance Water Heater": ["cool_c"]}
 
 
 def test_rl_package_imports_without_gymnasium() -> None:
@@ -241,7 +240,7 @@ def test_vec_step_paths_surface_the_same_rejected_control_warnings(
         env, _dwellings = _make_vec_env(_REJECTED_ACTION_CONFIG)
         env.reset(seed=42)
         obs, rewards, dones, truncs, infos = env.step(
-            np.full((1, 1), 70.0, dtype=np.float64)
+            np.array([[25.0]], dtype=np.float64)
         )
         return (
             obs.tobytes(),
@@ -320,10 +319,10 @@ def test_gym_env_surfaces_rejected_control_signal():
     env = _make_gym_env(_REJECTED_ACTION_CONFIG)
     env.reset(seed=42)
 
-    _, _, _, _, info = env.step(np.array([70.0], dtype=np.float64))
+    _, _, _, _, info = env.step(np.array([25.0], dtype=np.float64))
 
     assert info["warning_count"] >= 1
     assert any("control apply failed" in w for w in info["warnings"])
-    assert any("Gas Furnace" in w for w in info["warnings"])
+    assert any("Electric Resistance Water Heater" in w for w in info["warnings"])
     # The messages were drained into info — a subsequent poll is empty.
     assert env._dwelling.take_warnings() == []

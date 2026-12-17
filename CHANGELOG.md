@@ -13,6 +13,58 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: conditioned and unconditioned zone metadata on every dwelling
+  read-back. `Dwelling.resolved_model()` and `DwellingBlueprint.validate()`
+  carry a `zones` list (each zone's id, canonical name, zone-type label,
+  conditioned flag, assembled volume and resolved floor area, sorted by
+  ascending zone id), `Dwelling.latest_env()["zones"]` carries
+  `zone_type` and `is_conditioned` per zone, and `Telemetry.zone()` returns
+  the aligned ids, types and flags beside the zone temperatures. A
+  conditioned attic, garage or foundation merges into the conditioned zone
+  at parse, so only the `Conditioned` zone type reports
+  `is_conditioned == True`.
+
+- Added: expanded SI observation channels on `ObservationPlan`:
+  `gas_power_w`, the volume-weighted `conditioned_living_air_temp_c`,
+  `mass_node_temp[<node_id>]`, `aux_strip_frac`, `ev_connected[Name]`,
+  `ev_connected_soc[Name]`, `end_use_electric_w[<end_use>]`,
+  `end_use_fuel_w[<end_use>]` and `heat_flow[<path>]`. Each field's SI unit
+  is readable from the new `ObservationPlan.field_units`, every channel
+  reads zero-copy into a caller-owned buffer, and each new channel is
+  bitwise identical between the live observation and the telemetry
+  snapshot's row. `Telemetry.gas_power_w` reports the last completed
+  step's fuel power. The step- and port-derived channels report NaN before
+  the first step and after any checkpoint or fleet-snapshot restore, until
+  the next completed step. State-backed channels stay valid after a restore
+  to an initialized step; the step-0 observation row is all NaN.
+
+- Added: battery `PowerSetpoint` SOC bounds. `min_soc` and `max_soc`
+  optionally narrow the operating window against the pack's hardware
+  limits, on the direct `ControlSignal` and on the `ActionPlan` column
+  alike. The window is validated in full before anything mutates (an
+  inverted or collapsed window is rejected atomically, leaving the
+  dwelling untouched), and the ceiling clamp is symmetric with the floor:
+  a pack that enters a step above the ceiling is not dragged down to it,
+  it just cannot charge further.
+
+- Added: the precompiled `ActionPlan` vocabulary expands to
+  `PowerSetpoint` (with the `min_soc`/`max_soc` columns),
+  `ReactiveSetpoint`, `ModeOverride` and `DemandResponse`. Discrete
+  columns (`mode`, `level`, `duration_s_present`) are validated as exact
+  integers inside their declared bounds and are never clamped: an invalid
+  value is refused before any dwelling changes. Read-only action buffers
+  are accepted without copying, and an action buffer that shares bytes
+  with the observation buffer is rejected.
+
+- Fixed: `Mode` and `DRLevel` expose their canonical integer codes.
+  `Mode.Defrost.code == 3` and `Mode.Standby.code == 4` (the pair was
+  inverted), with `Mode.from_code`/`__int__` and the matching `DRLevel`
+  accessors (`0` through `4`) agreeing with `ActionPlan` dispatch.
+
+  `CHECKPOINT_VERSION` stays `34` (no wire-format change), and every
+  golden manifest stays bitwise identical in the default and DST
+  comparisons.
+
 - Fixed: thermostat setpoint handling for close and inverted heating/
   cooling pairs. The minimum cooling-minus-heating separation is now the
   analytical `min_setpoint_gap_c()` (zero for a `deadband_offset` at or

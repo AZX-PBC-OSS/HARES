@@ -6,13 +6,20 @@ import math
 import numbers
 import secrets
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import numpy as np
 
+from hares._hares import (
+    ActionPlan,
+    DRLevel,
+    Mode,
+    SimulationConfig,
+    clip_action,
+)
 from hares._hares import (
     Actor as PyActor,
 )
@@ -22,10 +29,6 @@ from hares._hares import (
 from hares._hares import (
     Dwelling as PyDwelling,
 )
-from hares._hares import (
-    SimulationConfig,
-    clip_action,
-)
 
 if TYPE_CHECKING:
     import gymnasium as gym
@@ -33,7 +36,7 @@ if TYPE_CHECKING:
 
     # The extension's step() returns a plain dict at runtime; its declared
     # shape lives in hares._hares_types.
-    from hares._hares_types import StepResult
+    from hares._hares_types import StepResult, TelemetryZoneDict
 
     # The env's observations and actions are float64 ndarrays.
     _GYM_BASE = gym.Env[np.ndarray, np.ndarray]
@@ -89,7 +92,7 @@ class GymDwellingConfig:
 
 class RewardContext(TypedDict):
     step: StepResult
-    telemetry_zone: dict[str, Any]
+    telemetry_zone: TelemetryZoneDict
     telemetry_equipment: dict[str, Any]
     total_power_w: float
 
@@ -320,6 +323,21 @@ def sorted_action_layout(
 _SETPOINT_FIELDS = {"heating_setpoint_c", "cooling_setpoint_c", "heat_c", "cool_c", "setpoint_c"}
 
 
+def _validate_reactive_setpoint_fields(fields: Collection[str]) -> None:
+    for field in sorted(fields):
+        if field not in {"var", "reactive_power_var"}:
+            raise ValueError(f"unsupported ReactiveSetpoint field {field!r}")
+
+
+def _validate_demand_response_fields(fields: Collection[str]) -> None:
+    if "level" not in fields:
+        raise ValueError('DemandResponse requires a "level" field')
+    if "duration_s_present" in fields and "duration_s" not in fields:
+        raise ValueError(
+            "DemandResponse carries duration_s_present without a duration_s field"
+        )
+
+
 def _infer_signal_type(fields: Sequence[str]) -> str:
     normalized = {field.lower() for field in fields}
     if normalized & (_SETPOINT_FIELDS | {"deadband_c"}):
@@ -340,6 +358,14 @@ def _infer_signal_type(fields: Sequence[str]) -> str:
         return "GridConnect"
     if normalized & {"enabled", "solar_only_charging"}:
         return "SelfConsumption"
+    if "var" in normalized:
+        _validate_reactive_setpoint_fields(normalized)
+        return "ReactiveSetpoint"
+    if "mode" in normalized:
+        return "ModeOverride"
+    if normalized & {"level", "duration_s", "duration_s_present"}:
+        _validate_demand_response_fields(normalized)
+        return "DemandResponse"
     raise ValueError(f"unsupported action field set: {sorted(fields)}")
 
 
@@ -350,22 +376,27 @@ _ACTION_FIELD_BOUNDS: dict[str, tuple[float, float]] = {
     "connected": (0.0, 1.0),
     "cool_c": (-50.0, 80.0),
     "cooling_setpoint_c": (-50.0, 80.0),
+    "duration_s": (0.0, 1.0e6),
+    "duration_s_present": (0.0, 1.0),
     "duty_cycle": (0.0, 1.0),
     "enabled": (0.0, 1.0),
     "fraction": (0.0, 1.0),
     "heat_c": (-50.0, 80.0),
     "heating_setpoint_c": (-50.0, 80.0),
+    "level": (0.0, 4.0),
     "load_fraction": (0.0, 1.0),
     "max_rh": (0.0, 1.0),
     "max_soc": (0.0, 1.0),
     "min_rh": (0.0, 1.0),
     "min_soc": (0.0, 1.0),
+    "mode": (-1.0, 12.0),
     "on_fraction": (0.0, 1.0),
     "setpoint_c": (-50.0, 80.0),
     "soc": (0.0, 1.0),
     "solar_only_charging": (0.0, 1.0),
     "target_rh": (0.0, 1.0),
     "target_soc": (0.0, 1.0),
+    "var": (-1.0e6, 1.0e6),
 }
 
 
@@ -404,6 +435,16 @@ def observation_field_bounds(field: str) -> tuple[float, float]:
         return (0.0, 0.1)
     if key == "total_power_w":
         return (-100_000.0, 100_000.0)
+    if key == "gas_power_w":
+        return (0.0, _BROAD_HIGH)
+    if key == "conditioned_living_air_temp_c":
+        return (-80.0, 50.0)
+    if key == "aux_strip_frac":
+        return (0.0, 1.0)
+    if key == "ev_connected":
+        return (0.0, 1.0)
+    if key == "ev_connected_soc":
+        return (0.0, 1.0)
     if key == "reactive_power_var":
         return (-100_000.0, 100_000.0)
     if key == "grid_frequency_hz":
@@ -422,6 +463,18 @@ def observation_field_bounds(field: str) -> tuple[float, float]:
         return (0.0, 1.0)
     if _bracket_name(key, "equipment_power") is not None:
         return (-100_000.0, 100_000.0)
+    if _bracket_name(key, "mass_node_temp") is not None:
+        return (-80.0, 50.0)
+    if _bracket_name(key, "ev_connected") is not None:
+        return (0.0, 1.0)
+    if _bracket_name(key, "ev_connected_soc") is not None:
+        return (0.0, 1.0)
+    if _bracket_name(key, "end_use_electric_w") is not None:
+        return (-100_000.0, 100_000.0)
+    if _bracket_name(key, "end_use_fuel_w") is not None:
+        return (0.0, _BROAD_HIGH)
+    if _bracket_name(key, "heat_flow") is not None:
+        return (_BROAD_LOW, _BROAD_HIGH)
     if key in {"battery_soc", "ev_soc"}:
         return (0.0, 1.0)
     if key in {"time_sin", "time_cos"}:
@@ -451,6 +504,28 @@ def _bracket_name(field: str, prefix: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def _integer_action_code(value: float, field: str, low: int, high: int) -> int:
+    """A discrete action's exact integer code, never clipped or truncated."""
+    if not math.isfinite(value) or not value.is_integer():
+        raise ValueError(f"{field} action must be an exact integer, got {value}")
+    code = int(value)
+    if not low <= code <= high:
+        raise ValueError(f"{field} action {value} is outside [{low}, {high}]")
+    return code
+
+
+def validate_discrete_action(signal_type: str, field: str, value: float) -> None:
+    """Validate a raw discrete column before the continuous clip path runs."""
+    field = field.lower()
+    if signal_type == "ModeOverride" and field == "mode":
+        _integer_action_code(value, field, -1, 12)
+    elif signal_type == "DemandResponse":
+        if field == "level":
+            _integer_action_code(value, field, 0, 4)
+        elif field == "duration_s_present":
+            _integer_action_code(value, field, 0, 1)
+
+
 def build_control_signal(signal_type: str, values: Mapping[str, float]) -> Any:
     """Build a typed ``PyControlSignal`` from a signal type name and field values.
 
@@ -468,6 +543,32 @@ def build_control_signal(signal_type: str, values: Mapping[str, float]) -> Any:
         return PyControlSignal.power_setpoint(
             active_power_w=lower.get("active_power_w", 0.0),
             reactive_power_var=lower.get("reactive_power_var"),
+            min_soc=lower.get("min_soc"),
+            max_soc=lower.get("max_soc"),
+        )
+    if signal_type == "ReactiveSetpoint":
+        _validate_reactive_setpoint_fields(lower.keys())
+        return PyControlSignal.reactive_setpoint(
+            var=lower.get("var", lower.get("reactive_power_var", 0.0)),
+        )
+    if signal_type == "ModeOverride":
+        if "mode" not in lower:
+            raise ValueError('ModeOverride requires a "mode" field')
+        mode = _integer_action_code(lower["mode"], "mode", -1, 12)
+        if mode == int(ActionPlan.MODE_RELEASE):
+            return PyControlSignal.mode_override_release()
+        return PyControlSignal.mode_override(Mode.from_code(mode))
+    if signal_type == "DemandResponse":
+        _validate_demand_response_fields(lower.keys())
+        level = _integer_action_code(lower["level"], "level", 0, 4)
+        duration_s = lower.get("duration_s")
+        duration_present = _integer_action_code(
+            lower.get("duration_s_present", 1.0), "duration_s_present", 0, 1
+        )
+        if duration_present == 0:
+            duration_s = None
+        return PyControlSignal.demand_response(
+            DRLevel.from_code(level), duration_s=duration_s
         )
     if signal_type == "PowerLimit":
         return PyControlSignal.power_limit(
@@ -684,23 +785,45 @@ class DwellingGymEnv(_GYM_BASE):
         return row
 
     def _apply_action(self, action: np.ndarray) -> None:
-        # The extension clamps each value to the declared bounds and counts
-        # the clamped values on the dwelling's run health, in every build:
-        # the same record the batch path's steps carry.
-        values = clip_action(
-            self._dwelling,
-            [float(value) for value in action],
-            self._action_layout,
-        )
+        # Validate finiteness, discrete codes, and every equipment's signal
+        # before clamping/counting or mutating any equipment on the dwelling,
+        # matching VecDwellingGymEnv and native ActionPlan atomic row validation.
+        raw = [float(value) for value in action]
+        for index, ((equipment, field), value) in enumerate(
+            zip(self._action_layout, raw, strict=True)
+        ):
+            if not math.isfinite(value):
+                raise ValueError(
+                    f"action value at index {index} for {equipment}.{field} "
+                    f"is not finite: {value}"
+                )
+            validate_discrete_action(
+                self._signal_type_by_equipment[equipment], field, value
+            )
+        clipped = np.clip(action, self._action_low_arr, self._action_high_arr)
         action_values: dict[str, dict[str, float]] = {}
-        for (equipment, field), value in zip(self._action_layout, values, strict=True):
-            action_values.setdefault(equipment, {})[field] = value
+        for (equipment, field), value in zip(self._action_layout, clipped, strict=True):
+            action_values.setdefault(equipment, {})[field] = float(value)
 
+        signals: list[tuple[str, Any]] = []
         for equipment in sorted(action_values):
             signal = build_control_signal(
                 self._signal_type_by_equipment[equipment],
                 action_values[equipment],
             )
+            try:
+                self._dwelling.check_control(equipment, signal)
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError(str(exc)) from exc
+            signals.append((equipment, signal))
+
+        # The extension clamps each continuous value to the declared bounds
+        # and counts the clamped values on the dwelling's run health, in
+        # every build: the same record the batch path's steps carry.
+        clip_action(self._dwelling, raw, self._action_layout)
+        for equipment, signal in signals:
             self._dwelling.apply_control(equipment, signal)
 
     def reset(

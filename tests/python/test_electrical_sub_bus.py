@@ -12,6 +12,7 @@ truth, and the pass-through limit fails closed before storage commits.
 
 from __future__ import annotations
 
+from array import array
 from typing import Any
 
 import pytest
@@ -219,6 +220,20 @@ class TestMultiBusUpsOutageCycle:
         recovered = dw.latest_env()["grid_buses"]
         assert all(b["energized"] for b in recovered)
         assert dw.telemetry().islanded is False
+
+    def test_observation_plan_matches_sub_bus_island_telemetry(self) -> None:
+        """A sub-bus-only island has the same meaning on both read paths."""
+        dw = _make_sub_bus_dwelling()
+        dw.set_grid_voltage(0.0)
+        dw.step()
+        assert _bus(dw, 0)["energized"] is False
+        assert _bus(dw, 1)["islanded"] is True
+
+        observation = array("d", [0.0])
+        dw.observe_into(dw.observation_plan(["islanded"]), observation)
+
+        assert dw.telemetry().islanded is True
+        assert observation[0] == 1.0
 
     def test_conditional_columns_record_the_per_bus_state(self) -> None:
         dw = _make_sub_bus_dwelling()

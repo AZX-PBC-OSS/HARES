@@ -300,6 +300,56 @@ class TestStepError:
             assert isinstance(name, str), f"equipment key should be a string, got {type(name)}"
             assert len(name) > 0, "equipment name should be non-empty"
 
+    def test_telemetry_gas_power_w_follows_step_and_restore_validity(self):
+        from hares import Dwelling
+
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
+        dw.initialize()
+
+        # Before the first step the step-derived diagnostics fail closed:
+        # never a plausible stale zero.
+        assert math.isnan(dw.telemetry().gas_power_w)
+
+        result = dw.step()
+        # The base fixture burns gas, so the completed step reports a
+        # finite, non-negative fuel power in watts.
+        gas_w = dw.telemetry().gas_power_w
+        assert math.isfinite(gas_w), f"gas_power_w must be finite, got {gas_w}"
+        assert gas_w >= 0.0, f"gas_power_w must be non-negative, got {gas_w}"
+        assert gas_w == result["gas_power_w"]
+
+        checkpoint = dw.save_checkpoint()
+        dw.step()
+        dw.restore_state(checkpoint)
+        assert math.isnan(dw.telemetry().gas_power_w), (
+            "a restore invalidates the previous run's fuel diagnostic"
+        )
+
+        result = dw.step()
+        assert math.isfinite(dw.telemetry().gas_power_w), (
+            "the next completed step makes the fuel diagnostic valid again"
+        )
+        assert dw.telemetry().gas_power_w == result["gas_power_w"]
+
+        dw.restore_building_state(checkpoint)
+        assert math.isnan(dw.telemetry().gas_power_w), (
+            "a building-state restore also invalidates the fuel diagnostic"
+        )
+        result = dw.step()
+        assert dw.telemetry().gas_power_w == result["gas_power_w"]
+
 
 class TestDurationValidation:
     def test_duration_inf_raises_type_error(self):

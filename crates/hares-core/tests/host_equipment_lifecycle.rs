@@ -1124,6 +1124,35 @@ fn host_equipment_validate_failure_is_nonterminal() {
         .expect("a nonterminal validation failure does not end the run");
 }
 
+/// `check_control` enforces the central numeric bounds before any
+/// equipment's `validate_signal` runs, so an invalid payload is rejected at
+/// the Phase-1 boundary rather than reaching a host or Python equipment
+/// validator. The host is configured to fail validation, so the numeric-
+/// bounds error winning proves the ordering.
+#[test]
+fn check_control_rejects_invalid_numeric_bounds_before_equipment_validation() {
+    let mut dwelling = synthetic_dwelling(4115, 3600);
+    dwelling
+        .add_uninitialized_equipment(Box::new(
+            HostEquipment::new("Host Load").with_validate_error("invalid state"),
+        ))
+        .expect("the host equipment joins");
+    let signal = ControlSignal::PowerSetpoint {
+        active_power_w: f64::NAN,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    };
+
+    let err = dwelling
+        .check_control("Host Load", &signal)
+        .expect_err("the numeric bounds reject the payload");
+    assert!(
+        matches!(&err, HaresError::Control(_)),
+        "the numeric-bounds error must win over the equipment validator: {err:?}"
+    );
+}
+
 /// A host equipment's step failure ends the equipment phase immediately: no
 /// later equipment in the execution order steps.
 #[test]

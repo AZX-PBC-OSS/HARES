@@ -955,3 +955,58 @@ fn hybrid_base_load_stays_the_gross_non_dispatchable_load() {
     }
     assert!(verified, "the array must generate within the day");
 }
+
+/// The observation vocabulary's per-end-use electric rollup reads the same
+/// hybrid DC-PV/Battery split the recorder's aggregate columns book: the
+/// balanced internal transfer cancels, so the standard end-use sum equals
+/// the premise electric total, while the PV leg stays negative and the
+/// Battery leg carries the solar charging.
+#[test]
+fn observation_end_use_rollup_conserves_the_hybrid_split() {
+    let mut dwelling = build_hybrid_dwelling(solar_round_trip_override(), false);
+    let end_uses = hares_types::EndUse::STANDARD_END_USES;
+    let pv_position = end_uses
+        .iter()
+        .position(|end_use| *end_use == hares_types::EndUse::PV)
+        .expect("PV is a standard end use");
+    let battery_position = end_uses
+        .iter()
+        .position(|end_use| *end_use == hares_types::EndUse::BATTERY)
+        .expect("Battery is a standard end use");
+    let fields: Vec<String> = end_uses
+        .iter()
+        .map(|end_use| format!("end_use_electric_w[{}]", end_use.as_str()))
+        .collect();
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("the end-use fields resolve");
+    let mut out = vec![0.0_f64; fields.len()];
+    let mut saw_pv_generation = false;
+    let mut saw_battery_charge = false;
+    for _ in 0..24 {
+        dwelling.step().expect("the hybrid dwelling steps");
+        dwelling
+            .observe_into(&plan, &mut out)
+            .expect("the observation read succeeds");
+        let total = dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .total_power_w;
+        let sum: f64 = out.iter().sum();
+        assert!(
+            (sum - total).abs() < 1e-9,
+            "the standard end-use sum {sum} must equal the premise total {total}"
+        );
+        if out[pv_position] < -1e-9 {
+            saw_pv_generation = true;
+        }
+        if out[battery_position] > 1e-9 {
+            saw_battery_charge = true;
+        }
+    }
+    assert!(saw_pv_generation, "the array must generate within the day");
+    assert!(
+        saw_battery_charge,
+        "the hybrid must book solar charging to the Battery leg"
+    );
+}

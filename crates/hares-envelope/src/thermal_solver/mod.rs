@@ -651,6 +651,12 @@ pub struct ThermalSolver {
     /// solve produced flow worth closing the windows for. Zero until the
     /// first build.
     last_prepared_natural_vent_flow_m3_s: f64,
+    /// Non-air RC thermal mass nodes with positive capacitance, sorted
+    /// ascending by stable [`crate::NodeId`], paired with their immutable
+    /// state-vector index. Precomputed once at construction so telemetry
+    /// snapshots and observation plans avoid rebuilding sets, hashing, or
+    /// sorting per call.
+    mass_nodes: Vec<(crate::NodeId, usize)>,
 }
 
 /// The environment identity the input-build reuse check re-verifies: every
@@ -863,6 +869,54 @@ impl ZoneSensibleBreakdown {
 impl ThermalSolver {
     pub fn state_vector(&self) -> &[f64] {
         self.x.as_slice()
+    }
+
+    /// The non-air RC thermal mass node ids this solver's state vector
+    /// carries, sorted ascending: the wall, floor, roof and interior-mass
+    /// nodes with positive capacitance, keyed by the solver's stable
+    /// [`crate::NodeId`]. Zone air nodes and zero-capacitance surface
+    /// nodes are excluded, so the observation vocabulary's
+    /// `mass_node_temp[...]` channels read genuine thermal mass rather than
+    /// the air state the zone channels already expose.
+    #[must_use]
+    pub fn mass_node_ids(&self) -> Vec<crate::NodeId> {
+        self.mass_nodes.iter().map(|&(id, _)| id).collect()
+    }
+
+    /// The precomputed non-air RC thermal mass nodes as `(NodeId, state_idx)`
+    /// pairs sorted ascending by [`crate::NodeId`].
+    #[must_use]
+    pub fn mass_nodes(&self) -> &[(crate::NodeId, usize)] {
+        &self.mass_nodes
+    }
+
+    /// Current temperatures (C) of every non-air RC thermal mass node in
+    /// ascending [`crate::NodeId`] order, reading the precomputed state
+    /// indices directly without hashing or sorting.
+    #[must_use]
+    pub fn mass_node_temperatures(&self) -> Vec<(crate::NodeId, f64)> {
+        let state = self.x.as_slice();
+        let mut out = Vec::with_capacity(self.mass_nodes.len());
+        for &(id, idx) in &self.mass_nodes {
+            if let Some(&temp_c) = state.get(idx) {
+                out.push((id, temp_c));
+            }
+        }
+        out
+    }
+
+    /// The temperature of one RC thermal mass node by its stable
+    /// [`crate::NodeId`], or `None` when the id names no node of this
+    /// solver's state vector. Reads the state row the wiring precomputed,
+    /// so the live observation executor resolves a planned node without
+    /// sorting or allocating.
+    #[must_use]
+    pub fn node_temperature(&self, id: crate::NodeId) -> Option<f64> {
+        self.wiring
+            .node_index
+            .get(&id)
+            .and_then(|&idx| self.x.get(idx))
+            .copied()
     }
 
     /// Returns current zone temperatures [°C] derived from the state vector,
@@ -1886,6 +1940,25 @@ impl ThermalSolver {
             .collect();
         balance_node_terms.sort_unstable_by_key(|&(idx, _)| idx);
 
+        // Non-air RC thermal mass nodes with positive capacitance, sorted
+        // ascending by stable NodeId. Computed once here so telemetry
+        // snapshots and observation plans read them without rebuilding sets
+        // or sorting on every call.
+        let mass_nodes = {
+            let zone_air: HashSet<usize> = wiring.zone_state_indices.values().copied().collect();
+            let mut nodes: Vec<(crate::NodeId, usize)> = wiring
+                .node_index
+                .iter()
+                .filter(|(id, idx)| {
+                    !zone_air.contains(idx)
+                        && wiring.node_capacitances.get(id).copied().unwrap_or(0.0) > 0.0
+                })
+                .map(|(&id, &idx)| (id, idx))
+                .collect();
+            nodes.sort_unstable_by_key(|(id, _)| id.0);
+            nodes
+        };
+
         // Solver-owned solar preparation: per-zone distribution surfaces with
         // precomputed tilt trig and seasonal window diffuse shares, plus the
         // per-exterior-surface LWR view factors. The per-weather-slot indices
@@ -2018,6 +2091,7 @@ impl ThermalSolver {
             env_cache_valid: false,
             environment_evaluations: 0,
             last_prepared_natural_vent_flow_m3_s: 0.0,
+            mass_nodes,
             // Pre-allocate the observe-gated per-zone jacket-loss buffer at
             // init (hot-path discipline: no per-timestep heap allocation).
             // `prepare_inputs` refills it in place each step, reusing the

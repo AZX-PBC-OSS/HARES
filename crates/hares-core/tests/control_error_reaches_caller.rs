@@ -178,3 +178,43 @@ fn a_control_shortcut_error_fails_the_step_and_ends_the_run() {
          step; the failure surfaced at step {step}: {shown}"
     );
 }
+
+/// A Battery `PowerSetpoint` whose SOC window collapses only after hardware
+/// narrowing is rejected by `Dwelling::check_control` (Phase-1), so an invalid
+/// window never reaches the dispatcher. The pack's physical floor is set to
+/// 0.3, so a window of `[0.0, 0.2]` passes the central numeric bounds but
+/// collapses against the hardware; a window that stays ordered is accepted.
+#[test]
+fn check_control_rejects_a_battery_soc_window_that_collapses_after_narrowing() {
+    let overrides = json!({"Battery": {
+        "bms_mode": "\"Manual\"",
+        "min_soc": 0.3,
+        "max_soc": 0.7,
+    }});
+    let dwelling = Dwelling::from_config(config(&fixture("base-pv-battery.xml"), Some(overrides)))
+        .expect("the PV+battery dwelling builds");
+
+    let collapsed = ControlSignal::PowerSetpoint {
+        active_power_w: 1_000.0,
+        reactive_power_var: None,
+        min_soc: Some(0.0),
+        max_soc: Some(0.2),
+    };
+    let err = dwelling
+        .check_control("Battery", &collapsed)
+        .expect_err("the collapsed window is rejected in Phase-1");
+    assert!(
+        err.to_string().contains("hardware narrowing"),
+        "the rejection names the collapsed window: {err}"
+    );
+
+    let valid = ControlSignal::PowerSetpoint {
+        active_power_w: 1_000.0,
+        reactive_power_var: None,
+        min_soc: Some(0.4),
+        max_soc: Some(0.6),
+    };
+    dwelling
+        .check_control("Battery", &valid)
+        .expect("a window that stays ordered passes the pre-flight");
+}

@@ -15,7 +15,7 @@ from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER, make_dwelli
 
 from hares import Dwelling, DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
 from hares._hares import HaresConfigError
-from hares._hares_types import ResolvedOverhangDict
+from hares._hares_types import ResolvedOverhangDict, ResolvedZoneDict, TelemetryZoneDict
 
 
 def _csv_row_prefix(boundary_name: str, boundary_type: str) -> str:
@@ -960,3 +960,185 @@ def test_resolved_model_natural_ventilation_explicit_humidity_null_clears_the_ga
     assert nv["mode"] == "automatic_comfort"
     assert nv["t_base_c"] == pytest.approx(22.778)
     assert nv["max_outdoor_humidity_ratio"] is None
+
+
+# ---------------------------------------------------------------------------
+# Zone conditioned / unconditioned metadata
+# ---------------------------------------------------------------------------
+
+OCHRE_SAMPLES = ROOT / "tests/fixtures/hpxml/ochre_samples"
+
+
+def _build_from(hpxml: str) -> Dwelling:
+    """A dwelling built from the given HPXML over the shared schedule,
+    weather and defaults, with the tests' short config."""
+    return Dwelling.from_hpxml(
+        hpxml,
+        SCHEDULE,
+        WEATHER,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+        defaults=str(HARES_DEFAULTS),
+    )
+
+
+def _blueprint_from(hpxml: str) -> DwellingBlueprint:
+    """A blueprint over the shared inputs and the tests' short config."""
+    return DwellingBlueprint.from_hpxml(
+        hpxml,
+        SCHEDULE,
+        WEATHER,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+        defaults=str(HARES_DEFAULTS),
+    )
+
+
+def _zone_signature(model: dict) -> list[tuple[int, str, str, bool]]:
+    """The zone id, canonical name, zone-type label and conditioned flag of
+    every resolved zone, in the read-back's order."""
+    return [
+        (zone["id"], zone["name"], zone["zone_type"], zone["is_conditioned"])
+        for zone in model["zones"]
+    ]
+
+
+def _assert_telemetry_matches_model(model: dict, zone: TelemetryZoneDict) -> None:
+    """Telemetry carries the resolved zone identity in the same order."""
+    assert set(zone) == set(get_type_hints(TelemetryZoneDict))
+    assert zone["names"] == [z["name"] for z in model["zones"]]
+    assert zone["ids"] == [z["id"] for z in model["zones"]]
+    assert zone["zone_types"] == [z["zone_type"] for z in model["zones"]]
+    assert zone["is_conditioned"] == [z["is_conditioned"] for z in model["zones"]]
+    assert len(zone["temperature_c"]) == len(model["zones"])
+
+
+def _assert_zone_read_backs(
+    hpxml: str, expected: list[tuple[int, str, str, bool]]
+) -> Dwelling:
+    """Every public read-back reports the expected zone identity and flags."""
+    blueprint = _blueprint_from(hpxml)
+    validated = blueprint.validate()
+    dwelling = blueprint.build()
+    model = dwelling.resolved_model()
+
+    assert _zone_signature(model) == expected
+    assert model["zones"] == validated["zones"]
+    env_zones = dwelling.latest_env()["zones"]
+    assert [(z["id"], z["zone_type"], z["is_conditioned"]) for z in env_zones] == [
+        (zone_id, zone_type, is_conditioned)
+        for zone_id, _, zone_type, is_conditioned in expected
+    ]
+    _assert_telemetry_matches_model(model, dwelling.telemetry().zone())
+    return dwelling
+
+
+def _modified_fixture(tmp_path: Path, name: str, *replacements: tuple[str, str]) -> str:
+    """The named ochre fixture with each exact-text replacement applied,
+    written to a temp file. Every replacement must match, so a fixture edit
+    fails the test instead of silently changing nothing."""
+    xml = (OCHRE_SAMPLES / name).read_text()
+    for old, new in replacements:
+        assert old in xml, f"{name} does not contain {old!r}"
+        xml = xml.replace(old, new)
+    path = tmp_path / "modified.xml"
+    path.write_text(xml)
+    return str(path)
+
+
+def test_single_zone_dwelling_reports_one_conditioned_zone():
+    dwelling = _assert_zone_read_backs(
+        str(OCHRE_SAMPLES / "base-bldgtype-multifamily.xml"),
+        [(1, "Indoor", "Conditioned", True)],
+    )
+    zones = dwelling.resolved_model()["zones"]
+    assert zones[0]["volume_m3"] > 0.0
+    assert zones[0]["floor_area_m2"] is not None and zones[0]["floor_area_m2"] > 0.0
+
+
+def test_resolved_zones_match_the_declared_typed_dict():
+    dwelling = _build_from(str(OCHRE_SAMPLES / "base-foundation-basement-garage.xml"))
+    expected_keys = set(get_type_hints(ResolvedZoneDict))
+    for zone in dwelling.resolved_model()["zones"]:
+        assert set(zone) == expected_keys
+        assert isinstance(zone["id"], int)
+        assert isinstance(zone["name"], str)
+        assert isinstance(zone["zone_type"], str)
+        assert isinstance(zone["is_conditioned"], bool)
+        assert isinstance(zone["volume_m3"], float)
+        assert zone["floor_area_m2"] is None or isinstance(zone["floor_area_m2"], float)
+
+
+def test_multi_zone_metadata_matches_across_every_read_back():
+    """A conditioned basement merges while the attic and garage stay separate."""
+    dwelling = _assert_zone_read_backs(
+        str(OCHRE_SAMPLES / "base-foundation-basement-garage.xml"),
+        [
+            (1, "Indoor", "Conditioned", True),
+            (2, "Zone2", "Attic", False),
+            (3, "Zone3", "Garage", False),
+        ],
+    )
+
+    dwelling.initialize()
+    dwelling.step()
+    _assert_telemetry_matches_model(dwelling.resolved_model(), dwelling.telemetry().zone())
+
+
+def test_a_conditioned_garage_reports_no_garage_zone(tmp_path: Path):
+    hpxml = _modified_fixture(
+        tmp_path,
+        "base-foundation-basement-garage.xml",
+        (
+            "<InteriorAdjacentTo>garage</InteriorAdjacentTo>",
+            "<InteriorAdjacentTo>garage - conditioned</InteriorAdjacentTo>",
+        ),
+        (
+            "<ExteriorAdjacentTo>garage</ExteriorAdjacentTo>",
+            "<ExteriorAdjacentTo>garage - conditioned</ExteriorAdjacentTo>",
+        ),
+    )
+    _assert_zone_read_backs(
+        hpxml,
+        [
+            (1, "Indoor", "Conditioned", True),
+            (2, "Zone2", "Attic", False),
+        ],
+    )
+
+
+def test_a_conditioned_attic_reports_no_attic_zone(tmp_path: Path):
+    hpxml = _modified_fixture(
+        tmp_path,
+        "base.xml",
+        (
+            "<Attic>\n                <Vented>false</Vented>\n              </Attic>",
+            "<Attic><Conditioned>true</Conditioned></Attic>",
+        ),
+        ("attic - unvented", "conditioned space"),
+    )
+    _assert_zone_read_backs(hpxml, [(1, "Indoor", "Conditioned", True)])
+
+
+def test_an_unconditioned_foundation_reports_an_unconditioned_zone(tmp_path: Path):
+    hpxml = _modified_fixture(
+        tmp_path,
+        "base.xml",
+        (
+            "<Basement>\n"
+            "                <Conditioned>true</Conditioned>\n"
+            "              </Basement>",
+            "<Crawlspace><Vented>true</Vented></Crawlspace>",
+        ),
+        ("basement - conditioned", "crawlspace - vented"),
+    )
+    _assert_zone_read_backs(
+        hpxml,
+        [
+            (1, "Indoor", "Conditioned", True),
+            (2, "Zone2", "Attic", False),
+            (3, "Zone3", "Foundation", False),
+        ],
+    )

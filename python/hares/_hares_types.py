@@ -241,6 +241,51 @@ class ResolvedNaturalVentilationDict(TypedDict):
     openings: list[ResolvedOpeningDict]
 
 
+class ResolvedZoneDict(TypedDict):
+    """One resolved thermal zone in the ``Dwelling.resolved_model()`` and
+    ``DwellingBlueprint.validate()`` read-backs.
+
+    Read from the read-back's ``"zones"`` list, sorted by ascending ``id``.
+    ``name`` is the canonical display name (``"Indoor"`` for the lowest-id
+    zone, ``"Zone<id>"`` otherwise) and ``zone_type`` the canonical
+    zone-type label, which keeps a custom zone's raw HPXML location string.
+    ``is_conditioned`` is true for space classified as conditioned.
+    ``volume_m3`` is the assembled zone air volume and ``floor_area_m2`` the
+    resolved floor area, ``None`` when geometry resolution neither declares
+    nor derives one.
+    """
+
+    id: int
+    name: str
+    zone_type: str
+    is_conditioned: bool
+    volume_m3: float
+    floor_area_m2: float | None
+
+
+class TelemetryZoneDict(TypedDict):
+    """The per-zone vectors ``Telemetry.zone()`` returns.
+
+    Every list is aligned index-for-index in ascending zone-id order:
+    ``names`` are the canonical display names, ``ids`` the 1-based zone ids,
+    ``zone_types`` the canonical zone-type labels, ``is_conditioned`` the
+    conditioned-space flags, and ``temperature_c``, ``setpoint_heat_c``,
+    ``setpoint_cool_c`` and ``energy_balance_residuals`` the per-zone values.
+    ``outdoor_temp_c`` and ``outdoor_humidity_ratio`` are scalars.
+    """
+
+    names: list[str]
+    ids: list[int]
+    zone_types: list[str]
+    is_conditioned: list[bool]
+    temperature_c: list[float]
+    setpoint_heat_c: list[float]
+    setpoint_cool_c: list[float]
+    outdoor_temp_c: float
+    outdoor_humidity_ratio: float
+    energy_balance_residuals: list[float]
+
+
 class DailyProfileSchedule(TypedDict):
     """A weekday/weekend hourly profile scaled by monthly multipliers.
 

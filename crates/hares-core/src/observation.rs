@@ -14,13 +14,113 @@
 //! allocation, the values and NaN handling `to_observation_vec` has
 //! always reported, which is now a thin wrapper over the same plan.
 
-use std::collections::{BTreeMap, HashMap};
-
 use chrono::Datelike;
 
-use hares_types::{EquipmentId, HaresError, ZoneId, normalize_ascii};
+use hares_types::{EndUse, EquipmentId, HaresError, ZoneId};
 
 use crate::telemetry::{DwellingTelemetry, ObservationWarnOnce};
+
+/// Number of envelope heat-flow pathways in `DwellingTelemetry::heat_flow_w`.
+pub const HEAT_FLOW_CHANNEL_COUNT: usize = 9;
+
+/// One envelope heat-flow pathway the `heat_flow[...]` observation channels
+/// expose: the component-gain field it reads and its stable field label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeatFlowChannel {
+    WindowConduction,
+    WindowSolar,
+    Wall,
+    Floor,
+    Roof,
+    Infiltration,
+    Ventilation,
+    NaturalVentilation,
+    InternalGains,
+}
+
+impl HeatFlowChannel {
+    /// Every pathway, in the order `DwellingTelemetry::heat_flow_w`
+    /// stores and the plan's positions index.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; HEAT_FLOW_CHANNEL_COUNT] = [
+        Self::WindowConduction,
+        Self::WindowSolar,
+        Self::Wall,
+        Self::Floor,
+        Self::Roof,
+        Self::Infiltration,
+        Self::Ventilation,
+        Self::NaturalVentilation,
+        Self::InternalGains,
+    ];
+
+    /// The pathway whose label is `label`, or `None` for an unknown one.
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "window_conduction" => Some(Self::WindowConduction),
+            "window_solar" => Some(Self::WindowSolar),
+            "wall" => Some(Self::Wall),
+            "floor" => Some(Self::Floor),
+            "roof" => Some(Self::Roof),
+            "infiltration" => Some(Self::Infiltration),
+            "ventilation" => Some(Self::Ventilation),
+            "natural_ventilation" => Some(Self::NaturalVentilation),
+            "internal_gains" => Some(Self::InternalGains),
+            _ => None,
+        }
+    }
+
+    /// The pathway's position in `DwellingTelemetry::heat_flow_w`.
+    #[inline]
+    pub(crate) const fn position(self) -> usize {
+        match self {
+            Self::WindowConduction => 0,
+            Self::WindowSolar => 1,
+            Self::Wall => 2,
+            Self::Floor => 3,
+            Self::Roof => 4,
+            Self::Infiltration => 5,
+            Self::Ventilation => 6,
+            Self::NaturalVentilation => 7,
+            Self::InternalGains => 8,
+        }
+    }
+
+    /// The pathway's heat flow (W) this step.
+    #[inline]
+    pub(crate) fn value(self, gains: &hares_envelope::EnvelopeComponentGains) -> f64 {
+        match self {
+            Self::WindowConduction => gains.window_heat_gain_w,
+            Self::WindowSolar => gains.window_solar_w,
+            Self::Wall => gains.wall_heat_gain_w,
+            Self::Floor => gains.floor_heat_gain_w,
+            Self::Roof => gains.roof_heat_gain_w,
+            Self::Infiltration => gains.infiltration_w,
+            Self::Ventilation => gains.ventilation_w,
+            Self::NaturalVentilation => gains.natural_ventilation_w,
+            Self::InternalGains => gains.internal_gain_w,
+        }
+    }
+
+    /// Every pathway's heat flow (W) in `DwellingTelemetry::heat_flow_w`
+    /// order, on the stack with zero heap allocation.
+    #[inline]
+    pub(crate) fn values(
+        gains: &hares_envelope::EnvelopeComponentGains,
+    ) -> [f64; HEAT_FLOW_CHANNEL_COUNT] {
+        [
+            gains.window_heat_gain_w,
+            gains.window_solar_w,
+            gains.wall_heat_gain_w,
+            gains.floor_heat_gain_w,
+            gains.roof_heat_gain_w,
+            gains.infiltration_w,
+            gains.ventilation_w,
+            gains.natural_ventilation_w,
+            gains.internal_gain_w,
+        ]
+    }
+}
 
 /// One resolved observation field.
 pub(crate) struct ObservationSource {
@@ -40,14 +140,22 @@ impl ObservationSource {
             ObservationKind::OutdoorTemp
             | ObservationKind::ZoneTemperature { .. }
             | ObservationKind::SetpointHeat { .. }
-            | ObservationKind::SetpointCool { .. } => hares_types::Unit::Celsius,
+            | ObservationKind::SetpointCool { .. }
+            | ObservationKind::ConditionedLivingAirTempC
+            | ObservationKind::MassNodeTemp { .. } => hares_types::Unit::Celsius,
             ObservationKind::OutdoorHumidityRatio => hares_types::Unit::KilogramPerKilogram,
             ObservationKind::TotalPowerW
             | ObservationKind::GridInterchangeW
             | ObservationKind::ZoneEnergyBalance { .. }
-            | ObservationKind::EquipmentPower { .. } => hares_types::Unit::Watt,
+            | ObservationKind::EquipmentPower { .. }
+            | ObservationKind::GasPowerW
+            | ObservationKind::EndUseElectric { .. }
+            | ObservationKind::EndUseFuel { .. }
+            | ObservationKind::HeatFlow { .. } => hares_types::Unit::Watt,
             ObservationKind::ReactivePowerVar => hares_types::Unit::VoltAmpereReactive,
-            ObservationKind::Islanded => hares_types::Unit::Boolean,
+            ObservationKind::Islanded | ObservationKind::EvConnected { .. } => {
+                hares_types::Unit::Boolean
+            }
             ObservationKind::GridFrequencyHz | ObservationKind::NominalFrequencyHz => {
                 hares_types::Unit::Hertz
             }
@@ -56,7 +164,9 @@ impl ObservationSource {
             | ObservationKind::TimeCos
             | ObservationKind::ClockHour
             | ObservationKind::ClockDay => hares_types::Unit::Dimensionless,
-            ObservationKind::EquipmentSoc { .. } => hares_types::Unit::Fraction,
+            ObservationKind::EquipmentSoc { .. }
+            | ObservationKind::EvConnectedSoc { .. }
+            | ObservationKind::AuxStripFrac => hares_types::Unit::Fraction,
             ObservationKind::ScheduleRow => hares_types::Unit::Code,
             ObservationKind::OccupantsPresent | ObservationKind::ClockStep => {
                 hares_types::Unit::Count
@@ -64,6 +174,7 @@ impl ObservationSource {
             ObservationKind::ActorDot { .. } | ObservationKind::ActorBare { .. } => {
                 hares_types::Unit::None
             }
+            ObservationKind::Missing { unit, .. } => *unit,
         }
     }
 }
@@ -74,8 +185,56 @@ pub(crate) enum SetpointSide {
     Cool,
 }
 
-/// Where one field's value comes from, resolved at plan build.
-pub(crate) enum ObservationKind {
+/// What a plan build does when a field's binding target is absent from the
+/// observation surface. The strict single-dwelling plan refuses the field
+/// ([`Self::Error`]); a fleet batch plan resolves it to a
+/// [`ObservationKind::Missing`] source so one dwelling's absent channel
+/// does not fail the whole batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingFieldPolicy {
+    /// Refuse the field at plan build, naming it.
+    Error,
+    /// Resolve the field to [`ObservationKind::Missing`] with its fill.
+    ///
+    /// No production plan selects it yet: the planned fleet batch plan is
+    /// its first caller, so the production build expects it dead and the
+    /// expectation retires the moment one selects it. The plan tests build
+    /// it directly, which is why the expectation is scoped to non-test
+    /// builds.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "planned seam: the fleet batch plan is the first caller to select the lenient policy"
+        )
+    )]
+    NaN,
+}
+
+/// The placeholder a [`ObservationKind::Missing`] source writes: a missing
+/// power or energy channel carries no flow ([`Self::Zero`]); every other
+/// missing channel's value is unknown ([`Self::Nan`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingObservation {
+    Zero,
+    Nan,
+}
+
+impl MissingObservation {
+    /// The placeholder's value.
+    pub(crate) fn value(self) -> f64 {
+        match self {
+            Self::Zero => 0.0,
+            Self::Nan => f64::NAN,
+        }
+    }
+}
+
+/// Where one field's value comes from, resolved at plan build or during a
+/// direct snapshot read. Parameterized over the string storage `S` so one-shot
+/// telemetry reads borrow `&str` without heap allocation while frozen
+/// [`ObservationPlan`]s own `String`s.
+pub(crate) enum ObservationKind<S = String> {
     OutdoorTemp,
     OutdoorHumidityRatio,
     TotalPowerW,
@@ -120,6 +279,51 @@ pub(crate) enum ObservationKind {
         id: EquipmentId,
         position: usize,
     },
+    /// The completed step's total combustion fuel power (W). Step-derived:
+    /// `NaN` while the step diagnostics are not valid.
+    GasPowerW,
+    /// The volume-weighted mean conditioned-zone air temperature (C).
+    ConditionedLivingAirTempC,
+    /// The non-air RC thermal mass node at `position` in the sorted node
+    /// list, bound to the node's stable id; `position` indexes the snapshot's
+    /// mass-node list, the live executor resolves the id.
+    MassNodeTemp {
+        id: hares_envelope::NodeId,
+        position: usize,
+    },
+    /// The electric-resistance strip fraction across the dwelling. Step-derived:
+    /// `NaN` while the step diagnostics are not valid or no electric backup
+    /// hardware exists.
+    AuxStripFrac,
+    /// The EV at `position` in dwelling order, bound to its never-reused id:
+    /// 1.0 for `HomePluggedIn`, 0.0 for away or disconnected.
+    EvConnected {
+        id: EquipmentId,
+        position: usize,
+    },
+    /// The EV at `position` in dwelling order, bound to its never-reused id:
+    /// its SOC when `HomePluggedIn`, `NaN` otherwise.
+    EvConnectedSoc {
+        id: EquipmentId,
+        position: usize,
+    },
+    /// The electric power (W) booked to one standard end use (`position`
+    /// indexes `EndUse::STANDARD_END_USES`). Step-derived.
+    EndUseElectric {
+        position: usize,
+    },
+    /// The fuel power (W) booked to one standard end use (`position`
+    /// indexes `EndUse::STANDARD_END_USES`). Step-derived.
+    EndUseFuel {
+        position: usize,
+    },
+    /// One envelope heat-flow pathway: `position` indexes
+    /// `DwellingTelemetry::heat_flow_w` (the `HeatFlowChannel::ALL` order).
+    /// Step-derived.
+    HeatFlow {
+        channel: HeatFlowChannel,
+        position: usize,
+    },
     TimeSin,
     TimeCos,
     /// The environment's published schedule row for the step, converted to
@@ -148,23 +352,279 @@ pub(crate) enum ObservationKind {
     /// `<actor>.<channel>`: the actor found by name, the channel in its
     /// published telemetry.
     ActorDot {
-        actor: String,
-        channel: String,
+        actor: S,
+        channel: S,
     },
     /// A bare name resolved against the actors in sorted-name order.
     ActorBare {
-        channel: String,
+        channel: S,
+    },
+    /// A field whose binding target the surface does not carry, resolved
+    /// under [`MissingFieldPolicy::NaN`]: the field's declared unit and the
+    /// placeholder its executor writes. The strict single-dwelling plan
+    /// never builds one.
+    Missing {
+        unit: hares_types::Unit,
+        fill: MissingObservation,
     },
 }
 
-/// The names a plan resolves against: the zone names in the sorted-zone-id
-/// order the telemetry reports (each with its id), the equipment names in
-/// dwelling order (each with its never-reused id), and the actors'
-/// published channels in the sorted-name order the telemetry map reports.
-pub(crate) struct ObservationSurface {
-    pub zone_names: Vec<(String, ZoneId)>,
-    pub equipment: Vec<(String, EquipmentId)>,
-    pub actors: Vec<(String, Vec<String>)>,
+impl<S> ObservationKind<S> {
+    /// Whether the field reads transient or port state that is only valid
+    /// after a completed step: `gas_power_w`, `aux_strip_frac`, the
+    /// per-end-use rollups and the envelope heat flows. The executors gate
+    /// these to `NaN` while the dwelling's step diagnostics are invalid, so
+    /// a restored run never reports a plausible stale zero.
+    #[inline]
+    pub(crate) fn is_step_derived(&self) -> bool {
+        matches!(
+            self,
+            Self::GasPowerW
+                | Self::AuxStripFrac
+                | Self::EndUseElectric { .. }
+                | Self::EndUseFuel { .. }
+                | Self::HeatFlow { .. }
+        )
+    }
+}
+
+impl ObservationKind<&str> {
+    fn into_owned(self) -> ObservationKind<String> {
+        match self {
+            Self::OutdoorTemp => ObservationKind::OutdoorTemp,
+            Self::OutdoorHumidityRatio => ObservationKind::OutdoorHumidityRatio,
+            Self::TotalPowerW => ObservationKind::TotalPowerW,
+            Self::ReactivePowerVar => ObservationKind::ReactivePowerVar,
+            Self::GridInterchangeW => ObservationKind::GridInterchangeW,
+            Self::Islanded => ObservationKind::Islanded,
+            Self::BusVoltagePu => ObservationKind::BusVoltagePu,
+            Self::GridFrequencyHz => ObservationKind::GridFrequencyHz,
+            Self::NominalFrequencyHz => ObservationKind::NominalFrequencyHz,
+            Self::ZoneTemperature { id, position } => {
+                ObservationKind::ZoneTemperature { id, position }
+            }
+            Self::SetpointHeat { id, position } => ObservationKind::SetpointHeat { id, position },
+            Self::SetpointCool { id, position } => ObservationKind::SetpointCool { id, position },
+            Self::ZoneEnergyBalance { id, position } => {
+                ObservationKind::ZoneEnergyBalance { id, position }
+            }
+            Self::EquipmentSoc { id, position } => ObservationKind::EquipmentSoc { id, position },
+            Self::EquipmentPower { id, position } => {
+                ObservationKind::EquipmentPower { id, position }
+            }
+            Self::GasPowerW => ObservationKind::GasPowerW,
+            Self::ConditionedLivingAirTempC => ObservationKind::ConditionedLivingAirTempC,
+            Self::MassNodeTemp { id, position } => ObservationKind::MassNodeTemp { id, position },
+            Self::AuxStripFrac => ObservationKind::AuxStripFrac,
+            Self::EvConnected { id, position } => ObservationKind::EvConnected { id, position },
+            Self::EvConnectedSoc { id, position } => {
+                ObservationKind::EvConnectedSoc { id, position }
+            }
+            Self::EndUseElectric { position } => ObservationKind::EndUseElectric { position },
+            Self::EndUseFuel { position } => ObservationKind::EndUseFuel { position },
+            Self::HeatFlow { channel, position } => ObservationKind::HeatFlow { channel, position },
+            Self::TimeSin => ObservationKind::TimeSin,
+            Self::TimeCos => ObservationKind::TimeCos,
+            Self::ScheduleRow => ObservationKind::ScheduleRow,
+            Self::OccupantsPresent => ObservationKind::OccupantsPresent,
+            Self::ClockHour => ObservationKind::ClockHour,
+            Self::ClockDay => ObservationKind::ClockDay,
+            Self::ClockStep => ObservationKind::ClockStep,
+            Self::ActorDot { actor, channel } => ObservationKind::ActorDot {
+                actor: actor.to_string(),
+                channel: channel.to_string(),
+            },
+            Self::ActorBare { channel } => ObservationKind::ActorBare {
+                channel: channel.to_string(),
+            },
+            Self::Missing { unit, fill } => ObservationKind::Missing { unit, fill },
+        }
+    }
+}
+
+/// Borrowed view of the names a plan resolves against: the zone names in the
+/// sorted-zone-id order the telemetry reports (each with its id), the equipment
+/// names in dwelling order (each with its never-reused id), the EV equipment
+/// among them (name, id, dwelling position), the sorted non-air RC mass nodes,
+/// and the actors' published channels in sorted actor-name order.
+pub(crate) struct ObservationSurface<'a> {
+    pub zone_names: Vec<(&'a str, ZoneId)>,
+    pub equipment: Vec<(&'a str, EquipmentId)>,
+    /// The EV equipment, in dwelling order: name, id and dwelling position.
+    pub ev_equipment: Vec<(&'a str, EquipmentId, usize)>,
+    /// The non-air RC mass nodes `(NodeId, state_idx)`, sorted ascending by `NodeId.0`.
+    pub mass_nodes: &'a [(hares_envelope::NodeId, usize)],
+    /// Actor names and their published channel names, sorted ascending by actor name.
+    pub actors: Vec<(&'a str, Vec<&'a str>)>,
+}
+
+/// Zero-allocation lookup interface shared by [`ObservationSurface`] (live
+/// dwelling plan build) and [`DwellingTelemetry`] (snapshot plan build and
+/// one-shot `observation_vec`), so both paths execute the exact same field
+/// resolver without building throwaway maps or cloning strings.
+trait ObservationLookup {
+    fn find_zone(&self, name: &str) -> Option<(ZoneId, usize)>;
+    fn find_equipment(&self, name: &str) -> Option<(EquipmentId, usize)>;
+    fn find_ev(&self, name: &str) -> Option<(EquipmentId, usize)>;
+    /// Resolves the sole EV on this surface: `Ok((id, position))` when exactly
+    /// one EV exists, `Err(count)` when zero or multiple EVs exist.
+    fn single_ev(&self) -> Result<(EquipmentId, usize), usize>;
+    fn find_mass_node(&self, id: hares_envelope::NodeId)
+    -> Option<(hares_envelope::NodeId, usize)>;
+    fn has_actor_channel(&self, actor: &str, channel: &str) -> bool;
+    fn any_actor_has_channel(&self, channel: &str) -> bool;
+}
+
+/// Allocation-free equivalent of `normalize_ascii(a) == normalize_ascii(b)`.
+#[inline]
+fn normalized_ascii_eq(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Parses a canonical base-10 `NodeId` spelling matching `id.0.to_string()`
+/// identically: rejects empty strings, signs, whitespace, and non-canonical
+/// leading zeros such as `"01"`.
+#[inline]
+fn parse_canonical_node_id(s: &str) -> Option<hares_envelope::NodeId> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    s.parse::<u32>().ok().map(hares_envelope::NodeId)
+}
+
+impl ObservationLookup for ObservationSurface<'_> {
+    fn find_zone(&self, name: &str) -> Option<(ZoneId, usize)> {
+        self.zone_names
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (zone_name, _))| normalized_ascii_eq(zone_name, name))
+            .map(|(position, &(_, id))| (id, position))
+    }
+
+    fn find_equipment(&self, name: &str) -> Option<(EquipmentId, usize)> {
+        self.equipment
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (equip_name, _))| normalized_ascii_eq(equip_name, name))
+            .map(|(position, &(_, id))| (id, position))
+    }
+
+    fn find_ev(&self, name: &str) -> Option<(EquipmentId, usize)> {
+        self.ev_equipment
+            .iter()
+            .rev()
+            .find(|(ev_name, _, _)| normalized_ascii_eq(ev_name, name))
+            .map(|&(_, id, position)| (id, position))
+    }
+
+    fn single_ev(&self) -> Result<(EquipmentId, usize), usize> {
+        match self.ev_equipment.as_slice() {
+            [(_, id, position)] => Ok((*id, *position)),
+            other => Err(other.len()),
+        }
+    }
+
+    fn find_mass_node(
+        &self,
+        id: hares_envelope::NodeId,
+    ) -> Option<(hares_envelope::NodeId, usize)> {
+        self.mass_nodes
+            .binary_search_by_key(&id.0, |&(node_id, _)| node_id.0)
+            .ok()
+            .map(|position| (id, position))
+    }
+
+    fn has_actor_channel(&self, actor: &str, channel: &str) -> bool {
+        self.actors
+            .binary_search_by_key(&actor, |&(name, _)| name)
+            .ok()
+            .is_some_and(|idx| self.actors[idx].1.contains(&channel))
+    }
+
+    fn any_actor_has_channel(&self, channel: &str) -> bool {
+        self.actors
+            .iter()
+            .any(|(_, channels)| channels.contains(&channel))
+    }
+}
+
+impl ObservationLookup for DwellingTelemetry {
+    fn find_zone(&self, name: &str) -> Option<(ZoneId, usize)> {
+        self.zone_names
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, zone_name)| normalized_ascii_eq(zone_name, name))
+            .map(|(position, _)| (ZoneId(0), position))
+    }
+
+    fn find_equipment(&self, name: &str) -> Option<(EquipmentId, usize)> {
+        self.equipment_names
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, equip_name)| normalized_ascii_eq(equip_name, name))
+            .map(|(position, _)| (EquipmentId(0), position))
+    }
+
+    fn find_ev(&self, name: &str) -> Option<(EquipmentId, usize)> {
+        if self.equipment_ev_connected.is_empty() {
+            return None;
+        }
+        self.equipment_names
+            .iter()
+            .zip(&self.equipment_ev_connected)
+            .enumerate()
+            .rev()
+            .find(|(_, (equip_name, connected))| {
+                connected.is_some() && normalized_ascii_eq(equip_name, name)
+            })
+            .map(|(position, _)| (EquipmentId(0), position))
+    }
+
+    fn single_ev(&self) -> Result<(EquipmentId, usize), usize> {
+        let mut count = 0usize;
+        let mut sole_position = 0usize;
+        for (position, connected) in self.equipment_ev_connected.iter().enumerate() {
+            if connected.is_some() {
+                count += 1;
+                sole_position = position;
+            }
+        }
+        if count == 1 {
+            Ok((EquipmentId(0), sole_position))
+        } else {
+            Err(count)
+        }
+    }
+
+    fn find_mass_node(
+        &self,
+        id: hares_envelope::NodeId,
+    ) -> Option<(hares_envelope::NodeId, usize)> {
+        self.mass_node_temperatures
+            .binary_search_by_key(&id.0, |&(node_id, _)| node_id.0)
+            .ok()
+            .map(|position| (id, position))
+    }
+
+    fn has_actor_channel(&self, actor: &str, channel: &str) -> bool {
+        self.actor_telemetry
+            .get(actor)
+            .is_some_and(|channels| channels.contains_key(channel))
+    }
+
+    fn any_actor_has_channel(&self, channel: &str) -> bool {
+        self.actor_telemetry
+            .values()
+            .any(|channels| channels.contains_key(channel))
+    }
 }
 
 /// The frozen per-step observation layout: every field's typed source,
@@ -180,13 +640,26 @@ impl ObservationPlan {
     /// Resolves every field against a telemetry snapshot's own names: the
     /// zone vectors are already in the sorted-zone-id order, and the zone
     /// ids play no part in the snapshot executor.
+    #[cfg(test)]
     pub(crate) fn from_telemetry(
         telemetry: &DwellingTelemetry,
         fields: &[&str],
         warned: &mut ObservationWarnOnce,
+        policy: MissingFieldPolicy,
     ) -> Result<Self, HaresError> {
-        let surface = telemetry.observation_surface();
-        Self::from_surface(&surface, fields, warned)
+        let mut sources = Vec::with_capacity(fields.len());
+        for &field in fields {
+            let kind = resolve_field(field, telemetry, warned, policy)?.into_owned();
+            sources.push(ObservationSource {
+                field: field.to_string(),
+                kind,
+            });
+        }
+        let actor_order = telemetry.actor_telemetry.keys().cloned().collect();
+        Ok(Self {
+            sources,
+            actor_order,
+        })
     }
 
     /// Resolves every field against the surface, failing on the first
@@ -196,38 +669,14 @@ impl ObservationPlan {
     /// run's own [`ObservationWarnOnce`] state: the actor-telemetry
     /// fallback resolutions consume it, so each warns once per run.
     pub(crate) fn from_surface(
-        surface: &ObservationSurface,
+        surface: &ObservationSurface<'_>,
         fields: &[&str],
         warned: &mut ObservationWarnOnce,
+        policy: MissingFieldPolicy,
     ) -> Result<Self, HaresError> {
-        let zone_positions: HashMap<String, usize> = surface
-            .zone_names
-            .iter()
-            .enumerate()
-            .map(|(idx, (name, _))| (normalize_ascii(name), idx))
-            .collect();
-        let equip_positions: HashMap<String, (usize, EquipmentId)> = surface
-            .equipment
-            .iter()
-            .enumerate()
-            .map(|(idx, (name, id))| (normalize_ascii(name), (idx, *id)))
-            .collect();
-        let actor_channels: BTreeMap<&str, &Vec<String>> = surface
-            .actors
-            .iter()
-            .map(|(name, channels)| (name.as_str(), channels))
-            .collect();
-
         let mut sources = Vec::with_capacity(fields.len());
         for &field in fields {
-            let kind = resolve_field(
-                field,
-                surface,
-                &zone_positions,
-                &equip_positions,
-                &actor_channels,
-                warned,
-            )?;
+            let kind = resolve_field(field, surface, warned, policy)?.into_owned();
             sources.push(ObservationSource {
                 field: field.to_string(),
                 kind,
@@ -236,7 +685,7 @@ impl ObservationPlan {
         let actor_order = surface
             .actors
             .iter()
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| (*name).to_string())
             .collect();
         Ok(Self {
             sources,
@@ -259,6 +708,17 @@ impl ObservationPlan {
             .iter()
             .map(|source| source.field.clone())
             .collect()
+    }
+
+    /// Whether two plans describe the same ordered observation schema.
+    /// Batch callers use this to keep every row of their shared output
+    /// buffer on one field list without allocating names per step.
+    #[must_use]
+    pub fn has_same_fields(&self, other: &Self) -> bool {
+        self.sources
+            .iter()
+            .map(|source| source.field.as_str())
+            .eq(other.sources.iter().map(|source| source.field.as_str()))
     }
 
     /// The fields' units, in plan order: the output vocabulary's own
@@ -285,112 +745,201 @@ impl ObservationPlan {
     }
 }
 
-/// Resolves one field, in `to_observation_vec`'s order.
-fn resolve_field(
-    field: &str,
-    surface: &ObservationSurface,
-    zone_positions: &HashMap<String, usize>,
-    equip_positions: &HashMap<String, (usize, EquipmentId)>,
-    actor_channels: &BTreeMap<&str, &Vec<String>>,
+/// Resolves one field against `lookup`, preserving the exact resolution
+/// precedence, error messages, `MissingFieldPolicy`, and `ObservationWarnOnce`
+/// behavior shared by [`ObservationPlan`] and
+/// [`DwellingTelemetry::observation_vec`].
+fn resolve_field<'a>(
+    field: &'a str,
+    lookup: &impl ObservationLookup,
     warned: &mut ObservationWarnOnce,
-) -> Result<ObservationKind, HaresError> {
-    // The outdoor temperature's two spellings: the plan's canonical key
-    // and the telemetry dict's `outdoor_temp_c`, which the bounds table
-    // and the step dicts both carry. One resolution, the same value.
-    if field == "outdoor_temp" || field == "outdoor_temp_c" {
-        return Ok(ObservationKind::OutdoorTemp);
-    }
-    if field == "outdoor_humidity_ratio" {
-        return Ok(ObservationKind::OutdoorHumidityRatio);
-    }
-    if field == "total_power_w" {
-        return Ok(ObservationKind::TotalPowerW);
-    }
-    if field == "reactive_power_var" {
-        return Ok(ObservationKind::ReactivePowerVar);
-    }
-    if field == "grid_interchange_w" {
-        return Ok(ObservationKind::GridInterchangeW);
-    }
-    if field == "islanded" {
-        return Ok(ObservationKind::Islanded);
-    }
-    if field == "bus_voltage_pu" {
-        return Ok(ObservationKind::BusVoltagePu);
-    }
-    if field == "grid_frequency_hz" {
-        return Ok(ObservationKind::GridFrequencyHz);
-    }
-    if field == "nominal_frequency_hz" {
-        return Ok(ObservationKind::NominalFrequencyHz);
-    }
-
-    let zone_bracket = |prefix: &str| -> Option<Result<(ZoneId, usize), HaresError>> {
-        bracket_name(field, prefix).map(|name| {
-            zone_position(&normalize_ascii(name), zone_positions, field)
-                .map(|position| (surface.zone_names[position].1, position))
-        })
-    };
-    if let Some(name) = bracket_name(field, "zone_temp") {
-        let position = zone_position(&normalize_ascii(name), zone_positions, field)?;
-        return Ok(ObservationKind::ZoneTemperature {
-            id: surface.zone_names[position].1,
-            position,
-        });
-    }
-    if let Some(resolved) = zone_bracket("setpoint_heat") {
-        return resolved.map(|(id, position)| ObservationKind::SetpointHeat { id, position });
-    }
-    if let Some(resolved) = zone_bracket("setpoint_cool") {
-        return resolved.map(|(id, position)| ObservationKind::SetpointCool { id, position });
-    }
-    if let Some(resolved) = zone_bracket("zone_energy_balance") {
-        return resolved.map(|(id, position)| ObservationKind::ZoneEnergyBalance { id, position });
-    }
-    if let Some(name) = bracket_name(field, "equipment_soc") {
-        return equip_binding(&normalize_ascii(name), equip_positions, field)
-            .map(|(id, position)| ObservationKind::EquipmentSoc { id, position });
-    }
-    if let Some(name) = bracket_name(field, "equipment_power") {
-        return equip_binding(&normalize_ascii(name), equip_positions, field)
-            .map(|(id, position)| ObservationKind::EquipmentPower { id, position });
-    }
-
-    // Flat aliases used in architecture docs for single-instance cases.
-    if field == "battery_soc" {
-        return single_instance_alias(equip_positions, "Battery", field)
-            .map(|(id, position)| ObservationKind::EquipmentSoc { id, position });
-    }
-    if field == "ev_soc" {
-        return single_instance_alias(equip_positions, "Electric Vehicle", field)
-            .map(|(id, position)| ObservationKind::EquipmentSoc { id, position });
-    }
-
-    // Temporal encoding: sin/cos of fractional hour for diurnal RL patterns.
-    if field == "time_sin" {
-        return Ok(ObservationKind::TimeSin);
-    }
-    if field == "time_cos" {
-        return Ok(ObservationKind::TimeCos);
+    policy: MissingFieldPolicy,
+) -> Result<ObservationKind<&'a str>, HaresError> {
+    // Non-bracket scalar, alias, temporal, and clock keys resolve directly via
+    // one jump-table match with zero allocations.
+    match field {
+        // The outdoor temperature's two spellings: the plan's canonical key
+        // and the telemetry dict's `outdoor_temp_c`, which the bounds table
+        // and the step dicts both carry. One resolution, the same value.
+        "outdoor_temp" | "outdoor_temp_c" => return Ok(ObservationKind::OutdoorTemp),
+        "outdoor_humidity_ratio" => return Ok(ObservationKind::OutdoorHumidityRatio),
+        "total_power_w" => return Ok(ObservationKind::TotalPowerW),
+        "reactive_power_var" => return Ok(ObservationKind::ReactivePowerVar),
+        "grid_interchange_w" => return Ok(ObservationKind::GridInterchangeW),
+        "islanded" => return Ok(ObservationKind::Islanded),
+        "bus_voltage_pu" => return Ok(ObservationKind::BusVoltagePu),
+        "grid_frequency_hz" => return Ok(ObservationKind::GridFrequencyHz),
+        "nominal_frequency_hz" => return Ok(ObservationKind::NominalFrequencyHz),
+        "gas_power_w" => return Ok(ObservationKind::GasPowerW),
+        "conditioned_living_air_temp_c" => return Ok(ObservationKind::ConditionedLivingAirTempC),
+        "aux_strip_frac" => return Ok(ObservationKind::AuxStripFrac),
+        // Flat aliases used in architecture docs for single-instance cases.
+        "battery_soc" => {
+            return missing_or_binding(
+                policy,
+                hares_types::Unit::Fraction,
+                MissingObservation::Nan,
+                single_instance_alias(lookup, "Battery", field)
+                    .map(|(id, position)| ObservationKind::EquipmentSoc { id, position }),
+            );
+        }
+        "ev_soc" => {
+            return missing_or_binding(
+                policy,
+                hares_types::Unit::Fraction,
+                MissingObservation::Nan,
+                single_instance_alias(lookup, "Electric Vehicle", field)
+                    .map(|(id, position)| ObservationKind::EquipmentSoc { id, position }),
+            );
+        }
+        // Multiple EVs make a bare connection alias ambiguous, not absent:
+        // preserve that error under either policy and require the named form.
+        "ev_connected" => {
+            return resolve_single_ev_alias(
+                lookup,
+                field,
+                policy,
+                hares_types::Unit::Boolean,
+                |id, position| ObservationKind::EvConnected { id, position },
+            );
+        }
+        "ev_connected_soc" => {
+            return resolve_single_ev_alias(
+                lookup,
+                field,
+                policy,
+                hares_types::Unit::Fraction,
+                |id, position| ObservationKind::EvConnectedSoc { id, position },
+            );
+        }
+        // Temporal encoding: sin/cos of fractional hour for diurnal RL patterns.
+        "time_sin" => return Ok(ObservationKind::TimeSin),
+        "time_cos" => return Ok(ObservationKind::TimeCos),
+        // The schedule, occupancy and clock fields: the engine's own state at
+        // the step, ahead of the actor fallback so these names are never
+        // shadowed by an actor channel's.
+        "schedule_row" => return Ok(ObservationKind::ScheduleRow),
+        "occupants_present" => return Ok(ObservationKind::OccupantsPresent),
+        "clock_hour" => return Ok(ObservationKind::ClockHour),
+        "clock_day" => return Ok(ObservationKind::ClockDay),
+        "clock_step" => return Ok(ObservationKind::ClockStep),
+        _ => {}
     }
 
-    // The schedule, occupancy and clock fields: the engine's own state at
-    // the step, ahead of the actor fallback so these names are never
-    // shadowed by an actor channel's.
-    if field == "schedule_row" {
-        return Ok(ObservationKind::ScheduleRow);
-    }
-    if field == "occupants_present" {
-        return Ok(ObservationKind::OccupantsPresent);
-    }
-    if field == "clock_hour" {
-        return Ok(ObservationKind::ClockHour);
-    }
-    if field == "clock_day" {
-        return Ok(ObservationKind::ClockDay);
-    }
-    if field == "clock_step" {
-        return Ok(ObservationKind::ClockStep);
+    if let Some(inner) = field.strip_suffix(']')
+        && let Some((prefix, name)) = inner.split_once('[')
+    {
+        match prefix {
+            "zone_temp" => {
+                let resolved = zone_binding(lookup, name, field)
+                    .map(|(id, position)| ObservationKind::ZoneTemperature { id, position });
+                return missing_or_binding(
+                    policy,
+                    hares_types::Unit::Celsius,
+                    MissingObservation::Nan,
+                    resolved,
+                );
+            }
+            "setpoint_heat" => {
+                let resolved = zone_binding(lookup, name, field)
+                    .map(|(id, position)| ObservationKind::SetpointHeat { id, position });
+                return missing_or_binding(
+                    policy,
+                    hares_types::Unit::Celsius,
+                    MissingObservation::Nan,
+                    resolved,
+                );
+            }
+            "setpoint_cool" => {
+                let resolved = zone_binding(lookup, name, field)
+                    .map(|(id, position)| ObservationKind::SetpointCool { id, position });
+                return missing_or_binding(
+                    policy,
+                    hares_types::Unit::Celsius,
+                    MissingObservation::Nan,
+                    resolved,
+                );
+            }
+            "zone_energy_balance" => {
+                let resolved = zone_binding(lookup, name, field)
+                    .map(|(id, position)| ObservationKind::ZoneEnergyBalance { id, position });
+                return missing_or_binding(
+                    policy,
+                    hares_types::Unit::Watt,
+                    MissingObservation::Zero,
+                    resolved,
+                );
+            }
+            "equipment_soc" => {
+                return missing_or_binding(
+                    policy,
+                    hares_types::Unit::Fraction,
+                    MissingObservation::Nan,
+                    equip_binding(lookup, name, field)
+                        .map(|(id, position)| ObservationKind::EquipmentSoc { id, position }),
+                );
+            }
+            "equipment_power" => {
+                return missing_or_binding(
+                    policy,
+                    hares_types::Unit::Watt,
+                    MissingObservation::Zero,
+                    equip_binding(lookup, name, field)
+                        .map(|(id, position)| ObservationKind::EquipmentPower { id, position }),
+                );
+            }
+            "mass_node_temp" => {
+                let resolved = parse_canonical_node_id(name)
+                    .and_then(|id| lookup.find_mass_node(id))
+                    .map(|(id, position)| ObservationKind::MassNodeTemp { id, position })
+                    .ok_or_else(|| {
+                        HaresError::Control(format!("unknown RC mass node in field `{field}`"))
+                    });
+                return missing_or_binding(
+                    policy,
+                    hares_types::Unit::Celsius,
+                    MissingObservation::Nan,
+                    resolved,
+                );
+            }
+            "ev_connected" => {
+                return missing_or_binding(
+                    policy,
+                    hares_types::Unit::Boolean,
+                    MissingObservation::Nan,
+                    ev_binding(lookup, name, field)
+                        .map(|(id, position)| ObservationKind::EvConnected { id, position }),
+                );
+            }
+            "ev_connected_soc" => {
+                return missing_or_binding(
+                    policy,
+                    hares_types::Unit::Fraction,
+                    MissingObservation::Nan,
+                    ev_binding(lookup, name, field)
+                        .map(|(id, position)| ObservationKind::EvConnectedSoc { id, position }),
+                );
+            }
+            "end_use_electric_w" => {
+                return end_use_position(name, field)
+                    .map(|position| ObservationKind::EndUseElectric { position });
+            }
+            "end_use_fuel_w" => {
+                return end_use_position(name, field)
+                    .map(|position| ObservationKind::EndUseFuel { position });
+            }
+            "heat_flow" => {
+                return HeatFlowChannel::from_label(name)
+                    .map(|channel| ObservationKind::HeatFlow {
+                        channel,
+                        position: channel.position(),
+                    })
+                    .ok_or_else(|| {
+                        HaresError::Control(format!("unknown heat-flow pathway in field `{field}`"))
+                    });
+            }
+            _ => {}
+        }
     }
 
     // Actor telemetry fallback: dot-separated <actor>.<channel>, then the
@@ -398,26 +947,20 @@ fn resolve_field(
     // actor does not publish falls through to the bare search of the whole
     // field, exactly as the string walk did.
     if let Some((actor_name, channel_name)) = field.split_once('.')
-        && let Some(channels) = actor_channels.get(actor_name)
-        && channels.iter().any(|c| c == channel_name)
+        && lookup.has_actor_channel(actor_name, channel_name)
     {
         warn_actor_resolution(warned, true, field, Some(channel_name));
         return Ok(ObservationKind::ActorDot {
-            actor: actor_name.to_string(),
-            channel: channel_name.to_string(),
+            actor: actor_name,
+            channel: channel_name,
         });
     }
-    for channels in actor_channels.values() {
-        if channels.iter().any(|c| c == field) {
-            warn_actor_resolution(warned, false, field, None);
-            return Ok(ObservationKind::ActorBare {
-                channel: field.to_string(),
-            });
-        }
+    if lookup.any_actor_has_channel(field) {
+        warn_actor_resolution(warned, false, field, None);
+        return Ok(ObservationKind::ActorBare { channel: field });
     }
 
-    // A renamed observation key's error names its replacement: the
-    // run-state commit (B-14 commit 3) renamed the total power's key.
+    // A renamed observation key's error names its replacement.
     let renamed = match field {
         "total_power_kw" | "total_electric_kw" | "total_electric_w" => Some("total_power_w"),
         _ => None,
@@ -433,49 +976,109 @@ fn resolve_field(
     )))
 }
 
+/// Applies the plan's [`MissingFieldPolicy`] to one field's binding: under
+/// [`MissingFieldPolicy::Error`] the binding error is returned unchanged
+/// (the strict single-dwelling plan); under [`MissingFieldPolicy::NaN`] an
+/// absent target becomes a [`ObservationKind::Missing`] source carrying the
+/// field's declared unit and the placeholder its executor writes.
+fn missing_or_binding<S>(
+    policy: MissingFieldPolicy,
+    unit: hares_types::Unit,
+    fill: MissingObservation,
+    binding: Result<ObservationKind<S>, HaresError>,
+) -> Result<ObservationKind<S>, HaresError> {
+    match binding {
+        Ok(kind) => Ok(kind),
+        Err(err) => match policy {
+            MissingFieldPolicy::Error => Err(err),
+            MissingFieldPolicy::NaN => Ok(ObservationKind::Missing { unit, fill }),
+        },
+    }
+}
+
 /// Resolves an equipment bracket name to the binding the plan freezes: the
 /// unit's position in dwelling order and its never-reused id.
 fn equip_binding(
+    lookup: &impl ObservationLookup,
     name: &str,
-    equip_positions: &HashMap<String, (usize, EquipmentId)>,
     field: &str,
 ) -> Result<(EquipmentId, usize), HaresError> {
-    equip_positions
-        .get(name)
-        .copied()
+    lookup
+        .find_equipment(name)
         .ok_or_else(|| HaresError::Control(format!("unknown equipment in field `{field}`")))
-        .map(|(position, id)| (id, position))
 }
 
-fn zone_position(
+fn zone_binding(
+    lookup: &impl ObservationLookup,
     name: &str,
-    zone_positions: &HashMap<String, usize>,
     field: &str,
-) -> Result<usize, HaresError> {
-    zone_positions
-        .get(name)
-        .copied()
+) -> Result<(ZoneId, usize), HaresError> {
+    lookup
+        .find_zone(name)
         .ok_or_else(|| HaresError::Control(format!("unknown zone in field `{field}`")))
 }
 
-fn bracket_name<'a>(field: &'a str, key: &str) -> Option<&'a str> {
-    let prefix = format!("{key}[");
-    field
-        .strip_prefix(&prefix)
-        .and_then(|tail| tail.strip_suffix(']'))
-}
-
 fn single_instance_alias(
-    equip_positions: &HashMap<String, (usize, EquipmentId)>,
+    lookup: &impl ObservationLookup,
     canonical_name: &str,
     field: &str,
 ) -> Result<(EquipmentId, usize), HaresError> {
-    if let Some(&(position, id)) = equip_positions.get(&normalize_ascii(canonical_name)) {
-        return Ok((id, position));
+    lookup.find_equipment(canonical_name).ok_or_else(|| {
+        HaresError::Control(format!(
+            "field `{field}` alias requires `{canonical_name}` equipment"
+        ))
+    })
+}
+
+/// Resolves an `ev_connected[Name]` / `ev_connected_soc[Name]` bracket name
+/// against the dwelling's EV equipment, so a non-EV name is rejected at plan
+/// build rather than read as a silent zero.
+fn ev_binding(
+    lookup: &impl ObservationLookup,
+    name: &str,
+    field: &str,
+) -> Result<(EquipmentId, usize), HaresError> {
+    lookup
+        .find_ev(name)
+        .ok_or_else(|| HaresError::Control(format!("unknown EV in field `{field}`")))
+}
+
+/// Resolves the bare `ev_connected` / `ev_connected_soc` alias to the
+/// dwelling's sole EV. Multiple EVs stay a hard ambiguity error under every
+/// [`MissingFieldPolicy`]; zero EVs follow `policy`.
+fn resolve_single_ev_alias<'a>(
+    lookup: &impl ObservationLookup,
+    field: &str,
+    policy: MissingFieldPolicy,
+    unit: hares_types::Unit,
+    make: impl FnOnce(EquipmentId, usize) -> ObservationKind<&'a str>,
+) -> Result<ObservationKind<&'a str>, HaresError> {
+    match lookup.single_ev() {
+        Ok((id, position)) => Ok(make(id, position)),
+        Err(0) => missing_or_binding(
+            policy,
+            unit,
+            MissingObservation::Nan,
+            Err(HaresError::Control(format!(
+                "field `{field}` alias requires an EV, but the dwelling has none"
+            ))),
+        ),
+        Err(count) => Err(HaresError::Control(format!(
+            "field `{field}` alias is ambiguous: the dwelling has {count} EVs; \
+             use the `{field}[Name]` form"
+        ))),
     }
-    Err(HaresError::Control(format!(
-        "field `{field}` alias requires `{canonical_name}` equipment"
-    )))
+}
+
+/// Resolves an end-use bracket name to its position in
+/// [`hares_types::EndUse::STANDARD_END_USES`], rejecting an unknown name at
+/// plan build.
+fn end_use_position(name: &str, field: &str) -> Result<usize, HaresError> {
+    EndUse::standard_index_from_str(name).ok_or_else(|| {
+        HaresError::Control(format!(
+            "unknown end use `{name}` in field `{field}`; expected a standard end use key"
+        ))
+    })
 }
 
 /// The throttled resolution warning, raised once per run at plan build:
@@ -509,8 +1112,34 @@ fn warn_actor_resolution(
     }
 }
 
+/// One-shot telemetry executor: resolves and reads `fields` directly against
+/// `telemetry` without building a throwaway [`ObservationPlan`], sharing the
+/// exact resolver and reader used by [`ObservationPlan`].
+pub(crate) fn telemetry_observe_fields(
+    telemetry: &DwellingTelemetry,
+    fields: &[&str],
+    warned: &mut ObservationWarnOnce,
+) -> Result<Vec<f64>, HaresError> {
+    if !telemetry.initialized {
+        return Ok(vec![f64::NAN; fields.len()]);
+    }
+    let diagnostics_valid = telemetry.diagnostics_valid;
+    let mut out = Vec::with_capacity(fields.len());
+    for &field in fields {
+        let kind = resolve_field(field, telemetry, warned, MissingFieldPolicy::Error)?;
+        let value = if kind.is_step_derived() && !diagnostics_valid {
+            f64::NAN
+        } else {
+            telemetry_read_kind(telemetry, &kind, field, None)?
+        };
+        out.push(value);
+    }
+    Ok(out)
+}
+
 /// The telemetry executor: fills `out` from the snapshot the telemetry
-/// already is. `to_observation_vec` is a thin wrapper over this.
+/// already is.
+#[cfg(test)]
 pub(crate) fn telemetry_observe_into(
     telemetry: &DwellingTelemetry,
     plan: &ObservationPlan,
@@ -527,19 +1156,29 @@ pub(crate) fn telemetry_observe_into(
         out.fill(f64::NAN);
         return Ok(());
     }
+    let diagnostics_valid = telemetry.diagnostics_valid;
     for (slot, source) in out.iter_mut().zip(plan.sources()) {
-        *slot = telemetry_read(telemetry, source, plan)?;
+        *slot = if source.kind.is_step_derived() && !diagnostics_valid {
+            f64::NAN
+        } else {
+            telemetry_read_kind(
+                telemetry,
+                &source.kind,
+                source.field.as_str(),
+                Some(plan.actor_order()),
+            )?
+        };
     }
     Ok(())
 }
 
-fn telemetry_read(
+fn telemetry_read_kind<S: AsRef<str>>(
     telemetry: &DwellingTelemetry,
-    source: &ObservationSource,
-    plan: &ObservationPlan,
+    kind: &ObservationKind<S>,
+    field: &str,
+    actor_order: Option<&[String]>,
 ) -> Result<f64, HaresError> {
-    let field = source.field.as_str();
-    Ok(match &source.kind {
+    Ok(match kind {
         ObservationKind::OutdoorTemp => telemetry.outdoor_temp_c,
         ObservationKind::OutdoorHumidityRatio => telemetry.outdoor_humidity_ratio,
         ObservationKind::TotalPowerW => telemetry.total_power_w,
@@ -559,6 +1198,29 @@ fn telemetry_read(
         }
         ObservationKind::EquipmentSoc { position, .. } => telemetry.equipment_soc[*position],
         ObservationKind::EquipmentPower { position, .. } => telemetry.equipment_power_w[*position],
+        ObservationKind::GasPowerW => telemetry.gas_power_w,
+        ObservationKind::ConditionedLivingAirTempC => {
+            telemetry.conditioned_living_air_temp_c.unwrap_or(f64::NAN)
+        }
+        ObservationKind::MassNodeTemp { position, .. } => {
+            telemetry.mass_node_temperatures[*position].1
+        }
+        ObservationKind::AuxStripFrac => telemetry.aux_strip_frac.unwrap_or(f64::NAN),
+        ObservationKind::EvConnected { position, .. } => telemetry
+            .equipment_ev_connected
+            .get(*position)
+            .copied()
+            .flatten()
+            .unwrap_or(f64::NAN),
+        ObservationKind::EvConnectedSoc { position, .. } => telemetry
+            .equipment_ev_connected_soc
+            .get(*position)
+            .copied()
+            .flatten()
+            .unwrap_or(f64::NAN),
+        ObservationKind::EndUseElectric { position } => telemetry.end_use_electric_w[*position],
+        ObservationKind::EndUseFuel { position } => telemetry.end_use_fuel_w[*position],
+        ObservationKind::HeatFlow { position, .. } => telemetry.heat_flow_w[*position],
         ObservationKind::TimeSin => time_feature(telemetry, false),
         ObservationKind::TimeCos => time_feature(telemetry, true),
         ObservationKind::ScheduleRow => telemetry.schedule_row.map_or(f64::NAN, |row| row as f64),
@@ -572,40 +1234,52 @@ fn telemetry_read(
             // spelling at build.
             match telemetry
                 .actor_telemetry
-                .get(actor)
-                .and_then(|channels| channels.get(channel))
+                .get(actor.as_ref())
+                .and_then(|channels| channels.get(channel.as_ref()))
             {
                 Some(&value) => value,
                 // The dot resolution missed at read time (the actor's
                 // published channel set moved under the plan): the bare
                 // search of the whole field, as the string walk fell
                 // through.
-                None => bare_actor_value(telemetry, field, field, plan)?,
+                None => bare_actor_value(telemetry, field, field, actor_order)?,
             }
         }
         ObservationKind::ActorBare { channel } => {
-            bare_actor_value(telemetry, channel, field, plan)?
+            bare_actor_value(telemetry, channel.as_ref(), field, actor_order)?
         }
+        ObservationKind::Missing { fill, .. } => fill.value(),
     })
 }
 
-/// The bare-name fallback: the first actor in the plan's sorted-name order
-/// whose published telemetry holds the channel. A dot resolution whose
-/// channel went missing lands here, as the string walk's did.
+/// The bare-name fallback: the first actor in sorted-name order whose
+/// published telemetry holds the channel. A dot resolution whose channel went
+/// missing lands here, as the string walk's did.
 fn bare_actor_value(
     telemetry: &DwellingTelemetry,
     channel: &str,
     field: &str,
-    plan: &ObservationPlan,
+    actor_order: Option<&[String]>,
 ) -> Result<f64, HaresError> {
-    for actor_name in plan.actor_order() {
-        // allowed: actor_telemetry keys are user-defined strings, not
-        // static tk:: constants; the plan froze the channel's own
-        // spelling at build.
-        if let Some(channels) = telemetry.actor_telemetry.get(actor_name)
-            && let Some(&value) = channels.get(channel)
-        {
-            return Ok(value);
+    match actor_order {
+        Some(order) => {
+            for actor_name in order {
+                // allowed: actor_telemetry keys are user-defined strings, not
+                // static tk:: constants; the plan froze the channel's own
+                // spelling at build.
+                if let Some(channels) = telemetry.actor_telemetry.get(actor_name)
+                    && let Some(&value) = channels.get(channel)
+                {
+                    return Ok(value);
+                }
+            }
+        }
+        None => {
+            for channels in telemetry.actor_telemetry.values() {
+                if let Some(&value) = channels.get(channel) {
+                    return Ok(value);
+                }
+            }
         }
     }
     Err(HaresError::Control(format!(
@@ -630,5 +1304,64 @@ fn time_feature(telemetry: &DwellingTelemetry, cos: bool) -> f64 {
         libm::cos(phase)
     } else {
         libm::sin(phase)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HEAT_FLOW_CHANNEL_COUNT, HeatFlowChannel, parse_canonical_node_id};
+    use hares_envelope::NodeId;
+
+    #[test]
+    fn canonical_node_id_parser_matches_decimal_formatting_exactly() {
+        for value in [0_u32, 1, 9, 10, 42, 65_535, 100_000, u32::MAX] {
+            let formatted = value.to_string();
+            assert_eq!(
+                parse_canonical_node_id(&formatted),
+                Some(NodeId(value)),
+                "canonical decimal '{formatted}' must parse"
+            );
+        }
+        for rejected in [
+            "",
+            "00",
+            "01",
+            "012",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "4294967296",
+            "1_000",
+            "abc",
+        ] {
+            assert_eq!(
+                parse_canonical_node_id(rejected),
+                None,
+                "non-canonical spelling '{rejected}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn heat_flow_channels_align_position_and_values() {
+        assert_eq!(HeatFlowChannel::ALL.len(), HEAT_FLOW_CHANNEL_COUNT);
+        let gains = hares_envelope::EnvelopeComponentGains {
+            window_heat_gain_w: 1.0,
+            window_solar_w: 2.0,
+            wall_heat_gain_w: 3.0,
+            floor_heat_gain_w: 4.0,
+            roof_heat_gain_w: 5.0,
+            infiltration_w: 6.0,
+            ventilation_w: 7.0,
+            natural_ventilation_w: 8.0,
+            internal_gain_w: 9.0,
+            ..Default::default()
+        };
+        let values = HeatFlowChannel::values(&gains);
+        for (idx, channel) in HeatFlowChannel::ALL.iter().copied().enumerate() {
+            assert_eq!(channel.position(), idx);
+            assert_eq!(values[idx].to_bits(), channel.value(&gains).to_bits());
+        }
     }
 }

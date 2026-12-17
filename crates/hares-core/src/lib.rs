@@ -8,6 +8,7 @@
 static TEST_ALLOCATOR: hares_types::alloc_count::CountingAllocator =
     hares_types::alloc_count::CountingAllocator;
 
+pub mod action_plan;
 pub mod actor;
 pub mod actor_registry;
 pub mod actors;
@@ -44,6 +45,7 @@ pub mod telemetry;
 #[path = "../../../tests/support/temp_file.rs"]
 mod temp_file;
 
+pub use action_plan::{ActionColumn, ActionPlan, ActionPlanError, PreparedActionRow};
 pub use actor::{Actor, ActorEquipment, ActorInterest, ActorTarget};
 pub use actor_registry::{ActorConfig, ActorFactory, ActorRegistry};
 pub use checkpoint::CHECKPOINT_VERSION;
@@ -76,7 +78,8 @@ pub use replay::{RecordedBuild, Replay};
 pub use resolved::{
     RValueSource, ResolvedBoundary, ResolvedClock, ResolvedEnvelope, ResolvedEquipment,
     ResolvedInfiltration, ResolvedLayer, ResolvedModel, ResolvedNaturalVentilation,
-    ResolvedOpening, ResolvedOverhang, ResolvedWindow, SideRatioSource, WindowHeightSource,
+    ResolvedOpening, ResolvedOverhang, ResolvedWindow, ResolvedZone, SideRatioSource,
+    WindowHeightSource,
 };
 pub use result::{
     BuildInfo, EquipmentProvenance, Provenance, ReportOutput, ReportResult, RunMetrics, RunResult,
@@ -87,3 +90,25 @@ pub use rng::derive_dwelling_rng;
 pub use rng::derive_dwelling_rng_scenario;
 pub use telemetry::DwellingTelemetry;
 pub use telemetry::ObservationWarnOnce;
+
+/// Whether `voltage_pu` is an accepted grid-voltage override: exactly `0.0`
+/// (a utility outage) or a finite per-unit voltage in `[0.5, 1.5]`, the band
+/// the HELICS voltage contract admits. The Python boundary and the fleet
+/// restore both share this one band with the engine's `set_grid_voltage`.
+#[must_use]
+pub fn validate_grid_voltage_pu(voltage_pu: f64) -> bool {
+    dwelling::valid_grid_voltage_override(voltage_pu)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn validate_grid_voltage_pu_accepts_the_override_band() {
+        for accepted in [0.0, 0.5, 1.0, 1.5] {
+            assert!(super::validate_grid_voltage_pu(accepted), "{accepted} pu");
+        }
+        for rejected in [f64::NAN, f64::INFINITY, -0.1, 0.49, 1.51, 2.0] {
+            assert!(!super::validate_grid_voltage_pu(rejected), "{rejected} pu");
+        }
+    }
+}

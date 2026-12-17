@@ -526,7 +526,9 @@ def test_humidity_port_changes_zone_humidity():
     assert humidifier.humidity_ratios[1] > baseline_sensor.humidity_ratios[1]
 
 
-def test_fuel_port_reaches_the_gas_meter():
+def test_fuel_port_reaches_the_gas_meter_and_observation_rollups():
+    from array import array
+
     bp = make_blueprint()
     for name in bp.equipment_names():
         bp.remove_equipment(name)
@@ -537,6 +539,11 @@ def test_fuel_port_reaches_the_gas_meter():
     burner_output = next(eq for eq in burner.equipment() if eq.name == "PyBurner")
     assert burner_output.core_output.fuel_w == pytest.approx(2000.0)
     assert burner_gas == pytest.approx(2000.0)
+
+    plan = burner.observation_plan(["gas_power_w", "end_use_fuel_w[other]"])
+    observed = array("d", [0.0, 0.0])
+    burner.observe_into(plan, observed)
+    assert observed.tolist() == pytest.approx([2000.0, 2000.0])
 
 
 def test_selected_telemetry_uses_display_units_and_arrow_metadata():
@@ -1307,6 +1314,7 @@ class Controllable(CustomEquipment):
     def __init__(self):
         super().__init__()
         self.applied: list[Signal] = []
+        self.validated: list[Signal] = []
 
     def descriptor(self):
         from hares import ControlCapabilities
@@ -1319,6 +1327,7 @@ class Controllable(CustomEquipment):
         )
 
     def validate_control(self, signal):
+        self.validated.append(signal)
         match signal:
             case Signal.PowerSetpoint(active_power_w=watts):
                 if watts < 0.0:
@@ -1357,6 +1366,22 @@ def test_check_control_preserves_validate_control_exception():
     assert type(excinfo.value) is ValueError
     frames = [frame.name for frame in __import__("traceback").extract_tb(excinfo.tb)]
     assert "validate_control" in frames
+
+
+def test_check_control_rejects_numeric_bounds_before_python_validation():
+    from hares import ControlSignal
+    from hares._hares import HaresSimulationError
+
+    equipment = Controllable()
+    dw = build_with(lambda: equipment)
+    with pytest.raises(HaresSimulationError, match="min_soc invalid"):
+        dw.check_control(
+            "PyControllable",
+            ControlSignal.power_setpoint(active_power_w=100.0, min_soc=1.5),
+        )
+
+    assert equipment.validated == []
+    dw.step()
 
 
 def test_declared_control_without_apply_control_fails_closed():

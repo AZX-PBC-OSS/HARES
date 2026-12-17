@@ -3,9 +3,71 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, FixedOffset};
-use hares_types::{BusId, EquipmentId, HaresError, ZoneId};
+use hares_input::hpxml::ZoneType;
+use hares_types::{BusId, EndUse, EvConnectionState, HaresError, ZoneId};
 
-use crate::observation::{ObservationPlan, ObservationSurface, telemetry_observe_into};
+use crate::observation::{HEAT_FLOW_CHANNEL_COUNT, telemetry_observe_fields};
+
+/// The volume-weighted mean air temperature (C) across a dwelling's
+/// conditioned zones. A single conditioned zone returns its own temperature
+/// unchanged (0-ULP with the per-zone channel); several return
+/// `sum(T_i V_i) / sum(V_i)`, and zero conditioned volume returns `None`.
+/// `zones` yields `(temperature_c, volume_m3, is_conditioned)` in the
+/// dwelling's zone order, so the live and snapshot executors sum in the same
+/// order and match on bits. `None` is the observation vocabulary's `NaN`:
+/// the snapshot carries the absence as a value, never a NaN that would
+/// defeat the telemetry's structural equality.
+pub(crate) fn conditioned_air_temp_c(zones: impl Iterator<Item = (f64, f64, bool)>) -> Option<f64> {
+    let mut weighted = 0.0;
+    let mut volume = 0.0;
+    let mut single = None;
+    let mut count = 0usize;
+    for (temp_c, zone_volume_m3, is_conditioned) in zones {
+        if !is_conditioned {
+            continue;
+        }
+        count += 1;
+        single = Some(temp_c);
+        weighted += temp_c * zone_volume_m3;
+        volume += zone_volume_m3;
+    }
+    volume_weighted_conditioned_mean(weighted, volume, single, count)
+}
+
+/// The final volume-weighted conditioned-air temperature from the running
+/// accumulator both executors build: the single zone's own temperature, the
+/// weighted mean of several, or `None` when no conditioned volume exists.
+/// Shared so the live and snapshot paths reduce their identical
+/// accumulators identically.
+pub(crate) fn volume_weighted_conditioned_mean(
+    weighted_c_m3: f64,
+    volume_m3: f64,
+    single_c: Option<f64>,
+    conditioned_count: usize,
+) -> Option<f64> {
+    if conditioned_count == 0 || volume_m3 <= 0.0 || volume_m3.is_nan() {
+        return None;
+    }
+    if conditioned_count == 1 {
+        single_c
+    } else {
+        Some(weighted_c_m3 / volume_m3)
+    }
+}
+
+/// The EV observation pair for one connection state: `(ev_connected,
+/// ev_connected_soc)`. Only [`EvConnectionState::HomePluggedIn`] is
+/// connected and reports the pack's SOC; away charging and a disconnected
+/// vehicle report 0.0 and `None` (the observation vocabulary's `NaN`).
+pub(crate) fn ev_connected_and_soc(
+    state: EvConnectionState,
+    soc: Option<f64>,
+) -> (f64, Option<f64>) {
+    match state {
+        EvConnectionState::HomePluggedIn => (1.0, soc),
+        EvConnectionState::AwayPluggedIn | EvConnectionState::Disconnected => (0.0, None),
+    }
+}
 
 /// Electrical telemetry for one bus: the utility main bus or a backed
 /// sub-bus. A sub-bus carries its own voltage, energization, and island
@@ -33,6 +95,14 @@ pub struct DwellingTelemetry {
     pub timestep_index: u64,
     pub current_time: DateTime<FixedOffset>,
     pub zone_names: Vec<String>,
+    /// Zone ids aligned index-for-index with `zone_names` and
+    /// `zone_temperatures_c`, ascending by zone id.
+    pub zone_ids: Vec<ZoneId>,
+    /// Per-zone types aligned with `zone_ids`.
+    pub zone_types: Vec<ZoneType>,
+    /// Per-zone conditioned classification aligned with `zone_ids`: true for
+    /// space classified as conditioned.
+    pub zone_is_conditioned: Vec<bool>,
     pub zone_temperatures_c: Vec<f64>,
     pub equipment_names: Vec<String>,
     pub equipment_modes: Vec<f64>,
@@ -105,6 +175,61 @@ pub struct DwellingTelemetry {
     /// unoccupied dwelling); NaN before the first step, where no
     /// schedule row has been read yet.
     pub occupants_present: f64,
+    /// The completed step's total combustion fuel power (W), captured beside
+    /// `StepResult::gas_power_w` before `ports.zero()`. 0.0 on a dwelling
+    /// with no fuel equipment. The field carries the last completed step's
+    /// raw value; the observation vocabulary reports it as `NaN` while
+    /// [`DwellingTelemetry::diagnostics_valid`] is `false`.
+    pub gas_power_w: f64,
+    /// The volume-weighted mean air temperature (C) across the dwelling's
+    /// conditioned zones: the single conditioned zone's own temperature
+    /// (0-ULP with `zone_temperatures_c`), or `sum(T_i V_i) / sum(V_i)`
+    /// across several; `None` when no conditioned volume exists (the
+    /// observation vocabulary reports it as `NaN`).
+    pub conditioned_living_air_temp_c: Option<f64>,
+    /// Non-air RC thermal mass node temperatures, sorted ascending by the
+    /// solver's stable node id. State-backed: valid before the first step
+    /// and after a restore.
+    pub mass_node_temperatures: Vec<(hares_envelope::NodeId, f64)>,
+    /// The electric-resistance strip fraction across the dwelling's electric
+    /// backup units, `None` when no electric backup hardware exists or an
+    /// active unit has no committed step reading (the observation vocabulary
+    /// reports it as `NaN`).
+    pub aux_strip_frac: Option<f64>,
+    /// Per-equipment EV home-connection flag aligned with `equipment_names`:
+    /// `Some(1.0)` for `HomePluggedIn`, `Some(0.0)` for away or
+    /// disconnected, `None` for equipment that is not a vehicle. Empty when
+    /// the dwelling carries no EV equipment.
+    pub equipment_ev_connected: Vec<Option<f64>>,
+    /// Per-equipment connected-only SOC aligned with `equipment_names`:
+    /// `Some(soc)` for `HomePluggedIn`, `None` for away, disconnected, or
+    /// equipment that is not a vehicle (the observation vocabulary reports
+    /// `None` as `NaN`). Empty when the dwelling carries no EV equipment. The
+    /// legacy `equipment_soc` retains the physical SOC regardless of
+    /// connection.
+    pub equipment_ev_connected_soc: Vec<Option<f64>>,
+    /// Per-standard-end-use electric power (W), aligned with
+    /// `EndUse::STANDARD_END_USES`: the shared hybrid DC-PV/Battery
+    /// attribution the recorder's aggregate columns use. The observation
+    /// vocabulary reports every entry as `NaN` while
+    /// [`DwellingTelemetry::diagnostics_valid`] is `false`.
+    pub end_use_electric_w: [f64; EndUse::STANDARD_COUNT],
+    /// Per-standard-end-use fuel power (W), aligned with
+    /// `EndUse::STANDARD_END_USES`. The observation vocabulary reports every
+    /// entry as `NaN` while [`DwellingTelemetry::diagnostics_valid`] is
+    /// `false`.
+    pub end_use_fuel_w: [f64; EndUse::STANDARD_COUNT],
+    /// Per-path envelope heat flow (W), aligned with the observation
+    /// vocabulary's `heat_flow[...]` channel order. The observation
+    /// vocabulary reports every entry as `NaN` while
+    /// [`DwellingTelemetry::diagnostics_valid`] is `false`.
+    pub heat_flow_w: [f64; HEAT_FLOW_CHANNEL_COUNT],
+    /// Whether the last completed step's port- and step-derived diagnostics
+    /// are valid to report. `false` before the first step and after any
+    /// restore, when the observation vocabulary gates `gas_power_w`,
+    /// `aux_strip_frac`, the per-end-use rollups and `heat_flow[*]` to
+    /// `NaN` rather than reporting a plausible stale value.
+    pub diagnostics_valid: bool,
     /// Per-actor telemetry: actor_name → channel_name → value.
     ///
     /// `BTreeMap` (not `HashMap`) so iteration order is deterministic:
@@ -176,12 +301,7 @@ impl DwellingTelemetry {
         fields: &[&str],
         warned: &mut ObservationWarnOnce,
     ) -> Result<Vec<f64>, HaresError> {
-        if !self.initialized {
-            return Ok(vec![f64::NAN; fields.len()]);
-        }
-        let plan = ObservationPlan::from_telemetry(self, fields, warned)?;
-        let mut out = vec![0.0; fields.len()];
-        telemetry_observe_into(self, &plan, &mut out)?;
+        let out = telemetry_observe_fields(self, fields, warned)?;
 
         #[cfg(feature = "observe")]
         tracing::debug!(
@@ -193,44 +313,12 @@ impl DwellingTelemetry {
         Ok(out)
     }
 
-    /// A thin wrapper over the frozen observation plan: the fields resolve
-    /// once into an [`ObservationPlan`] and the same executor
-    /// `Dwelling::observe_into` runs on the live dwelling fills the vector
-    /// from this snapshot, so the two readers produce the same values on
-    /// bits by construction. A one-shot read: the fallback warnings consume
-    /// a throwaway run's warn gates.
+    /// Reads `fields` from this snapshot via the same field resolver and
+    /// channel reader `Dwelling::observe_into` runs on the live dwelling, so
+    /// the two readers produce bitwise-identical values. A one-shot read: the
+    /// fallback warnings consume a throwaway run's warn gates.
     pub fn to_observation_vec(&self, fields: &[&str]) -> Result<Vec<f64>, HaresError> {
         self.observation_vec(fields, &mut ObservationWarnOnce::default())
-    }
-
-    /// The names the plan resolves against this snapshot: the zone names
-    /// in their (sorted) vector order with no zone ids of their own, the
-    /// equipment names and the actors' published channels in sorted-name
-    /// order.
-    pub(crate) fn observation_surface(&self) -> ObservationSurface {
-        ObservationSurface {
-            zone_names: self
-                .zone_names
-                .iter()
-                .map(|name| (name.clone(), ZoneId(0)))
-                .collect(),
-            // The ids play no part in the snapshot executor (the vectors
-            // are in dwelling order and frozen at capture), so the plan's
-            // equipment bindings carry a placeholder here, the zone ids'
-            // own precedent above.
-            equipment: self
-                .equipment_names
-                .iter()
-                .map(|name| (name.clone(), EquipmentId(0)))
-                .collect(),
-            actors: self
-                .actor_telemetry
-                .iter()
-                .map(|(name, channels)| {
-                    (name.clone(), channels.keys().cloned().collect::<Vec<_>>())
-                })
-                .collect(),
-        }
     }
 }
 
@@ -238,6 +326,7 @@ impl DwellingTelemetry {
 mod tests {
     use super::DwellingTelemetry;
     use super::ObservationWarnOnce;
+    use crate::observation::{HEAT_FLOW_CHANNEL_COUNT, MissingFieldPolicy};
     use chrono::{FixedOffset, TimeZone};
     use std::collections::BTreeMap;
 
@@ -250,6 +339,9 @@ mod tests {
                 .single()
                 .unwrap(),
             zone_names: vec!["Indoor".to_string()],
+            zone_ids: vec![hares_types::ZoneId(1)],
+            zone_types: vec![hares_input::hpxml::ZoneType::Conditioned],
+            zone_is_conditioned: vec![true],
             zone_temperatures_c: vec![21.0],
             equipment_names: vec!["Battery".to_string()],
             equipment_modes: vec![1.0],
@@ -274,10 +366,84 @@ mod tests {
             outdoor_humidity_ratio: 0.008,
             schedule_row: Some(7),
             occupants_present: 2.0,
+            gas_power_w: 0.0,
+            conditioned_living_air_temp_c: Some(21.0),
+            mass_node_temperatures: Vec::new(),
+            aux_strip_frac: Some(0.0),
+            equipment_ev_connected: vec![None],
+            equipment_ev_connected_soc: vec![None],
+            end_use_electric_w: [0.0; hares_types::EndUse::STANDARD_COUNT],
+            end_use_fuel_w: [0.0; hares_types::EndUse::STANDARD_COUNT],
+            heat_flow_w: [0.0; HEAT_FLOW_CHANNEL_COUNT],
+            diagnostics_valid: true,
             actor_telemetry: BTreeMap::new(),
             dwelling_failed: false,
             initialized: true,
         }
+    }
+
+    #[test]
+    fn conditioned_air_temp_single_zone_is_the_zone_temperature() {
+        // A single conditioned zone returns its own temperature, on bits.
+        let value = super::conditioned_air_temp_c([(21.5_f64, 250.0_f64, true)].into_iter());
+        assert_eq!(value.map(f64::to_bits), Some(21.5_f64.to_bits()));
+    }
+
+    #[test]
+    fn conditioned_air_temp_is_the_volume_weighted_mean_of_several_zones() {
+        // Two conditioned zones: (20 C * 100 m3 + 30 C * 300 m3) / 400 m3.
+        let value =
+            super::conditioned_air_temp_c([(20.0, 100.0, true), (30.0, 300.0, true)].into_iter());
+        assert_eq!(value.map(f64::to_bits), Some(27.5_f64.to_bits()));
+        // Unconditioned zones are excluded from both sums.
+        let value = super::conditioned_air_temp_c(
+            [
+                (20.0, 100.0, true),
+                (99.0, 1000.0, false),
+                (30.0, 300.0, true),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(value.map(f64::to_bits), Some(27.5_f64.to_bits()));
+    }
+
+    #[test]
+    fn conditioned_air_temp_is_none_without_conditioned_volume() {
+        assert!(super::conditioned_air_temp_c(std::iter::empty()).is_none());
+        assert!(
+            super::conditioned_air_temp_c([(20.0, 100.0, false)].into_iter()).is_none(),
+            "no conditioned zone is None"
+        );
+        assert!(
+            super::conditioned_air_temp_c([(20.0, 0.0, true)].into_iter()).is_none(),
+            "one conditioned zone with zero volume is None"
+        );
+        assert!(
+            super::conditioned_air_temp_c([(20.0, 0.0, true), (30.0, 0.0, true)].into_iter())
+                .is_none(),
+            "zero conditioned volume is None"
+        );
+    }
+
+    #[test]
+    fn ev_connected_and_soc_distinguishes_the_connection_states() {
+        use hares_types::EvConnectionState;
+        assert_eq!(
+            super::ev_connected_and_soc(EvConnectionState::HomePluggedIn, Some(0.4)),
+            (1.0, Some(0.4))
+        );
+        let (connected, soc) =
+            super::ev_connected_and_soc(EvConnectionState::AwayPluggedIn, Some(0.4));
+        assert_eq!(connected, 0.0);
+        assert_eq!(soc, None);
+        let (connected, soc) =
+            super::ev_connected_and_soc(EvConnectionState::Disconnected, Some(0.4));
+        assert_eq!(connected, 0.0);
+        assert_eq!(soc, None);
+        // A home-plugged EV with no published SOC reports no connected SOC.
+        let (connected, soc) = super::ev_connected_and_soc(EvConnectionState::HomePluggedIn, None);
+        assert_eq!(connected, 1.0);
+        assert_eq!(soc, None);
     }
 
     #[test]
@@ -398,6 +564,7 @@ mod tests {
             &t,
             &["equipment_power[Battery]"],
             &mut warned,
+            MissingFieldPolicy::Error,
         )
         .expect("the equipment field resolves");
         let mut out = vec![0.0_f64; 1];
@@ -407,6 +574,57 @@ mod tests {
             1000.0_f64.to_bits(),
             "equipment_power[Battery] publishes the 1 kW load as 1000 W, on bits"
         );
+    }
+
+    /// The lenient plan policy fills an absent binding with its channel's
+    /// placeholder instead of refusing the whole plan: an absent EV's
+    /// connection is unknown (NaN) while an absent unit's power carries no
+    /// flow (0.0), and each keeps the field's declared SI unit.
+    #[test]
+    fn lenient_policy_fills_absent_bindings_by_channel() {
+        let t = sample();
+        let mut warned = ObservationWarnOnce::default();
+        let plan = crate::observation::ObservationPlan::from_telemetry(
+            &t,
+            &["ev_connected", "equipment_power[Absent]"],
+            &mut warned,
+            MissingFieldPolicy::NaN,
+        )
+        .expect("the lenient policy resolves the absent bindings");
+        assert_eq!(
+            plan.field_units(),
+            vec![hares_types::Unit::Boolean, hares_types::Unit::Watt]
+        );
+        let mut out = vec![0.0_f64; 2];
+        crate::observation::telemetry_observe_into(&t, &plan, &mut out).expect("the read succeeds");
+        assert!(out[0].is_nan(), "an absent EV connection is unknown");
+        assert_eq!(out[1], 0.0, "an absent power channel carries no flow");
+    }
+
+    /// Leniency covers an absent binding, not an ambiguous one: a multi-EV
+    /// surface still requires the named channel form.
+    #[test]
+    fn lenient_policy_still_rejects_an_ambiguous_ev_alias() {
+        let mut t = sample();
+        t.equipment_names = vec!["EV1".to_string(), "EV2".to_string()];
+        t.equipment_modes = vec![0.0, 0.0];
+        t.equipment_soc = vec![0.4, 0.5];
+        t.equipment_power_w = vec![0.0, 0.0];
+        t.equipment_der1547_tripped = vec![0.0, 0.0];
+        t.equipment_ev_connected = vec![Some(1.0), Some(1.0)];
+        t.equipment_ev_connected_soc = vec![Some(0.4), Some(0.5)];
+        for field in ["ev_connected", "ev_connected_soc"] {
+            let mut warned = ObservationWarnOnce::default();
+            let err = crate::observation::ObservationPlan::from_telemetry(
+                &t,
+                &[field],
+                &mut warned,
+                MissingFieldPolicy::NaN,
+            )
+            .err()
+            .expect("an ambiguous alias is not an absent binding");
+            assert!(err.to_string().contains("ambiguous"), "{field}: {err}");
+        }
     }
 
     #[test]
@@ -844,5 +1062,54 @@ mod tests {
             .to_observation_vec(&["zone_energy_balance[NonExistent]"])
             .unwrap_err();
         assert!(err.to_string().contains("unknown zone"));
+    }
+
+    #[test]
+    fn mass_node_temp_resolves_canonical_ids_and_rejects_non_canonical_spellings() {
+        let mut t = sample();
+        t.mass_node_temperatures = vec![
+            (hares_envelope::NodeId(0), 18.5),
+            (hares_envelope::NodeId(1), 19.25),
+            (hares_envelope::NodeId(42), 20.75),
+        ];
+        let fields = [
+            "mass_node_temp[0]",
+            "mass_node_temp[1]",
+            "mass_node_temp[42]",
+        ];
+        let direct = t
+            .to_observation_vec(&fields)
+            .expect("canonical ids resolve");
+        assert_eq!(direct, vec![18.5, 19.25, 20.75]);
+
+        let mut warned = ObservationWarnOnce::default();
+        let plan = crate::observation::ObservationPlan::from_telemetry(
+            &t,
+            &fields,
+            &mut warned,
+            MissingFieldPolicy::Error,
+        )
+        .expect("plan resolves canonical ids");
+        let mut planned = vec![0.0; fields.len()];
+        crate::observation::telemetry_observe_into(&t, &plan, &mut planned).expect("plan reads");
+        for (a, b) in direct.iter().zip(&planned) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        for bad in [
+            "mass_node_temp[01]",
+            "mass_node_temp[+1]",
+            "mass_node_temp[-1]",
+            "mass_node_temp[ 1]",
+            "mass_node_temp[99]",
+        ] {
+            let err = t
+                .to_observation_vec(&[bad])
+                .expect_err("non-canonical or unknown mass node must fail");
+            assert!(
+                err.to_string().contains("unknown RC mass node"),
+                "{bad}: {err}"
+            );
+        }
     }
 }

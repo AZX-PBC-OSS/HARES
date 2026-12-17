@@ -34,6 +34,23 @@ impl PyTelemetry {
     pub fn zone<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
         out.set_item("names", &self.inner.zone_names)?;
+        out.set_item(
+            "ids",
+            self.inner
+                .zone_ids
+                .iter()
+                .map(|zone| zone.0)
+                .collect::<Vec<u16>>(),
+        )?;
+        out.set_item(
+            "zone_types",
+            self.inner
+                .zone_types
+                .iter()
+                .map(hares_input::hpxml::ZoneType::label)
+                .collect::<Vec<&str>>(),
+        )?;
+        out.set_item("is_conditioned", &self.inner.zone_is_conditioned)?;
         out.set_item("temperature_c", &self.inner.zone_temperatures_c)?;
         out.set_item("setpoint_heat_c", &self.inner.setpoint_heat_c)?;
         out.set_item("setpoint_cool_c", &self.inner.setpoint_cool_c)?;
@@ -115,6 +132,19 @@ impl PyTelemetry {
         self.inner.total_power_w
     }
 
+    /// The step's total combustion fuel power (W). `NaN` when the last
+    /// completed step's diagnostics are not valid (before the first step or
+    /// after a restore), never a plausible stale zero; 0.0 on a dwelling
+    /// with no fuel equipment.
+    #[getter]
+    pub fn gas_power_w(&self) -> f64 {
+        if self.inner.diagnostics_valid {
+            self.inner.gas_power_w
+        } else {
+            f64::NAN
+        }
+    }
+
     #[getter]
     pub fn reactive_power_var(&self) -> f64 {
         self.inner.reactive_power_var
@@ -135,8 +165,8 @@ impl PyTelemetry {
         self.inner.grid_interchange_w
     }
 
-    /// True when the dwelling is islanded: the utility is out and an
-    /// on-site source holds the bus energized.
+    /// True when any bus is islanded: the utility is out and an on-site
+    /// source holds at least one main or backed sub-bus energized.
     #[getter]
     pub fn islanded(&self) -> bool {
         self.inner.islanded

@@ -1840,6 +1840,29 @@ impl PyMode {
         }
     }
 
+    /// The canonical `OperatingMode` integer code: `Defrost == 3`,
+    /// `Standby == 4`, matching `int(mode)`.
+    #[getter]
+    fn code(&self) -> u8 {
+        self.into_operating_mode() as u8
+    }
+
+    /// The mode for a canonical `OperatingMode` integer code (`0..=12`),
+    /// raising `ValueError` outside the vocabulary.
+    #[staticmethod]
+    fn from_code(code: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let raw = code
+            .extract::<u8>()
+            .map_err(|_| PyValueError::new_err(format!("invalid Mode code: {code}")))?;
+        OperatingMode::try_from(raw)
+            .map(Self::from)
+            .map_err(|_| PyValueError::new_err(format!("invalid Mode code: {code}")))
+    }
+
+    fn __int__(&self) -> u8 {
+        self.into_operating_mode() as u8
+    }
+
     fn __repr__(&self) -> String {
         format!("{:?}", self)
     }
@@ -1870,22 +1893,10 @@ impl PyMode {
         }
     }
 
+    /// The hash is the canonical code, so equal modes hash equal and the
+    /// hash agrees with `int(mode)`.
     fn __hash__(&self) -> u64 {
-        match self {
-            PyMode::Off => 0,
-            PyMode::Heating => 1,
-            PyMode::Cooling => 2,
-            PyMode::Standby => 3,
-            PyMode::Defrost => 4,
-            PyMode::Charging => 5,
-            PyMode::Discharging => 6,
-            PyMode::HeatingHP => 7,
-            PyMode::HeatingER => 8,
-            PyMode::HeatingHPAndER => 9,
-            PyMode::HeatPumpWH => 10,
-            PyMode::BackupElement => 11,
-            PyMode::On => 12,
-        }
+        u64::from(self.into_operating_mode() as u8)
     }
 }
 
@@ -1979,6 +1990,29 @@ impl PyDRLevel {
                 name
             ))),
         }
+    }
+
+    /// The canonical `DRLevel` integer code (`0..=4`), matching
+    /// `int(level)`.
+    #[getter]
+    fn code(&self) -> u8 {
+        self.into_dr_level().as_code()
+    }
+
+    /// The level for a canonical `DRLevel` integer code (`0..=4`), raising
+    /// `ValueError` outside the vocabulary.
+    #[staticmethod]
+    fn from_code(code: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let raw = code
+            .extract::<u8>()
+            .map_err(|_| PyValueError::new_err(format!("invalid DRLevel code: {code}")))?;
+        hares_types::DRLevel::try_from(raw)
+            .map(Self::from)
+            .map_err(|_| PyValueError::new_err(format!("invalid DRLevel code: {code}")))
+    }
+
+    fn __int__(&self) -> u8 {
+        self.into_dr_level().as_code()
     }
 
     fn __repr__(&self) -> String {
@@ -2657,5 +2691,63 @@ mod tests {
             PySignal::from(&zone_input),
             PySignal::NonHvacZoneInput { zone: 2, watts } if watts == 321.0
         ));
+    }
+
+    /// Every `Mode` code is the canonical `OperatingMode` discriminant:
+    /// `Defrost == 3`, `Standby == 4`, and each round-trips through
+    /// `from_code`.
+    #[test]
+    fn mode_codes_match_the_canonical_discriminants() {
+        for (mode, code) in [
+            (PyMode::Off, 0u8),
+            (PyMode::Heating, 1),
+            (PyMode::Cooling, 2),
+            (PyMode::Defrost, 3),
+            (PyMode::Standby, 4),
+            (PyMode::Charging, 5),
+            (PyMode::Discharging, 6),
+            (PyMode::HeatingHP, 7),
+            (PyMode::HeatingER, 8),
+            (PyMode::HeatingHPAndER, 9),
+            (PyMode::HeatPumpWH, 10),
+            (PyMode::BackupElement, 11),
+            (PyMode::On, 12),
+        ] {
+            assert_eq!(mode.code(), code, "{mode:?}");
+            Python::attach(|py| {
+                let code = i64::from(code).into_pyobject(py).unwrap();
+                assert_eq!(PyMode::from_code(code.as_any()).unwrap(), mode);
+            });
+        }
+        Python::attach(|py| {
+            for code in [13i64, -1] {
+                let code = code.into_pyobject(py).unwrap();
+                assert!(PyMode::from_code(code.as_any()).is_err());
+            }
+        });
+    }
+
+    /// Every `DRLevel` code round-trips through `from_code`.
+    #[test]
+    fn dr_level_codes_match_the_canonical_discriminants() {
+        for (level, code) in [
+            (PyDRLevel::Normal, 0u8),
+            (PyDRLevel::Moderate, 1),
+            (PyDRLevel::High, 2),
+            (PyDRLevel::Critical, 3),
+            (PyDRLevel::GridEmergency, 4),
+        ] {
+            assert_eq!(level.code(), code, "{level:?}");
+            Python::attach(|py| {
+                let code = i64::from(code).into_pyobject(py).unwrap();
+                assert_eq!(PyDRLevel::from_code(code.as_any()).unwrap(), level);
+            });
+        }
+        Python::attach(|py| {
+            for code in [5i64, -1] {
+                let code = code.into_pyobject(py).unwrap();
+                assert!(PyDRLevel::from_code(code.as_any()).is_err());
+            }
+        });
     }
 }

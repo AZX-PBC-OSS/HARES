@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime
 from abc import abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Buffer, Callable, Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, Never
@@ -111,6 +111,9 @@ from ._hares_types import (
     ResolvedOverhangDict as ResolvedOverhangDict,
 )
 from ._hares_types import (
+    ResolvedZoneDict as ResolvedZoneDict,
+)
+from ._hares_types import (
     SecondaryMotorPf as SecondaryMotorPf,
 )
 from ._hares_types import (
@@ -121,6 +124,9 @@ from ._hares_types import (
 )
 from ._hares_types import (
     SteppableStepResult as SteppableStepResult,
+)
+from ._hares_types import (
+    TelemetryZoneDict as TelemetryZoneDict,
 )
 from ._hares_types import (
     ZipOverride as ZipOverride,
@@ -245,6 +251,11 @@ class Mode:
     def on() -> Mode: ...
     @staticmethod
     def from_str(name: str) -> Mode: ...
+    @staticmethod
+    def from_code(code: int) -> Mode: ...
+    @property
+    def code(self) -> int: ...
+    def __int__(self) -> int: ...
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
@@ -271,6 +282,11 @@ class DRLevel:
     def grid_emergency() -> DRLevel: ...
     @staticmethod
     def from_str(name: str) -> DRLevel: ...
+    @staticmethod
+    def from_code(code: int) -> DRLevel: ...
+    @property
+    def code(self) -> int: ...
+    def __int__(self) -> int: ...
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
@@ -1455,9 +1471,17 @@ class ObservationPlan:
     def n_fields(self) -> int: ...
     @property
     def fields(self) -> list[str]: ...
+    @property
+    def field_units(self) -> list[str]: ...
 
 class Telemetry:
-    def zone(self) -> dict[str, Any]: ...
+    def zone(self) -> TelemetryZoneDict:
+        """The per-zone vectors as a ``TelemetryZoneDict``, aligned
+        index-for-index in ascending zone-id order: ``names``, ``ids``,
+        ``zone_types`` and ``is_conditioned`` describe each zone,
+        ``temperature_c``, ``setpoint_heat_c``, ``setpoint_cool_c`` and
+        ``energy_balance_residuals`` carry its values, and ``outdoor_temp_c``
+        and ``outdoor_humidity_ratio`` are scalars."""
     # Non-authoritative diagnostics dict; use Dwelling.equipment()[...].core_output
     # for simulation-critical typed values.
     def equipment(self) -> dict[str, Any]: ...
@@ -1474,6 +1498,8 @@ class Telemetry:
     def occupants_present(self) -> float: ...
     @property
     def total_power_w(self) -> float: ...
+    @property
+    def gas_power_w(self) -> float: ...
     @property
     def reactive_power_var(self) -> float: ...
     @property
@@ -4855,8 +4881,10 @@ class DwellingBlueprint:
         """Run the assembly alone and read the resolved model back as a
         dict, with no warm-up and no step: the site with its per-field
         sources, the clock, the boundaries' layers and each boundary's
-        ``lut`` LUT provenance (a ``ResolvedLutDict`` or ``None``), each
-        equipment's typed parameters, the active setpoint sources and the
+        ``lut`` LUT provenance (a ``ResolvedLutDict`` or ``None``), the
+        ``zones`` (one ``ResolvedZoneDict`` per thermal zone, sorted by
+        ascending zone id), each equipment's typed parameters, the active
+        setpoint sources and the
         assembly's construction-time ``warnings`` (one ``"{source}: {message}"``
         string each, as ``Dwelling.take_warnings()`` returns them).
         ``Dwelling.resolved_model()`` is the fuller read-back."""
@@ -4928,8 +4956,9 @@ class Dwelling:
         ``heating_setpoint``/``cooling_setpoint`` provenance labels),
         ``boundaries`` (the RC network's effective R, films, C and layers,
         and each boundary's ``lut`` LUT provenance as a ``ResolvedLutDict``
-        or ``None``), ``windows`` (each entry's ``overhang`` as a
-        ``ResolvedOverhangDict`` or ``None``), ``infiltration``,
+        or ``None``), ``zones`` (one ``ResolvedZoneDict`` per thermal zone,
+        sorted by ascending zone id), ``windows`` (each entry's ``overhang``
+        as a ``ResolvedOverhangDict`` or ``None``), ``infiltration``,
         ``natural_ventilation``
         (the resolved AFN configuration and per-aperture geometry/provenance
         as a ``ResolvedNaturalVentilationDict``, or ``None`` when the dwelling
@@ -5059,7 +5088,7 @@ class Dwelling:
     def reset_with_seed(self, seed: int) -> None: ...
     def reseed(self, seed: int) -> None: ...
     def observation_plan(self, fields: list[str]) -> ObservationPlan: ...
-    def observe_into(self, plan: ObservationPlan, out: Any) -> None: ...
+    def observe_into(self, plan: ObservationPlan, out: Buffer) -> None: ...
     def save_state(self) -> bytes: ...
     def load_state(self, state: bytes) -> None: ...
     def snapshot_state(self) -> bytes: ...
@@ -5211,9 +5240,14 @@ class ActionPlan:
     mapping from a flat action row to control signals. Compilation validates
     everything decidable without a dwelling (duplicate and case-variant
     duplicate fields, removed action keys, unknown signal types, a
-    ``deadband_c`` column with no setpoint, malformed bounds) and raises
-    ``ValueError`` on the first fault. A compiled plan is immutable and can be
-    reused for every step of an episode."""
+    ``deadband_c`` column with no setpoint, an unknown ``ReactiveSetpoint``
+    field, a missing required discrete column, a ``duration_s_present``
+    without a ``duration_s``, malformed bounds) and raises ``ValueError`` on
+    the first fault. A compiled plan is immutable and can be reused for every
+    step of an episode."""
+
+    MODE_RELEASE: float
+    """The action value (``-1.0``) that releases a stored mode override."""
 
     def __init__(
         self,
@@ -5232,7 +5266,9 @@ class ActionPlan:
 # batch_step: the actions are a C-contiguous (n_dwellings, action_layout
 # length) float64 buffer protocol view (a numpy array among them), read in
 # place, one row per dwelling, or None to step every dwelling with no
-# actions. A multi-dimensional buffer whose declared shape is not
+# actions. Read-only action buffers are accepted without copying, and an
+# action buffer whose bytes overlap obs_out raises ValueError before any
+# dwelling is touched. A multi-dimensional buffer whose declared shape is not
 # (n_dwellings, action_layout length) raises ValueError naming the
 # expected and the received shape, no coercion: the buffer is read in flat
 # row-major order, so a transposed or reshaped view would land its floats
@@ -5260,12 +5296,12 @@ class ActionPlan:
 # failure. Sibling environments are unaffected.
 def batch_step(
     dwellings: list[Dwelling],
-    actions: Any | None,
+    actions: Buffer | None,
     plans: list[ObservationPlan],
     action_layout: list[tuple[str, str]],
     signal_type_by_equipment: dict[str, str],
     action_bounds: list[tuple[float, float]],
-    obs_out: Any,
+    obs_out: Buffer,
     include_step_dict: bool = False,
 ) -> list[dict[str, Any]]: ...
 
@@ -5284,7 +5320,8 @@ def batch_step(
 # repeated handle would be stepped twice); no dwelling configures
 # health_policy.max_clamped_actions (the parallel execution cannot report the
 # health-policy violation atomically); and the caller guarantees no other
-# thread mutates a dwelling for the duration of the call. The first two are
+# thread mutates a dwelling, or the action buffer while the batch reads it,
+# for the duration of the call. The first two are
 # checked under the GIL and refused with ValueError. Legacy batch_step is the
 # compatibility path outside these preconditions.
 #
@@ -5292,10 +5329,10 @@ def batch_step(
 # ActionPlan compiled from the same layout the caller steps.
 def batch_step_with_plan(
     dwellings: list[Dwelling],
-    actions: Any | None,
+    actions: Buffer | None,
     plans: list[ObservationPlan],
     plan: ActionPlan,
-    obs_out: Any,
+    obs_out: Buffer,
     include_step_dict: bool = False,
 ) -> list[dict[str, Any]]: ...
 

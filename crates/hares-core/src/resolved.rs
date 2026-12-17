@@ -10,9 +10,10 @@ use hares_envelope::boundary_rc::{
     BoundaryDiagnostic, BoundaryInput, ExteriorTarget, cut_same_zone_fin, plan_material_layers,
 };
 use hares_input::hpxml::BoundaryType;
+use hares_input::hpxml::ZoneType;
 use hares_input::{SetpointSource, SiteLocation};
 use hares_physics::natural_ventilation::OpeningSpec;
-use hares_types::{EndUse, EquipmentId, HaresError, ResolvedParameter, Warning};
+use hares_types::{EndUse, EquipmentId, HaresError, ResolvedParameter, Warning, ZoneId};
 
 /// The envelope LUT provenance types a [`ResolvedBoundary::lut`] carries, so a
 /// caller reads a boundary's selected construction through [`crate::resolved`]
@@ -41,6 +42,12 @@ pub struct ResolvedEnvelope {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedModel {
     pub equipment: Vec<ResolvedEquipment>,
+    /// The dwelling's thermal zones, sorted by ascending [`ZoneId`]: the
+    /// canonical name, the conditioned classification, the assembled volume
+    /// and the resolved floor area the physics read. The zone list is fixed
+    /// at assembly, so every later read-back (the telemetry snapshot, the
+    /// observation plan, the Python read-backs) reads the same zones.
+    pub zones: Vec<ResolvedZone>,
     pub boundaries: Vec<ResolvedBoundary>,
     pub windows: Vec<ResolvedWindow>,
     pub infiltration: ResolvedInfiltration,
@@ -78,6 +85,27 @@ pub struct ResolvedClock {
     pub time_res_s: u32,
     /// The simulated step count: the configured duration's whole steps.
     pub steps: u64,
+}
+
+/// One assembled thermal zone: the canonical display name, the parsed
+/// zone type with its conditioned classification, the volume the
+/// environment assembled and validated, and the floor area after HPXML
+/// geometry resolution (`None` when none is declared or derived).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedZone {
+    pub id: ZoneId,
+    /// The canonical display name: `"Indoor"` for the lowest-id zone,
+    /// `"Zone<id>"` for every other. One naming rule shared with the
+    /// telemetry snapshot and the observation plan.
+    pub name: String,
+    pub zone_type: ZoneType,
+    pub is_conditioned: bool,
+    /// The zone air volume the physics integrates (m^3), the value the
+    /// environment assembled and validated as positive and finite.
+    pub volume_m3: f64,
+    /// The resolved floor area (m^2), or `None` when HPXML geometry
+    /// resolution neither declares nor derives one.
+    pub floor_area_m2: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

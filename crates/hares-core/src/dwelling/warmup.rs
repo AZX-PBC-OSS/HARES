@@ -122,6 +122,12 @@ impl WarmupRunner {
             }
         }
         dwelling.billing_summaries = state.billing_summaries;
+        // The replay's last step is not production's initial step. Both the
+        // build and public warm-up entries return through this restore, so
+        // invalidate the transient diagnostics here before either rewinds
+        // the production clock to step 0.
+        dwelling.step_diagnostics_valid = false;
+        dwelling.step_gas_power_w = 0.0;
         if failures.is_empty() {
             Ok(())
         } else {

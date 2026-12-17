@@ -120,8 +120,8 @@ use crate::health::{RejectionGate, RunHealth};
 use crate::invariants::InvariantChecker;
 use crate::invariants::check_basement_lighting_foundation;
 use crate::observation::{
-    ObservationKind, ObservationPlan, ObservationSource, ObservationSurface, SetpointSide,
-    fractional_hour,
+    HeatFlowChannel, MissingFieldPolicy, ObservationKind, ObservationPlan, ObservationSource,
+    ObservationSurface, SetpointSide, fractional_hour,
 };
 use crate::result::{
     BuildInfo, EquipmentProvenance, Provenance, ReportOutput, ReportResult, RunMetrics, RunResult,
@@ -130,7 +130,10 @@ use crate::result::{
 use crate::rng::SeededStream;
 use crate::rng::{advance_dwelling_rng, derive_sub_rng, ev_driver_stream};
 use crate::scheduler::{ExecutionPhase, StepScheduler};
-use crate::telemetry::{BusTelemetry, DwellingTelemetry, ObservationWarnOnce};
+use crate::telemetry::{
+    BusTelemetry, DwellingTelemetry, ObservationWarnOnce, conditioned_air_temp_c,
+    ev_connected_and_soc, volume_weighted_conditioned_mean,
+};
 use crate::{Actor, ActorInterest, EnvironmentManager, SimClock};
 
 #[cfg(feature = "observe")]
@@ -157,6 +160,9 @@ use hares_output::recording::{
 #[cfg(any(feature = "profiling", test))]
 use hares_types::alloc_count::thread_allocations;
 use recording::StepRecordInputs;
+use recording::{
+    accumulate_end_use_power, attributed_end_use_electric_w, attributed_end_use_fuel_w,
+};
 use solver_builder::build_default_solvers;
 #[cfg(feature = "profiling")]
 use synthetic::current_process_hwm_kb;
@@ -2220,6 +2226,26 @@ pub struct Dwelling {
     /// these into per-zone daily peaks for the load criteria.
     step_hvac_heating_by_zone: Vec<(ZoneId, f64)>,
     step_hvac_cooling_by_zone: Vec<(ZoneId, f64)>,
+    /// The completed step's total combustion fuel power (W), captured
+    /// directly beside `StepResult::gas_power_w` in
+    /// `leg_invariants_and_state_snapshot` before `ports.zero()`. Transient:
+    /// never reconstructed from the unordered equipment outputs and never
+    /// serialized into a checkpoint, so a restored run cannot report a
+    /// stale fuel flow. Read by `DwellingTelemetry::gas_power_w` and the
+    /// observation vocabulary's `gas_power_w` channel, both gated by
+    /// [`Self::step_diagnostics_valid`].
+    step_gas_power_w: f64,
+    /// Whether the last completed step's port- and step-derived diagnostics
+    /// are valid to report. Cleared at assembly, at every step's start, by
+    /// [`Self::commit_prepared_restore`] (covering `load_checkpoint` and
+    /// `SteppableFleet::restore_state`) and by
+    /// [`Self::restore_building_state`]; set only after
+    /// `leg_invariants_and_state_snapshot` commits `step_gas_power_w` and
+    /// the component gains. While `false`, the diagnostics that read
+    /// transient or port state (`gas_power_w`, `aux_strip_frac`, the
+    /// per-end-use rollups, `heat_flow[*]`) report `f64::NAN` instead of a
+    /// plausible stale zero. Not checkpoint state.
+    step_diagnostics_valid: bool,
     /// Per-zone moisture invariant capture data from `check_moisture`.
     /// Populated by check_step_invariants; consumed by the observer push
     /// when both debug_assertions and `observe` are active.
@@ -2230,7 +2256,7 @@ pub struct Dwelling {
     /// for every equipment instance, then resets this flag to `false`.
     restored_from_checkpoint: bool,
     /// Per-zone conditioning status, aligned with `latest_env.zones` order.
-    /// `true` = conditioned (HVAC-served), `false` = unconditioned (attic, garage, etc.).
+    /// `true` = conditioned space, `false` = unconditioned (attic, garage, etc.).
     zone_is_conditioned: Vec<bool>,
     /// Islanded-operation imbalance accounting, recomputed every step after
     /// the electrical solver resolves net grid power. While islanded there is
@@ -2779,6 +2805,57 @@ fn forcing_horizon_steps(duration: Duration, time_res: StdDuration, warmup: bool
         return Ok(duration_steps);
     }
     Ok(duration_steps.max(steps_per_day))
+}
+
+/// The canonical display name of a zone in a `ZoneId`-sorted zone list: the
+/// lowest-id zone is `"Indoor"`, every other is `"Zone<id>"`. One naming
+/// rule shared by [`crate::ResolvedModel::zones`], [`Dwelling::telemetry`]
+/// and [`Dwelling::observation_plan`].
+pub(crate) fn canonical_zone_name(sorted_idx: usize, zone_id: ZoneId) -> String {
+    if sorted_idx == 0 {
+        "Indoor".to_string()
+    } else {
+        format!("Zone{}", zone_id.0)
+    }
+}
+
+/// The resolved zone read-back: the environment's assembled zones (ids and
+/// validated volumes) joined to the parsed zone types and resolved floor
+/// areas, sorted by ascending zone id and named by [`canonical_zone_name`].
+/// `env_zones`, `zone_types` and `building_zones` are index-aligned, all
+/// derived from the parsed building's zone order.
+fn resolved_zones(
+    env_zones: &[ZoneState],
+    zone_types: &[hares_input::hpxml::ZoneType],
+    building_zones: &[hares_input::hpxml::Zone],
+) -> Vec<crate::resolved::ResolvedZone> {
+    let mut zones: Vec<crate::resolved::ResolvedZone> = env_zones
+        .iter()
+        .enumerate()
+        .map(|(idx, env_zone)| {
+            // The parsed building's zone list is the zone-type source; an
+            // absent entry (an empty building zone list) falls back to the
+            // conditioned zone, the same fallback `zone_is_conditioned`
+            // applies.
+            let zone_type = zone_types
+                .get(idx)
+                .cloned()
+                .unwrap_or(hares_input::hpxml::ZoneType::Conditioned);
+            crate::resolved::ResolvedZone {
+                id: env_zone.id,
+                name: String::new(),
+                is_conditioned: zone_type.is_conditioned(),
+                zone_type,
+                volume_m3: env_zone.volume_m3,
+                floor_area_m2: building_zones.get(idx).and_then(|zone| zone.floor_area_m2),
+            }
+        })
+        .collect();
+    zones.sort_by_key(|zone| zone.id);
+    for (idx, zone) in zones.iter_mut().enumerate() {
+        zone.name = canonical_zone_name(idx, zone.id);
+    }
+    zones
 }
 
 pub(crate) fn build_from_blueprint(bp: &Arc<DwellingBlueprint>) -> Result<Dwelling> {
@@ -3769,6 +3846,11 @@ fn assemble_from_blueprint_with_seed(
         } = solvers.resolved_envelope;
         let step_secs = conversions::duration_to_u32_secs(config.sim_config.time_res)?;
         crate::resolved::ResolvedModel {
+            zones: resolved_zones(
+                &initial_env.zones,
+                environment.zone_types(),
+                &bp.building.zones,
+            ),
             equipment: equipment_read_back,
             boundaries: resolved_boundaries,
             windows: resolved_windows,
@@ -3961,6 +4043,8 @@ fn assemble_from_blueprint_with_seed(
         step_hvac_cooling_w: 0.0,
         step_hvac_heating_by_zone: Vec::new(),
         step_hvac_cooling_by_zone: Vec::new(),
+        step_gas_power_w: 0.0,
+        step_diagnostics_valid: false,
         #[cfg(all(feature = "observe", debug_assertions))]
         invariant_moisture_capture: Vec::new(),
         zone_is_conditioned: if bp.building.zones.is_empty() {
@@ -3969,7 +4053,7 @@ fn assemble_from_blueprint_with_seed(
             bp.building
                 .zones
                 .iter()
-                .map(|z| z.zone_type == hares_input::hpxml::ZoneType::Conditioned)
+                .map(|z| z.zone_type.is_conditioned())
                 .collect()
         },
         island_unserved_w: 0.0,
@@ -4263,13 +4347,8 @@ impl Dwelling {
             .latest_env
             .zones
             .iter()
-            .map(|z| {
-                if z.id == ZoneId(1) {
-                    "Indoor".to_string()
-                } else {
-                    format!("Zone{}", z.id.0)
-                }
-            })
+            .enumerate()
+            .map(|(idx, z)| canonical_zone_name(idx, z.id))
             .collect();
         let time_res_s = self.latest_env.time_step_secs();
         accum.run_post_hoc_checks(&zone_names, time_res_s)
@@ -4434,13 +4513,21 @@ impl Dwelling {
     /// Checks, changing nothing, that the named equipment exists and accepts
     /// `signal` in its current state: the whole of what
     /// [`Self::apply_control_validated`] checks before it queues a signal
-    /// that is not an immediate state update.
+    /// that is not an immediate state update. The central numeric bounds run
+    /// first, so a numerically invalid payload is rejected before any
+    /// equipment-specific check.
     ///
     /// # Errors
     ///
+    /// `HaresError::Control` when the signal fails the central numeric bounds;
     /// `HaresError::Equipment` when no equipment has the name; the
     /// equipment's refusal of the signal otherwise.
     pub fn check_control(&self, name: &str, signal: &ControlSignal) -> Result<()> {
+        // Reject numerically invalid payloads at this Phase-1 boundary before
+        // any equipment-specific check runs, so a batch that fails validation
+        // is atomic across every equipment (built-in or Python
+        // `CustomEquipment`) rather than leaving earlier members applied.
+        signal.validate_numeric_bounds()?;
         self.equipment
             .iter()
             .find(|e| e.descriptor().name == name)
@@ -4636,7 +4723,8 @@ impl Dwelling {
     /// actually uses, computed at assembly, after defaults, autosizing and
     /// overrides and before warm-up. Per equipment its resolved values
     /// (SI) and the active setpoint sources; per boundary the assembled
-    /// RC network's effective R, C and layers; the resolved windows, the
+    /// RC network's effective R, C and layers; the assembled zones' identity,
+    /// classification, volume and floor area; the resolved windows, the
     /// infiltration inputs, the resolved AFN natural-ventilation openings
     /// and their geometry provenance, the resolved site, and the assembly's
     /// construction-time warnings as caller-readable values (the same
@@ -5120,34 +5208,57 @@ impl Dwelling {
     ///
     /// # Errors
     ///
-    /// `HaresError::InvariantViolation` when the outdoor humidity ratio is
-    /// negative, `HaresError::NanDetected` when any value feeding the
+    /// `HaresError::Control` when a resolved zone is missing from the live
+    /// environment, `HaresError::InvariantViolation` when the outdoor humidity
+    /// ratio is negative or net electrical power is non-finite, and
+    /// `HaresError::NanDetected` when any core physical field feeding the
     /// snapshot (outdoor temperature, zone temperatures, equipment power,
-    /// energy-balance residuals) is non-finite in every build profile.
+    /// energy-balance residuals) is non-finite in every build profile. Step-
+    /// and port-derived diagnostic channels intentionally report `NaN` when
+    /// no completed step is available.
     pub fn telemetry(&self) -> Result<DwellingTelemetry> {
-        let mut zone_ids: Vec<ZoneId> = self.latest_env.zones.iter().map(|z| z.id).collect();
-        zone_ids.sort_unstable();
-        let zone_names: Vec<String> = zone_ids
+        // The zone metadata is the assembly-time read-back: the same zones,
+        // names, types and conditioned flags `resolved_model().zones`
+        // reports. Only the temperatures come from the live state, looked
+        // up by id so a resolved zone missing from the live state is a typed
+        // error rather than a silently shorter vector.
+        let zone_ids: Vec<ZoneId> = self.resolved.zones.iter().map(|zone| zone.id).collect();
+        let zone_names: Vec<String> = self
+            .resolved
+            .zones
             .iter()
-            .enumerate()
-            .map(|(idx, zone)| {
-                if idx == 0 {
-                    "Indoor".to_string()
-                } else {
-                    format!("Zone{}", zone.0)
-                }
-            })
+            .map(|zone| zone.name.clone())
             .collect();
-        let zone_temperatures_c: Vec<f64> = zone_ids
+        let zone_types: Vec<hares_input::hpxml::ZoneType> = self
+            .resolved
+            .zones
             .iter()
-            .filter_map(|zone| {
+            .map(|zone| zone.zone_type.clone())
+            .collect();
+        let zone_is_conditioned: Vec<bool> = self
+            .resolved
+            .zones
+            .iter()
+            .map(|zone| zone.is_conditioned)
+            .collect();
+        let zone_temperatures_c: Vec<f64> = self
+            .resolved
+            .zones
+            .iter()
+            .map(|zone| {
                 self.latest_env
                     .zones
                     .iter()
-                    .find(|z| z.id == *zone)
-                    .map(|z| z.temperature_c)
+                    .find(|live| live.id == zone.id)
+                    .map(|live| live.temperature_c)
+                    .ok_or_else(|| {
+                        HaresError::Control(format!(
+                            "telemetry: zone {} is missing from the live environment",
+                            zone.id.0
+                        ))
+                    })
             })
-            .collect();
+            .collect::<Result<Vec<f64>>>()?;
 
         // Per-zone energy balance residual from the thermal solver's
         // custom_payload.  The payload carries 5 floats per zone:
@@ -5156,21 +5267,14 @@ impl Dwelling {
         if let Some(thermal_update) = self.latest_env.domains.thermal.get()
             && let Some(payload) = &thermal_update.custom_payload
         {
-            let residual_map: HashMap<ZoneId, f64> = payload
-                .as_chunks::<5>()
-                .0
-                .iter()
-                .filter_map(|quint| {
-                    let zone_raw = quint[0];
-                    if zone_raw.is_finite() && zone_raw >= 0.0 {
-                        Some((ZoneId(zone_raw as u16), quint[4]))
-                    } else {
-                        None
+            for quint in payload.as_chunks::<5>().0 {
+                let zone_raw = quint[0];
+                if zone_raw.is_finite() && zone_raw >= 0.0 {
+                    let target = ZoneId(zone_raw as u16);
+                    if let Some(i) = zone_ids.iter().position(|z| *z == target) {
+                        energy_balance_residuals[i] = quint[4];
                     }
-                })
-                .collect();
-            for (i, zone) in zone_ids.iter().enumerate() {
-                energy_balance_residuals[i] = residual_map.get(zone).copied().unwrap_or(0.0);
+                }
             }
         }
 
@@ -5264,8 +5368,11 @@ impl Dwelling {
                     tolerance: 0.0,
                 });
             }
-            // NaN screening on every float field before the telemetry snapshot
-            // is emitted.
+            // NaN screening on the core physical snapshot fields (outdoor temp,
+            // zone temps, equipment power, energy-balance residuals, and net
+            // electrical power). Step- and port-derived observation channels
+            // computed below intentionally preserve NaN as their freshness
+            // marker before a completed step or after a restore.
             self.invariant_checker.check_nan_screen(
                 step,
                 &[(
@@ -5342,10 +5449,50 @@ impl Dwelling {
             Vec::new()
         };
 
+        // The expanded SI observation channels: computed here once from the
+        // live state and read by the snapshot executor, while the live
+        // executor recomputes the same values from the same helpers.
+        let living_air_temp_c = conditioned_air_temp_c(
+            self.resolved
+                .zones
+                .iter()
+                .zip(&zone_temperatures_c)
+                .map(|(zone, &temp_c)| (temp_c, zone.volume_m3, zone.is_conditioned)),
+        );
+        let mass_node_temperatures = self.thermal_solver.mass_node_temperatures();
+        let strip_frac = self.aux_strip_frac();
+        let mut equipment_ev_connected = Vec::new();
+        let mut equipment_ev_connected_soc = Vec::new();
+        let mut electric_w_by_end_use = [0.0; EndUse::STANDARD_COUNT];
+        let mut fuel_w_by_end_use = [0.0; EndUse::STANDARD_COUNT];
+        for (idx, eq) in self.equipment.iter().enumerate() {
+            if let Some(state) = eq.ev_connection_state() {
+                if equipment_ev_connected.is_empty() {
+                    equipment_ev_connected.resize(self.equipment.len(), None);
+                    equipment_ev_connected_soc.resize(self.equipment.len(), None);
+                }
+                let (connected, soc) =
+                    ev_connected_and_soc(state, eq.core_output().state.soc.map(|s| s.get()));
+                equipment_ev_connected[idx] = Some(connected);
+                equipment_ev_connected_soc[idx] = soc;
+            }
+            if !self.step_failed[idx] {
+                accumulate_end_use_power(
+                    eq.as_ref(),
+                    &mut electric_w_by_end_use,
+                    &mut fuel_w_by_end_use,
+                );
+            }
+        }
+        let heat_flow_w = HeatFlowChannel::values(self.thermal_solver.component_gains());
+
         let telem = DwellingTelemetry {
             timestep_index: self.clock.current_step(),
             current_time: self.latest_env.current_time,
             zone_names,
+            zone_ids,
+            zone_types,
+            zone_is_conditioned,
             zone_temperatures_c,
             equipment_names,
             equipment_modes,
@@ -5397,12 +5544,104 @@ impl Dwelling {
             outdoor_humidity_ratio: self.latest_env.weather.outdoor_humidity_ratio,
             schedule_row: self.latest_env.schedule_row,
             occupants_present: self.scheduled_occupants(),
+            gas_power_w: self.step_gas_power_w,
+            conditioned_living_air_temp_c: living_air_temp_c,
+            mass_node_temperatures,
+            aux_strip_frac: strip_frac,
+            equipment_ev_connected,
+            equipment_ev_connected_soc,
+            end_use_electric_w: electric_w_by_end_use,
+            end_use_fuel_w: fuel_w_by_end_use,
+            heat_flow_w,
+            diagnostics_valid: self.step_diagnostics_valid,
             actor_telemetry,
             dwelling_failed: self.failed,
             initialized: self.clock.current_step() > 0,
         };
 
         Ok(telem)
+    }
+
+    /// The volume-weighted mean air temperature (C) across this dwelling's
+    /// conditioned zones, the live reader for the
+    /// `conditioned_living_air_temp_c` observation channel. A single
+    /// conditioned zone returns its own temperature unchanged; several
+    /// return the volume-weighted mean; `None` when no conditioned volume
+    /// exists (the observation vocabulary reports it as `NaN`). A resolved
+    /// conditioned zone missing from the live state is a typed error,
+    /// matching [`Self::telemetry`].
+    fn conditioned_living_air_temp_c(&self) -> Result<Option<f64>> {
+        let mut weighted = 0.0;
+        let mut volume = 0.0;
+        let mut single = None;
+        let mut count = 0usize;
+        for zone in &self.resolved.zones {
+            if !zone.is_conditioned {
+                continue;
+            }
+            let temp_c = self.zone_temperature_c(zone.id)?;
+            count += 1;
+            single = Some(temp_c);
+            weighted += temp_c * zone.volume_m3;
+            volume += zone.volume_m3;
+        }
+        Ok(volume_weighted_conditioned_mean(
+            weighted, volume, single, count,
+        ))
+    }
+
+    /// The electric-resistance strip fraction across the dwelling's electric
+    /// backup units: `sum(delivered_er_w) / sum(rated_er_w)`, clamped to
+    /// [0, 1]. A failed equipment contributes 0.0 to the numerator while its
+    /// rating stays in the denominator; `None` when no electric backup
+    /// hardware exists or an active unit has no committed step reading (the
+    /// observation vocabulary reports it as `NaN`).
+    fn aux_strip_frac(&self) -> Option<f64> {
+        let mut delivered_w = 0.0;
+        let mut rated_w = 0.0;
+        for (idx, eq) in self.equipment.iter().enumerate() {
+            let Some((unit_delivered_w, unit_rated_w)) = eq.aux_strip_power_and_rating_w() else {
+                continue;
+            };
+            rated_w += unit_rated_w;
+            delivered_w += if self.step_failed[idx] {
+                0.0
+            } else {
+                unit_delivered_w
+            };
+        }
+        if rated_w > 0.0 && delivered_w.is_finite() {
+            Some((delivered_w / rated_w).clamp(0.0, 1.0))
+        } else {
+            None
+        }
+    }
+
+    /// The electric power (W) booked to one standard end use this step, the
+    /// live reader for `end_use_electric_w[...]`: the shared hybrid
+    /// DC-PV/Battery attribution summed over the roster in dwelling order,
+    /// with failed equipment contributing nothing (it delivered nothing and
+    /// was rolled back).
+    fn end_use_electric_w(&self, position: usize) -> f64 {
+        let end_use = &EndUse::STANDARD_END_USES[position];
+        self.equipment
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !self.step_failed[*idx])
+            .map(|(_, eq)| attributed_end_use_electric_w(eq.as_ref(), end_use))
+            .sum()
+    }
+
+    /// The fuel power (W) booked to one standard end use this step, the live
+    /// reader for `end_use_fuel_w[...]`.
+    fn end_use_fuel_w(&self, position: usize) -> f64 {
+        let end_use = &EndUse::STANDARD_END_USES[position];
+        self.equipment
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !self.step_failed[*idx])
+            .map(|(_, eq)| attributed_end_use_fuel_w(eq.as_ref(), end_use))
+            .sum()
     }
 
     /// Freezes the observation plan for `fields` against this dwelling:
@@ -5416,55 +5655,56 @@ impl Dwelling {
     /// `HaresError::Control` naming the first field that resolves to
     /// nothing this dwelling carries.
     pub fn observation_plan(&self, fields: &[String]) -> Result<ObservationPlan> {
-        let mut zone_ids: Vec<ZoneId> = self.latest_env.zones.iter().map(|z| z.id).collect();
-        zone_ids.sort_unstable();
-        let zone_names: Vec<(String, ZoneId)> = zone_ids
+        // The plan's zone names and ids come from the assembly-time
+        // read-back, the same zones the telemetry snapshot reports, so the
+        // live and snapshot executors resolve a field to the same zone.
+        let zone_names: Vec<(&str, ZoneId)> = self
+            .resolved
+            .zones
             .iter()
-            .enumerate()
-            .map(|(idx, zone)| {
-                let name = if idx == 0 {
-                    "Indoor".to_string()
-                } else {
-                    format!("Zone{}", zone.0)
-                };
-                (name, *zone)
-            })
+            .map(|zone| (zone.name.as_str(), zone.id))
             .collect();
         // The plan's equipment bindings carry the descriptor's
         // never-reused id beside the position: the live executor resolves
         // the id at read, so a roster change between the plan's build and
         // a read cannot shift a planned field onto another unit.
-        let equipment: Vec<(String, EquipmentId)> = self
+        let equipment: Vec<(&str, EquipmentId)> = self
             .equipment
             .iter()
-            .map(|eq| (eq.descriptor().name.clone(), eq.descriptor().id))
+            .map(|eq| (eq.descriptor().name.as_str(), eq.descriptor().id))
+            .collect();
+        // The EV equipment, by dwelling position: `ev_connected[Name]`
+        // resolves against this set, so a non-EV name is rejected at plan
+        // build rather than read as a silent zero.
+        let ev_equipment: Vec<(&str, EquipmentId, usize)> = self
+            .equipment
+            .iter()
+            .enumerate()
+            .filter(|(_, eq)| eq.ev_connection_state().is_some())
+            .map(|(position, eq)| (eq.descriptor().name.as_str(), eq.descriptor().id, position))
             .collect();
         // BTreeMap: the same sorted-name order the telemetry's
         // actor_telemetry map reports, so a plan's bare-name fallback
         // searches in the same order on both executors.
-        let mut actor_channels: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut actor_channels: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         if let Some(tel) = self.solver_feedback_actor.telemetry() {
-            actor_channels.insert(
-                self.solver_feedback_actor.name().to_string(),
-                tel.keys().map(str::to_string).collect(),
-            );
+            actor_channels.insert(self.solver_feedback_actor.name(), tel.keys().collect());
         }
         for actor in &self.actors {
             if let Some(tel) = actor.telemetry() {
-                actor_channels.insert(
-                    actor.name().to_string(),
-                    tel.keys().map(str::to_string).collect(),
-                );
+                actor_channels.insert(actor.name(), tel.keys().collect());
             }
         }
         let surface = ObservationSurface {
             zone_names,
             equipment,
+            ev_equipment,
+            mass_nodes: self.thermal_solver.mass_nodes(),
             actors: actor_channels.into_iter().collect(),
         };
         let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
         let mut warned = ObservationWarnOnce::default();
-        ObservationPlan::from_surface(&surface, &refs, &mut warned)
+        ObservationPlan::from_surface(&surface, &refs, &mut warned, MissingFieldPolicy::Error)
     }
 
     /// Writes the planned observation into `out`, allocation-free: the
@@ -5491,8 +5731,14 @@ impl Dwelling {
             out.fill(f64::NAN);
             return Ok(());
         }
+        let diagnostics_valid = self.step_diagnostics_valid;
         for (slot, source) in out.iter_mut().zip(plan.sources()) {
-            *slot = self.observation_value(source, plan)?;
+            let value = self.observation_value(source, plan)?;
+            *slot = if source.kind.is_step_derived() && !diagnostics_valid {
+                f64::NAN
+            } else {
+                value
+            };
         }
         Ok(())
     }
@@ -5514,7 +5760,7 @@ impl Dwelling {
                     self.electrical_solver.net_active_w()
                 }
             }
-            ObservationKind::Islanded => self.latest_env.grid.islanded() as u8 as f64,
+            ObservationKind::Islanded => self.latest_env.grid.any_bus_islanded() as u8 as f64,
             ObservationKind::BusVoltagePu => self
                 .latest_env
                 .grid
@@ -5539,6 +5785,48 @@ impl Dwelling {
                 .delivered_output(self.equipment_position_by_id(*id, source.field.as_str())?)
                 .and_then(|delivered| delivered.flows.electric_w)
                 .map_or(0.0, |e| e.net_consumption_w()),
+            ObservationKind::GasPowerW => self.step_gas_power_w,
+            ObservationKind::ConditionedLivingAirTempC => {
+                self.conditioned_living_air_temp_c()?.unwrap_or(f64::NAN)
+            }
+            ObservationKind::MassNodeTemp { id, .. } => {
+                self.thermal_solver.node_temperature(*id).ok_or_else(|| {
+                    HaresError::Control(format!(
+                        "planned field `{}`'s RC mass node (id {}) is no longer in the \
+                         thermal solver",
+                        source.field.as_str(),
+                        id.0
+                    ))
+                })?
+            }
+            ObservationKind::AuxStripFrac => self.aux_strip_frac().unwrap_or(f64::NAN),
+            ObservationKind::EvConnected { id, .. } => {
+                let eq = self.equipment_soc_by_id(*id, source.field.as_str())?;
+                let state = eq.ev_connection_state().ok_or_else(|| {
+                    HaresError::Control(format!(
+                        "planned field `{}`'s equipment is no longer an EV",
+                        source.field.as_str()
+                    ))
+                })?;
+                ev_connected_and_soc(state, eq.core_output().state.soc.map(|s| s.get())).0
+            }
+            ObservationKind::EvConnectedSoc { id, .. } => {
+                let eq = self.equipment_soc_by_id(*id, source.field.as_str())?;
+                let state = eq.ev_connection_state().ok_or_else(|| {
+                    HaresError::Control(format!(
+                        "planned field `{}`'s equipment is no longer an EV",
+                        source.field.as_str()
+                    ))
+                })?;
+                ev_connected_and_soc(state, eq.core_output().state.soc.map(|s| s.get()))
+                    .1
+                    .unwrap_or(f64::NAN)
+            }
+            ObservationKind::EndUseElectric { position } => self.end_use_electric_w(*position),
+            ObservationKind::EndUseFuel { position } => self.end_use_fuel_w(*position),
+            ObservationKind::HeatFlow { channel, .. } => {
+                channel.value(self.thermal_solver.component_gains())
+            }
             ObservationKind::TimeSin => self.time_feature(false),
             ObservationKind::TimeCos => self.time_feature(true),
             ObservationKind::ScheduleRow => self
@@ -5562,6 +5850,7 @@ impl Dwelling {
             ObservationKind::ActorBare { channel } => {
                 self.bare_actor_value(channel, field, plan)?
             }
+            ObservationKind::Missing { fill, .. } => fill.value(),
         })
     }
 
@@ -15878,6 +16167,8 @@ occupancy = 0.0
         generation: bool,
         /// Telemetry a successful step writes (key, value).
         step_telemetry: Vec<(&'static str, f64)>,
+        /// Electric-backup delivery and rating exposed to the observation vocabulary.
+        aux_strip: Option<(f64, f64)>,
     }
 
     impl FlakyPortEquipment {
@@ -15910,7 +16201,14 @@ occupancy = 0.0
                 heats_zone: false,
                 generation: false,
                 step_telemetry: Vec::new(),
+                aux_strip: None,
             }
+        }
+
+        /// Publishes electric-backup delivery and rating for the strip-fraction channel.
+        fn with_aux_strip_reading(mut self, delivered_w: f64, rated_w: f64) -> Self {
+            self.aux_strip = Some((delivered_w, rated_w));
+            self
         }
 
         /// Carries `energy_j` of internal state energy from construction:
@@ -16110,6 +16408,10 @@ occupancy = 0.0
             Some(self.state_energy_j)
         }
 
+        fn aux_strip_power_and_rating_w(&self) -> Option<(f64, f64)> {
+            self.aux_strip
+        }
+
         fn telemetry(&self) -> &Telemetry {
             &self.telemetry
         }
@@ -16141,6 +16443,45 @@ occupancy = 0.0
         let mut dwelling = bestest_dwelling();
         replace_equipment_for_test(&mut dwelling, vec![Box::new(equipment)]);
         dwelling
+    }
+
+    /// A failed electric-backup unit contributes zero delivered power while
+    /// retaining its rating in the aggregate strip-fraction denominator.
+    #[test]
+    fn failed_strip_unit_keeps_its_rating_in_the_aux_fraction() {
+        let mut dwelling = dwelling_with(
+            FlakyPortEquipment::new("StripUnit", 500.0, &[true, false])
+                .with_aux_strip_reading(500.0, 1_000.0),
+        );
+        dwelling.sim_config.max_consecutive_step_failures = 4;
+        let fields = vec!["aux_strip_frac".to_string()];
+        let plan = dwelling
+            .observation_plan(&fields)
+            .expect("the strip field resolves");
+        let mut live = vec![0.0_f64];
+
+        dwelling
+            .run_timestep(false)
+            .expect("the first step commits");
+        dwelling
+            .observe_into(&plan, &mut live)
+            .expect("the committed strip read succeeds");
+        assert_eq!(live[0], 0.5);
+
+        dwelling
+            .run_timestep(false)
+            .expect("the scripted equipment failure is tolerated");
+        assert_eq!(dwelling.health.port_rollbacks, 1);
+        dwelling
+            .observe_into(&plan, &mut live)
+            .expect("the failed-step strip read succeeds");
+        assert_eq!(live[0], 0.0);
+        let snapshot = dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .to_observation_vec(&["aux_strip_frac"])
+            .expect("the snapshot read succeeds");
+        assert_eq!(snapshot[0], 0.0);
     }
 
     /// A tolerated equipment step failure must reconcile the electrical

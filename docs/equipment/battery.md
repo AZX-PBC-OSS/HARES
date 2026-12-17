@@ -163,6 +163,11 @@ graph TD
 | `SelfConsumption` | Charge from PV surplus, discharge to offset load. `solar_only_charging` flag prevents grid charging |
 | `GridConnect` | Enable/disable grid power flow |
 
+`PowerSetpoint.min_soc` and `PowerSetpoint.max_soc` optionally narrow the
+operating SOC window against the pack's hardware limits. Supplied bounds must
+be finite, lie in `[0, 1]`, and remain ordered after hardware narrowing. When
+both fields are `None`, the prior operating window is preserved.
+
 **Capabilities declared**: `POWER_SETPOINT | SOC_TARGET | GRID_CONNECT | SELF_CONSUMPTION | POWER_LIMIT | DEMAND_RESPONSE | REACTIVE_SETPOINT | POWER_FACTOR_SETPOINT`
 
 ### Import/Export Limits

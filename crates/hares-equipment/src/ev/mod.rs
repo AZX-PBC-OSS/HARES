@@ -2343,6 +2343,10 @@ impl Equipment for Ev {
         self.commanded_discharge_leg().is_some()
     }
 
+    fn ev_connection_state(&self) -> Option<EvConnectionState> {
+        Some(self.connection_state)
+    }
+
     fn set_site_export_allowances(
         &mut self,
         allowances: EquipmentSiteExportAllowances,

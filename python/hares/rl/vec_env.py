@@ -32,6 +32,7 @@ from .gym_env import (
     field_bounds,
     observation_field_bounds,
     sorted_action_layout,
+    validate_discrete_action,
     validate_episode_length,
     validate_reward_fn,
     validated_auto_reset,
@@ -601,6 +602,9 @@ class VecDwellingGymEnv(_VectorEnvBase):
                     f"action value at index {index} for {equipment}.{field} "
                     f"is not finite: {raw[index]}"
                 )
+            validate_discrete_action(
+                self._signal_type_by_equipment[equipment], field, raw[index]
+            )
         clipped = np.clip(action, self._action_low, self._action_high)
         action_values: dict[str, dict[str, float]] = {}
         for (equipment, field), value in zip(self._action_layout, clipped, strict=True):

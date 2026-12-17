@@ -392,6 +392,24 @@ name; a unit that names none fails when the dwelling is built.
   `hpwh_winter_cop_under_the_vapour_conserving_blend_against_the_rh_average`
   test in `hares-equipment`).
 
+## Resolved zone metadata
+
+Every dwelling read-back names its zones the same way, so a consumer can
+tell conditioned living zones from unconditioned spaces (attics, garages,
+foundations) without re-deriving the rule. `Dwelling.resolved_model()` and
+`DwellingBlueprint.validate()` carry a `zones` list sorted by ascending
+zone id, one entry per zone with its `id`, canonical `name`
+(`"Indoor"` for the conditioned zone, `"Zone<N>"` otherwise), `zone_type`
+label, `is_conditioned` flag, assembled `volume_m3` and resolved
+`floor_area_m2` (`None` when the HPXML geometry resolution neither
+declares nor derives one). The same identity
+rides `Dwelling.latest_env()["zones"]` (`zone_type` and `is_conditioned`
+looked up by id from the resolved model) and `Telemetry.zone()`, whose
+`ids`, `zone_types` and `is_conditioned` vectors align index-for-index
+with `names` and the per-zone `temperature_c`. A conditioned attic,
+garage or foundation merges into the conditioned zone at parse, so only
+the `Conditioned` zone type reports `is_conditioned == True`.
+
 ## Equipment overrides
 
 The `overrides` keyword on `Dwelling.from_hpxml`, `DwellingBlueprint.from_hpxml`
@@ -779,15 +797,18 @@ through the extension's batch entrypoints: the precompiled
 `batch_step` outside them; the vector class is a
 `gymnasium.vector.VectorEnv`, the per-env spaces on
 `single_observation_space`/`single_action_space`, so the standard vector
-wrappers compose). Both paths clamp every action value
-to the declared bounds of its column before the value reaches the dwelling,
-and the clamped values are counted on the acting dwelling's run health in
-every build; the count is exposed with the run's `RunResult`, alongside the
-other run-total counters. The reward contract is one default on both
-environments: `reward_fn=None` pays minus the step's net electric power in
-**kW**, converted once from the step dict's `net_electric_power_w` in **W**
-(a 1 kW step pays -1.0), and a custom `reward_fn` reads the same context's
-watts and owns its own scale. An episode's truncating step finalises the run
+wrappers compose). Both paths clip each continuous action value to the
+declared bounds of its column before the value reaches the dwelling, and
+the clipped values are counted on the acting dwelling's run health in every
+build; the count is exposed with the run's `RunResult`, alongside the other
+run-total counters. On every path, a discrete action column (`mode`,
+`level`, `duration_s_present`) is validated as an exact integer within its
+declared bounds and is never clipped; an invalid value is refused before
+any dwelling steps. The reward contract is one default on both environments:
+`reward_fn=None` pays minus the step's net electric power in **kW**,
+converted once from the step dict's `net_electric_power_w` in **W** (a 1 kW
+step pays -1.0), and a custom `reward_fn` reads the same context's watts
+and owns its own scale. An episode's truncating step finalises the run
 through `finish()`; the finished `RunResult` is the wrapper's `run_result`
 (one dwelling) or `run_results` (the vector), and the underlying dwellings
 are reachable (`env.dwelling`, `envs`), so `health()` reads at any step.
@@ -861,10 +882,36 @@ hour, in [0, 24), the same instant the step dict's `timestamp` carries),
 `clock_day` (that instant's local date's day of year) and `clock_step`
 (the dwelling's step index).
 
+The plan also labels each field's unit through
+`ObservationPlan.field_units` (the same unit vocabulary the output
+catalogue uses; an actor telemetry channel carries the empty unit because
+the engine does not know its unit), and its channel vocabulary covers
+whole-home fuel power
+(`gas_power_w`), the volume-weighted conditioned living-air temperature
+(`conditioned_living_air_temp_c`), the non-air RC thermal mass nodes
+(`mass_node_temp[<node_id>]`), the electric-resistance strip fraction
+(`aux_strip_frac`), EV home-connection status and connected-only SOC
+(`ev_connected` / `ev_connected[Name]` and `ev_connected_soc` /
+`ev_connected_soc[Name]`), per-standard-end-use electric and fuel rollups
+(`end_use_electric_w[<end_use>]` / `end_use_fuel_w[<end_use>]`), and the
+envelope heat-flow pathways (`heat_flow[<path>]`, one of
+`window_conduction`, `window_solar`, `wall`, `floor`, `roof`,
+`infiltration`, `ventilation`, `natural_ventilation`, `internal_gains`).
+The step- and port-derived channels (`gas_power_w`, `aux_strip_frac`,
+`end_use_*`, `heat_flow[*]`) report NaN before the first step and after
+any restore, until the next completed step. State-backed channels
+(`zone_temp`, `conditioned_living_air_temp_c`, `mass_node_temp`) stay
+valid after a restore to an initialized step; the step-0 observation row
+is all NaN, including after a restore to step 0.
+`Telemetry.gas_power_w` exposes the same completed-step fuel power and
+the same validity guard.
+
 The extension's `batch_step` takes the actions as a C-contiguous
 `(n_envs, n_actions)` float64 buffer (read in place, one row per dwelling;
-`None` steps every dwelling with no actions) and builds no step dicts
-unless asked: `include_step_dict=True` adds each row's `"step"`, the same
+a read-only buffer is accepted; `None` steps every dwelling with no
+actions). The action and observation output buffers must not share bytes.
+The entrypoint builds no step dicts unless asked:
+`include_step_dict=True` adds each row's `"step"`, the same
 dict `Dwelling.step()` returns, for the reward functions that read it.
 Its `info` carries `"warning_count"` as an int on every step (the warnings
 themselves under `"warnings"`, only when the count is non-zero), and a
@@ -875,7 +922,9 @@ The lower-level `ActionPlan` + `batch_step_with_plan` pair is the
 precompiled action-plan path for the same contract: `ActionPlan(action_layout,
 signal_type_by_equipment, action_bounds)` validates the layout once
 (duplicate and case-variant duplicate fields, removed action keys, unknown
-signal types, a `deadband_c` column with no setpoint, malformed bounds) and
+signal types, a `deadband_c` column with no setpoint, an unknown
+`ReactiveSetpoint` field, a missing required `mode`/`level` column, a
+`duration_s_present` without a `duration_s`, malformed bounds) and
 `batch_step_with_plan(dwellings, actions, plans, plan, obs_out,
 include_step_dict=False)` steps with two lock acquisitions per environment
 on the Rayon pool and deterministic target order. Precompiling eliminates
@@ -884,8 +933,11 @@ reducing calling-thread allocations 2-3x on eligible batches, while total
 wall-clock latency remains governed by Rayon step execution on small
 single-column layouts. This precompiled action-plan path applies only to a
 batch whose dwelling handles are unique, none of which configures
-`health_policy.max_clamped_actions`, and none of which is mutated
-concurrently for the duration of the call; legacy `batch_step` remains the
+`health_policy.max_clamped_actions`, and where no other thread mutates a
+dwelling or the action buffer while the batch reads it for the duration of
+the call; both `batch_step` and `batch_step_with_plan` accept read-only
+action buffers without copying and reject an action buffer whose bytes
+overlap `obs_out` with `ValueError`. Legacy `batch_step` remains the
 compatibility path outside those preconditions. Legacy `batch_step` also
 compiles its action layout through `ActionPlan` for deterministic sorted
 target dispatch, so it rejects case-variant duplicate fields (for example

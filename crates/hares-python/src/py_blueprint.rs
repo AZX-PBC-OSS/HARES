@@ -13,7 +13,8 @@ use pyo3::types::{PyDict, PyList, PyType};
 
 use crate::py_config::{PyNaturalVentilationConfig, apply_natural_ventilation_override};
 use crate::py_dwelling::{
-    PyDwelling, construct_detached, lut_provenance_to_py, to_py_err, warnings_to_py,
+    PyDwelling, construct_detached, lut_provenance_to_py, resolved_zones_to_py, to_py_err,
+    warnings_to_py,
 };
 use crate::py_enums::PyEndUse;
 use crate::py_hvac::{
@@ -250,7 +251,8 @@ impl PyDwellingBlueprint {
     /// Run the assembly alone and read the resolved model back as a dict:
     /// every construction-time check `build` runs, with no warm-up and no
     /// step. The dict carries the site with its per-field sources, the
-    /// clock, the boundaries' layers, each equipment's typed parameters,
+    /// clock, the boundaries' layers, the zones' canonical identity and
+    /// classification, each equipment's typed parameters,
     /// the active setpoint sources and the assembly's construction-time
     /// warnings (one `"{source}: {message}"` string each);
     /// `Dwelling.resolved_model()` is the fuller read-back (the equipment
@@ -507,7 +509,8 @@ fn py_any_to_equipment_spec(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::Equ
 
 /// The resolved model as the dict `DwellingBlueprint.validate()` returns:
 /// the site with its per-field sources, the clock, every boundary's layers,
-/// each equipment's typed parameters, the active setpoint sources and the
+/// every zone's canonical identity and classification, each equipment's typed
+/// parameters, the active setpoint sources and the
 /// assembly's construction-time warnings. `Dwelling.resolved_model()` is
 /// the fuller read-back: the same equipment names, ids, end uses and
 /// parameters, with each entry's setpoint labels, plus the windows, the
@@ -636,6 +639,7 @@ pub(crate) fn resolved_model_to_py(
     let out = PyDict::new(py);
     out.set_item("site", site)?;
     out.set_item("clock", clock)?;
+    out.set_item("zones", resolved_zones_to_py(py, &model.zones)?)?;
     out.set_item("boundaries", boundaries)?;
     out.set_item("equipment", equipment)?;
     out.set_item("setpoints", setpoints)?;

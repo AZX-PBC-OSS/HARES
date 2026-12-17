@@ -292,7 +292,7 @@ The EV is an inverter-coupled DER (V2G/V2L via DC-link inverter) and IEEE 1547-2
 | `charger_capacity_va` | `max(max_charging_power_w, v2g_max_discharge_w, v2l_max_discharge_w)` | Apparent-power rating for VA clamp |
 
 **Precedence** (same as battery):
-1. `q_setpoint_kvar` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_kvar`) — absolute override, passed through as-commanded
+1. `q_setpoint_kvar` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_var`): absolute override, passed through as-commanded
 2. `power_factor` baseline: `Q = P · tan(acos(pf))` — sign follows var flow (charging P>0 → Q>0 absorbing; V2G/V2L discharge P<0 → Q<0 supplying)
 
 Both uses key on the **inverter leg** — the charge/discharge conversion power — never the heater-inclusive port total: a PTC pack heater is resistive and DC-fed, not inverter-coupled, so it produces no vars and consumes no inverter kVA headroom (the same inverter-leg keying the stationary Battery uses).

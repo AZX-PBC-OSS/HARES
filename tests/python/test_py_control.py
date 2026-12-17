@@ -865,6 +865,71 @@ class TestTypedEnumArgValidation:
             ControlSignal.duty_cycle(0.5, component=cast(DutyCycleComponent, InverterPriority.Watt))
 
 
+class TestModeAndDrLevelCodes:
+    """``Mode`` and ``DRLevel`` expose the canonical integer codes, so
+    ``Defrost`` is 3 and ``Standby`` is 4 (the ordering trap the binding
+    inverted), ``int()`` agrees, and every code round-trips through
+    ``from_code``."""
+
+    @pytest.mark.parametrize(
+        ("mode", "code"),
+        [
+            (Mode.Off, 0),
+            (Mode.Heating, 1),
+            (Mode.Cooling, 2),
+            (Mode.Defrost, 3),
+            (Mode.Standby, 4),
+            (Mode.Charging, 5),
+            (Mode.Discharging, 6),
+            (Mode.HeatingHP, 7),
+            (Mode.HeatingER, 8),
+            (Mode.HeatingHPAndER, 9),
+            (Mode.HeatPumpWH, 10),
+            (Mode.BackupElement, 11),
+            (Mode.On, 12),
+        ],
+        ids=lambda value: str(value),
+    )
+    def test_mode_code_round_trips(self, mode: Mode, code: int):
+        assert mode.code == code
+        assert int(mode) == code
+        assert hash(mode) == code
+        assert Mode.from_code(code) == mode
+        assert OperatingMode.from_code(code) == mode
+
+    def test_defrost_precedes_standby(self):
+        assert Mode.Defrost.code == 3
+        assert Mode.Standby.code == 4
+        assert int(Mode.Defrost) == 3
+        assert int(Mode.Standby) == 4
+
+    @pytest.mark.parametrize("code", [-1, 13, 255, 2**100])
+    def test_mode_from_code_rejects_out_of_vocabulary(self, code: int):
+        with pytest.raises(ValueError, match="invalid Mode code"):
+            Mode.from_code(code)
+
+    @pytest.mark.parametrize(
+        ("level", "code"),
+        [
+            (DRLevel.Normal, 0),
+            (DRLevel.Moderate, 1),
+            (DRLevel.High, 2),
+            (DRLevel.Critical, 3),
+            (DRLevel.GridEmergency, 4),
+        ],
+        ids=lambda value: str(value),
+    )
+    def test_dr_level_code_round_trips(self, level: DRLevel, code: int):
+        assert level.code == code
+        assert int(level) == code
+        assert DRLevel.from_code(code) == level
+
+    @pytest.mark.parametrize("code", [-1, 5, 255, 2**100])
+    def test_dr_level_from_code_rejects_out_of_vocabulary(self, code: int):
+        with pytest.raises(ValueError, match="invalid DRLevel code"):
+            DRLevel.from_code(code)
+
+
 class TestNewSignalConstructors:
     """Test Signal constructors for the 10 newly-added variants."""
 

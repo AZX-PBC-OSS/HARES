@@ -12,6 +12,7 @@ static TEST_ALLOCATOR: hares_types::alloc_count::CountingAllocator =
 
 use pyo3::prelude::*;
 
+mod buffer;
 mod conversions;
 mod py_action_plan;
 mod py_actor;

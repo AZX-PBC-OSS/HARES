@@ -350,6 +350,223 @@ def test_sorted_action_layout_preserves_equipment_sort_order():
     assert type_by_equip["B"] == "PowerSetpoint"
 
 
+def test_infer_signal_type_covers_the_expanded_vocabulary():
+    from hares.rl.gym_env import _infer_signal_type
+
+    assert _infer_signal_type(["var"]) == "ReactiveSetpoint"
+    assert _infer_signal_type(["mode"]) == "ModeOverride"
+    assert _infer_signal_type(["level"]) == "DemandResponse"
+    with pytest.raises(ValueError, match='requires a "level" field'):
+        _infer_signal_type(["duration_s"])
+    assert (
+        _infer_signal_type(["duration_s_present", "duration_s", "level"])
+        == "DemandResponse"
+    )
+    # A real power field still names the power setpoint, whose SOC window
+    # rides the same columns; the legacy inference is unchanged.
+    assert _infer_signal_type(["active_power_w", "min_soc", "max_soc"]) == "PowerSetpoint"
+    assert _infer_signal_type(["reactive_power_var"]) == "PowerSetpoint"
+    assert _infer_signal_type(["min_soc", "max_soc"]) == "SOCTarget"
+
+
+def test_build_control_signal_covers_the_expanded_vocabulary():
+    from hares import DRLevel, Mode
+    from hares._hares import ActionPlan
+    from hares.rl.gym_env import build_control_signal
+
+    power = build_control_signal(
+        "PowerSetpoint", {"active_power_w": 1000.0, "min_soc": 0.2, "max_soc": 0.9}
+    ).to_dict()
+    assert power["type"] == "PowerSetpoint"
+    assert power["min_soc"] == 0.2
+    assert power["max_soc"] == 0.9
+
+    reactive = build_control_signal("ReactiveSetpoint", {"var": -250.0}).to_dict()
+    assert reactive["type"] == "ReactiveSetpoint"
+    assert reactive["var"] == -250.0
+    reactive_alias = build_control_signal(
+        "ReactiveSetpoint", {"reactive_power_var": -250.0}
+    ).to_dict()
+    assert reactive_alias == reactive
+
+    mode = build_control_signal("ModeOverride", {"mode": float(Mode.Defrost.code)}).to_dict()
+    assert mode == {"type": "ModeOverride", "mode": "Defrost"}
+
+    release = build_control_signal(
+        "ModeOverride", {"mode": ActionPlan.MODE_RELEASE}
+    ).to_dict()
+    assert release == {"type": "ModeOverrideRelease"}
+
+    dr = build_control_signal(
+        "DemandResponse",
+        {"level": float(DRLevel.High.code), "duration_s": 600.0, "duration_s_present": 1.0},
+    ).to_dict()
+    assert dr == {"type": "DemandResponse", "level": "High", "duration_s": 600.0}
+
+    dr_absent = build_control_signal(
+        "DemandResponse",
+        {"level": float(DRLevel.High.code), "duration_s": 600.0, "duration_s_present": 0.0},
+    ).to_dict()
+    assert dr_absent == {"type": "DemandResponse", "level": "High"}
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"level": 2.5},
+        {"level": 2.0, "duration_s": 600.0, "duration_s_present": 0.5},
+        {"level": 2.0, "duration_s": 600.0, "duration_s_present": 2.0},
+    ],
+    ids=["fractional-level", "fractional-presence", "out-of-range-presence"],
+)
+def test_build_control_signal_rejects_invalid_discrete_values(values):
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError):
+        build_control_signal("DemandResponse", values)
+
+
+@pytest.mark.parametrize(
+    ("values", "reason"),
+    [
+        ({"duration_s": 600.0}, 'requires a "level" field'),
+        (
+            {"level": 1.0, "duration_s_present": 1.0},
+            "without a duration_s field",
+        ),
+    ],
+    ids=["missing-level", "presence-without-duration"],
+)
+def test_build_control_signal_requires_a_complete_demand_response(values, reason):
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError, match=reason):
+        build_control_signal("DemandResponse", values)
+
+
+def test_build_control_signal_requires_a_mode():
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError, match='requires a "mode" field'):
+        build_control_signal("ModeOverride", {})
+
+
+def test_reactive_setpoint_rejects_an_unknown_field():
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError, match="unsupported ReactiveSetpoint field"):
+        build_control_signal("ReactiveSetpoint", {"var": 100.0, "unknown": 1.0})
+    with pytest.raises(ValueError, match="unsupported ReactiveSetpoint field"):
+        DwellingGymEnv(
+            config=_DWELLING_CONFIG,
+            observation_fields=_OBS_FIELDS,
+            action_space_config={"Gas Furnace": ["var", "unknown"]},
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+
+
+def test_single_env_rejects_an_incomplete_demand_response_layout():
+    for fields, reason in (
+        (["duration_s"], "level"),
+        (["level", "duration_s_present"], "without a duration_s field"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            DwellingGymEnv(
+                config=_DWELLING_CONFIG,
+                observation_fields=_OBS_FIELDS,
+                action_space_config={"Gas Furnace": fields},
+                reward_fn=None,
+                episode_length=timedelta(minutes=5),
+            )
+
+
+def test_single_env_rejects_discrete_actions_instead_of_clipping_them():
+    env = DwellingGymEnv(
+        config=_DWELLING_CONFIG,
+        observation_fields=_OBS_FIELDS,
+        action_space_config={"Gas Furnace": ["mode"]},
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    env.reset(seed=0)
+
+    for raw in (2.5, 13.0, -2.0):
+        with pytest.raises(ValueError, match="mode"):
+            env.step(np.array([raw], dtype=np.float64))
+        assert env.dwelling.telemetry().timestep_index == 0
+
+
+def test_python_vector_path_rejects_discrete_actions_before_clipping(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import hares.rl.vec_env as vec_env_module
+
+    monkeypatch.setattr(vec_env_module, "rust_batch_step", None)
+    dwelling = _make_dwelling()
+    env = VecDwellingGymEnv(
+        dwellings=[dwelling],
+        observation_fields=_OBS_FIELDS,
+        action_space_config={"Gas Furnace": ["mode"]},
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    env.reset(seed=0)
+
+    for raw in (13.0, -2.0, 2.5):
+        with pytest.raises(ValueError, match="mode"):
+            env.step(np.array([[raw]], dtype=np.float64))
+        assert dwelling.telemetry().timestep_index == 0
+
+
+@pytest.mark.parametrize("vector", [False, True], ids=["single", "python-vector"])
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [("level", 5.0), ("duration_s_present", 2.0)],
+)
+def test_python_action_paths_reject_demand_response_codes_before_clipping(
+    vector: bool,
+    field: str,
+    bad_value: float,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Out-of-range DR codes must not clip into a different valid code."""
+    fields = ["level"] if field == "level" else ["level", "duration_s", "duration_s_present"]
+    values = {"level": 1.0, "duration_s": 600.0, "duration_s_present": 1.0}
+    values[field] = bad_value
+    action = np.array([values[name] for name in sorted(fields)], dtype=np.float64)
+    action_space_config = {"Gas Furnace": fields}
+
+    if vector:
+        import hares.rl.vec_env as vec_env_module
+
+        monkeypatch.setattr(vec_env_module, "rust_batch_step", None)
+        dwelling = _make_dwelling()
+        env = VecDwellingGymEnv(
+            dwellings=[dwelling],
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_space_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+        env.reset(seed=0)
+        with pytest.raises(ValueError, match=field):
+            env.step(action.reshape(1, -1))
+        assert dwelling.telemetry().timestep_index == 0
+    else:
+        env = DwellingGymEnv(
+            config=_DWELLING_CONFIG,
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_space_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+        env.reset(seed=0)
+        with pytest.raises(ValueError, match=field):
+            env.step(action)
+        assert env.dwelling.telemetry().timestep_index == 0
+
+
 def test_vec_gym_step_batch_shape():
     dwellings = [_make_dwelling(seed=i) for i in range(4)]
     env = VecDwellingGymEnv(
@@ -920,6 +1137,25 @@ def test_observation_field_bounds_case_insensitive():
         assert low == expected[0] and high == expected[1], (
             f"{field!r}: expected {expected}, got ({low}, {high})"
         )
+
+
+def test_expanded_observation_field_bounds():
+    """The expanded SI channels use their physical ranges, not the fallback."""
+    cases = {
+        "gas_power_w": (0.0, 1.0e6),
+        "conditioned_living_air_temp_c": (-80.0, 50.0),
+        "mass_node_temp[1000]": (-80.0, 50.0),
+        "aux_strip_frac": (0.0, 1.0),
+        "ev_connected": (0.0, 1.0),
+        "ev_connected[EV]": (0.0, 1.0),
+        "ev_connected_soc": (0.0, 1.0),
+        "ev_connected_soc[EV]": (0.0, 1.0),
+        "end_use_electric_w[battery]": (-100_000.0, 100_000.0),
+        "end_use_fuel_w[water_heating]": (0.0, 1.0e6),
+        "heat_flow[wall]": (-1.0e6, 1.0e6),
+    }
+    for field, expected in cases.items():
+        assert observation_field_bounds(field) == expected, field
 
 
 def test_observation_field_bounds_grid_frequency():
@@ -3805,3 +4041,89 @@ def test_vec_env_failed_row_error_msg_and_exception_match_across_all_paths(
     legacy = run_two_steps("legacy")
     fallback = run_two_steps("fallback")
     assert planned == legacy == fallback
+
+
+def test_single_env_rejects_invalid_row_atomically_without_mutating_earlier_equipment():
+    """When a later equipment signal in an action row fails validation,
+    DwellingGymEnv._apply_action leaves earlier equipment in the same row
+    untouched (no stale queued control on the dwelling)."""
+    action_config = {
+        "Electric Resistance Water Heater": ["setpoint_c"],
+        "Gas Furnace": ["cool_c"],
+    }
+    env = DwellingGymEnv(
+        config=_DWELLING_CONFIG,
+        observation_fields=_OBS_FIELDS,
+        action_space_config=action_config,
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    control_env = DwellingGymEnv(
+        config=_DWELLING_CONFIG,
+        observation_fields=_OBS_FIELDS,
+        action_space_config=action_config,
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    witness_env = DwellingGymEnv(
+        config=_DWELLING_CONFIG,
+        observation_fields=_OBS_FIELDS,
+        action_space_config=action_config,
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    env.reset(seed=0)
+    control_env.reset(seed=0)
+    witness_env.reset(seed=0)
+
+    # Confirm alphabetical dispatch order: water heater precedes Gas Furnace.
+    assert env._action_layout == [
+        ("Electric Resistance Water Heater", "setpoint_c"),
+        ("Gas Furnace", "cool_c"),
+    ]
+
+    # Positive witness: raising the water heater setpoint to 75 C turns on the
+    # resistance element on step 1, observably changing its electric power
+    # relative to the uncontrolled twin.
+    witness_env.step(np.array([75.0, 24.0], dtype=np.float64))
+    witness_wh_power = next(
+        eq.core_output.electric_w
+        for eq in witness_env.dwelling.equipment()
+        if eq.name == "Electric Resistance Water Heater"
+    )
+
+    # Bad row: valid water-heater setpoint followed by an out-of-range cooling
+    # setpoint (70 C passes (-50, 80) action bounds but fails ThermalSetpoint
+    # validation inside check_control).
+    bad_action = np.array([75.0, 70.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="cooling_setpoint_c"):
+        env.step(bad_action)
+
+    assert env.dwelling.telemetry().timestep_index == 0
+    assert env.dwelling.health().clamped_actions == 0
+
+    # Stepping the underlying dwelling directly without another env.step
+    # exposes any leaked queued control on the water heater.
+    after_rejection = env.dwelling.step()
+    uncontrolled = control_env.dwelling.step()
+    rejected_wh_power = next(
+        eq.core_output.electric_w
+        for eq in env.dwelling.equipment()
+        if eq.name == "Electric Resistance Water Heater"
+    )
+    uncontrolled_wh_power = next(
+        eq.core_output.electric_w
+        for eq in control_env.dwelling.equipment()
+        if eq.name == "Electric Resistance Water Heater"
+    )
+    assert witness_wh_power is not None and uncontrolled_wh_power is not None
+    assert witness_wh_power > uncontrolled_wh_power, (
+        "the witness setpoint must observably energize the water heater"
+    )
+    assert rejected_wh_power == uncontrolled_wh_power, (
+        "rejected row must not leave a stale setpoint queued on the water heater"
+    )
+    assert (
+        struct.pack("<d", after_rejection["net_electric_power_w"])
+        == struct.pack("<d", uncontrolled["net_electric_power_w"])
+    )
