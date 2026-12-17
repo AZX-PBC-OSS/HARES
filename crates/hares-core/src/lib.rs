@@ -76,7 +76,8 @@ pub use replay::{RecordedBuild, Replay};
 pub use resolved::{
     RValueSource, ResolvedBoundary, ResolvedClock, ResolvedEnvelope, ResolvedEquipment,
     ResolvedInfiltration, ResolvedLayer, ResolvedModel, ResolvedNaturalVentilation,
-    ResolvedOpening, ResolvedOverhang, ResolvedWindow, SideRatioSource, WindowHeightSource,
+    ResolvedOpening, ResolvedOverhang, ResolvedWindow, ResolvedZone, SideRatioSource,
+    WindowHeightSource,
 };
 pub use result::{
     BuildInfo, EquipmentProvenance, Provenance, ReportOutput, ReportResult, RunMetrics, RunResult,

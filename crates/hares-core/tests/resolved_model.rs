@@ -11,6 +11,7 @@ use hares_core::{
     Dwelling, DwellingBlueprint, DwellingConfig, DwellingSettings, RValueSource, SideRatioSource,
     WindowHeightSource,
 };
+use hares_input::hpxml::ZoneType;
 use hares_input::{
     DefaultsSource, InputSource, RowSelection, SetpointSource, SimulationConfig,
     SiteLocationOverride, WeatherInput,
@@ -3228,5 +3229,223 @@ fn resolved_model_reports_each_windows_geometric_overhang() {
             .iter()
             .all(|window| window.overhang.is_none()),
         "a window with no <Overhangs> reports no overhang"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Zone metadata read-back
+// ---------------------------------------------------------------------------
+
+/// The zone signature the zone-metadata tests assert: the zone id, canonical
+/// name, type and conditioned flag, in the read-back's own order.
+fn zone_signature(model: &hares_core::ResolvedModel) -> Vec<(u16, String, ZoneType, bool)> {
+    model
+        .zones
+        .iter()
+        .map(|zone| {
+            (
+                zone.id.0,
+                zone.name.clone(),
+                zone.zone_type.clone(),
+                zone.is_conditioned,
+            )
+        })
+        .collect()
+}
+
+/// A single-zone dwelling reports one conditioned zone: the canonical
+/// "Indoor" name, the conditioned type and flag, and the assembled volume and
+/// declared floor area.
+#[test]
+fn single_zone_dwelling_reports_one_conditioned_zone() {
+    let dwelling = Dwelling::from_config(config(&fixture("base-bldgtype-multifamily.xml")))
+        .expect("the single-zone dwelling builds");
+    let model = dwelling.resolved_model();
+    assert_eq!(
+        zone_signature(model),
+        vec![(1, "Indoor".to_string(), ZoneType::Conditioned, true)]
+    );
+    let zone = &model.zones[0];
+    assert!(
+        zone.volume_m3 > 0.0,
+        "the conditioned zone carries a positive volume"
+    );
+    assert!(
+        zone.floor_area_m2.is_some_and(|area| area > 0.0),
+        "the conditioned zone declares a positive floor area"
+    );
+}
+
+/// A multi-zone dwelling reports its zones sorted by ascending id, named
+/// canonically, typed and conditioned-flagged, identically from
+/// `resolved_model()`, `DwellingBlueprint::validate()` and the telemetry
+/// snapshot's aligned vectors. The unconditioned attic and garage are flagged
+/// unconditioned; the conditioned basement merged into the conditioned zone
+/// and reports no zone of its own.
+#[test]
+fn multi_zone_metadata_matches_across_resolved_model_validate_and_telemetry() {
+    let cfg = config(&fixture("base-foundation-basement-garage.xml"));
+    let blueprint = DwellingBlueprint::from_config(cfg.clone()).expect("the blueprint builds");
+    let validated = blueprint.validate().expect("the blueprint validates");
+    let dwelling = Dwelling::from_config(cfg).expect("the dwelling builds");
+    let model = dwelling.resolved_model();
+
+    let expected = vec![
+        (1u16, "Indoor".to_string(), ZoneType::Conditioned, true),
+        (2, "Zone2".to_string(), ZoneType::Attic, false),
+        (3, "Zone3".to_string(), ZoneType::Garage, false),
+    ];
+    assert_eq!(zone_signature(model), expected);
+    assert_eq!(
+        zone_signature(&validated),
+        expected,
+        "validate() reports the same zones as the built dwelling"
+    );
+    assert_eq!(
+        validated.zones, model.zones,
+        "validate() and resolved_model() report identical zone metadata"
+    );
+
+    let telemetry = dwelling.telemetry().expect("the telemetry snapshot builds");
+    assert_eq!(
+        telemetry.zone_ids,
+        model.zones.iter().map(|zone| zone.id).collect::<Vec<_>>(),
+        "telemetry zone ids align with resolved_model().zones"
+    );
+    assert_eq!(
+        telemetry.zone_names,
+        model
+            .zones
+            .iter()
+            .map(|zone| zone.name.clone())
+            .collect::<Vec<_>>(),
+        "telemetry zone names align with resolved_model().zones"
+    );
+    assert_eq!(
+        telemetry.zone_types,
+        model
+            .zones
+            .iter()
+            .map(|zone| zone.zone_type.clone())
+            .collect::<Vec<_>>(),
+        "telemetry zone types align with resolved_model().zones"
+    );
+    assert_eq!(
+        telemetry.zone_is_conditioned,
+        model
+            .zones
+            .iter()
+            .map(|zone| zone.is_conditioned)
+            .collect::<Vec<_>>(),
+        "telemetry conditioned flags align with resolved_model().zones"
+    );
+    assert_eq!(telemetry.zone_temperatures_c.len(), model.zones.len());
+    assert_eq!(telemetry.setpoint_heat_c.len(), model.zones.len());
+    assert_eq!(telemetry.setpoint_cool_c.len(), model.zones.len());
+
+    let building = dwelling.blueprint().inputs().hpxml.building();
+    for (idx, zone) in model.zones.iter().enumerate() {
+        let live = dwelling
+            .latest_env()
+            .zones
+            .iter()
+            .find(|live| live.id == zone.id)
+            .expect("every resolved zone has live state");
+        assert_eq!(
+            zone.volume_m3.to_bits(),
+            live.volume_m3.to_bits(),
+            "zone {} reports its own assembled volume",
+            zone.id.0
+        );
+        assert_eq!(
+            zone.floor_area_m2, building.zones[idx].floor_area_m2,
+            "zone {} reports its own declared floor area",
+            zone.id.0
+        );
+        assert_eq!(
+            telemetry.zone_temperatures_c[idx].to_bits(),
+            live.temperature_c.to_bits(),
+            "telemetry temperature {} aligns with the same zone id",
+            zone.id.0
+        );
+    }
+}
+
+/// A conditioned garage merges into the conditioned zone: the fixture's
+/// garage surfaces name conditioned space, so no Garage zone appears and the
+/// merged space is conditioned.
+#[test]
+fn a_conditioned_garage_reports_no_garage_zone() {
+    let xml = std::fs::read_to_string(fixture("base-foundation-basement-garage.xml"))
+        .expect("the fixture reads");
+    let xml = xml
+        .replace(
+            "<InteriorAdjacentTo>garage</InteriorAdjacentTo>",
+            "<InteriorAdjacentTo>garage - conditioned</InteriorAdjacentTo>",
+        )
+        .replace(
+            "<ExteriorAdjacentTo>garage</ExteriorAdjacentTo>",
+            "<ExteriorAdjacentTo>garage - conditioned</ExteriorAdjacentTo>",
+        );
+    let (_dir, path) = write_hpxml(&xml);
+    let dwelling = Dwelling::from_config(config(&path)).expect("the dwelling builds");
+    let zones = &dwelling.resolved_model().zones;
+    assert!(
+        zones.iter().all(|zone| zone.zone_type != ZoneType::Garage),
+        "a conditioned garage merges into the conditioned zone, got {zones:?}"
+    );
+    assert!(zones.iter().any(|zone| zone.is_conditioned));
+}
+
+/// A conditioned attic merges into the conditioned zone: the attic
+/// declaration and its surfaces name conditioned space, so the dwelling
+/// reports one conditioned zone and no Attic.
+#[test]
+fn a_conditioned_attic_reports_no_attic_zone() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("the fixture reads");
+    let xml = base
+        .replace(
+            "<Attic>\n                <Vented>false</Vented>\n              </Attic>",
+            "<Attic><Conditioned>true</Conditioned></Attic>",
+        )
+        .replace("attic - unvented", "conditioned space");
+    let (_dir, path) = write_hpxml(&xml);
+    let dwelling = Dwelling::from_config(config(&path)).expect("the dwelling builds");
+    let zones = &dwelling.resolved_model().zones;
+    assert_eq!(
+        zones.len(),
+        1,
+        "a conditioned attic merges into the conditioned zone, got {zones:?}"
+    );
+    assert!(zones[0].zone_type == ZoneType::Conditioned && zones[0].is_conditioned);
+}
+
+/// An unconditioned foundation reports its own Foundation zone, flagged
+/// unconditioned, alongside the dwelling's unconditioned attic.
+#[test]
+fn an_unconditioned_foundation_reports_an_unconditioned_zone() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("the fixture reads");
+    let xml = base
+        .replace(
+            "<Basement>\n                <Conditioned>true</Conditioned>\n              </Basement>",
+            "<Crawlspace><Vented>true</Vented></Crawlspace>",
+        )
+        .replace("basement - conditioned", "crawlspace - vented");
+    let (_dir, path) = write_hpxml(&xml);
+    let dwelling = Dwelling::from_config(config(&path)).expect("the dwelling builds");
+    let zones = &dwelling.resolved_model().zones;
+    let foundation = zones
+        .iter()
+        .find(|zone| zone.zone_type == ZoneType::Foundation)
+        .expect("an unconditioned crawlspace reports a Foundation zone");
+    assert!(
+        !foundation.is_conditioned,
+        "an unconditioned foundation is flagged unconditioned"
+    );
+    assert!(
+        zones
+            .iter()
+            .any(|zone| zone.zone_type == ZoneType::Attic && !zone.is_conditioned),
+        "the unconditioned attic is flagged unconditioned, got {zones:?}"
     );
 }

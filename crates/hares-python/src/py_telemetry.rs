@@ -34,6 +34,23 @@ impl PyTelemetry {
     pub fn zone<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
         out.set_item("names", &self.inner.zone_names)?;
+        out.set_item(
+            "ids",
+            self.inner
+                .zone_ids
+                .iter()
+                .map(|zone| zone.0)
+                .collect::<Vec<u16>>(),
+        )?;
+        out.set_item(
+            "zone_types",
+            self.inner
+                .zone_types
+                .iter()
+                .map(hares_input::hpxml::ZoneType::label)
+                .collect::<Vec<&str>>(),
+        )?;
+        out.set_item("is_conditioned", &self.inner.zone_is_conditioned)?;
         out.set_item("temperature_c", &self.inner.zone_temperatures_c)?;
         out.set_item("setpoint_heat_c", &self.inner.setpoint_heat_c)?;
         out.set_item("setpoint_cool_c", &self.inner.setpoint_cool_c)?;

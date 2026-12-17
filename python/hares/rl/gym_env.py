@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
     # The extension's step() returns a plain dict at runtime; its declared
     # shape lives in hares._hares_types.
-    from hares._hares_types import StepResult
+    from hares._hares_types import StepResult, TelemetryZoneDict
 
     # The env's observations and actions are float64 ndarrays.
     _GYM_BASE = gym.Env[np.ndarray, np.ndarray]
@@ -89,7 +89,7 @@ class GymDwellingConfig:
 
 class RewardContext(TypedDict):
     step: StepResult
-    telemetry_zone: dict[str, Any]
+    telemetry_zone: TelemetryZoneDict
     telemetry_equipment: dict[str, Any]
     total_power_w: float
 

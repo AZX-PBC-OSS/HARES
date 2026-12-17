@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, FixedOffset};
+use hares_input::hpxml::ZoneType;
 use hares_types::{BusId, EquipmentId, HaresError, ZoneId};
 
 use crate::observation::{ObservationPlan, ObservationSurface, telemetry_observe_into};
@@ -33,6 +34,14 @@ pub struct DwellingTelemetry {
     pub timestep_index: u64,
     pub current_time: DateTime<FixedOffset>,
     pub zone_names: Vec<String>,
+    /// Zone ids aligned index-for-index with `zone_names` and
+    /// `zone_temperatures_c`, ascending by zone id.
+    pub zone_ids: Vec<ZoneId>,
+    /// Per-zone types aligned with `zone_ids`.
+    pub zone_types: Vec<ZoneType>,
+    /// Per-zone conditioned classification aligned with `zone_ids`: true for
+    /// space classified as conditioned.
+    pub zone_is_conditioned: Vec<bool>,
     pub zone_temperatures_c: Vec<f64>,
     pub equipment_names: Vec<String>,
     pub equipment_modes: Vec<f64>,
@@ -250,6 +259,9 @@ mod tests {
                 .single()
                 .unwrap(),
             zone_names: vec!["Indoor".to_string()],
+            zone_ids: vec![hares_types::ZoneId(1)],
+            zone_types: vec![hares_input::hpxml::ZoneType::Conditioned],
+            zone_is_conditioned: vec![true],
             zone_temperatures_c: vec![21.0],
             equipment_names: vec!["Battery".to_string()],
             equipment_modes: vec![1.0],

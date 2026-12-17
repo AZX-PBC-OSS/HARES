@@ -94,6 +94,33 @@ pub enum ZoneType {
     Other(String),
 }
 
+impl ZoneType {
+    /// The zone type's canonical string label: the variant's own name for
+    /// the modeled thermal zones and boundary conditions, and the raw HPXML
+    /// location string a custom zone carries, unchanged.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Conditioned => "Conditioned",
+            Self::Attic => "Attic",
+            Self::Garage => "Garage",
+            Self::Foundation => "Foundation",
+            Self::Outdoor => "Outdoor",
+            Self::Ground => "Ground",
+            Self::Adjacent => "Adjacent",
+            Self::Other(raw) => raw.as_str(),
+        }
+    }
+
+    /// Whether the zone is classified as conditioned space. A conditioned
+    /// attic, garage or foundation merges into the conditioned zone at
+    /// parse, so only [`Self::Conditioned`] answers true.
+    #[must_use]
+    pub const fn is_conditioned(&self) -> bool {
+        matches!(self, Self::Conditioned)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BoundaryType {
     Wall,
@@ -6327,6 +6354,45 @@ mod tests {
     };
     use crate::hpxml::elements::TEXT;
     use crate::hpxml::xml_helpers::assert_reads_xs_boolean;
+
+    /// Every `ZoneType` variant owns its canonical label, and a custom
+    /// zone keeps the raw HPXML location string unchanged.
+    #[test]
+    fn zone_type_labels_are_canonical_and_preserve_custom_text() {
+        assert_eq!(ZoneType::Conditioned.label(), "Conditioned");
+        assert_eq!(ZoneType::Attic.label(), "Attic");
+        assert_eq!(ZoneType::Garage.label(), "Garage");
+        assert_eq!(ZoneType::Foundation.label(), "Foundation");
+        assert_eq!(ZoneType::Outdoor.label(), "Outdoor");
+        assert_eq!(ZoneType::Ground.label(), "Ground");
+        assert_eq!(ZoneType::Adjacent.label(), "Adjacent");
+        assert_eq!(
+            ZoneType::Other("crawlspace - vented".to_string()).label(),
+            "crawlspace - vented"
+        );
+    }
+
+    /// Only the conditioned variant classifies as conditioned: a conditioned
+    /// attic, garage or foundation merges into it at parse, and an unconditioned
+    /// cavity zone stays unconditioned.
+    #[test]
+    fn only_the_conditioned_zone_type_is_conditioned() {
+        assert!(ZoneType::Conditioned.is_conditioned());
+        for unconditioned in [
+            ZoneType::Attic,
+            ZoneType::Garage,
+            ZoneType::Foundation,
+            ZoneType::Outdoor,
+            ZoneType::Ground,
+            ZoneType::Adjacent,
+            ZoneType::Other("basement - unconditioned".to_string()),
+        ] {
+            assert!(
+                !unconditioned.is_conditioned(),
+                "{unconditioned:?} must not classify as conditioned"
+            );
+        }
+    }
 
     /// Attribute values and text normalize per XML 1.0, as the parser's
     /// quick-xml 0.42 dependency implements: a literal tab or line break in an

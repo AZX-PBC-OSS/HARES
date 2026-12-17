@@ -2230,7 +2230,7 @@ pub struct Dwelling {
     /// for every equipment instance, then resets this flag to `false`.
     restored_from_checkpoint: bool,
     /// Per-zone conditioning status, aligned with `latest_env.zones` order.
-    /// `true` = conditioned (HVAC-served), `false` = unconditioned (attic, garage, etc.).
+    /// `true` = conditioned space, `false` = unconditioned (attic, garage, etc.).
     zone_is_conditioned: Vec<bool>,
     /// Islanded-operation imbalance accounting, recomputed every step after
     /// the electrical solver resolves net grid power. While islanded there is
@@ -2779,6 +2779,57 @@ fn forcing_horizon_steps(duration: Duration, time_res: StdDuration, warmup: bool
         return Ok(duration_steps);
     }
     Ok(duration_steps.max(steps_per_day))
+}
+
+/// The canonical display name of a zone in a `ZoneId`-sorted zone list: the
+/// lowest-id zone is `"Indoor"`, every other is `"Zone<id>"`. One naming
+/// rule shared by [`crate::ResolvedModel::zones`], [`Dwelling::telemetry`]
+/// and [`Dwelling::observation_plan`].
+pub(crate) fn canonical_zone_name(sorted_idx: usize, zone_id: ZoneId) -> String {
+    if sorted_idx == 0 {
+        "Indoor".to_string()
+    } else {
+        format!("Zone{}", zone_id.0)
+    }
+}
+
+/// The resolved zone read-back: the environment's assembled zones (ids and
+/// validated volumes) joined to the parsed zone types and resolved floor
+/// areas, sorted by ascending zone id and named by [`canonical_zone_name`].
+/// `env_zones`, `zone_types` and `building_zones` are index-aligned, all
+/// derived from the parsed building's zone order.
+fn resolved_zones(
+    env_zones: &[ZoneState],
+    zone_types: &[hares_input::hpxml::ZoneType],
+    building_zones: &[hares_input::hpxml::Zone],
+) -> Vec<crate::resolved::ResolvedZone> {
+    let mut zones: Vec<crate::resolved::ResolvedZone> = env_zones
+        .iter()
+        .enumerate()
+        .map(|(idx, env_zone)| {
+            // The parsed building's zone list is the zone-type source; an
+            // absent entry (an empty building zone list) falls back to the
+            // conditioned zone, the same fallback `zone_is_conditioned`
+            // applies.
+            let zone_type = zone_types
+                .get(idx)
+                .cloned()
+                .unwrap_or(hares_input::hpxml::ZoneType::Conditioned);
+            crate::resolved::ResolvedZone {
+                id: env_zone.id,
+                name: String::new(),
+                is_conditioned: zone_type.is_conditioned(),
+                zone_type,
+                volume_m3: env_zone.volume_m3,
+                floor_area_m2: building_zones.get(idx).and_then(|zone| zone.floor_area_m2),
+            }
+        })
+        .collect();
+    zones.sort_by_key(|zone| zone.id);
+    for (idx, zone) in zones.iter_mut().enumerate() {
+        zone.name = canonical_zone_name(idx, zone.id);
+    }
+    zones
 }
 
 pub(crate) fn build_from_blueprint(bp: &Arc<DwellingBlueprint>) -> Result<Dwelling> {
@@ -3769,6 +3820,11 @@ fn assemble_from_blueprint_with_seed(
         } = solvers.resolved_envelope;
         let step_secs = conversions::duration_to_u32_secs(config.sim_config.time_res)?;
         crate::resolved::ResolvedModel {
+            zones: resolved_zones(
+                &initial_env.zones,
+                environment.zone_types(),
+                &bp.building.zones,
+            ),
             equipment: equipment_read_back,
             boundaries: resolved_boundaries,
             windows: resolved_windows,
@@ -3969,7 +4025,7 @@ fn assemble_from_blueprint_with_seed(
             bp.building
                 .zones
                 .iter()
-                .map(|z| z.zone_type == hares_input::hpxml::ZoneType::Conditioned)
+                .map(|z| z.zone_type.is_conditioned())
                 .collect()
         },
         island_unserved_w: 0.0,
@@ -4263,13 +4319,8 @@ impl Dwelling {
             .latest_env
             .zones
             .iter()
-            .map(|z| {
-                if z.id == ZoneId(1) {
-                    "Indoor".to_string()
-                } else {
-                    format!("Zone{}", z.id.0)
-                }
-            })
+            .enumerate()
+            .map(|(idx, z)| canonical_zone_name(idx, z.id))
             .collect();
         let time_res_s = self.latest_env.time_step_secs();
         accum.run_post_hoc_checks(&zone_names, time_res_s)
@@ -4636,7 +4687,8 @@ impl Dwelling {
     /// actually uses, computed at assembly, after defaults, autosizing and
     /// overrides and before warm-up. Per equipment its resolved values
     /// (SI) and the active setpoint sources; per boundary the assembled
-    /// RC network's effective R, C and layers; the resolved windows, the
+    /// RC network's effective R, C and layers; the assembled zones' identity,
+    /// classification, volume and floor area; the resolved windows, the
     /// infiltration inputs, the resolved AFN natural-ventilation openings
     /// and their geometry provenance, the resolved site, and the assembly's
     /// construction-time warnings as caller-readable values (the same
@@ -5125,29 +5177,47 @@ impl Dwelling {
     /// snapshot (outdoor temperature, zone temperatures, equipment power,
     /// energy-balance residuals) is non-finite in every build profile.
     pub fn telemetry(&self) -> Result<DwellingTelemetry> {
-        let mut zone_ids: Vec<ZoneId> = self.latest_env.zones.iter().map(|z| z.id).collect();
-        zone_ids.sort_unstable();
+        // The zone metadata is the assembly-time read-back: the same zones,
+        // names, types and conditioned flags `resolved_model().zones`
+        // reports. Only the temperatures come from the live state, looked
+        // up by id so a resolved zone missing from the live state is a typed
+        // error rather than a silently shorter vector.
+        let zone_ids: Vec<ZoneId> = self.resolved.zones.iter().map(|zone| zone.id).collect();
         let zone_names: Vec<String> = zone_ids
             .iter()
             .enumerate()
-            .map(|(idx, zone)| {
-                if idx == 0 {
-                    "Indoor".to_string()
-                } else {
-                    format!("Zone{}", zone.0)
-                }
-            })
+            .map(|(idx, &zone)| canonical_zone_name(idx, zone))
             .collect();
-        let zone_temperatures_c: Vec<f64> = zone_ids
+        let zone_types: Vec<hares_input::hpxml::ZoneType> = self
+            .resolved
+            .zones
             .iter()
-            .filter_map(|zone| {
+            .map(|zone| zone.zone_type.clone())
+            .collect();
+        let zone_is_conditioned: Vec<bool> = self
+            .resolved
+            .zones
+            .iter()
+            .map(|zone| zone.is_conditioned)
+            .collect();
+        let zone_temperatures_c: Vec<f64> = self
+            .resolved
+            .zones
+            .iter()
+            .map(|zone| {
                 self.latest_env
                     .zones
                     .iter()
-                    .find(|z| z.id == *zone)
-                    .map(|z| z.temperature_c)
+                    .find(|live| live.id == zone.id)
+                    .map(|live| live.temperature_c)
+                    .ok_or_else(|| {
+                        HaresError::Control(format!(
+                            "telemetry: zone {} is missing from the live environment",
+                            zone.id.0
+                        ))
+                    })
             })
-            .collect();
+            .collect::<Result<Vec<f64>>>()?;
 
         // Per-zone energy balance residual from the thermal solver's
         // custom_payload.  The payload carries 5 floats per zone:
@@ -5346,6 +5416,9 @@ impl Dwelling {
             timestep_index: self.clock.current_step(),
             current_time: self.latest_env.current_time,
             zone_names,
+            zone_ids,
+            zone_types,
+            zone_is_conditioned,
             zone_temperatures_c,
             equipment_names,
             equipment_modes,
@@ -5416,19 +5489,15 @@ impl Dwelling {
     /// `HaresError::Control` naming the first field that resolves to
     /// nothing this dwelling carries.
     pub fn observation_plan(&self, fields: &[String]) -> Result<ObservationPlan> {
-        let mut zone_ids: Vec<ZoneId> = self.latest_env.zones.iter().map(|z| z.id).collect();
-        zone_ids.sort_unstable();
-        let zone_names: Vec<(String, ZoneId)> = zone_ids
+        // The plan's zone names and ids come from the assembly-time
+        // read-back, the same zones the telemetry snapshot reports, so the
+        // live and snapshot executors resolve a field to the same zone.
+        let zone_names: Vec<(String, ZoneId)> = self
+            .resolved
+            .zones
             .iter()
             .enumerate()
-            .map(|(idx, zone)| {
-                let name = if idx == 0 {
-                    "Indoor".to_string()
-                } else {
-                    format!("Zone{}", zone.0)
-                };
-                (name, *zone)
-            })
+            .map(|(idx, zone)| (canonical_zone_name(idx, zone.id), zone.id))
             .collect();
         // The plan's equipment bindings carry the descriptor's
         // never-reused id beside the position: the live executor resolves

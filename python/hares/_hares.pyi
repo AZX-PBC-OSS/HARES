@@ -111,6 +111,9 @@ from ._hares_types import (
     ResolvedOverhangDict as ResolvedOverhangDict,
 )
 from ._hares_types import (
+    ResolvedZoneDict as ResolvedZoneDict,
+)
+from ._hares_types import (
     SecondaryMotorPf as SecondaryMotorPf,
 )
 from ._hares_types import (
@@ -121,6 +124,9 @@ from ._hares_types import (
 )
 from ._hares_types import (
     SteppableStepResult as SteppableStepResult,
+)
+from ._hares_types import (
+    TelemetryZoneDict as TelemetryZoneDict,
 )
 from ._hares_types import (
     ZipOverride as ZipOverride,
@@ -1457,7 +1463,13 @@ class ObservationPlan:
     def fields(self) -> list[str]: ...
 
 class Telemetry:
-    def zone(self) -> dict[str, Any]: ...
+    def zone(self) -> TelemetryZoneDict:
+        """The per-zone vectors as a ``TelemetryZoneDict``, aligned
+        index-for-index in ascending zone-id order: ``names``, ``ids``,
+        ``zone_types`` and ``is_conditioned`` describe each zone,
+        ``temperature_c``, ``setpoint_heat_c``, ``setpoint_cool_c`` and
+        ``energy_balance_residuals`` carry its values, and ``outdoor_temp_c``
+        and ``outdoor_humidity_ratio`` are scalars."""
     # Non-authoritative diagnostics dict; use Dwelling.equipment()[...].core_output
     # for simulation-critical typed values.
     def equipment(self) -> dict[str, Any]: ...
@@ -4855,8 +4867,10 @@ class DwellingBlueprint:
         """Run the assembly alone and read the resolved model back as a
         dict, with no warm-up and no step: the site with its per-field
         sources, the clock, the boundaries' layers and each boundary's
-        ``lut`` LUT provenance (a ``ResolvedLutDict`` or ``None``), each
-        equipment's typed parameters, the active setpoint sources and the
+        ``lut`` LUT provenance (a ``ResolvedLutDict`` or ``None``), the
+        ``zones`` (one ``ResolvedZoneDict`` per thermal zone, sorted by
+        ascending zone id), each equipment's typed parameters, the active
+        setpoint sources and the
         assembly's construction-time ``warnings`` (one ``"{source}: {message}"``
         string each, as ``Dwelling.take_warnings()`` returns them).
         ``Dwelling.resolved_model()`` is the fuller read-back."""
@@ -4928,8 +4942,9 @@ class Dwelling:
         ``heating_setpoint``/``cooling_setpoint`` provenance labels),
         ``boundaries`` (the RC network's effective R, films, C and layers,
         and each boundary's ``lut`` LUT provenance as a ``ResolvedLutDict``
-        or ``None``), ``windows`` (each entry's ``overhang`` as a
-        ``ResolvedOverhangDict`` or ``None``), ``infiltration``,
+        or ``None``), ``zones`` (one ``ResolvedZoneDict`` per thermal zone,
+        sorted by ascending zone id), ``windows`` (each entry's ``overhang``
+        as a ``ResolvedOverhangDict`` or ``None``), ``infiltration``,
         ``natural_ventilation``
         (the resolved AFN configuration and per-aperture geometry/provenance
         as a ``ResolvedNaturalVentilationDict``, or ``None`` when the dwelling

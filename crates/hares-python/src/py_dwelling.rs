@@ -1693,7 +1693,8 @@ impl PyDwelling {
     /// overrides and before warm-up. A dict of SI floats and strings: per
     /// equipment its resolved parameters and the active setpoint sources
     /// (their provenance labels), the boundaries' effective R, C and
-    /// layers, the resolved windows, the infiltration inputs, the resolved AFN
+    /// layers, the assembled zones' identity, classification, volume and floor
+    /// area, the resolved windows, the infiltration inputs, the resolved AFN
     /// natural-ventilation openings and their geometry provenance, the site,
     /// the clock and the assembly's construction-time warnings (one
     /// `"{source}: {message}"` string each, as `take_warnings()` returns
@@ -2972,6 +2973,7 @@ impl PyDwelling {
             "current_time",
             naive_chrono_to_py_datetime(py, env.current_time.naive_local())?,
         )?;
+        let resolved_zones = &dwelling.resolved_model().zones;
         let zones: Vec<Py<PyDict>> = env
             .zones
             .iter()
@@ -2981,6 +2983,20 @@ impl PyDwelling {
                 zd.set_item("temperature_c", z.temperature_c)?;
                 zd.set_item("humidity_ratio", z.humidity_ratio)?;
                 zd.set_item("volume_m3", z.volume_m3)?;
+                // The zone type and conditioned flag are the assembly-time
+                // read-back's, looked up by id so the live env view and the
+                // resolved-model view cannot disagree.
+                let resolved = resolved_zones
+                    .iter()
+                    .find(|zone| zone.id == z.id)
+                    .ok_or_else(|| {
+                        PyRuntimeError::new_err(format!(
+                            "zone {} is missing from the resolved model",
+                            z.id.0
+                        ))
+                    })?;
+                zd.set_item("zone_type", resolved.zone_type.label())?;
+                zd.set_item("is_conditioned", resolved.is_conditioned)?;
                 Ok(zd.into())
             })
             .collect::<PyResult<_>>()?;
@@ -3538,6 +3554,29 @@ pub(crate) fn lut_provenance_to_py(
     Ok(dict.into_any().unbind())
 }
 
+/// The resolved zone read-back as the `"zones"` list both
+/// `Dwelling.resolved_model()` and `DwellingBlueprint.validate()` carry: one
+/// dict per zone, ascending zone id, with the canonical name and zone-type
+/// label, the conditioned flag, the assembled volume and the resolved floor
+/// area.
+pub(crate) fn resolved_zones_to_py<'py>(
+    py: Python<'py>,
+    zones: &[hares_core::resolved::ResolvedZone],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for zone in zones {
+        let entry = PyDict::new(py);
+        entry.set_item("id", zone.id.0)?;
+        entry.set_item("name", &zone.name)?;
+        entry.set_item("zone_type", zone.zone_type.label())?;
+        entry.set_item("is_conditioned", zone.is_conditioned)?;
+        entry.set_item("volume_m3", zone.volume_m3)?;
+        entry.set_item("floor_area_m2", zone.floor_area_m2)?;
+        list.append(entry)?;
+    }
+    Ok(list)
+}
+
 /// The resolved-parameter read-back as a dict of SI floats and strings,
 /// the same values the Rust `resolved_model()` returns.
 fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> PyResult<Py<PyAny>> {
@@ -3573,6 +3612,8 @@ fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> Py
         equipment.append(entry)?;
     }
     dict.set_item("equipment", equipment)?;
+
+    dict.set_item("zones", resolved_zones_to_py(py, &model.zones)?)?;
 
     let boundaries = PyList::empty(py);
     for boundary in &model.boundaries {
