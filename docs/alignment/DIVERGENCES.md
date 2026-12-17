@@ -2801,6 +2801,8 @@ the references' differing scopes.
   `tests/python/test_thermal_trace.py` (the measured records), and
   `frame_golden compare-all` (default and `-F dst`).
 
+---
+
 ## D-052: An inverted thermostat setpoint pair reconciles to the exact midpoint, not OCHRE's fixed 1 C gap
 
 - **Quantity:** how a thermostat setpoint pair whose cooling setpoint sits
@@ -2880,3 +2882,62 @@ the references' differing scopes.
   `resstock_non_inverted_setpoints_pass_through_verbatim`), and
   `crates/hares-core/src/environment.rs`
   (`inverted_hour_zero_pair_initializes_at_the_midpoint`).
+
+---
+
+## D-053: HARES honors `<HeatingCapacityRetention>`; OCHRE ignores the element
+
+- **Quantity:** the cold-weather heating capacity curve a declared HPXML
+  `<HeatingCapacityRetention>` fraction/temperature pair implies, and the
+  ideal-mode OnDemand defrost electric draw.
+- **Reference behavior:** OpenStudio-HPXML v1.8.1 `calc_heat_cap_ft_spec`
+  (`HPXMLtoOpenStudio/resources/hvac.rb:2348-2370`) builds the capacity
+  curve from the pair with a slope linear in outdoor temperature and zero
+  outdoor-quadratic and indoor-outdoor cross terms, anchored so the curve
+  holds the 47 F rated capacity exactly and hits the declared fraction at
+  the declared temperature. EnergyPlus (`DXCoils.cc:11354, 11501`) meters
+  the on-demand reverse-cycle defrost draw as
+  `0.1528 * (RatedCap / 1.01667) * FractionalDefrostTime * RTF` and scales
+  the coil power by `0.954 * (1 - FractionalDefrostTime)`
+  (`DXCoils.cc:11338`). OCHRE 0.9.2 reads neither
+  `<HeatingCapacityRetention>` nor `<HeatingCapacity17F>`: its own shipped
+  `defaults/Input Files/bldg0112631-up11.xml:1310` declares a retention
+  pair the parser never reads, and its defrost path applies the cycling
+  ratio `0.954 / 0.875` to the pre-defrost capacity rather than the
+  EnergyPlus input-power multiplier (`Equipment/HVAC.py:1150, 1172`).
+- **HARES behavior (since this change):** both retention forms narrow to
+  one anchor and re-anchor the heating capacity biquadratic to the
+  OpenStudio-HPXML line (a multi-stage ladder as a whole, so the runtime's
+  strictly ascending stage invariant survives), and the ideal-mode
+  OnDemand path uses the EnergyPlus draw and input-power multiplier while
+  the non-ideal OCHRE cycling path keeps its own equations.
+- **Justification:** class (a). OpenStudio-HPXML and EnergyPlus are the
+  authoritative upstream references for the HPXML extension and the DX
+  coil defrost; OCHRE's controls-first scope leaves the element unread and
+  keeps its older cycling equations, and HARES follows the deeper
+  reference.
+- **Measured impact:** the retention-declaring ResStock 2025.1 fixtures
+  (`2025.1/bldg0000004/home.xml`, exercised by the committed
+  `fleet_mixed_offset` golden manifest and the `resolve_hvac.rs` parser test,
+  and `2025.1/bldg0442669/home.xml`, which declares the pair without a
+  committed golden manifest) resolve a pivoted cold capacity HARES would
+  otherwise miss. The ASHP-bearing
+  goldens re-captured (`full_year_900s_dst`, `weather_wrap_900s`,
+  `leap_year_february_900s`, `fleet_mixed_offset`); the other eight
+  manifests stay bitwise identical. The 24 h OCHRE parity heating record
+  moved 23.7491 to 24.4770 kWh and the 48 h thermal-trace heating record
+  22.7786 to 23.3257 kWh (the OCHRE side is the vendor's own, unmoved).
+- **Pinning tests:**
+  `crates/hares-equipment/src/hvac/heat_pump/capacity_retention.rs` (the
+  pivot, ladder, and domain tests),
+  `crates/hares-equipment/src/hvac/heat_pump/heater.rs`
+  (`ideal_mode_defrost_clamps_to_post_defrost_ceiling`),
+  `crates/hares-equipment/src/hvac/heat_pump/heater/tests/defrost_power_tests.rs`
+  (`ideal_mode_frost_triggers_backup_when_available_capacity_drops_below_the_request`,
+  `ideal_mode_on_demand_defrost_uses_the_energyplus_input_power_multiplier`,
+  `ideal_mode_zero_backup_residual_canonicalizes_to_heating_hp`),
+  `crates/hares-input/src/hpxml/resolve_hvac.rs` (the retention parse and
+  fail-closed tests), `crates/hares-core/tests/hvac_continuous_resolution.rs`
+  (the assembled proof), `tests/python/test_ochre_parity.py` and
+  `tests/python/test_thermal_trace.py` (the measured records), and
+  `frame_golden compare-all` (default and `-F dst`).

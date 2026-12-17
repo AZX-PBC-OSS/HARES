@@ -8,6 +8,7 @@ use super::core_config::default_one;
 use super::core_config::validate_load_fraction;
 use super::core_config::validate_plf_cd;
 use super::core_config::validate_speed_control_consistency;
+use super::heat_pump::CapacityRetention;
 use super::heat_pump::defrost::DefrostConfig;
 use super::heating_config::{DuctConfig, HvacSetpointConfig};
 
@@ -494,12 +495,21 @@ pub struct HeatPumpHeaterConfig {
     pub heating_shr: Option<f64>,
     /// Ratio of heating capacity at 17°F (-8.33°C) to rated capacity at
     /// 47°F (8.33°C), from HPXML HeatingCapacity17F / HeatingCapacity.
-    /// AHRI 210/240 H3 low-ambient rating point for ASHPs.
-    /// When present, the capacity biquadratic curve coefficients are scaled
-    /// linearly so the H3 evaluation matches this ratio. A pre-scaling
-    /// deviation >10% produces a warning.
+    /// AHRI 210/240 H3 low-ambient rating point for ASHPs. Mutually
+    /// exclusive with the `heating_capacity_retention_*` pair below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_ratio_at_17f: Option<f64>,
+    /// Fraction of the 47°F rated heating capacity retained at
+    /// `heating_capacity_retention_temp_c`, from HPXML
+    /// `<HeatingCapacityRetention><Fraction>`. Requires the temperature
+    /// field alongside it and is mutually exclusive with
+    /// `capacity_ratio_at_17f`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heating_capacity_retention_fraction: Option<f64>,
+    /// Outdoor dry-bulb (C) the `heating_capacity_retention_fraction` is
+    /// declared at, from HPXML `<HeatingCapacityRetention><Temperature>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heating_capacity_retention_temp_c: Option<f64>,
     /// Defrost configuration: control mode, strategy, timing, capacity.
     /// Flattened into the same JSON namespace as heater-only fields.
     /// All fields default to the OnDemand/ReverseCycle values matching
@@ -1025,6 +1035,26 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                 "capacity_ratio_at_17f",
                 hares_types::FieldMeta {
                     description: Some("the heating capacity's ratio at 17 F to its rated capacity"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "heating_capacity_retention_fraction",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the fraction of the 47 F rated heating capacity retained at the \
+                         declared retention temperature",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "heating_capacity_retention_temp_c",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the outdoor temperature the heating capacity retention fraction is \
+                         declared at, degrees Celsius",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -1656,6 +1686,47 @@ impl HeatPumpHeaterConfig {
         }
     }
 
+    /// The unified heating-capacity retention anchor, or `None` when the
+    /// config declares neither form.
+    ///
+    /// `capacity_ratio_at_17f` and the `heating_capacity_retention_*` pair
+    /// are two encodings of the same anchor. Exactly one form may be present:
+    /// both together is a conflict, and a lone fraction or temperature is a
+    /// partial declaration, both refused naming the fields. The declared
+    /// anchor is domain-validated through [`CapacityRetention::validate`].
+    pub fn capacity_retention(&self) -> crate::Result<Option<CapacityRetention>> {
+        let conflict = || {
+            hares_types::HaresError::Equipment(
+                "HeatPumpHeaterConfig: capacity_ratio_at_17f conflicts with \
+                 heating_capacity_retention_fraction/temp_c; declare exactly one \
+                 retention form"
+                    .to_string(),
+            )
+        };
+        let partial = || {
+            hares_types::HaresError::Equipment(
+                "HeatPumpHeaterConfig: heating_capacity_retention_fraction and \
+                 heating_capacity_retention_temp_c must be declared together"
+                    .to_string(),
+            )
+        };
+        let anchor = match (
+            self.capacity_ratio_at_17f,
+            self.heating_capacity_retention_fraction,
+            self.heating_capacity_retention_temp_c,
+        ) {
+            (None, None, None) => return Ok(None),
+            (Some(ratio), None, None) => CapacityRetention::at_17f(ratio),
+            (None, Some(fraction), Some(temp_c)) => CapacityRetention { fraction, temp_c },
+            (None, Some(_), None) | (None, None, Some(_)) => return Err(partial()),
+            (Some(_), _, _) => return Err(conflict()),
+        };
+        anchor.validate().map_err(|e| {
+            hares_types::HaresError::Equipment(format!("HeatPumpHeaterConfig: {e}"))
+        })?;
+        Ok(Some(anchor))
+    }
+
     /// Validate that capacity and efficiency fields are finite and positive when present.
     pub fn validate(&self) -> crate::Result<()> {
         use hares_types::HaresError;
@@ -1842,6 +1913,7 @@ impl HeatPumpHeaterConfig {
             "fraction_cooling_load_served",
             self.common.fraction_cooling_load_served,
         )?;
+        self.capacity_retention()?;
         self.defrost
             .validate()
             .map_err(|e| HaresError::Equipment(format!("HeatPumpHeaterConfig: {e}")))?;
@@ -2210,6 +2282,8 @@ mod tests {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         };
         let ec = typed_config(cfg.clone());
@@ -2384,6 +2458,109 @@ mod tests {
     }
 
     #[test]
+    fn heat_pump_heater_capacity_retention_unifies_both_forms() {
+        let none = HeatPumpHeaterConfig::default();
+        assert_eq!(none.capacity_retention().unwrap(), None);
+
+        let from_17f = HeatPumpHeaterConfig {
+            capacity_ratio_at_17f: Some(0.6),
+            ..Default::default()
+        };
+        let anchor = from_17f.capacity_retention().unwrap().unwrap();
+        assert_eq!(anchor.fraction, 0.6);
+        assert_eq!(anchor.temp_c, super::super::heat_pump::H3_OUTDOOR_TEMP_C);
+
+        let from_pair = HeatPumpHeaterConfig {
+            heating_capacity_retention_fraction: Some(0.425),
+            heating_capacity_retention_temp_c: Some(-15.0),
+            ..Default::default()
+        };
+        let anchor = from_pair.capacity_retention().unwrap().unwrap();
+        assert_eq!(anchor.fraction, 0.425);
+        assert_eq!(anchor.temp_c, -15.0);
+    }
+
+    #[test]
+    fn heat_pump_heater_capacity_retention_rejects_conflict_and_partial() {
+        let conflict = HeatPumpHeaterConfig {
+            capacity_ratio_at_17f: Some(0.6),
+            heating_capacity_retention_fraction: Some(0.5),
+            heating_capacity_retention_temp_c: Some(-15.0),
+            ..Default::default()
+        };
+        assert!(
+            conflict.capacity_retention().is_err(),
+            "both retention forms together must be a conflict"
+        );
+
+        let lone_fraction = HeatPumpHeaterConfig {
+            heating_capacity_retention_fraction: Some(0.5),
+            ..Default::default()
+        };
+        assert!(lone_fraction.capacity_retention().is_err());
+
+        let lone_temperature = HeatPumpHeaterConfig {
+            heating_capacity_retention_temp_c: Some(-15.0),
+            ..Default::default()
+        };
+        assert!(lone_temperature.capacity_retention().is_err());
+    }
+
+    #[test]
+    fn heat_pump_heater_capacity_retention_rejects_out_of_domain() {
+        for (fraction, temp_c) in [
+            (0.0, -15.0),
+            (1.6, -15.0),
+            (0.5, 8.0),
+            (0.5, -60.0),
+            (f64::NAN, -15.0),
+            (0.5, f64::NAN),
+        ] {
+            let cfg = HeatPumpHeaterConfig {
+                heating_capacity_retention_fraction: Some(fraction),
+                heating_capacity_retention_temp_c: Some(temp_c),
+                ..Default::default()
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "({fraction}, {temp_c}) must fail validation"
+            );
+        }
+    }
+
+    #[test]
+    fn heat_pump_heater_publishes_and_round_trips_capacity_retention() {
+        use hares_types::DescribeFields;
+
+        let cfg = HeatPumpHeaterConfig {
+            heating_capacity_retention_fraction: Some(0.425),
+            heating_capacity_retention_temp_c: Some(-15.0),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&cfg).unwrap();
+        let recovered: HeatPumpHeaterConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(recovered.heating_capacity_retention_fraction, Some(0.425));
+        assert_eq!(recovered.heating_capacity_retention_temp_c, Some(-15.0));
+
+        let names: Vec<String> = HeatPumpHeaterConfig::fields()
+            .into_iter()
+            .map(|field| field.name)
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|n| n == "heating_capacity_retention_fraction"),
+            "the schema must publish heating_capacity_retention_fraction; got {names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n == "heating_capacity_retention_temp_c"),
+            "the schema must publish heating_capacity_retention_temp_c; got {names:?}"
+        );
+    }
+
+    #[test]
     fn heat_pump_heater_config_serde_json_round_trip() {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
@@ -2440,6 +2617,8 @@ mod tests {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         };
         let value = serde_json::to_value(&cfg).unwrap();

@@ -134,7 +134,7 @@ const ASHP_TWO_SPEED_HEATING_EIR: [[f64; 6]; 2] = [
 ///   - Variable_2 cap_ratio ≈ 1.000 ✓
 ///   - Variable_3 cap_ratio ≈ 0.996 ✓
 ///   - Variable_4 cap_ratio ≈ 1.000 ✓
-const ASHP_VARIABLE_HEATING_CAPACITY: [[f64; 6]; 4] = [
+pub(super) const ASHP_VARIABLE_HEATING_CAPACITY: [[f64; 6]; 4] = [
     [
         0.893321032,
         -0.009733743,
@@ -217,7 +217,7 @@ const ASHP_VARIABLE_HEATING_EIR: [[f64; 6]; 4] = [
 /// Verification at AHRI 210/240-2023 conditions:
 ///   - H1: cap_ratio = 0.9993 ≈ 1.0 ✓
 ///   - H3: cap_ratio = 0.5683 ✓
-const MSHP_VARIABLE_HEATING_CAPACITY: [f64; 6] =
+pub(super) const MSHP_VARIABLE_HEATING_CAPACITY: [f64; 6] =
     [1.002928121, -0.010386676, 0.0, 0.025961538, 0.0, 0.0];
 
 /// MSHP variable-speed heating EIR curve (OCHRE `MSHP Heater.csv` column `Variable_1`, row `a_eir_t`–`f_eir_t`).

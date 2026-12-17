@@ -1422,6 +1422,14 @@ pub static FRAC_SENSIBLE: HpxmlElement = HpxmlElement {
     description: "the <FracSensible> element the parser reads under its parent",
 };
 
+/// the `<Fraction>` element of a `<HeatingCapacityRetention>` wrapper
+pub static FRACTION: HpxmlElement = HpxmlElement {
+    name: "Fraction",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/HeatingCapacityRetention/Fraction | BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/HeatingCapacityRetention/Fraction",
+    unit: None,
+    description: "the fraction of rated heating capacity retained at the retention temperature",
+};
+
 /// the `<FractionChargedLocation>` element the parser reads under its parent
 pub static FRACTION_CHARGED_LOCATION: HpxmlElement = HpxmlElement {
     name: "FractionChargedLocation",
@@ -1692,6 +1700,14 @@ pub static HEATING_CAPACITY_17_F: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/HeatingCapacity17F",
     unit: None,
     description: "the <HeatingCapacity17F> element the parser reads under its parent",
+};
+
+/// the `<HeatingCapacityRetention>` element the parser reads under its parent
+pub static HEATING_CAPACITY_RETENTION: HpxmlElement = HpxmlElement {
+    name: "HeatingCapacityRetention",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/HeatingCapacityRetention | BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/HeatingCapacityRetention",
+    unit: None,
+    description: "the <HeatingCapacityRetention> wrapper holding a retained heating capacity fraction and its outdoor temperature",
 };
 
 /// the `<HeatingSystem>` element the parser reads under its parent
@@ -2953,7 +2969,7 @@ pub static TANK_VOLUME: HpxmlElement = HpxmlElement {
 /// the `<Temperature>` element the parser reads under its parent
 pub static TEMPERATURE: HpxmlElement = HpxmlElement {
     name: "Temperature",
-    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/HeatingCapacityRetention/Temperature",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/HeatingCapacityRetention/Temperature | BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/HeatingCapacityRetention/Temperature | BuildingDetails/Systems/WaterHeating/WaterHeatingSystem/Temperature",
     unit: None,
     description: "the <Temperature> element the parser reads under its parent",
 };
@@ -3592,6 +3608,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &FRAC_LATENT,
     &FRAC_RADIANT,
     &FRAC_SENSIBLE,
+    &FRACTION,
     &FRACTION_CHARGED_LOCATION,
     &FRACTION_COOLING_LOAD_SERVED,
     &FRACTION_COOL_LOAD_SERVED,
@@ -3626,6 +3643,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &HEATING_AUTOSIZING_FACTOR,
     &HEATING_CAPACITY,
     &HEATING_CAPACITY_17_F,
+    &HEATING_CAPACITY_RETENTION,
     &HEATING_SYSTEM,
     &HEATING_SYSTEM_FUEL,
     &HEATING_SYSTEM_TYPE,

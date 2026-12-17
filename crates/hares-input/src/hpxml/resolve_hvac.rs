@@ -9,6 +9,7 @@ use hares_equipment::hvac::ThermalSetpoints;
 use hares_equipment::hvac::cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
 };
+use hares_equipment::hvac::heat_pump::CapacityRetention;
 use hares_equipment::hvac::heat_pump::defrost::{DefrostConfig, DefrostControl, DefrostStrategy};
 use hares_equipment::hvac::heat_pump_config::{
     HeatPumpCommonConfig, HeatPumpCoolerConfig, HeatPumpHeaterConfig,
@@ -3163,6 +3164,12 @@ fn try_build_heat_pump_heater_config(
         er_soft_lockout_time_s: params.get("er_soft_lockout_time_s").and_then(Value::as_f64),
         heating_shr: None,
         capacity_ratio_at_17f: params.get("capacity_ratio_at_17f").and_then(Value::as_f64),
+        heating_capacity_retention_fraction: params
+            .get("heating_capacity_retention_fraction")
+            .and_then(Value::as_f64),
+        heating_capacity_retention_temp_c: params
+            .get("heating_capacity_retention_temp_c")
+            .and_then(Value::as_f64),
         defrost: {
             let mut d = DefrostConfig::default();
             if let Some(s) = params.get("defrost_control").and_then(Value::as_str)
@@ -3197,6 +3204,27 @@ fn try_build_heat_pump_heater_config(
                 .and_then(Value::as_f64)
             {
                 d.resistive_defrost_capacity_w = v;
+            }
+            if let Some(raw) = params.get("resistive_defrost_zone_fraction") {
+                let v = raw.as_f64().ok_or_else(|| HpxmlError::InvalidField {
+                    path: "resistive_defrost_zone_fraction",
+                    system_kind: "heat pump",
+                    system_id: name.to_string(),
+                    value_received: raw.to_string(),
+                    reason: "resistive_defrost_zone_fraction must be a finite number in [0.0, 1.0]"
+                        .into(),
+                })?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(HpxmlError::InvalidField {
+                        path: "resistive_defrost_zone_fraction",
+                        system_kind: "heat pump",
+                        system_id: name.to_string(),
+                        value_received: format!("{v}"),
+                        reason: "resistive_defrost_zone_fraction must be finite and in [0.0, 1.0]"
+                            .into(),
+                    });
+                }
+                d.resistive_defrost_zone_fraction = v;
             }
             d
         },
@@ -4251,14 +4279,42 @@ pub(super) fn resolve_hvac(
         // so the biquadratic curve can be validated against the manufacturer spec.
         if let Some(cap_17f_w) =
             parse_value_with_units(heat_pump.child(&HEATING_CAPACITY_17_F), ValueKind::Power)?
-            && let Some(cap_w) = params.get("heating_capacity_w").and_then(Value::as_f64)
-            && cap_w > 0.0
         {
-            params.insert(
-                "capacity_ratio_at_17f".to_string(),
-                json!(cap_17f_w / cap_w),
-            );
+            let system_id = element_id(heat_pump).unwrap_or_else(|| heater_name.to_string());
+            reject_source_loop_capacity_retention(
+                &heat_pump_type,
+                "HeatPump/HeatingCapacity17F",
+                &system_id,
+            )?;
+            let cap_w = params
+                .get("heating_capacity_w")
+                .and_then(Value::as_f64)
+                .filter(|cap_w| *cap_w > 0.0)
+                .ok_or_else(|| HpxmlError::InvalidField {
+                    path: "HeatPump/HeatingCapacity17F",
+                    system_kind: "heat pump",
+                    system_id: system_id.clone(),
+                    value_received: format!("HeatingCapacity17F={cap_17f_w} W"),
+                    reason: "HeatingCapacity17F requires a finite, positive HeatingCapacity \
+                             so its retained-capacity ratio can be resolved"
+                        .into(),
+                })?;
+            let ratio = cap_17f_w / cap_w;
+            CapacityRetention::at_17f(ratio)
+                .validate()
+                .map_err(|reason| HpxmlError::InvalidField {
+                    path: "HeatPump/HeatingCapacity17F",
+                    system_kind: "heat pump",
+                    system_id,
+                    value_received: format!(
+                        "HeatingCapacity17F={cap_17f_w} W, HeatingCapacity={cap_w} W, ratio={ratio}"
+                    ),
+                    reason: reason.into(),
+                })?;
+            params.insert("capacity_ratio_at_17f".to_string(), json!(ratio));
         }
+
+        insert_capacity_retention_params(&mut params, heat_pump, &heat_pump_type, heater_name)?;
 
         // Backup heating parameters.
         // HPXML does not encode "no backup system" via an explicit element —
@@ -4674,6 +4730,121 @@ fn insert_capacity_param(params: &mut Map<String, Value>, capacity_w: Option<f64
             params.insert(autosize_key.to_string(), json!(true));
         }
     }
+}
+
+/// Reject outdoor-air heating capacity retention on ground- or water-source
+/// heat pumps whose capacity follows source-loop temperature instead.
+fn reject_source_loop_capacity_retention(
+    heat_pump_type: &str,
+    path: &'static str,
+    system_id: &str,
+) -> Result<(), HpxmlError> {
+    if matches!(
+        heat_pump_type,
+        "ground-to-air" | "water-loop-to-air" | "water-to-air"
+    ) {
+        return Err(HpxmlError::InvalidField {
+            path,
+            system_kind: "heat pump",
+            system_id: system_id.to_string(),
+            value_received: heat_pump_type.to_string(),
+            reason: "heating capacity retention is an outdoor-air rating; a ground- or \
+                     water-source heat pump's capacity follows its source loop temperature"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+/// Extract HPXML `<HeatingCapacityRetention>` into the heat-pump heater's
+/// params.
+///
+/// Accepts the canonical HPXML v4.0/v4.2
+/// `<HeatPump><extension><HeatingCapacityRetention>` location and the
+/// direct-child `<HeatPump><HeatingCapacityRetention>` compatibility alias.
+/// Fails closed on a duplicate wrapper (both locations, or more than one under
+/// either), a partial wrapper missing `<Fraction>` or `<Temperature>`, a
+/// non-finite value, an out-of-domain value, a conflict with
+/// `<HeatingCapacity17F>`, and any retention on a ground- or water-source heat
+/// pump whose capacity follows its source loop rather than outdoor air.
+fn insert_capacity_retention_params(
+    params: &mut Map<String, Value>,
+    heat_pump: &XmlNode,
+    heat_pump_type: &str,
+    heater_name: &str,
+) -> Result<(), HpxmlError> {
+    let direct: Vec<&XmlNode> = heat_pump
+        .children_named(&HEATING_CAPACITY_RETENTION)
+        .collect();
+    let extension: Vec<&XmlNode> = heat_pump
+        .child(&EXTENSION)
+        .map(|ext| ext.children_named(&HEATING_CAPACITY_RETENTION).collect())
+        .unwrap_or_default();
+    let total = direct.len() + extension.len();
+    if total == 0 {
+        return Ok(());
+    }
+    let system_id = element_id(heat_pump).unwrap_or_else(|| heater_name.to_string());
+    let retention_path = if direct.is_empty() {
+        "HeatPump/extension/HeatingCapacityRetention"
+    } else {
+        "HeatPump/HeatingCapacityRetention"
+    };
+    if total > 1 {
+        return Err(HpxmlError::Parse(
+            format!(
+                "HeatPump '{system_id}': duplicate <HeatingCapacityRetention> elements \
+                 ({total} found); declare exactly one"
+            )
+            .into(),
+        ));
+    }
+    if heat_pump.child(&HEATING_CAPACITY_17_F).is_some() {
+        return Err(HpxmlError::Parse(
+            format!(
+                "HeatPump '{system_id}': <HeatingCapacityRetention> conflicts with \
+                 <HeatingCapacity17F>; declare exactly one retention form"
+            )
+            .into(),
+        ));
+    }
+    reject_source_loop_capacity_retention(heat_pump_type, retention_path, &system_id)?;
+    let wrapper = direct
+        .first()
+        .or_else(|| extension.first())
+        .expect("exactly one wrapper");
+    let (Some(fraction_node), Some(temperature_node)) =
+        (wrapper.child(&FRACTION), wrapper.child(&TEMPERATURE))
+    else {
+        return Err(HpxmlError::Parse(
+            format!(
+                "HeatPump '{system_id}': <HeatingCapacityRetention> must declare both \
+                 <Fraction> and <Temperature>"
+            )
+            .into(),
+        ));
+    };
+    let fraction = fraction_node.text_as_f64()?;
+    let temp_c = parse_value_with_units(Some(temperature_node), ValueKind::Temperature)?
+        .expect("the temperature element is present");
+    CapacityRetention { fraction, temp_c }
+        .validate()
+        .map_err(|reason| HpxmlError::InvalidField {
+            path: retention_path,
+            system_kind: "heat pump",
+            system_id,
+            value_received: format!("fraction={fraction}, temperature_c={temp_c}"),
+            reason: reason.into(),
+        })?;
+    params.insert(
+        "heating_capacity_retention_fraction".to_string(),
+        json!(fraction),
+    );
+    params.insert(
+        "heating_capacity_retention_temp_c".to_string(),
+        json!(temp_c),
+    );
+    Ok(())
 }
 
 /// Parse HPXML `<HeatingAutosizingFactor>`, `<CoolingAutosizingFactor>`,
@@ -14617,6 +14788,245 @@ mod tests {
         assert!(
             (ratio - 5_000.0 / conv::power_btu_h_to_w(36_000.0)).abs() < 1e-9,
             "HeatingCapacity17F 5000 W must be read as 5000 W, got ratio {ratio}"
+        );
+    }
+
+    #[test]
+    fn heating_capacity_17f_without_rated_capacity_fails_closed() {
+        let systems = heat_pump_systems("<HeatingCapacity17F>21600</HeatingCapacity17F>")
+            .replace("<HeatingCapacity>36000</HeatingCapacity>", "");
+        let err = resolve_systems(&systems)
+            .expect_err("an H3 anchor without its rated capacity must not be silently dropped");
+        assert!(
+            err.to_string().contains("HeatingCapacity"),
+            "the error must name the missing rated capacity, got: {err}"
+        );
+    }
+
+    #[test]
+    fn out_of_domain_heating_capacity_17f_fails_closed() {
+        for capacity in ["0", "60000"] {
+            let systems = heat_pump_systems(&format!(
+                "<HeatingCapacity17F>{capacity}</HeatingCapacity17F>"
+            ));
+            let err = resolve_systems(&systems)
+                .expect_err("an H3 ratio outside the retention domain must fail closed");
+            assert!(
+                err.to_string().contains("retention"),
+                "HeatingCapacity17F={capacity}: error must name the retention domain, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn heating_capacity_retention_extension_reaches_the_typed_config() {
+        let systems = heat_pump_systems(
+            "<extension><HeatingCapacityRetention>\
+             <Fraction>0.425</Fraction><Temperature>5.0</Temperature>\
+             </HeatingCapacityRetention></extension>",
+        );
+        let specs = resolve_systems(&systems).expect("canonical retention resolves");
+        let cfg = heat_pump_heater_config(&specs);
+        assert_eq!(cfg.heating_capacity_retention_fraction, Some(0.425));
+        // The temperature element defaults to Fahrenheit, so 5 F is -15 C.
+        assert!(
+            (cfg.heating_capacity_retention_temp_c.unwrap() - conv::temperature_f_to_c(5.0)).abs()
+                < 1e-9,
+            "<Temperature>5.0</Temperature> must read as -15 C"
+        );
+        assert_eq!(cfg.capacity_ratio_at_17f, None);
+    }
+
+    #[test]
+    fn heating_capacity_retention_direct_child_alias_reaches_the_typed_config() {
+        let systems = heat_pump_systems(
+            "<HeatingCapacityRetention><Fraction>0.5</Fraction>\
+             <Temperature units=\"C\">-10.0</Temperature></HeatingCapacityRetention>",
+        );
+        let specs = resolve_systems(&systems).expect("the direct-child alias resolves");
+        let cfg = heat_pump_heater_config(&specs);
+        assert_eq!(cfg.heating_capacity_retention_fraction, Some(0.5));
+        assert_eq!(cfg.heating_capacity_retention_temp_c, Some(-10.0));
+    }
+
+    #[test]
+    fn duplicate_heating_capacity_retention_fails_closed() {
+        // Both the canonical extension location and the direct-child alias.
+        let systems = heat_pump_systems(
+            "<extension><HeatingCapacityRetention><Fraction>0.425</Fraction>\
+             <Temperature>5.0</Temperature></HeatingCapacityRetention></extension>\
+             <HeatingCapacityRetention><Fraction>0.5</Fraction>\
+             <Temperature>5.0</Temperature></HeatingCapacityRetention>",
+        );
+        let err = resolve_systems(&systems).expect_err("a duplicate wrapper must fail closed");
+        assert!(err.to_string().contains("duplicate"), "got: {err}");
+    }
+
+    #[test]
+    fn heating_capacity_retention_conflicting_with_17f_fails_closed() {
+        let systems = heat_pump_systems(
+            "<HeatingCapacity17F>21600</HeatingCapacity17F>\
+             <extension><HeatingCapacityRetention><Fraction>0.425</Fraction>\
+             <Temperature>5.0</Temperature></HeatingCapacityRetention></extension>",
+        );
+        let err = resolve_systems(&systems).expect_err("declaring both forms must fail closed");
+        assert!(err.to_string().contains("conflicts"), "got: {err}");
+    }
+
+    #[test]
+    fn partial_heating_capacity_retention_fails_closed() {
+        for partial in [
+            "<extension><HeatingCapacityRetention><Fraction>0.425</Fraction>\
+             </HeatingCapacityRetention></extension>",
+            "<extension><HeatingCapacityRetention><Temperature>5.0</Temperature>\
+             </HeatingCapacityRetention></extension>",
+        ] {
+            let systems = heat_pump_systems(partial);
+            let err = resolve_systems(&systems).expect_err("a partial wrapper must fail closed");
+            assert!(
+                err.to_string().contains("Fraction") || err.to_string().contains("Temperature"),
+                "got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_heating_capacity_retention_fails_closed() {
+        let systems = heat_pump_systems(
+            "<extension><HeatingCapacityRetention><Fraction>NaN</Fraction>\
+             <Temperature>5.0</Temperature></HeatingCapacityRetention></extension>",
+        );
+        let err = resolve_systems(&systems).expect_err("a non-finite fraction must fail closed");
+        assert!(matches!(err, HpxmlError::Parse(_)), "got: {err}");
+    }
+
+    #[test]
+    fn out_of_domain_heating_capacity_retention_fails_closed() {
+        for (fraction, temperature) in [("0.0", "5.0"), ("1.6", "5.0"), ("0.5", "50.0")] {
+            let systems = heat_pump_systems(&format!(
+                "<extension><HeatingCapacityRetention><Fraction>{fraction}</Fraction>\
+                 <Temperature>{temperature}</Temperature></HeatingCapacityRetention></extension>"
+            ));
+            let err =
+                resolve_systems(&systems).expect_err("an out-of-domain anchor must fail closed");
+            assert!(
+                matches!(err, HpxmlError::InvalidField { .. }),
+                "fraction={fraction} temperature={temperature}: got {err}"
+            );
+        }
+
+        let systems = heat_pump_systems(
+            "<HeatingCapacityRetention><Fraction>1.6</Fraction>\
+             <Temperature>5.0</Temperature></HeatingCapacityRetention>",
+        );
+        let err = resolve_systems(&systems).expect_err("the alias must use the same domain");
+        assert!(
+            matches!(
+                err,
+                HpxmlError::InvalidField {
+                    path: "HeatPump/HeatingCapacityRetention",
+                    ..
+                }
+            ),
+            "the error must name the direct-child path, got: {err}"
+        );
+    }
+
+    #[test]
+    fn ground_and_water_source_heat_pumps_reject_heating_capacity_retention() {
+        for heat_pump_type in ["ground-to-air", "water-loop-to-air", "water-to-air"] {
+            for (label, element) in [
+                (
+                    "HeatingCapacityRetention",
+                    "<extension><HeatingCapacityRetention><Fraction>0.425</Fraction>\
+                     <Temperature>5.0</Temperature></HeatingCapacityRetention></extension>",
+                ),
+                (
+                    "HeatingCapacity17F",
+                    "<HeatingCapacity17F>21600</HeatingCapacity17F>",
+                ),
+            ] {
+                let systems = format!(
+                    r#"<HVAC><HVACPlant><HeatPump>
+                        <SystemIdentifier id="hp1"/>
+                        <HeatPumpType>{heat_pump_type}</HeatPumpType>
+                        <HeatPumpFuel>electricity</HeatPumpFuel>
+                        <HeatingCapacity>36000</HeatingCapacity>
+                        {element}
+                        <AnnualHeatingEfficiency><Units>HSPF</Units><Value>8.5</Value></AnnualHeatingEfficiency>
+                    </HeatPump></HVACPlant></HVAC>"#
+                );
+                let err = resolve_systems(&systems)
+                    .expect_err("a source-loop heat pump must reject outdoor-air retention");
+                let message = err.to_string();
+                assert!(
+                    matches!(&err, HpxmlError::InvalidField { .. })
+                        && message.contains("outdoor-air rating"),
+                    "{heat_pump_type} ({label}): got: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resistive_defrost_zone_fraction_reaches_typed_config_and_fails_closed_out_of_bounds() {
+        let mut params = Map::new();
+        params.insert("heating_capacity_w".into(), json!(10_000.0));
+        params.insert("heating_eir".into(), json!(0.3));
+        params.insert("defrost_control".into(), json!("OnDemand"));
+        params.insert("defrost_strategy".into(), json!("Resistive"));
+        params.insert("resistive_defrost_capacity_w".into(), json!(2_000.0));
+        params.insert("resistive_defrost_zone_fraction".into(), json!(0.35));
+
+        let duct_params = DuctDseParams::default();
+        let ec = try_build_heat_pump_heater_config("ASHP Heater", &params, &duct_params, false)
+            .expect("valid resistive_defrost_zone_fraction resolves");
+        let cfg = ec
+            .require_typed::<HeatPumpHeaterConfig>("ASHP Heater")
+            .expect("typed heater config");
+        assert_eq!(cfg.defrost.resistive_defrost_capacity_w, 2_000.0);
+        assert_eq!(cfg.defrost.resistive_defrost_zone_fraction, 0.35);
+
+        for invalid in [json!(-0.01), json!(1.01), json!("0.5")] {
+            let mut bad = params.clone();
+            bad.insert("resistive_defrost_zone_fraction".into(), invalid.clone());
+            let err = try_build_heat_pump_heater_config("ASHP Heater", &bad, &duct_params, false)
+                .expect_err("invalid resistive_defrost_zone_fraction must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    HpxmlError::InvalidField {
+                        path: "resistive_defrost_zone_fraction",
+                        ..
+                    }
+                ),
+                "invalid value {invalid}: expected InvalidField, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resstock_heating_capacity_retention_reaches_the_typed_config() {
+        let xml = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/resstock/2025.1/bldg0000004/home.xml"),
+        )
+        .expect("the ResStock fixture reads");
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+        let specs = crate::hpxml::equipment::resolve_equipment(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut Vec::new(),
+        )
+        .expect("the fixture's equipment resolves");
+        let cfg = heat_pump_heater_config(&specs);
+        assert_eq!(
+            cfg.heating_capacity_retention_fraction,
+            Some(0.425),
+            "the fixture's <Fraction>0.425</Fraction> must reach the typed config"
         );
     }
 

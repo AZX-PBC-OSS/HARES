@@ -298,6 +298,8 @@ fn sample_heat_pump_config() -> HeatPumpConfig {
         er_soft_lockout_time_s: None,
         heating_shr: None,
         capacity_ratio_at_17f: None,
+        heating_capacity_retention_fraction: None,
+        heating_capacity_retention_temp_c: None,
         defrost: DefrostConfig::default(),
         reject_unknown_keys: hares_equipment::RejectUnknownKeys,
     }
@@ -942,6 +944,26 @@ fn dehumidifier_operating_limit_round_trips_and_is_omitted_when_absent() {
 #[test]
 fn round_trip_heat_pump_config() {
     assert_round_trip(sample_heat_pump_config());
+}
+
+/// The heating capacity retention pair round-trips through JSON and TOML, and
+/// an absent pair is skipped so a config that never sets it serializes
+/// unchanged.
+#[test]
+fn heating_capacity_retention_round_trips_and_is_omitted_when_absent() {
+    let mut retention = sample_heat_pump_config();
+    retention.heating_capacity_retention_fraction = Some(0.425);
+    retention.heating_capacity_retention_temp_c = Some(-15.0);
+    assert_round_trip(retention.clone());
+    assert_toml_round_trip(retention);
+
+    let absent = sample_heat_pump_config();
+    let value = serde_json::to_value(&absent).unwrap();
+    assert!(
+        value.get("heating_capacity_retention_fraction").is_none(),
+        "an absent retention fraction must be skipped in the serialized form"
+    );
+    assert!(value.get("heating_capacity_retention_temp_c").is_none());
 }
 
 #[test]

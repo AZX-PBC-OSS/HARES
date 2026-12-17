@@ -233,6 +233,8 @@ fn cfg(name: &str, class: &str, pairs: &[(&str, f64)]) -> EquipmentConfig {
                 er_soft_lockout_time_s: None,
                 heating_shr: None,
                 capacity_ratio_at_17f: None,
+                heating_capacity_retention_fraction: None,
+                heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
             },
         )
@@ -2069,6 +2071,8 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )

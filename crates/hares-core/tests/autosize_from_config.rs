@@ -841,7 +841,9 @@ fn from_config_autosizing_uses_the_effective_load_fraction_override() {
 /// The `base-hvac-multiple.xml` sample with every heating capacity omitted (so
 /// the heating axis defers to autosizing) and every heating served fraction set
 /// to `value`, written to a fresh temporary home. The cooling capacities stay
-/// declared, so only the heating axis autosizes.
+/// declared, so only the heating axis autosizes. The `<HeatingCapacity17F>`
+/// ratings are dropped alongside their base capacities because a retained-
+/// capacity ratio cannot be resolved against an autosized rating.
 fn autosize_multi_system_home(value: &str) -> (tempfile::TempDir, PathBuf) {
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/hpxml/ochre_samples/base-hvac-multiple.xml");
@@ -849,6 +851,7 @@ fn autosize_multi_system_home(value: &str) -> (tempfile::TempDir, PathBuf) {
     let edited = xml
         .replace("<HeatingCapacity>6400.0</HeatingCapacity>", "")
         .replace("<HeatingCapacity>4800.0</HeatingCapacity>", "")
+        .replace("<HeatingCapacity17F>2880.0</HeatingCapacity17F>", "")
         .replace(
             "<FractionHeatLoadServed>0.1</FractionHeatLoadServed>",
             &format!("<FractionHeatLoadServed>{value}</FractionHeatLoadServed>"),

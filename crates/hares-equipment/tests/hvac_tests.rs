@@ -246,6 +246,8 @@ fn discrete_defrost_no_phantom_draw_when_compressor_off() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -513,6 +515,8 @@ fn ashp_heating_cop_above_unity() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -1160,6 +1164,8 @@ fn ashp_sub_consumption_telemetry() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -1316,6 +1322,8 @@ fn ashp_defaults_match_reference() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -1415,6 +1423,8 @@ fn ashp_defaults_match_reference() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -1519,6 +1529,8 @@ fn mshp_defaults_match_reference() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -1657,6 +1669,8 @@ fn bang_bang_single_speed_cycles_within_deadband() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -2197,6 +2211,8 @@ fn defrost_discrete_cycle_starts_in_accumulating() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -2304,6 +2320,8 @@ fn defrost_discrete_cycle_transitions_to_defrosting() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -2409,6 +2427,8 @@ fn defrost_discrete_cycle_returns_to_accumulating() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -2506,6 +2526,8 @@ fn defrost_event_draw_exceeds_the_continuous_average_defrost_power() {
         er_soft_lockout_time_s: None,
         heating_shr: None,
         capacity_ratio_at_17f: None,
+        heating_capacity_retention_fraction: None,
+        heating_capacity_retention_temp_c: None,
         defrost: DefrostConfig::default(),
     };
 
@@ -2645,6 +2667,8 @@ fn defrost_no_spurious_defrost_after_warm_hiatus() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -2786,6 +2810,8 @@ fn heating_latent_always_zero_during_normal_heating() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -2881,6 +2907,8 @@ fn heating_latent_nonzero_during_defrost_with_sub1_shr() {
             er_soft_lockout_time_s: None,
             heating_shr: Some(0.95),
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -2978,6 +3006,8 @@ fn heating_latent_zero_with_default_shr_during_defrost() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -3059,6 +3089,8 @@ fn heating_latent_telemetry_key_present() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -3141,6 +3173,8 @@ fn heating_sensible_plus_latent_equals_total_thermal_output() {
             er_soft_lockout_time_s: None,
             heating_shr: Some(0.95),
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -3252,6 +3286,8 @@ fn defrost_accumulating_applies_continuous_multiplier() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -3387,6 +3423,8 @@ fn mshp_load_above_stage1_runs_continuously() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )
@@ -3573,6 +3611,8 @@ fn defrost_typed_config_propagates_to_heater_init() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig {
                 control: DefrostControl::Timed,
                 strategy: DefrostStrategy::ReverseCycle,
@@ -4868,6 +4908,8 @@ fn mshp_binary_er_low_load_overshoot_stays_within_hysteresis() {
             er_soft_lockout_time_s: None,
             heating_shr: None,
             capacity_ratio_at_17f: None,
+            heating_capacity_retention_fraction: None,
+            heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
         },
     )

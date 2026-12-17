@@ -13,6 +13,40 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: air-source heat pump ideal-mode defrost and HPXML
+  `<HeatingCapacityRetention>`. The ideal-mode compressor now bounds its
+  delivered heat by the post-defrost available capacity before it clamps
+  the solver's request and before it sizes electric-resistance backup, so
+  frost loss both derates the compressor and calls for backup when the
+  remaining capacity no longer covers the pre-duct-loss demand; the frost
+  loss no longer creates a saturation step in the ideal part-load ratio,
+  and the on-demand defrost electric draw follows EnergyPlus's
+  `0.1528 * (rated / 1.01667) * time_fraction * runtime_fraction` with
+  the `0.954 * (1 - time_fraction)` input-power multiplier. HPXML
+  `<HeatingCapacityRetention>` (the canonical
+  `<extension><HeatingCapacityRetention><Fraction>`/`<Temperature>` pair,
+  plus the direct-child alias) now parses into the typed heat-pump
+  configuration and re-anchors the heating capacity curve to
+  OpenStudio-HPXML's 47 F-preserving line: the curve holds its rated 47 F
+  capacity exactly and hits the declared retained fraction at the
+  declared outdoor temperature, where the previous uniform coefficient
+  scaling drifted the rated capacity and left cold-outdoor quadratic
+  bowing. Invalid retention input (a partial pair, a conflict with
+  `<HeatingCapacity17F>`, a non-finite or out-of-domain value, or either
+  retention form on a ground- or water-source heat pump) fails closed at
+  both the HPXML parse and the typed configuration boundary.
+  `<HeatingCapacity17F>` now also requires a finite, positive
+  `<HeatingCapacity>` so its retained-capacity ratio can be resolved
+  (previously it was silently ignored on autosized units without a declared
+  rated capacity); to migrate an autosized HPXML document that declares
+  `<HeatingCapacity17F>`, either declare a finite positive
+  `<HeatingCapacity>` or remove `<HeatingCapacity17F>` (or switch to
+  `<HeatingCapacityRetention>`). Four ASHP-bearing golden manifests
+  re-capture (the movements are recorded in the numeric log under
+  [docs/python.md](docs/python.md)); the other eight, including
+  `resstock_2025_fleet`, stay bitwise identical. No checkpoint version
+  changes.
+
 - Added: conditioned and unconditioned zone metadata on every dwelling
   read-back. `Dwelling.resolved_model()` and `DwellingBlueprint.validate()`
   carry a `zones` list (each zone's id, canonical name, zone-type label,

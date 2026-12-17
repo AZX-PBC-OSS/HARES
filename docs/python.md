@@ -1290,6 +1290,56 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-17: ASHP ideal-mode defrost derate and the unified
+  `<HeatingCapacityRetention>` 47 F capacity pivot. The ideal-mode
+  compressor now applies the frost capacity derate before clamping its
+  request and before evaluating the emergency-resistance demand, so a
+  frost-shortened compressor calls for backup and the residual subtracts
+  the post-defrost capacity and blower heat; the ideal part-load ratio
+  divides the request, net of the continuous resistive-defrost element's
+  runtime-scaled zone heat, by the un-curtailed post-defrost capacity when
+  the compressor is on control, and the OnDemand defrost draw follows
+  EnergyPlus's `0.1528 * (rated / 1.01667) * time_fraction * rtf` with the
+  input-power multiplier `0.954 * (1 - time_fraction)`. HPXML
+  `<HeatingCapacityRetention>` now re-anchors the heating capacity curve
+  to the OpenStudio-HPXML 47 F-preserving line (linear in outdoor
+  temperature, exact at the 47 F rating, hitting the declared fraction at
+  the declared temperature) instead of scaling every coefficient
+  uniformly. No checkpoint version changes (`CHECKPOINT_VERSION` stays at
+  `34`). See [docs/PHYSICS_DECISIONS.md](PHYSICS_DECISIONS.md).
+
+  Four ASHP-bearing manifests re-capture against `7ba1ed0d9` (the
+  remaining eight stay bitwise identical): `full_year_900s_dst` (the cz4a
+  heat pump and heat pump water heater parity home, under the dst
+  feature): `envelope_loads_kwh.hvac_heating_kwh` moves 10175.8234 to
+  10185.5814 kWh, `total_energy_kwh.gross_consumption_kwh` 11313.0728 to
+  11413.9896 kWh, `total_energy_kwh.per_end_use.hvac_heating` 5051.2399
+  to 5157.2019 kWh, `efficiency.hvac_heating_cop` 2.0145 to 1.9750,
+  `unmet_load_hours` 78.25 to 80.5 h, and `comfort_hours` 8681.75 to
+  8679.5 h. `weather_wrap_900s` (the same cz4a home across the year
+  boundary): `envelope_loads_kwh.hvac_heating_kwh` moves 289.2955 to
+  288.2655 kWh, `duct_loss_kwh` 64.1029 to 63.8747 kWh,
+  `gross_consumption_kwh` 235.9472 to 239.5919 kWh,
+  `per_end_use.hvac_heating` 166.3516 to 170.3161 kWh,
+  `per_end_use.water_heating` 13.1502 to 12.8305 kWh, and
+  `efficiency.hvac_heating_cop` 1.7391 to 1.6925. `leap_year_february_900s`
+  (the same cz4a home, February 2024 at 900 s): `hvac_heating_kwh` moves
+  195.6972 to 195.7125 kWh, `gross_consumption_kwh` 164.9805 to 167.3920
+  kWh, `per_end_use.hvac_heating` 93.3552 to 95.8157 kWh,
+  `per_end_use.water_heating` 13.8910 to 13.8420 kWh, and
+  `efficiency.hvac_heating_cop` 2.0963 to 2.0426. `fleet_mixed_offset`
+  (three ResStock homes for one January week at 3600 s): home 1 moves
+  `hvac_heating_kwh` 68.0820 to 68.0764 kWh, `gross_consumption_kwh`
+  192.8272 to 193.2506 kWh, `per_end_use.hvac_heating` 34.6498 to
+  35.0731 kWh, and `efficiency.hvac_heating_cop` 1.9649 to 1.9410; homes
+  0 and 2 are bitwise unchanged. The eight untouched manifests are
+  `consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_same_offset_300s`,
+  `full_year_hourly`, `month_boundary_billing_3600s`, and
+  `resstock_2025_fleet`. All 13 Rust OCHRE parity fixtures pass; the 24 h
+  OCHRE parity heating record moved 23.7491 to 24.4770 kWh and the 48 h
+  thermal-trace heating record 22.7786 to 23.3257 kWh.
+
 - 2026-12-17: thermostat setpoints follow OpenStudio-HPXML's strict-inversion
   midpoint reconciliation and the analytical minimum gap. The hardcoded
   `2 * hysteresis` minimum cooling-minus-heating separation is replaced by
