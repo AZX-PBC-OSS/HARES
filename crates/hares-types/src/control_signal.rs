@@ -36,6 +36,32 @@ pub enum DRLevel {
     GridEmergency = 4,
 }
 
+impl DRLevel {
+    /// The canonical integer code, the same value `as u8` yields, so a
+    /// caller reading a code and a caller casting agree.
+    #[must_use]
+    pub fn as_code(self) -> u8 {
+        self as u8
+    }
+}
+
+impl TryFrom<u8> for DRLevel {
+    type Error = HaresError;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            0 => Ok(Self::Normal),
+            1 => Ok(Self::Moderate),
+            2 => Ok(Self::High),
+            3 => Ok(Self::Critical),
+            4 => Ok(Self::GridEmergency),
+            _ => Err(HaresError::Control(format!(
+                "unknown DRLevel discriminant: {v}"
+            ))),
+        }
+    }
+}
+
 /// The effective event a `DemandResponse` signal commands: the level and
 /// the duration that govern it, with the zero-length boundary resolved.
 ///
@@ -1620,6 +1646,23 @@ mod tests {
             level: DRLevel::Normal,
             duration_s: None,
         });
+    }
+
+    #[test]
+    fn dr_level_round_trips_through_its_canonical_code() {
+        for level in [
+            DRLevel::Normal,
+            DRLevel::Moderate,
+            DRLevel::High,
+            DRLevel::Critical,
+            DRLevel::GridEmergency,
+        ] {
+            let code = level.as_code();
+            assert_eq!(code, level as u8);
+            assert_eq!(DRLevel::try_from(code).expect("valid code"), level);
+        }
+        assert!(DRLevel::try_from(5).is_err());
+        assert!(DRLevel::try_from(255).is_err());
     }
 
     /// The duration is the wall-clock window the event covers, so the

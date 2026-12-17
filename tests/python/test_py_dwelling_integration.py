@@ -458,6 +458,14 @@ class TestPriceAndGridVoltage:
         result = dw.step()
         assert "timestamp" in result
 
+    @pytest.mark.parametrize("value", [2.0, 0.49, 1.51, -0.1, float("nan"), float("inf")])
+    def test_set_grid_voltage_refuses_out_of_band_values(self, value):
+        """The boundary shares the engine's per-unit band: exactly 0.0 (an
+        outage) or a finite value in [0.5, 1.5]."""
+        dw = _init_dwelling()
+        with pytest.raises(ValueError, match="grid voltage override"):
+            dw.set_grid_voltage(value)
+
 
 # ---------------------------------------------------------------------------
 # Telemetry

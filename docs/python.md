@@ -779,15 +779,20 @@ through the extension's batch entrypoints: the precompiled
 `batch_step` outside them; the vector class is a
 `gymnasium.vector.VectorEnv`, the per-env spaces on
 `single_observation_space`/`single_action_space`, so the standard vector
-wrappers compose). Both paths clamp every action value
-to the declared bounds of its column before the value reaches the dwelling,
-and the clamped values are counted on the acting dwelling's run health in
-every build; the count is exposed with the run's `RunResult`, alongside the
-other run-total counters. The reward contract is one default on both
-environments: `reward_fn=None` pays minus the step's net electric power in
-**kW**, converted once from the step dict's `net_electric_power_w` in **W**
-(a 1 kW step pays -1.0), and a custom `reward_fn` reads the same context's
-watts and owns its own scale. An episode's truncating step finalises the run
+wrappers compose). Both paths clip each continuous action value to the
+declared bounds of its column before the value reaches the dwelling, and
+the clipped values are counted on the acting dwelling's run health in every
+build; the count is exposed with the run's `RunResult`, alongside the other
+run-total counters. On the native batch paths, a discrete action column
+(`mode`, `level`, `duration_s_present`) is validated by the precompiled
+`ActionPlan` as an exact integer within its declared bounds and is never
+clamped. The single-dwelling environment and the pure-Python vector
+fallback retain the legacy behavior of clipping every column before signal
+construction. The reward contract is one default on both environments:
+`reward_fn=None` pays minus the step's net electric power in **kW**,
+converted once from the step dict's `net_electric_power_w` in **W** (a 1 kW
+step pays -1.0), and a custom `reward_fn` reads the same context's watts
+and owns its own scale. An episode's truncating step finalises the run
 through `finish()`; the finished `RunResult` is the wrapper's `run_result`
 (one dwelling) or `run_results` (the vector), and the underlying dwellings
 are reachable (`env.dwelling`, `envs`), so `health()` reads at any step.
@@ -887,8 +892,10 @@ the same validity guard.
 
 The extension's `batch_step` takes the actions as a C-contiguous
 `(n_envs, n_actions)` float64 buffer (read in place, one row per dwelling;
-`None` steps every dwelling with no actions) and builds no step dicts
-unless asked: `include_step_dict=True` adds each row's `"step"`, the same
+a read-only buffer is accepted; `None` steps every dwelling with no
+actions). The action and observation output buffers must not share bytes.
+The entrypoint builds no step dicts unless asked:
+`include_step_dict=True` adds each row's `"step"`, the same
 dict `Dwelling.step()` returns, for the reward functions that read it.
 Its `info` carries `"warning_count"` as an int on every step (the warnings
 themselves under `"warnings"`, only when the count is non-zero), and a
@@ -899,7 +906,9 @@ The lower-level `ActionPlan` + `batch_step_with_plan` pair is the
 precompiled action-plan path for the same contract: `ActionPlan(action_layout,
 signal_type_by_equipment, action_bounds)` validates the layout once
 (duplicate and case-variant duplicate fields, removed action keys, unknown
-signal types, a `deadband_c` column with no setpoint, malformed bounds) and
+signal types, a `deadband_c` column with no setpoint, an unknown
+`ReactiveSetpoint` field, a missing required `mode`/`level` column, a
+`duration_s_present` without a `duration_s`, malformed bounds) and
 `batch_step_with_plan(dwellings, actions, plans, plan, obs_out,
 include_step_dict=False)` steps with two lock acquisitions per environment
 on the Rayon pool and deterministic target order. Precompiling eliminates

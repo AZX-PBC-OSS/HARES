@@ -14,6 +14,13 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 import numpy as np
 
 from hares._hares import (
+    ActionPlan,
+    DRLevel,
+    Mode,
+    SimulationConfig,
+    clip_action,
+)
+from hares._hares import (
     Actor as PyActor,
 )
 from hares._hares import (
@@ -21,10 +28,6 @@ from hares._hares import (
 )
 from hares._hares import (
     Dwelling as PyDwelling,
-)
-from hares._hares import (
-    SimulationConfig,
-    clip_action,
 )
 
 if TYPE_CHECKING:
@@ -340,6 +343,12 @@ def _infer_signal_type(fields: Sequence[str]) -> str:
         return "GridConnect"
     if normalized & {"enabled", "solar_only_charging"}:
         return "SelfConsumption"
+    if "var" in normalized:
+        return "ReactiveSetpoint"
+    if "mode" in normalized:
+        return "ModeOverride"
+    if normalized & {"level", "duration_s", "duration_s_present"}:
+        return "DemandResponse"
     raise ValueError(f"unsupported action field set: {sorted(fields)}")
 
 
@@ -350,22 +359,27 @@ _ACTION_FIELD_BOUNDS: dict[str, tuple[float, float]] = {
     "connected": (0.0, 1.0),
     "cool_c": (-50.0, 80.0),
     "cooling_setpoint_c": (-50.0, 80.0),
+    "duration_s": (0.0, 1.0e6),
+    "duration_s_present": (0.0, 1.0),
     "duty_cycle": (0.0, 1.0),
     "enabled": (0.0, 1.0),
     "fraction": (0.0, 1.0),
     "heat_c": (-50.0, 80.0),
     "heating_setpoint_c": (-50.0, 80.0),
+    "level": (0.0, 4.0),
     "load_fraction": (0.0, 1.0),
     "max_rh": (0.0, 1.0),
     "max_soc": (0.0, 1.0),
     "min_rh": (0.0, 1.0),
     "min_soc": (0.0, 1.0),
+    "mode": (-1.0, 12.0),
     "on_fraction": (0.0, 1.0),
     "setpoint_c": (-50.0, 80.0),
     "soc": (0.0, 1.0),
     "solar_only_charging": (0.0, 1.0),
     "target_rh": (0.0, 1.0),
     "target_soc": (0.0, 1.0),
+    "var": (-1.0e6, 1.0e6),
 }
 
 
@@ -490,6 +504,25 @@ def build_control_signal(signal_type: str, values: Mapping[str, float]) -> Any:
         return PyControlSignal.power_setpoint(
             active_power_w=lower.get("active_power_w", 0.0),
             reactive_power_var=lower.get("reactive_power_var"),
+            min_soc=lower.get("min_soc"),
+            max_soc=lower.get("max_soc"),
+        )
+    if signal_type == "ReactiveSetpoint":
+        return PyControlSignal.reactive_setpoint(
+            var=lower.get("var", lower.get("reactive_power_var", 0.0)),
+        )
+    if signal_type == "ModeOverride":
+        mode = int(lower.get("mode", 0.0))
+        if float(mode) == ActionPlan.MODE_RELEASE:
+            return PyControlSignal.mode_override_release()
+        return PyControlSignal.mode_override(Mode.from_code(mode))
+    if signal_type == "DemandResponse":
+        level = int(lower.get("level", 0.0))
+        duration_s = lower.get("duration_s")
+        if lower.get("duration_s_present", 1.0) < 0.5:
+            duration_s = None
+        return PyControlSignal.demand_response(
+            DRLevel.from_code(level), duration_s=duration_s
         )
     if signal_type == "PowerLimit":
         return PyControlSignal.power_limit(

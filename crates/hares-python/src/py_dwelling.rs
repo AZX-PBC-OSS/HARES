@@ -1606,15 +1606,17 @@ impl PyDwelling {
     }
 
     pub fn set_grid_voltage(&self, voltage_pu: f64) -> PyResult<()> {
-        // Loud on non-finite per-unit voltage at the boundary (the
-        // shared validators' section rationale, `utils.rs`): a NaN
-        // voltage silently lands in the grid state and stops every
-        // per-unit comparison downstream. The engine's setter validates
-        // the full contract (exactly 0.0 or a finite value in
-        // [0.5, 1.5] pu); finiteness is re-checked here so the Python
-        // caller sees the boundary's error class for NaN before the
-        // dwelling is acquired.
-        validate_finite(voltage_pu, "voltage_pu")?;
+        // The shared per-unit band is checked at the boundary so the Python
+        // caller sees the boundary's error class for an out-of-band or
+        // non-finite value before the dwelling is acquired. The engine's
+        // setter re-checks the same band and is the authority for the
+        // installed override.
+        if !hares_core::validate_grid_voltage_pu(voltage_pu) {
+            return Err(PyValueError::new_err(format!(
+                "set_grid_voltage: {voltage_pu} pu is not a valid grid voltage override: \
+                 exactly 0.0 (a utility outage) or a finite value in [0.5, 1.5] pu is required"
+            )));
+        }
         let mut dwelling = self.acquire()?;
         dwelling.set_grid_voltage(voltage_pu).map_err(to_py_err)?;
         Ok(())
@@ -2325,7 +2327,7 @@ impl PyDwelling {
         plan: &crate::py_gym::PyObservationPlan,
         out: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let buffer = crate::py_gym::F64Buffer::get(
+        let buffer = crate::buffer::F64Buffer::get(
             out,
             "the observation row must expose a writable float64 buffer protocol view",
             "the observation row must be aligned for float64",

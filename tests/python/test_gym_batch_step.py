@@ -602,6 +602,402 @@ def test_action_plan_rejects_a_deadband_without_a_setpoint():
         )
 
 
+def test_action_plan_exposes_the_mode_release_value():
+    from hares._hares import ActionPlan
+
+    assert ActionPlan.MODE_RELEASE == -1.0
+
+
+def test_action_plan_rejects_an_unknown_reactive_setpoint_field():
+    from hares._hares import ActionPlan
+
+    with pytest.raises(ValueError, match="unsupported ReactiveSetpoint field"):
+        ActionPlan(
+            [("Battery", "var"), ("Battery", "active_power_w")],
+            {"Battery": "ReactiveSetpoint"},
+            [(-1.0e6, 1.0e6), (-1.0e6, 1.0e6)],
+        )
+
+
+def test_action_plan_rejects_duration_present_without_a_duration():
+    from hares._hares import ActionPlan
+
+    with pytest.raises(ValueError, match="duration_s_present without a duration_s"):
+        ActionPlan(
+            [
+                ("Electric Resistance Water Heater", "level"),
+                ("Electric Resistance Water Heater", "duration_s_present"),
+            ],
+            {"Electric Resistance Water Heater": "DemandResponse"},
+            [(0.0, 4.0), (0.0, 1.0)],
+        )
+
+
+def test_action_plan_rejects_a_missing_required_discrete_field():
+    from hares._hares import ActionPlan
+
+    with pytest.raises(ValueError, match='requires a "level" field'):
+        ActionPlan(
+            [("Electric Resistance Water Heater", "duration_s")],
+            {"Electric Resistance Water Heater": "DemandResponse"},
+            [(0.0, 1.0e6)],
+        )
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        (3.5, "must be an exact integer"),
+        (13.0, "outside its declared bounds"),
+        (-2.0, "outside its declared bounds"),
+    ],
+)
+def test_batch_step_with_plan_refuses_a_bad_discrete_action(action, reason):
+    """A discrete `mode` is never clamped: a fractional or out-of-bounds
+    action is refused before any dwelling changes."""
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    dwelling = make_dwelling(duration_s=600)
+    plan = ActionPlan(
+        [("Electric Resistance Water Heater", "mode")],
+        {"Electric Resistance Water Heater": "ModeOverride"},
+        [(-1.0, 12.0)],
+    )
+    buffer = _zero_buffer(1, len(_OBS_FIELDS))
+    before = bytes(buffer)
+    with pytest.raises(ValueError, match=reason):
+        batch_step_with_plan(
+            [dwelling],
+            array("d", [action]),
+            [_plan(dwelling)],
+            plan,
+            buffer,
+            False,
+        )
+    assert bytes(buffer) == before
+    assert dwelling.telemetry().timestep_index == 0
+
+
+@pytest.mark.parametrize(
+    ("signal_type", "field", "action", "allowed"),
+    [
+        ("ModeOverride", "mode", -2.0, r"\[-1, 12\]"),
+        ("DemandResponse", "level", -1.0, r"\[0, 4\]"),
+    ],
+    ids=["mode", "demand-response"],
+)
+def test_batch_step_with_plan_refuses_negative_codes_under_wide_custom_bounds(
+    signal_type, field, action, allowed
+):
+    """Declared clip bounds cannot widen a discrete field's code vocabulary."""
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    dwelling = make_dwelling(duration_s=600)
+    equipment = "Electric Resistance Water Heater"
+    plan = ActionPlan(
+        [(equipment, field)], {equipment: signal_type}, [(-10.0, 20.0)]
+    )
+    buffer = _zero_buffer(1, len(_OBS_FIELDS))
+    before = bytes(buffer)
+
+    with pytest.raises(ValueError, match=allowed):
+        batch_step_with_plan(
+            [dwelling],
+            array("d", [action]),
+            [_plan(dwelling)],
+            plan,
+            buffer,
+            False,
+        )
+
+    assert bytes(buffer) == before
+    assert dwelling.telemetry().timestep_index == 0
+
+
+def test_batch_step_with_plan_dispatches_the_expanded_signals():
+    """The expanded vocabulary reaches the real equipment through the
+    precompiled plan without a control rejection. The exact `ControlSignal`
+    each column builds (SOC window, reactive var, mode release, DR level) is
+    pinned in the `hares-core` `action_plan` unit tests; this proves the
+    Python plan path wires those columns to the dwellings."""
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    cases = [
+        (
+            ActionPlan(
+                [
+                    ("Battery", "active_power_w"),
+                    ("Battery", "min_soc"),
+                    ("Battery", "max_soc"),
+                ],
+                {"Battery": "PowerSetpoint"},
+                [(-1.0e6, 1.0e6), (0.0, 1.0), (0.0, 1.0)],
+            ),
+            [-1000.0, 0.1, 0.9],
+        ),
+        (
+            ActionPlan(
+                [("Battery", "var")],
+                {"Battery": "ReactiveSetpoint"},
+                [(-1.0e6, 1.0e6)],
+            ),
+            [250.0],
+        ),
+        (
+            ActionPlan(
+                [("Electric Resistance Water Heater", "level")],
+                {"Electric Resistance Water Heater": "DemandResponse"},
+                [(0.0, 4.0)],
+            ),
+            [4.0],
+        ),
+        (
+            ActionPlan(
+                [("Electric Resistance Water Heater", "mode")],
+                {"Electric Resistance Water Heater": "ModeOverride"},
+                [(-1.0, 12.0)],
+            ),
+            [-1.0],
+        ),
+    ]
+    for plan, action in cases:
+        dwelling = _multi_zone_dwelling()
+        rows = batch_step_with_plan(
+            [dwelling],
+            array("d", action),
+            [_plan(dwelling, ["total_power_w"])],
+            plan,
+            _zero_buffer(1, 1),
+            True,
+        )
+        assert rows[0]["info"].get("error_msg") is None, (plan.layout, rows[0])
+
+
+def _cold_water_heater_pair():
+    from hares import SimulationConfig
+
+    overrides = {"Electric Resistance Water Heater": {"initial_tank_temp_c": 38.0}}
+    config = SimulationConfig(
+        start_time="2019-01-01T00:00:00", duration=600, time_res=60, warmup=None
+    )
+    return (
+        make_dwelling(sim_config=config, overrides=overrides),
+        make_dwelling(sim_config=config, overrides=overrides),
+    )
+
+
+def _water_heater_power_w(dwelling) -> float:
+    equipment = "Electric Resistance Water Heater"
+    heater = next(eq for eq in dwelling.equipment() if eq.name == equipment)
+    power = heater.core_output.electric_w
+    assert power is not None
+    return power
+
+
+def test_action_plan_demand_response_locks_out_and_releases_the_water_heater():
+    """GridEmergency suppresses a cold tank's element through the real plan
+    path, and Normal on the next step restores its heat call."""
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    controlled, baseline = _cold_water_heater_pair()
+    equipment = "Electric Resistance Water Heater"
+    plan = ActionPlan(
+        [(equipment, "level")], {equipment: "DemandResponse"}, [(0.0, 4.0)]
+    )
+
+    def step(level: float) -> None:
+        rows = batch_step_with_plan(
+            [controlled],
+            array("d", [level]),
+            [_plan(controlled, ["total_power_w"])],
+            plan,
+            _zero_buffer(1, 1),
+            False,
+        )
+        assert rows[0]["info"]["warning_count"] == 0
+
+    step(4.0)
+    baseline.step()
+    assert _water_heater_power_w(baseline) > 0.0, "the cold control tank must call for heat"
+    assert _water_heater_power_w(controlled) == 0.0
+
+    step(0.0)
+    assert _water_heater_power_w(controlled) > 0.0
+
+
+def test_action_plan_mode_override_and_release_control_the_water_heater():
+    """Mode Off suppresses a cold tank's element, and MODE_RELEASE restores
+    the heater's own thermostat on the next planned step."""
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    controlled, baseline = _cold_water_heater_pair()
+    equipment = "Electric Resistance Water Heater"
+    plan = ActionPlan(
+        [(equipment, "mode")], {equipment: "ModeOverride"}, [(-1.0, 12.0)]
+    )
+
+    def step(mode: float) -> None:
+        rows = batch_step_with_plan(
+            [controlled],
+            array("d", [mode]),
+            [_plan(controlled, ["total_power_w"])],
+            plan,
+            _zero_buffer(1, 1),
+            False,
+        )
+        assert rows[0]["info"]["warning_count"] == 0
+
+    step(0.0)
+    baseline.step()
+    assert _water_heater_power_w(baseline) > 0.0, "the cold control tank must call for heat"
+    assert _water_heater_power_w(controlled) == 0.0
+
+    step(ActionPlan.MODE_RELEASE)
+    assert _water_heater_power_w(controlled) > 0.0
+
+
+def test_batch_step_with_plan_rejects_an_inverted_battery_soc_window_atomically():
+    """The plan's SOC columns reach Battery validation, which refuses an
+    inverted window before the dwelling steps or the observation is written."""
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    dwelling = _multi_zone_dwelling()
+    plan = ActionPlan(
+        [("Battery", "active_power_w"), ("Battery", "min_soc"), ("Battery", "max_soc")],
+        {"Battery": "PowerSetpoint"},
+        [(-1.0e6, 1.0e6), (0.0, 1.0), (0.0, 1.0)],
+    )
+    buffer = _zero_buffer(1, 1)
+    before = bytes(buffer)
+
+    with pytest.raises(ValueError, match="min_soc.*must be < max_soc"):
+        batch_step_with_plan(
+            [dwelling],
+            array("d", [-1000.0, 0.9, 0.1]),
+            [_plan(dwelling, ["total_power_w"])],
+            plan,
+            buffer,
+            False,
+        )
+
+    assert bytes(buffer) == before
+    assert dwelling.telemetry().timestep_index == 0
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_batch_step_accepts_a_read_only_action_buffer(use_plan):
+    """Both batch paths only read the action buffer, so a read-only view (a
+    frozen array, a read-only memoryview) is accepted without a copy."""
+    from hares._hares import batch_step, batch_step_with_plan
+
+    dwelling = make_dwelling(duration_s=600)
+    action = memoryview(array("d", [21.0])).toreadonly()
+    args = ([dwelling], action, [_plan(dwelling)])
+    if use_plan:
+        rows = batch_step_with_plan(
+            *args, _heating_plan(), _zero_buffer(1, len(_OBS_FIELDS)), False
+        )
+    else:
+        rows = batch_step(
+            *args,
+            _HEATING_LAYOUT,
+            _THERMAL_SIGNAL_TYPES,
+            _SETPOINT_BOUNDS,
+            _zero_buffer(1, len(_OBS_FIELDS)),
+            False,
+        )
+    assert rows[0]["info"]["warning_count"] == 0
+
+
+def test_batch_step_refuses_overlapping_action_and_observation_buffers():
+    """The batch reads the action row while writing the observation row, so
+    one buffer cannot serve both."""
+    from hares._hares import batch_step
+
+    dwelling = make_dwelling(duration_s=600)
+    buffer = array("d", [21.0])
+    with pytest.raises(ValueError, match="must not overlap"):
+        batch_step(
+            [dwelling],
+            buffer,
+            [_plan(dwelling, ["total_power_w"])],
+            _HEATING_LAYOUT,
+            _THERMAL_SIGNAL_TYPES,
+            _SETPOINT_BOUNDS,
+            buffer,
+        )
+    assert dwelling.telemetry().timestep_index == 0
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_batch_step_refuses_partially_overlapping_action_and_observation_buffers(use_plan):
+    """Overlap anywhere in the two ranges is refused before either home steps."""
+    from hares._hares import batch_step, batch_step_with_plan
+
+    dwellings = [make_dwelling(duration_s=600) for _ in range(2)]
+    backing = array("d", [21.0, 21.0, 0.0])
+    actions = memoryview(backing)[:2]
+    observations = memoryview(backing)[1:]
+    plans = [_plan(dwelling, ["total_power_w"]) for dwelling in dwellings]
+
+    with pytest.raises(ValueError, match="must not overlap"):
+        if use_plan:
+            batch_step_with_plan(
+                dwellings, actions, plans, _heating_plan(), observations, False
+            )
+        else:
+            batch_step(
+                dwellings,
+                actions,
+                plans,
+                _HEATING_LAYOUT,
+                _THERMAL_SIGNAL_TYPES,
+                _SETPOINT_BOUNDS,
+                observations,
+                False,
+            )
+
+    assert all(dwelling.telemetry().timestep_index == 0 for dwelling in dwellings)
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_batch_step_allows_an_empty_observation_view_inside_action_allocation(use_plan):
+    """A zero-length observation view spans no bytes even when its pointer
+    lies inside the action allocation, so it cannot alias the actions."""
+    from hares._hares import ActionPlan, batch_step, batch_step_with_plan
+
+    dwelling = make_dwelling(duration_s=600)
+    backing = array("d", [21.0, 24.0])
+    empty_observation = memoryview(backing)[1:1]
+    layout = [("Gas Furnace", "heat_c"), ("Gas Furnace", "cool_c")]
+    signal_types = {"Gas Furnace": "ThermalSetpoint"}
+    bounds = _SETPOINT_BOUNDS * 2
+
+    if use_plan:
+        rows = batch_step_with_plan(
+            [dwelling],
+            backing,
+            [_plan(dwelling, [])],
+            ActionPlan(layout, signal_types, bounds),
+            empty_observation,
+            False,
+        )
+    else:
+        rows = batch_step(
+            [dwelling],
+            backing,
+            [_plan(dwelling, [])],
+            layout,
+            signal_types,
+            bounds,
+            empty_observation,
+            False,
+        )
+
+    assert len(rows) == 1
+    assert dwelling.telemetry().timestep_index == 1
+
+
 def test_batch_step_with_plan_matches_the_legacy_path_bitwise():
     from hares._hares import batch_step, batch_step_with_plan
 

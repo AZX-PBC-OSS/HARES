@@ -350,6 +350,65 @@ def test_sorted_action_layout_preserves_equipment_sort_order():
     assert type_by_equip["B"] == "PowerSetpoint"
 
 
+def test_infer_signal_type_covers_the_expanded_vocabulary():
+    from hares.rl.gym_env import _infer_signal_type
+
+    assert _infer_signal_type(["var"]) == "ReactiveSetpoint"
+    assert _infer_signal_type(["mode"]) == "ModeOverride"
+    assert _infer_signal_type(["level"]) == "DemandResponse"
+    assert _infer_signal_type(["duration_s"]) == "DemandResponse"
+    assert (
+        _infer_signal_type(["duration_s_present", "duration_s", "level"])
+        == "DemandResponse"
+    )
+    # A real power field still names the power setpoint, whose SOC window
+    # rides the same columns; the legacy inference is unchanged.
+    assert _infer_signal_type(["active_power_w", "min_soc", "max_soc"]) == "PowerSetpoint"
+    assert _infer_signal_type(["reactive_power_var"]) == "PowerSetpoint"
+    assert _infer_signal_type(["min_soc", "max_soc"]) == "SOCTarget"
+
+
+def test_build_control_signal_covers_the_expanded_vocabulary():
+    from hares import DRLevel, Mode
+    from hares._hares import ActionPlan
+    from hares.rl.gym_env import build_control_signal
+
+    power = build_control_signal(
+        "PowerSetpoint", {"active_power_w": 1000.0, "min_soc": 0.2, "max_soc": 0.9}
+    ).to_dict()
+    assert power["type"] == "PowerSetpoint"
+    assert power["min_soc"] == 0.2
+    assert power["max_soc"] == 0.9
+
+    reactive = build_control_signal("ReactiveSetpoint", {"var": -250.0}).to_dict()
+    assert reactive["type"] == "ReactiveSetpoint"
+    assert reactive["var"] == -250.0
+    reactive_alias = build_control_signal(
+        "ReactiveSetpoint", {"reactive_power_var": -250.0}
+    ).to_dict()
+    assert reactive_alias == reactive
+
+    mode = build_control_signal("ModeOverride", {"mode": float(Mode.Defrost.code)}).to_dict()
+    assert mode == {"type": "ModeOverride", "mode": "Defrost"}
+
+    release = build_control_signal(
+        "ModeOverride", {"mode": ActionPlan.MODE_RELEASE}
+    ).to_dict()
+    assert release == {"type": "ModeOverrideRelease"}
+
+    dr = build_control_signal(
+        "DemandResponse",
+        {"level": float(DRLevel.High.code), "duration_s": 600.0, "duration_s_present": 1.0},
+    ).to_dict()
+    assert dr == {"type": "DemandResponse", "level": "High", "duration_s": 600.0}
+
+    dr_absent = build_control_signal(
+        "DemandResponse",
+        {"level": float(DRLevel.High.code), "duration_s": 600.0, "duration_s_present": 0.0},
+    ).to_dict()
+    assert dr_absent == {"type": "DemandResponse", "level": "High"}
+
+
 def test_vec_gym_step_batch_shape():
     dwellings = [_make_dwelling(seed=i) for i in range(4)]
     env = VecDwellingGymEnv(

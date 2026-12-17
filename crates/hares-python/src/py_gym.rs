@@ -8,16 +8,18 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
+use hares_core::{ActionPlan, PreparedActionRow};
+
 use hares_types::panic_hook::{self, PanicHookGuard};
 use pyo3::Python;
-use pyo3::buffer::{Element, PyUntypedBuffer};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
 
-use crate::py_action_plan::{CompiledActionPlan, PyActionPlan};
+use crate::buffer::{F64Buffer, buffers_overlap};
+use crate::py_action_plan::PyActionPlan;
 use crate::py_dwelling::{
     PyDwelling, StepFailure, step_result_to_py_dict, to_py_err, zone_keys_for_step,
 };
@@ -128,65 +130,6 @@ fn observe_environment_into(
     })
 }
 
-/// A validated `float64` Python buffer export.
-///
-/// Wraps [`PyUntypedBuffer`] directly instead of `PyBuffer<f64>` because
-/// `PyUntypedBuffer::into_typed::<f64>` rejects misaligned base pointers even
-/// when `item_count() == 0`, while CPython's empty `array.array("d")` exports
-/// a static 1-byte dummy pointer whose alignment is linker-dependent.
-/// Non-empty buffers are still required to be non-null and `f64`-aligned.
-pub(crate) struct F64Buffer(PyUntypedBuffer);
-
-impl F64Buffer {
-    pub(crate) fn get(
-        obj: &Bound<'_, PyAny>,
-        format_err: &'static str,
-        align_err: &'static str,
-    ) -> PyResult<Self> {
-        let buffer = PyUntypedBuffer::get(obj).map_err(|_| PyValueError::new_err(format_err))?;
-        if buffer.item_size() != std::mem::size_of::<f64>()
-            || !f64::is_compatible_format(buffer.format())
-        {
-            return Err(PyValueError::new_err(format_err));
-        }
-        if buffer.item_count() > 0
-            && (buffer.buf_ptr().is_null()
-                || buffer.buf_ptr().align_offset(std::mem::align_of::<f64>()) != 0)
-        {
-            return Err(PyValueError::new_err(align_err));
-        }
-        Ok(Self(buffer))
-    }
-
-    pub(crate) fn readonly(&self) -> bool {
-        self.0.readonly()
-    }
-
-    pub(crate) fn item_count(&self) -> usize {
-        self.0.item_count()
-    }
-
-    pub(crate) fn dimensions(&self) -> usize {
-        self.0.dimensions()
-    }
-
-    pub(crate) fn shape(&self) -> &[usize] {
-        self.0.shape()
-    }
-
-    pub(crate) fn strides(&self) -> &[isize] {
-        self.0.strides()
-    }
-
-    pub(crate) fn is_c_contiguous(&self) -> bool {
-        self.0.is_c_contiguous()
-    }
-
-    pub(crate) fn buf_ptr(&self) -> *mut std::ffi::c_void {
-        self.0.buf_ptr()
-    }
-}
-
 /// A readable `f64` view of `obj`'s buffer. The batch's action buffer is
 /// the vector environment's own `(n_envs, n_actions)` array, read in
 /// place, one row per dwelling: the observation path's zero-copy channel
@@ -236,6 +179,7 @@ fn assert_contiguous_f64(buffer: &F64Buffer) -> PyResult<()> {
 /// writes: the F64Buffer export is held alive across the parallel section,
 /// the buffer is writable and C-contiguous, and no other writer touches it
 /// while the batch runs.
+#[derive(Clone, Copy)]
 struct SendObsPtr(*mut f64);
 #[expect(
     unsafe_code,
@@ -247,14 +191,6 @@ unsafe impl Send for SendObsPtr {}
     reason = "as for Send: the buffer export outlives the parallel section and only this batch writes it"
 )]
 unsafe impl Sync for SendObsPtr {}
-
-impl Clone for SendObsPtr {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl Copy for SendObsPtr {}
 
 /// Thin wrapper around a raw pointer to [`PyDwelling`] that is `Send + Sync`.
 ///
@@ -278,6 +214,24 @@ unsafe impl Send for SendDwellingPtr {}
 )]
 unsafe impl Sync for SendDwellingPtr {}
 
+/// The action buffer's base pointer, `Send + Sync` for the detached read: the
+/// F64Buffer export is held alive across the detached section, the batch only
+/// reads the C-contiguous buffer, which does not overlap the observation buffer
+/// (refused up front by [`buffers_overlap`]), and the caller guarantees no
+/// other thread mutates it for the duration of the call.
+#[derive(Clone, Copy)]
+struct SendActionPtr(*const f64);
+#[expect(
+    unsafe_code,
+    reason = "the F64Buffer export is held alive across the detached section, the batch only reads the C-contiguous buffer, which is disjoint from the observation buffer, and the caller guarantees no concurrent writer"
+)]
+unsafe impl Send for SendActionPtr {}
+#[expect(
+    unsafe_code,
+    reason = "as for Send: the export outlives the detached section, the batch only reads it, and no concurrent writer touches it"
+)]
+unsafe impl Sync for SendActionPtr {}
+
 /// The engine's declared action-field bounds: one `(low, high)` pair per
 /// named field. This is the canonical table: the gym's action space is
 /// built from it, every clip path clamps to it, and the gym's Python-side
@@ -287,22 +241,27 @@ fn field_bounds_entries() -> &'static [(&'static str, (f64, f64))] {
         ("connected", (0.0, 1.0)),
         ("cool_c", (-50.0, 80.0)),
         ("cooling_setpoint_c", (-50.0, 80.0)),
+        ("duration_s", (0.0, 1.0e6)),
+        ("duration_s_present", (0.0, 1.0)),
         ("duty_cycle", (0.0, 1.0)),
         ("enabled", (0.0, 1.0)),
         ("fraction", (0.0, 1.0)),
         ("heat_c", (-50.0, 80.0)),
         ("heating_setpoint_c", (-50.0, 80.0)),
+        ("level", (0.0, 4.0)),
         ("load_fraction", (0.0, 1.0)),
         ("max_rh", (0.0, 1.0)),
         ("max_soc", (0.0, 1.0)),
         ("min_rh", (0.0, 1.0)),
         ("min_soc", (0.0, 1.0)),
+        ("mode", (-1.0, 12.0)),
         ("on_fraction", (0.0, 1.0)),
         ("setpoint_c", (-50.0, 80.0)),
         ("soc", (0.0, 1.0)),
         ("solar_only_charging", (0.0, 1.0)),
         ("target_rh", (0.0, 1.0)),
         ("target_soc", (0.0, 1.0)),
+        ("var", (-1.0e6, 1.0e6)),
     ]
 }
 
@@ -603,16 +562,17 @@ fn row_step_exception(py: Python<'_>, dwelling: &PyDwelling, failure: &StepFailu
 }
 
 /// The detached Phase 1 validation for one environment: the deadband band
-/// range, the finiteness screen in layout order, the in-place clamp, and the
-/// equipment's queue-time acceptance, all under one read-only lock. Returns
-/// the clamped-value count.
+/// range, the finite/discrete screen and continuous clamp into `prepared`,
+/// and the equipment's queue-time acceptance, all under one read-only lock.
+/// Returns the clamped-value count.
 fn validate_plan_row(
     dwelling: &PyDwelling,
-    compiled: &CompiledActionPlan,
-    row: &mut [f64],
+    plan: &ActionPlan,
+    raw: &[f64],
+    prepared: &mut PreparedActionRow,
 ) -> Result<u64, String> {
     let guard = dwelling.acquire_string().map_err(|failure| failure.msg())?;
-    for column in compiled.deadband_columns() {
+    for column in plan.deadband_columns() {
         let (min, max) = guard
             .band_range_of(&column.equipment)
             .map_err(|err| err.to_string())?
@@ -632,17 +592,10 @@ fn validate_plan_row(
             ));
         }
     }
-    for (idx, column) in compiled.columns().iter().enumerate() {
-        let raw_value = row[idx];
-        if !raw_value.is_finite() {
-            return Err(format!(
-                "action value at index {idx} for {}.{} is not finite: {raw_value}",
-                column.equipment, column.field,
-            ));
-        }
-    }
-    let clamped_count = compiled.clamp_row(row);
-    compiled.try_for_each_signal(row, |equipment, signal| {
+    let clamped_count = plan
+        .prepare_row(raw, prepared)
+        .map_err(|err| err.to_string())?;
+    plan.try_for_each_signal(prepared, |equipment, signal| {
         let (result, recorded) =
             dwelling.scope_equipment_error(|| guard.check_control(equipment, &signal));
         debug_assert!(
@@ -661,10 +614,11 @@ fn validate_plan_row(
 #[allow(clippy::too_many_arguments)]
 fn execute_env(
     dwelling: &PyDwelling,
-    compiled: &CompiledActionPlan,
+    plan: &ActionPlan,
     row: Option<&[f64]>,
+    prepared: &mut PreparedActionRow,
     clamped_count: u64,
-    plan: &hares_core::ObservationPlan,
+    observation_plan: &hares_core::ObservationPlan,
     obs_out: &mut [f64],
     include_step_dict: bool,
     scratch: &mut Option<hares_core::StepResult>,
@@ -677,10 +631,16 @@ fn execute_env(
             if matches!(entry, BatchEntry::Planned)
                 && let Some(row) = row.filter(|row| !row.is_empty())
             {
+                // Phase 1 already validated this row; re-preparing reads the
+                // same raw values into the worker's scratch, so the signals
+                // are built from the plan's own validated output with no
+                // matrix copy.
+                plan.prepare_row(row, prepared)
+                    .map_err(|err| StepFailure::message(err.to_string(), false))?;
                 guard
                     .record_clamped_actions(clamped_count)
                     .map_err(|err| as_step_failure(err, guard.has_terminal_error()))?;
-                compiled.try_for_each_signal(row, |equipment, signal| {
+                plan.try_for_each_signal(prepared, |equipment, signal| {
                     let terminal_preexisting = guard.has_terminal_error();
                     let apply =
                         || guard.apply_control_validated_arc(Arc::clone(equipment), signal, None);
@@ -710,7 +670,7 @@ fn execute_env(
             Ok(step_and_observe(
                 dwelling,
                 &mut guard,
-                plan,
+                observation_plan,
                 obs_out,
                 include_step_dict,
                 scratch,
@@ -725,7 +685,7 @@ fn execute_env(
             // ends the environment, carrying the last observation when it can
             // still be read.
             let observation_error =
-                observe_environment_into(dwelling, plan, obs_out, env_index).err();
+                observe_environment_into(dwelling, observation_plan, obs_out, env_index).err();
             assemble_env_result(BatchEnvOutcome {
                 step: None,
                 step_failure: Some(step_failure),
@@ -739,7 +699,7 @@ fn execute_env(
                 dwelling.mark_poisoned();
             }
             let observation_error =
-                observe_environment_into(dwelling, plan, obs_out, env_index).err();
+                observe_environment_into(dwelling, observation_plan, obs_out, env_index).err();
             assemble_env_result(BatchEnvOutcome {
                 step: None,
                 step_failure: Some(StepFailure::message(
@@ -782,21 +742,27 @@ fn has_duplicate_dwelling_handles(dwellings: &[Py<PyDwelling>]) -> bool {
 /// steps (with earlier rows' controls already queued).
 fn run_legacy_attached(
     borrows: &[PyRef<'_, PyDwelling>],
-    compiled: &CompiledActionPlan,
-    rows: Option<&mut [f64]>,
+    plan: &ActionPlan,
+    raw: Option<&[f64]>,
     width: usize,
 ) -> PyResult<()> {
-    let Some(rows) = rows.filter(|_| width > 0) else {
+    let Some(raw) = raw.filter(|_| width > 0) else {
         return Ok(());
     };
+    let mut prepared = PreparedActionRow::new();
     let mut clamped_counts = vec![0u64; borrows.len()];
     for (idx, dwelling) in borrows.iter().enumerate() {
-        let row = &mut rows[idx * width..(idx + 1) * width];
+        let row = &raw[idx * width..(idx + 1) * width];
         clamped_counts[idx] =
-            validate_plan_row(dwelling, compiled, row).map_err(PyValueError::new_err)?;
+            validate_plan_row(dwelling, plan, row, &mut prepared).map_err(PyValueError::new_err)?;
     }
     for (idx, dwelling) in borrows.iter().enumerate() {
-        let row = &rows[idx * width..(idx + 1) * width];
+        let row = &raw[idx * width..(idx + 1) * width];
+        // Phase 1 validated this row, so the re-prepare cannot fail; it reads
+        // the same raw values into the reusable scratch without a matrix
+        // copy.
+        plan.prepare_row(row, &mut prepared)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
         // The clamp count is the acting dwelling's own, recorded on its run
         // health immediately before its signals apply; a refused call above
         // reached no dwelling and records nothing.
@@ -807,7 +773,7 @@ fn run_legacy_attached(
         guard
             .record_clamped_actions(clamped_counts[idx])
             .map_err(to_py_err)?;
-        compiled.try_for_each_signal(row, |equipment, signal| {
+        plan.try_for_each_signal(&prepared, |equipment, signal| {
             let (result, recorded) = dwelling.scope_equipment_error(|| {
                 guard.apply_control_validated_arc(Arc::clone(equipment), signal, None)
             });
@@ -834,7 +800,7 @@ fn batch_step_impl(
     actions: Option<&Bound<'_, PyAny>>,
     plans: Vec<Py<PyObservationPlan>>,
     action_width: usize,
-    compile: impl FnOnce() -> Result<Arc<CompiledActionPlan>, String>,
+    compile: impl FnOnce() -> Result<Arc<ActionPlan>, String>,
     obs_out: &Bound<'_, PyAny>,
     include_step_dict: bool,
     entry: BatchEntry,
@@ -961,6 +927,18 @@ fn batch_step_impl(
     }
     assert_contiguous_f64(&obs_buffer)?;
 
+    // The action and observation buffers must be disjoint: the batch reads
+    // the action row while writing the observation row, so an aliased pair
+    // would race one against the other.
+    if let Some(buffer) = &action_buffer
+        && buffers_overlap(buffer, &obs_buffer)
+    {
+        return Err(PyValueError::new_err(
+            "the action buffer and the observation buffer must not overlap: the batch \
+             reads the actions while writing the observations",
+        ));
+    }
+
     // The plan compiles only after every buffer and plan-list check passed,
     // so a malformed buffer is refused before a mapping fault.
     let compiled = compile().map_err(PyValueError::new_err)?;
@@ -983,45 +961,70 @@ fn batch_step_impl(
         unsafe { slice::from_raw_parts_mut((ptr.0).add(env_index * width), width) }
     };
 
-    // Bulk-copy the action matrix into one owned buffer while the GIL is
-    // held, then drop the F64Buffer before releasing the GIL: no buffer
-    // pointer crosses the detached section.
-    let mut action_rows: Option<Vec<f64>> = match action_buffer.as_ref() {
-        Some(buffer) => {
-            #[expect(
-                unsafe_code,
-                reason = "F64Buffer guarantees float64 format, non-null pointer, and alignment on non-empty buffers and the contiguity check guarantees the row layout; the copy runs on the calling thread with the GIL held, so no writer can touch the floats while they are read"
-            )]
-            let view = if buffer.item_count() == 0 {
-                &[]
-            } else {
-                unsafe {
-                    slice::from_raw_parts(buffer.buf_ptr().cast::<f64>(), buffer.item_count())
-                }
-            };
-            Some(view.to_vec())
+    // The action buffer is read in place, so no action matrix is copied.
+    // Planned execution keeps the export alive across the detached section;
+    // legacy consumes it attached and releases it before detaching. The
+    // overlap check above rules out the batch's own observation write
+    // aliasing it, and the caller guarantees no concurrent writer.
+    let mut action_ptr = action_buffer
+        .as_ref()
+        .map(|buffer| SendActionPtr(buffer.buf_ptr().cast::<f64>()));
+    let action_count = action_buffer
+        .as_ref()
+        .map_or(0, crate::buffer::F64Buffer::item_count);
+    #[expect(
+        unsafe_code,
+        reason = "F64Buffer guarantees float64 format, non-null pointer, and alignment on non-empty buffers; the buffer is C-contiguous and disjoint from the observation buffer, planned execution holds the export alive across its detached reads, and the caller guarantees no concurrent writer"
+    )]
+    let action_row = |env_index: usize, ptr: SendActionPtr, width: usize| -> &[f64] {
+        if width == 0 {
+            return &[];
         }
-        None => None,
+        // SAFETY: the batch only reads the C-contiguous action buffer, which
+        // holds dwellings.len() * action_width floats (non-empty because
+        // width > 0, so F64Buffer verified non-null and f64-aligned), and the F64Buffer
+        // keeps the export alive for the read's duration; no other writer
+        // touches it.
+        unsafe { slice::from_raw_parts(ptr.0.add(env_index * width), width) }
     };
-    drop(action_buffer);
 
     let mut clamped_counts = match entry {
         BatchEntry::Legacy => {
-            run_legacy_attached(
-                &borrows,
-                &compiled,
-                action_rows.as_deref_mut(),
-                action_width,
-            )?;
+            // The attached pre-pass runs with the GIL held, so it reads the
+            // buffer directly.
+            #[expect(
+                unsafe_code,
+                reason = "the action buffer is C-contiguous, holds exactly item_count floats, and the F64Buffer keeps it alive while the GIL is held"
+            )]
+            let action_view: Option<&[f64]> = action_ptr.map(|ptr| {
+                if action_count == 0 {
+                    &[]
+                } else {
+                    unsafe { slice::from_raw_parts(ptr.0, action_count) }
+                }
+            });
+            run_legacy_attached(&borrows, &compiled, action_view, action_width)?;
             Vec::new()
         }
         BatchEntry::Planned => {
-            if action_rows.is_some() && action_width > 0 {
+            if action_ptr.is_some() && action_width > 0 {
                 vec![0u64; borrows.len()]
             } else {
                 Vec::new()
             }
         }
+    };
+
+    let action_buffer = match entry {
+        BatchEntry::Legacy => {
+            // Legacy consumed every action while attached. Do not carry a
+            // raw action slice or the export into detached stepping, where
+            // only the planned path reads actions.
+            action_ptr = None;
+            drop(action_buffer);
+            None
+        }
+        BatchEntry::Planned => action_buffer,
     };
 
     let ptrs: Vec<SendDwellingPtr> = borrows
@@ -1049,14 +1052,14 @@ fn batch_step_impl(
         // avoids a second Rayon barrier, cross-core Mutex bounce, and
         // per-environment Result allocation while keeping the GIL released and
         // preserving lowest-index error/panic precedence before any mutation or
-        // observation write.
-        let planned_validation = if matches!(entry, BatchEntry::Planned) && action_width > 0 {
-            action_rows.as_deref_mut()
-        } else {
-            None
-        };
-        if let Some(rows) = planned_validation {
-            for (idx, row) in rows.chunks_mut(action_width).enumerate() {
+        // observation write. One reusable scratch serves every row.
+        if matches!(entry, BatchEntry::Planned)
+            && action_width > 0
+            && let Some(ptr) = action_ptr
+        {
+            let mut scratch = PreparedActionRow::new();
+            for idx in 0..ptrs.len() {
+                let row = action_row(idx, ptr, action_width);
                 // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling>
                 // handles keep the objects alive, and acquire_string locks
                 // the internal Mutex<Dwelling>.
@@ -1066,7 +1069,7 @@ fn batch_step_impl(
                 )]
                 let dwelling = unsafe { &*ptrs[idx].0 };
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    validate_plan_row(dwelling, &compiled, row)
+                    validate_plan_row(dwelling, &compiled, row, &mut scratch)
                 }))
                 .map_err(Phase1Error::Panicked)
                 .and_then(|result| result.map_err(Phase1Error::Rejected));
@@ -1078,15 +1081,18 @@ fn batch_step_impl(
         }
 
         // Detached Phase 2: one execution lock per environment on the Rayon
-        // pool. The scratch result is initialized lazily per worker only when
-        // no step dict is requested.
-        let rows = action_rows.as_deref();
+        // pool. The worker's scratch holds the lazy step result and the
+        // reusable prepared row.
         let executed = ptrs
             .par_iter()
             .enumerate()
             .map_init(
-                || None,
-                |scratch: &mut Option<hares_core::StepResult>, (idx, SendDwellingPtr(ptr))| {
+                || (None, PreparedActionRow::new()),
+                |(
+                    scratch,
+                    prepared,
+                ): &mut (Option<hares_core::StepResult>, PreparedActionRow),
+                 (idx, SendDwellingPtr(ptr))| {
                     // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling>
                     // handles keep the objects alive, and execute_env locks the
                     // internal Mutex<Dwelling>.
@@ -1095,12 +1101,13 @@ fn batch_step_impl(
                         reason = "the PyRef borrows and Py<PyDwelling> handles keep the objects alive, and execute_env locks the internal Mutex<Dwelling>"
                     )]
                     let dwelling = unsafe { &**ptr };
-                    let row = rows.map(|rows| &rows[idx * action_width..(idx + 1) * action_width]);
+                    let row = action_ptr.map(|ptr| action_row(idx, ptr, action_width));
                     let clamped_count = clamped_counts.get(idx).copied().unwrap_or(0);
                     execute_env(
                         dwelling,
                         &compiled,
                         row,
+                        prepared,
                         clamped_count,
                         &plan_handles[idx],
                         obs_row(idx, obs_ptr, n_fields),
@@ -1115,6 +1122,7 @@ fn batch_step_impl(
         (None, executed)
     });
     drop(obs_buffer);
+    drop(action_buffer);
 
     if let Some(error) = phase1_error {
         return match error {
@@ -1184,7 +1192,8 @@ enum Phase1Error {
 ///
 /// `actions` is a C-contiguous `(n_envs, n_actions)` float64 buffer
 /// protocol view (a numpy array among them), read in place, one row per
-/// dwelling: the observation path's zero-copy channel in reverse. `None`
+/// dwelling: the observation path's zero-copy channel in reverse. A
+/// read-only view is accepted, and it must not overlap `obs_out`. `None`
 /// steps every dwelling with no actions. A multi-dimensional buffer whose
 /// declared shape is not `(n_envs, n_actions)` is a refused call naming
 /// the expected and the received shape, no coercion: the buffer is read
@@ -1253,8 +1262,9 @@ pub fn batch_step_py(
         plans,
         action_width,
         || {
-            CompiledActionPlan::compile(&action_layout, &signal_type_by_equipment, &action_bounds)
+            ActionPlan::compile(&action_layout, &signal_type_by_equipment, &action_bounds)
                 .map(Arc::new)
+                .map_err(|err| err.to_string())
         },
         obs_out,
         include_step_dict,
@@ -1281,7 +1291,8 @@ pub fn batch_step_py(
 /// - no dwelling configures `health_policy.max_clamped_actions` (the parallel
 ///   execution cannot report the health-policy violation atomically); and
 /// - the caller guarantees no other thread mutates a dwelling for the
-///   duration of the call.
+///   duration of the call, and (when `actions` is given) no other thread
+///   mutates the action buffer while the batch reads it.
 ///
 /// The first two preconditions are checked under the GIL and refused with
 /// `ValueError`. Legacy `batch_step` is the compatibility path outside these
@@ -2268,11 +2279,11 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// The setpoint plan's compiled form, built through the same
-    /// `CompiledActionPlan::compile` the Python `ActionPlan` constructor uses.
-    fn setpoint_plan(layout: Vec<(String, String)>, bounds: Vec<(f64, f64)>) -> CompiledActionPlan {
+    /// `ActionPlan::compile` the Python `ActionPlan` constructor uses.
+    fn setpoint_plan(layout: Vec<(String, String)>, bounds: Vec<(f64, f64)>) -> ActionPlan {
         let mut signal_types = HashMap::new();
         signal_types.insert("Gas Furnace".to_string(), "ThermalSetpoint".to_string());
-        CompiledActionPlan::compile(&layout, &signal_types, &bounds).expect("the plan compiles")
+        ActionPlan::compile(&layout, &signal_types, &bounds).expect("the plan compiles")
     }
 
     fn setpoint_observation_plan(
@@ -2407,16 +2418,19 @@ mod tests {
             let layout = vec![("Gas Furnace".to_string(), "heating_setpoint_c".to_string())];
             let compiled = setpoint_plan(layout, vec![(-50.0, 80.0)]);
             let mut observations = vec![0.0f64; n_envs];
+            let mut prepared = PreparedActionRow::new();
             for (idx, dwelling) in dwellings.iter().enumerate() {
-                let mut row = vec![21.0f64];
+                let raw = vec![21.0f64];
                 let dwelling_ref = dwelling.bind(py).borrow();
                 let mut guard = dwelling_ref.acquire().expect("not poisoned");
-                let clamped = compiled.clamp_row(&mut row);
+                let clamped = compiled
+                    .prepare_row(&raw, &mut prepared)
+                    .expect("the row prepares");
                 guard
                     .record_clamped_actions(clamped)
                     .expect("the record lands");
                 compiled
-                    .try_for_each_signal(&row, |equipment, signal| {
+                    .try_for_each_signal(&prepared, |equipment, signal| {
                         guard.apply_control_validated_arc(Arc::clone(equipment), signal, None)
                     })
                     .expect("the signals apply");
@@ -2737,8 +2751,7 @@ mod tests {
                 let dwelling = base_dwelling(py);
                 let observation_plan = setpoint_observation_plan(py, &dwelling);
                 let compiled = if empty_action_buffer {
-                    CompiledActionPlan::compile(&[], &HashMap::new(), &[])
-                        .expect("the empty plan compiles")
+                    ActionPlan::compile(&[], &HashMap::new(), &[]).expect("the empty plan compiles")
                 } else {
                     setpoint_plan(
                         vec![("Gas Furnace".to_string(), "heat_c".to_string())],

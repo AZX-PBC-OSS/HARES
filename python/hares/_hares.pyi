@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime
 from abc import abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Buffer, Callable, Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, Never
@@ -251,6 +251,11 @@ class Mode:
     def on() -> Mode: ...
     @staticmethod
     def from_str(name: str) -> Mode: ...
+    @staticmethod
+    def from_code(code: int) -> Mode: ...
+    @property
+    def code(self) -> int: ...
+    def __int__(self) -> int: ...
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
@@ -277,6 +282,11 @@ class DRLevel:
     def grid_emergency() -> DRLevel: ...
     @staticmethod
     def from_str(name: str) -> DRLevel: ...
+    @staticmethod
+    def from_code(code: int) -> DRLevel: ...
+    @property
+    def code(self) -> int: ...
+    def __int__(self) -> int: ...
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
@@ -5078,7 +5088,7 @@ class Dwelling:
     def reset_with_seed(self, seed: int) -> None: ...
     def reseed(self, seed: int) -> None: ...
     def observation_plan(self, fields: list[str]) -> ObservationPlan: ...
-    def observe_into(self, plan: ObservationPlan, out: Any) -> None: ...
+    def observe_into(self, plan: ObservationPlan, out: Buffer) -> None: ...
     def save_state(self) -> bytes: ...
     def load_state(self, state: bytes) -> None: ...
     def snapshot_state(self) -> bytes: ...
@@ -5230,9 +5240,14 @@ class ActionPlan:
     mapping from a flat action row to control signals. Compilation validates
     everything decidable without a dwelling (duplicate and case-variant
     duplicate fields, removed action keys, unknown signal types, a
-    ``deadband_c`` column with no setpoint, malformed bounds) and raises
-    ``ValueError`` on the first fault. A compiled plan is immutable and can be
-    reused for every step of an episode."""
+    ``deadband_c`` column with no setpoint, an unknown ``ReactiveSetpoint``
+    field, a missing required discrete column, a ``duration_s_present``
+    without a ``duration_s``, malformed bounds) and raises ``ValueError`` on
+    the first fault. A compiled plan is immutable and can be reused for every
+    step of an episode."""
+
+    MODE_RELEASE: float
+    """The action value (``-1.0``) that releases a stored mode override."""
 
     def __init__(
         self,
@@ -5279,12 +5294,12 @@ class ActionPlan:
 # failure. Sibling environments are unaffected.
 def batch_step(
     dwellings: list[Dwelling],
-    actions: Any | None,
+    actions: Buffer | None,
     plans: list[ObservationPlan],
     action_layout: list[tuple[str, str]],
     signal_type_by_equipment: dict[str, str],
     action_bounds: list[tuple[float, float]],
-    obs_out: Any,
+    obs_out: Buffer,
     include_step_dict: bool = False,
 ) -> list[dict[str, Any]]: ...
 
@@ -5303,7 +5318,8 @@ def batch_step(
 # repeated handle would be stepped twice); no dwelling configures
 # health_policy.max_clamped_actions (the parallel execution cannot report the
 # health-policy violation atomically); and the caller guarantees no other
-# thread mutates a dwelling for the duration of the call. The first two are
+# thread mutates a dwelling, or the action buffer while the batch reads it,
+# for the duration of the call. The first two are
 # checked under the GIL and refused with ValueError. Legacy batch_step is the
 # compatibility path outside these preconditions.
 #
@@ -5311,10 +5327,10 @@ def batch_step(
 # ActionPlan compiled from the same layout the caller steps.
 def batch_step_with_plan(
     dwellings: list[Dwelling],
-    actions: Any | None,
+    actions: Buffer | None,
     plans: list[ObservationPlan],
     plan: ActionPlan,
-    obs_out: Any,
+    obs_out: Buffer,
     include_step_dict: bool = False,
 ) -> list[dict[str, Any]]: ...
 
