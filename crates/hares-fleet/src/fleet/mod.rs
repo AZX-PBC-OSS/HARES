@@ -1,6 +1,7 @@
 //! Fleet-level parallel dwelling simulation: the report and error types
 //! shared by the fleet's runners, the cached worker pool, and the submodules
-//! for batch simulation, stepping, time-grid alignment and ResStock discovery.
+//! for batch simulation, stepping, observation planning, time-grid alignment
+//! and ResStock discovery.
 
 use hares_core::RunResult;
 use hares_types::HaresError;
@@ -8,6 +9,7 @@ use rayon::ThreadPoolBuilder;
 use thiserror::Error;
 
 mod batch;
+mod observation;
 mod resstock;
 mod snapshot;
 mod steppable;
@@ -17,6 +19,7 @@ mod time_grid;
 mod tests;
 
 pub use batch::Fleet;
+pub use observation::{BatchObservationPlan, FleetObservationPlan};
 pub use snapshot::FleetSnapshot;
 pub use steppable::SteppableFleet;
 
@@ -228,6 +231,28 @@ pub enum FleetError {
         bldg_id: i64,
         message: String,
     },
+    #[error(
+        "cannot compile a fleet observation plan over zero dwellings: the plan resolves its \
+         fields against the fleet's homes"
+    )]
+    EmptyObservationPlanDwellings,
+    #[error(
+        "observation field `{field}` resolves on no dwelling of the fleet: at least one home must \
+         carry the field, or the plan would fill it with a placeholder on every row"
+    )]
+    UnresolvedObservationField { field: String },
+    #[error("dwelling {bldg_id} at index {index} refused the observation field list: {source}")]
+    ObservationPlanRejected {
+        index: usize,
+        bldg_id: i64,
+        #[source]
+        source: HaresError,
+    },
+    #[error(
+        "the observation plan belongs to fleet {plan}, not fleet {fleet}: a plan fills only the \
+         roster it was compiled over"
+    )]
+    PlanFleetMismatch { plan: u64, fleet: u64 },
     #[error("restoring dwelling {bldg_id} at index {index} failed: {source}")]
     RestoreFailed {
         index: usize,

@@ -2,6 +2,7 @@
 //! timestep at a time, in parallel.
 
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hares_core::{Dwelling, DwellingConfig, DwellingTelemetry, StepResult};
 use hares_types::panic_hook::{self, PanicHookGuard, record_double_panic_prevented};
@@ -12,8 +13,24 @@ use rayon::prelude::*;
 use super::batch::build_dwelling_isolated;
 use super::{DwellingBuildError, FleetError, Result, SimError};
 
+/// The source of [`SteppableFleet`]'s process-unique identity: every
+/// construction takes the next value, so a plan compiled over one fleet is
+/// recognizable when it is offered to another.
+static NEXT_FLEET_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The process-unique identity for a newly built fleet.
+fn next_fleet_id() -> u64 {
+    // Relaxed ordering: identity only needs each `fetch_add` to hand out a
+    // distinct value, and the atomicity of the operation guarantees that
+    // without ordering this counter against any other memory.
+    NEXT_FLEET_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Fleet runner that owns initialized dwellings and advances one timestep at a time.
 pub struct SteppableFleet {
+    /// The fleet's process-unique identity, stamped on every observation
+    /// plan compiled over it and unchanged by snapshot and restore.
+    pub(super) fleet_id: u64,
     pub(super) dwellings: Vec<Dwelling>,
     pub(super) step_pool: Option<rayon::ThreadPool>,
     pub(super) time_res_s: f64,
@@ -29,6 +46,7 @@ pub struct SteppableFleet {
 impl std::fmt::Debug for SteppableFleet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SteppableFleet")
+            .field("fleet_id", &self.fleet_id)
             .field("dwellings", &self.dwellings.len())
             .field("step_pool", &self.step_pool.as_ref().map(|_| "..."))
             .field("time_res_s", &self.time_res_s)
@@ -183,6 +201,7 @@ impl SteppableFleet {
 
         Ok((
             Self {
+                fleet_id: next_fleet_id(),
                 dwellings,
                 step_pool,
                 time_res_s,
@@ -484,6 +503,13 @@ impl SteppableFleet {
             bldg_id: dwelling.bldg_id,
             source: Box::new(err),
         })
+    }
+
+    /// The fleet's process-unique identity, stable across snapshot and
+    /// restore: the stamp an observation plan carries.
+    #[must_use]
+    pub fn fleet_id(&self) -> u64 {
+        self.fleet_id
     }
 
     /// Returns the building ids of every home, in entry order.

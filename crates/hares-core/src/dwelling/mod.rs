@@ -5655,6 +5655,27 @@ impl Dwelling {
     /// `HaresError::Control` naming the first field that resolves to
     /// nothing this dwelling carries.
     pub fn observation_plan(&self, fields: &[String]) -> Result<ObservationPlan> {
+        self.observation_plan_with_policy(fields, MissingFieldPolicy::Error)
+    }
+
+    /// [`Self::observation_plan`] under an explicit missing-field policy:
+    /// the strict [`MissingFieldPolicy::Error`] refuses a field whose
+    /// target this dwelling does not carry, while
+    /// [`MissingFieldPolicy::NaN`] plans it as that channel's placeholder
+    /// (one home's absent channel does not fail a fleet's shared layout).
+    /// The result reports each field's binding through
+    /// [`ObservationPlan::field_bindings`].
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Control` naming the first field whose name resolves to
+    /// nothing under `policy` (a typo, an unknown end use or heat-flow
+    /// pathway, or an ambiguous bare EV alias).
+    pub fn observation_plan_with_policy(
+        &self,
+        fields: &[String],
+        policy: MissingFieldPolicy,
+    ) -> Result<ObservationPlan> {
         // The plan's zone names and ids come from the assembly-time
         // read-back, the same zones the telemetry snapshot reports, so the
         // live and snapshot executors resolve a field to the same zone.
@@ -5704,7 +5725,7 @@ impl Dwelling {
         };
         let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
         let mut warned = ObservationWarnOnce::default();
-        ObservationPlan::from_surface(&surface, &refs, &mut warned, MissingFieldPolicy::Error)
+        ObservationPlan::from_surface(&surface, &refs, &mut warned, policy)
     }
 
     /// Writes the planned observation into `out`, allocation-free: the

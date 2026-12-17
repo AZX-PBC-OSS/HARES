@@ -72,7 +72,7 @@ pub use health::{
     ClosureRow, EnergyClosureReport, RunHealth, WarmupOutcome, WarmupResiduals, ZoneClosureRow,
 };
 pub use input_schema::input_schema;
-pub use observation::ObservationPlan;
+pub use observation::{FieldBinding, MissingFieldPolicy, ObservationPlan};
 pub use rand_chacha::ChaCha8Rng;
 pub use replay::{RecordedBuild, Replay};
 pub use resolved::{

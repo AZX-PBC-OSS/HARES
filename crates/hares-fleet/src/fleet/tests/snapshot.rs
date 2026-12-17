@@ -7,24 +7,6 @@ use crate::FleetSnapshot;
 use hares_core::ActorInterest;
 use hares_types::{AcrossHomes, ControlCapabilities};
 
-/// The exclusivity locks every stepping test holds: the coverage build runs
-/// the suite in one process on shared threads, the step-handoff allocation
-/// witness's accumulator is process-global, and the parse-count measurements
-/// assert exact deltas of the process-global parse counters, so a sibling
-/// construction between samples would corrupt them.
-fn exclusive() -> (
-    std::sync::MutexGuard<'static, ()>,
-    std::sync::MutexGuard<'static, ()>,
-) {
-    let step = FLEET_STEP_EXCLUSIVITY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let parse = PARSE_COUNT_EXCLUSIVITY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    (step, parse)
-}
-
 fn build_fleet(dir: &Path, count: usize, n_threads: usize) -> SteppableFleet {
     let mut configs = build_valid_configs(dir, count);
     // A checkpoint carries no file or callback state, so the fixture's
@@ -651,6 +633,11 @@ fn phase_one_panic_latches_fatal_and_fails_closed() {
     ));
     assert!(corrupted(
         fleet.snapshot(None).expect_err("snapshot fails closed")
+    ));
+    assert!(corrupted(
+        fleet
+            .observation_plan(&["total_power_w".to_string()])
+            .expect_err("observation planning fails closed")
     ));
     assert!(corrupted(
         fleet

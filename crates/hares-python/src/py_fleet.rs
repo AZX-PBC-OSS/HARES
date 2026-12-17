@@ -565,6 +565,10 @@ fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
         | FleetError::RestoreFailed { .. }
         | FleetError::InvalidGridVoltage { .. }
         | FleetError::InvalidGridFrequency { .. }
+        | FleetError::EmptyObservationPlanDwellings
+        | FleetError::UnresolvedObservationField { .. }
+        | FleetError::ObservationPlanRejected { .. }
+        | FleetError::PlanFleetMismatch { .. }
         // Batch/construction-only variants: not returned by SteppableFleet
         // runtime methods, listed explicitly so any new FleetError variant
         // forces a deliberate Python classification at compile time.
@@ -1187,6 +1191,30 @@ mod tests {
                         message: "out of band".to_string(),
                     },
                     "InvalidGridFrequency",
+                ),
+                (
+                    hares_fleet::FleetError::EmptyObservationPlanDwellings,
+                    "EmptyObservationPlanDwellings",
+                ),
+                (
+                    hares_fleet::FleetError::UnresolvedObservationField {
+                        field: "battery_soc".to_string(),
+                    },
+                    "UnresolvedObservationField",
+                ),
+                (
+                    hares_fleet::FleetError::ObservationPlanRejected {
+                        index: 1,
+                        bldg_id: 7,
+                        source: HaresError::Control(
+                            "unknown telemetry field key `battery_socc`".to_string(),
+                        ),
+                    },
+                    "ObservationPlanRejected",
+                ),
+                (
+                    hares_fleet::FleetError::PlanFleetMismatch { plan: 2, fleet: 3 },
+                    "PlanFleetMismatch",
                 ),
             ] {
                 assert_maps_to::<PyValueError>(py, err, label);

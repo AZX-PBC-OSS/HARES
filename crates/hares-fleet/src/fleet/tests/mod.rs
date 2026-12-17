@@ -54,6 +54,7 @@ mod lut_gap_defaults;
 mod alignment;
 mod construction;
 mod folding;
+mod observation;
 mod resstock;
 mod snapshot;
 mod stepping;
@@ -66,6 +67,25 @@ mod stepping;
 /// test) execute the tests on shared threads, so every test here holds
 /// the lock for its whole body and the samples read the counters alone.
 static PARSE_COUNT_EXCLUSIVITY: Mutex<()> = Mutex::new(());
+
+/// The exclusivity locks every test that builds or steps a fleet holds: the
+/// coverage build runs the suite in one process on shared threads, the
+/// step-handoff allocation witness's accumulator is process-global, and the
+/// parse-count measurements assert exact deltas of the process-global parse
+/// counters, so a sibling construction or step between samples would corrupt
+/// them.
+fn exclusive() -> (
+    std::sync::MutexGuard<'static, ()>,
+    std::sync::MutexGuard<'static, ()>,
+) {
+    let step = FLEET_STEP_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let parse = PARSE_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    (step, parse)
+}
 
 /// A root no test creates and a non-root user cannot: every path under it
 /// is missing, and nothing can be written there.
