@@ -103,8 +103,8 @@ impl EndUse {
 
     /// Every standard end use, in the canonical order the per-end-use
     /// observation channels and rollups index by. One source of truth:
-    /// [`EndUse::is_standard`] and the observation plan both read it, so a
-    /// new standard end use is added here once.
+    /// [`EndUse::is_standard`], [`EndUse::standard_index`], and the observation
+    /// plan all align with this table.
     pub const STANDARD_END_USES: &[EndUse] = &[
         Self::HVAC_HEATING,
         Self::HVAC_COOLING,
@@ -128,6 +128,15 @@ impl EndUse {
         Self::DEHUMIDIFIER,
         Self::OTHER,
     ];
+
+    /// The number of standard end uses in [`Self::STANDARD_END_USES`].
+    pub const STANDARD_COUNT: usize = Self::STANDARD_END_USES.len();
+
+    /// The index of `EndUse::BATTERY` in [`Self::STANDARD_END_USES`].
+    pub const BATTERY_STANDARD_INDEX: usize = 7;
+
+    /// The index of `EndUse::PV` in [`Self::STANDARD_END_USES`].
+    pub const PV_STANDARD_INDEX: usize = 8;
 
     /// Creates a new end use from a string.
     #[inline]
@@ -159,11 +168,49 @@ impl EndUse {
         &self.0
     }
 
+    /// Returns the position of this end use in [`Self::STANDARD_END_USES`], or
+    /// `None` for a custom end use.
+    #[inline]
+    #[must_use]
+    pub fn standard_index(&self) -> Option<usize> {
+        Self::standard_index_from_str(self.as_str())
+    }
+
+    /// Returns the position of a standard end-use key in
+    /// [`Self::STANDARD_END_USES`], or `None` for an unknown key.
+    #[inline]
+    #[must_use]
+    pub fn standard_index_from_str(name: &str) -> Option<usize> {
+        match name {
+            "hvac_heating" => Some(0),
+            "hvac_cooling" => Some(1),
+            "water_heating" => Some(2),
+            "lighting" => Some(3),
+            "plug_loads" => Some(4),
+            "refrigeration" => Some(5),
+            "ventilation" => Some(6),
+            "battery" => Some(Self::BATTERY_STANDARD_INDEX),
+            "pv" => Some(Self::PV_STANDARD_INDEX),
+            "ev" => Some(9),
+            "generator" => Some(10),
+            "cooking" => Some(11),
+            "laundry" => Some(12),
+            "dishwasher" => Some(13),
+            "pool_pump" => Some(14),
+            "pool_heater" => Some(15),
+            "spa_pump" => Some(16),
+            "spa_heater" => Some(17),
+            "ceiling_fan" => Some(18),
+            "dehumidifier" => Some(19),
+            "other" => Some(20),
+            _ => None,
+        }
+    }
+
     /// Checks if this is a standard predefined end use.
+    #[inline]
     pub fn is_standard(&self) -> bool {
-        Self::STANDARD_END_USES
-            .iter()
-            .any(|end_use| end_use == self)
+        self.standard_index().is_some()
     }
 
     /// The end uses whose equipment carries the HVAC-or-water-heating
@@ -2177,7 +2224,26 @@ mod tests {
             21,
             "the standard end-use table is the single source of truth"
         );
-        for end_use in EndUse::STANDARD_END_USES {
+        assert_eq!(EndUse::STANDARD_COUNT, EndUse::STANDARD_END_USES.len());
+        assert_eq!(
+            EndUse::STANDARD_END_USES[EndUse::BATTERY_STANDARD_INDEX],
+            EndUse::BATTERY
+        );
+        assert_eq!(
+            EndUse::STANDARD_END_USES[EndUse::PV_STANDARD_INDEX],
+            EndUse::PV
+        );
+        for (expected_idx, end_use) in EndUse::STANDARD_END_USES.iter().enumerate() {
+            assert_eq!(
+                end_use.standard_index(),
+                Some(expected_idx),
+                "standard_index must align with STANDARD_END_USES for {}",
+                end_use.as_str()
+            );
+            assert_eq!(
+                EndUse::standard_index_from_str(end_use.as_str()),
+                Some(expected_idx)
+            );
             let display = end_use.display_name();
             let round = EndUse::from_display(display)
                 .unwrap_or_else(|| panic!("'{display}' must reverse to its end use"));
@@ -2187,6 +2253,7 @@ mod tests {
                 "the reverse of a standard display is standard"
             );
         }
+        assert_eq!(EndUse::standard_index_from_str("ice_storage"), None);
         // A non-display name reverses to nothing: an equipment class
         // name is not an end-use display name.
         assert_eq!(EndUse::from_display("ASHP Heater"), None);

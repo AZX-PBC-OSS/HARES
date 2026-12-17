@@ -35,6 +35,16 @@ use crate::Actor;
 
 use super::{Result, StepResult};
 
+#[inline]
+fn hybrid_battery_electric_w(attribution: hares_equipment::EquipmentPowerAttribution) -> f64 {
+    attribution.primary_ac_w + attribution.dc_pv_to_battery_w
+}
+
+#[inline]
+fn hybrid_pv_electric_w(attribution: hares_equipment::EquipmentPowerAttribution) -> f64 {
+    -(attribution.dc_pv_ac_generation_w + attribution.dc_pv_to_battery_w)
+}
+
 /// The electric power (W) one equipment books to the `end_use` column this
 /// step: the shared hybrid DC-PV/Battery attribution the per-end-use
 /// observation channels and the recorder's aggregate columns both read.
@@ -48,10 +58,10 @@ use super::{Result, StepResult};
 pub(crate) fn attributed_end_use_electric_w(eq: &dyn Equipment, end_use: &EndUse) -> f64 {
     if let Some(attribution) = eq.power_attribution() {
         if *end_use == EndUse::BATTERY {
-            return attribution.primary_ac_w + attribution.dc_pv_to_battery_w;
+            return hybrid_battery_electric_w(attribution);
         }
         if *end_use == EndUse::PV {
-            return -(attribution.dc_pv_ac_generation_w + attribution.dc_pv_to_battery_w);
+            return hybrid_pv_electric_w(attribution);
         }
         return 0.0;
     }
@@ -76,6 +86,32 @@ pub(crate) fn attributed_end_use_fuel_w(eq: &dyn Equipment, end_use: &EndUse) ->
             .map_or(0.0, |fuel| fuel.consumption_w)
     } else {
         0.0
+    }
+}
+
+/// Accumulates one equipment's electric and fuel power (W) into the
+/// [`EndUse::STANDARD_END_USES`]-indexed rollup arrays in a single pass,
+/// sharing the hybrid DC-PV/Battery attribution with
+/// [`attributed_end_use_electric_w`] and [`attributed_end_use_fuel_w`].
+pub(crate) fn accumulate_end_use_power(
+    eq: &dyn Equipment,
+    electric_w: &mut [f64; EndUse::STANDARD_COUNT],
+    fuel_w: &mut [f64; EndUse::STANDARD_COUNT],
+) {
+    let standard_idx = eq.descriptor().end_use.standard_index();
+    let flows = &eq.core_output().flows;
+    if let Some(attribution) = eq.power_attribution() {
+        electric_w[EndUse::BATTERY_STANDARD_INDEX] += hybrid_battery_electric_w(attribution);
+        electric_w[EndUse::PV_STANDARD_INDEX] += hybrid_pv_electric_w(attribution);
+    } else if let Some(idx) = standard_idx
+        && let Some(electric) = flows.electric_w
+    {
+        electric_w[idx] += electric.net_consumption_w();
+    }
+    if let Some(idx) = standard_idx
+        && let Some(fuel) = flows.fuel_w
+    {
+        fuel_w[idx] += fuel.consumption_w;
     }
 }
 

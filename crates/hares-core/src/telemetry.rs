@@ -4,11 +4,9 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, FixedOffset};
 use hares_input::hpxml::ZoneType;
-use hares_types::{BusId, EquipmentId, EvConnectionState, HaresError, ZoneId};
+use hares_types::{BusId, EndUse, EvConnectionState, HaresError, ZoneId};
 
-use crate::observation::{
-    MissingFieldPolicy, ObservationPlan, ObservationSurface, telemetry_observe_into,
-};
+use crate::observation::{HEAT_FLOW_CHANNEL_COUNT, telemetry_observe_fields};
 
 /// The volume-weighted mean air temperature (C) across a dwelling's
 /// conditioned zones. A single conditioned zone returns its own temperature
@@ -200,30 +198,32 @@ pub struct DwellingTelemetry {
     pub aux_strip_frac: Option<f64>,
     /// Per-equipment EV home-connection flag aligned with `equipment_names`:
     /// `Some(1.0)` for `HomePluggedIn`, `Some(0.0)` for away or
-    /// disconnected, `None` for equipment that is not a vehicle.
+    /// disconnected, `None` for equipment that is not a vehicle. Empty when
+    /// the dwelling carries no EV equipment.
     pub equipment_ev_connected: Vec<Option<f64>>,
     /// Per-equipment connected-only SOC aligned with `equipment_names`:
     /// `Some(soc)` for `HomePluggedIn`, `None` for away, disconnected, or
     /// equipment that is not a vehicle (the observation vocabulary reports
-    /// `None` as `NaN`). The legacy `equipment_soc` retains the physical SOC
-    /// regardless of connection.
+    /// `None` as `NaN`). Empty when the dwelling carries no EV equipment. The
+    /// legacy `equipment_soc` retains the physical SOC regardless of
+    /// connection.
     pub equipment_ev_connected_soc: Vec<Option<f64>>,
     /// Per-standard-end-use electric power (W), aligned with
     /// `EndUse::STANDARD_END_USES`: the shared hybrid DC-PV/Battery
     /// attribution the recorder's aggregate columns use. The observation
     /// vocabulary reports every entry as `NaN` while
     /// [`DwellingTelemetry::diagnostics_valid`] is `false`.
-    pub end_use_electric_w: Vec<f64>,
+    pub end_use_electric_w: [f64; EndUse::STANDARD_COUNT],
     /// Per-standard-end-use fuel power (W), aligned with
     /// `EndUse::STANDARD_END_USES`. The observation vocabulary reports every
     /// entry as `NaN` while [`DwellingTelemetry::diagnostics_valid`] is
     /// `false`.
-    pub end_use_fuel_w: Vec<f64>,
-    /// Per-path envelope heat flow (W), aligned with
-    /// `HeatFlowChannel::ALL`. The observation vocabulary reports every
-    /// entry as `NaN` while [`DwellingTelemetry::diagnostics_valid`] is
-    /// `false`.
-    pub heat_flow_w: Vec<f64>,
+    pub end_use_fuel_w: [f64; EndUse::STANDARD_COUNT],
+    /// Per-path envelope heat flow (W), aligned with the observation
+    /// vocabulary's `heat_flow[...]` channel order. The observation
+    /// vocabulary reports every entry as `NaN` while
+    /// [`DwellingTelemetry::diagnostics_valid`] is `false`.
+    pub heat_flow_w: [f64; HEAT_FLOW_CHANNEL_COUNT],
     /// Whether the last completed step's port- and step-derived diagnostics
     /// are valid to report. `false` before the first step and after any
     /// restore, when the observation vocabulary gates `gas_power_w`,
@@ -301,13 +301,7 @@ impl DwellingTelemetry {
         fields: &[&str],
         warned: &mut ObservationWarnOnce,
     ) -> Result<Vec<f64>, HaresError> {
-        if !self.initialized {
-            return Ok(vec![f64::NAN; fields.len()]);
-        }
-        let plan =
-            ObservationPlan::from_telemetry(self, fields, warned, MissingFieldPolicy::Error)?;
-        let mut out = vec![0.0; fields.len()];
-        telemetry_observe_into(self, &plan, &mut out)?;
+        let out = telemetry_observe_fields(self, fields, warned)?;
 
         #[cfg(feature = "observe")]
         tracing::debug!(
@@ -319,57 +313,12 @@ impl DwellingTelemetry {
         Ok(out)
     }
 
-    /// A thin wrapper over the frozen observation plan: the fields resolve
-    /// once into an [`ObservationPlan`] and the same executor
-    /// `Dwelling::observe_into` runs on the live dwelling fills the vector
-    /// from this snapshot, so the two readers produce the same values on
-    /// bits by construction. A one-shot read: the fallback warnings consume
-    /// a throwaway run's warn gates.
+    /// Reads `fields` from this snapshot via the same field resolver and
+    /// channel reader `Dwelling::observe_into` runs on the live dwelling, so
+    /// the two readers produce bitwise-identical values. A one-shot read: the
+    /// fallback warnings consume a throwaway run's warn gates.
     pub fn to_observation_vec(&self, fields: &[&str]) -> Result<Vec<f64>, HaresError> {
         self.observation_vec(fields, &mut ObservationWarnOnce::default())
-    }
-
-    /// The names the plan resolves against this snapshot: the zone names
-    /// in their (sorted) vector order with no zone ids of their own, the
-    /// equipment and EV names, the RC mass-node ids, and the actors'
-    /// published channels in sorted-name order.
-    pub(crate) fn observation_surface(&self) -> ObservationSurface {
-        ObservationSurface {
-            zone_names: self
-                .zone_names
-                .iter()
-                .map(|name| (name.clone(), ZoneId(0)))
-                .collect(),
-            // The ids play no part in the snapshot executor (the vectors
-            // are in dwelling order and frozen at capture), so the plan's
-            // equipment bindings carry a placeholder here, the zone ids'
-            // own precedent above.
-            equipment: self
-                .equipment_names
-                .iter()
-                .map(|name| (name.clone(), EquipmentId(0)))
-                .collect(),
-            ev_equipment: self
-                .equipment_names
-                .iter()
-                .enumerate()
-                .zip(&self.equipment_ev_connected)
-                .filter(|(_, connected)| connected.is_some())
-                .map(|((position, name), _)| (name.clone(), EquipmentId(0), position))
-                .collect(),
-            mass_nodes: self
-                .mass_node_temperatures
-                .iter()
-                .map(|(id, _)| (id.0.to_string(), *id))
-                .collect(),
-            actors: self
-                .actor_telemetry
-                .iter()
-                .map(|(name, channels)| {
-                    (name.clone(), channels.keys().cloned().collect::<Vec<_>>())
-                })
-                .collect(),
-        }
     }
 }
 
@@ -377,7 +326,7 @@ impl DwellingTelemetry {
 mod tests {
     use super::DwellingTelemetry;
     use super::ObservationWarnOnce;
-    use crate::observation::{HeatFlowChannel, MissingFieldPolicy};
+    use crate::observation::{HEAT_FLOW_CHANNEL_COUNT, MissingFieldPolicy};
     use chrono::{FixedOffset, TimeZone};
     use std::collections::BTreeMap;
 
@@ -423,9 +372,9 @@ mod tests {
             aux_strip_frac: Some(0.0),
             equipment_ev_connected: vec![None],
             equipment_ev_connected_soc: vec![None],
-            end_use_electric_w: vec![0.0; hares_types::EndUse::STANDARD_END_USES.len()],
-            end_use_fuel_w: vec![0.0; hares_types::EndUse::STANDARD_END_USES.len()],
-            heat_flow_w: vec![0.0; HeatFlowChannel::ALL.len()],
+            end_use_electric_w: [0.0; hares_types::EndUse::STANDARD_COUNT],
+            end_use_fuel_w: [0.0; hares_types::EndUse::STANDARD_COUNT],
+            heat_flow_w: [0.0; HEAT_FLOW_CHANNEL_COUNT],
             diagnostics_valid: true,
             actor_telemetry: BTreeMap::new(),
             dwelling_failed: false,
@@ -1113,5 +1062,54 @@ mod tests {
             .to_observation_vec(&["zone_energy_balance[NonExistent]"])
             .unwrap_err();
         assert!(err.to_string().contains("unknown zone"));
+    }
+
+    #[test]
+    fn mass_node_temp_resolves_canonical_ids_and_rejects_non_canonical_spellings() {
+        let mut t = sample();
+        t.mass_node_temperatures = vec![
+            (hares_envelope::NodeId(0), 18.5),
+            (hares_envelope::NodeId(1), 19.25),
+            (hares_envelope::NodeId(42), 20.75),
+        ];
+        let fields = [
+            "mass_node_temp[0]",
+            "mass_node_temp[1]",
+            "mass_node_temp[42]",
+        ];
+        let direct = t
+            .to_observation_vec(&fields)
+            .expect("canonical ids resolve");
+        assert_eq!(direct, vec![18.5, 19.25, 20.75]);
+
+        let mut warned = ObservationWarnOnce::default();
+        let plan = crate::observation::ObservationPlan::from_telemetry(
+            &t,
+            &fields,
+            &mut warned,
+            MissingFieldPolicy::Error,
+        )
+        .expect("plan resolves canonical ids");
+        let mut planned = vec![0.0; fields.len()];
+        crate::observation::telemetry_observe_into(&t, &plan, &mut planned).expect("plan reads");
+        for (a, b) in direct.iter().zip(&planned) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        for bad in [
+            "mass_node_temp[01]",
+            "mass_node_temp[+1]",
+            "mass_node_temp[-1]",
+            "mass_node_temp[ 1]",
+            "mass_node_temp[99]",
+        ] {
+            let err = t
+                .to_observation_vec(&[bad])
+                .expect_err("non-canonical or unknown mass node must fail");
+            assert!(
+                err.to_string().contains("unknown RC mass node"),
+                "{bad}: {err}"
+            );
+        }
     }
 }

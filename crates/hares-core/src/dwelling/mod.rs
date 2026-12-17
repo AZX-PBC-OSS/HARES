@@ -160,7 +160,9 @@ use hares_output::recording::{
 #[cfg(any(feature = "profiling", test))]
 use hares_types::alloc_count::thread_allocations;
 use recording::StepRecordInputs;
-use recording::{attributed_end_use_electric_w, attributed_end_use_fuel_w};
+use recording::{
+    accumulate_end_use_power, attributed_end_use_electric_w, attributed_end_use_fuel_w,
+};
 use solver_builder::build_default_solvers;
 #[cfg(feature = "profiling")]
 use synthetic::current_process_hwm_kb;
@@ -5221,10 +5223,11 @@ impl Dwelling {
         // up by id so a resolved zone missing from the live state is a typed
         // error rather than a silently shorter vector.
         let zone_ids: Vec<ZoneId> = self.resolved.zones.iter().map(|zone| zone.id).collect();
-        let zone_names: Vec<String> = zone_ids
+        let zone_names: Vec<String> = self
+            .resolved
+            .zones
             .iter()
-            .enumerate()
-            .map(|(idx, &zone)| canonical_zone_name(idx, zone))
+            .map(|zone| zone.name.clone())
             .collect();
         let zone_types: Vec<hares_input::hpxml::ZoneType> = self
             .resolved
@@ -5264,21 +5267,14 @@ impl Dwelling {
         if let Some(thermal_update) = self.latest_env.domains.thermal.get()
             && let Some(payload) = &thermal_update.custom_payload
         {
-            let residual_map: HashMap<ZoneId, f64> = payload
-                .as_chunks::<5>()
-                .0
-                .iter()
-                .filter_map(|quint| {
-                    let zone_raw = quint[0];
-                    if zone_raw.is_finite() && zone_raw >= 0.0 {
-                        Some((ZoneId(zone_raw as u16), quint[4]))
-                    } else {
-                        None
+            for quint in payload.as_chunks::<5>().0 {
+                let zone_raw = quint[0];
+                if zone_raw.is_finite() && zone_raw >= 0.0 {
+                    let target = ZoneId(zone_raw as u16);
+                    if let Some(i) = zone_ids.iter().position(|z| *z == target) {
+                        energy_balance_residuals[i] = quint[4];
                     }
-                })
-                .collect();
-            for (i, zone) in zone_ids.iter().enumerate() {
-                energy_balance_residuals[i] = residual_map.get(zone).copied().unwrap_or(0.0);
+                }
             }
         }
 
@@ -5463,49 +5459,32 @@ impl Dwelling {
                 .zip(&zone_temperatures_c)
                 .map(|(zone, &temp_c)| (temp_c, zone.volume_m3, zone.is_conditioned)),
         );
-        let mass_node_temperatures: Vec<(hares_envelope::NodeId, f64)> = self
-            .thermal_solver
-            .mass_node_ids()
-            .into_iter()
-            .filter_map(|id| {
-                self.thermal_solver
-                    .node_temperature(id)
-                    .map(|temp_c| (id, temp_c))
-            })
-            .collect();
+        let mass_node_temperatures = self.thermal_solver.mass_node_temperatures();
         let strip_frac = self.aux_strip_frac();
-        let mut equipment_ev_connected = Vec::with_capacity(self.equipment.len());
-        let mut equipment_ev_connected_soc = Vec::with_capacity(self.equipment.len());
-        for eq in &self.equipment {
-            match eq.ev_connection_state() {
-                Some(state) => {
-                    let (connected, soc) =
-                        ev_connected_and_soc(state, eq.core_output().state.soc.map(|s| s.get()));
-                    equipment_ev_connected.push(Some(connected));
-                    equipment_ev_connected_soc.push(soc);
-                }
-                None => {
-                    equipment_ev_connected.push(None);
-                    equipment_ev_connected_soc.push(None);
-                }
-            }
-        }
-        let mut electric_w_by_end_use = vec![0.0; EndUse::STANDARD_END_USES.len()];
-        let mut fuel_w_by_end_use = vec![0.0; EndUse::STANDARD_END_USES.len()];
+        let mut equipment_ev_connected = Vec::new();
+        let mut equipment_ev_connected_soc = Vec::new();
+        let mut electric_w_by_end_use = [0.0; EndUse::STANDARD_COUNT];
+        let mut fuel_w_by_end_use = [0.0; EndUse::STANDARD_COUNT];
         for (idx, eq) in self.equipment.iter().enumerate() {
-            if self.step_failed[idx] {
-                continue;
+            if let Some(state) = eq.ev_connection_state() {
+                if equipment_ev_connected.is_empty() {
+                    equipment_ev_connected.resize(self.equipment.len(), None);
+                    equipment_ev_connected_soc.resize(self.equipment.len(), None);
+                }
+                let (connected, soc) =
+                    ev_connected_and_soc(state, eq.core_output().state.soc.map(|s| s.get()));
+                equipment_ev_connected[idx] = Some(connected);
+                equipment_ev_connected_soc[idx] = soc;
             }
-            for (position, end_use) in EndUse::STANDARD_END_USES.iter().enumerate() {
-                electric_w_by_end_use[position] +=
-                    attributed_end_use_electric_w(eq.as_ref(), end_use);
-                fuel_w_by_end_use[position] += attributed_end_use_fuel_w(eq.as_ref(), end_use);
+            if !self.step_failed[idx] {
+                accumulate_end_use_power(
+                    eq.as_ref(),
+                    &mut electric_w_by_end_use,
+                    &mut fuel_w_by_end_use,
+                );
             }
         }
-        let heat_flow_w: Vec<f64> = HeatFlowChannel::ALL
-            .iter()
-            .map(|channel| channel.value(self.thermal_solver.component_gains()))
-            .collect();
+        let heat_flow_w = HeatFlowChannel::values(self.thermal_solver.component_gains());
 
         let telem = DwellingTelemetry {
             timestep_index: self.clock.current_step(),
@@ -5679,63 +5658,48 @@ impl Dwelling {
         // The plan's zone names and ids come from the assembly-time
         // read-back, the same zones the telemetry snapshot reports, so the
         // live and snapshot executors resolve a field to the same zone.
-        let zone_names: Vec<(String, ZoneId)> = self
+        let zone_names: Vec<(&str, ZoneId)> = self
             .resolved
             .zones
             .iter()
-            .enumerate()
-            .map(|(idx, zone)| (canonical_zone_name(idx, zone.id), zone.id))
+            .map(|zone| (zone.name.as_str(), zone.id))
             .collect();
         // The plan's equipment bindings carry the descriptor's
         // never-reused id beside the position: the live executor resolves
         // the id at read, so a roster change between the plan's build and
         // a read cannot shift a planned field onto another unit.
-        let equipment: Vec<(String, EquipmentId)> = self
+        let equipment: Vec<(&str, EquipmentId)> = self
             .equipment
             .iter()
-            .map(|eq| (eq.descriptor().name.clone(), eq.descriptor().id))
+            .map(|eq| (eq.descriptor().name.as_str(), eq.descriptor().id))
             .collect();
         // The EV equipment, by dwelling position: `ev_connected[Name]`
         // resolves against this set, so a non-EV name is rejected at plan
         // build rather than read as a silent zero.
-        let ev_equipment: Vec<(String, EquipmentId, usize)> = self
+        let ev_equipment: Vec<(&str, EquipmentId, usize)> = self
             .equipment
             .iter()
             .enumerate()
             .filter(|(_, eq)| eq.ev_connection_state().is_some())
-            .map(|(position, eq)| (eq.descriptor().name.clone(), eq.descriptor().id, position))
-            .collect();
-        // The non-air RC mass node ids, sorted ascending by the solver's
-        // stable id, the same list the snapshot reports.
-        let mass_nodes: Vec<(String, hares_envelope::NodeId)> = self
-            .thermal_solver
-            .mass_node_ids()
-            .into_iter()
-            .map(|id| (id.0.to_string(), id))
+            .map(|(position, eq)| (eq.descriptor().name.as_str(), eq.descriptor().id, position))
             .collect();
         // BTreeMap: the same sorted-name order the telemetry's
         // actor_telemetry map reports, so a plan's bare-name fallback
         // searches in the same order on both executors.
-        let mut actor_channels: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut actor_channels: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         if let Some(tel) = self.solver_feedback_actor.telemetry() {
-            actor_channels.insert(
-                self.solver_feedback_actor.name().to_string(),
-                tel.keys().map(str::to_string).collect(),
-            );
+            actor_channels.insert(self.solver_feedback_actor.name(), tel.keys().collect());
         }
         for actor in &self.actors {
             if let Some(tel) = actor.telemetry() {
-                actor_channels.insert(
-                    actor.name().to_string(),
-                    tel.keys().map(str::to_string).collect(),
-                );
+                actor_channels.insert(actor.name(), tel.keys().collect());
             }
         }
         let surface = ObservationSurface {
             zone_names,
             equipment,
             ev_equipment,
-            mass_nodes,
+            mass_nodes: self.thermal_solver.mass_nodes(),
             actors: actor_channels.into_iter().collect(),
         };
         let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
