@@ -1461,9 +1461,8 @@ fn env_for_class(class: &str) -> EnvironmentState {
     ) {
         env_with_zone_temp(30.0)
     } else if class == "Dehumidifier" {
-        // A high-RH zone so the dehumidifier's humidistat unambiguously
-        // calls for latent removal; the default env sits just below its
-        // deadband and would leave the latent-flow assertion vacuous.
+        // Keep the zone unambiguously above the dehumidifier's upper deadband
+        // rather than near the default environment's humidity edge.
         env_builder().humidity_ratio(0.014).build()
     } else {
         default_env()

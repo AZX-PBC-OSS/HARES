@@ -385,6 +385,7 @@ fn dehumidifier_latent_cooling_flows_through_dwelling_and_checkpoint() {
 
     dwelling.step().expect("the dwelling steps");
 
+    let dehum_id = dehumidifier(&dwelling).descriptor().id;
     let latent_removal_w = dehumidifier(&dwelling)
         .telemetry()
         .get(LATENT_REMOVAL_W)
@@ -407,13 +408,39 @@ fn dehumidifier_latent_cooling_flows_through_dwelling_and_checkpoint() {
         -latent_removal_w,
         "latent cooling matches the delivered latent removal",
     );
+    let env_latent_cooling_w = dwelling
+        .latest_env()
+        .equipment_core
+        .get(&dehum_id)
+        .expect("the actor-facing environment snapshot includes the dehumidifier")
+        .flows
+        .latent_cooling_w
+        .expect("the environment snapshot preserves the dehumidifier's latent cooling");
+    assert_eq!(
+        env_latent_cooling_w.to_bits(),
+        latent_cooling_w.to_bits(),
+        "dwelling.latest_env().equipment_core must carry the active latent cooling"
+    );
 
-    // The checkpoint validates, and restoring it republishes the
-    // restore-instant zero latent flow before the next active step.
+    // The checkpoint validates and preserves the actor-facing snapshot, and
+    // restoring it republishes the restore-instant zero latent flow on the
+    // equipment before the next active step.
     let checkpoint = dwelling.save_checkpoint().expect("the checkpoint saves");
     checkpoint
         .validate_for_json()
         .expect("a live dehumidifier checkpoint is JSON-valid");
+    let checkpoint_latent_cooling_w = checkpoint
+        .env_equipment_core
+        .get(&dehum_id)
+        .expect("the checkpoint snapshot includes the dehumidifier")
+        .flows
+        .latent_cooling_w
+        .expect("the checkpoint preserves the dehumidifier's latent cooling");
+    assert_eq!(
+        checkpoint_latent_cooling_w.to_bits(),
+        latent_cooling_w.to_bits(),
+        "checkpoint.env_equipment_core must preserve the active latent cooling"
+    );
 
     let mut restored = Dwelling::from_config(config).expect("the restore dwelling builds");
     restored
@@ -447,6 +474,19 @@ fn dehumidifier_latent_cooling_flows_through_dwelling_and_checkpoint() {
         restored_cooling_w,
         -restored_removal_w,
         "post-restore latent cooling matches the delivered latent removal",
+    );
+    let post_restore_env_latent = restored
+        .latest_env()
+        .equipment_core
+        .get(&dehum_id)
+        .expect("the post-restore environment snapshot includes the dehumidifier")
+        .flows
+        .latent_cooling_w
+        .expect("the post-restore environment snapshot preserves latent cooling");
+    assert_eq!(
+        post_restore_env_latent.to_bits(),
+        restored_cooling_w.to_bits(),
+        "post-restore dwelling.latest_env().equipment_core must carry the active latent cooling"
     );
 }
 

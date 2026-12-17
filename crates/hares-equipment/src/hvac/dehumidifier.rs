@@ -1569,7 +1569,7 @@ mod tests {
             .core_output()
             .flows
             .latent_cooling_w
-            .expect("the step publishes its declared latent flow");
+            .expect("dehumidifier publishes its declared latent flow");
         assert_eq!(latent, 0.0);
         assert!(
             !latent.is_sign_negative(),
