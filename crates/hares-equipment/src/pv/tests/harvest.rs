@@ -23,6 +23,7 @@ fn dc_config_from(pv: &PvConfig) -> DcPvConfig {
         capacity_w: pv.capacity_w,
         tilt_deg: pv.tilt_deg,
         azimuth_deg: pv.azimuth_deg,
+        mount_location: pv.mount_location,
         attached_boundary_id: pv.attached_boundary_id,
         module_type: pv.module_type.clone(),
         noct_c: pv.noct_c,

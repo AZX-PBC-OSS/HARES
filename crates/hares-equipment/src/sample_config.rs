@@ -553,6 +553,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 capacity_w: 5000.0,
                 tilt_deg: Some(0.0),
                 azimuth_deg: Some(0.0),
+                mount_location: crate::pv::PvMountLocation::Roof,
                 attached_boundary_id: None,
                 module_type: None,
                 noct_c: None,

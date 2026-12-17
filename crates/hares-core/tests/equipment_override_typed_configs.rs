@@ -790,6 +790,7 @@ fn blueprint_added_pv_applies_the_spec_bag_override() {
             capacity_w: 5000.0,
             tilt_deg: Some(30.0),
             azimuth_deg: Some(180.0),
+            mount_location: hares_equipment::PvMountLocation::Roof,
             attached_boundary_id: None,
             module_type: None,
             noct_c: None,
@@ -1686,5 +1687,176 @@ fn unknown_reserved_and_colliding_instance_overrides_fail_before_construction() 
         err.to_string()
             .contains("ambiguous across multiple targets"),
         "the error must name the ambiguity, got: {err}"
+    );
+}
+
+/// A PV whose `mount_location` override moves it off the roof detaches from
+/// every roof with no shading and no attachment warning; an explicit `roof`
+/// override attaches it again.
+#[test]
+fn pv_mount_location_override_switches_between_roof_and_ground() {
+    let roof = Dwelling::from_config(config(&fixture("base-pv.xml"), None, 10))
+        .expect("the roof-mounted baseline builds");
+    assert!(
+        roof.equipment()
+            .iter()
+            .any(|eq| !eq.pv_roof_attachments().is_empty()),
+        "the baseline PV attaches to the roof"
+    );
+
+    let mut ground = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV": {"mount_location": "ground"}})),
+        10,
+    ))
+    .expect("a ground-mounted PV builds");
+    assert!(
+        ground
+            .equipment()
+            .iter()
+            .all(|eq| eq.pv_roof_attachments().is_empty()),
+        "the ground mount detaches every array"
+    );
+    assert!(
+        !build_warnings(&mut ground)
+            .iter()
+            .any(|message| message.contains("attaches to no roof")),
+        "a ground mount must not warn that it attaches to no roof"
+    );
+
+    let ground_dir = tempfile::tempdir().expect("temp dir for the ground-mounted HPXML");
+    let ground_path = ground_dir.path().join("ground-pv.xml");
+    let ground_xml = std::fs::read_to_string(fixture("base-pv.xml"))
+        .expect("the base PV fixture reads")
+        .replace("<Location>roof</Location>", "<Location>ground</Location>");
+    std::fs::write(&ground_path, ground_xml).expect("the ground-mounted HPXML writes");
+    let back = Dwelling::from_config(config(
+        &ground_path,
+        Some(json!({"PV": {"mount_location": "roof"}})),
+        10,
+    ))
+    .expect("an HPXML ground mount overridden back to roof builds");
+    assert!(
+        back.equipment()
+            .iter()
+            .any(|eq| !eq.pv_roof_attachments().is_empty()),
+        "an explicit roof override re-enables attachment for an HPXML ground mount"
+    );
+}
+
+/// A non-roof mount paired with an explicit roof attachment is a
+/// contradiction: the build fails naming the mount location, the attachment,
+/// and both remedies.
+#[test]
+fn pv_non_roof_mount_with_a_roof_attachment_is_a_contradiction() {
+    let baseline = Dwelling::from_config(config(&fixture("base-pv.xml"), None, 10))
+        .expect("the baseline builds");
+    let roof_id = baseline
+        .equipment()
+        .iter()
+        .flat_map(|eq| eq.pv_roof_attachments())
+        .map(|(boundary_id, _)| boundary_id)
+        .next()
+        .expect("the baseline PV attaches to the roof");
+
+    for location in ["ground", "other"] {
+        let err = Dwelling::from_config(config(
+            &fixture("base-pv.xml"),
+            Some(json!({"PV": {"mount_location": location, "attached_boundary_id": roof_id}})),
+            10,
+        ))
+        .err()
+        .expect("a non-roof mount with a roof attachment must fail the build");
+        let message = err.to_string();
+        assert!(
+            message.contains("mount_location")
+                && message.contains("attached_boundary_id")
+                && message.contains(location),
+            "the error names the contradiction and both remedies, got: {message}"
+        );
+    }
+}
+
+/// A `mount_location: null` override fails closed rather than silently
+/// reverting a ground-mounted array to roof attachment.
+#[test]
+fn pv_mount_location_null_fails_the_build() {
+    let err = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV": {"mount_location": null}})),
+        10,
+    ))
+    .err()
+    .expect("a null mount_location must fail the build");
+    let message = err.to_string();
+    assert!(
+        message.contains("mount_location") || message.contains("PV"),
+        "the error names the mount location or the PV config, got: {message}"
+    );
+}
+
+/// A hybrid battery's nested `dc_pv` mount location governs its array's roof
+/// attachment: `ground` detaches it with no warning, and a non-roof mount
+/// with an explicit roof attachment fails closed.
+#[test]
+fn hybrid_battery_dc_pv_ground_mount_detaches_and_contradiction_fails() {
+    let hybrid = |mount_location: Option<&str>, attached_boundary_id: Option<u32>| {
+        let mut dc_pv = serde_json::Map::new();
+        dc_pv.insert("capacity_w".to_string(), json!(4000.0));
+        dc_pv.insert("tilt_deg".to_string(), json!(20.0));
+        dc_pv.insert("azimuth_deg".to_string(), json!(180.0));
+        if let Some(location) = mount_location {
+            dc_pv.insert("mount_location".to_string(), json!(location));
+        }
+        if let Some(boundary_id) = attached_boundary_id {
+            dc_pv.insert("attached_boundary_id".to_string(), json!(boundary_id));
+        }
+        Dwelling::from_config(config(
+            &fixture("base-battery.xml"),
+            Some(json!({
+                "Battery": {
+                    "bms_mode": "\"Manual\"",
+                    "dc_pv": dc_pv,
+                    "inverter_ac_limit_w": 5000.0,
+                }
+            })),
+            10,
+        ))
+    };
+
+    let baseline = hybrid(None, None).expect("the roof-mounted hybrid builds");
+    let roof_id = baseline
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Battery")
+        .and_then(|eq| eq.pv_roof_attachments().first().copied())
+        .map(|(boundary_id, _)| boundary_id)
+        .expect("the hybrid array attaches to the roof");
+
+    let mut ground = hybrid(Some("ground"), None).expect("a ground-mounted hybrid builds");
+    assert!(
+        ground
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Battery")
+            .expect("the battery assembles")
+            .pv_roof_attachments()
+            .is_empty(),
+        "the ground mount detaches the hybrid array"
+    );
+    assert!(
+        !build_warnings(&mut ground)
+            .iter()
+            .any(|message| message.contains("attaches to no roof")),
+        "a ground-mounted hybrid array must not warn"
+    );
+
+    let err = hybrid(Some("ground"), Some(roof_id))
+        .err()
+        .expect("a ground mount with a roof attachment must fail the build");
+    let message = err.to_string();
+    assert!(
+        message.contains("mount_location") && message.contains("attached_boundary_id"),
+        "the error names the contradiction, got: {message}"
     );
 }

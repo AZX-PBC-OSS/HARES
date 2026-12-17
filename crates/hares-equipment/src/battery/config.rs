@@ -1092,6 +1092,7 @@ mod tests {
             capacity_w: 5000.0,
             tilt_deg: Some(30.0),
             azimuth_deg: Some(180.0),
+            mount_location: crate::pv::PvMountLocation::Roof,
             attached_boundary_id: None,
             module_type: None,
             noct_c: None,
@@ -1182,6 +1183,27 @@ mod tests {
         cfg.inverter_ac_limit_w = Some(5000.0);
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("capacity_w"), "{err}");
+    }
+
+    #[test]
+    fn hybrid_config_rejects_a_non_roof_pv_roof_attachment() {
+        let mut cfg = minimal_battery_config();
+        cfg.dc_pv = Some(DcPvConfig {
+            mount_location: crate::pv::PvMountLocation::Ground,
+            attached_boundary_id: Some(11),
+            ..dc_pv()
+        });
+        cfg.inverter_ac_limit_w = Some(5000.0);
+
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ground") && err.contains("11"), "{err}");
+        assert!(
+            err.contains("mount_location") && err.contains("null"),
+            "{err}"
+        );
+
+        cfg.dc_pv.as_mut().unwrap().attached_boundary_id = None;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

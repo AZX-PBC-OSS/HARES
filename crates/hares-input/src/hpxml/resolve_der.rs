@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use hares_equipment::ev::parse_charging_level;
 use hares_equipment::{
-    BatteryConfig, EV_AC_MAX_CHARGING_POWER_W, EvConfig, GeneratorConfig, PvConfig,
+    BatteryConfig, EV_AC_MAX_CHARGING_POWER_W, EvConfig, GeneratorConfig, PvConfig, PvMountLocation,
 };
 use hares_types::{FuelType, IslandTransfer, Warning, parse_trimmed_f64};
 
@@ -65,6 +65,33 @@ fn pv_array_azimuth_deg(
         ),
     ));
     Ok(azimuth_deg)
+}
+
+/// The array's mount location: `PVSystem/Location`, or `Roof` when the
+/// optional element is absent (OS-HPXML `defaults.rb` `apply_pv_systems`
+/// defaults an omitted location to `roof` with no warning). HPXML v4.0/v5.0
+/// enumerate strictly `roof`, `ground` and `other`; any other text, including
+/// empty, is invalid and fails closed.
+fn pv_mount_location(
+    pv: &XmlNode,
+    pv_id: &str,
+) -> std::result::Result<PvMountLocation, HpxmlError> {
+    let Some(location) = pv.child(&LOCATION) else {
+        return Ok(PvMountLocation::Roof);
+    };
+    let raw = location.text.clone();
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "roof" => Ok(PvMountLocation::Roof),
+        "ground" => Ok(PvMountLocation::Ground),
+        "other" => Ok(PvMountLocation::Other),
+        _ => Err(HpxmlError::InvalidField {
+            path: "PVSystem/Location",
+            system_kind: "PV",
+            system_id: pv_id.to_string(),
+            value_received: raw,
+            reason: "PVSystem/Location is one of roof, ground or other (HPXML v4.0/v5.0)".into(),
+        }),
+    }
 }
 
 pub(super) fn resolve_pv(
@@ -132,6 +159,7 @@ pub(super) fn resolve_pv(
             reason: "array tilt (deg) is required by OS-HPXML (EPvalidator.sch) and has no default",
         })?;
         let azimuth_deg = pv_array_azimuth_deg(pv, &pv_id, warnings)?;
+        let mount_location = pv_mount_location(pv, &pv_id)?;
 
         let cfg = PvConfig {
             equipment_id: None,
@@ -139,6 +167,7 @@ pub(super) fn resolve_pv(
             capacity_w,
             tilt_deg: Some(tilt_deg),
             azimuth_deg: Some(azimuth_deg),
+            mount_location,
             attached_boundary_id: None,
             module_type: child_text(pv, &MODULE_TYPE),
             noct_c: None,
@@ -2400,6 +2429,128 @@ mod tests {
                 ),
                 "expected a located InvalidField for {combined}, got {err:?}"
             );
+        }
+    }
+
+    /// Resolve one published `PVSystem` with an optional `Location` element.
+    fn resolve_pv_systems(
+        location: Option<&str>,
+    ) -> (
+        std::result::Result<Vec<EquipmentSpec>, HpxmlError>,
+        Vec<Warning>,
+    ) {
+        let location_xml = location
+            .map(|location| format!("<Location>{location}</Location>"))
+            .unwrap_or_default();
+        let xml = format!(
+            "<HPXML><Building><BuildingDetails><Systems><Photovoltaics>\
+             <PVSystem>\
+               <SystemIdentifier id=\"PVSystem1\"/>\
+               <MaxPowerOutput>5000</MaxPowerOutput>\
+               <ArrayTilt>30</ArrayTilt>\
+               <ArrayAzimuth>180</ArrayAzimuth>\
+               {location_xml}\
+             </PVSystem>\
+             </Photovoltaics></Systems></BuildingDetails></Building></HPXML>"
+        );
+        let root = parse_xml_document(&xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details must exist");
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let result = resolve_pv(details, &DefaultsStore::empty(), &mut specs, &mut warnings);
+        (result.map(|()| specs), warnings)
+    }
+
+    fn resolved_mount_location(specs: &[EquipmentSpec]) -> PvMountLocation {
+        let cfg: PvConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("typed_config must be present")
+            .typed()
+            .expect("must deserialize to PvConfig");
+        cfg.mount_location
+    }
+
+    /// An omitted `Location` defaults to `Roof` with zero warnings, matching
+    /// OS-HPXML `defaults.rb`.
+    #[test]
+    fn pv_location_omitted_defaults_to_roof_without_warning() {
+        let (specs, warnings) = resolve_pv_systems(None);
+        let specs = specs.expect("an omitted Location resolves");
+        assert_eq!(resolved_mount_location(&specs), PvMountLocation::Roof);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// The published enumeration parses case-insensitively after trimming.
+    #[test]
+    fn pv_location_parses_each_mount_case_insensitively() {
+        for (raw, expected) in [
+            ("roof", PvMountLocation::Roof),
+            (" Roof ", PvMountLocation::Roof),
+            ("GROUND", PvMountLocation::Ground),
+            (" Ground ", PvMountLocation::Ground),
+            ("other", PvMountLocation::Other),
+            ("Other", PvMountLocation::Other),
+        ] {
+            let (specs, warnings) = resolve_pv_systems(Some(raw));
+            let specs = specs.unwrap_or_else(|e| panic!("Location {raw:?} must resolve, got {e}"));
+            assert_eq!(
+                resolved_mount_location(&specs),
+                expected,
+                "Location {raw:?}"
+            );
+            assert!(warnings.is_empty(), "Location {raw:?}: {warnings:?}");
+        }
+    }
+
+    /// Empty, whitespace-only, `wall` and any unknown spelling fail closed
+    /// with a located `InvalidField` naming the received text.
+    #[test]
+    fn pv_location_invalid_values_fail_closed() {
+        for raw in ["", "   ", "wall", "Wall", "basement"] {
+            let (result, _) = resolve_pv_systems(Some(raw));
+            match result.expect_err("an invalid Location must fail closed") {
+                HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    system_id,
+                    value_received,
+                    reason,
+                } => {
+                    assert_eq!(path, "PVSystem/Location");
+                    assert_eq!(system_kind, "PV");
+                    assert_eq!(system_id, "PVSystem1");
+                    assert_eq!(
+                        value_received.trim(),
+                        raw.trim(),
+                        "received value for {raw:?}"
+                    );
+                    assert!(
+                        reason.contains("roof") && reason.contains("ground"),
+                        "the reason names the enumeration: {reason}"
+                    );
+                }
+                other => panic!("expected InvalidField for {raw:?}, got {other:?}"),
+            }
+        }
+    }
+
+    /// The mount location governs roof attachment only: it must not alter
+    /// the array type or NOCT resolution.
+    #[test]
+    fn pv_location_leaves_array_type_and_noct_unchanged() {
+        for location in [None, Some("roof"), Some("ground"), Some("other")] {
+            let (specs, _) = resolve_pv_systems(location);
+            let cfg: PvConfig = specs.expect("resolves")[0]
+                .typed_config
+                .as_ref()
+                .expect("typed_config")
+                .typed()
+                .expect("PvConfig");
+            assert_eq!(cfg.array_type, None, "Location {location:?}");
+            assert_eq!(cfg.noct_c, None, "Location {location:?}");
         }
     }
 }

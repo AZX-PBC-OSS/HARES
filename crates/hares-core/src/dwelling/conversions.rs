@@ -3686,6 +3686,7 @@ pub(super) mod tests {
             capacity_w: 5000.0,
             tilt_deg: Some(30.0),
             azimuth_deg: Some(180.0),
+            mount_location: hares_equipment::PvMountLocation::Roof,
             attached_boundary_id: None,
             module_type: None,
             noct_c: None,

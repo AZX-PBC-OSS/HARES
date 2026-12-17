@@ -28,7 +28,7 @@ pub use bifacial::{
 };
 pub use config::{
     DcPvConfig, PV_DC_AC_RATIO_MAX, PV_DC_AC_RATIO_MIN, PV_DC_AC_RATIO_WARN_HIGH,
-    PV_DC_AC_RATIO_WARN_LOW, PvConfig, PvOrientation,
+    PV_DC_AC_RATIO_WARN_LOW, PvConfig, PvMountLocation, PvOrientation,
 };
 pub use harvest::{HarvestOutput, PvHarvestModel, PvHarvestSpec};
 pub use iam::{PvIamConfig, ResolvedIam};
@@ -1750,6 +1750,7 @@ mod tests {
             capacity_w: 5000.0,
             tilt_deg: Some(30.0),
             azimuth_deg: Some(180.0),
+            mount_location: crate::pv::PvMountLocation::Roof,
             attached_boundary_id: None,
             module_type: None,
             noct_c: Some(DEFAULT_NOCT_C),
@@ -3054,6 +3055,7 @@ mod tests {
                 capacity_w: 4200.0,
                 tilt_deg: Some(27.0),
                 azimuth_deg: Some(200.0),
+                mount_location: crate::pv::PvMountLocation::Roof,
                 attached_boundary_id: None,
                 module_type: Some("thin_film".to_string()),
                 noct_c: Some(DEFAULT_NOCT_C),

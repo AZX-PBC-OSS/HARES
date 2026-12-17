@@ -11,7 +11,7 @@ use hares_core::{
 };
 use hares_equipment::{
     BatteryConfig, BatteryLutType, EV_AC_MAX_CHARGING_POWER_W, EV_L1_DEFAULT_CHARGING_POWER_W,
-    EquipmentConfig, EquipmentRegistry, EvConfig, ProtocolBridgeConfig, PvConfig,
+    EquipmentConfig, EquipmentRegistry, EvConfig, ProtocolBridgeConfig, PvConfig, PvMountLocation,
     config::ConfigValue,
 };
 use hares_types::panic_hook::{self, PanicHookGuard};
@@ -530,6 +530,7 @@ fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
         capacity_w: pv.capacity_w,
         tilt_deg: Some(pv.tilt),
         azimuth_deg: Some(pv.azimuth),
+        mount_location: PvMountLocation::Roof,
         attached_boundary_id: None,
         module_type: None,
         noct_c: None,

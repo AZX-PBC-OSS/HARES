@@ -10036,6 +10036,7 @@ mod tests {
             capacity_w: 5_000.0,
             tilt_deg: Some(30.0),
             azimuth_deg: Some(180.0),
+            mount_location: crate::pv::PvMountLocation::Roof,
             attached_boundary_id: None,
             module_type: None,
             noct_c: None,

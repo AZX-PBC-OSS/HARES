@@ -28,7 +28,7 @@ use super::array_config::{
 use super::bifacial::{
     GroundViewFactorInputs, OppositeSurfaceInputs, PvBifacialConfig, ResolvedBifacial,
 };
-use super::config::{PvOrientation, opposite_orientation, opposite_plane_deg};
+use super::config::{PvMountLocation, PvOrientation, opposite_orientation, opposite_plane_deg};
 use super::iam::PvIamConfig;
 use super::lut::{InterpolationMethod, PvLut};
 use super::shading::{PvShadingConfig, ResolvedShading, ShadingFactors};
@@ -50,6 +50,7 @@ pub struct PvHarvestSpec<'a> {
     pub(super) capacity_w: f64,
     pub(super) tilt_deg: Option<f64>,
     pub(super) azimuth_deg: Option<f64>,
+    pub(super) mount_location: PvMountLocation,
     pub(super) attached_boundary_id: Option<u32>,
     pub(super) module_type: Option<&'a str>,
     pub(super) noct_c: Option<f64>,
@@ -208,6 +209,39 @@ impl PvHarvestSpec<'_> {
         }
     }
 
+    /// Reject a non-roof mount paired with any roof attachment.
+    ///
+    /// A ground or other mount never shades a roof, so an explicit
+    /// `attached_boundary_id` (top-level or per array) contradicts the mount
+    /// location. The single implementation reads [`Self::roof_attachments`],
+    /// so standalone, multi-array and hybrid `DcPvConfig` paths all fail
+    /// closed through [`Self::validate`].
+    pub fn validate_mount_attachment(&self) -> crate::Result<()> {
+        if self.mount_location.is_roof() {
+            return Ok(());
+        }
+        let attachments = self.roof_attachments();
+        if attachments.is_empty() {
+            return Ok(());
+        }
+        let boundary_ids = attachments
+            .iter()
+            .map(|(boundary_id, _)| boundary_id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let field = if self.arrays.is_some() {
+            "arrays[i].attached_boundary_id"
+        } else {
+            "attached_boundary_id"
+        };
+        Err(HaresError::Equipment(format!(
+            "PV mount_location is \"{}\" but the configuration attaches to roof \
+             boundary {boundary_ids}; set mount_location to \"roof\" or set \
+             {field} to null",
+            self.mount_location.as_str()
+        )))
+    }
+
     /// Reject each array's active optical models when they conflict with its
     /// SAM lookup table or its mounting type.
     pub fn validate_array_optics(&self) -> crate::Result<()> {
@@ -307,6 +341,7 @@ impl PvHarvestSpec<'_> {
         }
 
         self.validate_array_optics()?;
+        self.validate_mount_attachment()?;
 
         if let Some(losses) = self.system_losses_fraction
             && (!losses.is_finite() || !(0.0..1.0).contains(&losses))
