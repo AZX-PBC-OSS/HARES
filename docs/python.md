@@ -1238,6 +1238,53 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-17: thermostat setpoints follow OpenStudio-HPXML's strict-inversion
+  midpoint reconciliation and the analytical minimum gap. The hardcoded
+  `2 * hysteresis` minimum cooling-minus-heating separation is replaced by
+  `min_setpoint_gap_c()` (`0` for a `deadband_offset` at or below `0.5`,
+  `(2 * offset - 1) * hysteresis` above), and an HPXML hour whose cooling
+  setpoint sits below its heating setpoint now moves both axes of that hour
+  to the exact midpoint instead of widening the pair to a symmetric `2 C`
+  band. The old rule silently lowered heating setpoints by up to `1.0 C` on
+  valid homes and counted false `cross_tier_deadband_events` on them. See
+  `docs/PHYSICS_DECISIONS.md`, "The thermostat's minimum setpoint gap is
+  analytical, and strictly inverted HPXML pairs reconcile to the midpoint",
+  and `docs/alignment/DIVERGENCES.md` D-052 for the OpenStudio-HPXML-versus-
+  OCHRE divergence this leaves on inverted pairs.
+
+  Three manifests are re-captured against `6640aec77`. `fleet_mixed_offset`:
+  only home 0 (`bldg0000002`, whose seasonal cooling profile sits below its
+  heating profile) moves, `envelope_loads_kwh.hvac_heating_kwh` `881.20` to
+  `924.08 kWh` (`+42.88 kWh`), `unmet_load_hours` `0.0` to `45.0`,
+  `comfort_hours` `168.0` to `123.0`,
+  `total_energy_kwh.gross_consumption_kwh` and `net_energy_kwh` `137.91` to
+  `138.32 kWh` (`+0.41 kWh`), per-end-use heating `8.40` to `8.80 kWh`,
+  heating peak `0.0926` to `0.0952 kW`, and `peak_import_kw` `5.0077` to
+  `5.0101 kW` (the envelope-load terms, infiltration, internal mass, opaque
+  and window conduction, and the heating COP's final bits also move; homes
+  1 and 2 are bitwise identical). `fleet_same_offset_300s`: the same
+  building in three climates at `300 s` moves on every home, on home 0
+  heating `34.10` to `49.02 kWh` (`+14.92 kWh`) and cooling `1.31` to
+  `3.94 kWh` (`+2.64 kWh`), on home 1 heating `31.25` to `42.85 kWh`
+  (`+11.59 kWh`) and cooling `16.63` to `21.94 kWh` (`+5.31 kWh`), and on
+  home 2 heating `24.09` to `37.78 kWh` (`+13.69 kWh`) and cooling `4.36`
+  to `8.76 kWh` (`+4.41 kWh`), with each home's per-end-use totals,
+  COP and runtime fractions, envelope-load terms, rolling 15/30/60-minute
+  peaks, `unmet_load_hours` and `comfort_hours` moving with them.
+  `economizer_shoulder_season` changes only its health event count:
+  `cross_tier_deadband_events` `1344` to `952`, removing `392` false
+  cross-tier counts, with zero physics, energy, or other health changes.
+
+  The other nine manifests (default and DST) stay bitwise identical
+  (0-ULP). On the OCHRE parity corpus, the other twelve fixtures are
+  bitwise unchanged and `resstock_bldg0112631_24h` (inverted `72 F / 68 F`)
+  now initializes around the midpoint `21.111 C` (the pinned seeded draw is
+  `20.860804493717858 C`) with its HVAC energy (`59.3228 kWh` against
+  OCHRE `44.6493 kWh`, `+32.9 %`) and peak power (`1.0702 kW` against
+  OCHRE `0.5147 kW`, `+107.9 %`) locked two-sided against OCHRE's fixed
+  `1 C` gap (D-052). `CHECKPOINT_VERSION` (`34`) and every per-equipment
+  HVAC checkpoint version are unchanged.
+
 - 2026-12-17: ducted ideal-mode HVAC sizes from the pre-DSE demand. The
   ideal-capacity solve returns the served zone's post-DSE sensible demand
   `Q_zone_net`, while each unit's routing multiplies its delivered air by

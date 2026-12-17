@@ -464,7 +464,28 @@ Three states: `Heating`, `Cooling`, `Deadband` (default)
 Asymmetric offset (OCHRE default 0.2):
 - Turn-on = `setpoint - hvac_dir * hysteresis * (1 - offset)`
 - Turn-off = `setpoint + hvac_dir * hysteresis * offset`
-- Validation: `cooling_setpoint - heating_setpoint >= 2 * hysteresis`
+- Minimum separation: `min_setpoint_gap_c()`, the smallest
+  `cooling - heating` that prevents simultaneous heating and cooling
+  eligibility. With the threshold convention above, the heating turn-off
+  edge meets the cooling turn-on edge when
+  `cooling - heating = (2 * offset - 1) * hysteresis`; for `offset <= 0.5`
+  that bound is non-positive, so any non-inverted pair prevents
+  simultaneous heating and cooling eligibility and the minimum gap is `0`
+  (at the OCHRE default offset 0.2 it is `0`), and for `offset > 0.5` the
+  pair must be separated by at least `(2 * offset - 1) * hysteresis`. A
+  runtime `ControlSignal::ThermalSetpoint` carrying its own `deadband_c`
+  validates against that explicit band instead.
+- Reconciliation: an HPXML pair whose cooling setpoint sits below its heating
+  setpoint in a given hour (a strict inversion, OpenStudio-HPXML's own
+  acceptance) does not fail and is not widened to a fixed band: both axes of
+  that hour move to the exact midpoint `0.5 * (heating + cooling)` across the
+  weekday and weekend profiles, and the dwelling records a
+  `SetpointReconciliation` diagnostic. Equal and non-inverted pairs (however
+  narrow) pass through verbatim.
+- Cross-tier diagnostics: the thermostat FSM counts a
+  `cross_tier_deadband_events` health event only when the resolved pair's
+  separation falls below `min_setpoint_gap_c()` (or the active explicit
+  band), never on a valid narrow pair.
 
 ### Setpoint Sources (Priority Order)
 

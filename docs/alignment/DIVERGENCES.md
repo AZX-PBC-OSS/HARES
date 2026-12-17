@@ -2800,3 +2800,83 @@ the references' differing scopes.
   OCHRE fixtures), `tests/python/test_ochre_parity.py` and
   `tests/python/test_thermal_trace.py` (the measured records), and
   `frame_golden compare-all` (default and `-F dst`).
+
+## D-052: An inverted thermostat setpoint pair reconciles to the exact midpoint, not OCHRE's fixed 1 C gap
+
+- **Quantity:** how a thermostat setpoint pair whose cooling setpoint sits
+  below its heating setpoint in the same hour is validated, separated, and
+  reconciled, across HPXML resolution, equipment initialization, the
+  switching-band minimum, and the initial indoor temperature.
+- **Reference behavior:** OCHRE separates any pair whose
+  `HVAC Cooling Setpoint (C)` minus `HVAC Heating Setpoint (C)` falls below
+  `1 C` by clipping both axes to the profile midpoint `+/- 0.5 C`
+  (`schedule.py:620-629`), and runs its thermostat on a fixed
+  `Deadband Temperature (C)` default of `1` (`HVAC.py:218`). The fixed
+  `1 C` gap applies to every close or inverted pair, inverted or not.
+- **HARES behavior (since this change):** HARES follows OpenStudio-HPXML,
+  whose minimum cooling-minus-heating gap is `0 C` and whose validator
+  reconciles a strictly inverted pair to the exact midpoint
+  `0.5 * (heating + cooling)` (`HPXMLtoOpenStudio/resources/hvac.rb:1652-1773`).
+  `ThermalSetpoints::reconcile_inverted_to_midpoint` moves a pair to the
+  midpoint only when `cooling < heating` in that hour, across the weekday
+  and weekend profiles and for the hour-0 pair in
+  `determine_initial_indoor_temp_c`. At HPXML resolution, equal and
+  non-inverted pairs pass through verbatim. Equipment initialization
+  validates every pair against the analytical minimum (an explicit
+  configured `deadband_c` honored) and widens a pair below that minimum
+  to the required separation, symmetrically around the midpoint when no
+  axis is a named constant and on the unnamed axis alone otherwise. The
+  switching-band minimum every validation and diagnostic requires is the
+  analytical `ThermostatConfig::min_setpoint_gap_c()`:
+  `0` for `deadband_offset <= 0.5` and `(2 * offset - 1) * hysteresis`
+  above, replacing the previous hardcoded `2 * hysteresis` floor that
+  silently lowered heating setpoints on valid non-inverted homes and
+  counted false `cross_tier_deadband_events` on them. OpenStudio-HPXML's
+  `apply_setpoints` also branches on the calendar season
+  (`HeatingSeason` / `CoolingSeason`), one-sidedly clamping the off-season
+  axis on heating-only and cooling-only days. HARES does not currently
+  model those calendar-season branches: it applies the overlapping-season
+  midpoint rule uniformly across the resolved 24-hour weekday and weekend
+  profiles, so a strictly inverted pair reconciles to the midpoint on
+  every day of the year rather than clamping one axis during a heating-only
+  or cooling-only season.
+- **Justification:** class (a). OpenStudio-HPXML is the authoritative
+  input-semantics reference for HPXML setpoints: an inverted pair is
+  accepted and reconciled to the midpoint, and no fixed-gap widening
+  exists. OCHRE's `1 C` separation is a controls-side guard for its own
+  fixed-deadband thermostat, not a statement about the HPXML input.
+  The previous HARES `2 C` floor was class (b) on top: it matched neither
+  reference, and it degraded valid homes at resolution time.
+- **Measured impact:** the golden manifests attributed to this change are
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, and
+  `economizer_shoulder_season` (recorded with their deltas against
+  `6640aec77` in `docs/python.md` under "Numeric changes"); the other nine
+  (default and DST) are bitwise unchanged. On the
+  `resstock_bldg0112631_24h` parity fixture (inverted `72 F / 68 F`),
+  HARES reconciles to the midpoint `21.111 / 21.111 C` while OCHRE
+  separates to `20.611 / 21.611 C`, so the two sides' 24-hour HVAC energy
+  and peak HVAC power genuinely diverge: HARES `59.32282534280194` kWh
+  against OCHRE `44.64926103842584` kWh (`+32.9 %` of the reference) and
+  HARES `1.0702430745103206` kW against OCHRE `0.5146640625000001` kW
+  (`+107.9 %` of the reference). Zone temperatures stay inside the
+  fixture's `0.63 C` MAE band (`0.528 C`). The divergence is locked
+  two-sided (`ToleranceBand::RecordedDivergence`, `2 %` drift on each side
+  independently) rather than tuned away.
+- **Pinning tests:** `tests/parity/metrics.rs`
+  (`fixture_rule` locks for
+  `resstock_bldg0112631_24h` `ShortWindowHvacEnergy` and `PeakHvacPower`
+  on the `RESSTOCK_HVAC_RECORDED_*` anchors) and `tests/parity/mod.rs`
+  (`inverted_setpoint_fixture_avoids_spurious_and_simultaneous_cooling`,
+  the assembled end-to-end parity run),
+  `crates/hares-equipment/src/hvac/thermostat.rs`
+  (`min_setpoint_gap_c_is_zero_at_or_below_a_half_offset`,
+  `reconcile_inverted_to_midpoint_moves_only_strict_inversions`),
+  `crates/hares-input/src/hpxml/resolve_hvac.rs`
+  (`parse_hvac_setpoint_params_reconciles_inverted_setpoints_to_midpoint`,
+  `parse_hvac_setpoint_params_preserves_narrow_non_inverted_setpoints`,
+  `reconcile_setpoint_pair_inverted_emits_reconciliation_record`),
+  `crates/hares-core/tests/setpoint_override.rs`
+  (`both_named_constant_deadband_violation_is_a_construction_error`,
+  `resstock_non_inverted_setpoints_pass_through_verbatim`), and
+  `crates/hares-core/src/environment.rs`
+  (`inverted_hour_zero_pair_initializes_at_the_midpoint`).

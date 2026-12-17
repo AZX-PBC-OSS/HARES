@@ -3074,22 +3074,22 @@ Reference "Zone HVAC Ideal Loads Air System"; ASHRAE 140-2017
 ## The synthetic fixture's declared setpoint pair reaches the thermostat
 ## verbatim
 
-The HPXML residential setpoint reconciliation (the pair whose
-cooling-minus-heating gap is below the unit's own band re-centres on
-the midpoint, OCHRE schedule.py:617-625) applied the DEFAULT hysteresis
-(1.0 °C, a 2.0 °C gap) to every pair, including the synthetic
-fixtures'. ASHRAE 140's in-depth Case 195 declares the "20,20
-bang-bang" as the case definition itself; the reconciliation rewrote it
-to 19/21, the zone then floated 19-21 instead of clamping at 20, and
-the pinned band targeted a different thermostat than the standard's.
-The reconciliation's gap now follows the consuming unit's own band
-(`2 × deadband_c`): a fixture declaring `deadband_c = 0.0` satisfies
-`ThermalSetpoints::validate_for_deadband` at gap zero and the pair
-passes through verbatim; a unit declaring no band keeps the default's
-2.0 °C. The alternative rejected: a synthetic-path bypass flag. The
-band-derived gap is the same rule the downstream validator enforces, so
-the reconciliation cannot fire on a pair the validator accepts, and no
-new surface is needed.
+The HPXML residential setpoint reconciliation previously re-centred
+every pair whose cooling-minus-heating gap was below `2 * hysteresis`
+(the default 2.0 °C), including the synthetic fixtures'. ASHRAE 140's
+in-depth Case 195 declares the "20,20 bang-bang" as the case definition
+itself; the reconciliation rewrote it to 19/21, the zone then floated
+19-21 instead of clamping at 20, and the pinned band targeted a
+different thermostat than the standard's. The resolver now changes only
+a strictly inverted pair, moving both axes to its exact midpoint.
+Equipment initialization enforces the analytical
+`min_setpoint_gap_c()` or an explicit configured `deadband_c`, so the
+fixture's declared `deadband_c = 0.0` keeps its equal pair valid and
+untouched. The alternative rejected remains a synthetic-path bypass
+flag: the general input and equipment rules preserve the declared pair
+without one. The general rule is recorded below under "The thermostat's
+minimum setpoint gap is analytical, and strictly inverted HPXML pairs
+reconcile to the midpoint".
 
 ## The frozen interior horizontal film keys on the tilt's geometry
 
@@ -4492,3 +4492,70 @@ fixtures (`month_boundary_billing_3600s` 35.0 to 0.0 h,
 `fleet_same_offset_300s` and `resstock_2025_fleet` manifests stay
 bitwise identical, and all 13 Rust OCHRE parity fixtures remain
 unchanged.
+
+## The thermostat's minimum setpoint gap is analytical, and strictly inverted HPXML pairs reconcile to the midpoint
+
+Two thermostat decisions follow from the same alignment with
+OpenStudio-HPXML's setpoint handling.
+
+First, the minimum cooling-minus-heating separation every validation,
+initialization, runtime signal, and diagnostic requires is
+`ThermostatConfig::min_setpoint_gap_c()`, not a fixed multiple of the
+hysteresis. With the switching convention
+`turn_on = setpoint - dir*hysteresis*(1 - offset)` and
+`turn_off = setpoint + dir*hysteresis*offset`, the heating turn-off edge
+meets the cooling turn-on edge when
+`cooling - heating = (2*offset - 1)*hysteresis`, so the analytical minimum
+that prevents simultaneous heating and cooling eligibility is `0` for
+`offset <= 0.5` (every non-inverted pair satisfies it) and
+`(2*offset - 1)*hysteresis` above. The previous hardcoded
+`2 * hysteresis` floor had no switching-band meaning: at the OCHRE default
+offset `0.2` it demanded `2.0 C` of separation where the bands already
+separate any non-inverted pair, silently lowering heating setpoints by
+`0.17` to `1.00 C` on valid homes and counting false
+`cross_tier_deadband_events` on them. A runtime
+`ControlSignal::ThermalSetpoint` that carries its own `deadband_c`
+validates against that explicit band instead of the analytical minimum;
+the analytical minimum reads the live configured hysteresis, so no
+checkpointed field is added.
+
+Second, an HPXML pair whose cooling setpoint sits below its heating
+setpoint in a given hour is a strict inversion, and OpenStudio-HPXML
+accepts it: the minimum gap is `0 C` and the inverted pair reconciles to
+the exact midpoint `0.5 * (heating + cooling)`
+(`HPXMLtoOpenStudio/resources/hvac.rb:1652-1773`). HARES applies the same
+rule in `resolve_hvac` (`ThermalSetpoints::reconcile_inverted_to_midpoint`)
+across the weekday and weekend profiles and in
+`determine_initial_indoor_temp_c` for the hour-0 pair, so an inverted home
+starts around the midpoint instead of above the cooling turn-on.
+OpenStudio-HPXML's `apply_setpoints` also branches on the calendar season
+(`HeatingSeason` / `CoolingSeason`), one-sidedly clamping the off-season
+axis on heating-only and cooling-only days; HARES does not currently model
+those branches, applying the overlapping-season midpoint rule uniformly
+across the resolved 24-hour weekday and weekend profiles. Equipment
+initialization validates every pair against
+`min_setpoint_gap_c()` (an explicit configured `deadband_c` honored) and
+widens a pair below that minimum to the required separation, symmetrically
+around the midpoint when no axis is a named constant and on the unnamed
+axis alone otherwise; at the default offset the resolved midpoint pair
+passes verbatim. At HPXML resolution, equal and non-inverted pairs
+(however narrow) pass through verbatim: HARES no longer widens a narrow
+pair to a symmetric band. OCHRE differs by design: it separates any pair
+within `1 C` to the midpoint `+/- 0.5 C` (`schedule.py:620-629`,
+`Deadband Temperature (C)` default `1` in `HVAC.py:218`), a fixed-gap rule
+OpenStudio-HPXML does not apply. On the inverted
+`resstock_bldg0112631_24h` fixture (`72 F / 68 F`) that leaves OCHRE at
+`20.611 / 21.611 C` and HARES at the midpoint `21.111 / 21.111 C`; the
+resulting HVAC energy (`59.3228 kWh` against OCHRE `44.6493 kWh`,
+`+32.9 %`) and peak power (`1.0702 kW` against OCHRE `0.5147 kW`,
+`+107.9 %`) divergence is recorded as D-052 in
+`docs/alignment/DIVERGENCES.md` and locked two-sided in
+`tests/parity/metrics.rs`, not tuned away.
+
+Reconciliation is recorded, never silent: the dwelling carries the
+`SetpointReconciliation` diagnostic with the original and reconciled
+weekday and weekend profiles, and resolution logs a `tracing` warning
+with the inverted-hour count and worst inversion, while no
+fleet-degrading warning is emitted. The pure arithmetic is IEEE-754
+adds, subtracts, multiplies and compares only, so `CHECKPOINT_VERSION`
+(`34`) and every per-equipment checkpoint version are unchanged.
