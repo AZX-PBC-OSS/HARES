@@ -983,6 +983,83 @@ not move: the trace runs 60 s steps, inside the discrete regime the
 guard does not touch, and its defrost-window pins stand re-verified with
 this cause.
 
+## The ideal-mode defrost ceiling and the 47 F capacity-retention pivot
+
+An air-source heat pump's ideal-mode heating runs the solver's capacity
+request through two coupled corrections that the earlier code applied out
+of order or not at all.
+
+The defrost correction. The step's frost state is evaluated once from the
+outdoor psychrometrics and the rated capacity (`DefrostWeatherEval`) and
+threaded into the discrete-cycle advance and the committing step; the
+staging, delivery-interlock, and forced-mode previews recompute the same
+pure evaluation through one shared post-defrost availability helper, so
+the Step 1c preview, the Step 1e/2c interlocks, staging, and the commit
+never disagree during a frost step. The frost capacity derate is applied
+to the compressor's curve-corrected capacity before the ideal request is
+clamped and before the emergency-resistance demand is evaluated, so a
+frost-shortened compressor calls for backup whenever the post-defrost
+available capacity falls below the pre-duct-loss request; the backup
+residual subtracts the post-defrost compressor capacity, the blower heat,
+and any resistive-defrost zone share. The ideal part-load ratio divides
+the request by the un-curtailed post-defrost capacity when the compressor
+is on control (the emergency-resistance-only arm keeps the backup
+capacity as its denominator and the variable-speed arm keeps its bracket
+duty cycle), so demand-response curtailment and frost loss do not create
+a saturation discontinuity. The OnDemand defrost electric draw follows
+EnergyPlus (`DXCoils.cc:11354, 11501`),
+`0.1528 * (rated_capacity_w / 1.01667) * time_fraction * rtf +
+config.defrost_power_w`, with `rtf = (plr / plf).clamp(0.0, 1.0)`; the
+ideal OnDemand input-power multiplier is `(0.954 * (1 - time_fraction))`
+(`DXCoils.cc:11338`), the discrete Accumulating phase carries the bare
+`0.954`, and the non-ideal OCHRE cycling path keeps its own equations so
+the OCHRE cycling parity is undisturbed. A step whose emergency-resistance
+residual is zero canonicalizes its operating mode to `HeatingHP` before
+the idle resolution.
+
+The retention pivot. HPXML pins an air-source heat pump's cold-weather
+capacity either through `<HeatingCapacity17F>` (the AHRI 210/240 H3
+low-ambient rating) or through the general
+`<HeatingCapacityRetention>` fraction/temperature pair. Both narrow to one
+anchor: the fraction of the 47 F rated capacity the unit holds at a
+declared outdoor dry-bulb. HARES re-anchors the heating capacity
+biquadratic to OpenStudio-HPXML's `calc_heat_cap_ft_spec` line
+(`hvac.rb:2372-2383`), linear in outdoor temperature with the
+outdoor-quadratic and indoor-outdoor cross terms zero:
+
+`C_new(T_i, T_o) = C_old(T_i, R) + (C_old(T_i_rated, R) - F_ret) / (R - T_ret) * (T_o - R)`
+
+with `R = 47 F` and `T_i_rated = 70 F`. The re-anchor keeps the curve's
+value at the 47 F rated outdoor dry-bulb exactly (the uniform coefficient
+scaling it replaced drifted the rated capacity and left cold-outdoor
+quadratic bowing), and sets the cold-outdoor slope so the maximum stage
+hits the declared fraction at the declared temperature. A multi-stage unit
+re-anchors the ladder as a whole: the maximum stage takes the exact pivot
+and every lower stage becomes the maximum stage's re-anchored curve scaled
+by its own rated ratio, so the stage ladder stays strictly ascending
+wherever it delivers positive capacity and the runtime's bracket selection
+cannot invert. A declared pair outside `fraction in (0.0, 1.5]` or
+`temperature in [-50, 7] C`, a partial wrapper, a non-finite value, a
+conflict with `<HeatingCapacity17F>`, or any retention on a ground- or
+water-source heat pump fails closed at both the HPXML parse and the typed
+configuration initialization boundaries.
+
+Direction of the delta: the ASHP-bearing goldens re-captured
+(`full_year_900s_dst`, `weather_wrap_900s`, `leap_year_february_900s`,
+and `fleet_mixed_offset`); the remaining eight manifests stay bitwise
+identical. The 24 h OCHRE parity heating record moved 23.7491 to 24.4770
+kWh and the 48 h thermal-trace heating record 22.7786 to 23.3257 kWh (the
+OCHRE side is the vendor's own, unmoved). The `DefrostWeatherEval`,
+post-defrost availability, and retention re-anchor are all pure and add
+no serialized or mutable checkpoint state (`CHECKPOINT_VERSION` stays at
+`34`).
+
+Source: EnergyPlus `DXCoils.cc:11338, 11354, 11501` and the
+`Coil:Heating:DX` defrost reference; OpenStudio-HPXML v1.8.1
+`HPXMLtoOpenStudio/resources/hvac.rb:2372-2383`; OCHRE
+`Equipment/HVAC.py:1141-1172` for the non-ideal cycling equations HARES
+preserves.
+
 ## A gas boiler's flue loss leaves outdoors, the jacket share heats the zone
 
 The boiler's combustion residual (fuel input minus useful output) is

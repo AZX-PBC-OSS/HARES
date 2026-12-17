@@ -449,7 +449,13 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # 0.4112 C), the worst-6 h divergence fell 2.1805 to 2.1654 C, the 48 h
 # mean 0.4107 to 0.4102 C, and the 48 h heating draw rose 22.5923 to
 # 22.7786 kWh (the OCHRE side is the vendor's own, unmoved at 47.052 kWh).
-TRACE_HEATING_HARES_KWH = 22.7786
+# Re-captured 2026-12-17 for the ASHP ideal-mode defrost derate and the
+# unified <HeatingCapacityRetention> 47 F pivot: the post-defrost capacity
+# ceiling, the electric-resistance residual it triggers, and the EnergyPlus
+# OnDemand defrost draw raise the 48 h heating draw 22.7786 to 23.3257 kWh
+# (the OCHRE side is the vendor's own, unmoved at 47.052 kWh; the
+# zone-temperature records held inside their 2 percent bounds).
+TRACE_HEATING_HARES_KWH = 23.3257
 OVERNIGHT_WORST_C = 1.0704
 OVERNIGHT_MEAN_C = 0.4112
 SOLAR_MEAN_RATIO = 0.7393

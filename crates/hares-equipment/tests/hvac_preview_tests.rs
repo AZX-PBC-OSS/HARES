@@ -1791,6 +1791,47 @@ fn heat_pump_backup_is_shed_by_the_voltage_adjusted_draw() {
     }
 }
 
+/// Fuel backup does not use the electric element's voltage response when the
+/// power limit is evaluated.
+#[test]
+fn heat_pump_fuel_backup_power_limit_ignores_electric_voltage_response() {
+    let base = ashp_heater_lockout_config("ashp_fuel_voltage_limit", 8_000.0, 10.0, 0.0);
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.backup_fuel = Some(hares_types::FuelType::Gas);
+    typed.common.backup_eir = Some(1.0);
+    typed.er_lockout_temp_c = Some(100.0);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut env = env_with_timestep(18.0, 300);
+    env.weather.outdoor_temp_c = 0.0;
+    env.grid.voltage_pu = 1.1;
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+    eq.prepare_control(&env);
+    eq.update_control(&env);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::PowerLimit {
+        max_power_w: 6_000.0,
+        ramp_rate_w_per_s: None,
+    })
+    .unwrap();
+    eq.refresh_ideal_capacity_staging(&env);
+
+    assert!(eq.preview_hvac_call(&env));
+    assert!(eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0));
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+    assert!(ports.thermal[0].sensible_gain_w > 1.0);
+    assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::FUEL_INPUT_W), Some(5_000.0));
+}
+
 /// A forced ER call modulates to the ideal request, so a power cap between
 /// that request and the rated backup draw still permits delivery. Preview and
 /// the delivery predicate must use the same request as the thermal step.
@@ -2303,6 +2344,152 @@ fn heat_pump_power_limit_sheds_backup_without_deleting_defrost_heat() {
     assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W), Some(500.0));
     assert_eq!(eq.telemetry().get(tk::BACKUP_ER_KW), Some(0.0));
     assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(1_000.0));
+}
+
+/// Reverse-cycle defrost draw counts against the backup element's power cap
+/// in the delivery predicates, just as it does in the committing step.
+#[test]
+fn heat_pump_reverse_cycle_defrost_prices_backup_power_limit() {
+    fn run(power_limit_w: Option<f64>, forced: bool) -> (bool, bool, f64, f64) {
+        let base = ashp_reverse_cycle_defrost_config(0.0);
+        let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+        typed.common.backup_capacity_w = Some(8_000.0);
+        typed.er_lockout_temp_c = Some(100.0);
+        let cfg = EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed)
+            .unwrap();
+        let mut env = env_with_timestep(18.0, 60);
+        env.weather.outdoor_temp_c = -5.0;
+        env.weather.outdoor_humidity_ratio = 0.005;
+        env.weather.outdoor_wet_bulb_c = -6.0;
+        let mut eq = EquipmentRegistry::new()
+            .create("ASHP Heater", cfg.clone())
+            .unwrap();
+        eq.init(&cfg, &env).unwrap();
+        enter_discrete_defrost(&mut *eq, &mut env, 5_000.0);
+
+        env.current_time += ChronoDuration::seconds(60);
+        if let Some(max_power_w) = power_limit_w {
+            eq.apply_control(&ControlSignal::PowerLimit {
+                max_power_w,
+                ramp_rate_w_per_s: None,
+            })
+            .unwrap();
+        }
+        if forced {
+            eq.apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::HeatingHPAndER,
+            })
+            .unwrap();
+        }
+        eq.prepare_control(&env);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        let preview = eq.preview_hvac_call(&env);
+        let predicate = eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0);
+        eq.update_control(&env);
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        (
+            preview,
+            predicate,
+            eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0),
+            eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W).unwrap_or(0.0),
+        )
+    }
+
+    let (_, _, uncapped_er_w, event_draw_w) = run(None, false);
+    assert_eq!(uncapped_er_w, 5_000.0);
+    assert!(event_draw_w > 0.0);
+    let cap_w = 5_000.0 + 0.5 * event_draw_w;
+    for forced in [false, true] {
+        let (preview, predicate, er_w, _) = run(Some(cap_w), forced);
+        assert_eq!(er_w, 0.0, "the cap must shed backup after pricing defrost");
+        assert!(
+            !preview && !predicate,
+            "the delivery reads must predict the shed (forced={forced}): \
+             preview={preview}, predicate={predicate}"
+        );
+    }
+}
+
+/// Continuous defrost power also counts against the backup cap when the
+/// frost-derated coil delivers no heat.
+#[test]
+fn heat_pump_continuous_defrost_prices_backup_power_limit() {
+    fn run(power_limit_w: Option<f64>, minisplit: bool) -> (bool, bool, f64, f64, f64, f64, f64) {
+        let base = ashp_heater_lockout_config("ashp_continuous_defrost_cap", 8_000.0, -100.0, 0.0);
+        let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+        typed.common.is_mini_split = minisplit;
+        typed.er_lockout_temp_c = Some(100.0);
+        typed.defrost.control = hares_equipment::DefrostControl::Timed;
+        typed.defrost.strategy = hares_equipment::DefrostStrategy::ReverseCycle;
+        typed.defrost.defrost_discrete_cycle = false;
+        let class = if minisplit {
+            "MSHP Heater"
+        } else {
+            "ASHP Heater"
+        };
+        let cfg = EquipmentConfig::from_typed(base.name.clone(), class.to_string(), typed).unwrap();
+        let mut env = env_with_timestep(18.0, 900);
+        env.weather.outdoor_temp_c = -5.0;
+        env.weather.outdoor_humidity_ratio = 0.011;
+        env.weather.outdoor_wet_bulb_c = -6.0;
+        let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+        eq.init(&cfg, &env).unwrap();
+        if let Some(max_power_w) = power_limit_w {
+            eq.apply_control(&ControlSignal::PowerLimit {
+                max_power_w,
+                ramp_rate_w_per_s: None,
+            })
+            .unwrap();
+        }
+        eq.prepare_control(&env);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        let preview = eq.preview_hvac_call(&env);
+        let predicate = eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0);
+        eq.update_control(&env);
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        (
+            preview,
+            predicate,
+            eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0),
+            eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0),
+            eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W).unwrap_or(0.0),
+            eq.telemetry().get(tk::PAN_HEATER_KW).unwrap_or(0.0),
+            eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0),
+        )
+    }
+
+    let (_, _, hp_w, uncapped_er_w, defrost_draw_w, _, _) = run(None, false);
+    assert_eq!(hp_w, 0.0, "the timed frost derate must zero the coil");
+    assert_eq!(uncapped_er_w, 5_000.0);
+    assert!(defrost_draw_w > 0.0);
+    let cap_w = 5_000.0 + 0.5 * defrost_draw_w;
+    let (preview, predicate, _, er_w, _, _, _) = run(Some(cap_w), false);
+    assert_eq!(er_w, 0.0, "the cap must shed backup after pricing defrost");
+    assert!(
+        !preview && !predicate,
+        "the delivery reads must predict the shed: preview={preview}, predicate={predicate}"
+    );
+
+    let (_, _, _, _, _, pan_draw_w, electric_w) = run(None, true);
+    assert!(pan_draw_w > 0.0, "the mini-split pan heater must be active");
+    let cap_w = electric_w - 0.5 * pan_draw_w;
+    let (preview, predicate, _, er_w, _, _, _) = run(Some(cap_w), true);
+    assert_eq!(er_w, 0.0, "the cap must include the pan heater draw");
+    assert!(
+        !preview && !predicate,
+        "the delivery reads must include the pan heater: preview={preview}, \
+         predicate={predicate}"
+    );
 }
 
 /// Continuous defrost delivery agrees with commit across power-limit boundaries.

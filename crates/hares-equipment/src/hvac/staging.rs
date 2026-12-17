@@ -465,6 +465,15 @@ impl HvacEquipment {
     /// (see `resolve_cd`), so their no-curve PLF is the identity; their Stage 0
     /// cycling curve and floor still apply when the resolver supplies them.
     pub fn part_load_factor_for_stage(&mut self, plr: f64, stage_index: usize) -> f64 {
+        let plf = self.part_load_factor_at(plr, stage_index);
+        self.runtime.plf_state = plf;
+        plf
+    }
+
+    /// Evaluate PLF without publishing it into the runtime state. Delivery
+    /// previews use this to price the current request without changing the
+    /// committed step's telemetry.
+    pub(crate) fn part_load_factor_at(&self, plr: f64, stage_index: usize) -> f64 {
         let plr = plr.clamp(0.0, 1.0);
 
         let plf_raw = if let Some(ref curves) = self.config.eir_plr_coefficients {
@@ -504,9 +513,7 @@ impl HvacEquipment {
                 "PLF curve returned value < plf_min; clamping to plf_min"
             );
         }
-        let plf = plf_raw.clamp(plf_min, plf_max);
-        self.runtime.plf_state = plf;
-        plf
+        plf_raw.clamp(plf_min, plf_max)
     }
 
     /// Apply the Winkler (2011) exponential startup capacity ramp.
