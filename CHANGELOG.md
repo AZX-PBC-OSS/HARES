@@ -13,6 +13,28 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: a declared HPXML heating or cooling load fraction no longer
+  scales an HVAC unit's runtime delivered output or metered input. A zone
+  and axis served by several systems, or by one partial system, is served
+  by a roster-frozen sequential allocation: the systems are ordered by
+  their OpenStudio-HPXML source rank (`hvac.rb:5482`), each is asked for
+  its share of the remaining sensible load, and the unserved `1 - F`
+  share is covered by the availability-gated `ResidualIdealHvac` category
+  (also exposed as `hares.ThermalCategory.ResidualIdealHvac`, sensible
+  only; a blackout, island, unavailable period, or forced-off override
+  suppresses it with the real delivery). A single full-fraction
+  system keeps its previous behavior bit for bit. Fraction-aware
+  autosizing now scales the raw design heating, cooling, and backup loads
+  by the axis fraction before Manual S oversizing and
+  `<AutosizingLimits>`, so a partial system is sized once to
+  `f * Q_design` and delivers up to its whole nameplate with no `f^2`
+  starvation. The per-equipment checkpoint versions are `7` for the air
+  conditioner and heat-pump heater, `4` for the furnace, `5` for the
+  boiler, `3` for the baseboard, and `2` for ideal HVAC; each refuses
+  older blobs and the global `CHECKPOINT_VERSION` is unchanged.
+  `fleet_same_offset_300s` is re-captured; the movements are recorded in
+  the numeric log under [docs/python.md](docs/python.md).
+
 - Fixed: HPXML conditioned attic and conditioned garage locations now resolve
   as conditioned space across zone parsing and the downstream consumers below.
   `attic - conditioned` and `garage - conditioned` classify as the conditioned
@@ -717,25 +739,6 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `24 in. vertical` row. `CHECKPOINT_VERSION` bumps from `29` to `30`. See
   [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-043 and
   [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
-
-- Changed: HVAC equipment declared to serve a partial load fraction
-  (`FractionHeatLoadServed` / `FractionCoolLoadServed`) now scales its
-  served thermal and moisture delivery by the same fraction it scales its
-  metered electric and fuel input. The air conditioner, room AC, heat-pump
-  coolers, and heat-pump heaters had scaled only the meter, so a unit at
-  `sf` of its draw delivered its whole output and the delivered cooling or
-  heating per metered watt was inflated by `1 / sf` (apparent cooling COPs
-  up to 12.74 at `sf = 0.2`, and cooling with no electric draw at
-  `sf = 0.0`). The served sensible, latent, defrost, capacity, duct-loss,
-  and GSHP borehole terms now carry the fraction, the intensive COP stays
-  invariant, and `sf = 0.0` resolves to standby. The gas furnace, electric
-  furnace, gas and electric boilers, and electric baseboard already scaled
-  both sides and are unchanged. The cooling and heat-pump heater
-  per-equipment checkpoint versions bump `5 -> 6` and refuse older blobs
-  (the global checkpoint version is unchanged); `fleet_same_offset_300s`
-  is re-captured and the other eleven golden manifests stay bitwise
-  identical. The movement is recorded in the numeric log under
-  [docs/python.md](docs/python.md).
 
 - Changed: the heat pump water heater now draws its domestic hot water
   and reads its mains temperature from the same per-step schedule sources

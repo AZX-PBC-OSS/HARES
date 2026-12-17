@@ -88,11 +88,11 @@ pub(super) fn telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::power_w(tk::LATENT_COOLING_W, "Delivered latent cooling magnitude"),
         TelemetryField::power_w(
             tk::COIL_SENSIBLE_COOLING_W,
-            "Served sensible cooling at the coil (positive magnitude, pre-DSE, space_fraction-scaled); distinguishes coil output from fan waste heat",
+            "Served sensible cooling at the coil (positive magnitude, pre-DSE); distinguishes coil output from fan waste heat",
         ),
         TelemetryField::power_w(
             tk::COIL_LATENT_COOLING_W,
-            "Served latent cooling at the coil (pre-DSE, space_fraction-scaled)",
+            "Served latent cooling at the coil (pre-DSE)",
         ),
         TelemetryField::power_w(
             tk::LATENT_GAINS_W,
@@ -132,18 +132,11 @@ pub(super) fn telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::ratio(tk::COP, "Coefficient of performance (AHRI: excludes fan)"),
         TelemetryField::ratio(tk::RUNTIME_FRACTION, "Runtime fraction (PLR/PLF) [0..1]")
             .not_nullable(),
-        TelemetryField::power_kw(
-            tk::COMPRESSOR_KW,
-            "Compressor-only electric power (space_fraction-scaled)",
-        ),
-        TelemetryField::power_kw(
-            tk::FAN_KW,
-            "Supply fan electric power (space_fraction-scaled)",
-        )
-        .not_nullable(),
+        TelemetryField::power_kw(tk::COMPRESSOR_KW, "Compressor-only electric power"),
+        TelemetryField::power_kw(tk::FAN_KW, "Supply fan electric power").not_nullable(),
         TelemetryField::power_kw(
             tk::CRANKCASE_KW,
-            "Crankcase heater electric power (space_fraction-scaled, resistive Q=0)",
+            "Crankcase heater electric power (resistive Q=0)",
         ),
         TelemetryField::power_kw(
             tk::MAIN_POWER_KW,

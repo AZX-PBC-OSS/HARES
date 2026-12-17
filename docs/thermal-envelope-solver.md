@@ -356,8 +356,10 @@ For each zone with ≥2 interior surfaces:
 For each `PortSlots.thermal` entry: `u[zone_idx] += sensible_gain_w`
 
 The `ThermalAccumulator` tracks gains by category in a fixed-size stack array
-`[f64; 5]`: HvacHeating, HvacCooling, InternalGain, JacketLoss, DuctLoss.
-These feed `EnvelopeComponentGains` but are summed for the u vector.
+`[f64; THERMAL_CATEGORY_COUNT]` (`THERMAL_CATEGORY_COUNT = 7`): HvacHeating,
+HvacCooling, InternalGain, JacketLoss, DuctLoss, HvacDehumidification,
+ResidualIdealHvac. These feed `EnvelopeComponentGains` but are summed for the
+u vector.
 
 ### Infiltration and Ventilation
 
@@ -543,6 +545,7 @@ Populated by tracking u-vector sums before/after each application phase:
 | `port_shortwave_w`     | Sum of equipment port short-wave contributions |
 | `hvac_heating_w`       | HvacHeating category from thermal accumulator |
 | `hvac_cooling_w`       | HvacCooling category from thermal accumulator |
+| `residual_ideal_hvac_w` | Signed ResidualIdealHvac category from the indoor-zone accumulator, excluded from physical HVAC delivery |
 | `internal_gain_w`      | InternalGain category from thermal accumulator: convective, radiant and short-wave |
 | `jacket_loss_w`        | JacketLoss category summed across all zone accumulators |
 | `indoor_jacket_loss_w` | JacketLoss category from the indoor-zone accumulator |

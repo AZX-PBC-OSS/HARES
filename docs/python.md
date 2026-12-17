@@ -1238,6 +1238,53 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-16: a declared HPXML load fraction no longer scales an HVAC
+  unit's runtime delivery or meter. A `(zone, axis)` served by several
+  systems, or by one partial system, is planned once at roster freeze:
+  the systems are ordered by their HPXML source rank (OpenStudio-HPXML
+  `get_hpxml_hvac_systems`, `hvac.rb:5482`), each is asked for its share
+  of the remaining sensible load, an explicit zero or wrong-sign
+  `IdealCapacity` request holds the member off instead of falling through
+  to the committed thermostat duty (and a zero declared fraction holds
+  `Standby` across `apply_control` and `refresh_ideal_capacity_staging`),
+  and the unserved `1 - F` share is injected onto the dedicated
+  `ResidualIdealHvac` category when the real systems deliver and at least
+  one sits on an energized, non-islanded bus. The residual is
+  sensible-only: there is no ideal moisture-demand solve, so each real
+  unit's latent delivery follows its own coil physics and the virtual
+  remainder carries no latent. A single full-fraction system keeps the
+  untouched legacy path bit for bit. Fraction-aware autosizing now scales
+  the raw zone design heating, cooling, and backup loads by the axis
+  fraction before ACCA Manual S oversizing and `<AutosizingLimits>`
+  clamps, so a partial system is sized once to `f * Q_design` and
+  delivers up to its whole nameplate with no `f^2` starvation; a resolved
+  fraction of `0.0` skips sizing and keeps the positive-capacity floor
+  while runtime stays in `Standby`.
+
+  One golden manifest re-captures against `fda3e7b7c`:
+  `fleet_same_offset_300s` (three `bldg0000002` homes, the Room AC at
+  `f = 0.4` on active cooling at 300 s). On home 0,
+  `envelope_loads_kwh.hvac_cooling_kwh` moves 2.7854 to 1.3055 kWh,
+  `total_energy_kwh.per_end_use.hvac_cooling` 1.3874 to 0.7434 kWh,
+  `envelope_loads_kwh.hvac_heating_kwh` 33.7213 to 34.1045 kWh,
+  `total_energy_kwh.gross_consumption_kwh` 35.8213 to 35.1810 kWh,
+  `efficiency.hvac_cooling_cop` 2.0077 to 1.7560, `unmet_load_hours`
+  2.4167 to 0.5833 h, and `comfort_hours` 45.5833 to 47.4167 h. On home
+  1, `hvac_cooling_kwh` moves 18.1193 to 16.6309 kWh,
+  `per_end_use.hvac_cooling` 8.6091 to 10.0873 kWh, `hvac_heating_kwh`
+  28.5668 to 31.2529 kWh, `gross_consumption_kwh` 42.9939 to 44.4977 kWh,
+  `hvac_cooling_cop` 2.1047 to 1.6487, `unmet_load_hours` 23.1667 to
+  0.9167 h, and `comfort_hours` 24.8333 to 47.0833 h. On home 2,
+  `hvac_cooling_kwh` moves 8.7088 to 4.3572 kWh,
+  `per_end_use.hvac_cooling` 4.4190 to 2.6380 kWh, `hvac_heating_kwh`
+  23.5425 to 24.0945 kWh, `gross_consumption_kwh` 38.7559 to 36.9802 kWh,
+  `hvac_cooling_cop` 1.9708 to 1.6517, `unmet_load_hours` 11.5833 to
+  1.0833 h, and `comfort_hours` 36.4167 to 46.9167 h. The other eleven
+  golden manifests (ten default and `full_year_900s_dst`) run at
+  `f = 1.0` on a single full-fraction system or carry no active
+  partial-fraction group and stay bitwise identical, as do all 13 Rust
+  OCHRE parity fixtures.
+
 - 2026-12-16: ground-coupled envelope physics. A below-grade
   `<FoundationWall>` resolves through a typed SI construction and the ISO
   13370:2017 steady-state and whole-basement periodic wall model (with the

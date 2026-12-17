@@ -39,6 +39,7 @@ const OBSERVE_ONLY_COLUMNS: &[&str] = &[
     "Natural Ventilation Effective Open Fraction",
     "Natural Ventilation HVAC Interlocked (bool)",
     "Natural Ventilation HVAC Delivery Call (bool)",
+    "Residual Ideal HVAC Delivered (W)",
 ];
 
 fn spec(name: &str, fuel: FuelType, instance_name: Option<String>) -> EquipmentSpec {
@@ -56,6 +57,9 @@ fn spec(name: &str, fuel: FuelType, instance_name: Option<String>) -> EquipmentS
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
+        hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
+        hvac_is_backup: false,
     }
 }
 

@@ -127,6 +127,23 @@ pub(crate) fn child_text(
     node.child(element).map(|n| n.text.trim().to_string())
 }
 
+/// The named type of `element` under `node`: its trimmed text, or the name of
+/// its first named child when the element is self-closing (the HPXML
+/// type-choice form, for example `<HeatingSystemType><Furnace/></...>`).
+pub(crate) fn parse_named_type(
+    node: &XmlNode,
+    element: &'static super::elements::HpxmlElement,
+) -> Option<String> {
+    let ty = node.child(element)?;
+    if !ty.text.trim().is_empty() {
+        return Some(ty.text.trim().to_string());
+    }
+    ty.children
+        .iter()
+        .find(|child| !child.name.is_empty())
+        .map(|child| child.name.clone())
+}
+
 /// Reads an `xs:boolean` element, whose lexical forms are `true`, `false`,
 /// `1` and `0` (XML Schema Part 2, 3.2.2). Any other text is an error.
 pub(crate) fn xs_boolean(

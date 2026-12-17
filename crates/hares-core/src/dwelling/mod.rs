@@ -12,6 +12,7 @@ mod loop_allocator;
 mod premise_zip;
 mod recording;
 mod roster;
+pub(crate) mod sequential_hvac;
 mod solver_builder;
 mod step_pipeline;
 mod synthetic;
@@ -1938,6 +1939,16 @@ pub struct Dwelling {
     next_ev_driver_stream: u64,
     /// Pre-allocated buffer for actor dispatch requests, reused each step.
     actor_dispatch_buf: Vec<DispatchRequest>,
+    /// Per-equipment flag for the thermal equipment leg: whether a sequential
+    /// group member has already been stepped as part of its group's cascade.
+    /// Cleared at the start of every equipment phase; reusing the buffer keeps
+    /// steady-state sequential stepping allocation-free.
+    sequential_member_done: Vec<bool>,
+    /// Per-group flag for the thermal equipment leg: whether a sequential
+    /// group's cascade has already run this step. A both-axis unit can appear
+    /// in two groups and trigger both, so each group runs at most once.
+    /// Cleared and resized with `sequential_member_done`.
+    sequential_group_done: Vec<bool>,
     /// Solver feedback actor: bridges thermal solver to IdealHvac equipment.
     /// Stored separately (not in actors Vec) so dwelling can call collect_and_solve().
     solver_feedback_actor: SolverFeedbackActor,
@@ -2994,6 +3005,7 @@ fn assemble_from_blueprint_with_seed(
             &ctx,
             &bp.building,
             indoor_zone,
+            &override_root,
         )?;
     }
 
@@ -3696,6 +3708,8 @@ fn assemble_from_blueprint_with_seed(
         auto_registered_actor_names: HashSet::new(),
         next_ev_driver_stream: 0,
         actor_dispatch_buf: Vec::with_capacity(ACTOR_DISPATCH_BOUND),
+        sequential_member_done: Vec::new(),
+        sequential_group_done: Vec::new(),
         solver_feedback_actor,
         step_close_windows_for_hvac: false,
         step_hvac_delivery_call: false,
@@ -13542,6 +13556,9 @@ occupancy = 1.0
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
 
         let base_cfg = equipment_config_from_spec(&spec).expect("raw spec conversion must succeed");
@@ -18276,6 +18293,10 @@ destination = "memory"
                 loop_id: Some(loop_id),
                 capacity_w: 0.0,
                 fluid_type,
+                // A fluid-routing case, not a load claimant: the BESTEST
+                // dwelling already carries a full-fraction ideal unit, so a
+                // full-fraction boiler would over-declare the heating axis.
+                fraction_load_served: Some(0.0),
                 ..hares_equipment::ElectricBoilerConfig::default()
             },
         )

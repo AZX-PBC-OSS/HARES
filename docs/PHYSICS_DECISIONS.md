@@ -55,13 +55,12 @@ bitwise identical.
 ## DX cooling SHR is a full-on intensive property with a linear multi-speed blend
 
 The DX cooling coil's sensible heat ratio is evaluated once per step at the
-stage bracket's pre-startup, pre-part-load, pre-economizer,
-pre-space-fraction steady full-on capacity, paired with that stage's
-matching airflow, its own coil `Ao`, and the post-fan-shaft-heat entering
-dry-bulb and humidity ratio. It does not read the delivered part-load
-capacity, the startup ramp, the economizer free-cooling credit, or the
-space fraction: those scale the delivered capacity after the split, so
-`sensible = delivered_capacity * SHR` and
+stage bracket's pre-startup, pre-part-load, pre-economizer steady full-on
+capacity, paired with that stage's matching airflow, its own coil `Ao`,
+and the post-fan-shaft-heat entering dry-bulb and humidity ratio. It does
+not read the delivered part-load capacity, the startup ramp, or the
+economizer free-cooling credit: those scale the delivered capacity after
+the split, so `sensible = delivered_capacity * SHR` and
 `latent = delivered_capacity - sensible`. A fractional multi-speed bracket
 solves the low and high stages independently at their own full-on
 capacity, airflow, and `Ao` and blends linearly,
@@ -279,49 +278,53 @@ unchanged (every golden runs the ideal path at its resolution); the
 single-building benchmark (60 s steps) runs about 10 % faster with the
 modulating fraction than with whole-step cycling.
 
-## The service boundary scales the HVAC's served delivery and meter by one `space_fraction`
+## A declared HVAC load fraction is a sequential-allocation share, applied once at sizing
 
-An HVAC unit declared to serve a partial load fraction scales its served
-thermal and moisture delivery by the same fraction it scales its metered
-electric and fuel input: the two sides are one energy at the service
-boundary, so First-Law conservation leaves no asymmetry between them. The
-cooling core (`CoolingCore::step`,
-`crates/hares-equipment/src/hvac/air_conditioner.rs`) and the heat-pump
-heater core (`HeatPumpHeaterCore::step`,
-`crates/hares-equipment/src/hvac/heat_pump/heater.rs`) resolve the served
-sensible, latent, economizer, fan, compressor, crankcase, defrost, and
-capacity terms once from `let sf = self.hvac.config.space_fraction` and
-write those served values to the thermal port, the cooling core's humidity
-port, the extensive telemetry channels, the EBM thermal input, and
-`CoreOutput`. The GSHP cooler pairs the served coil terms with the served
-compressor draw (`last_compressor_w * sf`) in the borehole balance; the WSHP
-cooler inherits the same served inner-core outputs and scales its water-loop
-pump separately. Intensive quantities (COP, SHR, PLR, PLF, RTF, setpoints,
-curve ratios, defrost fractions) stay unscaled, so COP is invariant for `sf > 0` and undefined at `sf = 0.0`,
-where the unit resolves to `OperatingMode::Standby`.
+A declared HPXML load fraction (`FractionHeatLoadServed` /
+`FractionCoolLoadServed`) is not a runtime multiplier. It is validated
+and consumed once at roster freeze by the sequential-allocation plan and
+once more by the autosizing pass; the step itself delivers up to 100
+percent of the unit's own nameplate, so the served thermal and moisture
+delivery and the metered electric and fuel input remain one energy at the
+service boundary.
 
-Before the fix the cooling and heat-pump classes scaled only the meter, so
-a unit at `sf` of its draw delivered its whole output: apparent COPs up to
-`12.74` at `sf = 0.2` and perpetual-motion cooling at `sf = 0.0`. The
-symmetric heating units (furnace, boiler, baseboard) already scaled both
-sides, so the fix makes every HVAC class follow one convention. The
-bus-voltage response resolves before the served write, so the thermal-port
-and `CoreOutput` contributions carry the same voltage-scaled draw the
-electrical port reports and `verify_equipment_thermal_consistency` holds
-under off-nominal bus voltage. The cooling and heat-pump heater checkpoint
-versions bump fail-closed (`5 -> 6`, no migration shim) because their
-persisted state now carries served cooling and thermal output; the global
-`CHECKPOINT_VERSION` is unchanged.
+`SequentialHvacPlan` (`crates/hares-core/src/dwelling/sequential_hvac.rs`)
+groups the space-conditioning units by `(zone, axis)`, validates the
+per-axis aggregate `F = sum(f_i)` fail-closed above `1.01`, and orders the
+members by their HPXML source rank, matching OpenStudio-HPXML's
+`get_hpxml_hvac_systems` (`hvac.rb:5482`): the standalone cooling systems
+first (with a central furnace sharing the lead cooling system's
+distribution attached to it), then the remaining non-backup heating
+systems, then the heat pumps sorted by their separate backup reference.
+The plan precomputes each member's share `s_i = round5((f_i / R).min(1.0))`
+of the remaining sensible load and the virtual residual share
+`s_0 = round5(1 - F)` for `0 < F < 1.0`. In Step 3 each member is armed
+with its share of the remaining load, stepped without a second
+`update_control`, and its actual signed delivery is read back so a
+capacity-limited or locked-out member cascades its shortfall to the next.
+The virtual residual `s_0 * Q` is injected onto the dedicated
+`ThermalCategory::ResidualIdealHvac` only when the real systems actually
+deliver this step and at least one sits on an energized, non-islanded bus,
+so a blackout, an island, an unavailable period, or a forced-off override
+suppresses the residual together with the real delivery. The residual is
+sensible-only: HARES has no ideal moisture-demand solve, so each real
+unit's latent delivery follows its own coil physics and the virtual
+remainder carries no latent.
 
-Option S2 (not yet implemented): EnergyPlus-style sequential load
-allocation across the several systems that share one zone. Today each
-system on a zone independently asks for the zone's whole load and delivers
-its own `space_fraction` share; under a coarse-timestep `IdealCapacity`
-signal a single partial-fraction system delivers less than the solver
-requested, so the solver may drive the request up across steps. Sequential
-allocation would subtract each system's delivered share from the zone's
-remaining load in a declared order; the single-system and
-single-fraction-per-home goldens are unaffected either way.
+A single full-fraction system (`members.len() == 1`, `F >= 1.0`) bypasses
+the plan entirely and executes the legacy path bit for bit, which is why
+every single-system golden and every OCHRE parity fixture is unchanged.
+`space_fraction <= 0.0` still resolves to `OperatingMode::Standby` with
+zero draw and delivery.
+
+Fraction-aware autosizing (`crates/hares-core/src/dwelling/autosize.rs`)
+scales the raw zone design heating, cooling, and backup loads by the axis
+fraction before the ACCA Manual S oversizing factors and the
+`<AutosizingLimits>` clamps, matching OpenStudio-HPXML
+(`hvac_sizing.rb:1694-1711`). A partial system is therefore sized once to
+`f * Q_design` and delivers up to its whole autosized nameplate, with no
+`f^2` starvation; a resolved fraction of `0.0` skips the design-day solve
+and keeps the positive-capacity floor while runtime stays in `Standby`.
 
 ## A declared assembly R-value sets the resistance of the LUT layers
 
@@ -1749,9 +1752,8 @@ comfortably normal, which is what the range pin sweeps.
 
 The base the aggregate divides by is the reference-voltage draw of the
 operating state the step ran, so it carries the control composition the
-step applied: duty cycle, load fraction, the served space fraction, a
-commanded flat power, and an active power limit (the capped reference
-draw, not the nameplate rating). The base is what the same controls draw
+step applied: duty cycle, load fraction, a commanded flat power, and an
+active power limit (the capped reference draw, not the nameplate rating). The base is what the same controls draw
 at the reference voltage whichever side of the voltage multiplier an
 implementation applies them: the air conditioner caps its rated draw
 before the voltage response, while the heat pump heater clamps its

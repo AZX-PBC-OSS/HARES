@@ -2511,6 +2511,9 @@ impl ThermalSolver {
         let hvac_dehumidification_w = indoor_acc
             .map(|a| a.sensible_for_category(ThermalCategory::HvacDehumidification))
             .unwrap_or(0.0);
+        let residual_ideal_hvac_w = indoor_acc
+            .map(|a| a.sensible_for_category(ThermalCategory::ResidualIdealHvac))
+            .unwrap_or(0.0);
 
         self.infiltration_by_zone_buf.clear();
         self.infiltration_by_zone_buf.extend(
@@ -2583,6 +2586,7 @@ impl ThermalSolver {
             indoor_jacket_loss_w,
             duct_loss_w,
             hvac_dehumidification_w,
+            residual_ideal_hvac_w,
             infiltration_by_zone,
             interior_lwr_by_zone,
             wall_heat_gain_w: 0.0,
@@ -8284,7 +8288,7 @@ mod tests {
                 latent_gain_w: 0.0,
                 shortwave_gain_w: 0.0,
                 sensible_by_category: [0.0; THERMAL_CATEGORY_COUNT],
-                radiant_by_category: [radiant_w, 0.0, 0.0, 0.0, 0.0, 0.0],
+                radiant_by_category: [radiant_w, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 latent_by_category: [0.0; THERMAL_CATEGORY_COUNT],
             }],
             ..Default::default()
@@ -8603,7 +8607,7 @@ mod tests {
                 latent_gain_w: 0.0,
                 shortwave_gain_w: 0.0,
                 sensible_by_category: [0.0; THERMAL_CATEGORY_COUNT],
-                radiant_by_category: [radiant_w, 0.0, 0.0, 0.0, 0.0, 0.0],
+                radiant_by_category: [radiant_w, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 latent_by_category: [0.0; THERMAL_CATEGORY_COUNT],
             }],
             ..Default::default()
@@ -9024,7 +9028,7 @@ mod tests {
                 latent_gain_w: 0.0,
                 shortwave_gain_w: 0.0,
                 sensible_by_category: [0.0; THERMAL_CATEGORY_COUNT],
-                radiant_by_category: [radiant_w, 0.0, 0.0, 0.0, 0.0, 0.0],
+                radiant_by_category: [radiant_w, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 latent_by_category: [0.0; THERMAL_CATEGORY_COUNT],
             }],
             ..Default::default()
@@ -13073,7 +13077,7 @@ mod tests {
             thermal: vec![ThermalAccumulator {
                 zone: ZoneId(1),
                 radiant_gain_w: 2_000.0,
-                radiant_by_category: [2_000.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                radiant_by_category: [2_000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 ..ThermalAccumulator::new(ZoneId(1))
             }],
             ..Default::default()

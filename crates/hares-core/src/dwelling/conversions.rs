@@ -512,6 +512,11 @@ pub(crate) fn equipment_config_from_spec(
     // equipment alike; `hares_equipment::resolve_zip` is the single consumer.
     cfg.zip = spec.zip_params;
     cfg.electrical_bus_id = spec.electrical_bus_id.unwrap_or(hares_types::BusId::MAIN);
+    // The HPXML per-axis source-sequence rank travels in the sidecar so the
+    // sequential-allocation planner can order a multi-system group.
+    cfg.hvac_sequence_rank = spec.hvac_sequence_rank;
+    cfg.hvac_cooling_sequence_rank = spec.hvac_cooling_sequence_rank;
+    cfg.hvac_is_backup = spec.hvac_is_backup;
     Ok(cfg)
 }
 
@@ -780,6 +785,13 @@ fn spec_config_from_typed(
         spec.electrical_bus_id.or(Some(typed.electrical_bus_id)),
         display_name,
     )?;
+    // The HPXML per-axis source-sequence rank travels in the sidecar so the
+    // sequential-allocation planner can order a multi-system group.
+    eq_cfg.hvac_sequence_rank = spec.hvac_sequence_rank;
+    eq_cfg.hvac_cooling_sequence_rank = spec.hvac_cooling_sequence_rank;
+    // The HPXML separate-backup marker travels with it so the planner can
+    // exclude a backup from its zone's non-backup aggregate.
+    eq_cfg.hvac_is_backup = spec.hvac_is_backup;
     Ok(eq_cfg)
 }
 
@@ -861,6 +873,140 @@ fn merge_zip_override(
     Ok(Some(zip))
 }
 
+pub(crate) const HVAC_LOAD_FRACTION_KEYS: [&str; 3] = [
+    "fraction_heating_load_served",
+    "fraction_cooling_load_served",
+    "fraction_load_served",
+];
+
+/// Whether a spec defers any capacity axis to autosizing.
+pub(crate) fn defers_capacity_to_autosizing(spec: &hares_input::EquipmentSpec) -> bool {
+    ["autosize_heating", "autosize_cooling", "autosize_backup"]
+        .iter()
+        .any(|key| spec.parameters.get(*key).and_then(Value::as_bool) == Some(true))
+}
+
+/// Supply the typed schema an autosized spec's fraction overrides are checked
+/// against. A pending spec has no typed payload yet, so the registry's valid
+/// sample supplies only the schema check; none of its values enter the spec.
+fn autosize_fraction_override_schema(
+    spec: &hares_input::EquipmentSpec,
+) -> Result<(String, Map<String, Value>)> {
+    let config = spec
+        .typed_config
+        .clone()
+        .or_else(|| hares_equipment::sample_config::sample_config_for_class(&spec.name))
+        .ok_or_else(|| {
+            HaresError::Equipment(format!(
+                "equipment '{}': no typed config schema is registered for autosizing",
+                spec.effective_instance_name()
+            ))
+        })?;
+    let ConfigPayload::Typed {
+        type_name,
+        data: Value::Object(data),
+        ..
+    } = config.payload
+    else {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{}': autosizing requires a typed config schema",
+            spec.effective_instance_name()
+        )));
+    };
+    Ok((type_name, data))
+}
+
+/// Land the effective load-fraction overrides on specs whose capacities are
+/// deferred to autosizing. The ordinary equipment merge runs after autosizing,
+/// but the sized nameplate must already reflect the same fraction the runtime
+/// roster will read. Wildcards follow the typed schema, class and instance
+/// layers retain their ordinary precedence, and Ideal HVAC keeps its single
+/// heating-first fraction control on both sizing axes.
+pub(crate) fn apply_hvac_load_fraction_overrides_for_autosize(
+    specs: &mut [hares_input::EquipmentSpec],
+    overrides: &Value,
+) -> Result<()> {
+    let Value::Object(root) = overrides else {
+        return Err(non_object_overrides(overrides));
+    };
+    for spec in specs {
+        if !defers_capacity_to_autosizing(spec) {
+            continue;
+        }
+        let layers = hares_input::hpxml::override_layers_for_spec(root, spec)?;
+        let has_fraction_override = layers.all_ascending().any(|(_, layer)| {
+            HVAC_LOAD_FRACTION_KEYS
+                .iter()
+                .any(|key| layer.contains_key(*key))
+        });
+        if has_fraction_override {
+            let (type_name, schema) = autosize_fraction_override_schema(spec)?;
+            if let Some((_, wildcard)) = layers.wildcard {
+                for key in HVAC_LOAD_FRACTION_KEYS {
+                    if let Some(value) = wildcard.get(key)
+                        && typed_reads(
+                            &type_name,
+                            &schema,
+                            key,
+                            value,
+                            spec.effective_instance_name(),
+                        )?
+                    {
+                        spec.parameters.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
+            for (_, layer) in layers.targeted() {
+                for key in HVAC_LOAD_FRACTION_KEYS {
+                    if let Some(value) = layer.get(key) {
+                        spec.parameters.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
+        }
+
+        if spec.name == "Ideal HVAC" {
+            let equipment = spec.effective_instance_name().to_string();
+            remove_override_shadowed_ideal_fractions(
+                &mut spec.parameters,
+                layers,
+                "Ideal HVAC",
+                &equipment,
+            );
+            // A differing pair is an ambiguous declaration, not a value to
+            // normalize away. Reject it before sizing; the rebuild preserves
+            // the axis declarations for the equipment's own validation too.
+            let heating = spec
+                .parameters
+                .get("fraction_heating_load_served")
+                .and_then(Value::as_f64);
+            let cooling = spec
+                .parameters
+                .get("fraction_cooling_load_served")
+                .and_then(Value::as_f64);
+            if let (Some(heating), Some(cooling)) = (heating, cooling)
+                && heating != cooling
+            {
+                return Err(HaresError::Equipment(format!(
+                    "equipment '{equipment}': fraction_heating_load_served ({heating}) and \
+                     fraction_cooling_load_served ({cooling}) differ; Ideal HVAC serves both \
+                     modes with one declared fraction"
+                )));
+            }
+            let effective = HVAC_LOAD_FRACTION_KEYS
+                .iter()
+                .find_map(|key| spec.parameters.get(*key).and_then(Value::as_f64));
+            if let Some(fraction) = effective {
+                for key in HVAC_LOAD_FRACTION_KEYS {
+                    spec.parameters
+                        .insert(key.to_string(), Value::from(fraction));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The config of `spec` with the dwelling's equipment overrides applied:
 /// the wildcard's parameters the equipment reads, then its class entry,
 /// then its instance-qualified entry.
@@ -929,6 +1075,9 @@ pub(crate) fn merged_equipment_config(
             spec.electrical_bus_id,
             display_name,
         )?),
+        hvac_sequence_rank: spec.hvac_sequence_rank,
+        hvac_cooling_sequence_rank: spec.hvac_cooling_sequence_rank,
+        hvac_is_backup: spec.hvac_is_backup,
     };
     equipment_config_from_spec(&merged_spec)
 }
@@ -2422,11 +2571,11 @@ pub(super) mod tests {
     use hares_types::FuelType;
 
     use super::{
-        apply_spec_bag_to_typed_config, building_to_boundary_inputs, building_to_zone_inputs,
-        chrono_to_std_duration, derive_partition_finish_layers, duration_to_u32_secs,
-        equipment_config_from_spec, find_zone_idx, merged_equipment_config,
-        override_constant_setpoint_value, resolve_exterior, validate_equipment_override_keys,
-        validate_wildcard_override, zone_type_to_label,
+        apply_hvac_load_fraction_overrides_for_autosize, apply_spec_bag_to_typed_config,
+        building_to_boundary_inputs, building_to_zone_inputs, chrono_to_std_duration,
+        derive_partition_finish_layers, duration_to_u32_secs, equipment_config_from_spec,
+        find_zone_idx, merged_equipment_config, override_constant_setpoint_value, resolve_exterior,
+        validate_equipment_override_keys, validate_wildcard_override, zone_type_to_label,
     };
     use hares_types::HaresError;
 
@@ -2615,6 +2764,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -2704,6 +2856,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
 
         // The lower layer's bypass survives a merge that does not touch it.
@@ -2826,9 +2981,11 @@ pub(super) mod tests {
     }
 
     /// A non-default load-fraction override on each symmetric heating class
-    /// reaches the equipment and scales the output its runtime publishes.
+    /// reaches the equipment; the declared fraction no longer scales the
+    /// output its runtime publishes (the sequential allocator owns the served
+    /// share).
     #[test]
-    fn heating_load_fraction_overrides_scale_runtime_output() {
+    fn heating_load_fraction_overrides_do_not_scale_runtime_output() {
         let registry = hares_equipment::EquipmentRegistry::new();
         for class in [
             "Gas Furnace",
@@ -2873,19 +3030,18 @@ pub(super) mod tests {
                 .thermal_output_w
                 .unwrap_or_else(|| panic!("{class} publishes thermal output"));
             assert!(
-                (thermal_output_w - capacity_w * 0.5).abs() < 1e-6,
-                "{class}: the 0.5 override must halve runtime thermal output: \
+                (thermal_output_w - capacity_w).abs() < 1e-6,
+                "{class}: the 0.5 override must not scale runtime thermal output: \
                  capacity={capacity_w}, output={thermal_output_w}"
             );
         }
     }
 
     /// A non-default load-fraction override on the room AC reaches the
-    /// equipment and scales the electric meter it publishes. The zone
-    /// delivery is not scaled (the cooling-side asymmetry the divergence
-    /// records), so the meter is the observable the override governs.
+    /// equipment; the declared fraction no longer scales the electric meter it
+    /// publishes (the sequential allocator owns the served share).
     #[test]
-    fn room_ac_load_fraction_override_scales_runtime_metering() {
+    fn room_ac_load_fraction_override_does_not_scale_runtime_metering() {
         let registry = hares_equipment::EquipmentRegistry::new();
         let spec = crate::input_schema::sample_spec("Room AC").expect("Room AC has a sample spec");
         let run = |fraction: f64| -> f64 {
@@ -2919,10 +3075,9 @@ pub(super) mod tests {
         let full = run(1.0);
         let half = run(0.5);
         assert!(full > 0.0, "the room AC draws power at fraction 1.0");
-        let ratio = half / full;
         assert!(
-            (ratio - 0.5).abs() < 1e-6,
-            "the 0.5 override must halve the room AC meter: full={full}, half={half}"
+            (half - full).abs() < 1e-6,
+            "the 0.5 override must not scale the room AC meter: full={full}, half={half}"
         );
     }
 
@@ -3010,6 +3165,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -3076,6 +3234,75 @@ pub(super) mod tests {
             cfg.fraction_cooling_load_served,
             Some(0.9),
             "the resolution's cooling value stands beside it"
+        );
+    }
+
+    /// Autosizing reads the same unshadowed Ideal HVAC fraction as the
+    /// runtime merge, on both axes and on the generic key its rebuild reads.
+    #[test]
+    fn autosize_ideal_fraction_override_uses_the_unshadowed_value_on_both_axes() {
+        for overridden_key in [
+            "fraction_heating_load_served",
+            "fraction_cooling_load_served",
+        ] {
+            let mut spec = ideal_hvac_spec();
+            spec.parameters
+                .insert("autosize_heating".to_string(), json!(true));
+            spec.parameters
+                .insert("autosize_cooling".to_string(), json!(true));
+            let overrides = json!({"Ideal HVAC": {overridden_key: 0.4}});
+            apply_hvac_load_fraction_overrides_for_autosize(
+                std::slice::from_mut(&mut spec),
+                &overrides,
+            )
+            .expect("the Ideal HVAC fraction override lands for autosizing");
+
+            for key in [
+                "fraction_heating_load_served",
+                "fraction_cooling_load_served",
+                "fraction_load_served",
+            ] {
+                assert_eq!(
+                    spec.parameters.get(key).and_then(Value::as_f64),
+                    Some(0.4),
+                    "{overridden_key}: {key} must carry the unshadowed fraction"
+                );
+            }
+        }
+    }
+
+    /// Autosizing must not normalize a differing declared pair into an
+    /// acceptable config: the autosizing boundary rejects that ambiguous input.
+    #[test]
+    fn autosize_preserves_differing_ideal_fraction_rejection() {
+        let mut spec = ideal_hvac_spec();
+        spec.parameters
+            .insert("fraction_cooling_load_served".to_string(), json!(0.8));
+        let typed = spec.typed_config.as_mut().expect("typed config");
+        let hares_equipment::ConfigPayload::Typed {
+            data: Value::Object(fields),
+            ..
+        } = &mut typed.payload
+        else {
+            panic!("Ideal HVAC carries a typed object payload");
+        };
+        fields.insert("fraction_cooling_load_served".to_string(), json!(0.8));
+        spec.parameters
+            .insert("autosize_heating".to_string(), json!(true));
+        spec.parameters
+            .insert("autosize_cooling".to_string(), json!(true));
+
+        let err = apply_hvac_load_fraction_overrides_for_autosize(
+            std::slice::from_mut(&mut spec),
+            &json!({}),
+        )
+        .expect_err("differing heating and cooling fractions must fail before autosizing");
+        let message = err.to_string();
+        assert!(
+            message.contains("fraction_heating_load_served")
+                && message.contains("fraction_cooling_load_served")
+                && message.contains("differ"),
+            "the rejection must name the differing pair: {message}"
         );
     }
 
@@ -3507,6 +3734,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -3586,6 +3816,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
 
         apply_spec_bag_to_typed_config(&mut spec).expect("the raw-text fuel must land normalized");
@@ -3674,6 +3907,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
 
         let err = apply_spec_bag_to_typed_config(&mut spec)
@@ -3747,6 +3983,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -3970,6 +4209,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4001,6 +4243,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4055,6 +4300,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4144,6 +4392,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4459,6 +4710,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -6838,6 +7092,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -7484,6 +7741,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -7776,6 +8036,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -7837,6 +8100,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -7881,6 +8147,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let typed_payload = match class {
             "PV" => json!({"capacity_w": 5000.0, "tilt_deg": 30.0, "azimuth_deg": 180.0}),

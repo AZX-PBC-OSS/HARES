@@ -13,6 +13,17 @@
 //! HPXML `<AutosizingLimits>` elements (Min/Max capacity bounds) are
 //! applied as a clamp on the final sized capacity when present.
 //!
+//! The raw zone design load is scaled once by the equipment's axis load
+//! fraction (`fraction_heating_load_served` for heating and backup,
+//! `fraction_cooling_load_served` for cooling, each falling back to
+//! `fraction_load_served`, default 1.0) before the oversizing factor and
+//! the clamps, so a partial-fraction system is sized to its share of the
+//! design load and the runtime's sequential allocation delivers up to 100%
+//! of the sized capacity with no second fraction attenuation. A zero axis
+//! fraction skips sizing entirely: the spec keeps the positive capacity
+//! floor (1 Btu/h) equipment constructors require, and the runtime holds
+//! the unit in `Standby`.
+//!
 //! ## Water heater autosizing
 //!
 //! For electric-resistance, gas and indirect storage water heaters with
@@ -49,8 +60,10 @@ use hares_physics::constants::{
 };
 use hares_physics::units::{temperature_c_to_f, temperature_f_to_c};
 use hares_types::ZoneId;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use tracing::{error, warn};
+
+use super::conversions::{HVAC_LOAD_FRACTION_KEYS, defers_capacity_to_autosizing};
 
 /// ASHRAE 90.1 default indoor design setpoints [°C].
 /// ASHRAE 90.1-2019 §6.4.3.1.1.
@@ -72,6 +85,12 @@ const HEATING_OVERSIZE_FACTOR_HEAT_PUMP: f64 = 1.25;
 /// with no oversizing per ACCA Manual S-2017
 /// (overridden by HPXML `<BackupHeatingAutosizingFactor>`).
 const BACKUP_CAPACITY_FACTOR: f64 = 1.0;
+
+/// The positive capacity floor a zero axis load fraction leaves on the
+/// spec: 1.0 Btu/h in watts. Equipment constructors require a strictly
+/// positive rated capacity, and the runtime holds a zero-fraction unit in
+/// `Standby`, so the floor is never delivered.
+const POSITIVE_CAPACITY_FLOOR_W: f64 = 0.293_071_07;
 
 /// Default lighting and plug load density for cooling autosizing [W/m²].
 ///
@@ -290,6 +309,45 @@ fn preserve_typed_config_field(spec: &mut EquipmentSpec, field: &str) {
     }
 }
 
+/// The fraction of the zone's design load a spec's sizing axis serves, read
+/// from the spec's parameter bag: the axis-specific key ahead of the
+/// generic `fraction_load_served` a standalone heating or cooling system
+/// writes, defaulting to 1.0 when the HPXML declared no fraction.
+fn resolve_axis_load_fraction(params: &Map<String, Value>, axis_fraction_key: &str) -> f64 {
+    params
+        .get(axis_fraction_key)
+        .and_then(Value::as_f64)
+        .or_else(|| params.get("fraction_load_served").and_then(Value::as_f64))
+        .unwrap_or(1.0)
+}
+
+/// Materialize the typed config's fraction declarations in the parameter bag
+/// the autosize rebuild reads. Spec-level overrides outrank the typed payload;
+/// dwelling-level overrides are applied afterwards by the assembly wrapper.
+fn inherit_typed_load_fractions(specs: &mut [EquipmentSpec]) {
+    for spec in specs {
+        if !defers_capacity_to_autosizing(spec) {
+            continue;
+        }
+        for key in HVAC_LOAD_FRACTION_KEYS {
+            let value = spec.typed_overrides.get(key).cloned().or_else(|| {
+                spec.typed_config
+                    .as_ref()
+                    .and_then(|config| match &config.payload {
+                        hares_equipment::ConfigPayload::Typed {
+                            data: Value::Object(fields),
+                            ..
+                        } => fields.get(key).cloned(),
+                        _ => None,
+                    })
+            });
+            if let Some(value) = value {
+                spec.parameters.insert(key.to_string(), value);
+            }
+        }
+    }
+}
+
 /// Autosize HVAC equipment capacities for all specs that are missing
 /// explicit capacity values from HPXML.
 ///
@@ -305,13 +363,19 @@ fn preserve_typed_config_field(spec: &mut EquipmentSpec, field: &str) {
 ///    [`ThermalSolver::autosize_design_day_cooling`] to compute the
 ///    required HVAC capacity via iterative design-day simulation (<xref>EnergyPlus
 ///    SizingManager.cc ZoneSizingCalc methodology</xref>).
-/// 3. Apply oversizing factor from HPXML `<HeatingAutosizingFactor>` /
+/// 3. Scale the raw design load by the axis load fraction
+///    (`fraction_heating_load_served` / `fraction_cooling_load_served`,
+///    falling back to `fraction_load_served`, default 1.0) before
+///    oversizing and clamping. A zero fraction skips the design-day
+///    simulation: the spec keeps the positive capacity floor and the
+///    runtime holds the unit in `Standby`.
+/// 4. Apply oversizing factor from HPXML `<HeatingAutosizingFactor>` /
 ///    `<CoolingAutosizingFactor>` when present; fall back to Manual S
 ///    defaults (1.4x heating, 1.15x cooling) when absent.
 ///    Backup heating uses 100% of design load (no Manual S oversizing).
-/// 4. Apply capacity limits from HPXML `<AutosizingLimits>` when present
+/// 5. Apply capacity limits from HPXML `<AutosizingLimits>` when present
 ///    (clamp to Min/Max after oversizing).
-/// 5. Update the equipment spec's parameters and rebuild its typed config.
+/// 6. Update the equipment spec's parameters and rebuild its typed config.
 ///
 /// # Arguments
 ///
@@ -320,13 +384,19 @@ fn preserve_typed_config_field(spec: &mut EquipmentSpec, field: &str) {
 /// * `ctx` - Autosizing context (design conditions, weather location, duct params).
 /// * `building` - HPXML building data (for setpoint defaults and site lat/lon).
 /// * `indoor_zone_id` - The primary conditioned zone for HVAC delivery.
-pub fn autosize_equipment_capacities(
+/// * `overrides` - The dwelling's effective override layers, applied after the
+///   typed config's own declarations and before any design-day work.
+pub(crate) fn autosize_equipment_capacities(
     specs: &mut [EquipmentSpec],
     thermal: &ThermalSolver,
     ctx: &AutosizeContext,
     building: &Building,
     indoor_zone_id: ZoneId,
+    overrides: &Value,
 ) -> hares_types::Result<()> {
+    inherit_typed_load_fractions(specs);
+    super::conversions::apply_hvac_load_fraction_overrides_for_autosize(specs, overrides)?;
+
     // Resolve outdoor design temperatures.
     // Prefer EPW design conditions; fall back to ASHRAE 152 station lookup.
     let (heating_design_c, cooling_design_c) = resolve_design_temperatures(
@@ -384,80 +454,112 @@ pub fn autosize_equipment_capacities(
         let cooling_setpoint_c = resolve_cooling_setpoint_c(spec, building);
 
         if needs_heating {
-            let raw_capacity = thermal
-                .autosize_design_day_heating(indoor_zone_id, heating_setpoint_c, heating_design_c)
-                .map_err(|err| {
-                    hares_types::HaresError::Envelope(format!("heating autosizing failed: {err}"))
-                })?
-                .abs();
+            let axis_fraction =
+                resolve_axis_load_fraction(&spec.parameters, "fraction_heating_load_served");
+            // Multiplying the raw load by the axis fraction before the
+            // oversizing factor and the limits clamps sizes a partial-fraction
+            // system to its share of the design load. Multiplying by 1.0 is
+            // exact, so a full-fraction home keeps its previous rounding bit
+            // for bit.
+            let (raw_capacity, factor, sized_capacity) = if axis_fraction > 0.0 {
+                let raw_capacity = thermal
+                    .autosize_design_day_heating(
+                        indoor_zone_id,
+                        heating_setpoint_c,
+                        heating_design_c,
+                    )
+                    .map_err(|err| {
+                        hares_types::HaresError::Envelope(format!(
+                            "heating autosizing failed: {err}"
+                        ))
+                    })?
+                    .abs();
 
-            // Oversizing factor: prefer HPXML <HeatingAutosizingFactor>;
-            // fall back to ACCA Manual S default 1.4x.
-            let has_factor_override = spec.parameters.get("autosize_heating_factor").is_some();
-            let mut factor = spec
-                .parameters
-                .get("autosize_heating_factor")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(HEATING_OVERSIZE_FACTOR);
+                // Oversizing factor: prefer HPXML <HeatingAutosizingFactor>;
+                // fall back to ACCA Manual S default 1.4x.
+                let has_factor_override = spec.parameters.get("autosize_heating_factor").is_some();
+                let mut factor = spec
+                    .parameters
+                    .get("autosize_heating_factor")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(HEATING_OVERSIZE_FACTOR);
 
-            // Heat pumps in heating mode are limited to 1.25× oversizing per
-            // ACCA Manual S-2017 §4-5: oversized heat pumps cycle excessively
-            // during mild weather, degrading COP and increasing auxiliary heat
-            // runtime. The HPXML <HeatingAutosizingFactor> override takes
-            // precedence when present. The default-path clamp below is the
-            // behavior; the former gated re-check of it is deleted.
-            if is_heat_pump_equipment(spec) {
-                if !has_factor_override {
-                    // Default factor path: cap at 1.25×.
-                    if factor > HEATING_OVERSIZE_FACTOR_HEAT_PUMP + f64::EPSILON {
+                // Heat pumps in heating mode are limited to 1.25× oversizing
+                // per ACCA Manual S-2017 §4-5: oversized heat pumps cycle
+                // excessively during mild weather, degrading COP and
+                // increasing auxiliary heat runtime. The HPXML
+                // <HeatingAutosizingFactor> override takes precedence when
+                // present.
+                if is_heat_pump_equipment(spec) {
+                    if !has_factor_override {
+                        // Default factor path: cap at 1.25×.
+                        if factor > HEATING_OVERSIZE_FACTOR_HEAT_PUMP + f64::EPSILON {
+                            tracing::debug!(
+                                equipment = %spec.name,
+                                requested = factor,
+                                clamped = HEATING_OVERSIZE_FACTOR_HEAT_PUMP,
+                                "heat pump heating factor clamped to Manual S §4-5 limit (1.25×)"
+                            );
+                            factor = HEATING_OVERSIZE_FACTOR_HEAT_PUMP;
+                        }
+                    } else if factor > HEATING_OVERSIZE_FACTOR_HEAT_PUMP + f64::EPSILON {
+                        // the HPXML override exceeds the Manual S heat pump limit;
+                        // warn but respect override (user explicitly chose a
+                        // non-standard factor).
+                        warn!(
+                            equipment = %spec.name,
+                            factor,
+                            manual_s_limit = HEATING_OVERSIZE_FACTOR_HEAT_PUMP,
+                            "HPXML <HeatingAutosizingFactor> exceeds ACCA Manual S-2017 §4-5 \
+                             heat pump heating limit of 1.25×; override is respected but may \
+                             cause excessive cycling"
+                        );
+                    }
+                }
+
+                let scaled = raw_capacity * axis_fraction;
+                let mut sized_capacity = scaled * factor;
+
+                // Apply capacity limits from HPXML <AutosizingLimits> if
+                // present. The clamps apply to the scaled load; a zero
+                // fraction skips them entirely so a minimum clamp cannot
+                // lift a unit that serves no load out of the floor.
+                if let Some(min_w) = spec
+                    .parameters
+                    .get("autosize_heating_min_w")
+                    .and_then(|v| v.as_f64())
+                {
+                    sized_capacity = sized_capacity.max(min_w);
+                }
+                if let Some(max_w) = spec
+                    .parameters
+                    .get("autosize_heating_max_w")
+                    .and_then(|v| v.as_f64())
+                {
+                    let unclamped = sized_capacity;
+                    sized_capacity = sized_capacity.min(max_w);
+                    if unclamped > max_w + f64::EPSILON {
                         tracing::debug!(
                             equipment = %spec.name,
-                            requested = factor,
-                            clamped = HEATING_OVERSIZE_FACTOR_HEAT_PUMP,
-                            "heat pump heating factor clamped to Manual S §4-5 limit (1.25×)"
+                            max_w,
+                            clamped_capacity = sized_capacity,
+                            "heating capacity clamped to <AutosizingLimits> maximum"
                         );
-                        factor = HEATING_OVERSIZE_FACTOR_HEAT_PUMP;
                     }
-                } else if factor > HEATING_OVERSIZE_FACTOR_HEAT_PUMP + f64::EPSILON {
-                    // HPXML override exceeds Manual S heat pump limit — warn but
-                    // respect override (user explicitly chose a non-standard factor).
-                    warn!(
-                        equipment = %spec.name,
-                        factor,
-                        manual_s_limit = HEATING_OVERSIZE_FACTOR_HEAT_PUMP,
-                        "HPXML <HeatingAutosizingFactor> exceeds ACCA Manual S-2017 §4-5 \
-                         heat pump heating limit of 1.25×; override is respected but may \
-                         cause excessive cycling"
-                    );
                 }
-            }
-
-            let mut sized_capacity = raw_capacity * factor;
-
-            // Apply capacity limits from HPXML <AutosizingLimits> if present.
-            if let Some(min_w) = spec
-                .parameters
-                .get("autosize_heating_min_w")
-                .and_then(|v| v.as_f64())
-            {
-                sized_capacity = sized_capacity.max(min_w);
-            }
-            if let Some(max_w) = spec
-                .parameters
-                .get("autosize_heating_max_w")
-                .and_then(|v| v.as_f64())
-            {
-                let unclamped = sized_capacity;
-                sized_capacity = sized_capacity.min(max_w);
-                if unclamped > max_w + f64::EPSILON {
-                    tracing::debug!(
-                        equipment = %spec.name,
-                        max_w,
-                        clamped_capacity = sized_capacity,
-                        "heating capacity clamped to <AutosizingLimits> maximum"
-                    );
-                }
-            }
+                (raw_capacity, factor, sized_capacity)
+            } else {
+                // A zero axis fraction serves none of the zone's design load
+                // and the runtime holds the unit in `Standby`, so skip the
+                // design-day simulation and leave the strictly positive floor
+                // the equipment constructor requires.
+                tracing::info!(
+                    equipment = %spec.name,
+                    "heating axis load fraction is zero; sized to the positive \
+                     capacity floor and held in Standby at runtime"
+                );
+                (0.0, 1.0, POSITIVE_CAPACITY_FLOOR_W)
+            };
 
             // Remove factor and limit params consumed by autosizing.
             spec.parameters.remove("autosize_heating_factor");
@@ -498,60 +600,80 @@ pub fn autosize_equipment_capacities(
             // using ASHRAE 1% DB profile with clear-sky solar gains.
             // This replaces the single-condition solar noon approach with
             // a full 24-hour diurnal cycle, capturing the interaction
-            // between thermal mass lag, outdoor temperature peak (3–4 PM),
+            // between thermal mass lag, outdoor temperature peak (3 to 4 PM),
             // and solar gain coincidence. Reference: EnergyPlus
             // SizingManager.cc:285-390 (ZoneSizingCalc design-day methodology).
-            let raw_capacity = thermal
-                .autosize_design_day_cooling(
-                    indoor_zone_id,
-                    cooling_setpoint_c,
-                    cooling_design_c,
-                    SiteLocation {
-                        latitude_deg: ctx.weather_lat,
-                        longitude_deg: ctx.weather_lon,
-                        elevation_m: ctx.weather_elevation_m,
-                    },
-                    internal_gains_w,
-                )
-                .map_err(|err| {
-                    hares_types::HaresError::Envelope(format!("cooling autosizing failed: {err}"))
-                })?
-                .abs();
+            let axis_fraction =
+                resolve_axis_load_fraction(&spec.parameters, "fraction_cooling_load_served");
+            // As on the heating axis: scale the raw load by the axis
+            // fraction before the oversizing factor and the clamps, and
+            // skip the design-day simulation entirely at a zero fraction.
+            let (raw_capacity, factor, sized_capacity) = if axis_fraction > 0.0 {
+                let raw_capacity = thermal
+                    .autosize_design_day_cooling(
+                        indoor_zone_id,
+                        cooling_setpoint_c,
+                        cooling_design_c,
+                        SiteLocation {
+                            latitude_deg: ctx.weather_lat,
+                            longitude_deg: ctx.weather_lon,
+                            elevation_m: ctx.weather_elevation_m,
+                        },
+                        internal_gains_w,
+                    )
+                    .map_err(|err| {
+                        hares_types::HaresError::Envelope(format!(
+                            "cooling autosizing failed: {err}"
+                        ))
+                    })?
+                    .abs();
 
-            // Oversizing factor: prefer HPXML <CoolingAutosizingFactor>;
-            // fall back to ACCA Manual S default 1.15x.
-            let factor = spec
-                .parameters
-                .get("autosize_cooling_factor")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(COOLING_OVERSIZE_FACTOR);
+                // Oversizing factor: prefer HPXML <CoolingAutosizingFactor>;
+                // fall back to ACCA Manual S default 1.15x.
+                let factor = spec
+                    .parameters
+                    .get("autosize_cooling_factor")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(COOLING_OVERSIZE_FACTOR);
 
-            let mut sized_capacity = raw_capacity * factor;
+                let scaled = raw_capacity * axis_fraction;
+                let mut sized_capacity = scaled * factor;
 
-            // Apply capacity limits from HPXML <AutosizingLimits> if present.
-            if let Some(min_w) = spec
-                .parameters
-                .get("autosize_cooling_min_w")
-                .and_then(|v| v.as_f64())
-            {
-                sized_capacity = sized_capacity.max(min_w);
-            }
-            if let Some(max_w) = spec
-                .parameters
-                .get("autosize_cooling_max_w")
-                .and_then(|v| v.as_f64())
-            {
-                let unclamped = sized_capacity;
-                sized_capacity = sized_capacity.min(max_w);
-                if unclamped > max_w + f64::EPSILON {
-                    tracing::debug!(
-                        equipment = %spec.name,
-                        max_w,
-                        clamped_capacity = sized_capacity,
-                        "cooling capacity clamped to <AutosizingLimits> maximum"
-                    );
+                // Apply capacity limits from HPXML <AutosizingLimits> if
+                // present. As on the heating axis, the clamps apply to the
+                // scaled load and a zero fraction skips them entirely.
+                if let Some(min_w) = spec
+                    .parameters
+                    .get("autosize_cooling_min_w")
+                    .and_then(|v| v.as_f64())
+                {
+                    sized_capacity = sized_capacity.max(min_w);
                 }
-            }
+                if let Some(max_w) = spec
+                    .parameters
+                    .get("autosize_cooling_max_w")
+                    .and_then(|v| v.as_f64())
+                {
+                    let unclamped = sized_capacity;
+                    sized_capacity = sized_capacity.min(max_w);
+                    if unclamped > max_w + f64::EPSILON {
+                        tracing::debug!(
+                            equipment = %spec.name,
+                            max_w,
+                            clamped_capacity = sized_capacity,
+                            "cooling capacity clamped to <AutosizingLimits> maximum"
+                        );
+                    }
+                }
+                (raw_capacity, factor, sized_capacity)
+            } else {
+                tracing::info!(
+                    equipment = %spec.name,
+                    "cooling axis load fraction is zero; sized to the positive \
+                     capacity floor and held in Standby at runtime"
+                );
+                (0.0, 1.0, POSITIVE_CAPACITY_FLOOR_W)
+            };
 
             // Remove factor and limit params consumed by autosizing.
             spec.parameters.remove("autosize_cooling_factor");
@@ -590,26 +712,45 @@ pub fn autosize_equipment_capacities(
         }
 
         if needs_backup {
-            // Backup heating autosizing: sized to 100% of design heating load
-            // with no Manual S oversizing factor.
+            // Backup heating autosizing: sized to the heating axis's share of
+            // the design heating load, with no Manual S oversizing factor.
             // When heating capacity was already computed above, the same raw
             // capacity applies. Otherwise recompute it.
-            let raw_capacity = thermal
-                .autosize_design_day_heating(indoor_zone_id, heating_setpoint_c, heating_design_c)
-                .map_err(|err| {
-                    hares_types::HaresError::Envelope(format!("heating autosizing failed: {err}"))
-                })?
-                .abs();
+            let axis_fraction =
+                resolve_axis_load_fraction(&spec.parameters, "fraction_heating_load_served");
+            let (raw_capacity, factor, backup_capacity) = if axis_fraction > 0.0 {
+                let raw_capacity = thermal
+                    .autosize_design_day_heating(
+                        indoor_zone_id,
+                        heating_setpoint_c,
+                        heating_design_c,
+                    )
+                    .map_err(|err| {
+                        hares_types::HaresError::Envelope(format!(
+                            "heating autosizing failed: {err}"
+                        ))
+                    })?
+                    .abs();
 
-            // Backup factor: prefer HPXML <BackupHeatingAutosizingFactor>;
-            // fall back to 100% of design load (BACKUP_CAPACITY_FACTOR = 1.0).
-            let factor = spec
-                .parameters
-                .get("autosize_backup_factor")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(BACKUP_CAPACITY_FACTOR);
+                // Backup factor: prefer HPXML <BackupHeatingAutosizingFactor>;
+                // fall back to the scaled design load (BACKUP_CAPACITY_FACTOR
+                // = 1.0).
+                let factor = spec
+                    .parameters
+                    .get("autosize_backup_factor")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(BACKUP_CAPACITY_FACTOR);
 
-            let backup_capacity = raw_capacity * factor;
+                let scaled = raw_capacity * axis_fraction;
+                (raw_capacity, factor, scaled * factor)
+            } else {
+                tracing::info!(
+                    equipment = %spec.name,
+                    "heating axis load fraction is zero; backup sized to the \
+                     positive capacity floor and held in Standby at runtime"
+                );
+                (0.0, 1.0, POSITIVE_CAPACITY_FLOOR_W)
+            };
 
             // Remove factor param consumed by autosizing.
             spec.parameters.remove("autosize_backup_factor");
@@ -1291,6 +1432,25 @@ mod tests {
     use serde_json::{Map, Value};
     use std::collections::HashMap;
 
+    /// Autosize without dwelling-level overrides: the test specs carry
+    /// their fractions and limits in the parameter bag directly.
+    fn autosize_equipment_capacities(
+        specs: &mut [EquipmentSpec],
+        thermal: &ThermalSolver,
+        ctx: &AutosizeContext,
+        building: &Building,
+        indoor_zone_id: ZoneId,
+    ) -> hares_types::Result<()> {
+        super::autosize_equipment_capacities(
+            specs,
+            thermal,
+            ctx,
+            building,
+            indoor_zone_id,
+            &Value::Object(Map::new()),
+        )
+    }
+
     /// Denver site with zero elevation; the common solar autosize test input.
     fn denver_site() -> SiteLocation {
         SiteLocation {
@@ -1513,6 +1673,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -1574,6 +1737,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -1643,6 +1809,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -1706,6 +1875,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -1775,6 +1947,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -1843,6 +2018,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -1942,6 +2120,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
 
         // The declared twin: an up-front resolve with a stated capacity.
@@ -2082,6 +2263,9 @@ mod tests {
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
                 electrical_bus_id: None,
+                hvac_sequence_rank: None,
+                hvac_cooling_sequence_rank: None,
+                hvac_is_backup: false,
             }
         };
         let mut specs = vec![
@@ -2198,6 +2382,9 @@ mod tests {
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
                 electrical_bus_id: None,
+                hvac_sequence_rank: None,
+                hvac_cooling_sequence_rank: None,
+                hvac_is_backup: false,
             }
         };
         let mut specs = vec![
@@ -2296,6 +2483,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }];
         let mut hpxml_params = Map::new();
         hpxml_params.insert("autosize_heating".to_string(), json!(true));
@@ -2316,6 +2506,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         });
 
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
@@ -2414,6 +2607,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }];
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
             .expect("the shipped defaults tree loads");
@@ -2488,6 +2684,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }];
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
             .expect("the shipped defaults tree loads");
@@ -2552,6 +2751,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -2602,6 +2804,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -2642,7 +2847,385 @@ mod tests {
         );
     }
 
-    // ── Cooling autosizing with peak solar conditions (T-0119) ────────────
+    // ── Axis load fraction scaling ────────────────────────────────────────
+
+    /// The autosizing context the fraction tests share: fixed design
+    /// conditions, no internal-gain override, default duct parameters.
+    fn fraction_ctx() -> AutosizeContext {
+        AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        }
+    }
+
+    fn hvac_spec(name: &str, fuel: FuelType, params: Map<String, Value>) -> EquipmentSpec {
+        EquipmentSpec {
+            name: name.to_string(),
+            instance_name: None,
+            fuel_type: fuel,
+            parameters: params,
+            zip_params: None,
+            typed_overrides: serde_json::Map::new(),
+            typed_config: None,
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+            electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
+        }
+    }
+
+    fn read_capacity(spec: &EquipmentSpec, key: &str) -> f64 {
+        spec.parameters
+            .get(key)
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| panic!("{key} must be set after autosizing"))
+    }
+
+    /// A 0.4 heating fraction (on the generic key a standalone heating
+    /// system writes) scales the raw design load before the Manual S
+    /// oversizing factor and the limits clamps: an unclamped spec sizes to
+    /// `0.4 x raw x 1.4`, and a maximum clamp set below the scaled capacity
+    /// wins outright instead of being scaled down with the load.
+    #[test]
+    fn heating_autosize_scales_by_axis_fraction_before_the_clamps() {
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let raw_capacity = thermal
+            .autosize_capacity(ZONE, DEFAULT_HEATING_SETPOINT_C, -10.0)
+            .abs();
+        let scaled = raw_capacity * 0.4 * HEATING_OVERSIZE_FACTOR;
+
+        let mut unclamped = Map::new();
+        unclamped.insert("autosize_heating".to_string(), json!(true));
+        unclamped.insert("fraction_load_served".to_string(), json!(0.4));
+        unclamped.insert("efficiency_afue".to_string(), json!(0.80));
+
+        // A maximum clamp at half the scaled capacity: the clamp applies to
+        // the scaled load, so it wins outright. Clamping the raw load first
+        // and scaling afterwards would size the spec to half the clamp.
+        let mut clamped = unclamped.clone();
+        clamped.insert("autosize_heating_max_w".to_string(), json!(scaled * 0.5));
+        // An explicit null unsets the axis-specific channel, so the generic
+        // fraction governs exactly as it does in the runtime config reader.
+        let mut null_axis = unclamped.clone();
+        null_axis.insert("fraction_heating_load_served".to_string(), Value::Null);
+
+        let mut specs = vec![
+            hvac_spec("Gas Furnace", FuelType::Gas, unclamped),
+            hvac_spec("Gas Furnace", FuelType::Gas, clamped),
+            hvac_spec("Gas Furnace", FuelType::Gas, null_axis),
+        ];
+        autosize_equipment_capacities(
+            &mut specs,
+            &thermal,
+            &fraction_ctx(),
+            &minimal_building(),
+            ZONE,
+        )
+        .unwrap();
+
+        let sized = read_capacity(&specs[0], "heating_capacity_w");
+        assert!(scaled > 0.0, "the scaled capacity must be positive");
+        assert!(
+            (sized - scaled).abs() < 1e-6,
+            "a 0.4 axis fraction must size the raw load {raw_capacity} to \
+             0.4 x {raw_capacity} x {factor_before_clamps} = {sized_expected}, got {sized}",
+            factor_before_clamps = HEATING_OVERSIZE_FACTOR,
+            sized_expected = scaled,
+        );
+        let clamped_w = read_capacity(&specs[1], "heating_capacity_w");
+        assert!(
+            (clamped_w - scaled * 0.5).abs() < 1e-6,
+            "the <AutosizingLimits> maximum must win over the scaled raw load: \
+             expected {}, got {clamped_w} (a clamp-then-scale order would give {})",
+            scaled * 0.5,
+            scaled * 0.25,
+        );
+        let null_axis_w = read_capacity(&specs[2], "heating_capacity_w");
+        assert!(
+            (null_axis_w - scaled).abs() < 1e-6,
+            "an unset axis-specific fraction must fall back to the generic 0.4 \
+             fraction rather than autosizing at full load: expected {scaled}, got {null_axis_w}"
+        );
+    }
+
+    /// The cooling axis reads the heat pump's axis-specific fraction key
+    /// ahead of the generic one, and falls back to the generic key a
+    /// standalone cooling system writes; both size to the fraction of the
+    /// raw design load before the Manual S cooling factor.
+    #[test]
+    fn cooling_autosize_scales_by_axis_fraction_before_the_clamps() {
+        let env = one_zone_env(26.0, 35.0);
+        let thermal = build_1r1c_solver(&env, 26.0);
+        let building = minimal_building();
+        let ctx = fraction_ctx();
+        let (internal_gains_w, _) = compute_default_internal_gains(&ctx, &building).unwrap();
+        let raw_capacity = thermal
+            .autosize_design_day_cooling(
+                ZONE,
+                DEFAULT_COOLING_SETPOINT_C,
+                35.0,
+                SiteLocation::default(),
+                internal_gains_w,
+            )
+            .unwrap()
+            .abs();
+        let scaled = raw_capacity * 0.4 * COOLING_OVERSIZE_FACTOR;
+
+        let ac = |fraction_key: &str| {
+            let mut params = Map::new();
+            params.insert("autosize_cooling".to_string(), json!(true));
+            params.insert(fraction_key.to_string(), json!(0.4));
+            params.insert("efficiency_seer".to_string(), json!(13.0));
+            hvac_spec("Air Conditioner", FuelType::Electric, params)
+        };
+        let mut clamped = ac("fraction_cooling_load_served");
+        clamped
+            .parameters
+            .insert("autosize_cooling_max_w".to_string(), json!(scaled * 0.5));
+        let mut specs = vec![
+            ac("fraction_cooling_load_served"),
+            ac("fraction_load_served"),
+            clamped,
+        ];
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+
+        for (spec, key) in specs[..2].iter().zip([
+            "the axis-specific cooling fraction key",
+            "the generic fraction fallback",
+        ]) {
+            let sized = read_capacity(spec, "cooling_capacity_w");
+            assert!(
+                (sized - scaled).abs() < 1e-6,
+                "{key} must size the raw load {raw_capacity} to 0.4 x {raw_capacity} x \
+                 {cooling_factor} = {scaled}, got {sized}",
+                cooling_factor = COOLING_OVERSIZE_FACTOR,
+            );
+        }
+        let clamped_w = read_capacity(&specs[2], "cooling_capacity_w");
+        assert!(
+            (clamped_w - scaled * 0.5).abs() < 1e-6,
+            "the cooling <AutosizingLimits> maximum must win over the scaled raw \
+             load: expected {}, got {clamped_w}",
+            scaled * 0.5,
+        );
+    }
+
+    /// A caller-supplied typed config is an authoritative source of the
+    /// served fraction when its parameter bag does not duplicate that field.
+    /// The fraction must both scale sizing and survive the capacity rebuild.
+    #[test]
+    fn typed_config_load_fraction_drives_autosizing_and_survives_rebuild() {
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let raw_capacity = thermal
+            .autosize_capacity(ZONE, DEFAULT_HEATING_SETPOINT_C, -10.0)
+            .abs();
+
+        let mut params = Map::new();
+        params.insert("autosize_heating".to_string(), json!(true));
+        params.insert("efficiency_afue".to_string(), json!(0.80));
+        let mut spec = hvac_spec("Gas Furnace", FuelType::Gas, params);
+        let typed: hares_equipment::GasFurnaceConfig = serde_json::from_value(json!({
+            "capacity_w": 10_000.0,
+            "afue": 0.80,
+            "fraction_load_served": 0.4,
+            "zone_id": 1,
+            "setpoint": {}
+        }))
+        .expect("the typed furnace config deserializes");
+        spec.typed_config = Some(
+            hares_equipment::EquipmentConfig::from_typed(
+                "Gas Furnace".to_string(),
+                "Gas Furnace".to_string(),
+                typed,
+            )
+            .expect("the typed furnace config builds"),
+        );
+        let mut specs = vec![spec];
+        autosize_equipment_capacities(
+            &mut specs,
+            &thermal,
+            &fraction_ctx(),
+            &minimal_building(),
+            ZONE,
+        )
+        .expect("the typed furnace autosizes");
+
+        let expected = raw_capacity * 0.4 * HEATING_OVERSIZE_FACTOR;
+        let sized = read_capacity(&specs[0], "heating_capacity_w");
+        assert!(
+            (sized - expected).abs() < 1e-6,
+            "the typed config's 0.4 fraction must scale sizing: expected \
+             {expected}, got {sized}"
+        );
+        let rebuilt: hares_equipment::GasFurnaceConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt furnace config deserializes");
+        assert_eq!(
+            rebuilt.fraction_load_served,
+            Some(0.4),
+            "the capacity rebuild must retain the typed config's fraction"
+        );
+    }
+
+    /// A fraction of 1.0 must leave the sized capacity bit for bit equal to
+    /// a spec with no fraction at all: full-fraction homes keep their
+    /// previous rounding so the parity fixtures and goldens stay unchanged.
+    #[test]
+    fn full_fraction_autosize_keeps_capacity_bitwise_identical() {
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+
+        let mut absent = Map::new();
+        absent.insert("autosize_heating".to_string(), json!(true));
+        absent.insert("efficiency_afue".to_string(), json!(0.80));
+        let mut full = absent.clone();
+        full.insert("fraction_load_served".to_string(), json!(1.0));
+
+        let mut specs = vec![
+            hvac_spec("Gas Furnace", FuelType::Gas, absent),
+            hvac_spec("Gas Furnace", FuelType::Gas, full),
+        ];
+        autosize_equipment_capacities(
+            &mut specs,
+            &thermal,
+            &fraction_ctx(),
+            &minimal_building(),
+            ZONE,
+        )
+        .unwrap();
+
+        let absent_w = read_capacity(&specs[0], "heating_capacity_w");
+        let full_w = read_capacity(&specs[1], "heating_capacity_w");
+        assert_eq!(
+            absent_w.to_bits(),
+            full_w.to_bits(),
+            "a 1.0 axis fraction must not alter the sized capacity's rounding"
+        );
+    }
+
+    /// Every zero-fraction sizing axis skips its design-day solve without
+    /// error, consumes its autosize inputs, and keeps the strictly positive
+    /// capacity floor its equipment constructor requires. Minimum clamps do
+    /// not lift a unit that serves no load out of the floor.
+    #[test]
+    fn zero_axis_fractions_skip_sizing_to_the_positive_floor() {
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+
+        let mut heating = Map::new();
+        heating.insert("autosize_heating".to_string(), json!(true));
+        heating.insert("autosize_heating_min_w".to_string(), json!(5000.0));
+        heating.insert("fraction_load_served".to_string(), json!(0.0));
+        heating.insert("efficiency_afue".to_string(), json!(0.80));
+
+        let mut cooling = Map::new();
+        cooling.insert("autosize_cooling".to_string(), json!(true));
+        cooling.insert("autosize_cooling_min_w".to_string(), json!(5000.0));
+        cooling.insert("fraction_cooling_load_served".to_string(), json!(0.0));
+        cooling.insert("efficiency_seer".to_string(), json!(13.0));
+
+        let mut backup = Map::new();
+        backup.insert("autosize_backup".to_string(), json!(true));
+        backup.insert("autosize_backup_factor".to_string(), json!(1.5));
+        backup.insert("fraction_heating_load_served".to_string(), json!(0.0));
+
+        let mut specs = vec![
+            hvac_spec("Gas Furnace", FuelType::Gas, heating),
+            hvac_spec("Air Conditioner", FuelType::Electric, cooling),
+            hvac_spec("ASHP Heater", FuelType::Electric, backup),
+        ];
+        autosize_equipment_capacities(
+            &mut specs,
+            &thermal,
+            &fraction_ctx(),
+            &minimal_building(),
+            ZONE,
+        )
+        .expect("zero axis fractions must skip sizing without error");
+
+        for (spec, (capacity_key, autosize_key)) in specs.iter().zip([
+            ("heating_capacity_w", "autosize_heating"),
+            ("cooling_capacity_w", "autosize_cooling"),
+            ("backup_capacity_w", "autosize_backup"),
+        ]) {
+            let floor_w = read_capacity(spec, capacity_key);
+            assert_eq!(
+                floor_w.to_bits(),
+                POSITIVE_CAPACITY_FLOOR_W.to_bits(),
+                "{autosize_key}: a zero fraction must keep the 1 Btu/h positive floor"
+            );
+            assert!(
+                !spec.parameters.contains_key(autosize_key),
+                "{autosize_key} must be consumed on the zero-fraction skip"
+            );
+        }
+        for (spec, limit_key) in specs[..2]
+            .iter()
+            .zip(["autosize_heating_min_w", "autosize_cooling_min_w"])
+        {
+            assert!(
+                !spec.parameters.contains_key(limit_key),
+                "{limit_key} must be consumed without lifting the zero-fraction floor"
+            );
+        }
+        assert!(
+            !specs[2].parameters.contains_key("autosize_backup_factor"),
+            "the backup factor must be consumed on the zero-fraction skip"
+        );
+    }
+
+    /// The backup axis scales by the heating fraction too: a heat pump
+    /// serving 0.4 of the heating load sizes its backup to 0.4 of the raw
+    /// design load at the default no-oversizing backup factor.
+    #[test]
+    fn backup_autosize_scales_by_the_heating_axis_fraction() {
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let raw_capacity = thermal
+            .autosize_capacity(ZONE, DEFAULT_HEATING_SETPOINT_C, -10.0)
+            .abs();
+
+        let mut params = Map::new();
+        params.insert("autosize_backup".to_string(), json!(true));
+        params.insert("fraction_heating_load_served".to_string(), json!(0.4));
+        let mut specs = vec![hvac_spec("ASHP Heater", FuelType::Electric, params)];
+        autosize_equipment_capacities(
+            &mut specs,
+            &thermal,
+            &fraction_ctx(),
+            &minimal_building(),
+            ZONE,
+        )
+        .unwrap();
+
+        let backup_w = read_capacity(&specs[0], "backup_capacity_w");
+        let expected = raw_capacity * 0.4 * BACKUP_CAPACITY_FACTOR;
+        assert!(
+            (backup_w - expected).abs() < 1e-6,
+            "the backup must size to the heating fraction's share of the design load: \
+             expected {expected}, got {backup_w}"
+        );
+    }
+
+    // ── Cooling autosizing with peak solar conditions ───────────────────
 
     /// Build a 1R1C solver with a south-facing window and a solar input
     /// column so that `autosize_capacity_cooling` can exercise the solar path.
@@ -2841,6 +3424,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -2905,6 +3491,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -2973,6 +3562,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -4057,6 +4649,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -4415,6 +5010,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 
@@ -5127,6 +5725,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
         let mut specs = vec![spec];
 

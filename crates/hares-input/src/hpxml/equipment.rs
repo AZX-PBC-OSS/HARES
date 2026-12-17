@@ -54,8 +54,27 @@ pub struct EquipmentSpec {
     /// equipment designated as primary by `<PrimaryHeatingSystem>` or
     /// `<PrimaryCoolingSystem>`. `None` for non-primary equipment and for
     /// equipment types that do not participate in the primary-system mechanism
-    /// (heat pumps, water heaters, PV, etc.).
+    /// (water heaters, PV, etc.).
     pub primary_role: Option<String>,
+    /// The HPXML source-sequence rank this spec carries on its conditioning
+    /// axis, when the resolver assigned one: the zero-based position of its
+    /// HPXML system in OpenStudio-HPXML's `get_hpxml_hvac_systems` equipment order (see
+    /// [`resolve_hvac`](super::resolve_hvac)). `None` for programmatic and
+    /// non-HVAC equipment. Downstream sequential allocation orders a zone's
+    /// systems by this rank so a multi-system dwelling dispatches in the
+    /// source's precedence order.
+    pub hvac_sequence_rank: Option<u32>,
+    /// Distinct cooling-axis HPXML source-sequence rank for a dual-axis
+    /// heating-system-backed `Ideal HVAC` spec whose heating rank sits in
+    /// [`Self::hvac_sequence_rank`]. `None` for single-axis, programmatic,
+    /// and non-HVAC specs.
+    pub hvac_cooling_sequence_rank: Option<u32>,
+    /// Whether this heating spec is a heat pump's separate HPXML backup
+    /// (`<BackupSystem idref=...>`). The resolver sets it for the named
+    /// heating system; the sequential-allocation planner excludes such a
+    /// spec from its zone's non-backup aggregate. `false` for programmatic
+    /// and non-HVAC equipment.
+    pub hvac_is_backup: bool,
     /// Where the heating side's thermostat setpoints resolved from, set by
     /// the schedule resolution for every heating spec and `None` for every
     /// other (and for a heating spec whose config cannot carry the active
@@ -359,6 +378,9 @@ pub(crate) fn build_spec(
         system_id: None,
         related_hvac_idref: None,
         primary_role: None,
+        hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
+        hvac_is_backup: false,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
@@ -396,6 +418,9 @@ where
         system_id: None,
         related_hvac_idref: None,
         primary_role: None,
+        hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
+        hvac_is_backup: false,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,

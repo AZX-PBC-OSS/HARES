@@ -1778,118 +1778,102 @@ the references' differing scopes.
   `cross_year_explicit_schedule_addresses_by_elapsed_seconds_and_warns_uncovered`
   (elapsed-seconds addressing across years with the warning).
 
-## D-035: The HVAC `space_fraction` scales both the meter and the served zone delivery
+## D-035: The declared HVAC load fraction is a sequential-allocation share, not a runtime delivery scale
 
-- **Quantity:** what the HVAC `space_fraction` multiplies: the unit's
-  metered electric/fuel powers and telemetry against the zone's served
-  thermal and moisture delivery. HARES scales both sides together.
+- **Quantity:** what a declared HPXML load fraction (`FractionHeatLoadServed`
+  / `FractionCoolLoadServed`) multiplies at runtime, and how a zone whose
+  declared fractions do not cover the whole load is served.
 - **Reference behavior:** OCHRE `HVAC.py:556-565` scales the RESULTS side
   only: `delivered_heat`, `electric_kw`, `fan_power`,
   `gas_therms_per_hour` each `*= self.space_fraction`, under the source's
   own note "reduce delivered heat (only for results) and power output
   based on space fraction / Note: sensible/latent gains to envelope are
-  not updated". The zone's heat arrives through `add_gains_to_zone`
-  (`HVAC.py:560-563`), which distributes `sensible_gain` /
-  `latent_gain` by the per-zone fractions, and the space_fraction never
-  touches the envelope's gains.
-- **HARES behavior (since this fix):** every HVAC class scales both sides
-  at the service boundary. `CoolingCore::step` (`air_conditioner.rs`)
-  computes the served sensible, latent, economizer-credit, outdoor-air
-  flow, fan, compressor, and crankcase terms once from
-  `let sf = self.hvac.config.space_fraction` and writes them to the
-  thermal and humidity ports, the extensive telemetry channels, the EBM
-  thermal input, and `CoreOutput`; `HeatPumpHeaterCore::step`
-  (`heater.rs`) does the same for the served thermal, latent, defrost,
-  capacity, and duct-loss terms; `GshpCooler` pairs its served coil terms
-  with the served compressor draw in the borehole balance, while
-  `WshpCooler` inherits the served inner-core outputs and scales its
-  water-loop pump separately. Intensive quantities (`COP`, `SHR`, `PLR`,
-  `PLF`, `RTF`, setpoints, ADP, bypass factor, curve ratios) stay unscaled, and
-  `sf = 0.0` resolves to `OperatingMode::Standby` with an undefined
-  `COP`.
-- **Justification:** a unit metered at `sf` of its draw while delivering
-  its whole output to the zone manufactures or destroys energy by
-  `1 / sf`: the old shape produced apparent COPs up to `12.74` at
-  `sf = 0.2` and perpetual-motion cooling at `sf = 0.0`. The First Law
-  admits no such asymmetry at the service boundary, so the served
-  delivery and the metered input carry the same fraction. The fraction
-  still splits a shared unit's output among the spaces it serves (a
-  downstairs unit metered 70/30 across two zones); the served zone gains
-  are the same split. OCHRE's results-only scaling is a reporting
-  convenience its own comment flags, and HARES follows the physics
-  rather than reproduce it.
-- **Class:** (a). OCHRE keeps the model simple; HARES follows the deeper
-  first-principles constraint (the First Law, as EnergyPlus's zone-load
-  accounting enforces). The earlier HARES meter-only asymmetry was the
-  defect this entry records the fix for.
+  not updated". EnergyPlus allocates a zone's load across the systems
+  that serve it (`ZoneEquipmentManager.cc:4833-4866`), and
+  OpenStudio-HPXML builds that ordered `SequentialLoad` list
+  (`hvac.rb:1414-1504`) after ranking the systems with
+  `get_hpxml_hvac_systems` (`hvac.rb:5482`).
+- **HARES behavior (since this fix):** the fraction is not a runtime
+  multiplier. `SequentialHvacPlan` (`dwelling/sequential_hvac.rs`) is
+  built at roster freeze: systems are grouped by `(zone, axis)`, the
+  per-axis aggregate `F = sum(f_i)` is validated fail-closed above `1.01`,
+  and the members are ordered by their HPXML source rank. Each member is
+  asked for `s_i` of the remaining sensible load, where
+  `s_0 = round5(1 - F)` is the virtual residual share and
+  `s_i = round5((f_i / R).min(1.0))` with `R` the remaining declared
+  fraction, and the virtual residual `s_0 * Q` is injected onto the
+  dedicated `ThermalCategory::ResidualIdealHvac` when the real systems
+  actually deliver and one sits on an energized, non-islanded bus. A unit
+  still delivers up to 100 percent of its own nameplate, so its meter and
+  its served delivery stay one First Law at the service boundary (the
+  property this entry originally recorded). A single full-fraction system
+  bypasses the plan and keeps the legacy path bit for bit.
+- **Justification:** a runtime `* sf` on the served delivery double-counts
+  a fraction that OpenStudio-HPXML already applied once when it sized the
+  nameplate to `f * Q_design` (`hvac_sizing.rb:1694-1711`): the old shape
+  starved a `0.4` system to `0.16` of design load. EnergyPlus resolves
+  the same problem with sequential allocation, so HARES follows that
+  contract and leaves the declared fraction to the allocator and the
+  sizing pass.
+- **Class:** (a). HARES follows the EnergyPlus / OpenStudio-HPXML
+  sequential-allocation contract rather than OCHRE's results-only
+  scaling.
 - **Measured impact:** `fleet_same_offset_300s` (three `bldg0000002`
-  homes, active Room AC cooling at `sf = 0.4`) is re-captured: cooling
-  end-use 0.90 to 1.68 kWh, 7.64 to 8.86 kWh, and 2.78 to 4.59 kWh, and
-  the run-level cooling COP falls 5.05 to 2.05, 4.79 to 2.00, and 4.93
-  to 1.99, retiring the `1 / 0.4` inflation. The other eleven golden
-  manifests run at `sf = 1.0` or with no active cooling and stay bitwise
-  identical.
-- **Pinning tests:** the per-class conservation sweeps in
-  `air_conditioner.rs`, `heat_pump/cooler.rs`, and `heat_pump/heater.rs`;
-  the off-nominal bus-voltage thermal-consistency test; and the
-  end-to-end `crates/hares-core/tests/hvac_load_fraction_assembly.rs`
-  tests over the partial-fraction ResStock Room AC and the multi-system
-  heat pumps.
+  homes, active Room AC cooling at `f = 0.4`) is re-captured; the exact
+  movements against `fda3e7b7c` are in the numeric log under
+  `docs/python.md`. The other eleven golden manifests and all 13 Rust
+  OCHRE parity fixtures are bitwise identical.
+- **Pinning tests:** `crates/hares-core/tests/hvac_load_fraction_assembly.rs`
+  (the assembled source order, the `0.9999` cooling residual, the `1.01`
+  aggregate boundary, the outage/island/unavailable suppression, the
+  capacity spillover, the staged setpoints, and the checkpoint restore)
+  and `crates/hares-core/tests/autosize_from_config.rs` (fraction-aware
+  sizing through the real assembly path).
 
-## D-036: The symmetric heating units and the compressor classes share one First-Law `space_fraction` convention
+## D-036: The declared load fraction is consumed once, at sizing time, and never re-applied at runtime
 
-- **Quantity:** whether the furnace, boiler, and baseboard zone delivery
-  follows a different `space_fraction` convention than the air
-  conditioner and heat pump (it did: the symmetric heating units scaled
-  their zone delivery while the compressor classes did not).
-- **Source:** the HPXML `FractionHeatLoadServed` element. The resolver
-  reads it into `fraction_load_served` for the symmetric heating units or
-  `fraction_heating_load_served` for heat pumps, and equipment init applies
-  it as the runtime `space_fraction` (absent means the whole load, 1.0; the
-  value is validated fail-closed in `[0.0, 1.0]`).
+- **Quantity:** whether the furnace, boiler, baseboard, air conditioner,
+  and heat pump classes share one convention for the declared HPXML load
+  fraction.
+- **Source:** the HPXML `FractionHeatLoadServed` / `FractionCoolLoadServed`
+  element. The resolver reads it into `fraction_load_served` for the
+  symmetric heating units or the axis key for heat pumps, and equipment
+  init keeps it as the static `space_fraction` (absent means the whole
+  load, `1.0`; validated fail-closed in `[0.0, 1.0]`). The value now
+  feeds the sequential plan and the autosizing pass rather than the step's
+  output scaling.
 - **Reference behavior:** none to cite for the fuel units. OCHRE's
   furnace is a resistance element whose meter scales (`HVAC.py:556-565`,
   D-035) with the gains arriving unscaled; OCHRE's gas boiler is a stub.
-  There is no OCHRE boiler convention to diverge from, and no OCHRE
-  furnace delivers its zone heat scaled.
-- **HARES behavior (since this fix):** every HVAC class shares the D-035
-  convention. The furnace computes
-  `gross_capacity_w = rated_capacity_w * duty * sf` (`furnace.rs`'s gas
-  and electric step paths), so the zone's delivered heat, the
-  fan/electric meter, and the fuel input derived from it all scale by sf
-  together; the boilers and the electric baseboard do the same. The
-  compressor classes scale their served thermal and moisture delivery at
-  the service boundary (D-035). The earlier split (symmetric heating
-  units scaled delivery, compressor classes did not) is retired: the
-  cooling and heat-pump side was the defective one, not the heating
-  units.
-- **Justification:** the symmetric heating units were never OCHRE parity
-  targets for the gains side (the boiler stub carries no contract; the
-  furnace's OCHRE twin is the resistance element), so there was no
-  upstream convention to reproduce and the symmetric scaling was the
-  internally consistent choice. Unifying on that choice for every class
-  gives one `space_fraction` rule with no per-class exception, and the
-  end-use rollups reconcile without a special case.
+  EnergyPlus and OpenStudio-HPXML apply the fraction through sequential
+  allocation and sizing, not through a runtime multiplier.
+- **HARES behavior (since this fix):** every HVAC class shares one rule.
+  The fraction is validated into the roster-frozen sequential plan and
+  scaled into the autosized design load; no class multiplies its served
+  delivery or meter by it at runtime. `space_fraction <= 0.0` still fails
+  closed to `OperatingMode::Standby` with zero draw and delivery. The
+  earlier per-class split (symmetric heating units scaled delivery, the
+  compressor classes scaled only the meter) is retired together with the
+  unified scaling that replaced it.
+- **Justification:** one fraction, consumed once, keeps the served
+  delivery and the meter one First Law and removes the `f^2` starvation
+  and the `1 / f` COP inflation the old shapes produced.
 - **Class:** (d). Comparison-artifact: the entry exists because the
-  references' scopes differ (OCHRE has no scaled-delivery unit to
-  compare against), and it now records that the unified HARES convention
-  supersedes the earlier per-class split.
+  references' scopes differ (OCHRE has no sequential allocator to compare
+  against), and it now records that the unified HARES contract supersedes
+  the earlier per-class split.
 - **Measured impact:** the shipped single-system fixtures run at
-  `space_fraction` 1.0, where the two conventions coincided, so no
-  single-system golden moved. The partial-fraction multi-system fixtures
-  (for example `base-hvac-multiple.xml`, fractions 0.1 to 0.2) now
-  deliver the stated share on both sides. Under a coarse-timestep
-  `IdealCapacity` signal
-  (`apply_simple_heating_ideal_capacity_control`) a single system's
-  partial fraction interacts with the solver's feedback: the solver asks
-  for the zone's whole load and the unit delivers `sf` of it, so the
-  solver may drive the request up across steps. EnergyPlus-style
-  sequential load allocation across the systems on one zone (Option S2)
-  is tracked separately.
+  `f = 1.0`, where the two conventions coincided, so no single-system
+  golden moved. The partial-fraction multi-system fixtures (for example
+  `base-hvac-multiple.xml`, fractions 0.1 to 0.2) now deliver the stated
+  share through the sequential cascade. The exact
+  `fleet_same_offset_300s` movements are in the numeric log under
+  `docs/python.md`.
 - **Pinning tests:** the parity fixtures' fuel-unit end-use
-  reconciliation, and the per-class step scaling tests in `furnace.rs`,
-  `boiler.rs`, `baseboard.rs`, and the compressor classes' conservation
-  sweeps.
+  reconciliation, the per-class step tests in `furnace.rs`, `boiler.rs`,
+  `baseboard.rs`, and the compressor classes' conservation sweeps, plus
+  the assembled sequential-allocation tests in
+  `crates/hares-core/tests/hvac_load_fraction_assembly.rs`.
 
 ## D-037: `EER2` folds to `EER` by the RESNET 301-2022 Addendum C ducting-aware table
 

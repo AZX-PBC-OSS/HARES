@@ -72,6 +72,9 @@ fn make_spec_annual_kwh(name: &str, annual_kwh: f64) -> EquipmentSpec {
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
+        hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
+        hvac_is_backup: false,
     }
 }
 
@@ -96,6 +99,9 @@ fn make_spec_with_duty_cycle(name: &str, annual_kwh: f64, duty_cycle: f64) -> Eq
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
+        hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
+        hvac_is_backup: false,
     }
 }
 

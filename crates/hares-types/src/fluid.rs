@@ -345,6 +345,33 @@ impl FluidDomainPayload {
         }
         Ok(states)
     }
+
+    /// The mean return temperature of `loop_id` in the encoded payload, read
+    /// without materializing a `Vec<FluidLoopState>`: the per-step loop readers
+    /// call this on every equipment step, so it must not allocate. Every chunk
+    /// is still validated (loop id and fluid-type discriminator), so a corrupt
+    /// payload is rejected rather than read as an absent loop; `Ok(None)` means
+    /// the payload decoded but carries no state for `loop_id`.
+    pub fn mean_return_temp_c_for(
+        payload: &[f64],
+        loop_id: LoopId,
+    ) -> Result<Option<f64>, HaresError> {
+        if !payload.len().is_multiple_of(7) {
+            return Err(HaresError::Envelope(format!(
+                "invalid fluid payload length {}, expected multiple of 7",
+                payload.len()
+            )));
+        }
+        let mut found = None;
+        for chunk in payload.as_chunks::<7>().0 {
+            let decoded_loop_id = f64_to_loop_id(chunk[0])?;
+            f64_to_fluid_type(chunk[1])?;
+            if found.is_none() && decoded_loop_id == loop_id {
+                found = Some(chunk[6]);
+            }
+        }
+        Ok(found)
+    }
 }
 
 fn fluid_type_to_f64(fluid_type: FluidType) -> f64 {
@@ -426,6 +453,61 @@ mod tests {
         assert!(
             err.to_string().contains("invalid fluid type discriminator"),
             "expected fluid type error, got: {err}"
+        );
+    }
+
+    /// The non-allocating lookup returns the same return temperature `decode`
+    /// exposes for the loop, `None` for a payload that decodes without the
+    /// loop, and rejects a corrupt payload rather than reading it as absent.
+    #[test]
+    fn mean_return_temp_for_reads_a_loop_without_materializing_the_states() {
+        let states = vec![
+            FluidLoopState {
+                loop_id: LoopId(1),
+                fluid_type: FluidType::Water,
+                heating_power_w: 41860.0,
+                cooling_power_w: 0.0,
+                net_power_w: 41860.0,
+                mean_supply_temp_c: 60.0,
+                mean_return_temp_c: 40.0,
+            },
+            FluidLoopState {
+                loop_id: LoopId(2),
+                fluid_type: FluidType::Glycol,
+                heating_power_w: 1200.0,
+                cooling_power_w: 0.0,
+                net_power_w: 1200.0,
+                mean_supply_temp_c: 45.0,
+                mean_return_temp_c: 42.5,
+            },
+        ];
+        let payload = FluidDomainPayload::encode(&states).unwrap();
+        assert_eq!(
+            FluidDomainPayload::mean_return_temp_c_for(&payload, LoopId(2)).unwrap(),
+            Some(42.5)
+        );
+        assert_eq!(
+            FluidDomainPayload::mean_return_temp_c_for(&payload, LoopId(3)).unwrap(),
+            None,
+            "a decoded payload without the loop is not an error"
+        );
+        assert!(
+            FluidDomainPayload::mean_return_temp_c_for(&[1.0, 0.0, 2.0], LoopId(1)).is_err(),
+            "a mis-sized payload is rejected"
+        );
+        assert!(
+            FluidDomainPayload::mean_return_temp_c_for(
+                &[1.0, 99.0, 500.0, 0.0, 500.0, 60.0, 40.0],
+                LoopId(1)
+            )
+            .is_err(),
+            "a corrupt fluid-type discriminator is rejected, not read as absent"
+        );
+        let mut corrupt_later_chunk = payload;
+        corrupt_later_chunk[7] = -1.0;
+        assert!(
+            FluidDomainPayload::mean_return_temp_c_for(&corrupt_later_chunk, LoopId(1)).is_err(),
+            "a matching first chunk must not hide a later chunk's invalid loop id"
         );
     }
 }

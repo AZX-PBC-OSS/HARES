@@ -77,6 +77,9 @@ fn make_spec(name: &str, annual_kwh: f64) -> EquipmentSpec {
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
+        hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
+        hvac_is_backup: false,
     }
 }
 
@@ -915,6 +918,9 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         },
         EquipmentSpec {
             instance_name: None,
@@ -945,6 +951,9 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         },
     ];
 

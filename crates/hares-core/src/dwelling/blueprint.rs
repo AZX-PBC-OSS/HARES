@@ -1134,6 +1134,9 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         }
     }
 
@@ -1143,6 +1146,15 @@ mod tests {
         params.insert("efficiency_seer".to_string(), json!(16.0));
         params.insert("number_of_speeds".to_string(), json!(2));
         params.insert("speed_control_mode".to_string(), json!("two_speed"));
+        params
+    }
+
+    /// `two_speed_params` with a zero declared load fraction: the fixture home
+    /// already serves its axis at 1.0, so an added inspection-only system
+    /// declares a zero fraction to keep the `(zone, axis)` aggregate valid.
+    fn two_speed_params_zero_fraction() -> Map<String, Value> {
+        let mut params = two_speed_params();
+        params.insert("fraction_load_served".to_string(), json!(0.0));
         params
     }
 
@@ -1211,7 +1223,10 @@ mod tests {
         let config: hares_equipment::GasFurnaceConfig = serde_json::from_value(json!({
             "capacity_w": 10_000.0,
             "afue": 0.9,
-            "zone_id": 1
+            "zone_id": 1,
+            // The fixture home already serves heating at 1.0; the added system
+            // declares a zero fraction so the aggregate stays valid.
+            "fraction_load_served": 0.0
         }))
         .expect("the typed furnace config deserializes");
         let mut typed = hares_equipment::EquipmentConfig::from_typed(
@@ -1339,7 +1354,7 @@ mod tests {
     #[test]
     fn built_dwelling_hvac_stage_table_reports_the_autosized_ladder() {
         let mut builder = builder();
-        let mut params = two_speed_params();
+        let mut params = two_speed_params_zero_fraction();
         params.insert("autosize_cooling".to_string(), json!(true));
         builder
             .add_equipment_spec(dx_spec("Air Conditioner", "Autosized AC", params))
@@ -1382,6 +1397,7 @@ mod tests {
         params.insert("cooling_eir".to_string(), json!(0.3));
         params.insert("number_of_speeds".to_string(), json!(4));
         params.insert("speed_control_mode".to_string(), json!("variable_speed"));
+        params.insert("fraction_load_served".to_string(), json!(0.0));
         builder
             .add_equipment_spec(dx_spec("MSHP Cooler", "Autosized MSHP", params))
             .expect("the measured-EIR mini-split resolves without a seasonal rating");
@@ -1413,12 +1429,19 @@ mod tests {
         let config: hares_equipment::CentralAirConditionerConfig = serde_json::from_value(json!({
             "capacity_w": 24_000.0,
             "eir": 0.3,
-            "system_type": "mini-split"
+            "system_type": "mini-split",
+            // The fixture home already serves cooling at 1.0; the added system
+            // declares a zero fraction so the aggregate stays valid.
+            "fraction_load_served": 0.0
         }))
         .expect("the typed mini-split config deserializes");
         let mut spec = dx_spec("Air Conditioner", "Typed Autosized MSHP", Map::new());
         spec.parameters
             .insert("autosize_cooling".to_string(), json!(true));
+        // The fixture home already serves cooling at 1.0; the added system
+        // declares a zero fraction so the `(zone, axis)` aggregate stays valid.
+        spec.parameters
+            .insert("fraction_load_served".to_string(), json!(0.0));
         let mut typed = hares_equipment::EquipmentConfig::from_typed(
             "Typed Autosized MSHP".to_string(),
             "Air Conditioner".to_string(),
@@ -1490,7 +1513,7 @@ mod tests {
             .add_equipment_spec(dx_spec(
                 "MSHP Cooler",
                 "Programmatic MSHP",
-                two_speed_params(),
+                two_speed_params_zero_fraction(),
             ))
             .expect("the downsampled mini-split resolves with a warning");
         builder
@@ -1530,7 +1553,7 @@ mod tests {
             .add_equipment_spec(dx_spec(
                 "Air Conditioner",
                 "Programmatic AC",
-                two_speed_params(),
+                two_speed_params_zero_fraction(),
             ))
             .expect("the programmatic DX spec adds");
         let mut dwelling = builder.build().expect("the dwelling builds");
@@ -1555,7 +1578,7 @@ mod tests {
             .add_equipment_spec(dx_spec(
                 "Air Conditioner",
                 "Programmatic AC",
-                two_speed_params(),
+                two_speed_params_zero_fraction(),
             ))
             .expect("the programmatic DX spec adds");
         let mut dwelling = builder.build().expect("the dwelling builds");

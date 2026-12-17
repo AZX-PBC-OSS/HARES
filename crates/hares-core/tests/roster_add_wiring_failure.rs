@@ -82,6 +82,10 @@ fn boiler_on_loop(
             loop_id: Some(loop_id),
             capacity_w: 0.0,
             fluid_type,
+            // The fixture home already serves heating at 1.0; the added
+            // boiler declares a zero fraction so the `(zone, axis)` aggregate
+            // stays valid. This test exercises loop wiring, not allocation.
+            fraction_load_served: Some(0.0),
             ..ElectricBoilerConfig::default()
         },
     )

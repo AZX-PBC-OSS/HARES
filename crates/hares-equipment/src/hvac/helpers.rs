@@ -440,6 +440,15 @@ pub fn update_heating_control(
     env: &EnvironmentState,
     equipment_name: &str,
 ) -> crate::Result<OperatingMode> {
+    // A unit declared to serve none of its axis load (`space_fraction <= 0.0`)
+    // stays in `Standby`: it delivers no heat and draws no power. The declared
+    // fraction no longer scales runtime output; the sequential allocator owns
+    // the served share, and the override guard above the callers' normal
+    // thermostat path prevents forced heating from bypassing this contract.
+    if hvac.config.space_fraction <= 0.0 {
+        hvac.runtime.duty_cycle = 0.0;
+        return Ok(OperatingMode::Standby);
+    }
     if simple_heating_safety_cutoff(hvac, env, equipment_name) {
         return Ok(OperatingMode::Off);
     }
@@ -512,10 +521,10 @@ pub fn update_heating_control(
 ///
 /// `capacity_w` is interpreted as delivered heating capacity [W]. The control is
 /// converted to a duty-cycle fraction against the rated thermal capacity. A
-/// `forced_off` unit (a forced mode override, a GridEmergency shed, a
-/// DR-suppressed call, or a step-local outage/unavailable/safety cutoff) keeps
-/// its duty at 0.0: an `IdealCapacity` signal must never re-arm a unit whose
-/// current-step controls forced it off.
+/// `forced_off` unit (a zero declared fraction, a forced mode override, a
+/// GridEmergency shed, a DR-suppressed call, or a step-local
+/// outage/unavailable/safety cutoff) keeps its duty at 0.0: an `IdealCapacity`
+/// signal must never re-arm a unit whose current-step controls forced it off.
 pub fn apply_simple_heating_ideal_capacity_control(
     hvac: &mut HvacEquipment,
     signal: &ControlSignal,
@@ -533,12 +542,12 @@ pub fn apply_simple_heating_ideal_capacity_control(
     }
 }
 
-/// The step's forced-off state for a simple heating unit: a de-energized bus,
-/// an unavailable heating period, a forced `Off`, a GridEmergency shed, the
-/// conditioned-zone safety cutoff, or a DR offset that suppresses a base
-/// thermostat heating call. The caller refreshes this after schedule
-/// preparation and before the committing pass so a late ideal-capacity signal
-/// observes the current step's control state.
+/// The step's forced-off state for a simple heating unit: a zero declared
+/// fraction, a de-energized bus, an unavailable heating period, a forced
+/// `Off`, a GridEmergency shed, the conditioned-zone safety cutoff, or a DR
+/// offset that suppresses a base thermostat heating call. The caller refreshes
+/// this after schedule preparation and before the committing pass so a late
+/// ideal-capacity signal observes the current step's control state.
 #[must_use]
 pub fn simple_heating_forced_off(
     hvac: &HvacEquipment,
@@ -548,6 +557,7 @@ pub fn simple_heating_forced_off(
     dr_level: hares_types::DRLevel,
 ) -> bool {
     if hvac.has_control_error()
+        || hvac.config.space_fraction <= 0.0
         || !env.grid.bus_energized(bus_id)
         || env.unavailable_periods.zeroes_space_heating()
         || matches!(mode_override, Some(OperatingMode::Off))
@@ -591,10 +601,10 @@ pub fn simple_heating_forced_off(
             != ThermostatMode::Heating
 }
 
-/// The forced-off state the simple-heating ideal-capacity guard reads: an
-/// actor-forced `Off`, a GridEmergency shed, or the step-local
-/// `control_forced_off`. Kept separate from `control_forced_off` so a direct
-/// `apply_control` or predicate call without a preparation pass still
+/// The forced-off state the simple-heating ideal-capacity guard reads: a zero
+/// declared fraction, an actor-forced `Off`, a GridEmergency shed, or the
+/// step-local `control_forced_off`. Kept separate from `control_forced_off` so
+/// a direct `apply_control` or predicate call without a preparation pass still
 /// observes the override and the shed.
 #[must_use]
 pub fn simple_heating_ideal_forced_off(
@@ -602,6 +612,12 @@ pub fn simple_heating_ideal_forced_off(
     mode_override: Option<OperatingMode>,
     dr_level: hares_types::DRLevel,
 ) -> bool {
+    // Configured zero service precedes every override: a late ideal-capacity
+    // signal must not re-arm a unit whose declared fraction holds it out of
+    // service.
+    if hvac.config.space_fraction <= 0.0 {
+        return true;
+    }
     if hvac.control_forced_off || matches!(mode_override, Some(OperatingMode::Off)) {
         return true;
     }
@@ -737,10 +753,10 @@ pub fn apply_simple_mode_override_and_dr(
 /// Apply ModeOverride and DemandResponse effects in `update_control` for simple
 /// heating-only equipment.
 ///
-/// Returns `Some(mode)` when a control override took effect (the caller should
-/// return that mode immediately). Returns `None` if normal thermostat control
-/// should proceed. When `Some(Off)` is returned, the caller should also zero
-/// the duty cycle.
+/// Returns `Some(mode)` when a configured Standby or control override took
+/// effect (the caller should return that mode immediately). Returns `None` if
+/// normal thermostat control should proceed. When `Some(Off)` is returned, the
+/// caller should also zero the duty cycle.
 pub fn apply_simple_mode_override_in_control(
     hvac: &mut HvacEquipment,
     mode_override: &mut Option<OperatingMode>,
@@ -748,6 +764,12 @@ pub fn apply_simple_mode_override_in_control(
     equipment_name: &str,
     env: &EnvironmentState,
 ) -> Option<OperatingMode> {
+    // Configured zero service precedes every override: forcing heat must not
+    // re-arm a unit whose declared fraction holds it out of service.
+    if hvac.config.space_fraction <= 0.0 {
+        hvac.runtime.duty_cycle = 0.0;
+        return Some(OperatingMode::Standby);
+    }
     // Forced heating takes priority over thermostat and DR control, not over
     // the conditioned-zone safety cutoff.
     if matches!(

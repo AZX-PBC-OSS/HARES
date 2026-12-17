@@ -3,7 +3,7 @@ use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{Datelike, Duration, NaiveDate, Timelike};
+use chrono::{Datelike, Duration, NaiveDate, TimeZone, Timelike};
 use hares_core::{Dwelling, DwellingConfig};
 use hares_input::SimulationConfig;
 use hares_types::{ControlSignal, OperatingMode};
@@ -556,5 +556,358 @@ fn from_config_electric_resistance_efficiency_drives_reciprocal_runtime_eir() {
         (electric_w - thermal_w * expected_eir).abs() < 1e-9,
         "electric input must be heat times the reciprocal efficiency: \
          {electric_w} W != {thermal_w} W * {expected_eir}"
+    );
+}
+
+// ── Fraction-aware autosizing through the real assembly path ─────────────
+
+/// The base.xml sample home with the gas furnace's declared capacity removed
+/// (so its heating axis defers to autosizing), its heating served fraction
+/// set to `value`, and `extra` injected ahead of the HeatingSystem's close,
+/// written to a fresh temporary home. The capacity and fraction anchors are
+/// each unique in the fixture.
+fn autosize_home_with_heating_fraction(value: &str, extra: &str) -> (tempfile::TempDir, PathBuf) {
+    let base = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/hpxml/ochre_samples/base.xml"),
+    )
+    .expect("base.xml reads");
+    assert_eq!(
+        base.matches("<HeatingCapacity>36000.0</HeatingCapacity>")
+            .count(),
+        1,
+        "the furnace capacity anchor must be unique in the fixture"
+    );
+    assert_eq!(
+        base.matches("<FractionHeatLoadServed>1.0</FractionHeatLoadServed>")
+            .count(),
+        1,
+        "the furnace fraction anchor must be unique in the fixture"
+    );
+    let edited = base
+        .replacen("<HeatingCapacity>36000.0</HeatingCapacity>", "", 1)
+        .replacen(
+            "<FractionHeatLoadServed>1.0</FractionHeatLoadServed>",
+            &format!("<FractionHeatLoadServed>{value}</FractionHeatLoadServed>{extra}"),
+            1,
+        );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("home.xml");
+    std::fs::write(&path, edited).expect("the edited HPXML writes");
+    (dir, path)
+}
+
+/// A one-step pre-dawn January window on the Denver fixtures' weather: cold
+/// enough that the clamped twin's furnace still sits above the duct model's
+/// leakage-fraction validity floor while its sequential request exceeds the
+/// clamp, so the clamp leg exercises a capacity-limited furnace.
+fn january_config(hpxml: &Path) -> DwellingConfig {
+    // UTC-7, the offset the Denver fixtures' weather is written in.
+    let start_time = chrono::FixedOffset::west_opt(7 * 3600)
+        .expect("UTC-7 offset")
+        .with_ymd_and_hms(2023, 1, 15, 5, 0, 0)
+        .single()
+        .expect("valid start time");
+    DwellingConfig {
+        hpxml: InputSource::Path(hpxml.to_path_buf()),
+        schedule: None,
+        weather: WeatherInput::Path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
+        settings: DwellingSettings::new(
+            SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+                daylight_saving: hares_input::DaylightSavingMode::default(),
+                grid: Default::default(),
+                max_memory_rows: None,
+                scenario_seed: None,
+                schedule_diversity: Default::default(),
+                start_time,
+                duration: Duration::hours(1),
+                time_res: Duration::hours(1),
+                reports: Vec::new(),
+                diagnostics: false,
+                metrics: false,
+                output_chunk_size: 1024,
+                setpoint_deadband_c: None,
+                master_seed: 0,
+                civil_timezone: None,
+                site_location: hares_input::SiteLocationOverride::default(),
+                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+                health_policy: hares_input::HealthPolicy::default(),
+                first_hour_interpolation: Default::default(),
+                weather_year: hares_input::WeatherYear::default(),
+                warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
+            },
+            None,
+            1,
+            None,
+        ),
+    }
+}
+
+fn furnace(dwelling: &Dwelling) -> &dyn hares_equipment::Equipment {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().name == "Gas Furnace")
+        .map(|e| &**e)
+        .unwrap_or_else(|| panic!("the dwelling carries a Gas Furnace"))
+}
+
+/// The assembled furnace's rated capacity: the autosized nameplate the
+/// dwelling built.
+fn furnace_nameplate_w(dwelling: &Dwelling) -> f64 {
+    named_nameplate_w(dwelling, "Gas Furnace")
+}
+
+fn furnace_delivered_w(dwelling: &Dwelling) -> f64 {
+    furnace(dwelling)
+        .core_output()
+        .flows
+        .thermal_output_w
+        .unwrap_or_else(|| panic!("the Gas Furnace publishes thermal output"))
+}
+
+/// The assembled furnace's metered fuel input rate in watts.
+fn furnace_fuel_w(dwelling: &Dwelling) -> f64 {
+    furnace(dwelling)
+        .core_output()
+        .flows
+        .fuel_w
+        .expect("the Gas Furnace meters fuel input")
+        .consumption_w
+}
+
+fn zone_temp_c(dwelling: &Dwelling) -> f64 {
+    dwelling.latest_env().zones[0].temperature_c
+}
+
+fn residual_ideal_w(dwelling: &Dwelling) -> f64 {
+    dwelling
+        .thermal_solver()
+        .component_gains()
+        .residual_ideal_hvac_w
+}
+
+/// An autosized partial-fraction dwelling sizes once to its fraction of the
+/// design load and the live sequential cascade serves the rest. The gas
+/// furnace's capacity is omitted (autosizing deferred) and its heating
+/// served fraction set to 0.4:
+///
+/// - the assembled furnace carries 0.4x the full-fraction twin's autosized
+///   nameplate: the axis fraction scales the raw design load before the
+///   Manual S oversizing factor, through the real HPXML resolution,
+///   autosizing, and `Dwelling::from_config` assembly path;
+/// - the twin dwellings reach the same zone temperature, with the partial
+///   dwelling's unserved share reaching the residual ideal category;
+/// - an `<AutosizingLimits>` maximum clamps the scaled raw load outright,
+///   and the clamped furnace fills its whole clamped nameplate at the unit
+///   (fuel input times AFUE equals the nameplate, where a runtime fraction
+///   attenuation would meter only 0.4x of it) while its live delivery drops
+///   below the unclamped twin's.
+#[test]
+fn from_config_autosizes_a_partial_fraction_dwelling_to_fraction_scaled_capacities() {
+    let (_full_dir, full_path) = autosize_home_with_heating_fraction("1.0", "");
+    let (_partial_dir, partial_path) = autosize_home_with_heating_fraction("0.4", "");
+
+    let mut full = Dwelling::from_config(january_config(&full_path))
+        .expect("the full-fraction dwelling builds from an autosized capacity");
+    let mut partial = Dwelling::from_config(january_config(&partial_path))
+        .expect("the partial-fraction dwelling builds from an autosized capacity");
+    full.step().expect("the full-fraction dwelling steps");
+    partial.step().expect("the partial-fraction dwelling steps");
+
+    let full_nameplate = furnace_nameplate_w(&full);
+    let partial_nameplate = furnace_nameplate_w(&partial);
+    let nameplate_ratio = partial_nameplate / full_nameplate;
+    assert!(
+        (nameplate_ratio - 0.4).abs() < 1e-6,
+        "the 0.4 heating fraction must scale the autosized nameplate through the \
+         real assembly path: full={full_nameplate} W, partial={partial_nameplate} W, \
+         ratio={nameplate_ratio}"
+    );
+
+    assert!(
+        furnace_delivered_w(&full) > 0.0,
+        "the full-fraction furnace must deliver heat in the January window"
+    );
+    assert!(
+        residual_ideal_w(&partial) > 0.0,
+        "the unserved share of the autosized partial-fraction dwelling must \
+         reach the residual ideal category"
+    );
+    let (full_temp, partial_temp) = (zone_temp_c(&full), zone_temp_c(&partial));
+    assert!(
+        (full_temp - partial_temp).abs() < 0.2,
+        "the residual must make up the unserved share of the autosized \
+         partial-fraction dwelling: full={full_temp} C, partial={partial_temp} C"
+    );
+
+    // An <AutosizingLimits> maximum clamps the scaled raw load outright: the
+    // clamped twin's nameplate is the limit itself, not the limit scaled by
+    // the fraction. The clamp sits below the furnace's sequential request
+    // (nine tenths of the share-limited unit's metered fuel-derived output),
+    // so the unit fires at its whole autosized capacity while the residual
+    // serves the rest.
+    let afue = 0.92;
+    let partial_request_w = furnace_fuel_w(&partial) * afue;
+    let max_capacity_w = 0.9 * partial_request_w;
+    let clamped_limits = format!(
+        "<AutosizingLimits><MaxCapacity units=\"W\">{max_capacity_w}</MaxCapacity></AutosizingLimits>"
+    );
+    let (_clamped_dir, clamped_path) = autosize_home_with_heating_fraction("0.4", &clamped_limits);
+    let mut clamped = Dwelling::from_config(january_config(&clamped_path))
+        .expect("the clamped dwelling builds from an autosized capacity");
+    clamped.step().expect("the clamped dwelling steps");
+
+    let clamped_nameplate = furnace_nameplate_w(&clamped);
+    assert!(
+        (clamped_nameplate - max_capacity_w).abs() < 1e-6,
+        "the <AutosizingLimits> maximum must win over the scaled raw load: \
+         expected {max_capacity_w} W, got {clamped_nameplate} W"
+    );
+    // Unit-side proof of zero f-squared attenuation: the capacity-limited
+    // furnace's fuel input times its AFUE reconstructs its whole rated
+    // output. A runtime fraction multiplier would meter only 0.4x of it.
+    let clamped_rated_output_w = furnace_fuel_w(&clamped) * afue;
+    assert!(
+        (clamped_rated_output_w - clamped_nameplate).abs() < clamped_nameplate * 1e-6,
+        "the clamped furnace must fire at its whole autosized nameplate with no \
+         runtime fraction attenuation: nameplate={clamped_nameplate} W, \
+         fuel-derived output={clamped_rated_output_w} W"
+    );
+    assert!(
+        furnace_delivered_w(&clamped) < furnace_delivered_w(&partial),
+        "the nameplate clamp must limit the furnace's live delivery below the \
+         unclamped twin's"
+    );
+    // The clamped twin's unserved share still reaches the residual ideal
+    // category. The residual's recorded gain is the plan's residual share,
+    // identical across the twins, so the clamp shows up in the furnace's
+    // live delivery rather than in the residual's gain.
+    assert!(
+        residual_ideal_w(&clamped) > 0.0,
+        "the load beyond the clamped furnace must reach the residual ideal \
+         category"
+    );
+}
+
+/// A dwelling-level load-fraction override is the effective equipment
+/// configuration, so it must scale autosizing just as the equivalent HPXML
+/// declaration does. Both twins declare the full fraction in HPXML; the
+/// partial twin replaces it through either public override layer.
+#[test]
+fn from_config_autosizing_uses_the_effective_load_fraction_override() {
+    let (_full_dir, full_path) = autosize_home_with_heating_fraction("1.0", "");
+    let full = Dwelling::from_config(january_config(&full_path))
+        .expect("the full-fraction dwelling builds");
+    let full_nameplate = furnace_nameplate_w(&full);
+
+    for overrides in [
+        serde_json::json!({"Gas Furnace": {"fraction_load_served": 0.4}}),
+        serde_json::json!({"all": {"fraction_load_served": 0.4}}),
+    ] {
+        let (_partial_dir, partial_path) = autosize_home_with_heating_fraction("1.0", "");
+        let mut partial_config = january_config(&partial_path);
+        partial_config.settings.overrides = Some(overrides.clone());
+        let mut partial =
+            Dwelling::from_config(partial_config).expect("the override-configured dwelling builds");
+        partial
+            .step()
+            .expect("the override-configured dwelling steps");
+
+        let partial_nameplate = furnace_nameplate_w(&partial);
+        let ratio = partial_nameplate / full_nameplate;
+        assert!(
+            (ratio - 0.4).abs() < 1e-6,
+            "the effective 0.4 load-fraction override must scale the autosized \
+             nameplate: overrides={overrides}, full={full_nameplate} W, \
+             partial={partial_nameplate} W, ratio={ratio}"
+        );
+        assert!(
+            residual_ideal_w(&partial) > 0.0,
+            "the override's unserved share must reach the residual ideal category: \
+             overrides={overrides}"
+        );
+    }
+}
+
+/// The `base-hvac-multiple.xml` sample with every heating capacity omitted (so
+/// the heating axis defers to autosizing) and every heating served fraction set
+/// to `value`, written to a fresh temporary home. The cooling capacities stay
+/// declared, so only the heating axis autosizes.
+fn autosize_multi_system_home(value: &str) -> (tempfile::TempDir, PathBuf) {
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/hpxml/ochre_samples/base-hvac-multiple.xml");
+    let xml = std::fs::read_to_string(&source).expect("base-hvac-multiple.xml reads");
+    let edited = xml
+        .replace("<HeatingCapacity>6400.0</HeatingCapacity>", "")
+        .replace("<HeatingCapacity>4800.0</HeatingCapacity>", "")
+        .replace(
+            "<FractionHeatLoadServed>0.1</FractionHeatLoadServed>",
+            &format!("<FractionHeatLoadServed>{value}</FractionHeatLoadServed>"),
+        );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("home.xml");
+    std::fs::write(&path, edited).expect("the edited HPXML writes");
+    (dir, path)
+}
+
+/// The assembled equipment named `name`'s autosized rated capacity.
+fn named_nameplate_w(dwelling: &Dwelling, name: &str) -> f64 {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().name == name)
+        .unwrap_or_else(|| panic!("the dwelling carries '{name}'"))
+        .resolved_parameters()
+        .iter()
+        .find(|p| p.name == "rated_capacity_w")
+        .unwrap_or_else(|| panic!("'{name}' publishes its rated capacity"))
+        .value
+}
+
+/// The full pipeline on a real multi-system fixture: the heating capacities are
+/// omitted so the ten heating systems autosize, and the heating served
+/// fractions are halved. Each system's autosized nameplate halves with its
+/// fraction, so the partial dwelling is sized once to `f * Q_design` with no
+/// `f^2` runtime attenuation, and its unserved share reaches the sequential
+/// residual.
+#[test]
+fn from_config_autosizes_a_partial_multi_system_dwelling_without_f_squared() {
+    let (_full_dir, full_path) = autosize_multi_system_home("0.1");
+    let (_partial_dir, partial_path) = autosize_multi_system_home("0.05");
+    let mut full = Dwelling::from_config(january_config(&full_path))
+        .expect("the full-aggregate multi-system dwelling builds");
+    let mut partial = Dwelling::from_config(january_config(&partial_path))
+        .expect("the partial-aggregate multi-system dwelling builds");
+    full.step().expect("the full-aggregate dwelling steps");
+    partial
+        .step()
+        .expect("the partial-aggregate dwelling steps");
+
+    let full_nameplate = named_nameplate_w(&full, "Gas Furnace #1");
+    let partial_nameplate = named_nameplate_w(&partial, "Gas Furnace #1");
+    let ratio = partial_nameplate / full_nameplate;
+    assert!(
+        (ratio - 0.5).abs() < 1e-6,
+        "halving the heating fraction must halve the autosized nameplate through \
+         the real multi-system assembly path: full={full_nameplate} W, \
+         partial={partial_nameplate} W, ratio={ratio}"
+    );
+    assert!(
+        residual_ideal_w(&full).abs() < 1e-9,
+        "the full-aggregate twin has no unserved share"
+    );
+    assert!(
+        residual_ideal_w(&partial) > 0.0,
+        "the partial multi-system dwelling's unserved share must reach the \
+         residual ideal category"
     );
 }

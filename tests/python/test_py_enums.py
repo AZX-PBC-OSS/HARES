@@ -389,7 +389,7 @@ class TestPortDirection:
 
 
 class TestThermalCategory:
-    def test_all_six_variants_accessible(self):
+    def test_all_seven_variants_accessible(self):
         for variant in [
             ThermalCategory.HvacHeating,
             ThermalCategory.HvacCooling,
@@ -397,6 +397,7 @@ class TestThermalCategory:
             ThermalCategory.JacketLoss,
             ThermalCategory.DuctLoss,
             ThermalCategory.HvacDehumidification,
+            ThermalCategory.ResidualIdealHvac,
         ]:
             assert variant is not None
 
@@ -405,12 +406,17 @@ class TestThermalCategory:
             ThermalCategory.HvacHeating,
             ThermalCategory.InternalGain,
             ThermalCategory.HvacDehumidification,
+            ThermalCategory.ResidualIdealHvac,
         ]:
             assert ThermalCategory.from_str(str(variant)) == variant
 
     def test_from_str_accepts_snake_case(self):
         assert ThermalCategory.from_str("duct_loss") == ThermalCategory.DuctLoss
         assert ThermalCategory.from_str("jacket_loss") == ThermalCategory.JacketLoss
+        assert (
+            ThermalCategory.from_str("residual_ideal_hvac")
+            == ThermalCategory.ResidualIdealHvac
+        )
 
     def test_from_str_unknown_raises(self):
         with pytest.raises(ValueError):

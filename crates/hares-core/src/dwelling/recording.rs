@@ -82,6 +82,7 @@ fn envelope_column_terms() -> Vec<EnvelopeTerm> {
                 + g.indoor_jacket_loss_w
                 + g.hvac_heating_w.max(0.0)
                 + g.hvac_cooling_w
+                + g.residual_ideal_hvac_w
         }),
         ("Internal Heat Gain - Indoor (W)", |g| g.internal_gain_w),
         ("Interior LWR Exchange - Indoor (W)", |g| g.interior_lwr_w),
@@ -181,6 +182,11 @@ fn envelope_column_terms() -> Vec<EnvelopeTerm> {
                     0.0
                 }
             }) as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Residual Ideal HVAC Delivered (W)",
+            (|g: &EnvelopeComponentGains| g.residual_ideal_hvac_w)
+                as fn(&EnvelopeComponentGains) -> f64,
         ),
     ]);
     terms
@@ -1113,6 +1119,39 @@ mod tests {
         assert!(
             identity[1].iter().any(|&(valid, _)| !valid),
             "the mixed-null steps must record a null through both paths"
+        );
+    }
+
+    #[cfg(feature = "observe")]
+    #[test]
+    fn residual_ideal_hvac_reaches_its_envelope_column() {
+        let gains = EnvelopeComponentGains {
+            residual_ideal_hvac_w: -4_200.0,
+            ..EnvelopeComponentGains::default()
+        };
+        let residual = envelope_column_terms()
+            .into_iter()
+            .find(|(name, _)| *name == "Residual Ideal HVAC Delivered (W)")
+            .map(|(_, term)| term(&gains))
+            .expect("the residual ideal HVAC column has a producer");
+        assert_eq!(residual, -4_200.0);
+    }
+
+    #[test]
+    fn net_sensible_includes_residual_ideal_hvac_in_the_zone_heat_input() {
+        let gains = EnvelopeComponentGains {
+            hvac_heating_w: 500.0,
+            residual_ideal_hvac_w: 4_000.0,
+            ..EnvelopeComponentGains::default()
+        };
+        let net_sensible = envelope_column_terms()
+            .into_iter()
+            .find(|(name, _)| *name == "Net Sensible Heat Gain - Indoor (W)")
+            .map(|(_, term)| term(&gains))
+            .expect("the Indoor net-sensible column is declared");
+        assert_eq!(
+            net_sensible, 4_500.0,
+            "the residual heats the zone and must remain in its net sensible input"
         );
     }
 

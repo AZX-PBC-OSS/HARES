@@ -136,6 +136,26 @@ macro_rules! delegate_equipment {
                 self.$inner.refresh_ideal_capacity_staging(env)
             }
 
+            fn hvac_load_fraction(&self) -> Option<f64> {
+                self.$inner.hvac_load_fraction()
+            }
+
+            fn hvac_sequence_rank(&self) -> Option<u32> {
+                self.$inner.hvac_sequence_rank()
+            }
+
+            fn hvac_sequence_rank_for(&self, axis: hares_types::ThermostatAxis) -> Option<u32> {
+                self.$inner.hvac_sequence_rank_for(axis)
+            }
+
+            fn hvac_is_backup(&self) -> bool {
+                self.$inner.hvac_is_backup()
+            }
+
+            fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+                self.$inner.set_sequential_allocation_mode(enabled)
+            }
+
             fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
                 self.$inner.resolved_parameters()
             }

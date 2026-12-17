@@ -194,6 +194,14 @@ struct HeatPumpHeaterCore {
     // --- Ideal capacity (solver-driven) ---
     use_ideal: bool,
     ideal_capacity_w: f64,
+    /// Whether an `IdealCapacity` signal arrived this step. The capacity's
+    /// own field clears at each step's end (a stale capacity must never
+    /// deliver), so a zero reading cannot distinguish "the solve requested
+    /// no heat" from "no signal arrived"; this flag carries the
+    /// distinction, and an arrived zero (or wrong-sign) request is
+    /// authoritative. Per-step bookkeeping, not checkpoint state: it clears
+    /// at every step's end, so a restore always finds it false.
+    ideal_capacity_signal_arrived: bool,
 
     // --- External control signals (sticky) ---
     /// DutyCycle override fraction [0..1]; 1.0 = no effect (sticky).
@@ -246,8 +254,8 @@ struct HeatPumpHeaterCore {
     fan_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     pump_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal component draw of the most recent step (W, the
-    /// final components' pre-scaling sum at the reference voltage, the
-    /// served space fraction included): the premise aggregate's weight for
+    /// final components' pre-scaling sum at the reference voltage): the
+    /// premise aggregate's weight for
     /// this unit, which un-scales the stepped draw through the assembled
     /// response it reports. `None` when the step drew nothing (or no finite
     /// positive nominal exists, e.g. a de-energized bus).
@@ -335,8 +343,8 @@ struct HeaterState {
     last_speed_index: usize,
     last_speed_frac: f64,
     electric_w: f64,
-    /// The moment's assembled base (the final components' pre-scaling sum,
-    /// the served space fraction included), the pair to `electric_w`.
+    /// The moment's assembled base (the final components' pre-scaling sum),
+    /// the pair to `electric_w`.
     last_nominal_draw_w: Option<f64>,
     thermal_output_w: f64,
     speed_index: f64,
@@ -376,9 +384,12 @@ struct HeaterState {
 // for startup ramp persistence across checkpoint restart.
 // Version 5: added `last_nominal_draw_w`, the assembled base that un-scales the
 // checkpointed moment draw for the premise aggregate.
-// Version 6: `thermal_output_w` persists the served (space-fraction scaled,
-// post-DSE) delivery; a v5 blob carries gross magnitudes and is refused.
-const HEATER_CHECKPOINT_VERSION: u32 = 6;
+// Version 6: `thermal_output_w` persists the served (post-DSE) delivery; a v5
+// blob carries gross magnitudes and is refused.
+// Version 7: the declared load fraction no longer scales the served surfaces
+// (the sequential allocator sets the served share), so a v6 blob's magnitudes
+// are not the values this build writes and are refused.
+const HEATER_CHECKPOINT_VERSION: u32 = 7;
 
 #[derive(Clone, Copy)]
 struct HeaterControl {
@@ -455,9 +466,8 @@ struct HeaterStep {
     /// Ground-loop circulation pump electrical power [W]. GSHP only; zero
     /// for air-source equipment.
     pump_w: f64,
-    /// The moment's assembled base (the final components' pre-scaling sum,
-    /// the served space fraction included), committed by the outer step
-    /// once all its fallible work has succeeded.
+    /// The moment's assembled base (the final components' pre-scaling sum),
+    /// committed by the outer step once all its fallible work has succeeded.
     nominal_draw_w: Option<f64>,
 }
 
@@ -506,6 +516,22 @@ impl WshpHeater {
 }
 
 impl Equipment for HeatPumpHeaterCore {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        self.hvac.hvac_load_fraction()
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.hvac.hvac_sequence_rank()
+    }
+
+    fn hvac_is_backup(&self) -> bool {
+        self.hvac.hvac_is_backup()
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.hvac.set_sequential_allocation_mode(enabled);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -854,6 +880,7 @@ impl HeatPumpHeaterCore {
             },
             use_ideal: false,
             ideal_capacity_w: 0.0,
+            ideal_capacity_signal_arrived: false,
             ctrl_duty_cycle: 1.0,
             ctrl_power_limit_w: f64::INFINITY,
             ctrl_mode_override: None,
@@ -1482,9 +1509,12 @@ impl HeatPumpHeaterCore {
         // a load shed bypasses thermostat resolution in the committing pass,
         // so preparation has no schedule work to do. The step-local forced-off
         // state (which gates the ideal delivery predicate) refreshes here for
-        // the solver's pre-dispatch reads.
+        // the solver's pre-dispatch reads. A configured zero service is part
+        // of that state: the declared fraction no longer scales the served
+        // surface, so this gate is where the zero-fraction contract lives.
         let bus_id = self.electrical_bus_id();
-        self.hvac.control_forced_off = !env.grid.bus_energized(bus_id)
+        self.hvac.control_forced_off = self.hvac.config.space_fraction <= 0.0
+            || !env.grid.bus_energized(bus_id)
             || env.unavailable_periods.zeroes_space_heating()
             || self
                 .ctrl_mode_override
@@ -1557,7 +1587,8 @@ impl HeatPumpHeaterCore {
         // keep an energized bus and are not affected.
         // See docs/outage-behavior.md.
         let bus_id = self.electrical_bus_id();
-        self.hvac.control_forced_off = !env.grid.bus_energized(bus_id)
+        self.hvac.control_forced_off = self.hvac.config.space_fraction <= 0.0
+            || !env.grid.bus_energized(bus_id)
             || env.unavailable_periods.zeroes_space_heating()
             || self
                 .ctrl_mode_override
@@ -1574,6 +1605,22 @@ impl HeatPumpHeaterCore {
             self.er_was_on = false;
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
+        }
+
+        // A unit declared to serve none of its axis load stays in `Standby`:
+        // it delivers no heat and draws no power, standby elements included.
+        // The declared fraction no longer scales the served surface, so this
+        // gate is the only place the zero-fraction contract is enforced.
+        if self.hvac.config.space_fraction <= 0.0 {
+            resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
+            self.hvac.runtime.last_speed_index = 0;
+            self.hvac.runtime.duty_cycle = 0.0;
+            if self.er_was_on {
+                self.last_er_off_at = Some(env.current_time);
+            }
+            self.er_was_on = false;
+            self.operating_mode = OperatingMode::Standby;
+            return OperatingMode::Standby;
         }
 
         // If a ModeOverride forces Off, short-circuit thermostat.
@@ -1646,10 +1693,11 @@ impl HeatPumpHeaterCore {
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
         let result = self.step_inner(env, dt, ports);
-        // Solver capacity and LoadFraction belong to this attempted step only.
-        // Clear them on failure too, so a tolerated failure cannot extend a
-        // transient curtailment into the next step.
+        // Solver capacity, its arrival flag, and LoadFraction belong to this
+        // attempted step only. Clear them on failure too, so a tolerated
+        // failure cannot extend a transient curtailment into the next step.
         self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
         self.ctrl_load_fraction = 1.0;
         result
     }
@@ -1716,9 +1764,8 @@ impl HeatPumpHeaterCore {
         // the outage's first step: the compressor, fans, pump, backup heat,
         // and delivered heat run for the energized fraction.
         let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
-        let sf = self.hvac.config.space_fraction;
-        let full_scaled_electric_w = step.electric_w * sf;
-        let switchover_unserved_w = availability.unserved(full_scaled_electric_w);
+        let full_electric_w = step.electric_w;
+        let switchover_unserved_w = availability.unserved(full_electric_w);
         let mut step = step;
         step.electric_w = availability.served(step.electric_w);
         step.thermal_output_w = availability.served(step.thermal_output_w);
@@ -1734,17 +1781,16 @@ impl HeatPumpHeaterCore {
         step.defrost_extra_power_w = availability.served(step.defrost_extra_power_w);
         step.defrost_q_w = availability.served(step.defrost_q_w);
 
-        // The served extensive thermal, defrost, and borehole surfaces are
-        // scaled once here, at the service boundary (after bus availability
-        // above). The electrical, fuel, reactive, and submeter surfaces are
-        // scaled once below; the nominal draw already carries the fraction
-        // from `compute_step`.
-        let served_thermal_output_w = step.thermal_output_w * sf;
-        let served_latent_gain_w = step.latent_gain_w * sf;
-        let served_hp_capacity_w = step.hp_capacity_w * sf;
-        let served_er_capacity_w = step.er_capacity_w * sf;
-        let served_defrost_q_w = step.defrost_q_w * sf;
-        let served_defrost_extra_power_w = step.defrost_extra_power_w * sf;
+        // The declared load fraction no longer scales the served extensive
+        // thermal, defrost, and borehole surfaces; the sequential allocator
+        // sets the control request and the control pass holds a zero fraction
+        // in `Standby`.
+        let served_thermal_output_w = step.thermal_output_w;
+        let served_latent_gain_w = step.latent_gain_w;
+        let served_hp_capacity_w = step.hp_capacity_w;
+        let served_er_capacity_w = step.er_capacity_w;
+        let served_defrost_q_w = step.defrost_q_w;
+        let served_defrost_extra_power_w = step.defrost_extra_power_w;
         if served_thermal_output_w > 0.0 {
             let sensible_gain_w = served_thermal_output_w - served_latent_gain_w;
             self.hvac.write_zone_thermal_contributions(
@@ -1754,7 +1800,7 @@ impl HeatPumpHeaterCore {
                 ThermalCategory::HvacHeating,
             )?;
         }
-        let scaled_electric_w = availability.served(full_scaled_electric_w);
+        let scaled_electric_w = availability.served(full_electric_w);
         // Rule R1: Q from the already-computed real power, per component
         // (see `hvac::reactive`): compressor at the unit ZIP (pf 0.84),
         // blower/outdoor fan at pf 0.87, loop pump at pf 0.84. The ER
@@ -1763,15 +1809,15 @@ impl HeatPumpHeaterCore {
         // would fabricate ~0.646·P_ER of phantom kvar during backup events.
         let reactive_power_var = self.zip.reactive_var_cached(
             &self.zip_pf_cache,
-            step.compressor_w * sf,
+            step.compressor_w,
             env.grid.bus_voltage_pu(self.electrical_bus_id()),
         ) + self.fan_zip.reactive_var_cached(
             &self.fan_zip_pf_cache,
-            step.fan_w * sf,
+            step.fan_w,
             env.grid.bus_voltage_pu(self.electrical_bus_id()),
         ) + self.pump_zip.reactive_var_cached(
             &self.pump_zip_pf_cache,
-            step.pump_w * sf,
+            step.pump_w,
             env.grid.bus_voltage_pu(self.electrical_bus_id()),
         );
         if scaled_electric_w > 0.0 || reactive_power_var != 0.0 {
@@ -1782,7 +1828,7 @@ impl HeatPumpHeaterCore {
                 switchover_unserved_w,
             })?;
         }
-        let scaled_fuel_w = step.fuel_w * sf;
+        let scaled_fuel_w = step.fuel_w;
         if scaled_fuel_w > 0.0
             && let Some(fuel_type) = self.backup_fuel_type
         {
@@ -1797,7 +1843,7 @@ impl HeatPumpHeaterCore {
         // Eskilson's convention). Only the heat-pump coil draws from the
         // ground; fan waste heat and backup resistance heat are indoor-side
         // gains and must not increase the recorded extraction.
-        let borehole_heat_w = -(served_hp_capacity_w - step.compressor_w * sf);
+        let borehole_heat_w = -(served_hp_capacity_w - step.compressor_w);
         self.source_temp
             .record_source_heat_rate(borehole_heat_w, dt_s);
 
@@ -1831,7 +1877,7 @@ impl HeatPumpHeaterCore {
         // OCHRE HVAC.py:1464-1467: ASHP heater Main Power = compressor-only (excludes ER).
         // For ASHP/MSHP: main_power = total_input - fan - er_backup - pan_heater.
         // OCHRE HVAC.py:575 defines main_power = total_input_w - fan_w.
-        let main_power_w = step.compressor_w * sf;
+        let main_power_w = step.compressor_w;
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.electric_kw,
             tk::ELECTRIC_KW,
@@ -1879,7 +1925,7 @@ impl HeatPumpHeaterCore {
         // papering over the largest cases). A step with no compressor
         // input has no COP to report (None, the null cell).
         let hp_gross_thermal_w = step.hp_capacity_w + step.fan_w;
-        let compressor_running = step.compressor_w * sf > 1e-6;
+        let compressor_running = step.compressor_w > 1e-6;
         let cop = if compressor_running {
             Some(
                 (hp_gross_thermal_w / step.compressor_w)
@@ -1934,7 +1980,7 @@ impl HeatPumpHeaterCore {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.compressor_kw,
             tk::COMPRESSOR_KW,
-            step.compressor_w * sf,
+            step.compressor_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.main_power_kw,
@@ -2022,22 +2068,22 @@ impl HeatPumpHeaterCore {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.fan_kw,
             tk::FAN_KW,
-            step.fan_w * sf,
+            step.fan_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.pump_power_kw,
             tk::PUMP_POWER_KW,
-            step.pump_w * sf,
+            step.pump_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.backup_er_kw,
             tk::BACKUP_ER_KW,
-            step.backup_er_w * sf,
+            step.backup_er_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.pan_heater_kw,
             tk::PAN_HEATER_KW,
-            step.pan_heater_w * sf,
+            step.pan_heater_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.hp_capacity_w,
@@ -2355,14 +2401,24 @@ impl HeatPumpHeaterCore {
         // Derive PLR: from solver's ideal capacity (coarse timestep) or
         // thermostat duty cycle (fine timestep).
         let steady_capacity_w = (stage_capacity_w * cap_ratio).max(0.0);
-        let hp_on_control = matches!(
-            self.operating_mode,
-            OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
-        );
-        let er_on = matches!(
-            self.operating_mode,
-            OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
-        );
+        // An arrived zero or wrong-sign request suppresses every active
+        // heating component, not just the PLR-derived coil output. Direct
+        // equipment callers need not run the sequential staging refresh, so
+        // the loop pump and supplemental heat cannot key off the committed
+        // thermostat mode alone.
+        let ideal_request_holds_off = self.use_ideal
+            && self.ideal_capacity_signal_arrived
+            && self.ideal_capacity_w <= f64::EPSILON;
+        let hp_on_control = !ideal_request_holds_off
+            && matches!(
+                self.operating_mode,
+                OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
+            );
+        let er_on = !ideal_request_holds_off
+            && matches!(
+                self.operating_mode,
+                OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
+            );
         let ideal_variable_speed_call = self.hvac.config.speed_control_mode
             == SpeedControlMode::VariableSpeedIdeal
             && self.use_ideal
@@ -2376,11 +2432,13 @@ impl HeatPumpHeaterCore {
             // applying the external capacity limit. Re-deriving PLR from the
             // uncapped request here would erase lowest-stage cycling.
             self.hvac.runtime.duty_cycle.clamp(0.0, 1.0)
-        } else if self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON {
-            // Solver-provided ideal capacity (positive for heating): derive PLR
-            // from biquadratic-corrected capacity at current conditions.
-            // When ER is also on, HP runs at full available capacity first; ER fills
-            // the residual. Do not inflate the denominator with ER rated capacity.
+        } else if self.use_ideal && self.ideal_capacity_signal_arrived {
+            // An arrived ideal request is authoritative: derive PLR from
+            // biquadratic-corrected capacity at current conditions. A zero or
+            // wrong-sign request clamps to zero rather than falling through to
+            // the committed thermostat duty. When ER is also on, HP runs at
+            // full available capacity first; ER fills the residual. Do not
+            // inflate the denominator with ER rated capacity.
             let hp_denominator = if er_on && !hp_on_control {
                 self.backup_capacity_w
             } else {
@@ -2738,7 +2796,7 @@ impl HeatPumpHeaterCore {
         self.pan_heater_on = matches!(self.variant, HeaterVariant::Minisplit)
             && env.grid.bus_energized(self.electrical_bus_id())
             && env.weather.outdoor_temp_c < self.pan_heater_temp_c
-            && self.pan_heater_w > 0.0;
+            && self.hvac.config.space_fraction > 0.0;
         let mut pan_heater_w = if self.pan_heater_on {
             self.pan_heater_w
         } else {
@@ -2906,7 +2964,6 @@ impl HeatPumpHeaterCore {
         // part-load (effective_load < 1.0, e.g. compressor cycling at 50% PLR),
         // the compressor kW is scaled but the full pump kW is reported, so the
         // time-averaged pump energy is not scaled to match compressor PLR.
-        // space_fraction is applied in step() to the combined electric_w.
         let pump_w = if matches!(self.variant, HeaterVariant::Gshp | HeaterVariant::Wshp) && hp_on {
             hares_physics::pump::compute_ground_loop_pump_power_w(
                 self.pump_loop_depth_m,
@@ -2933,9 +2990,7 @@ impl HeatPumpHeaterCore {
         // on/off backup first, then cap the modulated side) is replayed on
         // the nominal components because this engine applies the limit to
         // the scaled draw; the pump is outside the limit and always
-        // nominal. `space_fraction` multiplies the published draw in
-        // `step()`, so it belongs to the base as well. The uncapped replay
-        // is the components' pre-scaling sum.
+        // nominal. The uncapped replay is the components' pre-scaling sum.
         let pump_multiplier = crate::hvac::reactive::secondary_motor_real_multiplier(
             &crate::hvac::reactive::LOOP_PUMP_ZIP,
             bus_voltage_pu,
@@ -2961,8 +3016,7 @@ impl HeatPumpHeaterCore {
                 + pan_nominal_w
                 + defrost_nominal_w
         };
-        let nominal_component_w =
-            (reference_electric_w + pump_w / pump_multiplier) * self.hvac.config.space_fraction;
+        let nominal_component_w = reference_electric_w + pump_w / pump_multiplier;
         let nominal_draw_w = if nominal_component_w.is_finite() && nominal_component_w > 0.0 {
             Some(nominal_component_w)
         } else {
@@ -3852,12 +3906,16 @@ impl HeatPumpHeaterCore {
             "Heater",
             self.descriptor.id,
         )?;
+        // Sequential-allocation mode is re-applied by the dwelling at roster
+        // freeze; a restored unit must not carry the replaced run's mode.
+        self.hvac.force_ideal_capacity = false;
         // Transient control state is not checkpointed: a restored unit must
         // resolve its own current-step schedules and solver dispatch without
         // retaining a capacity request, load fraction, or parked error from
         // the replaced run's unfinished step.
         self.hvac.clear_control_preparation();
         self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
         self.ctrl_load_fraction = 1.0;
         let _ = self.hvac.take_control_error();
         self.hvac.thermostat_fsm.mode = decoded.mode;
@@ -4025,6 +4083,7 @@ impl HeatPumpHeaterCore {
             }
             ControlSignal::IdealCapacity { capacity_w, .. } => {
                 self.ideal_capacity_w = *capacity_w;
+                self.ideal_capacity_signal_arrived = true;
             }
             ControlSignal::MaxCapacityFraction { fraction } => {
                 self.hvac.control.max_capacity_fraction = *fraction;
@@ -4113,13 +4172,22 @@ impl HeatPumpHeaterCore {
     }
 
     fn refresh_ideal_capacity_staging(&mut self, env: &EnvironmentState) {
+        // A unit declared to serve none of its axis load stays in `Standby`:
+        // the sequential leg's request (zero or non-zero) must never re-arm
+        // it. `update_control` already committed `Standby`; preserve it.
+        if self.hvac.config.space_fraction <= 0.0 {
+            self.hvac.control_forced_off = true;
+            self.reset_staging();
+            if self.operating_mode != OperatingMode::Off {
+                self.operating_mode = OperatingMode::Standby;
+            }
+            return;
+        }
         if matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
             || self.dr_load_fraction <= 0.0
         {
             self.hvac.control_forced_off = true;
-            self.hvac.runtime.last_speed_index = 0;
-            self.hvac.runtime.duty_cycle = 0.0;
-            self.er_was_on = false;
+            self.reset_staging();
             self.operating_mode = OperatingMode::Off;
             return;
         }
@@ -4127,6 +4195,15 @@ impl HeatPumpHeaterCore {
             return;
         }
         if !self.use_ideal {
+            return;
+        }
+        // An arrived ideal request is authoritative: a zero or wrong-sign
+        // request holds the unit off rather than falling through to the
+        // thermostat mode and `resolve_heating_staging`'s no-request
+        // placeholder, which selects the top stage.
+        if self.ideal_capacity_signal_arrived && self.ideal_capacity_w <= f64::EPSILON {
+            self.reset_staging();
+            self.operating_mode = OperatingMode::Off;
             return;
         }
         // Mirror `resolve_control`'s heating-call gate: a thermostat call or a
@@ -4137,9 +4214,7 @@ impl HeatPumpHeaterCore {
         let heating_call = self.hvac.thermostat_fsm.mode == ThermostatMode::Heating
             || self.ideal_capacity_w > f64::EPSILON;
         if !heating_call {
-            self.hvac.runtime.last_speed_index = 0;
-            self.hvac.runtime.duty_cycle = 0.0;
-            self.er_was_on = false;
+            self.reset_staging();
             self.operating_mode = OperatingMode::Off;
             return;
         }
@@ -4170,6 +4245,14 @@ impl HeatPumpHeaterCore {
             (false, false) => OperatingMode::Off,
         };
         self.er_was_on = control.er_on;
+    }
+
+    /// Hold the unit off at the current step's staging: zero the selected
+    /// speed and duty, and release the ER latch. The caller sets the mode.
+    fn reset_staging(&mut self) {
+        self.hvac.runtime.last_speed_index = 0;
+        self.hvac.runtime.duty_cycle = 0.0;
+        self.er_was_on = false;
     }
 }
 
@@ -6198,17 +6281,15 @@ mod tests {
 
     /// The reported nominal draw is the reference-voltage draw the stepping
     /// engine takes for the same operating state: the components' pre-scaling
-    /// sum with `space_fraction` applied, exactly as `step()` applies it to
-    /// the combined electric draw. A heater serving half the conditioned
-    /// space draws half the component watts on the meter; a base that skipped
-    /// the fraction would make the premise aggregate divide the metered draw
-    /// by twice its reference value and publish a scale doubled by 1 / sf.
-    /// The hand computation: the compressor follows the unit row
+    /// sum, exactly the combined electric draw `step()` reports at the
+    /// reference voltage. The declared load fraction no longer scales either
+    /// side, so the metered draw and the reported base agree at every
+    /// fraction. The hand computation: the compressor follows the unit row
     /// (0.72 x 0.25 - 0.98 x 0.5 + 1.26 = 0.95 at 0.5 pu), the blower the
     /// fan row (0.26 x 0.25 + 0.9 x 0.5 - 0.16 = 0.355), and both take
     /// exactly their nominal draw at the reference voltage.
     #[test]
-    fn reported_nominal_draw_includes_the_space_fraction_the_step_applies() {
+    fn reported_nominal_draw_equals_the_reference_step_draw() {
         let cfg = heater_config_with(|typed| {
             typed.common.fraction_heating_load_served = Some(0.5);
         });
@@ -6243,20 +6324,19 @@ mod tests {
         );
 
         // The reference voltage evaluates every component multiplier at
-        // exactly 1.0, so the step's own draw IS the reference draw (with
-        // the served fraction applied), and the reported base must be it.
+        // exactly 1.0, so the step's own draw IS the reference draw, and the
+        // reported base must be it.
         let reported_nominal = sag_unit
             .nominal_electric_draw_w()
             .expect("the stepped unit drew power");
         assert!(
             (reported_nominal - nominal_step_w).abs() < 1e-6 * nominal_step_w,
             "the reported nominal draw must be the metered reference draw \
-             {nominal_step_w} (the components' pre-scaling sum times the \
-             served fraction), got {reported_nominal}"
+             {nominal_step_w} (the components' pre-scaling sum), got {reported_nominal}"
         );
 
         // The assembled response: the components' own row evaluations over
-        // their nominal draws, space fraction cancelled.
+        // their nominal draws.
         let component_w = |eq: &ASHPHeater, key: &str| {
             let w = eq.telemetry().get(key).unwrap_or(f64::NAN);
             assert!(w.is_finite(), "fixture: {key} must be finite");
@@ -6287,11 +6367,11 @@ mod tests {
     // Every heat-pump heater class serves the same extensive thermal surfaces
     // (ports, telemetry, CoreOutput) through one shared core, so one fixture
     // shape captures them all. The electrical, fuel, reactive, and submeter
-    // inputs are scaled once by the same service boundary, and the nominal
-    // draw carries the fraction from `compute_step`; the served thermal,
-    // defrost, and borehole locals are scaled once there too. The sweep proves
-    // every extensive channel scales linearly with `space_fraction` and the
-    // intensive COP stays invariant.
+    // inputs come from the same service boundary, and the nominal draw from
+    // `compute_step`; the served thermal, defrost, and borehole locals are
+    // resolved there too. The sweep proves every extensive channel delivers
+    // the full nameplate at a positive declared fraction and the intensive COP
+    // stays invariant.
     // -----------------------------------------------------------------------
 
     /// Build a heat-pump heater of `class` at the given served fraction with a
@@ -6377,14 +6457,7 @@ mod tests {
         eq: &mut dyn Equipment,
         environment: &EnvironmentState,
     ) -> HeaterStepSample {
-        let mode = eq.update_control(environment);
-        assert!(
-            matches!(
-                mode,
-                OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
-            ),
-            "the fixture must call for compressor heating, got {mode:?}"
-        );
+        eq.update_control(environment);
         let mut ports = PortSlots::from_declarations(eq.ports());
         eq.step(environment, Duration::from_secs(900), &mut ports)
             .expect("the heating step runs");
@@ -6507,12 +6580,14 @@ mod tests {
             .unwrap_or_else(|| panic!("the sample must carry the {name} channel"))
     }
 
-    /// Assert every served extensive surface in `sample` equals its
-    /// `space_fraction = 1.0` reference value times `sf` within 1e-6 W, and
-    /// that COP and the other intensive channels stay invariant. Compressor
+    /// Assert the declared load fraction no longer scales the served surface:
+    /// a sample at `0 < sf <= 1.0` delivers the same extensive output as the
+    /// `sf = 1.0` reference (up to 100 percent of the nameplate) with COP and
+    /// the other intensive channels invariant, and a `sf == 0.0` sample
+    /// resolves to `Standby` with no served output. Compressor
     /// RUNTIME_FRACTION is the reference value while the compressor runs and
     /// zero once a zero fraction resolves the step to Standby.
-    fn assert_heating_conserves_first_law(
+    fn assert_heating_delivers_full_nameplate(
         reference: &HeaterStepSample,
         sample: &HeaterStepSample,
         sf: f64,
@@ -6575,61 +6650,55 @@ mod tests {
 
         for ((name, reference_value), (_, value)) in reference.channels.iter().zip(&sample.channels)
         {
-            let expected = reference_value * sf;
+            let expected = if sf > 0.0 { *reference_value } else { 0.0 };
             assert!(
                 (value - expected).abs() <= 1e-6,
-                "{label}: {name} must scale linearly with space_fraction {sf}: \
+                "{label}: {name} must not scale with space_fraction {sf}: \
                  reference={reference_value}, expected={expected}, got={value}"
             );
         }
 
-        let expected_core_thermal = reference.core_thermal_w * sf;
+        let expected_core_thermal = if sf > 0.0 {
+            reference.core_thermal_w
+        } else {
+            0.0
+        };
         assert!(
             (sample.core_thermal_w - expected_core_thermal).abs() <= 1e-6,
-            "{label}: CoreOutput.flows.thermal_output_w must scale linearly with \
+            "{label}: CoreOutput.flows.thermal_output_w must not scale with \
              space_fraction {sf}: reference={}, expected={expected_core_thermal}, got={}",
             reference.core_thermal_w,
             sample.core_thermal_w
         );
 
-        for ((name, reference_value), (_, value)) in reference
-            .intensive_channels
-            .iter()
-            .zip(&sample.intensive_channels)
-        {
-            // RUNTIME_FRACTION is gated on the compressor's operating mode: a
-            // zero service fraction leaves no flow, so the step resolves to
-            // Standby and the compressor has no runtime to report even though
-            // the reference ran it.
-            if *name == tk::RUNTIME_FRACTION {
-                let expected = if matches!(
-                    sample.mode,
-                    Some(OperatingMode::HeatingHP) | Some(OperatingMode::HeatingHPAndER)
-                ) {
-                    *reference_value
-                } else {
-                    0.0
-                };
+        // The intensive channels are only comparable while the unit serves: a
+        // zero service fraction resolves the step to Standby, where the
+        // compressor-gated channels (runtime, defrost state, speed) are idle
+        // and only the setpoints carry over. The Standby contract is asserted
+        // in the zero-fraction branch below.
+        if sf > 0.0 {
+            for ((name, reference_value), (_, value)) in reference
+                .intensive_channels
+                .iter()
+                .zip(&sample.intensive_channels)
+            {
                 assert_eq!(
                     value.to_bits(),
-                    expected.to_bits(),
-                    "{label}: RUNTIME_FRACTION must follow the compressor mode at \
-                     space_fraction {sf}: expected={expected}, got={value}"
+                    reference_value.to_bits(),
+                    "{label}: {name} is intensive and must not change at space_fraction {sf}: \
+                     reference={reference_value}, got={value}"
                 );
-                continue;
             }
-            assert_eq!(
-                value.to_bits(),
-                reference_value.to_bits(),
-                "{label}: {name} is intensive and must not change at space_fraction {sf}: \
-                 reference={reference_value}, got={value}"
-            );
         }
 
-        let expected_borehole = reference.borehole_heat_w * sf;
+        let expected_borehole = if sf > 0.0 {
+            reference.borehole_heat_w
+        } else {
+            0.0
+        };
         assert!(
             (sample.borehole_heat_w - expected_borehole).abs() <= 1e-6,
-            "{label}: the served borehole heat extraction must scale linearly with \
+            "{label}: the served borehole heat extraction must not scale with \
              space_fraction {sf}: reference={}, expected={expected_borehole}, got={}",
             reference.borehole_heat_w,
             sample.borehole_heat_w
@@ -6652,12 +6721,10 @@ mod tests {
                     ("sensible", reference_sensible, sensible),
                     ("latent", reference_latent, latent),
                 ] {
-                    let expected = reference_value * sf;
                     assert!(
-                        (value - expected).abs() <= 1e-6,
-                        "{label}: zone {zone:?} thermal {name} must scale linearly with \
-                         space_fraction {sf}: reference={reference_value}, expected={expected}, \
-                         got={value}"
+                        (value - reference_value).abs() <= 1e-6,
+                        "{label}: zone {zone:?} thermal {name} must not scale with \
+                         space_fraction {sf}: reference={reference_value}, got={value}"
                     );
                 }
             }
@@ -6675,6 +6742,12 @@ mod tests {
                 "{label}: a served heating step keeps its operating mode"
             );
         } else {
+            for (name, value) in &sample.channels {
+                assert!(
+                    value.abs() <= 1e-12,
+                    "{label}: a zero-fraction step must write nothing to {name}, got {value}"
+                );
+            }
             for (zone, sensible, latent) in &sample.thermal_ports {
                 assert!(
                     sensible.abs() <= 1e-9 && latent.abs() <= 1e-9,
@@ -6694,15 +6767,15 @@ mod tests {
         }
     }
 
-    /// Every extensive surface a heat-pump heater step serves scales linearly
-    /// with `space_fraction`, and intensive channels stay invariant. The sweep
-    /// covers all four heating classes plus the electric and combustion backup
-    /// compositions, so the ER, fuel, pump, pan-heater, defrost, latent,
-    /// duct-loss and GSHP borehole channels are all exercised. The fraction
-    /// carried by the electrical, fuel and submeter inputs must not be applied
-    /// a second time.
+    /// A positive declared fraction delivers the full nameplate on every
+    /// extensive surface a heat-pump heater step serves, and intensive channels
+    /// stay invariant. The sweep covers all four heating classes plus the
+    /// electric and combustion backup compositions, so the ER, fuel, pump,
+    /// pan-heater, defrost, latent, duct-loss and GSHP borehole channels are all
+    /// exercised. The fraction must not scale the electrical, fuel or submeter
+    /// inputs.
     #[test]
-    fn heating_served_extensives_scale_with_space_fraction() {
+    fn heating_served_extensives_ignore_space_fraction() {
         type Fixture = (
             &'static str,
             &'static str,
@@ -6771,7 +6844,7 @@ mod tests {
                 let mut eq = registry.create(class, cfg.clone()).unwrap();
                 eq.init(&cfg, &environment).unwrap();
                 let sample = sample_heater_step(eq.as_mut(), &environment);
-                assert_heating_conserves_first_law(&reference, &sample, sf, label);
+                assert_heating_delivers_full_nameplate(&reference, &sample, sf, label);
             }
         }
     }
@@ -6980,11 +7053,10 @@ mod tests {
             "the pan heater must run on winter standby: OCHRE gates it on \
              ambient temperature alone (HVAC.py:1495)"
         );
-        // OCHRE form (HVAC.py:1497): electric_kw += pan_heater_kw *
-        // space_fraction = 0.150 kW * 1.0 = 150 W on the meter, and no
-        // thermal output ("no impact on sensible heat", HVAC.py:1493). The
-        // port carries watts, the ductless minisplit's space_fraction is 1.0,
-        // and every other component is zero in this mode, so the port total
+        // OCHRE form (HVAC.py:1497): the 0.150 kW rated pan heater lands on
+        // the meter with no thermal output ("no impact on sensible heat",
+        // HVAC.py:1493). The port carries watts, and every other component is
+        // zero in this mode, so the port total
         // is the pan heater's draw alone: 0.150 * KW_TO_W rounds to exactly
         // 150.0 (the product's representation error, 5.6e-15, is below half
         // an ulp at 150, 1.4e-14), and the zero additions that follow are
@@ -6992,7 +7064,7 @@ mod tests {
         let draw_w = ports.electrical.net_active_w();
         assert_eq!(
             draw_w, 150.0,
-            "standby draw must be pan_heater_kw * space_fraction = 150 W, got {draw_w} W"
+            "standby draw must be the rated 150 W pan heater, got {draw_w} W"
         );
     }
 
@@ -8015,7 +8087,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_bus_availability_closes_the_space_fraction_scaled_electrical_split() {
+    fn partial_bus_availability_closes_the_electrical_split() {
         let cfg = heater_config_with(|typed| {
             typed.common.fraction_heating_load_served = Some(0.5);
             typed.common.duct.dse_heat = Some(0.8);
@@ -8046,7 +8118,7 @@ mod tests {
         assert!(
             (partial.1.electrical.switchover_unserved_w - (full_load - partial_load)).abs()
                 < 1e-9 * full_load,
-            "served and unserved power must use the same space fraction"
+            "served and unserved power must use the same availability fraction"
         );
         for key in [tk::HP_CAPACITY_W, tk::DUCT_LOSS_W] {
             let full_value = full.0.telemetry().get(key).unwrap();
@@ -8060,10 +8132,12 @@ mod tests {
     }
 
     #[test]
-    fn partial_bus_availability_composes_with_space_fraction_across_thermal_and_electrical() {
+    fn partial_bus_availability_composes_across_thermal_and_electrical() {
         let sf = 0.4;
         let avail = 0.5;
-        let combined = sf * avail;
+        // The declared fraction no longer scales the served surface, so the
+        // partial-availability factor is the availability alone.
+        let combined = avail;
         let run = |fraction: f64, energized_fraction: f64| {
             let cfg = heater_config_with(|typed| {
                 typed.common.fraction_heating_load_served = Some(fraction);
@@ -8105,7 +8179,7 @@ mod tests {
             assert!(base_v > 0.0, "fixture: {key} must be active");
             assert!(
                 (both_v - base_v * combined).abs() < 1e-9 * base_v,
-                "{key} must scale by sf * availability ({combined}): base {base_v}, both {both_v}"
+                "{key} must scale by availability ({combined}): base {base_v}, both {both_v}"
             );
         }
         assert!(
@@ -8113,14 +8187,14 @@ mod tests {
                 - base_ports.thermal[0].sensible_gain_w * combined)
                 .abs()
                 < 1e-9 * base_ports.thermal[0].sensible_gain_w.abs(),
-            "sensible thermal port must scale by sf * availability"
+            "sensible thermal port must scale by availability"
         );
         assert!(
             (both_ports.electrical.load_power_w + both_ports.electrical.switchover_unserved_w
                 - sf_ports.electrical.load_power_w)
                 .abs()
                 < 1e-9 * sf_ports.electrical.load_power_w,
-            "served + switchover_unserved must close against the space-fraction full-step draw"
+            "served + switchover_unserved must close against the full-step draw"
         );
         let base_cop = base_eq.core_output().performance.cop.unwrap();
         let both_cop = both_eq.core_output().performance.cop.unwrap();
@@ -10485,12 +10559,6 @@ mod tests {
                 e.current_time
             );
         }
-
-        assert_eq!(
-            super::HEATER_CHECKPOINT_VERSION,
-            6,
-            "the transient preparation marker needs no checkpoint version bump"
-        );
     }
 
     // Preparation is idempotent within a timestep: a repeated pass at the
@@ -12025,11 +12093,10 @@ mod tests {
         );
     }
 
-    /// A v6 checkpoint round-trips the served heating telemetry at partial
+    /// A v7 checkpoint round-trips the served heating telemetry at partial
     /// space fractions: a restored unit's persisted thermal output matches
-    /// the saved unit's served value, and the partial-fraction value is the
-    /// full-fraction value times the fraction. The pre-v6 blob persisted
-    /// gross values and is refused by the gate (see the version tests).
+    /// the saved unit's served value, which is the full nameplate at every
+    /// positive fraction. Previous-version blobs are refused by the gate.
     #[test]
     fn checkpoint_round_trip_preserves_served_heating_at_partial_fractions() {
         let environment = env(18.0, -5.0, 0.005);
@@ -12056,10 +12123,12 @@ mod tests {
                 .step(&environment, Duration::from_secs(900), &mut ports)
                 .unwrap();
             let saved = source.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0);
+            let expected = if sf > 0.0 { full_served } else { 0.0 };
             assert!(
-                (saved - full_served * sf).abs() <= 1e-6,
+                (saved - expected).abs() <= 1e-6,
                 "sf={sf}: the persisted thermal output must be the served value \
-                 (the full-fraction value times the fraction): full={full_served}, saved={saved}"
+                 (the full nameplate, zero only at a zero fraction): \
+                 expected={expected}, saved={saved}"
             );
             let state = source.save_state().unwrap();
 
@@ -12170,11 +12239,11 @@ mod tests {
     }
 
     /// The checkpoint gate refuses the previous schema by name and by both
-    /// versions. A version-5 blob persisted gross (unscaled) post-DSE thermal
+    /// versions. The previous blob persisted fraction-scaled post-DSE thermal
     /// output, so its magnitudes are not the served value this build writes;
-    /// the gate, not a decode attempt, is the answer. There is no v5 migration.
+    /// the gate, not a decode attempt, is the answer. There is no migration.
     #[test]
-    fn checkpoint_gate_refuses_the_version_5_blob_naming_both_versions() {
+    fn checkpoint_gate_refuses_the_previous_version_blob_naming_both_versions() {
         let cfg = ashp_heater_at(0.4);
         let environment = env(18.0, -5.0, 0.005);
         let mut eq = ASHPHeater::new(cfg.clone());
@@ -12186,17 +12255,21 @@ mod tests {
             "the saved blob carries the current schema token"
         );
 
-        // The blob below is otherwise the valid v6 payload; only the token
-        // claims the previous schema, so a refusal must come from the gate.
-        blob[..4].copy_from_slice(&5u32.to_le_bytes());
+        // The blob below is otherwise the valid current payload; only the
+        // token claims the previous schema, so a refusal must come from the
+        // gate.
+        let previous = super::HEATER_CHECKPOINT_VERSION - 1;
+        blob[..4].copy_from_slice(&previous.to_le_bytes());
         let mut restored = ASHPHeater::new(cfg.clone());
         restored.init(&cfg, &environment).unwrap();
         let err = restored
             .load_state(&blob)
-            .expect_err("a version-5 blob must be refused by the version-6 gate");
+            .expect_err("a previous-version blob must be refused by the gate");
         let msg = err.to_string();
         assert!(
-            msg.contains("Heater") && msg.contains("blob=5") && msg.contains("expected=6"),
+            msg.contains("Heater")
+                && msg.contains(&format!("blob={previous}"))
+                && msg.contains(&format!("expected={}", super::HEATER_CHECKPOINT_VERSION)),
             "the refusal must name the equipment and both versions; got: {msg}"
         );
         assert!(
@@ -12766,7 +12839,7 @@ mod tests {
         eq.init(&cfg, &environment).unwrap();
         let far_field = eq.core.source_temp.compute(&environment);
 
-        assert_eq!(eq.update_control(&environment), OperatingMode::HeatingHP);
+        assert_eq!(eq.update_control(&environment), OperatingMode::Standby);
         let mut ports = PortSlots::from_declarations(eq.ports());
         eq.step(&environment, Duration::from_secs(900), &mut ports)
             .unwrap();
@@ -12786,9 +12859,8 @@ mod tests {
     #[test]
     fn gshp_heater_step_records_extraction_that_cools_entering_water() {
         let mut typed = gshp_typed_config();
-        // The served telemetry carries the space fraction, and the borehole
-        // extraction is the served coil load: the served capacity minus the
-        // served compressor draw.
+        // The borehole extraction is the served coil load: the served
+        // capacity minus the served compressor draw.
         typed.common.fraction_heating_load_served = Some(0.5);
         // Four boreholes keep the per-borehole extraction rate moderate, so
         // the unit keeps running across all steps instead of collapsing its

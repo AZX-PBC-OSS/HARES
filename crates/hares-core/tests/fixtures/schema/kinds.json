@@ -418,6 +418,7 @@
 {"aggregation":"mean","kind":"power","name":"Window Heat Gain - Indoor (W)","nullable":true,"sampling":"interval_mean","unit":"W"},
 {"aggregation":"mean","kind":"power","name":"Internal Mass Heat Gain - Indoor (W)","nullable":true,"sampling":"interval_mean","unit":"W"},
 {"aggregation":"mean","kind":"power","name":"Zone Air Heat Balance Residual (W)","nullable":true,"sampling":"interval_mean","unit":"W"},
+{"aggregation":"mean","kind":"power","name":"Residual Ideal HVAC Delivered (W)","nullable":true,"sampling":"interval_mean","unit":"W"},
 {"aggregation":"mean","kind":"power","name":"Infiltration Heat Gain - Attic (W)","nullable":true,"sampling":"interval_mean","unit":"W"},
 {"aggregation":"mean","kind":"power","name":"Interior LWR Exchange - Attic (W)","nullable":true,"sampling":"interval_mean","unit":"W"},
 {"aggregation":"mean","kind":"power","name":"Infiltration Heat Gain - Basement (W)","nullable":true,"sampling":"interval_mean","unit":"W"},

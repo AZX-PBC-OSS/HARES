@@ -328,6 +328,7 @@ envelope solver:
 | `port_shortwave_w`       | W    | Total equipment port short-wave (visible light), absorbed by the interior surfaces as transmitted diffuse solar |
 | `hvac_heating_w`         | W    | HVAC heating contribution                    |
 | `hvac_cooling_w`         | W    | HVAC cooling contribution                    |
+| `residual_ideal_hvac_w`  | W    | Signed sequential-allocation residual ideal capacity, excluded from physical HVAC delivery |
 | `internal_gain_w`        | W    | Appliances, lighting, occupancy: convective, radiant and short-wave |
 | `jacket_loss_w`          | W    | Equipment shell losses summed across all modeled zones |
 | `indoor_jacket_loss_w`   | W    | Equipment shell losses deposited into the indoor zone |

@@ -98,7 +98,7 @@ WALL_AZIMUTHS_DEG = [180, 0, 90, 270]  # south, north, east, west
 WINDOW_AREAS_M2 = [6.0, 6.0]
 WINDOW_AZIMUTHS_DEG = [180, 180]
 WINDOW_U_FACTOR = 3.0  # W/m2-K, per 600.toml
-# ASHRAE 140-2017 Addendum a (2020) Annex B6.1 Table B6-1 — WINDOW 7 program output
+# ASHRAE 140-2017 Addendum a (2020) Annex B6.1 Table B6-1: WINDOW 7 program output
 # for the updated BESTEST Case 600 window (double-pane clear glass, 3.048 mm panes,
 # 12 mm air gap, tauSol=0.834, rhoSol=0.075 per pane). The WINDOW 7 computation
 # reports SHGCc = 0.769 at normal incidence (0°). The LBNL Modelica Buildings
@@ -186,10 +186,11 @@ ASHRAE_140_BANDS = {
 # What this comparison is, stated on the record. The runner is an
 # OCHRE-side reference construction, not an acceptance oracle for the
 # Annex B8 bands: the limitations below are OCHRE's own model and weather
-# semantics, and none of them is a licensed tolerance -- the band
-# assertions stay strict and the diagnosis report holds the measured
-# attribution. Each entry states the mismatch and its measured annual
-# leverage (the one-factor arms in
+# semantics, and none of them is a licensed tolerance -- the cooling band
+# assertion stays strict, the heating band assertion is held as a strict
+# xfail in tests/python/test_ochre_bestest_600.py, and the diagnosis report
+# holds the measured attribution. Each entry states the mismatch and its
+# measured annual leverage (the one-factor arms in
 # docs/ochre-bestest-600-comparison-diagnosis.md).
 COMPARISON_LIMITATIONS = {
     "internal_gains_radiant_fraction": (
@@ -241,8 +242,10 @@ COMPARISON_LIMITATIONS = {
         "net +34.6 kWh (they worsen it). The residual is the comparator's "
         "own model semantics -- the unrepresentable radiant split first of "
         "all -- so this runner is not an acceptance oracle for the bands; "
-        "it is retained as a reference tool only, the strict band "
-        "assertions stay as written, and the bands are not adjusted. See "
+        "it is retained as a reference tool only, the bands are not "
+        "adjusted, and the heating band assertion is held as a strict "
+        "xfail citing the measured excess (the cooling band assertion "
+        "stays strict). See "
         "docs/ochre-bestest-600-comparison-diagnosis.md."
     ),
 }
@@ -324,7 +327,7 @@ def _compare_c_wall() -> None:
     with open(toml_path, "rb") as fh:
         fixture = tomllib.load(fh)
 
-    # Analytical C_wall derived by parsing _MATERIALS_CSV — the same data
+    # Analytical C_wall derived by parsing _MATERIALS_CSV: the same data
     # OCHRE consumes to build the simulation's wall assembly.  Parsing the
     # CSV directly ensures this diagnostic catches drift between the CSV
     # and the fixture even when one is edited without the other.
@@ -370,7 +373,7 @@ def _compare_c_wall() -> None:
     if abs(delta_pct) > 0.01:
         print(
             "[c_wall diag] WARNING: analytical and fixture C_wall differ"
-            " — OCHRE material CSV may have drifted from 600.toml"
+            " - OCHRE material CSV may have drifted from 600.toml"
         )
 
 

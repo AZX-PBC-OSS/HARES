@@ -174,7 +174,7 @@ pub enum PortContribution {
 }
 ```
 
-`PortSlots` pre-allocates accumulators at init from equipment port declarations. Per-zone thermal accumulators track category breakdowns (HVAC heating, HVAC cooling, internal gains, jacket loss, duct loss) in fixed-size arrays to avoid hot-path allocation.
+`PortSlots` pre-allocates accumulators at init from equipment port declarations. Per-zone thermal accumulators track category breakdowns (HVAC heating, HVAC cooling, internal gains, jacket loss, duct loss, HVAC dehumidification, residual ideal HVAC) in fixed-size `[f64; THERMAL_CATEGORY_COUNT]` arrays to avoid hot-path allocation.
 
 ### ControlSignal (Capability-Gated Dispatch)
 
@@ -741,7 +741,7 @@ impl PortSlots {
 }
 ```
 
-- Per-zone thermal category breakdowns use **fixed-size stack arrays** (`[f64; 5]`), not `Vec`
+- Per-zone thermal category breakdowns use **fixed-size stack arrays** (`[f64; THERMAL_CATEGORY_COUNT]`), not `Vec`
 - `zero()` resets scalars and arrays in-place without deallocation
 - Equipment locates its zone accumulator via `iter_mut().find()` (small N, typically 1-4 zones)
 

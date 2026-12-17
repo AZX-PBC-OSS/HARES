@@ -20,7 +20,26 @@ There is exactly one numeric encoding of operating modes: `OperatingMode::as_cod
 
 ## Sub-Metering Telemetry
 
-The served extensive telemetry channels are scaled by `space_fraction`, so the per-component power sub-meters (`compressor_kw`, `fan_kw`, `crankcase_kw`, `backup_er_kw`, `pan_heater_kw`, `pump_power_kw`), the thermal and moisture channels, and the capacity and duct-loss channels all carry the same fraction as `electric_kw`, and the components sum to the unit total. The served cooling channels (`coil_sensible_cooling_w`, `coil_latent_cooling_w`, `sensible_cooling_w`, `latent_cooling_w`, `latent_gains_w`, `fan_heat_w`, `duct_loss_w`, `economizer_free_cooling_w`, `economizer_oa_flow_m3_s`) and the served heating channels (`thermal_output_w`, `hp_capacity_w`, `er_capacity_w`, `heating_latent_w`, `defrost_q_w`, `defrost_extra_power_w`, `duct_loss_w`) feed the step's thermal-port and humidity-port contributions, EBM thermal input, and `CoreOutput` flows, with DSE and fan/economizer netting applied where those boundaries require it. The GSHP cooling borehole balance pairs served coil sensible and latent cooling with the served compressor draw (`last_compressor_w * space_fraction`, where the state value is post-voltage and pre-fraction). The GSHP heating balance records `-(hp_capacity_w - step.compressor_w * space_fraction)`, likewise from served capacity and compressor draw. The telemetry keys keep their reporting spellings; power values use watts (SI), while flows and other physical channels keep their declared SI units. `defrost_extra_power_w` is served like the other channels and is a diagnostic in W of the defrost draw at the unit (for reverse-cycle defrost it is already contained in `compressor_kw`; for resistive defrost it is a separate resistive element reported only by this key).
+The served extensive telemetry channels carry the unit's actual delivered values at up to 100 percent of its nameplate: the declared HPXML load fraction is not a runtime multiplier (see [Sequential HVAC Load Allocation](#sequential-hvac-load-allocation)), it is consumed by the sequential plan and by autosizing. The per-component power sub-meters (`compressor_kw`, `fan_kw`, `crankcase_kw`, `backup_er_kw`, `pan_heater_kw`, `pump_power_kw`), the thermal and moisture channels, and the capacity and duct-loss channels sum to the unit total. The served cooling channels (`coil_sensible_cooling_w`, `coil_latent_cooling_w`, `sensible_cooling_w`, `latent_cooling_w`, `latent_gains_w`, `fan_heat_w`, `duct_loss_w`, `economizer_free_cooling_w`, `economizer_oa_flow_m3_s`) and the served heating channels (`thermal_output_w`, `hp_capacity_w`, `er_capacity_w`, `heating_latent_w`, `defrost_q_w`, `defrost_extra_power_w`, `duct_loss_w`) feed the step's thermal-port and humidity-port contributions, EBM thermal input, and `CoreOutput` flows, with DSE and fan/economizer netting applied where those boundaries require it. The GSHP cooling borehole balance pairs served coil sensible and latent cooling with the compressor draw (`last_compressor_w`, post-voltage). The GSHP heating balance records `-(hp_capacity_w - step.compressor_w)`, likewise from served capacity and compressor draw. The telemetry keys keep their reporting spellings; power values use watts (SI), while flows and other physical channels keep their declared SI units. `defrost_extra_power_w` is served like the other channels and is a diagnostic in W of the defrost draw at the unit (for reverse-cycle defrost it is already contained in `compressor_kw`; for resistive defrost it is a separate resistive element reported only by this key).
+
+## Sequential HVAC Load Allocation
+
+**Source**: `crates/hares-core/src/dwelling/sequential_hvac.rs`, `crates/hares-core/src/dwelling/step_pipeline.rs`, `crates/hares-core/src/dwelling/autosize.rs`
+
+A `(zone, axis)` served by more than one space-conditioning system, or by a single system that declares only part of its axis load, is planned once at roster freeze. The plan groups the systems by `(zone, axis)`, validates the per-axis aggregate declared fraction `F = sum(f_i)` fail-closed above `1.01` (sums in `(1.0, 1.01]` are accepted unclamped rounding), and orders the members by their HPXML source rank. A single full-fraction system bypasses the plan and executes the legacy path bit for bit.
+
+The source rank matches OpenStudio-HPXML `get_hpxml_hvac_systems` (`hvac.rb:5482`):
+
+1. Standalone `CoolingSystem` entries in HPXML document order, with a central furnace sharing the lead cooling system's `HVACDistribution` attached to it.
+2. The remaining non-backup standalone `HeatingSystem` entries in document order.
+3. `HeatPump` entries in document order, stably sorted by `BackupSystem/@idref` (absent first, then lexicographically).
+4. A separate heat-pump backup heating system last. HARES holds it at a zero share so it cannot run alongside the primary; separate-backup graph resolution is out of scope.
+
+Each member's share of the remaining sensible load is `s_i = round5((f_i / R).min(1.0))`, with `R` the remaining declared fraction, and the virtual residual share is `s_0 = round5(1 - F)` for `0 < F < 1.0`. In Step 3 each member is armed with its share, stepped without a second `update_control`, and its actual signed delivery is read back from the zone's thermal slot, so a capacity-limited or locked-out member cascades its shortfall to the next.
+
+The virtual residual `s_0 * Q` is injected onto the dedicated `ThermalCategory::ResidualIdealHvac` only when the real systems actually deliver this step and at least one member sits on an energized, non-islanded bus. A blackout, an island, an unavailable period, or a forced-off override therefore suppresses the residual together with the real delivery, and the real systems still use `F * Q` so they cannot silently absorb the unmodeled `1 - F` share. The residual is sensible-only: HARES has no ideal moisture-demand solve, so each real unit's latent delivery follows its own coil physics and the virtual remainder carries no latent. The category is excluded from the HVAC delivered telemetry, the COP metrics, the ASHRAE 152 duct activity, and the operable-window interlock. Its dedicated `Residual Ideal HVAC Delivered (W)` column is observe-only, and the residual also contributes to `Net Sensible Heat Gain - Indoor (W)` as part of the zone heat input.
+
+Fraction-aware autosizing scales the raw zone design heating, cooling, and backup loads by the axis fraction (`fraction_heating_load_served` for heating and backup, `fraction_cooling_load_served` for cooling, each falling back to `fraction_load_served`, default `1.0`) before the ACCA Manual S oversizing factors and the `<AutosizingLimits>` clamps. A partial system is sized once to `f * Q_design` and delivers up to its whole autosized nameplate with no `f^2` starvation; a resolved fraction of `0.0` skips the design-day solve and keeps the positive-capacity floor while runtime stays in `Standby`.
 
 ## Efficiency Ratings and Multi-Speed Resolution
 
@@ -260,7 +279,7 @@ graph LR
     HP -->|"compressor + fan + ER + crankcase"| EL["Electrical Port"]
 ```
 
-- Heater: `ThermalCategory::HvacHeating`, applies `duct_dse` and `space_fraction`
+- Heater: `ThermalCategory::HvacHeating`, applies `duct_dse`
 - Cooler: negative sensible + latent via SHR split, `ThermalCategory::HvacCooling`
 - Electrical (heater): compressor + fan + ER backup + pan heater (MSHP), plus reactive power per [power-factor](./power-factor.md)
 - Electrical (cooler): compressor + fan + crankcase, plus reactive power per the same rule (the crankcase heater is the cooler's model, matching OCHRE's class layout)
@@ -387,12 +406,12 @@ Uses the Apparatus Dew Point (ADP) method:
 ### Steady-State SHR and Multi-Speed Blending
 
 SHR is an intensive coil property evaluated once per step at the bracket's
-pre-startup, pre-part-load, pre-economizer, pre-space-fraction steady
-full-on stage capacity, paired with that stage's matching airflow, its own
-coil `Ao`, and the post-fan-shaft-heat entering dry-bulb and humidity
-ratio. It is independent of the delivered part-load capacity, startup
-ramp, economizer free-cooling credit, and space fraction, all of which
-scale the delivered sensible and latent split afterwards:
+pre-startup, pre-part-load, pre-economizer steady full-on stage capacity,
+paired with that stage's matching airflow, its own coil `Ao`, and the
+post-fan-shaft-heat entering dry-bulb and humidity ratio. It is
+independent of the delivered part-load capacity, startup ramp, and
+economizer free-cooling credit, all of which scale the delivered sensible
+and latent split afterwards:
 
 - Delivered split: `sensible = delivered_capacity * SHR`,
   `latent = delivered_capacity - sensible`.
@@ -484,7 +503,7 @@ Minimum cycle time prevents rapid cycling via `last_mode_switch_at` timestamp.
 
 **Source**: `crates/hares-equipment/src/hvac/baseboard.rs`
 
-Simple resistive heating: `thermal_output = electrical_input / eir` (unity EIR is 100% efficient), no capacity curves, no duct losses (`duct_dse = 1.0` always). Direct zone heating with `space_fraction` for multi-zone splits.
+Simple resistive heating: `thermal_output = electrical_input / eir` (unity EIR is 100% efficient), no capacity curves, no duct losses (`duct_dse = 1.0` always). Direct zone heating; the declared load fraction is consumed by the sequential plan and autosizing, not by the step (see [Sequential HVAC Load Allocation](#sequential-hvac-load-allocation)).
 
 **Reactive power**: PF 1.0 (RESISTANCE class), Q=Some(0.0), pure resistive element per [power-factor.md](./power-factor.md).
 

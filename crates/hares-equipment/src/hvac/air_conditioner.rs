@@ -105,17 +105,15 @@ pub(super) struct CoolingCore {
     /// the cooler's compressor-ran read for its own step bookkeeping.
     pub(super) last_cooling_rtf: f64,
     /// Compressor power of the most recent step [W], after the bus-voltage
-    /// response and bus energized-fraction scaling but before the
-    /// `space_fraction` scaling applied to the served surfaces. Used by the
-    /// GSHP cooler for the borehole heat-rejection balance, which scales it
-    /// by the space fraction and pairs it with the served coil sensible and
-    /// latent values.
+    /// response and bus energized-fraction scaling. Used by the GSHP cooler
+    /// for the borehole heat-rejection balance, which pairs it with the
+    /// served coil sensible and latent values.
     pub(super) last_compressor_w: f64,
     /// The moment's nominal component draw of the most recent step (W, the
-    /// components' pre-scaling sum at the reference voltage, space fraction
-    /// included): the premise aggregate's weight for this unit, which
-    /// un-scales the stepped draw through the assembled response it
-    /// reports. `None` when the step drew nothing.
+    /// components' pre-scaling sum at the reference voltage): the premise
+    /// aggregate's weight for this unit, which un-scales the stepped draw
+    /// through the assembled response it reports. `None` when the step drew
+    /// nothing.
     pub(super) last_nominal_draw_w: Option<f64>,
     flow_fraction_correction: f64,
     coil_ao_by_stage: Vec<f64>,
@@ -336,9 +334,13 @@ struct AirConditionerState {
 // `last_nominal_draw_w`, the assembled base that un-scales the checkpointed
 // moment draw for the premise aggregate.
 // Version 6: `sensible_cooling_w`/`latent_cooling_w` persist the served
-// (space-fraction scaled) post-DSE values instead of the gross 1.0x values,
-// so a v5 blob is refused rather than silently reinterpreting its magnitudes.
-const AC_CHECKPOINT_VERSION: u32 = 6;
+// post-DSE values instead of the gross 1.0x values, so a v5 blob is refused
+// rather than silently reinterpreting its magnitudes.
+// Version 7: the declared load fraction no longer scales the served surfaces
+// (the sequential allocator sets the served share), so a v6 blob's magnitudes
+// are not the values this build writes and are refused rather than silently
+// reinterpreted.
+const AC_CHECKPOINT_VERSION: u32 = 7;
 
 /// The economizer's resolved declaration: the config's damper and changeover
 /// with the damper's minimum flow clamped to its limit (the clamp counted at
@@ -456,9 +458,9 @@ impl AirConditioner {
         );
     }
 
-    /// The served (space-fraction scaled) coil sensible/latent cooling the
-    /// most recent inner step published, read through the shared slot caches
-    /// (the GSHP cooler's borehole heat-rejection balance).
+    /// The served coil sensible/latent cooling the most recent inner step
+    /// published, read through the shared slot caches (the GSHP cooler's
+    /// borehole heat-rejection balance).
     pub(super) fn coil_cooling_w(&mut self) -> (f64, f64) {
         let sensible = self
             .core
@@ -526,6 +528,22 @@ impl RoomAC {
 }
 
 impl Equipment for AirConditioner {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        self.core.hvac.hvac_load_fraction()
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.core.hvac.hvac_sequence_rank()
+    }
+
+    fn hvac_is_backup(&self) -> bool {
+        self.core.hvac.hvac_is_backup()
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.core.hvac.set_sequential_allocation_mode(enabled);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -661,6 +679,22 @@ impl Equipment for AirConditioner {
 }
 
 impl Equipment for RoomAC {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        self.core.hvac.hvac_load_fraction()
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.core.hvac.hvac_sequence_rank()
+    }
+
+    fn hvac_is_backup(&self) -> bool {
+        self.core.hvac.hvac_is_backup()
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.core.hvac.set_sequential_allocation_mode(enabled);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -1636,6 +1670,18 @@ impl CoolingCore {
             return OperatingMode::Off;
         }
 
+        // A unit declared to serve none of its axis load stays in `Standby`:
+        // it delivers no cooling and draws no power. The declared fraction no
+        // longer scales the served surface, so this gate is the only place
+        // the zero-fraction contract is enforced.
+        if self.hvac.config.space_fraction <= 0.0 {
+            resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.operating_mode = OperatingMode::Standby;
+            self.hvac.update_prev_zone_temp(None);
+            return OperatingMode::Standby;
+        }
+
         // Short-circuit: GridEmergency or explicit Off override.
         if self.dr_load_fraction <= 0.0 || self.ctrl_mode_override == Some(OperatingMode::Off) {
             resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
@@ -1975,7 +2021,13 @@ impl CoolingCore {
         // AND the cooling coil is not running.
         // A de-energized bus (grid outage without backup) also removes the
         // crankcase heater's supply — it is a standby load, not a source.
-        let crankcase_w = if env.grid.bus_energized(bus_id) {
+        // A unit declared to serve none of its axis load stays in `Standby`:
+        // its crankcase heater draws nothing. The declared load fraction no
+        // longer scales the served surface; the sequential allocator sets the
+        // control request and the control pass holds a zero fraction in
+        // `Standby`.
+        let space_fraction_active = self.hvac.config.space_fraction > 0.0;
+        let crankcase_w = if env.grid.bus_energized(bus_id) && space_fraction_active {
             self.crankcase_heater_power_internal(env.weather.outdoor_temp_c, self.last_cooling_rtf)
         } else {
             0.0
@@ -1985,7 +2037,6 @@ impl CoolingCore {
             self.crankcase_heater_w = crankcase_w;
         }
 
-        let sf = self.hvac.config.space_fraction;
         // The moment's nominal component draw: the components' pre-scaling
         // sum, the composition the scaled sum below evaluates through their
         // own rows (the compressor and fan motors through their recorded
@@ -1997,7 +2048,7 @@ impl CoolingCore {
         // (the compressor and fan were scaled by `thermal_ratio` above), so
         // under a limit the base is the capped reference draw, not the
         // nameplate rating: the step's own reference-voltage draw.
-        let nominal_component_w = (compressor_w + fan_w + self.crankcase_heater_w) * sf;
+        let nominal_component_w = compressor_w + fan_w + self.crankcase_heater_w;
         let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
         // Apply the bus-voltage multipliers once: the thermal and humidity
         // port writes, the electrical port, the sub-meters and CoreOutput
@@ -2007,14 +2058,13 @@ impl CoolingCore {
         let crankcase_w = self.crankcase_heater_w * resistive_multiplier;
 
         // Served extensive quantities, computed once at the service
-        // boundary: both the space fraction and the bus energized fraction
-        // scale every extensive surface the unit writes (thermal and
-        // humidity ports, electrical port, telemetry, CoreOutput, EBM
-        // input, GSHP borehole balance). Intensive quantities (COP, SHR,
-        // PLR, setpoints) stay unscaled.
-        let served_sensible_w = availability.served(sensible_cooling_w * sf);
-        let served_latent_w = availability.served(latent_cooling_w * sf);
-        let served_econ_credit_w = availability.served(economizer_credit_applied_w * sf);
+        // boundary: the bus energized fraction scales every extensive
+        // surface the unit writes (thermal and humidity ports, electrical
+        // port, telemetry, CoreOutput, EBM input, GSHP borehole balance).
+        // Intensive quantities (COP, SHR, PLR, setpoints) stay unscaled.
+        let served_sensible_w = availability.served(sensible_cooling_w);
+        let served_latent_w = availability.served(latent_cooling_w);
+        let served_econ_credit_w = availability.served(economizer_credit_applied_w);
         self.economizer_free_cooling_w = served_econ_credit_w;
         // The controls' load fraction and an active power limit both scale
         // the coil's delivered capacity and the fan's average power; the
@@ -2025,16 +2075,15 @@ impl CoolingCore {
         // its damper-free step.
         if self.economizer.is_some() {
             self.economizer_oa_flow_m3_s =
-                availability.served(oa_flow_at_fan_duty_m3_s * effective_load * thermal_ratio * sf);
+                availability.served(oa_flow_at_fan_duty_m3_s * effective_load * thermal_ratio);
         }
-        // Store post-voltage, post-availability, pre-space-fraction
-        // compressor power for `GshpCooler::step`, which multiplies by `sf`
-        // once when pairing it with the served coil cooling.
+        // Store post-voltage, post-availability compressor power for
+        // `GshpCooler::step` to pair with the served coil cooling.
         self.last_compressor_w = availability.served(compressor_w);
-        let served_fan_w = availability.served(fan_w * sf);
-        let served_compressor_w = availability.served(compressor_w * sf);
-        let served_crankcase_w = availability.served(crankcase_w * sf);
-        let full_electric_w = (compressor_w + fan_w + crankcase_w) * sf;
+        let served_fan_w = availability.served(fan_w);
+        let served_compressor_w = availability.served(compressor_w);
+        let served_crankcase_w = availability.served(crankcase_w);
+        let full_electric_w = compressor_w + fan_w + crankcase_w;
         let switchover_unserved_w = availability.unserved(full_electric_w);
         let electric_w = availability.served(full_electric_w);
         // Q from the already-computed (voltage-scaled, served) real power, per
@@ -2100,8 +2149,8 @@ impl CoolingCore {
         // Telemetry reports delivered (post-DSE) values for the conditioned zone.
         let dse = self.hvac.effective_duct_dse();
         // ASHRAE 152: duct_loss = served_capacity * (1 - dse).
-        // served_sensible_w + served_latent_w are the served (space-fraction
-        // scaled) pre-DSE values from the service boundary.
+        // served_sensible_w + served_latent_w are the served pre-DSE values
+        // from the service boundary.
         let duct_loss_w = (served_sensible_w + served_latent_w) * (1.0 - dse);
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.electric_kw,
@@ -2133,9 +2182,9 @@ impl CoolingCore {
             tk::COIL_LATENT_COOLING_W,
             served_latent_w,
         );
-        // OCHRE HVAC.py:595: Latent Gains = latent_gain * space_fraction (pre-DSE).
-        // served_latent_w is already the served (space-fraction scaled) pre-DSE
-        // latent, so it is written without a second scaling.
+        // OCHRE HVAC.py:595 reports Latent Gains as the served pre-DSE latent.
+        // served_latent_w is that value, so it is written without a second
+        // scaling.
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.latent_gains_w,
             tk::LATENT_GAINS_W,
@@ -2280,8 +2329,8 @@ impl CoolingCore {
             tk::RUNTIME_FRACTION,
             self.last_cooling_rtf.clamp(0.0, 1.0),
         );
-        // Sub-metering telemetry is scaled by space_fraction, matching ELECTRIC_KW
-        // and MAIN_POWER_KW, so per-component telemetry sums to the unit total.
+        // Sub-metering telemetry matches ELECTRIC_KW and MAIN_POWER_KW, so
+        // per-component telemetry sums to the unit total.
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.compressor_kw,
             tk::COMPRESSOR_KW,
@@ -2593,8 +2642,11 @@ impl CoolingCore {
         // The variable-speed ideal path (solver request present) is the one
         // path that reselects its bracket and delivers the request itself; the
         // reselection and the delivery below must key off the same condition.
+        // Only a cooling-sign request (negative) selects a variable-speed
+        // bracket: a wrong-sign positive request must not enter
+        // `curve_corrected_selection` and draw fan power for zero delivery.
         let is_ideal_variable_speed =
-            is_variable_speed && self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON;
+            is_variable_speed && self.use_ideal && self.ideal_capacity_w < -f64::EPSILON;
         let (mut speed_index, speed_frac) =
             if is_variable_speed || self.use_ideal || self.preview_thermostat_mode.is_none() {
                 (
@@ -2741,14 +2793,22 @@ impl CoolingCore {
                 .map(|top| corrected[top])
                 .unwrap_or(0.0);
         }
-        let (plr, duty_cycle) = if is_variable_speed {
+        // An arrived ideal request is authoritative: a zero or wrong-sign
+        // request holds the coil off rather than falling through to the
+        // committed thermostat duty.
+        let ideal_request_holds_off = self.use_ideal
+            && self.ideal_capacity_signal_arrived
+            && self.ideal_capacity_w >= -f64::EPSILON;
+        let (plr, duty_cycle) = if ideal_request_holds_off {
+            (0.0, 0.0)
+        } else if is_variable_speed {
             let duty_cycle = if is_ideal_variable_speed {
                 variable_selection.part_load_ratio
             } else {
                 self.hvac.runtime.duty_cycle
             };
             (variable_plr, duty_cycle)
-        } else if self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON {
+        } else if self.use_ideal && self.ideal_capacity_w < -f64::EPSILON {
             // Solver-provided ideal capacity (negative for cooling): derive PLR
             // from biquadratic-corrected capacity at current conditions.
             // Use 1% of nominal as floor to prevent near-zero denominators
@@ -2955,9 +3015,9 @@ impl CoolingCore {
 
         self.hvac.config.shr = shr;
 
-        // Return gross (pre-DSE, pre-space-fraction) sensible/latent. The service
-        // boundary applies space_fraction before zone_heat_fractions distributes the
-        // served output to conditioned and duct zones.
+        // Return gross (pre-DSE) sensible/latent. The service boundary applies
+        // the bus availability before zone_heat_fractions distributes the served
+        // output to conditioned and duct zones.
         let (sensible_cooling_w, latent_cooling_w) =
             self.hvac.sensible_latent_from_shr(total_capacity_w);
 
@@ -3118,6 +3178,9 @@ impl CoolingCore {
             "AirConditioner",
             self.descriptor.id,
         )?;
+        // Sequential-allocation mode is re-applied by the dwelling at roster
+        // freeze; a restored unit must not carry the replaced run's mode.
+        self.hvac.force_ideal_capacity = false;
         // Transient control state is not checkpointed: a restored unit must
         // resolve its own current-step schedules and solver dispatch without
         // retaining a preview, capacity request, load fraction, or parked error
@@ -3323,10 +3386,15 @@ impl CoolingCore {
     }
 
     /// Refresh the step-local forced-off state the ideal delivery predicate
-    /// reads: a de-energized bus, an unavailable cooling period, a load shed,
-    /// a forced `Off`, an OAT lockout, or a demand-response suppression.
+    /// reads: a zero declared fraction, a de-energized bus, an unavailable
+    /// cooling period, a load shed, a forced `Off`, an OAT lockout, or a
+    /// demand-response suppression.
     fn refresh_control_forced_off(&mut self, env: &EnvironmentState, zone_temp_c: Option<f64>) {
-        self.hvac.control_forced_off = !env.grid.bus_energized(self.electrical_bus_id())
+        // A configured zero service is part of the forced-off state: the
+        // declared fraction no longer scales the served surface, so this gate
+        // is where the zero-fraction contract lives.
+        self.hvac.control_forced_off = self.hvac.config.space_fraction <= 0.0
+            || !env.grid.bus_energized(self.electrical_bus_id())
             || env.unavailable_periods.zeroes_space_cooling()
             || self.dr_load_fraction <= 0.0
             || self.ctrl_mode_override == Some(OperatingMode::Off)
@@ -3416,14 +3484,47 @@ impl CoolingCore {
     }
 
     fn refresh_ideal_capacity_staging(&mut self, _env: &EnvironmentState) {
+        // A unit declared to serve none of its axis load stays in `Standby`:
+        // the sequential leg's request (zero or non-zero) must never re-arm
+        // it. `update_control` already committed `Standby`; preserve it.
+        if self.hvac.config.space_fraction <= 0.0 {
+            self.hvac.control_forced_off = true;
+            self.rest_staging();
+            if self.operating_mode != OperatingMode::Off {
+                self.operating_mode = OperatingMode::Standby;
+            }
+            return;
+        }
         if matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
             || self.dr_load_fraction <= 0.0
         {
             self.hvac.control_forced_off = true;
-            self.hvac.runtime.last_speed_index = 0;
-            self.hvac.runtime.duty_cycle = 0.0;
+            self.rest_staging();
+            self.operating_mode = OperatingMode::Off;
+            return;
+        }
+        // An arrived ideal request is authoritative: a zero or wrong-sign
+        // request holds the coil off rather than falling through to the
+        // committed thermostat duty.
+        if self.use_ideal
+            && self.ideal_capacity_signal_arrived
+            && self.ideal_capacity_w >= -f64::EPSILON
+        {
+            self.rest_staging();
             self.operating_mode = OperatingMode::Off;
         }
+    }
+
+    /// Hold the coil off at the current step's staging: zero the selected
+    /// speed and duty cycle, and rest the economizer damper at its IAQ
+    /// minimum so an off step reports the resting position.
+    fn rest_staging(&mut self) {
+        self.hvac.runtime.last_speed_index = 0;
+        self.hvac.runtime.duty_cycle = 0.0;
+        self.damper_position_fraction = self
+            .economizer
+            .as_ref()
+            .map_or(0.0, |econ| econ.minimum_position_fraction);
     }
 
     fn apply_dr_level(&mut self, level: DRLevel) {
@@ -3538,7 +3639,7 @@ mod tests {
     use super::{AirConditioner, CoolingCore, HvacEquipmentType, RoomAC, SpeedControlMode};
     use crate::hvac::ThermostatMode;
     use crate::hvac::cooling_conservation::{
-        assert_cooling_conserves_first_law, sample_cooling_step,
+        assert_cooling_delivers_full_nameplate, sample_cooling_step,
     };
 
     use crate::{
@@ -4115,17 +4216,16 @@ mod tests {
 
     /// A cooling unit serving none of the load (`fraction_load_served = 0`,
     /// a heating-only heat pump's dormant cooling side) delivers nothing on
-    /// a cooling call: the space fraction scales every extensive surface to
-    /// zero, so no cooling is delivered without a draw. The step resolves to
-    /// Standby (an active mode backed by no flow would violate the mode-flow
-    /// guard) and the core output must satisfy the contract.
+    /// a cooling call: the declared fraction holds the step in Standby, so no
+    /// cooling is delivered without a draw. The core output must satisfy the
+    /// contract.
     #[test]
     fn zero_fraction_cooling_step_delivers_nothing_and_resolves_to_standby() {
         let cfg = ac_config_with(|typed| typed.fraction_load_served = Some(0.0));
         let mut eq = AirConditioner::new(cfg.clone());
         let hot = env(26.0, 0.01, 19.0, 30.0);
         eq.init(&cfg, &hot).unwrap();
-        assert_eq!(eq.update_control(&hot), OperatingMode::Cooling);
+        assert_eq!(eq.update_control(&hot), OperatingMode::Standby);
         let mut ports = PortSlots::from_declarations(eq.ports());
         eq.step(&hot, Duration::from_secs(60), &mut ports).unwrap();
 
@@ -4152,11 +4252,13 @@ mod tests {
             .expect("zero-fraction cooling step must satisfy the core-output contract");
     }
 
-    /// With a 0.5 load fraction every extensive surface the room AC writes
-    /// is halved relative to 1.0, so the served cooling matches the served
-    /// meter (First-Law conservation), and the intensive COP is unchanged.
+    /// The declared load fraction no longer scales the served surface: a
+    /// room AC at 0.5 delivers the same extensive output as at 1.0 (up to
+    /// 100 percent of the nameplate), so the served cooling matches the
+    /// served meter (First-Law conservation), and the intensive COP is
+    /// unchanged.
     #[test]
-    fn room_ac_halves_every_extensive_surface_at_half_fraction() {
+    fn room_ac_delivers_full_nameplate_at_partial_fraction() {
         let hot = env(28.0, 0.01, 19.0, 35.0);
 
         let run = |fraction: f64| {
@@ -4194,11 +4296,10 @@ mod tests {
             ("latent zone delivery", latent_full, latent_half),
             ("humidity port", humidity_full, humidity_half),
         ] {
-            let ratio = half / full;
             assert!(
-                (ratio - 0.5).abs() < 1e-6,
-                "load fraction 0.5 must halve the room AC {name}: \
-                 full={full}, half={half}, ratio={ratio:.6}"
+                (half - full).abs() < 1e-6,
+                "load fraction 0.5 must not scale the room AC {name}: \
+                 full={full}, half={half}"
             );
         }
         let cop_full = cop_full.expect("COP registered while cooling");
@@ -4241,32 +4342,50 @@ mod tests {
         cfg
     }
 
-    /// Every extensive surface a cooling step writes scales linearly with
-    /// `space_fraction`, and the intensive COP stays invariant. The sweep
-    /// covers the central AC and the room AC, including a ducted unit whose
-    /// duct-zone DuctLoss and basement share are served surfaces too; the
-    /// heat-pump coolers carry their own sweep in `heat_pump::cooler`.
+    /// A positive declared fraction delivers the full nameplate on every
+    /// extensive surface a cooling step writes, and the intensive COP stays
+    /// invariant. The sweep covers the central AC and the room AC, including a
+    /// ducted unit whose duct-zone DuctLoss and basement share are served
+    /// surfaces too; the heat-pump coolers carry their own sweep in
+    /// `heat_pump::cooler`.
     #[test]
-    fn cooling_served_extensives_scale_with_space_fraction() {
-        type Fixture = (&'static str, &'static str, fn(f64) -> EquipmentConfig);
+    fn cooling_served_extensives_ignore_space_fraction() {
+        type Fixture = (
+            &'static str,
+            &'static str,
+            fn(f64) -> EquipmentConfig,
+            &'static [&'static str],
+        );
         let registry = EquipmentRegistry::new();
         let environment = env(28.0, 0.010, 19.0, 35.0);
         let fixtures: [Fixture; 3] = [
-            ("central AC", "Air Conditioner", central_ac_at),
-            ("room AC", "Room AC", room_ac_at),
-            ("ducted central AC", "Air Conditioner", ducted_ac_at),
+            ("central AC", "Air Conditioner", central_ac_at, &[]),
+            ("room AC", "Room AC", room_ac_at, &[]),
+            (
+                "ducted central AC",
+                "Air Conditioner",
+                ducted_ac_at,
+                &["DUCT_LOSS_W"],
+            ),
         ];
-        for (label, class, config_for) in fixtures {
+        for (label, class, config_for, must_be_nonzero) in fixtures {
             let reference_cfg = config_for(1.0);
             let mut reference_eq = registry.create(class, reference_cfg.clone()).unwrap();
             reference_eq.init(&reference_cfg, &environment).unwrap();
             let reference = sample_cooling_step(reference_eq.as_mut(), &environment);
+            for ch in must_be_nonzero {
+                assert!(
+                    crate::hvac::cooling_conservation::channel(&reference, ch).abs() > 1e-6,
+                    "{label}: the full-fraction reference must exercise {ch} \
+                     so its invariance is not vacuous"
+                );
+            }
             for sf in [0.0, 0.2, 0.4, 0.6] {
                 let cfg = config_for(sf);
                 let mut eq = registry.create(class, cfg.clone()).unwrap();
                 eq.init(&cfg, &environment).unwrap();
                 let sample = sample_cooling_step(eq.as_mut(), &environment);
-                assert_cooling_conserves_first_law(&reference, &sample, sf, label);
+                assert_cooling_delivers_full_nameplate(&reference, &sample, sf, label);
             }
         }
     }
@@ -4913,11 +5032,11 @@ mod tests {
     }
 
     /// The checkpoint gate refuses the previous schema by name and by both
-    /// versions. A version-5 blob persisted gross (unscaled) post-DSE values,
+    /// versions. The previous blob persisted fraction-scaled post-DSE values,
     /// so its magnitudes are not the served values this build writes; the gate,
-    /// not a decode attempt, is the answer. There is no v5 migration.
+    /// not a decode attempt, is the answer. There is no migration.
     #[test]
-    fn checkpoint_gate_refuses_the_version_5_blob_naming_both_versions() {
+    fn checkpoint_gate_refuses_the_previous_version_blob_naming_both_versions() {
         let cfg = ac_config();
         let environment = env(20.0, 0.008, 15.0, 20.0);
         let mut eq = AirConditioner::new(cfg.clone());
@@ -4929,17 +5048,21 @@ mod tests {
             "the saved blob carries the current schema token"
         );
 
-        // The blob below is otherwise the valid v6 payload; only the token
-        // claims the previous schema, so a refusal must come from the gate.
-        blob[..4].copy_from_slice(&5u32.to_le_bytes());
+        // The blob below is otherwise the valid current payload; only the
+        // token claims the previous schema, so a refusal must come from the
+        // gate.
+        let previous = super::AC_CHECKPOINT_VERSION - 1;
+        blob[..4].copy_from_slice(&previous.to_le_bytes());
         let mut restored = AirConditioner::new(cfg.clone());
         restored.init(&cfg, &environment).unwrap();
         let err = restored
             .load_state(&blob)
-            .expect_err("a version-5 blob must be refused by the version-6 gate");
+            .expect_err("a previous-version blob must be refused by the gate");
         let msg = err.to_string();
         assert!(
-            msg.contains("AirConditioner") && msg.contains("blob=5") && msg.contains("expected=6"),
+            msg.contains("AirConditioner")
+                && msg.contains(&format!("blob={previous}"))
+                && msg.contains(&format!("expected={}", super::AC_CHECKPOINT_VERSION)),
             "the refusal must name the equipment and both versions; got: {msg}"
         );
         assert!(
@@ -5367,10 +5490,12 @@ mod tests {
     }
 
     #[test]
-    fn partial_bus_availability_composes_with_space_fraction_without_double_scaling() {
+    fn partial_bus_availability_composes_without_space_fraction_scaling() {
         let sf = 0.4;
         let avail = 0.5;
-        let combined_factor = sf * avail;
+        // The declared fraction no longer scales the served surface, so the
+        // partial-availability factor is the availability alone.
+        let combined_factor = avail;
         let run = |fraction: f64, energized_fraction: f64| {
             let cfg = ac_config_with(|typed| {
                 typed.startup_cd = None;
@@ -5418,7 +5543,7 @@ mod tests {
             assert!(base_v > 0.0, "fixture: {key} must be active");
             assert!(
                 (both_v - base_v * combined_factor).abs() < 1e-9 * base_v,
-                "{key} must scale by sf * availability ({combined_factor}): base {base_v}, both {both_v}"
+                "{key} must scale by availability ({combined_factor}): base {base_v}, both {both_v}"
             );
         }
 
@@ -5427,28 +5552,28 @@ mod tests {
                 - base_ports.thermal[0].sensible_gain_w * combined_factor)
                 .abs()
                 < 1e-9 * base_ports.thermal[0].sensible_gain_w.abs(),
-            "sensible thermal port must scale by sf * availability"
+            "sensible thermal port must scale by availability"
         );
         assert!(
             (both_ports.thermal[0].latent_gain_w
                 - base_ports.thermal[0].latent_gain_w * combined_factor)
                 .abs()
                 < 1e-9 * base_ports.thermal[0].latent_gain_w.abs(),
-            "latent thermal port must scale by sf * availability"
+            "latent thermal port must scale by availability"
         );
         assert!(
             (both_ports.humidity[0].moisture_mass_flow_kg_s
                 - base_ports.humidity[0].moisture_mass_flow_kg_s * combined_factor)
                 .abs()
                 < 1e-12,
-            "humidity port must scale by sf * availability"
+            "humidity port must scale by availability"
         );
         assert!(
             (both_ports.electrical.load_power_w + both_ports.electrical.switchover_unserved_w
                 - sf_ports.electrical.load_power_w)
                 .abs()
                 < 1e-9 * sf_ports.electrical.load_power_w,
-            "served + switchover_unserved must close against the space-fraction full-step draw"
+            "served + switchover_unserved must close against the full-step draw"
         );
         let base_cop = base_eq.core_output().performance.cop.unwrap();
         let both_cop = both_eq.core_output().performance.cop.unwrap();
@@ -7468,7 +7593,7 @@ mod tests {
     fn checkpoint_round_trip_clears_the_transient_preparation_state() {
         assert_eq!(
             <AirConditioner as Equipment>::checkpoint_version(),
-            6,
+            super::AC_CHECKPOINT_VERSION,
             "the transient preview needs no checkpoint version bump"
         );
         let cfg = ac_config();
@@ -8468,19 +8593,19 @@ mod tests {
 
         let main_w = eq.telemetry().get(tk::MAIN_POWER_KW).unwrap();
         let compressor_w = eq.telemetry().get(tk::COMPRESSOR_KW).unwrap();
-        // Both telemetry values are space_fraction-scaled, so they are equal.
+        // Both telemetry values carry the served draw, so they are equal.
         assert!(
             (main_w - compressor_w).abs() < 1e-9,
-            "AC main_power must equal compressor_w telemetry (both space_fraction-scaled), \
+            "AC main_power must equal compressor_w telemetry (both served draws), \
              got main={main_w} compressor={compressor_w}"
         );
     }
 
     /// Sub-metering telemetry (COMPRESSOR_KW, FAN_KW, CRANKCASE_KW) must be
-    /// scaled by space_fraction consistently with ELECTRIC_KW so components
-    /// always sum to the unit total.
+    /// consistent with ELECTRIC_KW so components always sum to the unit
+    /// total, and the declared fraction must not scale the sub-meters.
     #[test]
-    fn ac_submeter_components_scaled_by_space_fraction_sum_to_total() {
+    fn ac_submeter_components_sum_to_total() {
         let sum_matches_total = |eq: &AirConditioner, label: &str| {
             let electric_w = eq.telemetry().get(tk::ELECTRIC_KW).unwrap();
             let compressor_w = eq.telemetry().get(tk::COMPRESSOR_KW).unwrap();
@@ -8512,11 +8637,11 @@ mod tests {
         let electric_w = sum_matches_total(&eq, "cooling");
         assert!(electric_w > 0.0, "cooling call must draw power");
         let compressor_w = eq.telemetry().get(tk::COMPRESSOR_KW).unwrap();
-        // Gross compressor power stays unscaled for companion physics
-        // (GSHP borehole balance); the telemetry sub-meter is scaled.
+        // The declared fraction no longer scales the telemetry sub-meter: it
+        // reports the served compressor draw directly.
         assert!(
-            (compressor_w - eq.core.last_compressor_w * 0.6).abs() < 1e-12,
-            "COMPRESSOR_KW telemetry must be gross * space_fraction"
+            (compressor_w - eq.core.last_compressor_w).abs() < 1e-12,
+            "COMPRESSOR_KW telemetry must report the served compressor draw"
         );
 
         // Phase 2: compressor off at cold OAT — crankcase heater carries the
@@ -8539,11 +8664,10 @@ mod tests {
         );
     }
 
-    /// latent_gains_w must equal the served pre-DSE coil latent, with no
-    /// second space_fraction scaling (OCHRE HVAC.py:595: Latent Gains =
-    /// latent_gain * space_fraction). It must NOT be the post-DSE
-    /// latent_cooling_w (80% of the served value at dse=0.8) and must NOT
-    /// multiply the served coil latent by the fraction a second time.
+    /// latent_gains_w must equal the served pre-DSE coil latent (OCHRE
+    /// HVAC.py:595 Latent Gains). It must NOT be the post-DSE latent_cooling_w
+    /// (80% of the served value at dse=0.8) and must NOT scale the served coil
+    /// latent by the declared fraction.
     #[test]
     fn ac_latent_gains_is_the_served_coil_latent_without_a_second_scaling() {
         let cfg = ac_config_with(|c| {
@@ -9735,10 +9859,11 @@ mod tests {
     }
 
     /// The economizer's published free-cooling credit and outdoor-air flow
-    /// scale with `space_fraction` like every other served extensive
-    /// surface.
+    /// do not scale with `space_fraction`: a positive fraction delivers the
+    /// same served surface as the full-fraction reference, and a zero
+    /// fraction resolves to Standby with no credit and no flow.
     #[test]
-    fn economizer_credit_and_oa_flow_scale_with_space_fraction() {
+    fn economizer_credit_and_oa_flow_ignore_space_fraction() {
         let cool = env_with_oa(26.0, 9.0, 0.005);
         let run = |sf: f64| {
             let cfg = ac_config_with(|typed| {
@@ -9748,7 +9873,7 @@ mod tests {
             });
             let mut eq = AirConditioner::new(cfg.clone());
             eq.init(&cfg, &cool).unwrap();
-            assert_eq!(eq.update_control(&cool), OperatingMode::Cooling);
+            eq.update_control(&cool);
             let mut ports = cooling_ports();
             eq.step(&cool, Duration::from_secs(60), &mut ports).unwrap();
             (
@@ -9770,13 +9895,13 @@ mod tests {
         for sf in [0.2, 0.4, 0.6] {
             let (credit, flow) = run(sf);
             assert!(
-                (credit - credit_full * sf).abs() <= 1e-6,
-                "sf={sf}: the free-cooling credit must scale with space_fraction \
+                (credit - credit_full).abs() <= 1e-6,
+                "sf={sf}: the free-cooling credit must not scale with space_fraction \
                  (full={credit_full}, got={credit})"
             );
             assert!(
-                (flow - flow_full * sf).abs() <= 1e-9,
-                "sf={sf}: the outdoor-air flow must scale with space_fraction \
+                (flow - flow_full).abs() <= 1e-9,
+                "sf={sf}: the outdoor-air flow must not scale with space_fraction \
                  (full={flow_full}, got={flow})"
             );
         }

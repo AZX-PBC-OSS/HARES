@@ -600,6 +600,19 @@ pub struct HvacEquipment {
     /// gates. Read by `ideal_capacity_has_delivery` to refuse delivery from
     /// a unit a late solver signal cannot re-arm; never checkpointed.
     pub control_forced_off: bool,
+    /// HPXML per-axis source-sequence rank, read from the config at init and
+    /// `None` for programmatic equipment. The sequential-allocation planner
+    /// orders group members by it; never checkpointed (rebuilt from config).
+    pub hvac_sequence_rank: Option<u32>,
+    /// Whether this unit is a heat pump's separate HPXML backup, read from the
+    /// config at init. The sequential-allocation planner excludes it from its
+    /// zone's non-backup aggregate; never checkpointed (rebuilt from config).
+    pub hvac_is_backup: bool,
+    /// Transient sequential-allocation mode: when true the unit takes the
+    /// ideal-capacity control path at every timestep length, so a
+    /// multi-system group has one contract across `60 s..3600 s`. Set at
+    /// roster freeze and cleared on `load_state`; never checkpointed.
+    pub force_ideal_capacity: bool,
 }
 
 impl HvacConfig {
@@ -621,6 +634,28 @@ impl HvacEquipment {
     pub fn reset_stochastic_state(&mut self) {
         self.thermostat_fsm.reset_schedule_sources();
         self.control_forced_off = false;
+    }
+
+    /// The static declared fraction of its axis load this unit serves, read
+    /// from config: the sequential-allocation planner's per-member share.
+    pub fn hvac_load_fraction(&self) -> Option<f64> {
+        Some(self.config.space_fraction)
+    }
+
+    /// The HPXML per-axis source-sequence rank, or `None` for programmatic
+    /// equipment.
+    pub fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.hvac_sequence_rank
+    }
+
+    /// Whether this unit is a heat pump's separate HPXML backup.
+    pub fn hvac_is_backup(&self) -> bool {
+        self.hvac_is_backup
+    }
+
+    /// Enables or disables sequential-allocation mode (transient).
+    pub fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.force_ideal_capacity = enabled;
     }
 
     /// The cooling capacity fractions (`cap[i] / cap[last]`), read by the
@@ -738,6 +773,9 @@ impl HvacEquipment {
             control_error: None,
             warnings: Vec::new(),
             control_forced_off: false,
+            hvac_sequence_rank: None,
+            hvac_is_backup: false,
+            force_ideal_capacity: false,
         }
     }
 
@@ -836,6 +874,9 @@ impl HvacEquipment {
 
     pub fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.thermostat_fsm.clear_control_preparation();
+        self.hvac_sequence_rank = config.hvac_sequence_rank;
+        self.hvac_is_backup = config.hvac_is_backup;
+        self.force_ideal_capacity = false;
         self.config.name.clone_from(&config.name);
         self.config.zone_id = Some(resolve_served_zone(config, self.config.zone_id)?);
         self.update_zone_heat_fractions()?;
@@ -1252,7 +1293,7 @@ impl HvacEquipment {
         // space_fraction: OCHRE HVAC.py:104. Heating/cooling each reads their
         // specific fraction key, falling back to the generic key. The value is
         // validated fail-closed: a non-finite fraction would otherwise poison
-        // every energy figure it scales. Absent keeps the 1.0 default.
+        // the planner's shares and the Standby gate. Absent keeps the 1.0 default.
         // Raw custom-equipment configs carry these fields too. Use the standard
         // raw accessor here rather than widening the built-in typed extractor.
         let read_fraction = |field: &str| {
@@ -1290,8 +1331,12 @@ impl HvacEquipment {
 
         // Evaluate initial thermostat mode from zone temperature so the
         // FSM doesn't start stuck in Deadband when the zone is already
-        // outside the comfort band (cold-start fix).
-        if let Ok(zone_temp) = lookup_zone_temp(env, self.config.served_zone()?) {
+        // outside the comfort band (cold-start fix). A unit declared to serve
+        // none of its axis load seeds no active call: it holds `Standby`
+        // until the fraction changes.
+        if let Ok(zone_temp) = lookup_zone_temp(env, self.config.served_zone()?)
+            && self.config.space_fraction > 0.0
+        {
             let sp = self.thermostat_fsm.effective_setpoints();
             let hysteresis = self.thermostat_fsm.thermostat.hysteresis_c;
             let offset = self
@@ -1376,6 +1421,9 @@ impl HvacEquipment {
     }
 
     pub fn use_ideal_capacity(&self, env: &EnvironmentState) -> bool {
+        if self.force_ideal_capacity {
+            return true;
+        }
         let variable_speed_mode = matches!(
             self.config.speed_control_mode,
             SpeedControlMode::VariableSpeedIdeal

@@ -582,7 +582,7 @@ fn thermal_solver_step_allocation_free_after_first_step() {
                 latent_gain_w: 0.0,
                 shortwave_gain_w: 0.0,
                 sensible_by_category: [0.0; THERMAL_CATEGORY_COUNT],
-                radiant_by_category: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                radiant_by_category: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 latent_by_category: [0.0; THERMAL_CATEGORY_COUNT],
             }],
             ..Default::default()
@@ -655,7 +655,7 @@ fn daytime_solar_and_longwave_step_allocation_free() {
             latent_gain_w: 0.0,
             shortwave_gain_w: 30.0,
             sensible_by_category: [0.0; THERMAL_CATEGORY_COUNT],
-            radiant_by_category: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            radiant_by_category: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             latent_by_category: [0.0; THERMAL_CATEGORY_COUNT],
         }],
         ..Default::default()
@@ -736,7 +736,7 @@ fn ground_and_airflow_caches_allocate_nothing_in_steady_state() {
             latent_gain_w: 0.0,
             shortwave_gain_w: 0.0,
             sensible_by_category: [0.0; THERMAL_CATEGORY_COUNT],
-            radiant_by_category: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            radiant_by_category: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             latent_by_category: [0.0; THERMAL_CATEGORY_COUNT],
         }],
         ..Default::default()

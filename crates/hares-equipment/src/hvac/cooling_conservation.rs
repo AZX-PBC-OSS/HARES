@@ -1,12 +1,13 @@
-//! Shared fixtures for the space-fraction conservation sweep over the
-//! cooling equipment classes.
+//! Shared fixtures for the declared-load-fraction sweep over the cooling
+//! equipment classes.
 //!
 //! Every cooling class wraps [`crate::hvac::air_conditioner::CoolingCore`],
 //! so the served extensive surfaces (thermal and humidity ports, telemetry,
 //! `CoreOutput`) are the same shape across the wrappers. These helpers
-//! capture one cooling step's surfaces and assert they scale linearly with
-//! `space_fraction` while the intensive COP stays invariant, so the
-//! central/room AC sweep and the heat-pump cooler sweep share one contract.
+//! capture one cooling step's surfaces and assert a positive declared fraction
+//! delivers the full nameplate (the fraction is a `Standby` gate, not a scale)
+//! while the intensive COP stays invariant, so the central/room AC sweep and
+//! the heat-pump cooler sweep share one contract.
 
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use crate::Equipment;
 
 /// One cooling step's served extensive channels and intensive outcomes.
 /// Every named extensive channel must equal its `space_fraction = 1.0`
-/// value times `sf`; the intensive `cop` must stay invariant.
+/// value at a positive fraction; the intensive `cop` must stay invariant.
 pub(crate) struct CoolingStepSample {
     channels: Vec<(&'static str, f64)>,
     /// `(zone, sensible_gain_w, latent_gain_w)` for every thermal port the
@@ -36,17 +37,14 @@ pub(crate) struct CoolingStepSample {
     mode: Option<OperatingMode>,
 }
 
-/// Run one cooling step and capture its served surfaces. The fixture must
-/// call for cooling on the given environment.
+/// Run one cooling step and capture its served surfaces. The caller supplies
+/// an environment the thermostat calls cooling in; the returned sample carries
+/// the committed operating mode for the fraction-aware assertions.
 pub(crate) fn sample_cooling_step(
     eq: &mut dyn Equipment,
     environment: &EnvironmentState,
 ) -> CoolingStepSample {
-    assert_eq!(
-        eq.update_control(environment),
-        OperatingMode::Cooling,
-        "the fixture must call for cooling"
-    );
+    eq.update_control(environment);
     let mut ports = PortSlots::from_declarations(eq.ports());
     eq.step(environment, Duration::from_secs(60), &mut ports)
         .expect("the cooling step runs");
@@ -138,7 +136,7 @@ pub(crate) fn sample_cooling_step(
     }
 }
 
-fn channel(sample: &CoolingStepSample, name: &str) -> f64 {
+pub(crate) fn channel(sample: &CoolingStepSample, name: &str) -> f64 {
     sample
         .channels
         .iter()
@@ -147,17 +145,25 @@ fn channel(sample: &CoolingStepSample, name: &str) -> f64 {
         .unwrap_or_else(|| panic!("the sample must carry the {name} channel"))
 }
 
-/// Assert every served extensive surface in `sample` equals its
-/// `space_fraction = 1.0` reference value times `sf` within 1e-6 W, and
-/// that the intensive COP and SHR stay invariant while cooling is served.
-pub(crate) fn assert_cooling_conserves_first_law(
+/// Assert the declared load fraction no longer scales the served surface:
+/// a sample at `0 < sf <= 1.0` delivers the same extensive output as the
+/// `sf = 1.0` reference (up to 100 percent of the nameplate) with the
+/// intensive COP and SHR invariant, and a `sf == 0.0` sample resolves to
+/// `Standby` with no served output.
+pub(crate) fn assert_cooling_delivers_full_nameplate(
     reference: &CoolingStepSample,
     sample: &CoolingStepSample,
     sf: f64,
     label: &str,
 ) {
-    // The full-fraction reference must actually serve cooling, or the
-    // linear-scaling assertions would pass vacuously on all-zero surfaces.
+    // The full-fraction reference must actually serve cooling and draw power
+    // on every principal meter and telemetry surface, or the invariance and
+    // zero-fraction assertions would pass vacuously on all-zero surfaces.
+    assert_eq!(
+        reference.mode,
+        Some(OperatingMode::Cooling),
+        "{label}: the full-fraction reference must run in Cooling"
+    );
     assert!(
         channel(reference, "COIL_SENSIBLE_COOLING_W") > 1.0
             && channel(reference, "COIL_LATENT_COOLING_W") > 1.0,
@@ -200,6 +206,12 @@ pub(crate) fn assert_cooling_conserves_first_law(
                 .all(|(_, sensible, latent)| sensible.abs() > 1.0 && latent.abs() > 1.0),
         "{label}: every declared thermal port must carry the reference's sensible and latent cooling"
     );
+    if channel(reference, "DUCT_LOSS_W").abs() > 1e-6 {
+        assert!(
+            reference.thermal_ports.len() >= 2,
+            "{label}: a ducted reference must carry both conditioned and duct-zone ports"
+        );
+    }
     assert!(
         !reference.humidity_ports.is_empty()
             && reference
@@ -209,12 +221,64 @@ pub(crate) fn assert_cooling_conserves_first_law(
         "{label}: every declared humidity port must carry the reference's moisture removal"
     );
 
+    if sf <= 0.0 {
+        // A zero fraction is held in Standby: no served surface is written.
+        for (name, value) in &sample.channels {
+            assert!(
+                value.abs() <= 1e-12,
+                "{label}: a zero-fraction step must write nothing to {name}, got {value}"
+            );
+        }
+        for (name, value) in [
+            ("CoreOutput.flows.thermal_output_w", sample.core_thermal_w),
+            (
+                "CoreOutput.flows.sensible_cooling_w",
+                sample.core_sensible_w,
+            ),
+            ("CoreOutput.flows.latent_cooling_w", sample.core_latent_w),
+        ] {
+            assert!(
+                value.abs() <= 1e-12,
+                "{label}: a zero-fraction step must write nothing to {name}, got {value}"
+            );
+        }
+        for (zone, sensible, latent) in &sample.thermal_ports {
+            assert!(
+                sensible.abs() <= 1e-12 && latent.abs() <= 1e-12,
+                "{label}: a zero-fraction step writes no thermal heat, got \
+                 zone {zone:?} sensible={sensible} latent={latent}"
+            );
+        }
+        for (zone, flow) in &sample.humidity_ports {
+            assert!(
+                flow.abs() <= 1e-12,
+                "{label}: a zero-fraction step removes no moisture, got \
+                 zone {zone:?} flow={flow}"
+            );
+        }
+        assert_eq!(
+            sample.cop, None,
+            "{label}: COP must be undefined at space_fraction 0"
+        );
+        assert_eq!(
+            sample.shr, None,
+            "{label}: SHR must stay unregistered at space_fraction 0"
+        );
+        assert_eq!(
+            sample.mode,
+            Some(OperatingMode::Standby),
+            "{label}: a zero-fraction cooling call resolves to Standby"
+        );
+        return;
+    }
+
+    // A positive fraction delivers the full nameplate: every extensive
+    // channel equals the reference, unscaled.
     for ((name, reference_value), (_, value)) in reference.channels.iter().zip(&sample.channels) {
-        let expected = reference_value * sf;
         assert!(
-            (value - expected).abs() <= 1e-6,
-            "{label}: {name} must scale linearly with space_fraction {sf}: \
-             reference={reference_value}, expected={expected}, got={value}"
+            (value - reference_value).abs() <= 1e-6,
+            "{label}: {name} must not scale with space_fraction {sf}: \
+             reference={reference_value}, got={value}"
         );
     }
 
@@ -234,11 +298,10 @@ pub(crate) fn assert_cooling_conserves_first_law(
             ("sensible", reference_sensible, sensible),
             ("latent", reference_latent, latent),
         ] {
-            let expected = reference_value * sf;
             assert!(
-                (value - expected).abs() <= 1e-6,
-                "{label}: zone {zone:?} thermal {name} must scale linearly with \
-                 space_fraction {sf}: reference={reference_value}, expected={expected}, got={value}"
+                (value - reference_value).abs() <= 1e-6,
+                "{label}: zone {zone:?} thermal {name} must not scale with \
+                 space_fraction {sf}: reference={reference_value}, got={value}"
             );
         }
     }
@@ -255,11 +318,10 @@ pub(crate) fn assert_cooling_conserves_first_law(
             zone, sample_zone,
             "{label}: the humidity ports must be written to the same zones"
         );
-        let expected = reference_flow * sf;
         assert!(
-            (flow - expected).abs() <= 1e-12,
-            "{label}: zone {zone:?} humidity must scale linearly with space_fraction {sf}: \
-             reference={reference_flow}, expected={expected}, got={flow}"
+            (flow - reference_flow).abs() <= 1e-12,
+            "{label}: zone {zone:?} humidity must not scale with space_fraction {sf}: \
+             reference={reference_flow}, got={flow}"
         );
     }
 
@@ -280,50 +342,33 @@ pub(crate) fn assert_cooling_conserves_first_law(
             sample.core_latent_w,
         ),
     ] {
-        let expected = reference_value * sf;
         assert!(
-            (value - expected).abs() <= 1e-6,
-            "{label}: {name} must scale linearly with space_fraction {sf}: \
-             reference={reference_value}, expected={expected}, got={value}"
+            (value - reference_value).abs() <= 1e-6,
+            "{label}: {name} must not scale with space_fraction {sf}: \
+             reference={reference_value}, got={value}"
         );
     }
 
-    if sf > 0.0 {
-        let reference_cop = reference
-            .cop
-            .expect("the full-fraction step registers a COP");
-        let cop = sample.cop.expect("a served step registers a COP");
-        assert!(
-            (cop - reference_cop).abs() <= 1e-9,
-            "{label}: COP must stay invariant under space_fraction {sf}: \
-             reference={reference_cop}, got={cop}"
-        );
-        assert_eq!(
-            sample.shr, reference.shr,
-            "{label}: SHR is intensive and must stay invariant under space_fraction {sf}"
-        );
-        assert!(
-            sample.shr.is_some(),
-            "{label}: SHR stays registered while cooling is served"
-        );
-        assert_eq!(
-            sample.mode,
-            Some(OperatingMode::Cooling),
-            "{label}: a served cooling step stays in Cooling"
-        );
-    } else {
-        assert_eq!(
-            sample.cop, None,
-            "{label}: COP must be undefined at space_fraction 0"
-        );
-        assert_eq!(
-            sample.shr, None,
-            "{label}: SHR must stay unregistered at space_fraction 0"
-        );
-        assert_eq!(
-            sample.mode,
-            Some(OperatingMode::Standby),
-            "{label}: a zero-fraction cooling call resolves to Standby"
-        );
-    }
+    let reference_cop = reference
+        .cop
+        .expect("the full-fraction step registers a COP");
+    let cop = sample.cop.expect("a served step registers a COP");
+    assert!(
+        (cop - reference_cop).abs() <= 1e-9,
+        "{label}: COP must stay invariant under space_fraction {sf}: \
+         reference={reference_cop}, got={cop}"
+    );
+    assert_eq!(
+        sample.shr, reference.shr,
+        "{label}: SHR is intensive and must stay invariant under space_fraction {sf}"
+    );
+    assert!(
+        sample.shr.is_some(),
+        "{label}: SHR stays registered while cooling is served"
+    );
+    assert_eq!(
+        sample.mode,
+        Some(OperatingMode::Cooling),
+        "{label}: a served cooling step stays in Cooling"
+    );
 }

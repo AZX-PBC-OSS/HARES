@@ -108,7 +108,8 @@ impl HvacEquipment {
     /// Distribute pre-DSE capacity across zones using absolute `zone_heat_fractions`.
     ///
     /// Each fraction is a direct multiplier on `sensible_gain_w` / `latent_gain_w`.
-    /// Callers must pass the served pre-DSE capacity after applying `space_fraction`.
+    /// Callers must pass the served pre-DSE capacity after the bus availability
+    /// scaling.
     pub fn write_zone_thermal_contributions(
         &self,
         ports: &mut PortSlots,

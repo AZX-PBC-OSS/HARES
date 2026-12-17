@@ -64,7 +64,10 @@ pub struct ElectricBaseboard {
 }
 
 /// Version 2: the thermostat hysteresis is persisted.
-const BASEBOARD_CHECKPOINT_VERSION: u32 = 2;
+/// Version 3: the declared load fraction no longer scales the served surfaces
+/// (the sequential allocator sets the served share), so a v2 blob's magnitudes
+/// are not the values this build writes and are refused.
+const BASEBOARD_CHECKPOINT_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BaseboardState {
@@ -148,6 +151,22 @@ impl ElectricBaseboard {
 }
 
 impl Equipment for ElectricBaseboard {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        self.hvac.hvac_load_fraction()
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.hvac.hvac_sequence_rank()
+    }
+
+    fn hvac_is_backup(&self) -> bool {
+        self.hvac.hvac_is_backup()
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.hvac.set_sequential_allocation_mode(enabled);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -278,17 +297,19 @@ impl Equipment for ElectricBaseboard {
             return Err(err);
         }
         let duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
-        let sf = self.hvac.config.space_fraction;
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the resistive element's draw and its delivered
         // heat evaluate the row's real polynomial at the ACTUAL bus
         // voltage (the impedance share, P = V²/R, the row's declared
         // shares honored). The control composition (duty) acts on the
-        // rated draw; the voltage response multiplies the result.
+        // rated draw; the voltage response multiplies the result. The
+        // declared load fraction no longer scales the served surface; the
+        // sequential allocator sets the control request and a zero fraction
+        // is held in `Standby` by the control pass.
         let voltage_multiplier = self
             .zip
             .deep_sag_real_multiplier(env.grid.bus_voltage_pu(self.electrical_bus_id()));
-        let thermal_output_w = self.rated_capacity_w * duty * sf * voltage_multiplier;
+        let thermal_output_w = self.rated_capacity_w * duty * voltage_multiplier;
         let electric_w = thermal_output_w * self.eir;
         let reactive_power_var = self.zip.reactive_var_cached(
             &self.zip_pf_cache,
@@ -457,6 +478,9 @@ impl Equipment for ElectricBaseboard {
             "Baseboard",
             self.descriptor().id,
         )?;
+        // Sequential-allocation mode is re-applied by the dwelling at roster
+        // freeze; a restored unit must not carry the replaced run's mode.
+        self.hvac.force_ideal_capacity = false;
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
@@ -1026,11 +1050,12 @@ mod tests {
         (eq, ports)
     }
 
-    /// The HPXML-derived load fraction scales an electric baseboard's delivered
-    /// heat and element draw together, and a zero fraction delivers and meters
-    /// nothing.
+    /// The declared load fraction no longer scales an electric baseboard's
+    /// delivered heat or element draw: a positive fraction delivers the same
+    /// output as the full-fraction reference, and a zero fraction delivers
+    /// and meters nothing.
     #[test]
-    fn baseboard_load_fraction_scales_delivery_and_metering() {
+    fn baseboard_load_fraction_does_not_scale_delivery_or_metering() {
         let (full, full_ports) = run_baseboard_step(Some(1.0));
         let (half, half_ports) = run_baseboard_step(Some(0.5));
         let (zero, zero_ports) = run_baseboard_step(Some(0.0));
@@ -1041,10 +1066,10 @@ mod tests {
         ] {
             let base = full.telemetry().get(key).unwrap();
             assert!(base > 0.0, "the full-fraction {label} output is positive");
-            let halved = half.telemetry().get(key).unwrap();
+            let partial = half.telemetry().get(key).unwrap();
             assert!(
-                (halved - base * 0.5).abs() < 1e-6,
-                "load fraction 0.5 halves {label} output: {base} -> {halved}"
+                (partial - base).abs() < 1e-6,
+                "load fraction 0.5 must not scale {label} output: {base} -> {partial}"
             );
             assert_eq!(
                 zero.telemetry().get(key).unwrap(),
@@ -1053,19 +1078,50 @@ mod tests {
             );
         }
         assert!(
-            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w * 0.5)
-                .abs()
+            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w).abs()
                 < 1e-6,
-            "load fraction 0.5 halves the thermal port"
+            "load fraction 0.5 must not scale the thermal port"
         );
         assert!(
-            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w() * 0.5)
-                .abs()
+            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w()).abs()
                 < 1e-6,
-            "load fraction 0.5 halves the electrical port"
+            "load fraction 0.5 must not scale the electrical port"
         );
         assert_eq!(zero_ports.thermal[0].sensible_gain_w, 0.0);
         assert_eq!(zero_ports.electrical.net_active_w(), 0.0);
+    }
+
+    /// A configured zero-service unit cannot be re-armed by a forced-heating
+    /// override: the static fraction is a fail-closed boundary, not a duty scale.
+    #[test]
+    fn zero_fraction_forced_heating_stays_in_standby_without_delivery_or_draw() {
+        let cfg = EquipmentConfig::from_typed(
+            "Baseboard".to_string(),
+            "Electric Baseboard".to_string(),
+            ElectricBaseboardConfig {
+                zone_id: Some(1),
+                capacity_w: 3_000.0,
+                fraction_load_served: Some(0.0),
+                ..ElectricBaseboardConfig::default()
+            },
+        )
+        .unwrap();
+        let env = env(18.0);
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control_unchecked(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Heating,
+        })
+        .unwrap();
+
+        assert_eq!(eq.update_control(&env), OperatingMode::Standby);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
+        assert_eq!(ports.electrical.net_active_w(), 0.0);
     }
 
     #[test]

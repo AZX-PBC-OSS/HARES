@@ -31,6 +31,12 @@ pub enum ThermalCategory {
     /// EnergyPlus classifies the ZoneDehumidifier as zone HVAC equipment, not
     /// an internal gain source (Eng. Ref., Zone Equipment and Zone Forced Air Units).
     HvacDehumidification,
+    /// Virtual ideal capacity that covers the unserved share of a partially
+    /// served zone (the sequential-allocation residual). Enters the zone
+    /// balance like any other sensible injection but is not a physical HVAC
+    /// delivery: it is excluded from delivered telemetry, COP, duct
+    /// activation, and equipment thermal-consistency checks.
+    ResidualIdealHvac,
 }
 
 impl ThermalCategory {
@@ -45,12 +51,13 @@ impl ThermalCategory {
             ThermalCategory::JacketLoss => 3,
             ThermalCategory::DuctLoss => 4,
             ThermalCategory::HvacDehumidification => 5,
+            ThermalCategory::ResidualIdealHvac => 6,
         }
     }
 }
 
 /// Number of `ThermalCategory` variants -- size of the per-category array.
-pub const THERMAL_CATEGORY_COUNT: usize = 6;
+pub const THERMAL_CATEGORY_COUNT: usize = 7;
 
 /// Whether equipment acts as a heat source (injects heat into the fluid) or a
 /// heat sink (extracts heat from the fluid).
@@ -1214,6 +1221,40 @@ mod tests {
     }
 
     #[test]
+    fn residual_ideal_hvac_is_the_last_category_and_routes_to_its_own_slot() {
+        assert_eq!(
+            ThermalCategory::ResidualIdealHvac.index(),
+            THERMAL_CATEGORY_COUNT - 1,
+            "the residual category must occupy the last per-category slot"
+        );
+        assert_eq!(THERMAL_CATEGORY_COUNT, 7);
+
+        let zone = ZoneId(1);
+        let mut slots = PortSlots {
+            thermal: vec![ThermalAccumulator::new(zone)],
+            ..Default::default()
+        };
+        slots
+            .accumulate(&PortContribution::Thermal {
+                zone,
+                sensible_gain_w: -4200.0,
+                radiant_gain_w: 0.0,
+                latent_gain_w: 0.0,
+                category: ThermalCategory::ResidualIdealHvac,
+            })
+            .unwrap();
+
+        approx_eq(
+            slots.thermal[0].sensible_for_category(ThermalCategory::ResidualIdealHvac),
+            -4200.0,
+        );
+        approx_eq(
+            slots.thermal[0].sensible_for_category(ThermalCategory::HvacCooling),
+            0.0,
+        );
+    }
+
+    #[test]
     fn zero_resets_all_accumulators() {
         let mut slots = PortSlots {
             thermal: vec![ThermalAccumulator {
@@ -1222,9 +1263,9 @@ mod tests {
                 radiant_gain_w: 3.0,
                 latent_gain_w: 5.0,
                 shortwave_gain_w: 2.0,
-                sensible_by_category: [1.0, 2.0, 3.0, 4.0, 0.0, 0.0],
-                radiant_by_category: [0.0, 0.0, 3.0, 0.0, 0.0, 0.0],
-                latent_by_category: [0.0, 0.0, 5.0, 0.0, 0.0, 0.0],
+                sensible_by_category: [1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0],
+                radiant_by_category: [0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+                latent_by_category: [0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0],
             }],
             electrical: {
                 ElectricalAccumulator {

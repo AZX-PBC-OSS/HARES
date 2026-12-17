@@ -4562,11 +4562,12 @@ fn ac_sensible_thermal_port_strongly_negative_at_sf1() {
     );
 }
 
-/// With a 0.5 load fraction every extensive surface the air conditioner
-/// writes is halved relative to 1.0, so the served cooling matches the
+/// The declared load fraction no longer scales the air conditioner's served
+/// surface: a 0.5 fraction delivers the same extensive output as 1.0 (up to
+/// 100 percent of the nameplate), so the served cooling still matches the
 /// served meter.
 #[test]
-fn ac_halves_every_extensive_surface_at_half_sf() {
+fn ac_delivers_full_nameplate_at_half_sf() {
     let make_ac_cfg = |sf: f64| {
         EquipmentConfig::from_typed(
             "ac".to_string(),
@@ -4654,21 +4655,20 @@ fn ac_halves_every_extensive_surface_at_half_sf() {
         "AC at sf=1.0 must produce sensible cooling. got={sens_full:.1} W"
     );
 
-    // Electrical port must be halved — this is the existing correct behavior.
-    let elec_ratio = elec_half / elec_full.max(1e-9);
+    // The declared fraction no longer scales the electrical port: the served
+    // draw matches the full-fraction reference.
     assert!(
-        (elec_ratio - 0.5).abs() < 1e-6,
-        "electrical port must be halved at sf=0.5 (elec_full={elec_full:.1} W, \
-         elec_half={elec_half:.1} W, ratio={elec_ratio:.6})"
+        (elec_half - elec_full).abs() < 1e-6,
+        "electrical port must not scale at sf=0.5 (elec_full={elec_full:.1} W, \
+         elec_half={elec_half:.1} W)"
     );
 
-    // The sensible thermal port scales with space_fraction too, so the
-    // served cooling matches the served meter (First-Law conservation).
-    let sensible_ratio = sens_half / sens_full.min(-1e-9);
+    // The sensible thermal port likewise delivers the full nameplate, so the
+    // served cooling still matches the served meter (First-Law conservation).
     assert!(
-        (sensible_ratio - 0.5).abs() < 1e-6,
-        "AC sensible thermal port must scale with space_fraction: \
-         sens_full={sens_full:.1} W, sens_half={sens_half:.1} W, ratio={sensible_ratio:.6}"
+        (sens_half - sens_full).abs() < 1e-6,
+        "AC sensible thermal port must not scale with space_fraction: \
+         sens_full={sens_full:.1} W, sens_half={sens_half:.1} W"
     );
 }
 
