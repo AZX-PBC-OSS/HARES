@@ -2083,7 +2083,7 @@ fn furnace_fan_power_from_params(
 }
 
 /// Extract `SetpointReconciliation` records from the resolved params map,
-/// if any setpoint hours were widened during HPXML parsing.
+/// if any strictly inverted hours reconciled to their midpoint during parsing.
 fn extract_setpoints_reconciled(
     params: &Map<String, Value>,
 ) -> Option<Vec<SetpointReconciliation>> {

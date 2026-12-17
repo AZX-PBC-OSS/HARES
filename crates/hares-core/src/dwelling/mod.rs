@@ -4626,7 +4626,7 @@ impl Dwelling {
 
     /// Returns per-equipment HPXML setpoint reconciliation records, keyed by
     /// instance name.  `None` entries mean the equipment had no setpoint
-    /// reconciliation (no hours were widened).
+    /// reconciliation (no strictly inverted hours).
     #[must_use]
     pub fn setpoints_reconciled(&self) -> &HashMap<String, Option<Vec<SetpointReconciliation>>> {
         &self.setpoints_reconciled_by_equipment

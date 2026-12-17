@@ -3183,6 +3183,39 @@ mod tests {
         .expect_err("an unbanded signal still answers to the configured explicit band");
     }
 
+    #[test]
+    fn checkpoint_restore_keeps_the_configured_explicit_deadband() {
+        let mut cfg = config("IH");
+        cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
+        cfg.test_extras_mut()
+            .insert("heating_setpoint_c".into(), 20.0.into());
+        cfg.test_extras_mut()
+            .insert("cooling_setpoint_c".into(), 24.0.into());
+        cfg.test_extras_mut()
+            .insert("deadband_c".into(), 1.0.into());
+        let env = env(21.0, 60, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let state = eq.save_state().unwrap();
+
+        // Restore rebuilds and initializes from the same config before the
+        // checkpoint blob loads. The configured band must still govern an
+        // unbanded signal even though it is not a checkpointed field.
+        let mut restored = IdealHvac::new(cfg.clone());
+        restored.init(&cfg, &env).unwrap();
+        restored.load_state(&state).unwrap();
+        let before = restored.thermostat_fsm.runtime_setpoints;
+        let err = restored
+            .apply_control(&hares_types::ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: Some(20.5),
+                deadband_c: None,
+            })
+            .expect_err("the restored configured band rejects the narrow pair");
+        assert!(err.to_string().contains("required deadband 1"), "{err}");
+        assert_eq!(restored.thermostat_fsm.runtime_setpoints, before);
+    }
+
     // Bug 1: current_target_c must update when setpoint changes mid-mode.
     // DailyProfile: hour 0 = 21.67°C, hour 8 = 18.33°C. Zone is below heat
     // turn-on at both hours so no mode transition occurs. The target must still
