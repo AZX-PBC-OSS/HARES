@@ -30,7 +30,10 @@ use std::sync::Arc;
 
 use hares_control::DispatchTarget;
 use hares_equipment::config::ConfigValue;
-use hares_types::{BmsMode, DRLevel, EndUse, GridExportRule, HaresError};
+use hares_types::{
+    BmsMode, DRLevel, EndUse, GridExportRule, HaresError, ThermostatBandClass,
+    validate_thermostat_band_c,
+};
 
 use crate::Actor;
 use crate::actors::{
@@ -687,6 +690,7 @@ impl ActorRegistry {
                     actor = actor.with_deadband(deadband);
                 }
                 if let Some(h) = config.get_f64("hysteresis_c") {
+                    validate_thermostat_band_c(ThermostatBandClass::Ideal, "hysteresis_c", h)?;
                     actor = actor.with_hysteresis(h);
                 }
                 if let Some(offset) = config.get_f64("deadband_offset") {
@@ -1369,6 +1373,24 @@ mod tests {
                 .expect("deadband_offset must be finite and within [0, 1]");
             assert!(
                 err.to_string().contains("deadband_offset"),
+                "the error names the invalid parameter: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn actor_registry_ideal_thermostat_rejects_invalid_hysteresis() {
+        let registry = ActorRegistry::new();
+        for hysteresis_c in [-0.1, 10.1, f64::INFINITY, f64::NAN] {
+            let config = ActorConfig::new("Thermostat", "IdealThermostat")
+                .with_param("target", ConfigValue::Text("MainHVAC".into()))
+                .with_param("hysteresis_c", ConfigValue::Float(hysteresis_c));
+            let err = registry
+                .create(config)
+                .err()
+                .expect("hysteresis_c must be finite and within the ideal thermostat's band range");
+            assert!(
+                err.to_string().contains("hysteresis_c"),
                 "the error names the invalid parameter: {err}"
             );
         }

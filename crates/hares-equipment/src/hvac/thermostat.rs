@@ -2019,14 +2019,12 @@ pub(super) mod tests {
         }
     }
 
-    /// A pair the control tier installed answers to the band it set, not
-    /// to the configured hysteresis's minimum: a ThermalSetpoint signal
-    /// with a band installs a pair one band wide and the runtime cross-tier
-    /// check counts nothing. The schedule-resolved pair answers to the
-    /// configured hysteresis's analytical minimum and counts when it sits
-    /// below it.
+    /// A banded signal installs its band as the live hysteresis, whose
+    /// analytical minimum governs the runtime cross-tier check. A schedule
+    /// pair below that minimum counts; the banded signal's own valid pair
+    /// does not.
     #[test]
-    fn the_cross_tier_check_reads_the_pair_provenance() {
+    fn the_cross_tier_check_uses_the_live_analytical_minimum() {
         let env = env_with_zone_temp(21.0);
         let mut fsm = fsm_20_24();
         // The band-setting signal: hysteresis 10 in force, the pair one
