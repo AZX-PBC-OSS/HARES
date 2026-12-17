@@ -60,7 +60,9 @@
 #       Compile every managed bench target (the runtime targets plus the
 #       compile-only ones) with the same explicit -p/--bench selection.
 #       Fails closed when cargo metadata fails, when two packages declare
-#       the same bench name, or when a managed target is absent.
+#       the same bench name, when a managed target is absent, or when
+#       cargo metadata declares a bench target not classified in
+#       BENCH_TARGETS or COMPILE_ONLY_BENCH_TARGETS.
 #   baseline-ready <base-sha>
 #       Exit zero when the paired comparison has a baseline to run
 #       against, nonzero (a skip, not a failure) with the reason when it
@@ -127,7 +129,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The benchmark targets the gate runs, in the order cargo benches them.
 # One list, owned here, so the workflow names none of them.
 BENCH_TARGETS=(
-    single_building fleet rl_step rc_solver metrics_request
+    single_building fleet fleet_snapshot rl_step rc_solver metrics_request
     rl_episode output_row_plan diagnostics_report thermal_step checkpoint
     invariant_cost borehole psychrometrics
 )
@@ -141,19 +143,12 @@ COMPILE_ONLY_BENCH_TARGETS=(rl_batch_step python_equipment)
 # hold before the gate calls it a regression. Every target absent from
 # this map gates at the default THRESHOLD_RATIO above.
 #
-# The map holds no entries now. Row 83's acceptance recorded the RC split
-# rule's bench cost here (rl_episode and rl_step at 2.30: the rule's
-# diffusion-length resolution took the synthetic path's state count from
-# 6 to 91 per assembly, the measured medians up to 2.077x over three
-# rounds at a rel stddev under 1 percent), and the model-reduction row
-# reclaimed it: the assembled layer chains condense to five-node
-# band-limited ladders matched to their own ISO 13786 propagator
-# response, the state count falls to 31, and the paired medians measure
-# 0.64x to 1.00x against the accepted-cost base - every benchmark inside
-# the default the map's absence restores. The mechanism stays as the
-# operator's disposition path for a future hot-path cost: an entry
-# records the measured cost and the row that bought it, the way row
-# 83's did.
+# The map holds no entries now. Previously, the RC layer-splitting change
+# carried a temporary ceiling here for rl_episode and rl_step (2.30) until
+# ISO 13786 ladder model reduction reclaimed that cost and brought every
+# benchmark back within the default threshold. The mechanism stays as the
+# disposition path for any future deliberate hot-path cost: an entry
+# records the measured ratio and the justification for accepting it.
 declare -A ACCEPTED_RATIOS=()
 
 # One target's ceiling: its accepted ratio from ACCEPTED_RATIOS, the
@@ -501,8 +496,9 @@ cmd_build_binaries() {
 # Compile the workspace's whole managed bench set with the same explicit
 # -p/--bench selection build-binaries uses, and nothing else: no alignment
 # RUSTFLAGS, no binary copying, and no lib or bin test harness. This is the
-# cheap bench-check gate, so a missing managed target or a metadata failure
-# fails closed rather than silently narrowing what compiled.
+# cheap bench-check gate, so a missing managed target, an unclassified
+# metadata bench target, or a metadata failure all fail closed rather than
+# silently narrowing what compiled.
 cmd_check_all_benches() {
     local discovery
     if ! discovery="$(discover_bench_targets)"; then
@@ -516,15 +512,31 @@ cmd_check_all_benches() {
     done <<<"$discovery"
 
     local managed=("${BENCH_TARGETS[@]}" "${COMPILE_ONLY_BENCH_TARGETS[@]}")
+    local -A is_managed=()
     local missing=()
     local target
     for target in "${managed[@]}"; do
+        is_managed["$target"]=1
         if [ -z "${package_of[$target]:-}" ]; then
             missing+=("$target")
         fi
     done
     if [ "${#missing[@]}" -gt 0 ]; then
         echo "::error::managed bench target(s) absent from cargo metadata: ${missing[*]}" >&2
+        return 1
+    fi
+
+    local unclassified=()
+    for name in "${!package_of[@]}"; do
+        if [ -z "${is_managed[$name]:-}" ]; then
+            unclassified+=("$name")
+        fi
+    done
+    if [ "${#unclassified[@]}" -gt 0 ]; then
+        local sorted_unclassified
+        sorted_unclassified="$(printf '%s\n' "${unclassified[@]}" | sort | tr '\n' ' ')"
+        sorted_unclassified="${sorted_unclassified% }"
+        echo "::error::unclassified bench target(s) in cargo metadata (add each to BENCH_TARGETS or COMPILE_ONLY_BENCH_TARGETS): $sorted_unclassified" >&2
         return 1
     fi
 
@@ -1055,7 +1067,7 @@ STUB
 
     # 13. The per-target accepted ceilings: a benchmark is judged by its
     #     OWN target's ceiling, not one global threshold. The map holds
-    #     no entries now (the model-reduction row reclaimed the split
+    #     no entries now (ladder model reduction reclaimed the split
     #     rule's accepted cost), so the default path pins with the
     #     fixtures as they stand: the past-ceiling pair and the ~1.5x
     #     pair both flag, and the flag records the default 1.20 it
@@ -1136,7 +1148,7 @@ STUB
     }
 
     local benches_pairs metadata_full
-    benches_pairs="single_building:hares-core fleet:hares-core rl_step:hares-core metrics_request:hares-core rl_episode:hares-core output_row_plan:hares-core diagnostics_report:hares-core checkpoint:hares-core invariant_cost:hares-core rc_solver:hares-envelope thermal_step:hares-envelope borehole:hares-physics psychrometrics:hares-physics rl_batch_step:hares-python python_equipment:hares-python"
+    benches_pairs="single_building:hares-core fleet:hares-core fleet_snapshot:hares-core rl_step:hares-core metrics_request:hares-core rl_episode:hares-core output_row_plan:hares-core diagnostics_report:hares-core checkpoint:hares-core invariant_cost:hares-core rc_solver:hares-envelope thermal_step:hares-envelope borehole:hares-physics psychrometrics:hares-physics rl_batch_step:hares-python python_equipment:hares-python"
     metadata_full="$(stub_metadata "$benches_pairs")"
 
     local build_execs="$scratch/build-execs"
@@ -1360,9 +1372,10 @@ STUB
     ) >/dev/null 2>&1 || build_rc=$?
     check "build-binaries: an executable copy failure fails the build" 1 "$build_rc"
 
-    # 15. check-all-benches: the compile-only gate names all 15 managed
-    #     targets across their four packages, and fails closed when one is
-    #     absent from the tree's metadata.
+    # 15. check-all-benches: the compile-only gate names every managed
+    #     target across their four packages, and fails closed when a
+    #     managed target is absent or when metadata carries an
+    #     unclassified bench target.
     local cab_log="$scratch/cab-args.log" cab_rc
     : > "$cab_log"
     cab_rc=0
@@ -1374,20 +1387,21 @@ STUB
         cmd_check_all_benches
     ) >/dev/null 2>&1 || cab_rc=$?
     check "check-all-benches: the managed targets compile" 0 "$cab_rc"
-    local cab_argv cab_benches
+    local cab_argv cab_benches managed_count
+    managed_count=$(( ${#BENCH_TARGETS[@]} + ${#COMPILE_ONLY_BENCH_TARGETS[@]} ))
     cab_argv="$(grep '^cargo bench' "$cab_log" | head -1)"
     check "check-all-benches: one build call" 1 "$(grep -c '^cargo bench' "$cab_log")"
     check "check-all-benches: names no broad selector" 0 "$(broad_selector "$cab_argv")"
     check "check-all-benches: the four owning packages" \
         "hares-core hares-envelope hares-physics hares-python " "$(argv_pkgs "$cab_argv")"
     cab_benches="$(argv_benches "$cab_argv")"
-    check "check-all-benches: all 15 managed targets" \
+    check "check-all-benches: all managed targets" \
         "$(printf '%s\n' "${BENCH_TARGETS[@]}" "${COMPILE_ONLY_BENCH_TARGETS[@]}" | sort | tr '\n' ' ')" \
         "$cab_benches"
     local cab_flag_count
     # shellcheck disable=SC2086 # $cab_argv is a recorded argv line, split on purpose
     cab_flag_count="$(printf '%s\n' $cab_argv | grep -c -- '^--bench$' || true)"
-    check "check-all-benches: exactly 15 bench flags" 15 "$cab_flag_count"
+    check "check-all-benches: exact managed bench flag count" "$managed_count" "$cab_flag_count"
 
     cab_rc=0
     (
@@ -1400,6 +1414,21 @@ STUB
     check "check-all-benches: a missing managed target fails closed" 1 "$cab_rc"
     check "check-all-benches: the missing target is named" 1 \
         "$(grep -c 'python_equipment' "$scratch/cab-missing-err")"
+
+    : > "$cab_log"
+    cab_rc=0
+    (
+        PATH="$scratch/bin:$PATH" \
+        STUB_CARGO_LOG="$cab_log" \
+        STUB_CARGO_METADATA="$(stub_metadata "$benches_pairs unclassified_bench:hares-core")" \
+        STUB_CARGO_EXEC_DIR="$build_execs" \
+        cmd_check_all_benches
+    ) >/dev/null 2>"$scratch/cab-unclassified-err" || cab_rc=$?
+    check "check-all-benches: an unclassified metadata bench target fails closed" 1 "$cab_rc"
+    check "check-all-benches: the unclassified target is named with ::error::" 1 \
+        "$(grep -c '^::error::unclassified bench target(s) in cargo metadata.*unclassified_bench' "$scratch/cab-unclassified-err")"
+    check "check-all-benches: an unclassified target stops before compiling" 0 \
+        "$(grep -c '^cargo bench' "$cab_log" || true)"
 
     echo ""
     if [ "$failures" -gt 0 ]; then

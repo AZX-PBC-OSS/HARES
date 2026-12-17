@@ -185,7 +185,11 @@ fn bench_fleet(c: &mut Criterion) {
                             iters,
                             fleet,
                             |_fleet| {},
-                            |fleet| fleet.simulate(&fold_report(Frequency::Hourly), 4, chunk(64)),
+                            |fleet| {
+                                fleet
+                                    .simulate(&fold_report(Frequency::Hourly), 4, chunk(64))
+                                    .expect("the fleet bench's simulate runs")
+                            },
                         )
                     })
                 },
@@ -268,11 +272,13 @@ fn bench_fleet_fold(c: &mut Criterion) {
                                 fleet,
                                 |_fleet| {},
                                 |fleet| {
-                                    fleet.simulate(
-                                        &fold_report(Frequency::Hourly),
-                                        8,
-                                        chunk(chunk_size),
-                                    )
+                                    fleet
+                                        .simulate(
+                                            &fold_report(Frequency::Hourly),
+                                            8,
+                                            chunk(chunk_size),
+                                        )
+                                        .expect("the fleet bench's simulate runs")
                                 },
                             )
                         })
