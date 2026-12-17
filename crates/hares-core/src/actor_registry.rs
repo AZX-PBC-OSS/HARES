@@ -687,6 +687,7 @@ impl ActorRegistry {
                     actor = actor.with_cooling_setpoint(cool);
                 }
                 if let Some(deadband) = config.get_f64("deadband_c") {
+                    validate_thermostat_band_c(ThermostatBandClass::Ideal, "deadband_c", deadband)?;
                     actor = actor.with_deadband(deadband);
                 }
                 if let Some(h) = config.get_f64("hysteresis_c") {
@@ -1393,6 +1394,32 @@ mod tests {
                 err.to_string().contains("hysteresis_c"),
                 "the error names the invalid parameter: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn actor_registry_ideal_thermostat_rejects_invalid_deadband() {
+        let registry = ActorRegistry::new();
+        for deadband_c in [-0.1, 10.1, f64::INFINITY, f64::NAN] {
+            let config = ActorConfig::new("Thermostat", "IdealThermostat")
+                .with_param("target", ConfigValue::Text("MainHVAC".into()))
+                .with_param("deadband_c", ConfigValue::Float(deadband_c));
+            let err = registry
+                .create(config)
+                .err()
+                .expect("deadband_c must be finite and within the ideal thermostat's band range");
+            assert!(
+                err.to_string().contains("deadband_c"),
+                "the error names the invalid parameter: {err}"
+            );
+        }
+        for valid in [0.0, 1.5, 10.0] {
+            let config = ActorConfig::new("Thermostat", "IdealThermostat")
+                .with_param("target", ConfigValue::Text("MainHVAC".into()))
+                .with_param("deadband_c", ConfigValue::Float(valid));
+            registry
+                .create(config)
+                .expect("valid ideal deadband_c values must construct");
         }
     }
 

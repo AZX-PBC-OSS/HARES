@@ -15,9 +15,10 @@
 //!    non-HVAC gains no longer double-counted), so the zone tracks the
 //!    heating setpoint profile instead of riding the gains' bias above it.
 //!    The HPXML pair (heating 67/70 F, cooling the constant 67 F) reconciles
-//!    by strict inversion: the 70 F hours move to the 68.5 F midpoint, the
-//!    67 F hours pass verbatim, and the AC's January outdoor lockout keeps
-//!    the cooling mode off. (`boiler_ebm_publishes_and_the_ac_never_cools_in_january`.)
+//!    by strict inversion: the 70 F hours move to the 68.5 F midpoint and the
+//!    67 F hours pass verbatim, while winter envelope losses keep the
+//!    dwelling heating-dominated so the room AC never enters cooling mode.
+//!    (`the_ac_never_cools_bldg2_in_january_and_the_zone_holds_the_heating_band`.)
 
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
@@ -104,10 +105,10 @@ fn bldg2_january_config() -> DwellingConfig {
 
 /// The zone tracks the reconciled heating setpoint profile (the 67 F hours
 /// pass verbatim at 19.44 C, the 70 F hours move to the 68.5 F midpoint at
-/// 20.28 C) and no cooling energy is delivered in January. The AC's outdoor
-/// lockout keeps the compressor off; the zone bound accommodates the coarse
-/// 1 h step's overshoot while the separate energy assertion proves no cooling
-/// is booked.
+/// 20.28 C) and no cooling energy is delivered in January. The zone bound
+/// accommodates the coarse 1 h step's overshoot in this heating-dominated
+/// winter week, while the separate energy assertion proves no cooling is
+/// delivered.
 #[test]
 fn the_ac_never_cools_bldg2_in_january_and_the_zone_holds_the_heating_band() {
     let mut dwelling = Dwelling::from_config(bldg2_january_config()).expect("build dwelling");

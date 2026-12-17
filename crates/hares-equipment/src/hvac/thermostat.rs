@@ -66,8 +66,8 @@ impl ThermostatConfig {
         validate_thermostat_band_c(self.band_class, self.band_field(), band_c)
     }
 
-    /// The minimum cooling-minus-heating separation that keeps the heating
-    /// and cooling switching bands from overlapping.
+    /// The minimum cooling-minus-heating separation that prevents simultaneous
+    /// heating and cooling eligibility.
     ///
     /// With the threshold convention
     /// `turn_on = setpoint - dir*hysteresis*(1 - offset)` and
@@ -75,8 +75,9 @@ impl ThermostatConfig {
     /// edge meets the cooling turn-on edge when
     /// `cooling - heating = (2*offset - 1)*hysteresis`. For
     /// `offset <= 0.5` that bound is non-positive, so any non-inverted pair
-    /// is overlap-free and the minimum gap is zero; for `offset > 0.5` the
-    /// pair must be separated by at least `(2*offset - 1)*hysteresis`.
+    /// prevents simultaneous heating and cooling eligibility and the minimum
+    /// gap is zero; for `offset > 0.5` the pair must be separated by at least
+    /// `(2*offset - 1)*hysteresis`.
     #[must_use]
     pub fn min_setpoint_gap_c(&self) -> f64 {
         if self.deadband_offset > 0.5 {
@@ -777,7 +778,7 @@ impl ThermostatFsm {
     /// sat below the pair's required separation, the collision the init's
     /// static check cannot see because it reads the statics alone. The
     /// required separation is an explicitly configured band when present, else
-    /// the analytical overlap-free minimum of the hysteresis in force. Every
+    /// the analytical minimum separation of the hysteresis in force. Every
     /// violating step counts; the run's first
     /// also parks the pair for the owning equipment to raise as a run
     /// warning naming both tiers.
@@ -795,7 +796,7 @@ impl ThermostatFsm {
     }
 
     /// The separation the resolved setpoint pair must keep. An explicitly
-    /// configured band wins; otherwise the analytical overlap-free minimum of
+    /// configured band wins; otherwise the analytical minimum separation of
     /// the hysteresis currently in force. A signal that named its own deadband
     /// validates that pair against the band it carried directly, so the band
     /// does not need to persist here for later signals.
@@ -1559,9 +1560,9 @@ pub(super) mod tests {
         err
     }
 
-    /// The analytical overlap-free minimum separation: zero at or below a
-    /// 0.5 offset (any non-inverted pair is overlap-free), the exact
-    /// band-meeting separation above it.
+    /// The analytical minimum separation preventing simultaneous heating and
+    /// cooling eligibility: zero at or below a 0.5 offset (every non-inverted
+    /// pair satisfies it), and the exact edge-meeting separation above it.
     #[test]
     fn min_setpoint_gap_c_is_zero_at_or_below_a_half_offset() {
         for offset in [0.0, 0.2, 0.5] {
@@ -1614,10 +1615,11 @@ pub(super) mod tests {
         }
     }
 
-    /// A non-inverted pair up to a 0.5 C gap is overlap-free at the default
-    /// offset: the heating turn-on stays below the cooling turn-on, so the
-    /// FSM has a non-empty deadband and never has both bands active. Proved
-    /// at both the 60 s cycling and 900 s ideal resolutions.
+    /// A non-inverted pair up to a 0.5 C gap prevents simultaneous heating and
+    /// cooling eligibility at the default offset: the heating turn-on stays
+    /// below the cooling turn-on, so the FSM has a non-empty deadband and
+    /// never has both modes eligible at once. Proved at both the 60 s cycling
+    /// and 900 s ideal resolutions.
     #[test]
     fn a_narrow_non_inverted_pair_never_overlaps_at_the_default_offset() {
         for time_res in [ChronoDuration::seconds(60), ChronoDuration::seconds(900)] {
