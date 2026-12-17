@@ -1263,9 +1263,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `full_year_900s_dst` re-captures under `-F dst`. `fleet_same_offset_300s`
   (no enclosed unconditioned zone) and `resstock_2025_fleet` stay bitwise
   identical. Measured base-to-head envelope-load movements:
-  `consumer_shape_900s` heating `1430.25` to `2214.81 kWh`, cooling
-  `4506.39` to `3377.94 kWh`, and `opaque_conduction_kwh` `-3567.05` to
-  `-4978.18 kWh`; `full_year_hourly` heating `7955.35` to `8010.31 kWh`,
+  `consumer_shape_900s` heating `1442.20` to `2226.78 kWh`, cooling
+  `4451.14` to `3336.12 kWh`, and `opaque_conduction_kwh` `-3568.60` to
+  `-4969.63 kWh`; `full_year_hourly` heating `7955.35` to `8010.31 kWh`,
   cooling `566.28` to `587.60 kWh`, and `opaque_conduction_kwh` `-3113.38`
   to `-3128.86 kWh`; `full_year_900s_dst` heating `9984.69` to
   `10029.81 kWh`, cooling `384.70` to `409.40 kWh`, and
@@ -1281,8 +1281,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   to `19.64 kWh`, and `opaque_conduction_kwh` `-23.82` to `-23.34 kWh`;
   `der_pv_battery_900s` cooling `2.39` to `2.46 kWh` and
   `opaque_conduction_kwh` `-41.66` to `-41.67 kWh`; and
-  `fleet_mixed_offset` home 2 heating `45.95` to `82.07 kWh`
-  (`opaque_conduction_kwh` `-15.77` to `-43.92 kWh`). The
+  `fleet_mixed_offset` home 2 heating `46.28` to `82.44 kWh`
+  (`opaque_conduction_kwh` `-15.66` to `-43.82 kWh`). The
   `cz4a_ashp_hpwh` pinned diagnostics snapshot
   (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) re-captures
   with the coupling: the unconditioned zone-2 temperature moves from

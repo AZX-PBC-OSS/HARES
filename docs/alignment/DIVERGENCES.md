@@ -2762,8 +2762,8 @@ the references' differing scopes.
   coupling raises the effective conductance across every inter-zone
   boundary, so a conditioned zone loses more heat to its unconditioned
   neighbour in winter and gains more in summer:
-  `consumer_shape_900s` heating `1430.25` to `2214.81 kWh`
-  and cooling `4506.39` to `3377.94 kWh`; `full_year_hourly` heating
+  `consumer_shape_900s` heating `1442.20` to `2226.78 kWh`
+  and cooling `4451.14` to `3336.12 kWh`; `full_year_hourly` heating
   `7955.35` to `8010.31 kWh` and cooling `566.28` to `587.60 kWh`;
   `full_year_900s_dst` heating `9984.69` to `10029.81 kWh` and cooling
   `384.70` to `409.40 kWh`; `economizer_shoulder_season` heating `219.53`
@@ -2772,9 +2772,9 @@ the references' differing scopes.
   `leap_year_february_900s` heating `191.97` to `192.84 kWh`;
   `der_pv_battery_ev_900s` heating `7.94` to `7.82 kWh` and cooling `18.59`
   to `19.64 kWh`; `der_pv_battery_900s` cooling `2.39` to `2.46 kWh`; and
-  `fleet_mixed_offset` home 2 heating `45.95` to `82.07 kWh`.
+  `fleet_mixed_offset` home 2 heating `46.28` to `82.44 kWh`.
   `fleet_same_offset_300s` and `resstock_2025_fleet` stay bitwise
-  identical. The OCHRE parity corpus stays at 63 passed and 6 declared
+  identical. The OCHRE parity corpus stays at 64 passed and 7 declared
   xfails, with the 24 h HARES records and the BEopt thermal-trace records
   re-captured to their measured values and the Python comparison tolerances
   unchanged. The Rust `cz4a_ashp_hpwh_active` unconditioned-attic metric
