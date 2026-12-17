@@ -1514,11 +1514,12 @@ configuration, the mode-dependent defaults, and the schedule rules).
 
 ## The runtime transcendental math is pinned to the libm crate
 
-Every direct runtime `f64` transcendental in the deterministic physics
-call paths (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`,
-`ln`, `log2`, `log10`, `powf`, `cbrt`) is computed by the `libm` crate's
-pure-Rust implementation, never the platform's libm. The same input to
-these operations produces the same bits on any platform. The stochastic
+Every direct runtime `f64` and `f32` transcendental in the deterministic
+physics call paths (such as `sin`, `cos`, `tan`, `asin`, `acos`, `atan`,
+`atan2`, `exp`, `ln`, `log2`, `log10`, `powf`, `cbrt`, `hypot`, and the
+hyperbolic functions) is computed by the `libm` crate's pure-Rust
+implementation, never the platform's libm. The same input to these
+operations produces the same bits on any platform. The stochastic
 sampling residual is scoped explicitly below.
 
 The mechanism: glibc (Linux) and Apple's libm (macOS) both compute
@@ -1564,10 +1565,15 @@ exactly defined), `abs`, `floor`, `ceil`, `to_radians` and `to_degrees`
 1.99.0), and `DMatrix::<f64>::complex_eigenvalues()` (pinned nalgebra
 0.35.0 composes it from basic arithmetic and `sqrt` alone).
 
-The guard is static, not a scan script. Root `clippy.toml` lists the 50
-scalar transcendentals, `f64::powi` and `f32::powi`, and 30
-`num_complex::Complex` methods in `disallowed-methods`, plus the 22
-transcendental `rand_distr` types in `disallowed-types`. The strict
+The guard is static, not a scan script. Root `clippy.toml` lists 135
+entries in `disallowed-methods`: the 50 scalar transcendentals,
+`f64::powi` and `f32::powi`, 30 `num_complex::Complex` inherent methods,
+27 `num_complex::ComplexFloat` trait methods, and 26 `num_traits::Float`
+trait methods, plus the 22 transcendental `rand_distr` types in
+`disallowed-types`. `num_traits::Pow::pow` is intentionally left
+unbanned because its single trait def-path covers deterministic
+integer-exponent implementations alongside float and complex exponents;
+float and complex exponentiation still routes through `libm`. The strict
 `cargo clippy --workspace --lib --bins --locked -- -D warnings` lanes
 (default, `--all-features`, and `--release`) run in CI and `make lint`,
 so a new production call fails the build. The `--all-targets` lanes keep
@@ -1575,7 +1581,7 @@ so a new production call fails the build. The `--all-targets` lanes keep
 bench oracles are untouched. The allowed primitives above are
 deliberately absent from the list.
 
-Stochastic sampling is the remaining residual, recorded as Phase 2:
+Stochastic sampling is the remaining open residual:
 `rand_distr`'s `StandardNormal`, `LogNormal`, `Exp`, and `Poisson`
 samplers reach the platform libm through `num-traits/std`, so the seeded
 `DistributionKind` and schedule-diversity draws are not yet
@@ -1585,7 +1591,7 @@ use of one of those types outside the annotated seam fails the build. This
 is not a complete stochastic seal: unit-struct samplers (`StandardNormal`,
 `Exp1`) cannot be caught by `disallowed-types`, and unlisted parameterized
 samplers such as `NormalInverseGaussian` and `multi::Dirichlet` also remain
-in the Phase 2 residual. The two existing seam sites are annotated:
+in this stochastic-sampling residual. The two existing seam sites are annotated:
 `DistributionKind::sample` carries a narrow
 `#[expect(clippy::disallowed_types)]`, while the schedule-diversity site
 carries a matching seam comment because Clippy does

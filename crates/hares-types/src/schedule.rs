@@ -296,14 +296,14 @@ impl DistributionKind {
     /// is bitwise identical to the pre-validation sequence.
     #[expect(
         clippy::disallowed_types,
-        reason = "Phase 2 stochastic determinism seam: replacing rand_distr's samplers changes the seeded ChaCha8 draw stream"
+        reason = "remaining stochastic-sampling residual: replacing rand_distr's samplers changes the seeded ChaCha8 draw stream"
     )]
     pub fn sample(&self, rng: &mut ChaCha8Rng) -> Result<f64, HaresError> {
         self.validate()?;
         match self {
             // StandardNormal is a unit struct value expression, so
-            // clippy::disallowed_types does not flag it; it carries the same
-            // Phase 2 seam as the guarded samplers below.
+            // clippy::disallowed_types does not flag it; it belongs to the same
+            // remaining stochastic-sampling residual as the guarded samplers below.
             Self::Gaussian { mean, std_dev } => {
                 let z: f64 = rand_distr::StandardNormal.sample(rng);
                 Ok(mean + std_dev * z)

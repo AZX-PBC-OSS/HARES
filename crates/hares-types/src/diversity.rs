@@ -273,8 +273,8 @@ fn shift_draw(rng: &mut ChaCha8Rng, band: i32) -> i32 {
 /// (`the_fleet_scale_moments_are_the_clamped_lognormals`).
 fn mean_one_lognormal(rng: &mut ChaCha8Rng, sigma: f64, lo: f64, hi: f64) -> f64 {
     // StandardNormal is a unit struct value expression, so
-    // clippy::disallowed_types does not flag it; it carries the same Phase 2
-    // stochastic determinism seam as DistributionKind::sample.
+    // clippy::disallowed_types does not flag it; it belongs to the same
+    // remaining stochastic-sampling residual as DistributionKind::sample.
     let z: f64 = rand_distr::StandardNormal.sample(rng);
     (libm::exp(sigma * (z - sigma / 2.0))).clamp(lo, hi)
 }

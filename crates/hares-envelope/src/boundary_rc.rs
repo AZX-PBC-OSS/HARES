@@ -8475,9 +8475,10 @@ mod tests {
 
         #[test]
         fn complex_norm_avoids_overflow_for_large_magnitudes() {
-            // A naive sqrt(re^2 + im^2) overflows to infinity here; `hypot`
-            // keeps the magnitude finite, which is why the norms route
-            // through it.
+            // `complex_norm` exists for cross-platform determinism, routing
+            // through `libm::hypot` instead of the platform `hypot`; using
+            // `hypot` rather than naive `sqrt(re^2 + im^2)` also preserves
+            // overflow safety here.
             let big = 1e200;
             let expected = 2.0_f64.sqrt() * big;
             let magnitude = complex_norm(Complex::new(big, big));

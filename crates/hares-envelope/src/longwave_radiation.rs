@@ -532,8 +532,17 @@ mod tests {
     #[test]
     fn fourth_power_preserves_legacy_powi_bits() {
         // The migration must not perturb radiation results, including at IEEE
-        // underflow and overflow boundaries where a different multiply order
-        // could otherwise change the result.
+        // underflow/overflow boundaries and inputs where square-and-square
+        // (`(x * x) * (x * x)`) differs from left-associative
+        // (`((x * x) * x) * x`).
+        let order_sensitive = 4.328_810_333_824_956e31_f64;
+        let left_assoc = order_sensitive * order_sensitive * order_sensitive * order_sensitive;
+        assert_ne!(
+            fourth_power(order_sensitive).to_bits(),
+            left_assoc.to_bits(),
+            "order_sensitive input must distinguish square-and-square from left-associative x^4"
+        );
+
         for x in [
             0.0,
             -0.0,
@@ -541,6 +550,8 @@ mod tests {
             -1.0,
             293.15,
             -293.15,
+            order_sensitive,
+            -order_sensitive,
             f64::MIN_POSITIVE,
             1e-320,
             1e300,
