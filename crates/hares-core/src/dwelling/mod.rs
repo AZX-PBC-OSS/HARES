@@ -5206,10 +5206,14 @@ impl Dwelling {
     ///
     /// # Errors
     ///
-    /// `HaresError::InvariantViolation` when the outdoor humidity ratio is
-    /// negative, `HaresError::NanDetected` when any value feeding the
+    /// `HaresError::Control` when a resolved zone is missing from the live
+    /// environment, `HaresError::InvariantViolation` when the outdoor humidity
+    /// ratio is negative or net electrical power is non-finite, and
+    /// `HaresError::NanDetected` when any core physical field feeding the
     /// snapshot (outdoor temperature, zone temperatures, equipment power,
-    /// energy-balance residuals) is non-finite in every build profile.
+    /// energy-balance residuals) is non-finite in every build profile. Step-
+    /// and port-derived diagnostic channels intentionally report `NaN` when
+    /// no completed step is available.
     pub fn telemetry(&self) -> Result<DwellingTelemetry> {
         // The zone metadata is the assembly-time read-back: the same zones,
         // names, types and conditioned flags `resolved_model().zones`
@@ -5368,8 +5372,11 @@ impl Dwelling {
                     tolerance: 0.0,
                 });
             }
-            // NaN screening on every float field before the telemetry snapshot
-            // is emitted.
+            // NaN screening on the core physical snapshot fields (outdoor temp,
+            // zone temps, equipment power, energy-balance residuals, and net
+            // electrical power). Step- and port-derived observation channels
+            // computed below intentionally preserve NaN as their freshness
+            // marker before a completed step or after a restore.
             self.invariant_checker.check_nan_screen(
                 step,
                 &[(

@@ -5266,7 +5266,9 @@ class ActionPlan:
 # batch_step: the actions are a C-contiguous (n_dwellings, action_layout
 # length) float64 buffer protocol view (a numpy array among them), read in
 # place, one row per dwelling, or None to step every dwelling with no
-# actions. A multi-dimensional buffer whose declared shape is not
+# actions. Read-only action buffers are accepted without copying, and an
+# action buffer whose bytes overlap obs_out raises ValueError before any
+# dwelling is touched. A multi-dimensional buffer whose declared shape is not
 # (n_dwellings, action_layout length) raises ValueError naming the
 # expected and the received shape, no coercion: the buffer is read in flat
 # row-major order, so a transposed or reshaped view would land its floats

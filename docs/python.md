@@ -933,8 +933,11 @@ reducing calling-thread allocations 2-3x on eligible batches, while total
 wall-clock latency remains governed by Rayon step execution on small
 single-column layouts. This precompiled action-plan path applies only to a
 batch whose dwelling handles are unique, none of which configures
-`health_policy.max_clamped_actions`, and none of which is mutated
-concurrently for the duration of the call; legacy `batch_step` remains the
+`health_policy.max_clamped_actions`, and where no other thread mutates a
+dwelling or the action buffer while the batch reads it for the duration of
+the call; both `batch_step` and `batch_step_with_plan` accept read-only
+action buffers without copying and reject an action buffer whose bytes
+overlap `obs_out` with `ValueError`. Legacy `batch_step` remains the
 compatibility path outside those preconditions. Legacy `batch_step` also
 compiles its action layout through `ActionPlan` for deterministic sorted
 target dispatch, so it rejects case-variant duplicate fields (for example

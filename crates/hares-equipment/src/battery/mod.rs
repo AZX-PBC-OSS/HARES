@@ -3849,7 +3849,7 @@ impl Equipment for Battery {
         Ok(())
     }
 
-    /// Read-only pre-flight: the capability gate plus the same state-dependent
+    /// Read-only pre-flight: the capability gate plus the same hardware-limit
     /// SOC window checks the apply arm runs, so the windows `check_control`
     /// accepts are exactly the windows `apply_signal` would store. The central
     /// numeric bounds are enforced before this runs.
@@ -3883,9 +3883,9 @@ impl Equipment for Battery {
             } => {
                 // Validate every field before touching `self`: a rejected
                 // signal must leave the prior control state exactly as it
-                // was. The window check is state-dependent (it narrows
-                // against the pack's physical limits), so it runs here rather
-                // than relying on the central numeric bounds alone.
+                // was. `apply_signal` is an independent entry point, so it
+                // runs the pack hardware-limit window check directly rather
+                // than relying on callers having called `validate_signal`.
                 if !active_power_w.is_finite() {
                     return Err(HaresError::Control(
                         "Battery PowerSetpoint active_power_w must be finite".to_string(),

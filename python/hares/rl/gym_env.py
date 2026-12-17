@@ -785,31 +785,45 @@ class DwellingGymEnv(_GYM_BASE):
         return row
 
     def _apply_action(self, action: np.ndarray) -> None:
-        # Discrete columns reject invalid raw values before the extension's
-        # continuous clipping can turn them into a different valid code.
-        for (equipment, field), value in zip(
-            self._action_layout, action, strict=True
+        # Validate finiteness, discrete codes, and every equipment's signal
+        # before clamping/counting or mutating any equipment on the dwelling,
+        # matching VecDwellingGymEnv and native ActionPlan atomic row validation.
+        raw = [float(value) for value in action]
+        for index, ((equipment, field), value) in enumerate(
+            zip(self._action_layout, raw, strict=True)
         ):
+            if not math.isfinite(value):
+                raise ValueError(
+                    f"action value at index {index} for {equipment}.{field} "
+                    f"is not finite: {value}"
+                )
             validate_discrete_action(
-                self._signal_type_by_equipment[equipment], field, float(value)
+                self._signal_type_by_equipment[equipment], field, value
             )
-        # The extension clamps each continuous value to the declared bounds
-        # and counts the clamped values on the dwelling's run health, in
-        # every build: the same record the batch path's steps carry.
-        values = clip_action(
-            self._dwelling,
-            [float(value) for value in action],
-            self._action_layout,
-        )
+        clipped = np.clip(action, self._action_low_arr, self._action_high_arr)
         action_values: dict[str, dict[str, float]] = {}
-        for (equipment, field), value in zip(self._action_layout, values, strict=True):
-            action_values.setdefault(equipment, {})[field] = value
+        for (equipment, field), value in zip(self._action_layout, clipped, strict=True):
+            action_values.setdefault(equipment, {})[field] = float(value)
 
+        signals: list[tuple[str, Any]] = []
         for equipment in sorted(action_values):
             signal = build_control_signal(
                 self._signal_type_by_equipment[equipment],
                 action_values[equipment],
             )
+            try:
+                self._dwelling.check_control(equipment, signal)
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError(str(exc)) from exc
+            signals.append((equipment, signal))
+
+        # The extension clamps each continuous value to the declared bounds
+        # and counts the clamped values on the dwelling's run health, in
+        # every build: the same record the batch path's steps carry.
+        clip_action(self._dwelling, raw, self._action_layout)
+        for equipment, signal in signals:
             self._dwelling.apply_control(equipment, signal)
 
     def reset(

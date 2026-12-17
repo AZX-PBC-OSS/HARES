@@ -135,17 +135,12 @@ fn observe_environment_into(
 /// place, one row per dwelling: the observation path's zero-copy channel
 /// in reverse. A read-only view is accepted (the batch only reads).
 fn readable_f64_buffer(obj: &Bound<'_, PyAny>) -> PyResult<F64Buffer> {
-    let buffer = F64Buffer::get(
+    F64Buffer::get(
         obj,
         "the action buffer must expose a float64 buffer protocol view",
         "the action buffer must be aligned for float64",
-    )?;
-    if !buffer.is_c_contiguous() {
-        return Err(PyValueError::new_err(
-            "the action buffer must be C-contiguous",
-        ));
-    }
-    Ok(buffer)
+        "the action buffer must be C-contiguous",
+    )
 }
 
 /// A writable `f64` view of `obj`'s buffer. The batch's observation
@@ -156,6 +151,7 @@ fn writable_f64_buffer(obj: &Bound<'_, PyAny>) -> PyResult<F64Buffer> {
         obj,
         "the observation buffer must expose a writable float64 buffer protocol view",
         "the observation buffer must be aligned for float64",
+        "the observation buffer must be C-contiguous",
     )?;
     if buffer.readonly() {
         return Err(PyValueError::new_err(
@@ -163,16 +159,6 @@ fn writable_f64_buffer(obj: &Bound<'_, PyAny>) -> PyResult<F64Buffer> {
         ));
     }
     Ok(buffer)
-}
-
-/// The C-contiguity the flat row writes assume.
-fn assert_contiguous_f64(buffer: &F64Buffer) -> PyResult<()> {
-    if !buffer.is_c_contiguous() {
-        return Err(PyValueError::new_err(
-            "the observation buffer must be C-contiguous",
-        ));
-    }
-    Ok(())
 }
 
 /// The observation buffer's base pointer, `Send` for the parallel row
@@ -927,7 +913,6 @@ fn batch_step_impl(
             n_fields,
         )));
     }
-    assert_contiguous_f64(&obs_buffer)?;
 
     // The action and observation buffers must be disjoint: the batch reads
     // the action row while writing the observation row, so an aliased pair
@@ -1526,7 +1511,7 @@ mod tests {
     /// A buffer with the right item count and the wrong declared shape is
     /// refused at the boundary, naming the expected and the received
     /// shape. The batch reads the buffer in flat row-major order as
-    /// `(n_envs, action_width)` rows, so the attack's four floats declared
+    /// `(n_envs, action_width)` rows, so four floats declared
     /// `(1, 4)` for a `(2, 2)` contract would apply both rows' setpoints
     /// to environment 0 and leave environment 1 uncontrolled, with no
     /// diagnostic. A refused call reaches no dwelling.
@@ -1565,9 +1550,9 @@ mod tests {
     /// The transposed batch is refused. A caller whose rows are the
     /// contract's columns hands over a contiguous buffer of the same six
     /// floats with the dimensions swapped; read in flat row-major order,
-    /// every action lands on the wrong dwelling: the attack's probe read
+    /// every action lands on the wrong dwelling, interpreting
     /// a transposed two-column batch as inverted and narrow setpoint
-    /// pairs, each dispatching with a warning, the call Ok. The error
+    /// pairs that each dispatch with a warning while the call returns Ok. The error
     /// names the expected and the received shape. A square batch's
     /// transpose carries the expected declared shape, and no boundary
     /// check can refuse it: its wrongness is the values', not the

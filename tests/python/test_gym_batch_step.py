@@ -412,21 +412,22 @@ def test_batch_step_surfaces_rejected_control_signal_in_info():
     from hares._hares import batch_step
 
     dwelling = make_dwelling(duration_s=600)
-    # Equal heating and cooling setpoints pass central numeric validation but
-    # violate the furnace's equipment-specific gap rule at dispatch.
+    # A cooling setpoint of 25 C passes central numeric validation ([0, 60] C)
+    # and the water heater's THERMAL_SETPOINT capability check, then fails at
+    # dispatch because a water heater has no cooling setpoint.
     results = batch_step(
         [dwelling],
-        array("d", [21.0, 21.0]),
+        array("d", [25.0]),
         [_plan(dwelling)],
-        [("Gas Furnace", "cool_c"), ("Gas Furnace", "heat_c")],
-        {"Gas Furnace": "ThermalSetpoint"},
-        _SETPOINT_BOUNDS * 2,
+        [("Electric Resistance Water Heater", "cool_c")],
+        {"Electric Resistance Water Heater": "ThermalSetpoint"},
+        _SETPOINT_BOUNDS,
         _zero_buffer(1, len(_OBS_FIELDS)),
     )
     info = results[0]["info"]
     assert info["warning_count"] >= 1
     assert any("control apply failed" in w for w in info["warnings"])
-    assert any("Gas Furnace" in w for w in info["warnings"])
+    assert any("Electric Resistance Water Heater" in w for w in info["warnings"])
     assert dwelling.take_warnings() == []
 
 
@@ -766,6 +767,9 @@ def test_batch_step_with_plan_dispatches_the_expanded_signals():
     ]
     for plan, action in cases:
         dwelling = _multi_zone_dwelling()
+        # Drain construction notices so warning_count reflects only this step's
+        # dispatch and execution.
+        dwelling.take_warnings()
         rows = batch_step_with_plan(
             [dwelling],
             array("d", action),
@@ -775,6 +779,11 @@ def test_batch_step_with_plan_dispatches_the_expanded_signals():
             True,
         )
         assert rows[0]["info"].get("error_msg") is None, (plan.layout, rows[0])
+        assert rows[0]["info"]["warning_count"] == 0, (plan.layout, rows[0])
+        assert "control apply failed" not in " ".join(rows[0]["info"].get("warnings", ())), (
+            plan.layout,
+            rows[0],
+        )
 
 
 def _cold_water_heater_pair():
@@ -1225,16 +1234,26 @@ def test_batch_step_refuses_an_observation_buffer_with_the_wrong_shape(use_plan)
 
 
 @pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
-def test_batch_step_refuses_mismatched_observation_fields(use_plan):
-    """Equal-width plans still must describe one shared observation schema."""
+@pytest.mark.parametrize(
+    ("first_fields", "second_fields"),
+    [
+        (["total_power_w"], ["outdoor_temp"]),
+        (["total_power_w", "outdoor_temp"], ["outdoor_temp", "total_power_w"]),
+    ],
+    ids=["disjoint-fields", "reordered-fields"],
+)
+def test_batch_step_refuses_mismatched_observation_fields(
+    use_plan, first_fields, second_fields
+):
+    """Equal-width plans still must describe one shared ordered observation schema."""
     from hares._hares import ActionPlan, batch_step, batch_step_with_plan
 
     dwellings = [make_dwelling(duration_s=600) for _ in range(2)]
     plans = [
-        _plan(dwellings[0], ["total_power_w"]),
-        _plan(dwellings[1], ["outdoor_temp"]),
+        _plan(dwellings[0], first_fields),
+        _plan(dwellings[1], second_fields),
     ]
-    buffer = _zero_buffer(2, 1)
+    buffer = _zero_buffer(2, len(first_fields))
     before = bytes(buffer)
 
     with pytest.raises(ValueError, match="same field list"):
@@ -1246,6 +1265,60 @@ def test_batch_step_refuses_mismatched_observation_fields(use_plan):
             batch_step(dwellings, None, plans, [], {}, [], buffer, False)
 
     assert bytes(buffer) == before
+    assert all(dwelling.telemetry().timestep_index == 0 for dwelling in dwellings)
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_batch_step_refuses_strided_action_and_observation_buffers(use_plan):
+    """Non-C-contiguous (strided) float64 views are refused for both action and
+    observation buffers before any dwelling steps."""
+    np = pytest.importorskip("numpy")
+    from hares._hares import batch_step, batch_step_with_plan
+
+    dwellings = [make_dwelling(duration_s=600) for _ in range(2)]
+    plans = [_plan(dwelling) for dwelling in dwellings]
+    valid_actions = np.array([[21.0], [21.0]], dtype=np.float64)
+    strided_actions = np.full((2, 2), 21.0, dtype=np.float64)[:, ::2]
+    assert not strided_actions.flags.c_contiguous
+
+    valid_obs = np.zeros((2, len(_OBS_FIELDS)), dtype=np.float64)
+    strided_obs = np.zeros((2, 2 * len(_OBS_FIELDS)), dtype=np.float64)[:, ::2]
+    assert not strided_obs.flags.c_contiguous
+
+    with pytest.raises(ValueError, match="C-contiguous"):
+        if use_plan:
+            batch_step_with_plan(
+                dwellings, strided_actions, plans, _heating_plan(), valid_obs, False
+            )
+        else:
+            batch_step(
+                dwellings,
+                strided_actions,
+                plans,
+                _HEATING_LAYOUT,
+                _THERMAL_SIGNAL_TYPES,
+                _SETPOINT_BOUNDS,
+                valid_obs,
+                False,
+            )
+
+    with pytest.raises(ValueError, match="C-contiguous"):
+        if use_plan:
+            batch_step_with_plan(
+                dwellings, valid_actions, plans, _heating_plan(), strided_obs, False
+            )
+        else:
+            batch_step(
+                dwellings,
+                valid_actions,
+                plans,
+                _HEATING_LAYOUT,
+                _THERMAL_SIGNAL_TYPES,
+                _SETPOINT_BOUNDS,
+                strided_obs,
+                False,
+            )
+
     assert all(dwelling.telemetry().timestep_index == 0 for dwelling in dwellings)
 
 
@@ -2047,6 +2120,9 @@ def test_assembled_loop_dispatches_the_expanded_signal_vocabulary():
     from hares._hares import ActionPlan, batch_step_with_plan
 
     dwelling = _assembled_dwelling()
+    # Drain construction notices so each dispatched step's warning_count
+    # catches any dispatch-time control rejection.
+    dwelling.take_warnings()
     plan = dwelling.observation_plan(list(_ASSEMBLED_FIELDS))
     # Each assembled field carries its declared SI unit, in plan order.
     assert plan.field_units == [
@@ -2099,6 +2175,11 @@ def test_assembled_loop_dispatches_the_expanded_signal_vocabulary():
         )
         row = rows[0]
         assert row["info"].get("error_msg") is None, (step_index, row["info"])
+        assert row["info"]["warning_count"] == 0, (step_index, row["info"])
+        assert "control apply failed" not in " ".join(row["info"].get("warnings", ())), (
+            step_index,
+            row["info"],
+        )
         assert row["step"] is not None
         assert dwelling.telemetry().timestep_index == step_index + 1
 
@@ -2270,7 +2351,7 @@ def test_assembled_checkpoint_restore_reports_nan_until_the_next_step():
         assert math.isfinite(row[field]), field
 
     checkpoint = dwelling.save_checkpoint()
-    assert json.loads(checkpoint)["format_version"] == 33
+    assert json.loads(checkpoint)["format_version"] == 34
 
     # Move the pack without naming any bounds, then restore. The hard
     # discharge after the restore is unbounded too: landing on the saved

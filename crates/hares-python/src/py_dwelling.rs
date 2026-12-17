@@ -2331,6 +2331,7 @@ impl PyDwelling {
             out,
             "the observation row must expose a writable float64 buffer protocol view",
             "the observation row must be aligned for float64",
+            "the observation row must be C-contiguous",
         )?;
         if buffer.readonly() {
             return Err(PyValueError::new_err(

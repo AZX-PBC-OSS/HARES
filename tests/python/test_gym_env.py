@@ -4041,3 +4041,89 @@ def test_vec_env_failed_row_error_msg_and_exception_match_across_all_paths(
     legacy = run_two_steps("legacy")
     fallback = run_two_steps("fallback")
     assert planned == legacy == fallback
+
+
+def test_single_env_rejects_invalid_row_atomically_without_mutating_earlier_equipment():
+    """When a later equipment signal in an action row fails validation,
+    DwellingGymEnv._apply_action leaves earlier equipment in the same row
+    untouched (no stale queued control on the dwelling)."""
+    action_config = {
+        "Electric Resistance Water Heater": ["setpoint_c"],
+        "Gas Furnace": ["cool_c"],
+    }
+    env = DwellingGymEnv(
+        config=_DWELLING_CONFIG,
+        observation_fields=_OBS_FIELDS,
+        action_space_config=action_config,
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    control_env = DwellingGymEnv(
+        config=_DWELLING_CONFIG,
+        observation_fields=_OBS_FIELDS,
+        action_space_config=action_config,
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    witness_env = DwellingGymEnv(
+        config=_DWELLING_CONFIG,
+        observation_fields=_OBS_FIELDS,
+        action_space_config=action_config,
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    env.reset(seed=0)
+    control_env.reset(seed=0)
+    witness_env.reset(seed=0)
+
+    # Confirm alphabetical dispatch order: water heater precedes Gas Furnace.
+    assert env._action_layout == [
+        ("Electric Resistance Water Heater", "setpoint_c"),
+        ("Gas Furnace", "cool_c"),
+    ]
+
+    # Positive witness: raising the water heater setpoint to 75 C turns on the
+    # resistance element on step 1, observably changing its electric power
+    # relative to the uncontrolled twin.
+    witness_env.step(np.array([75.0, 24.0], dtype=np.float64))
+    witness_wh_power = next(
+        eq.core_output.electric_w
+        for eq in witness_env.dwelling.equipment()
+        if eq.name == "Electric Resistance Water Heater"
+    )
+
+    # Bad row: valid water-heater setpoint followed by an out-of-range cooling
+    # setpoint (70 C passes (-50, 80) action bounds but fails ThermalSetpoint
+    # validation inside check_control).
+    bad_action = np.array([75.0, 70.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="cooling_setpoint_c"):
+        env.step(bad_action)
+
+    assert env.dwelling.telemetry().timestep_index == 0
+    assert env.dwelling.health().clamped_actions == 0
+
+    # Stepping the underlying dwelling directly without another env.step
+    # exposes any leaked queued control on the water heater.
+    after_rejection = env.dwelling.step()
+    uncontrolled = control_env.dwelling.step()
+    rejected_wh_power = next(
+        eq.core_output.electric_w
+        for eq in env.dwelling.equipment()
+        if eq.name == "Electric Resistance Water Heater"
+    )
+    uncontrolled_wh_power = next(
+        eq.core_output.electric_w
+        for eq in control_env.dwelling.equipment()
+        if eq.name == "Electric Resistance Water Heater"
+    )
+    assert witness_wh_power is not None and uncontrolled_wh_power is not None
+    assert witness_wh_power > uncontrolled_wh_power, (
+        "the witness setpoint must observably energize the water heater"
+    )
+    assert rejected_wh_power == uncontrolled_wh_power, (
+        "rejected row must not leave a stale setpoint queued on the water heater"
+    )
+    assert (
+        struct.pack("<d", after_rejection["net_electric_power_w"])
+        == struct.pack("<d", uncontrolled["net_electric_power_w"])
+    )
