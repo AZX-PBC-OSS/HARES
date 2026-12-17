@@ -550,6 +550,97 @@ impl DefrostResult {
     }
 }
 
+/// Weather- and rating-driven defrost state for one step, independent of the
+/// step's compressor capacity and runtime fraction.
+///
+/// [`evaluate_defrost_weather`] computes it from the outdoor psychrometrics,
+/// the defrost configuration, and the heat pump's rated capacity only. The
+/// capacity-dependent `q_defrost_w` (for the resistive strategy) and
+/// `extra_power_w` are composed at the call site through [`Self::resolve`].
+/// The committing `step_inner` evaluates it once and threads the value into
+/// the discrete-cycle advance and `compute_step`; the pure staging and
+/// interlock previews recompute it through the same function, so every
+/// consumer reads one frost state and the psychrometric solve runs at most
+/// once per evaluation.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DefrostWeatherEval {
+    /// Whether defrost conditions hold: outdoor below the activation threshold
+    /// and a positive rated capacity. The caller gates this on the compressor
+    /// actually running.
+    pub(crate) active: bool,
+    /// Fraction of the step spent in defrost.
+    pub(crate) time_fraction: f64,
+    /// Capacity multiplier from the defrost penalty.
+    pub(crate) capacity_multiplier: f64,
+    /// Power multiplier from the defrost penalty.
+    pub(crate) power_multiplier: f64,
+    /// Melt term at the rated capacity [W], the term the post-defrost ceiling
+    /// subtracts (or, for the resistive strategy, adds when the element's zone
+    /// share heats the zone).
+    pub(crate) q_defrost_w: f64,
+    /// Runtime-scaled defrost power at unit runtime fraction [W].
+    pub(crate) runtime_scaled_power_w: f64,
+    /// Fixed configured defrost power term [W], not scaled by runtime.
+    pub(crate) fixed_power_w: f64,
+}
+
+impl DefrostWeatherEval {
+    /// The no-defrost state: inactive with neutral multipliers.
+    pub(crate) fn inactive() -> Self {
+        Self {
+            active: false,
+            capacity_multiplier: 1.0,
+            power_multiplier: 1.0,
+            ..Self::default()
+        }
+    }
+
+    /// Defrost electric draw at the supplied compressor runtime fraction.
+    /// Kept available even when current weather no longer activates defrost:
+    /// an already-running discrete event still consumes this power while its
+    /// elapsed-time phase completes. Pure.
+    pub(crate) fn power_at_runtime(&self, runtime_fraction: f64) -> f64 {
+        self.runtime_scaled_power_w * runtime_fraction + self.fixed_power_w
+    }
+
+    /// Compose the capacity- and runtime-dependent [`DefrostResult`] from this
+    /// weather evaluation. `current_capacity_w` is the compressor's delivered
+    /// heating capacity this step; a non-positive value means the compressor
+    /// is not running, so defrost is inactive. Pure.
+    pub(crate) fn resolve(
+        &self,
+        config: &DefrostConfig,
+        current_capacity_w: f64,
+        runtime_fraction: f64,
+    ) -> DefrostResult {
+        if !self.active || current_capacity_w <= 0.0 {
+            return DefrostResult::inactive();
+        }
+        // The resistive element's zone share scales with the runtime fraction,
+        // so its melt term is recomposed here; every other strategy's melt term
+        // is fixed by the weather and rated capacity.
+        let q_defrost_w = if config.control == DefrostControl::Timed
+            && config.strategy == DefrostStrategy::Resistive
+        {
+            let (zone_w, _) = resistive_defrost_destination(
+                config.resistive_defrost_capacity_w * self.time_fraction * runtime_fraction,
+                config.resistive_defrost_zone_fraction,
+            );
+            -zone_w
+        } else {
+            self.q_defrost_w
+        };
+        DefrostResult {
+            active: true,
+            time_fraction: self.time_fraction,
+            capacity_multiplier: self.capacity_multiplier,
+            power_multiplier: self.power_multiplier,
+            q_defrost_w,
+            extra_power_w: self.power_at_runtime(runtime_fraction),
+        }
+    }
+}
+
 /// Per-step weather and capacity inputs to [`evaluate_defrost`], grouped so
 /// the stateless defrost model's signature stays readable.
 #[derive(Clone, Copy, Debug)]
@@ -593,23 +684,38 @@ pub fn evaluate_defrost(
     config: &DefrostConfig,
     inputs: DefrostInputs,
 ) -> crate::Result<DefrostResult> {
+    let weather = evaluate_defrost_weather(config, inputs, false)?;
+    Ok(weather.resolve(config, inputs.current_capacity_w, inputs.runtime_fraction))
+}
+
+/// Evaluate the weather- and rating-driven defrost state for a step.
+///
+/// [`DefrostWeatherEval`] carries everything that does not depend on the
+/// step's compressor capacity or runtime fraction; [`evaluate_defrost`]
+/// composes the full [`DefrostResult`] from it. The psychrometric solve runs
+/// here exactly once, so callers that need both the frost state and the
+/// capacity-dependent result share one evaluation. `continuing_discrete_event`
+/// retains the power terms when weather turns inactive during an active event;
+/// ordinary inactive weather still returns before the psychrometric solve.
+pub(crate) fn evaluate_defrost_weather(
+    config: &DefrostConfig,
+    inputs: DefrostInputs,
+    continuing_discrete_event: bool,
+) -> crate::Result<DefrostWeatherEval> {
     let DefrostInputs {
         outdoor_db_c,
         outdoor_humidity_ratio,
         pressure_pa,
         inlet_wb_c,
         rated_capacity_w,
-        current_capacity_w,
-        runtime_fraction,
+        ..
     } = inputs;
     if config.uses_inlet_wet_bulb(outdoor_db_c) && inlet_wb_c.is_none() {
         return Err(missing_inlet_wet_bulb_error());
     }
-    if outdoor_db_c >= config.max_oat_defrost_c
-        || current_capacity_w <= 0.0
-        || rated_capacity_w <= 0.0
-    {
-        return Ok(DefrostResult::inactive());
+    let active = outdoor_db_c < config.max_oat_defrost_c;
+    if rated_capacity_w <= 0.0 || (!active && !continuing_discrete_event) {
+        return Ok(DefrostWeatherEval::inactive());
     }
 
     // Shared coil temperature and delta-humidity computation used by both modes.
@@ -635,31 +741,30 @@ pub fn evaluate_defrost(
                 * (DEFROST_REFERENCE_TEMP_C - outdoor_db_c)
                 * (rated_capacity_w / DEFROST_CAPACITY_UNIT_FACTOR);
 
-            // Use post-defrost capacity for extra power calculation
-            // (OCHRE HVAC.py L1162: power_defrost uses capacity after defrost reduction).
-            let post_defrost_cap_w =
-                (current_capacity_w * capacity_multiplier - q_defrost_w).max(0.0);
-            let extra_power_w = DEFROST_EIR_TEMP_MODIFIER
-                * (post_defrost_cap_w / DEFROST_CAPACITY_UNIT_FACTOR)
-                * time_fraction
-                + config.defrost_power_w;
+            // EnergyPlus DXCoils.cc:11367, 11514: the reverse-cycle defrost draw
+            // is `DefrostEIRTempModFac * (RatedCap / 1.01667) * FractionalDefrostTime`
+            // and is later scaled by the compressor runtime fraction.
+            let runtime_scaled_power_w = DEFROST_EIR_TEMP_MODIFIER
+                * (rated_capacity_w / DEFROST_CAPACITY_UNIT_FACTOR)
+                * time_fraction;
 
-            Ok(DefrostResult {
-                active: true,
+            Ok(DefrostWeatherEval {
+                active,
                 time_fraction,
                 capacity_multiplier,
                 power_multiplier,
                 q_defrost_w,
-                extra_power_w,
+                runtime_scaled_power_w,
+                fixed_power_w: config.defrost_power_w,
             })
         }
 
-        DefrostControl::Disabled => Ok(DefrostResult::inactive()),
+        DefrostControl::Disabled => Ok(DefrostWeatherEval::inactive()),
 
         DefrostControl::Timed => {
             let time_fraction = config.defrost_time_fraction;
             if time_fraction <= 0.0 {
-                return Ok(DefrostResult::inactive());
+                return Ok(DefrostWeatherEval::inactive());
             }
 
             // Timed mode multipliers from EnergyPlus / DOE-2.
@@ -672,7 +777,7 @@ pub fn evaluate_defrost(
                 - TIMED_DEFROST_PWR_MULT_SLOPE * delta_omega)
                 .clamp(0.0, 1.0);
 
-            let (q_defrost_w, extra_power_w) = match config.strategy {
+            let (q_defrost_w, runtime_scaled_power_w) = match config.strategy {
                 DefrostStrategy::ReverseCycle => {
                     let q = 0.01
                         * time_fraction
@@ -695,36 +800,32 @@ pub fn evaluate_defrost(
 
                     let power = defrost_eir
                         * (rated_capacity_w / DEFROST_CAPACITY_UNIT_FACTOR)
-                        * time_fraction
-                        * runtime_fraction
-                        + config.defrost_power_w * time_fraction;
-
+                        * time_fraction;
                     (q, power)
                 }
                 DefrostStrategy::Resistive => {
-                    let power =
-                        config.resistive_defrost_capacity_w * time_fraction * runtime_fraction
-                            + config.defrost_power_w * time_fraction;
                     // The element heats the outdoor coil; the configured zone
                     // fraction is cabinet leakage. A negative q_defrost_w
                     // adds the zone share when the heater applies
                     // `capacity * multiplier - q_defrost_w`; the remainder is
-                    // frost-melt loss.
+                    // frost-melt loss. The zone share scales with the runtime
+                    // fraction and is recomposed in `resolve`.
                     let (zone_w, _) = resistive_defrost_destination(
-                        config.resistive_defrost_capacity_w * time_fraction * runtime_fraction,
+                        config.resistive_defrost_capacity_w * time_fraction,
                         config.resistive_defrost_zone_fraction,
                     );
-                    (-zone_w, power)
+                    (-zone_w, config.resistive_defrost_capacity_w * time_fraction)
                 }
             };
 
-            Ok(DefrostResult {
-                active: true,
+            Ok(DefrostWeatherEval {
+                active,
                 time_fraction,
                 capacity_multiplier,
                 power_multiplier,
                 q_defrost_w,
-                extra_power_w,
+                runtime_scaled_power_w,
+                fixed_power_w: config.defrost_power_w * time_fraction,
             })
         }
     }
@@ -802,6 +903,76 @@ mod defrost_tests {
             (result.power_multiplier - expected_pwr).abs() < 1e-12,
             "power_multiplier {:.6} != expected {expected_pwr:.6}",
             result.power_multiplier
+        );
+    }
+
+    /// OnDemand defrost extra power follows the EnergyPlus `DXCoils.cc:11367,
+    /// 11514` equation `0.1528 * (rated / 1.01667) * time_fraction * RTF`
+    /// instead of the pre-fix post-defrost-capacity form. The quantitative
+    /// anchor is a 10 kW ASHP at -10 C and 80% relative humidity: the
+    /// saturated-load draw is 42.2691208782 W and the 3.0 kW (RTF 0.6714)
+    /// draw is 28.38 W.
+    #[test]
+    fn on_demand_extra_power_matches_energyplus_with_runtime_fraction() {
+        // Humidity ratio at -10 C and 80% relative humidity.
+        let psat = hares_physics::psychrometrics::saturation_pressure_pa(-10.0);
+        let rh = 0.8;
+        let w = hares_physics::psychrometrics::EPSILON * rh * psat / (P_PA - rh * psat);
+
+        let cfg = on_demand_config();
+        let inputs = |runtime_fraction: f64| DefrostInputs {
+            outdoor_db_c: -10.0,
+            outdoor_humidity_ratio: w,
+            pressure_pa: P_PA,
+            inlet_wb_c: None,
+            rated_capacity_w: 10_000.0,
+            current_capacity_w: 5_886.0,
+            runtime_fraction,
+        };
+
+        let saturated = evaluate_defrost(&cfg, inputs(1.0));
+        let expected = DEFROST_EIR_TEMP_MODIFIER
+            * (10_000.0 / DEFROST_CAPACITY_UNIT_FACTOR)
+            * saturated.time_fraction;
+        assert!(
+            (saturated.extra_power_w - expected).abs() < 1e-9,
+            "saturated defrost power {:.12} != EnergyPlus {expected:.12}",
+            saturated.extra_power_w
+        );
+        assert!(
+            (saturated.extra_power_w - 42.269_120_878_2).abs() < 1e-6,
+            "saturated defrost power must hit the anchor 42.2691208782 W, got {:.12}",
+            saturated.extra_power_w
+        );
+
+        let part_load = evaluate_defrost(&cfg, inputs(0.6714));
+        let expected_part = DEFROST_EIR_TEMP_MODIFIER
+            * (10_000.0 / DEFROST_CAPACITY_UNIT_FACTOR)
+            * part_load.time_fraction
+            * 0.6714;
+        assert!(
+            (part_load.extra_power_w - expected_part).abs() < 1e-9,
+            "part-load defrost power {:.12} != EnergyPlus {expected_part:.12}",
+            part_load.extra_power_w
+        );
+        assert!(
+            (part_load.extra_power_w - 28.38).abs() < 1e-2,
+            "part-load defrost power must hit the anchor 28.38 W, got {:.12}",
+            part_load.extra_power_w
+        );
+
+        // The pre-fix formula scaled by the post-defrost capacity instead of
+        // the rated capacity and ignored the runtime fraction, under-reporting
+        // the draw. The saturated case pins the gap.
+        let post_defrost_cap_w =
+            (5_886.0 * saturated.capacity_multiplier - saturated.q_defrost_w).max(0.0);
+        let pre_fix = DEFROST_EIR_TEMP_MODIFIER
+            * (post_defrost_cap_w / DEFROST_CAPACITY_UNIT_FACTOR)
+            * saturated.time_fraction;
+        assert!(
+            saturated.extra_power_w > pre_fix * 1.5,
+            "the fix must roughly double the saturated draw: {:.4} W vs pre-fix {pre_fix:.4} W",
+            saturated.extra_power_w
         );
     }
 

@@ -12,13 +12,13 @@ use common::hvac::{
 };
 use hares_equipment::hvac::heating_config::IdealCapacityModeConfig;
 use hares_equipment::{
-    CentralAirConditionerConfig, DuctConfig, ElectricFurnaceConfig, EquipmentConfig,
+    CentralAirConditionerConfig, DuctConfig, ElectricFurnaceConfig, Equipment, EquipmentConfig,
     EquipmentRegistry, HeatPumpCommonConfig, HeatPumpHeaterConfig, HvacSetpointConfig,
     IdealHvacConfig, RejectUnknownKeys,
 };
 use hares_types::{
-    ControlSignal, DRLevel, HumidityAccumulator, OperatingMode, PortSlots, ScheduleSourceConfig,
-    ThermalAccumulator, ZoneId, telemetry_keys as tk,
+    ControlSignal, DRLevel, EnvironmentState, HumidityAccumulator, OperatingMode, PortSlots,
+    ScheduleSourceConfig, ThermalAccumulator, ZoneId, telemetry_keys as tk,
 };
 
 // ---------------------------------------------------------------------------
@@ -135,6 +135,28 @@ fn ashp_heater_lockout_config(
         },
     )
     .unwrap()
+}
+
+/// Drive a unit to its first accumulating-to-defrosting transition through the
+/// real control and step entry points, leaving it at the start of that event.
+fn enter_discrete_defrost(eq: &mut dyn Equipment, env: &mut EnvironmentState, request_w: f64) {
+    for _ in 0..200 {
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: request_w,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(env);
+        let before = eq.telemetry().get(tk::DEFROST_CYCLE_STATE) == Some(1.0);
+        let mut ports = ports_for_zone1();
+        eq.step(env, Duration::from_secs(60), &mut ports).unwrap();
+        let after = eq.telemetry().get(tk::DEFROST_CYCLE_STATE) == Some(1.0);
+        if !before && after {
+            return;
+        }
+        env.current_time += ChronoDuration::seconds(60);
+    }
+    panic!("the fixture must enter a discrete defrost event");
 }
 
 /// The pure Step 1c preview returns exactly the call the committing pass lands
@@ -1440,8 +1462,11 @@ fn heat_pump_backup_delivers_through_a_zero_load_fraction() {
         // request does not.
         (12_000.0, 7_000.0, 0.0, true),
         // LoadFraction(0) removes fan draw but not its pre-scaling residual
-        // contribution. Only the residual ER draw counts against this cap.
-        (12_000.0, 3_700.0, 300.0, true),
+        // contribution. Only the residual ER draw counts against this cap;
+        // here the defrost-reduced compressor capacity leaves a residual above
+        // the cap, so the backup is shed and the curtailed compressor delivers
+        // nothing.
+        (12_000.0, 3_700.0, 300.0, false),
     ] {
         let cfg = ashp_heater_lockout_config("ashp_backup_load", 8_000.0, -100.0, fan_power_w);
         let mut eq = EquipmentRegistry::new()
@@ -1608,6 +1633,45 @@ fn heat_pump_variable_speed_backup_uses_the_capacity_limited_ceiling() {
         env.current_time += ChronoDuration::seconds(60);
     }
     assert!(saw_defrost, "the fixture must reach a defrost step");
+}
+
+/// A single-speed backup request is measured against the same externally
+/// capped compressor ceiling in staging, preview, and the committing step.
+#[test]
+fn heat_pump_single_speed_backup_uses_the_capacity_limited_ceiling() {
+    let base = ashp_heater_lockout_config("ashp_single_speed_capacity_limit", 8_000.0, -100.0, 0.0);
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.er_lockout_temp_c = Some(100.0);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut env = env_with_timestep(18.0, 300);
+    env.weather.outdoor_temp_c = 8.0;
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.5 })
+        .unwrap();
+    eq.prepare_control(&env);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 7_500.0,
+        degraded: false,
+    })
+    .unwrap();
+
+    assert!(eq.preview_hvac_call(&env));
+    assert!(eq.ideal_capacity_has_delivery(&env, 21.0, 7_500.0));
+    assert_eq!(eq.update_control(&env), OperatingMode::HeatingHPAndER);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+    let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+    let er_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+    assert!(hp_w < 7_500.0, "the external ceiling must clip the coil");
+    assert!(er_w > 0.0, "backup must fill the capped residual");
+    assert!(
+        (hp_w + er_w - 7_500.0).abs() < 1e-6,
+        "compressor plus backup must meet the request, got {hp_w} + {er_w} W"
+    );
 }
 
 /// The power limit sheds the on/off backup element first, so an ER-only heat
@@ -1786,8 +1850,13 @@ fn heat_pump_forced_backup_requires_residual_demand_when_the_compressor_is_curta
         (20_000.0, 1_000_000.0, 1.0, 0.0, true),
         (12_000.0, 7_000.0, 1.0, 0.0, true),
         (7_500.0, 1_000_000.0, 0.5, 0.0, true),
-        (8_200.0, 1_000_000.0, 1.0, 300.0, false),
-        (12_000.0, 3_700.0, 1.0, 300.0, true),
+        // The request exceeds the defrost-reduced compressor capacity, so the
+        // backup fires to fill the residual after fan heat.
+        (8_200.0, 1_000_000.0, 1.0, 300.0, true),
+        // The defrost-reduced compressor capacity leaves a residual above the
+        // 3.7 kW cap, so the backup is shed and the curtailed compressor
+        // delivers nothing.
+        (12_000.0, 3_700.0, 1.0, 300.0, false),
     ] {
         let cfg = ashp_heater_lockout_config("ashp_forced_er_residual", 8_000.0, 10.0, fan_power_w);
         let mut eq = EquipmentRegistry::new()
@@ -2079,6 +2148,354 @@ fn heat_pump_reverse_cycle_defrost_delivery_follows_fan_heat() {
             );
             assert!(exit_seen, "the fixture must reach the defrost-exit step");
         }
+    }
+}
+
+/// An active defrost event keeps ownership of the coil when outdoor weather
+/// crosses the activation threshold. Preview and staging must predict the
+/// continuing event so backup, not a phantom compressor call, serves the load.
+#[test]
+fn heat_pump_defrost_continues_when_weather_warms_mid_event() {
+    let base = ashp_reverse_cycle_defrost_config(0.0);
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.backup_capacity_w = Some(8_000.0);
+    typed.er_lockout_temp_c = Some(100.0);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut env = env_with_timestep(18.0, 60);
+    env.weather.outdoor_temp_c = -5.0;
+    env.weather.outdoor_humidity_ratio = 0.005;
+    env.weather.outdoor_wet_bulb_c = -6.0;
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+
+    enter_discrete_defrost(&mut *eq, &mut env, 5_000.0);
+
+    env.current_time += ChronoDuration::seconds(60);
+    env.weather.outdoor_temp_c = 8.0;
+    eq.prepare_control(&env);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    assert!(eq.preview_hvac_call(&env));
+    assert!(eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0));
+    assert_eq!(
+        eq.update_control(&env),
+        OperatingMode::HeatingHPAndER,
+        "the continuing event leaves no compressor heat, so backup must engage"
+    );
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(eq.telemetry().get(tk::DEFROST_CYCLE_STATE), Some(1.0));
+    assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+    assert!(
+        eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W).unwrap_or(0.0) > 0.0,
+        "the continuing reverse-cycle event must still meter compressor draw"
+    );
+    assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W), Some(5_000.0));
+}
+
+/// Discrete resistive defrost heat counts as delivery without backup and
+/// reduces the residual when backup is configured, rather than stacking on top
+/// of a full-request element call.
+#[test]
+fn heat_pump_resistive_defrost_heat_reduces_backup_residual() {
+    for (backup_w, request_w, expected_w, expected_mode) in [
+        (8_000.0, 5_000.0, 5_000.0, OperatingMode::HeatingHPAndER),
+        (0.0, 5_000.0, 500.0, OperatingMode::HeatingHP),
+        (8_000.0, 500.0, 500.0, OperatingMode::HeatingHP),
+    ] {
+        let base = ashp_reverse_cycle_defrost_config(0.0);
+        let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+        typed.common.backup_capacity_w = Some(backup_w);
+        typed.er_lockout_temp_c = Some(100.0);
+        typed.defrost.strategy = hares_equipment::DefrostStrategy::Resistive;
+        typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+        typed.defrost.resistive_defrost_zone_fraction = 0.5;
+        let cfg = EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed)
+            .unwrap();
+        let mut env = env_with_timestep(18.0, 60);
+        env.weather.outdoor_temp_c = -5.0;
+        env.weather.outdoor_humidity_ratio = 0.005;
+        env.weather.outdoor_wet_bulb_c = -6.0;
+        let mut eq = EquipmentRegistry::new()
+            .create("ASHP Heater", cfg.clone())
+            .unwrap();
+        eq.init(&cfg, &env).unwrap();
+
+        enter_discrete_defrost(&mut *eq, &mut env, request_w);
+
+        env.current_time += ChronoDuration::seconds(60);
+        eq.prepare_control(&env);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: request_w,
+            degraded: false,
+        })
+        .unwrap();
+        assert!(
+            eq.preview_hvac_call(&env),
+            "resistive defrost heat must preview delivery with backup {backup_w} W"
+        );
+        assert!(eq.ideal_capacity_has_delivery(&env, 21.0, request_w));
+        eq.update_control(&env);
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+        assert_eq!(
+            eq.telemetry().get(tk::ER_CAPACITY_W),
+            Some(expected_w),
+            "backup {backup_w} W must fill only the residual after 500 W of defrost heat"
+        );
+        assert_eq!(
+            eq.core_output().state.operating_mode,
+            Some(expected_mode),
+            "a zero backup residual must not report combined operation"
+        );
+    }
+}
+
+/// Shedding backup under a power limit preserves the resistive-defrost zone
+/// share and its telemetry instead of deleting it with the backup heat.
+#[test]
+fn heat_pump_power_limit_sheds_backup_without_deleting_defrost_heat() {
+    let base = ashp_reverse_cycle_defrost_config(0.0);
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.backup_capacity_w = Some(8_000.0);
+    typed.er_lockout_temp_c = Some(100.0);
+    typed.defrost.strategy = hares_equipment::DefrostStrategy::Resistive;
+    typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+    typed.defrost.resistive_defrost_zone_fraction = 0.5;
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut env = env_with_timestep(18.0, 60);
+    env.weather.outdoor_temp_c = -5.0;
+    env.weather.outdoor_humidity_ratio = 0.005;
+    env.weather.outdoor_wet_bulb_c = -6.0;
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+    enter_discrete_defrost(&mut *eq, &mut env, 5_000.0);
+
+    env.current_time += ChronoDuration::seconds(60);
+    eq.apply_control(&ControlSignal::PowerLimit {
+        max_power_w: 2_000.0,
+        ramp_rate_w_per_s: None,
+    })
+    .unwrap();
+    eq.prepare_control(&env);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    assert!(eq.preview_hvac_call(&env));
+    assert!(eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0));
+    eq.update_control(&env);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+    assert_eq!(ports.thermal[0].sensible_gain_w, 500.0);
+    assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W), Some(500.0));
+    assert_eq!(eq.telemetry().get(tk::BACKUP_ER_KW), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(1_000.0));
+}
+
+/// Continuous defrost delivery agrees with commit across power-limit boundaries.
+#[test]
+fn heat_pump_continuous_defrost_delivery_matches_commit_across_power_limits() {
+    for control in [
+        hares_equipment::DefrostControl::OnDemand,
+        hares_equipment::DefrostControl::Timed,
+    ] {
+        for strategy in [
+            hares_equipment::DefrostStrategy::ReverseCycle,
+            hares_equipment::DefrostStrategy::Resistive,
+        ] {
+            let mut saw_delivery = false;
+            let mut saw_shed = false;
+            for power_limit_w in [500.0, 1_000.0, 1_250.0, 2_000.0, 4_000.0, 1_000_000.0] {
+                let base =
+                    ashp_heater_lockout_config("ashp_continuous_defrost", 8_000.0, -100.0, 300.0);
+                let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+                typed.defrost.control = control;
+                typed.defrost.strategy = strategy;
+                typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+                typed.defrost.resistive_defrost_zone_fraction = 0.5;
+                let cfg = EquipmentConfig::from_typed(
+                    base.name.clone(),
+                    "ASHP Heater".to_string(),
+                    typed,
+                )
+                .unwrap();
+                let mut env = env_with_timestep(18.0, 900);
+                env.weather.outdoor_temp_c = 0.0;
+                let mut eq = EquipmentRegistry::new()
+                    .create("ASHP Heater", cfg.clone())
+                    .unwrap();
+                eq.init(&cfg, &env).unwrap();
+                eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.5 })
+                    .unwrap();
+                eq.apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
+                    .unwrap();
+                eq.apply_control(&ControlSignal::PowerLimit {
+                    max_power_w: power_limit_w,
+                    ramp_rate_w_per_s: None,
+                })
+                .unwrap();
+                eq.prepare_control(&env);
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: 4_500.0,
+                    degraded: false,
+                })
+                .unwrap();
+                let preview = eq.preview_hvac_call(&env);
+                let predicate = eq.ideal_capacity_has_delivery(&env, 21.0, 4_500.0);
+                eq.update_control(&env);
+                let mut ports = ports_for_zone1();
+                eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+                let delivered = ports.thermal[0].sensible_gain_w.abs() > 1.0;
+                saw_delivery |= delivered;
+                saw_shed |= !delivered;
+                assert_eq!(
+                    (preview, predicate, delivered),
+                    (delivered, delivered, delivered),
+                    "{control:?} {strategy:?} at {power_limit_w} W: preview={preview}, \
+                     predicate={predicate}, delivered={} W",
+                    ports.thermal[0].sensible_gain_w
+                );
+            }
+            assert!(
+                saw_delivery && saw_shed,
+                "{control:?} {strategy:?} must exercise both delivery and shedding"
+            );
+        }
+    }
+}
+
+/// An HP lockout suppresses the defrost element as well as the compressor, so
+/// its draw must not make the delivery predicate shed an ER-only call.
+#[test]
+fn heat_pump_hp_lockout_excludes_defrost_draw_from_backup_power_limit() {
+    let base = ashp_reverse_cycle_defrost_config(0.0);
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.backup_capacity_w = Some(8_000.0);
+    typed.hp_lockout_temp_c = Some(-10.0);
+    typed.er_lockout_temp_c = Some(100.0);
+    typed.defrost.strategy = hares_equipment::DefrostStrategy::Resistive;
+    typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+    typed.defrost.resistive_defrost_zone_fraction = 0.0;
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut env = env_with_timestep(18.0, 60);
+    env.weather.outdoor_temp_c = -5.0;
+    env.weather.outdoor_humidity_ratio = 0.005;
+    env.weather.outdoor_wet_bulb_c = -6.0;
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+
+    enter_discrete_defrost(&mut *eq, &mut env, 5_000.0);
+
+    env.current_time += ChronoDuration::seconds(60);
+    env.weather.outdoor_temp_c = -20.0;
+    eq.apply_control(&ControlSignal::PowerLimit {
+        max_power_w: 5_500.0,
+        ramp_rate_w_per_s: None,
+    })
+    .unwrap();
+    eq.prepare_control(&env);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    assert!(eq.preview_hvac_call(&env));
+    assert!(eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0));
+    assert_eq!(eq.update_control(&env), OperatingMode::HeatingER);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W), Some(5_000.0));
+    assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(5_000.0));
+}
+
+/// A fully curtailed compressor does not accumulate frost or enter defrost.
+#[test]
+fn heat_pump_zero_compressor_delivery_does_not_accumulate_frost() {
+    for use_duty_cycle in [false, true] {
+        let cfg = ashp_reverse_cycle_defrost_config(0.0);
+        let mut env = env_with_timestep(18.0, 60);
+        env.weather.outdoor_temp_c = -5.0;
+        env.weather.outdoor_humidity_ratio = 0.005;
+        env.weather.outdoor_wet_bulb_c = -6.0;
+        let mut eq = EquipmentRegistry::new()
+            .create("ASHP Heater", cfg.clone())
+            .unwrap();
+        eq.init(&cfg, &env).unwrap();
+        if use_duty_cycle {
+            eq.apply_control(&ControlSignal::DutyCycle {
+                on_fraction: 0.0,
+                period_s: None,
+                component: None,
+            })
+            .unwrap();
+        } else {
+            eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.0 })
+                .unwrap();
+        }
+
+        for _ in 0..20 {
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 5_000.0,
+                degraded: false,
+            })
+            .unwrap();
+            eq.update_control(&env);
+            let mut ports = ports_for_zone1();
+            eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+            assert_eq!(
+                eq.telemetry().get(tk::DEFROST_CYCLE_STATE),
+                Some(0.0),
+                "zero compressor delivery must not enter defrost (duty cycle={use_duty_cycle})"
+            );
+            assert_eq!(
+                eq.telemetry().get(tk::DEFROST_ACCUMULATED_FROST_S),
+                Some(0.0),
+                "zero compressor delivery must not accumulate frost (duty cycle={use_duty_cycle})"
+            );
+            env.current_time += ChronoDuration::seconds(60);
+        }
+
+        if use_duty_cycle {
+            eq.apply_control(&ControlSignal::DutyCycle {
+                on_fraction: 1.0,
+                period_s: None,
+                component: None,
+            })
+            .unwrap();
+        } else {
+            eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 1.0 })
+                .unwrap();
+        }
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        assert_eq!(
+            eq.telemetry().get(tk::DEFROST_CYCLE_STATE),
+            Some(0.0),
+            "restoring the compressor must start a fresh accumulation phase"
+        );
     }
 }
 
