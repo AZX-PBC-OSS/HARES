@@ -1564,6 +1564,19 @@ mod tests {
         }
     }
 
+    fn assert_canonical_zero_latent(eq: &Dehumidifier) {
+        let latent = eq
+            .core_output()
+            .flows
+            .latent_cooling_w
+            .expect("the step publishes its declared latent flow");
+        assert_eq!(latent, 0.0);
+        assert!(
+            !latent.is_sign_negative(),
+            "zero latent removal must publish canonical positive zero"
+        );
+    }
+
     #[test]
     fn off_outputs_are_zero() {
         let cfg = config();
@@ -1581,15 +1594,7 @@ mod tests {
         assert_eq!(slots.electrical.load_power_w, 0.0);
         assert_eq!(slots.thermal[0].sensible_gain_w, 0.0);
         assert_eq!(slots.thermal[0].latent_gain_w, 0.0);
-        assert_eq!(eq.core_output().flows.latent_cooling_w, Some(0.0));
-        assert!(
-            !eq.core_output()
-                .flows
-                .latent_cooling_w
-                .expect("the inactive step publishes its declared latent flow")
-                .is_sign_negative(),
-            "an inactive step must publish canonical positive zero"
-        );
+        assert_canonical_zero_latent(&eq);
     }
 
     /// Grid outage (de-energized bus): compressor/fan have no supply -
@@ -1614,7 +1619,7 @@ mod tests {
         assert_eq!(slots.electrical.load_power_w, 0.0);
         assert_eq!(slots.thermal[0].sensible_gain_w, 0.0);
         assert_eq!(slots.thermal[0].latent_gain_w, 0.0);
-        assert_eq!(eq.core_output().flows.latent_cooling_w, Some(0.0));
+        assert_canonical_zero_latent(&eq);
 
         // Islanded: bus energized by a backup source → runs again.
         let mut env_islanded = env(0.60);
@@ -1882,11 +1887,7 @@ mod tests {
             &mut Vec::new(),
         )
         .expect("a dehumidifier checkpoint must restore a contract-valid output");
-        assert_eq!(
-            restored.core_output().flows.latent_cooling_w,
-            Some(0.0),
-            "the restore instant publishes the dehumidifier's zero latent flow"
-        );
+        assert_canonical_zero_latent(&restored);
 
         // The restore instant publishes no draw, so it carries no assembled
         // base: a used instance's pre-restore base must not survive into
@@ -3557,7 +3558,7 @@ mod tests {
         let mut slots = ports();
         eq.step(&cold, Duration::from_secs(60), &mut slots).unwrap();
         assert_eq!(eq.telemetry().get(tk::WATER_REMOVAL_L_DAY), Some(0.0));
-        assert_eq!(eq.core_output().flows.latent_cooling_w, Some(0.0));
+        assert_canonical_zero_latent(&eq);
         assert!(eq.is_on);
 
         assert_eq!(eq.update_control(&warm), OperatingMode::Cooling);
@@ -3733,7 +3734,7 @@ mod tests {
         assert_eq!(eq.telemetry().get(tk::PART_LOAD_RATIO), Some(0.0));
         assert_eq!(eq.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
         assert_eq!(eq.telemetry().get(tk::PARASITIC_ELECTRIC_W), Some(0.0));
-        assert_eq!(eq.core_output().flows.latent_cooling_w, Some(0.0));
+        assert_canonical_zero_latent(&eq);
         hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new())
             .expect("zeroed outage step must satisfy the core contract");
     }

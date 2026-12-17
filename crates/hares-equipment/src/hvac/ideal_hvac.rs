@@ -2232,7 +2232,22 @@ mod tests {
         let mut eq = IdealHvac::new(cfg.clone());
         eq.init(&cfg, &environment).unwrap();
         eq.update_control(&environment);
-        eq.ideal_capacity_w = capacity_w;
+        eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
+            capacity_w,
+            degraded: false,
+        })
+        .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        let expected = (
+            eq.core_output().flows.sensible_cooling_w,
+            eq.core_output().flows.latent_cooling_w,
+        );
         let state = eq.save_state().unwrap();
 
         let mut restored = IdealHvac::new(cfg.clone());
@@ -2244,10 +2259,15 @@ mod tests {
             &mut Vec::new(),
         )
         .expect("a restored checkpoint must satisfy the core contract");
-        (
+        let restored_flows = (
             restored.core_output().flows.sensible_cooling_w,
             restored.core_output().flows.latent_cooling_w,
-        )
+        );
+        assert_eq!(
+            restored_flows, expected,
+            "restore must preserve the cooling split published by the source step"
+        );
+        restored_flows
     }
 
     /// A restored checkpoint republishes the same sensible/latent split the
