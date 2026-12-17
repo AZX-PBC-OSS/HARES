@@ -2,7 +2,7 @@
 //! solver, checked over real shipped fixtures. These catch mis-wired
 //! topology in milliseconds — duplicate surface registration, out-of-range
 //! indices, and coupling parameters that are not a valid eliminated-skin
-//! coupling — without running a simulation.
+//! coupling. The multi-zone cases also step and checkpoint real dwellings.
 //!
 //! The self-consistency check encodes the `SkinCoupling` construction
 //! (`hares_envelope::skin_rad_coupling`): from any valid coupling pair,
@@ -686,4 +686,73 @@ fn scriptf_wires_two_sided_inter_zone_lwr_on_a_multi_zone_dwelling() {
         star_lwr_activity, 0.0,
         "the StarMesh control injects no per-step interior LWR"
     );
+}
+
+/// A persisted ScriptF dwelling restores the enlarged input vector and every
+/// enclosed zone's radiation warm start, so its continuation is bitwise the
+/// uninterrupted run's rather than merely accepted by the version gate.
+#[cfg(feature = "experimental-scriptf")]
+#[test]
+fn scriptf_checkpoint_restores_enclosed_zone_radiation_state() {
+    use hares_envelope::InteriorLwrMethod;
+
+    let (_inputs, schedule_path, weather_path) = write_inputs();
+    let build = || {
+        hares_core::Dwelling::from_config_with_interior_lwr_method(
+            garage_dwelling_config(schedule_path.clone(), weather_path.clone()),
+            InteriorLwrMethod::ScriptF,
+        )
+        .expect("the multi-zone ScriptF dwelling builds")
+    };
+    let mut continuous = build();
+    for _ in 0..5 {
+        continuous.step().expect("the continuous dwelling steps");
+    }
+
+    let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
+    assert!(
+        checkpoint.thermal.interior_surface_temps.len() >= 3,
+        "the checkpoint must carry the conditioned, attic, and garage warm starts"
+    );
+    let json = checkpoint.to_json_bytes().expect("checkpoint serializes");
+    let persisted = hares_core::DwellingCheckpoint::deserialize_gated(&json)
+        .expect("the persisted checkpoint passes its gates");
+    let mut restored = build();
+    restored
+        .load_checkpoint(persisted)
+        .expect("the ScriptF checkpoint restores");
+
+    for _ in 0..5 {
+        let expected = continuous.step().expect("the continuous dwelling steps");
+        let actual = restored.step().expect("the restored dwelling steps");
+        assert_eq!(
+            actual.zone_temperatures_c.len(),
+            expected.zone_temperatures_c.len(),
+            "the restored run keeps every thermal zone"
+        );
+        for (zone_id, expected_temp) in expected.zone_temperatures_c {
+            let actual_temp = actual
+                .zone_temperatures_c
+                .iter()
+                .find(|(id, _)| *id == zone_id)
+                .map(|(_, temp)| *temp)
+                .expect("the restored run keeps the continuous run's zone id");
+            assert_eq!(
+                actual_temp.to_bits(),
+                expected_temp.to_bits(),
+                "zone {zone_id:?} diverged after the ScriptF checkpoint restore"
+            );
+        }
+
+        let expected_u = continuous.thermal_solver().last_u_debug();
+        let actual_u = restored.thermal_solver().last_u_debug();
+        assert_eq!(actual_u.len(), expected_u.len());
+        for (idx, (&actual, &expected)) in actual_u.iter().zip(expected_u).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "thermal input {idx} diverged after the ScriptF checkpoint restore"
+            );
+        }
+    }
 }

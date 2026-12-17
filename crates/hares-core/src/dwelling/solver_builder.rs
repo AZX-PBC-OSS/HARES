@@ -1,6 +1,6 @@
 //! Solver construction for the dwelling orchestrator.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use hares_envelope::{
     BoundaryCategory, BoundaryDiagnostic, BoundaryDiagnosticInfo, BoundaryInput, BuildingRC,
@@ -1405,8 +1405,13 @@ pub(crate) fn build_default_solvers(
     let n_iter = (dt_s / 300.0).floor() as u32 + 1;
 
     // Single pass: populate exterior surfaces, window properties, interior surfaces, diagnostics.
-    let mut surfaces_by_zone: HashMap<ZoneId, Vec<hares_envelope::InteriorSurfaceInfo>> =
-        HashMap::new();
+    // Zone order is persisted positionally in the thermal snapshot's nested
+    // radiation warm-start vectors. Keep it stable across independently built
+    // solvers so a checkpoint restored in another process addresses the same
+    // zone rather than failing length validation or loading another zone's
+    // temperatures.
+    let mut surfaces_by_zone: BTreeMap<ZoneId, Vec<hares_envelope::InteriorSurfaceInfo>> =
+        BTreeMap::new();
     let diag_by_idx: HashMap<usize, &BoundaryDiagnostic> = envelope_diagnostics
         .boundaries
         .iter()
@@ -5046,10 +5051,10 @@ mod tests {
         assert_eq!(int_cols, 0, "no interior surface columns for fallback-R");
     }
 
-    /// A three-zone wiring fixture: conditioned (zone 0), attic (zone 1),
-    /// garage (zone 2), with an outdoor wall and inter-zone boundaries
-    /// whose exterior faces land in the unconditioned zones. Each boundary
-    /// carries a material node pair so the wiring resolves.
+    /// A four-zone wiring fixture: conditioned (zone 0), attic (zone 1),
+    /// garage (zone 2), and foundation (zone 3), with an outdoor wall and
+    /// inter-zone boundaries whose exterior faces land in the unconditioned
+    /// zones. Each boundary carries a material node pair so the wiring resolves.
     struct InterZoneWiringFixture {
         building: hares_input::Building,
         boundary_inputs: Vec<hares_envelope::BoundaryInput>,
@@ -5103,6 +5108,7 @@ mod tests {
             zone_of_type(ZoneType::Conditioned),
             zone_of_type(ZoneType::Attic),
             zone_of_type(ZoneType::Garage),
+            zone_of_type(ZoneType::Foundation),
         ]);
         building.boundaries = vec![
             boundary(
@@ -5140,17 +5146,26 @@ mod tests {
                 ZoneType::Garage,
                 ZoneType::Outdoor,
             ),
+            boundary(
+                "foundation-exterior-wall",
+                BoundaryType::Wall,
+                35.0,
+                ZoneType::Foundation,
+                ZoneType::Outdoor,
+            ),
         ];
 
         // Interior-zone index and exterior target per boundary, in boundary
         // order: living-wall (outdoor), attic-floor (zone 1), garage-wall
-        // (zone 2), attic-wall (outdoor), garage-exterior-wall (outdoor).
+        // (zone 2), attic-wall (outdoor), garage-exterior-wall (outdoor), and
+        // foundation-exterior-wall (outdoor).
         let specs = [
             (0usize, ExteriorTarget::Outdoor),
             (0, ExteriorTarget::Zone(1)),
             (0, ExteriorTarget::Zone(2)),
             (1, ExteriorTarget::Outdoor),
             (2, ExteriorTarget::Outdoor),
+            (3, ExteriorTarget::Outdoor),
         ];
         let mut boundary_inputs = Vec::with_capacity(specs.len());
         let mut layer_info = HashMap::new();
@@ -5223,7 +5238,7 @@ mod tests {
 
         let envelope_diagnostics = EnvelopeDiagnostics {
             boundaries: diagnostics,
-            zone_capacitances_j_k: vec![1000.0; 3],
+            zone_capacitances_j_k: vec![1000.0; 4],
             total_ua_w_per_k: 0.0,
             #[cfg(feature = "observe")]
             default_r_fallback_count: 0,
@@ -5232,7 +5247,7 @@ mod tests {
             reduction_fit_exceedance_count: 0,
         };
 
-        let env = env_with_zone_temps(&[21.0, 5.0, 8.0]);
+        let env = env_with_zone_temps(&[21.0, 5.0, 8.0, 12.0]);
 
         InterZoneWiringFixture {
             building,
@@ -5273,7 +5288,7 @@ mod tests {
                 layer_info: &layer_info,
                 node_index: &node_index,
                 envelope_diagnostics: &envelope_diagnostics,
-                n_zones: 3,
+                n_zones: 4,
                 n_ext: 1,
             };
             build_solver_boundaries(
@@ -5284,14 +5299,14 @@ mod tests {
                 &weather_avgs,
                 method,
             )
-            .expect("the three-zone fixture wires")
+            .expect("the four-zone fixture wires")
         };
 
         let (star, star_ext, star_int) = run(hares_envelope::InteriorLwrMethod::StarMesh);
         // StarMesh: outdoor faces only (living-wall, attic-wall,
-        // garage-exterior-wall) and conditioned interiors only (living-wall,
-        // attic-floor, garage-wall).
-        assert_eq!(star_ext, 3, "StarMesh exterior columns are outdoor-only");
+        // garage-exterior-wall, foundation-exterior-wall) and conditioned
+        // interiors only (living-wall, attic-floor, garage-wall).
+        assert_eq!(star_ext, 4, "StarMesh exterior columns are outdoor-only");
         assert_eq!(
             star_int, 3,
             "StarMesh interior columns are conditioned-only"
@@ -5315,7 +5330,7 @@ mod tests {
         );
         assert_eq!(
             script_int,
-            star_int + 2,
+            star_int + 3,
             "ScriptF adds one interior column per unconditioned enclosed boundary"
         );
         assert!(
@@ -5333,6 +5348,10 @@ mod tests {
         assert!(
             script[4].inner_wiring.is_some(),
             "ScriptF wires the garage-exterior-wall material node"
+        );
+        assert!(
+            script[5].inner_wiring.is_some(),
+            "ScriptF wires the foundation-exterior-wall material node"
         );
 
         // Every assigned column is unique and inside the assembled input
