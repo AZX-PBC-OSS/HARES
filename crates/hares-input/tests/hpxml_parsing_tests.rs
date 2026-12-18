@@ -1508,11 +1508,11 @@ fn ochre_sample_low_flow_and_piping_length_reach_the_resolved_draw() {
 }
 
 // ===========================================================================
-// 10. PV inverter MaxPowerOutput W → kW
+// 10. PV inverter MaxPowerOutput (W) and HPXML PV defaults
 // ===========================================================================
 
 #[test]
-fn pv_inverter_max_power_output_w_converted_to_kw() {
+fn pv_inverter_capacity_and_efficiency_resolve_to_hpxml_defaults() {
     let xml = minimal_xml_with_systems(
         r#"<Systems><Photovoltaics>
             <PVSystem>
@@ -1556,12 +1556,31 @@ fn pv_inverter_max_power_output_w_converted_to_kw() {
         "5000 W inverter should be 5000 W, got {cap_w}"
     );
 
-    let eff = pv.parameters["inverter_efficiency"]
-        .as_f64()
-        .expect("inverter_efficiency should be present");
-    assert!(
-        (eff - 0.97).abs() < 1e-9,
-        "inverter_efficiency should be 0.97, got {eff}"
+    let cfg: hares_equipment::PvConfig = pv
+        .typed_config
+        .as_ref()
+        .expect("PV spec must carry a typed config")
+        .typed()
+        .expect("PV typed config");
+    assert_eq!(cfg.capacity_w, 6000.0);
+    assert_eq!(cfg.inverter_capacity_w, Some(5000.0));
+    assert_eq!(cfg.inverter_efficiency, None);
+    assert_eq!(
+        cfg.inverter_model,
+        Some(hares_equipment::PvInverterModelConfig::PvWatts {
+            nominal_efficiency: 0.97,
+            dc_ac_ratio: 1.10,
+        })
+    );
+    assert_eq!(cfg.array_type.as_deref(), Some("RoofMounted"));
+    assert_eq!(cfg.noct_c, None);
+    assert_eq!(
+        cfg.iam,
+        Some(hares_equipment::PvIamConfig::Physical {
+            n: 1.526,
+            k_per_m: 4.0,
+            thickness_m: 0.002,
+        })
     );
 }
 

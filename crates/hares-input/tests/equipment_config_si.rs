@@ -12,6 +12,7 @@
 //! moves it).
 
 use hares_equipment::BatteryConfig;
+use hares_equipment::DcPvConfig;
 use hares_equipment::EvConfig;
 use hares_equipment::GeneratorConfig;
 use hares_equipment::PvBifacialConfig;
@@ -388,4 +389,34 @@ fn equipment_config_fields_are_si() {
         &serde_json::to_string(&full_heat_pump_cooler_config()).unwrap(),
         "HeatPumpCoolerConfig",
     );
+}
+
+/// Direct `PvConfig` and `DcPvConfig` defaults are unchanged by the HPXML
+/// resolver defaults: a directly constructed PV config stays on the 1:1
+/// DC/AC scalar path with no IAM, array type, or part-load inverter model.
+#[test]
+fn direct_pv_config_defaults_remain_on_the_scalar_one_to_one_path() {
+    let pv: PvConfig = serde_json::from_value(serde_json::json!({"capacity_w": 5000.0}))
+        .expect("minimal PvConfig parses");
+    assert_eq!(pv.mount_location, hares_equipment::PvMountLocation::Roof);
+    assert_eq!(pv.noct_c, None);
+    assert_eq!(pv.array_type, None);
+    assert_eq!(pv.iam, None);
+    assert_eq!(pv.inverter_efficiency, None);
+    assert_eq!(pv.inverter_capacity_w, None);
+    assert_eq!(pv.inverter_model, None);
+    assert_eq!(
+        pv.effective_inverter_capacity_w().to_bits(),
+        5000.0_f64.to_bits(),
+        "a direct PvConfig defaults to the 1:1 DC/AC rating"
+    );
+    pv.validate().expect("direct PvConfig defaults validate");
+
+    let dc: DcPvConfig = serde_json::from_value(serde_json::json!({"capacity_w": 5000.0}))
+        .expect("minimal DcPvConfig parses");
+    assert_eq!(dc.mount_location, hares_equipment::PvMountLocation::Roof);
+    assert_eq!(dc.noct_c, None);
+    assert_eq!(dc.array_type, None);
+    assert_eq!(dc.iam, None);
+    dc.validate().expect("direct DcPvConfig defaults validate");
 }

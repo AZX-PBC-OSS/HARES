@@ -1209,48 +1209,66 @@ fn coordinated_bms_observes_hybrid_harvest_above_the_ac_cap() {
 }
 
 /// When the site budget curtails two standalone arrays, each receives the
-/// same fraction of its own prepared availability rather than an equal share
-/// or roster-order priority.
+/// same fraction of its own prepared AC availability rather than an equal
+/// share or roster-order priority.
 #[test]
 fn multiple_pvs_share_site_budget_in_proportion_to_availability() {
-    let mut dwelling = pv_battery_dwelling_with_overrides(
-        Some(500.0),
-        1.0,
-        serde_json::json!({"Battery": {"bms_mode": "Manual", "standby_power_w": 0.0}}),
-    );
-    dwelling.apply_control(
-        "Battery",
-        hares_types::ControlSignal::SelfConsumption {
-            enabled: false,
-            solar_only_charging: false,
-        },
-    );
+    let overrides = serde_json::json!({
+        "Battery": {"bms_mode": "Manual", "standby_power_w": 0.0}
+    });
+    let build = |limit_w: Option<f64>| {
+        let mut dwelling = pv_battery_dwelling_with_overrides(limit_w, 1.0, overrides.clone());
+        dwelling.apply_control(
+            "Battery",
+            hares_types::ControlSignal::SelfConsumption {
+                enabled: false,
+                solar_only_charging: false,
+            },
+        );
+        dwelling
+    };
+    let mut dwelling = build(Some(500.0));
+    let mut uncapped = build(None);
     let result = dwelling.step().expect("multi-PV coordinated step");
+    uncapped.step().expect("uncapped multi-PV step");
     assert!(
         (result.net_electric_power_w + 500.0).abs() < 1e-6,
         "the site limit must bind: {} W",
         result.net_electric_power_w
     );
 
-    let mut dc_w = [0.0; 2];
-    let mut ac_w = [0.0; 2];
-    for (index, name) in ["PV #1", "PV #2"].into_iter().enumerate() {
-        let telemetry = dwelling
+    let pv_ac = |dwelling: &Dwelling, name: &str| {
+        dwelling
             .equipment()
             .iter()
             .find(|equipment| equipment.descriptor().name == name)
             .map(|equipment| equipment.telemetry())
-            .expect("PV telemetry");
-        dc_w[index] = telemetry.get("dc_power_kw").expect("PV DC availability");
-        ac_w[index] = telemetry.get("ac_power_kw").expect("PV AC delivery");
+            .expect("PV telemetry")
+            .get("ac_power_kw")
+            .expect("PV AC power")
+    };
+    let mut availability_w = [0.0; 2];
+    let mut delivered_w = [0.0; 2];
+    for (index, name) in ["PV #1", "PV #2"].into_iter().enumerate() {
+        availability_w[index] = pv_ac(&uncapped, name);
+        delivered_w[index] = pv_ac(&dwelling, name);
     }
-    assert!(ac_w.iter().all(|power| *power > 0.0));
-    let expected_ratio = dc_w[0] / dc_w[1];
-    let delivered_ratio = ac_w[0] / ac_w[1];
+    assert!(availability_w.iter().all(|power| *power > 0.0));
+    assert!(delivered_w.iter().all(|power| *power > 0.0));
+    assert!(
+        delivered_w
+            .iter()
+            .zip(availability_w)
+            .all(|(delivered, available)| *delivered < available),
+        "the site limit must curtail both arrays: delivered {delivered_w:?} vs availability \
+         {availability_w:?}"
+    );
+    let expected_ratio = availability_w[0] / availability_w[1];
+    let delivered_ratio = delivered_w[0] / delivered_w[1];
     assert!(
         (delivered_ratio - expected_ratio).abs() < 1e-9,
-        "delivered ratio {delivered_ratio} must match availability ratio \
-         {expected_ratio}: DC {dc_w:?}, AC {ac_w:?}"
+        "delivered ratio {delivered_ratio} must match prepared AC availability ratio \
+         {expected_ratio}: delivered {delivered_w:?}, availability {availability_w:?}"
     );
 }
 

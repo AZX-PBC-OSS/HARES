@@ -6,6 +6,36 @@
 
 The PV model supports multi-array systems with per-surface irradiance tracking, SAM-NOCT cell temperature, Kimber soiling, and full inverter reactive power control.
 
+## HPXML PV Defaults
+
+**Source**: `crates/hares-input/src/hpxml/resolve_der.rs`
+
+HPXML resolution applies the OpenStudio-HPXML defaults to every `<PVSystem>` and its linked `<Inverter>`.
+These defaults are resolver policy and leave the direct `PvConfig`, `DcPvConfig`, and Python `PV(...)` defaults
+unchanged.
+
+| Setting | HPXML `<PVSystem>` | Direct Rust and Python API |
+|---------|--------------------|----------------------------|
+| Mount and array type | `<Location>roof</Location>` or an omitted `<Location>` maps to `array_type: "RoofMounted"` (derived NOCT 49 C); `ground` or `other` maps to `array_type: "OpenRack"` (derived NOCT 45 C). `noct_c` stays unset. | `mount_location: "roof"`; `array_type` and `noct_c` unset, so the open-rack 45 C NOCT applies. |
+| Optical IAM | Active `iam: {"model": "physical", "n": 1.526, "k_per_m": 4.0, "thickness_m": 0.002}` for Standard, ThinFilm, or omitted `<ModuleType>`, and `n: 1.3` for Premium. | `iam` unset, so no incidence-angle attenuation runs unless configured. |
+| Inverter model | `inverter_model: {"model": "pv_watts", "nominal_efficiency": <efficiency>, "dc_ac_ratio": 1.10}` and `inverter_efficiency` unset for a resolved efficiency at or below 0.995 (the omitted `<InverterEfficiency>` default is 0.96). | `inverter_model` and `inverter_efficiency` unset, so the scalar 0.96 efficiency path applies. |
+| Inverter AC rating | `inverter_capacity_w` is `<Inverter><MaxPowerOutput>` when present, else unset; on the PVWatts path, an unset rating derives `capacity_w / 1.10` at initialization. | `inverter_capacity_w` unset, which defaults to the 1:1 DC/AC rating. |
+
+OpenStudio-HPXML branches only on roof versus ground, so HPXML `other` takes the open-rack mapping as well.
+
+An explicit `<InverterEfficiency>` in `(0.995, 1.0]` cannot be represented by the PVWatts part-load curve,
+because the curve is bounded at 0.995 to keep peak efficiency at or below unity (First Law). The resolver
+therefore emits the flat scalar `inverter_efficiency` with `inverter_model` unset and adds a structured
+`hpxml` warning naming the PV system and explaining the fallback. Without an explicit `<MaxPowerOutput>`,
+this scalar path derives the 1:1 DC/AC rating rather than the PVWatts 1.10 rating. An unparseable or
+non-finite value, a value at or below 0.0, or a value above 1.0 fails resolution with an `InvalidField`
+naming the inverter element.
+
+Because the HPXML resolver leaves `inverter_capacity_w` unset when `<MaxPowerOutput>` is absent, dwelling-level
+typed overrides stay consistent: overriding `capacity_w` rescales the derived `pv_watts` AC rating, an explicit
+`inverter_capacity_w` or `inverter_model` override replaces the resolver defaults, and an `iam` override
+replaces the physical modifier (including `{"model": "none"}` to disable attenuation).
+
 ## DC Power Pipeline
 
 ```mermaid
@@ -95,7 +125,7 @@ rejected mutation.
 T_cell = T_amb + (E_POA / 800) * (NOCT - 20) * (9.5 / (5.7 + 3.8 * wind_speed))
 ```
 
-- Default NOCT = 45C for the default open-rack array type (configurable per array)
+- Default NOCT = 45C for the default open-rack array type (configurable per array); HPXML roof arrays resolve `RoofMounted` (49C) and ground or other mounts resolve `OpenRack` (45C) as described in [HPXML PV Defaults](#hpxml-pv-defaults)
 - At wind speed = 1.0 m/s, wind correction = 1.0 (baseline)
 - Higher wind reduces cell temperature, increasing efficiency
 
@@ -221,8 +251,9 @@ out-of-range value fails there rather than at simulation time.
 | `physical` | optional `n` (1.526), `k_per_m` (4.0), `thickness_m` (0.002) | De Soto, Klein & Beckman (2006) unpolarized Fresnel plus Beer-Lambert transmittance, paired with the Brandemuehl & Beckman (1980) effective diffuse and ground incidence angles. |
 | `tabulated` | `points` (strictly ascending `(aoi_deg, iam)` pairs in `[0, 90]` / `[0, 1]`, at least two) | Linear interpolation of a measured beam curve; the diffuse and ground components use the same Brandemuehl & Beckman effective angles. |
 
-The model is precomputed once at `init_typed`; `PV::step` evaluates it with no
-heap allocation. A downward-facing rear plane (`tilt_deg > 90`) evaluates the
+HPXML `<PVSystem>` entries default to the `physical` model as described in
+[HPXML PV Defaults](#hpxml-pv-defaults). The model is precomputed once at
+`init_typed`; `PV::step` evaluates it with no heap allocation. A downward-facing rear plane (`tilt_deg > 90`) evaluates the
 diffuse and ground effective angles at the supplementary tilt with the sky and
 ground roles swapped. When any array carries an active modifier, the
 capacity-weighted `iam_factor` telemetry is published; without one the channel
