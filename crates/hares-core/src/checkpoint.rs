@@ -233,7 +233,14 @@ use serde::{Deserialize, Serialize};
 /// panel upgrade applied mid-run survives checkpoint and fleet snapshot
 /// restore. The new field changes the checkpoint schema. Checkpoints
 /// written by v34 builds are rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 35;
+///
+/// v36: the checkpoint carries the dwelling's runtime
+/// `occupancy_multiplier`, and the thermal snapshot (schema v5) carries the
+/// runtime operable-window `natural_ventilation_open_fraction_override`, so
+/// both latched runtime controls survive checkpoint restore. The new fields
+/// change the checkpoint schema. Checkpoints written by v35 builds are
+/// rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 36;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -370,6 +377,11 @@ pub struct DwellingCheckpoint {
     /// so the restored run's `RunResult.warnings` and its caller's next
     /// drain continue the written run's.
     pub warnings: crate::dwelling::WarningLogSnapshot,
+    /// Runtime occupancy multiplier applied to the occupancy schedule's
+    /// occupant count and deposited gains, as last set by
+    /// `Dwelling::set_occupancy_multiplier`. Restored by `load_checkpoint`;
+    /// a building-only restore keeps the new segment's default.
+    pub occupancy_multiplier: f64,
 }
 
 /// One report's checkpoint section: its name and its recorder's row
@@ -781,10 +793,10 @@ impl DwellingCheckpoint {
     /// serialization, rejecting non-finite floats and invalid grid fractions:
     /// `env_equipment_telemetry` (channels and non-finite latches),
     /// `env_equipment_core` (flows, state, and performance floats), the
-    /// metrics accumulators, `prior_electrical_summary`, `electrical` (the
-    /// aggregate fields, every nested per-bus and per-island-component value,
-    /// the resolved grid view, and the live service), health totals, and closed
-    /// billing summaries.
+    /// runtime `occupancy_multiplier`, the metrics accumulators,
+    /// `prior_electrical_summary`, `electrical` (the aggregate fields, every
+    /// nested per-bus and per-island-component value, the resolved grid view,
+    /// and the live service), health totals, and closed billing summaries.
     ///
     /// JSON has no `NaN` or `Infinity` representation, so `serde_json` encodes
     /// non-finite floats as `null`, which fails strict `f64` deserialization on
@@ -889,6 +901,14 @@ impl DwellingCheckpoint {
             ),
         ] {
             check_finite(field, value)?;
+        }
+        check_finite("occupancy_multiplier", self.occupancy_multiplier)?;
+        if self.occupancy_multiplier < 0.0 {
+            return Err(HaresError::InvalidState(format!(
+                "checkpoint occupancy_multiplier has negative value {}: \
+                 must be finite and >= 0",
+                self.occupancy_multiplier
+            )));
         }
         check_finite("electrical.net_active_w", self.electrical.net_active_w)?;
         check_finite(
@@ -1201,6 +1221,7 @@ mod tests {
             ideal_capacity_failure_counts: vec![],
             last_good_capacity_w: vec![],
             non_hvac_zone_input_w: vec![],
+            natural_ventilation_open_fraction_override: None,
         }
     }
 
@@ -1247,6 +1268,7 @@ mod tests {
                 ideal_capacity_failure_counts: vec![(ZoneId(1), 2)],
                 last_good_capacity_w: vec![(ZoneId(1), 5537.98)],
                 non_hvac_zone_input_w: vec![(ZoneId(1), 412.5)],
+                natural_ventilation_open_fraction_override: Some(0.4),
             },
             humidity_states: vec![(ZoneId(1), 0.005)],
             fluid_states: vec![1.0, 2.0, 3.0],
@@ -1406,6 +1428,7 @@ mod tests {
                 pending: vec![hares_types::Warning::new("test", "pending warning")],
                 pending_dropped: 8,
             },
+            occupancy_multiplier: 0.75,
         }
     }
 
@@ -1442,9 +1465,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 35;
+    const PINNED_VERSION: u32 = 36;
     const PINNED_SCHEMA_SHA256: &str =
-        "eb4df779ca17ddda8cf47a7dd5937c818495149dbb6ba86c9239d42266418823";
+        "c0e9e07d68a1e516a49b47ca3ff9fca01cff14f7a5ed1e20ca01df27873c5b47";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -1650,6 +1673,21 @@ mod tests {
     }
 
     #[test]
+    fn validate_for_json_rejects_invalid_occupancy_multiplier() {
+        for bad in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cp = populated_checkpoint();
+            cp.occupancy_multiplier = bad;
+            let err = cp
+                .validate_for_json()
+                .expect_err("an invalid occupancy multiplier must be rejected");
+            assert!(
+                err.to_string().contains("occupancy_multiplier"),
+                "the error names the field for {bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn save_then_load_round_trip() {
         let cp = populated_checkpoint();
 
@@ -1663,6 +1701,15 @@ mod tests {
         assert_eq!(loaded.equipment_states[0].name, "EV");
         assert_eq!(loaded.equipment_states[0].equipment_id, 3);
         assert_eq!(loaded.equipment_states[0].blob, vec![1, 2, 3]);
+        assert_eq!(
+            loaded.occupancy_multiplier, 0.75,
+            "the runtime occupancy multiplier survives the round trip"
+        );
+        assert_eq!(
+            loaded.thermal.natural_ventilation_open_fraction_override,
+            Some(0.4),
+            "the runtime open-fraction override survives the round trip"
+        );
     }
 
     #[test]
@@ -1700,6 +1747,7 @@ mod tests {
                 service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
+            occupancy_multiplier: 1.0,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -1746,6 +1794,7 @@ mod tests {
                 service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
+            occupancy_multiplier: 1.0,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -1955,6 +2004,7 @@ mod tests {
                 service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
+            occupancy_multiplier: 1.0,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -2020,6 +2070,7 @@ mod tests {
                 service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
+            occupancy_multiplier: 1.0,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -2792,6 +2843,7 @@ occupancy = 0.0
                 service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
+            occupancy_multiplier: 1.0,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -2844,6 +2896,7 @@ occupancy = 0.0
                 service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
+            occupancy_multiplier: 1.0,
         };
 
         let path = std::path::PathBuf::from("/nonexistent-dir-xyz/cp.json");

@@ -4,8 +4,9 @@
 //! depend only on a small set of inputs: the Kusuda-Achenbach ground
 //! temperatures (a function of the site's four weather parameters) and the
 //! infiltration/ventilation coupling (a function of the weather, the zones,
-//! the schedule's selected flow, the HVAC fan state and the ventilation
-//! recovery/flow settings). This module holds their caches.
+//! the scheduled flows, natural-ventilation availability and opening control,
+//! HVAC fan/interlock state, and ventilation recovery/flow settings). This
+//! module holds their caches.
 //!
 //! Every cache compares its inputs bitwise through [`f64_cache_eq`], so
 //! `-0.0` and `+0.0` never alias and a `NaN` input always misses. The
@@ -168,8 +169,9 @@ struct AirflowZone {
 
 /// The airflow solve's runtime-mutable inputs, captured for a cache hit test.
 /// The remaining solve configuration is construction-fixed; the recovery/flow
-/// setters are represented here and snapshot restore invalidates the cache.
-/// Every `f64` is compared through [`f64_cache_eq`].
+/// setters and the natural-ventilation schedule and override are represented
+/// here, and snapshot restore invalidates the cache. Every `f64` is compared
+/// through [`f64_cache_eq`].
 #[derive(Debug, Clone, Default)]
 struct AirflowIdentity {
     pressure_pa: f64,
@@ -195,10 +197,15 @@ struct AirflowIdentity {
     /// serving the open-window airflow.
     close_windows_for_hvac: bool,
     /// The evaluated stateless natural-ventilation schedule fraction, or
-    /// `None` when the policy declares no schedule. Keyed so a schedule
-    /// transition misses the cache; a read error is handled by the caller as
-    /// a miss, matching the forced-ventilation schedule's ordering.
+    /// `None` when the policy declares no schedule or an override replaces
+    /// the schedule. Keyed so a schedule transition misses the cache; a read
+    /// error is handled by the caller as a miss, matching the
+    /// forced-ventilation schedule's ordering.
     nv_schedule_fraction: Option<f64>,
+    /// The runtime operable-window opening-fraction override, keyed bitwise
+    /// so any override change misses the cache. Under an override the
+    /// schedule key stays `None`, so schedule transitions still hit.
+    nv_open_fraction_override: Option<f64>,
     sensible_recovery_efficiency: f64,
     latent_recovery_efficiency: f64,
     ventilation_flow_m3_s: f64,
@@ -218,6 +225,10 @@ impl AirflowIdentity {
 
     /// True when `env`, the duct-leakage-normalized `hvac_active` and the
     /// config's ventilation settings match the captured identity bitwise.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments are the cache identity's complete runtime key"
+    )]
     fn matches(
         &self,
         config: &ThermalSolverConfig,
@@ -226,6 +237,7 @@ impl AirflowIdentity {
         scheduled_flow_m3_s: Option<f64>,
         close_windows_for_hvac: bool,
         nv_schedule_fraction: Option<f64>,
+        nv_open_fraction_override: Option<f64>,
     ) -> bool {
         f64_cache_eq(self.pressure_pa, env.weather.pressure_pa())
             && f64_cache_eq(self.outdoor_temp_c, env.weather.outdoor_temp_c)
@@ -240,6 +252,7 @@ impl AirflowIdentity {
             && self.hvac_active == Self::hvac_bit(config, hvac_active)
             && self.close_windows_for_hvac == close_windows_for_hvac
             && option_f64_cache_eq(self.nv_schedule_fraction, nv_schedule_fraction)
+            && option_f64_cache_eq(self.nv_open_fraction_override, nv_open_fraction_override)
             && f64_cache_eq(
                 self.sensible_recovery_efficiency,
                 config.ventilation.sensible_recovery_efficiency,
@@ -260,6 +273,10 @@ impl AirflowIdentity {
 
     /// Overwrites the identity in place from the current inputs. The zone
     /// snapshot reuses its allocation (`clear` + `extend`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments are the cache identity's complete runtime key"
+    )]
     fn capture(
         &mut self,
         config: &ThermalSolverConfig,
@@ -268,6 +285,7 @@ impl AirflowIdentity {
         scheduled_flow_m3_s: Option<f64>,
         close_windows_for_hvac: bool,
         nv_schedule_fraction: Option<f64>,
+        nv_open_fraction_override: Option<f64>,
     ) {
         self.pressure_pa = env.weather.pressure_pa();
         self.outdoor_temp_c = env.weather.outdoor_temp_c;
@@ -279,6 +297,7 @@ impl AirflowIdentity {
         self.hvac_active = Self::hvac_bit(config, hvac_active);
         self.close_windows_for_hvac = close_windows_for_hvac;
         self.nv_schedule_fraction = nv_schedule_fraction;
+        self.nv_open_fraction_override = nv_open_fraction_override;
         self.sensible_recovery_efficiency = config.ventilation.sensible_recovery_efficiency;
         self.latent_recovery_efficiency = config.ventilation.latent_recovery_efficiency;
         self.ventilation_flow_m3_s = config.ventilation_flow_m3_s;
@@ -347,6 +366,10 @@ impl AirflowCache {
     /// cached solve. `scheduled_flow_m3_s` is `None` for the constants' path;
     /// the caller only consults the cache when the schedule read succeeded,
     /// so a read error never reaches here as a `None`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments are the cache identity's complete runtime key"
+    )]
     pub(crate) fn matches(
         &self,
         config: &ThermalSolverConfig,
@@ -355,6 +378,7 @@ impl AirflowCache {
         scheduled_flow_m3_s: Option<f64>,
         close_windows_for_hvac: bool,
         nv_schedule_fraction: Option<f64>,
+        nv_open_fraction_override: Option<f64>,
     ) -> bool {
         self.valid
             && self.identity.matches(
@@ -364,6 +388,7 @@ impl AirflowCache {
                 scheduled_flow_m3_s,
                 close_windows_for_hvac,
                 nv_schedule_fraction,
+                nv_open_fraction_override,
             )
     }
 
@@ -384,6 +409,7 @@ impl AirflowCache {
         scheduled_flow_m3_s: Option<f64>,
         close_windows_for_hvac: bool,
         nv_schedule_fraction: Option<f64>,
+        nv_open_fraction_override: Option<f64>,
         rho: f64,
         couplings: &[InfiltrationCoupling],
         latent_by_zone: &HashMap<ZoneId, f64>,
@@ -395,6 +421,7 @@ impl AirflowCache {
             scheduled_flow_m3_s,
             close_windows_for_hvac,
             nv_schedule_fraction,
+            nv_open_fraction_override,
         );
         self.rho = rho;
         self.couplings.clear();
@@ -732,11 +759,22 @@ mod tests {
         let env = env(1.0);
         let config = airflow_config();
         let mut cache = AirflowCache::default();
-        assert!(!cache.matches(&config, &env, false, None, false, None));
+        assert!(!cache.matches(&config, &env, false, None, false, None, None));
 
         let mut latent = HashMap::from([(ZoneId(1), 12.0), (ZoneId(2), 4.0)]);
-        cache.store(&config, &env, false, None, false, None, 1.2, &[], &latent);
-        assert!(cache.matches(&config, &env, false, None, false, None));
+        cache.store(
+            &config,
+            &env,
+            false,
+            None,
+            false,
+            None,
+            None,
+            1.2,
+            &[],
+            &latent,
+        );
+        assert!(cache.matches(&config, &env, false, None, false, None, None));
         assert_eq!(cache.rho().to_bits(), 1.2_f64.to_bits());
         assert_eq!(
             cache.latent_by_zone(),
@@ -747,7 +785,7 @@ mod tests {
         // identity (infiltration's duct correction never fires), so the
         // toggle must hit.
         assert!(
-            cache.matches(&config, &env, true, None, false, None),
+            cache.matches(&config, &env, true, None, false, None, None),
             "hvac toggle with no duct leakage"
         );
         let env_changes = [
@@ -809,7 +847,7 @@ mod tests {
         ];
         for (field, changed) in env_changes {
             assert!(
-                !cache.matches(&config, &changed, false, None, false, None),
+                !cache.matches(&config, &changed, false, None, false, None, None),
                 "{field}"
             );
         }
@@ -833,21 +871,32 @@ mod tests {
         ];
         for (field, changed) in config_changes {
             assert!(
-                !cache.matches(&changed, &env, false, None, false, None),
+                !cache.matches(&changed, &env, false, None, false, None, None),
                 "{field}"
             );
         }
         assert!(
-            !cache.matches(&config, &env, false, Some(0.1), false, None),
+            !cache.matches(&config, &env, false, Some(0.1), false, None, None),
             "selected scheduled flow"
         );
 
         // Re-storing refills the latent map in place.
         latent.clear();
         latent.insert(ZoneId(1), 99.0);
-        cache.store(&config, &env, false, None, false, None, 1.3, &[], &latent);
+        cache.store(
+            &config,
+            &env,
+            false,
+            None,
+            false,
+            None,
+            None,
+            1.3,
+            &[],
+            &latent,
+        );
         assert_eq!(cache.latent_by_zone(), &[(ZoneId(1), 99.0)]);
-        assert!(cache.matches(&config, &env, true, None, false, None));
+        assert!(cache.matches(&config, &env, true, None, false, None, None));
     }
 
     /// The cache's fan bit is the duct-leakage gate infiltration actually
@@ -862,14 +911,36 @@ mod tests {
         let config = airflow_config();
         assert_eq!(config.supply_duct_leakage_m3_s, 0.0);
         assert_eq!(config.return_duct_leakage_m3_s, 0.0);
-        cache.store(&config, &env, false, None, false, None, 1.2, &[], &latent);
+        cache.store(
+            &config,
+            &env,
+            false,
+            None,
+            false,
+            None,
+            None,
+            1.2,
+            &[],
+            &latent,
+        );
         assert!(
-            cache.matches(&config, &env, true, None, false, None),
+            cache.matches(&config, &env, true, None, false, None, None),
             "a fan cycle on a zero-leakage building must hit"
         );
-        cache.store(&config, &env, true, None, false, None, 1.2, &[], &latent);
+        cache.store(
+            &config,
+            &env,
+            true,
+            None,
+            false,
+            None,
+            None,
+            1.2,
+            &[],
+            &latent,
+        );
         assert!(
-            cache.matches(&config, &env, false, None, false, None),
+            cache.matches(&config, &env, false, None, false, None, None),
             "capturing the active fan must normalize it too"
         );
 
@@ -883,22 +954,44 @@ mod tests {
             let mut config = airflow_config();
             config.supply_duct_leakage_m3_s = leakage.0;
             config.return_duct_leakage_m3_s = leakage.1;
-            cache.store(&config, &env, false, None, false, None, 1.2, &[], &latent);
+            cache.store(
+                &config,
+                &env,
+                false,
+                None,
+                false,
+                None,
+                None,
+                1.2,
+                &[],
+                &latent,
+            );
             assert!(
-                !cache.matches(&config, &env, true, None, false, None),
+                !cache.matches(&config, &env, true, None, false, None, None),
                 "a fan cycle with {which} duct leakage must miss"
             );
             assert!(
-                cache.matches(&config, &env, false, None, false, None),
+                cache.matches(&config, &env, false, None, false, None, None),
                 "the same fan state with {which} duct leakage must hit"
             );
-            cache.store(&config, &env, true, None, false, None, 1.2, &[], &latent);
+            cache.store(
+                &config,
+                &env,
+                true,
+                None,
+                false,
+                None,
+                None,
+                1.2,
+                &[],
+                &latent,
+            );
             assert!(
-                !cache.matches(&config, &env, false, None, false, None),
+                !cache.matches(&config, &env, false, None, false, None, None),
                 "stopping the fan with {which} duct leakage must miss"
             );
             assert!(
-                cache.matches(&config, &env, true, None, false, None),
+                cache.matches(&config, &env, true, None, false, None, None),
                 "the same active state with {which} duct leakage must hit"
             );
         }
@@ -910,12 +1003,23 @@ mod tests {
         let config = airflow_config();
         let mut cache = AirflowCache::default();
         let latent = HashMap::new();
-        cache.store(&config, &env, false, None, false, None, 1.2, &[], &latent);
+        cache.store(
+            &config,
+            &env,
+            false,
+            None,
+            false,
+            None,
+            None,
+            1.2,
+            &[],
+            &latent,
+        );
 
         let mut nan = env.clone();
         nan.weather.wind_speed_m_s = f64::NAN;
         assert!(
-            !cache.matches(&config, &nan, false, None, false, None),
+            !cache.matches(&config, &nan, false, None, false, None, None),
             "a NaN weather input must always miss"
         );
 
@@ -928,6 +1032,7 @@ mod tests {
             None,
             false,
             None,
+            None,
             1.2,
             &[],
             &latent,
@@ -935,7 +1040,7 @@ mod tests {
         let mut signed = positive.clone();
         signed.weather.outdoor_temp_c = -0.0;
         assert!(
-            !cache.matches(&config, &signed, false, None, false, None),
+            !cache.matches(&config, &signed, false, None, false, None, None),
             "+0.0 and -0.0 outdoor temperature must not alias"
         );
 
@@ -946,13 +1051,14 @@ mod tests {
             Some(0.0),
             false,
             None,
+            None,
             1.2,
             &[],
             &latent,
         );
-        assert!(cache.matches(&config, &env, false, Some(0.0), false, None));
+        assert!(cache.matches(&config, &env, false, Some(0.0), false, None, None));
         assert!(
-            !cache.matches(&config, &env, false, Some(-0.0), false, None),
+            !cache.matches(&config, &env, false, Some(-0.0), false, None, None),
             "signed-zero scheduled flows must not alias"
         );
     }
@@ -969,13 +1075,14 @@ mod tests {
             None,
             false,
             None,
+            None,
             1.2,
             &[],
             &HashMap::new(),
         );
-        assert!(cache.matches(&config, &env, false, None, false, None));
+        assert!(cache.matches(&config, &env, false, None, false, None, None));
         cache.invalidate();
-        assert!(!cache.matches(&config, &env, false, None, false, None));
+        assert!(!cache.matches(&config, &env, false, None, false, None, None));
     }
 
     #[test]
@@ -992,6 +1099,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1000,7 +1108,7 @@ mod tests {
 
         let mut cache = AirflowCache::default();
         cache.store(
-            &config, &env, false, None, false, None, 1.2, &couplings, &latent,
+            &config, &env, false, None, false, None, None, 1.2, &couplings, &latent,
         );
         assert_eq!(cache.couplings().len(), couplings.len());
         assert_eq!(cache.couplings()[0].zone, couplings[0].zone);
@@ -1012,6 +1120,7 @@ mod tests {
             false,
             None,
             false,
+            None,
             None,
             1.2,
             &couplings[..1],
@@ -1030,14 +1139,25 @@ mod tests {
         let config = airflow_config();
         let mut cache = AirflowCache::default();
         let latent = HashMap::new();
-        cache.store(&config, &env, false, None, false, None, 1.2, &[], &latent);
-        assert!(cache.matches(&config, &env, false, None, false, None));
+        cache.store(
+            &config,
+            &env,
+            false,
+            None,
+            false,
+            None,
+            None,
+            1.2,
+            &[],
+            &latent,
+        );
+        assert!(cache.matches(&config, &env, false, None, false, None, None));
         assert!(
-            !cache.matches(&config, &env, false, None, true, None),
+            !cache.matches(&config, &env, false, None, true, None, None),
             "closing the windows for HVAC must miss"
         );
         assert!(
-            !cache.matches(&config, &env, false, None, false, Some(0.5)),
+            !cache.matches(&config, &env, false, None, false, Some(0.5), None),
             "a schedule transition must miss"
         );
 
@@ -1048,18 +1168,87 @@ mod tests {
             None,
             false,
             Some(0.5),
+            None,
             1.2,
             &[],
             &latent,
         );
-        assert!(cache.matches(&config, &env, false, None, false, Some(0.5)));
+        assert!(cache.matches(&config, &env, false, None, false, Some(0.5), None));
         assert!(
-            !cache.matches(&config, &env, false, None, false, Some(0.25)),
+            !cache.matches(&config, &env, false, None, false, Some(0.25), None),
             "a changed schedule fraction must miss"
         );
         assert!(
-            !cache.matches(&config, &env, false, None, false, None),
+            !cache.matches(&config, &env, false, None, false, None, None),
             "clearing the schedule must miss"
+        );
+    }
+
+    /// The runtime open-fraction override is part of the airflow identity:
+    /// any override transition misses, signed zeros do not alias, and an
+    /// override keyed with its schedule cleared hits across unchanged inputs.
+    #[test]
+    fn airflow_identity_keys_the_open_fraction_override() {
+        let env = env(1.0);
+        let config = airflow_config();
+        let mut cache = AirflowCache::default();
+        let latent = HashMap::new();
+        cache.store(
+            &config,
+            &env,
+            false,
+            None,
+            false,
+            None,
+            None,
+            1.2,
+            &[],
+            &latent,
+        );
+        assert!(cache.matches(&config, &env, false, None, false, None, None));
+        assert!(
+            !cache.matches(&config, &env, false, None, false, None, Some(0.8)),
+            "adding an override must miss the cached no-override airflow"
+        );
+
+        cache.store(
+            &config,
+            &env,
+            false,
+            None,
+            false,
+            None,
+            Some(0.8),
+            1.2,
+            &[],
+            &latent,
+        );
+        assert!(cache.matches(&config, &env, false, None, false, None, Some(0.8)));
+        assert!(
+            !cache.matches(&config, &env, false, None, false, None, Some(0.4)),
+            "a changed override must miss"
+        );
+        assert!(
+            !cache.matches(&config, &env, false, None, false, None, None),
+            "clearing the override must miss"
+        );
+
+        cache.store(
+            &config,
+            &env,
+            false,
+            None,
+            false,
+            None,
+            Some(0.0),
+            1.2,
+            &[],
+            &latent,
+        );
+        assert!(cache.matches(&config, &env, false, None, false, None, Some(0.0)));
+        assert!(
+            !cache.matches(&config, &env, false, None, false, None, Some(-0.0)),
+            "signed-zero overrides must not alias"
         );
     }
 }

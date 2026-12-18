@@ -420,12 +420,12 @@ fn mid_run_panel_upgrade_survives_in_memory_and_file_checkpoint_restore() {
     }
 }
 
-/// The cz4a dwelling's heat pump water heater round-trips its own v6 state
+/// The cz4a dwelling's heat pump water heater round-trips its own v7 state
 /// blob inside the current dwelling checkpoint: the saved blob carries the pinned
-/// v6 version token, and a restored twin's next step is bitwise the
+/// v7 version token, and a restored twin's next step is bitwise the
 /// uninterrupted run's, tank temperature and element power included.
 #[test]
-fn heat_pump_water_heater_checkpoint_round_trips_at_v6() {
+fn heat_pump_water_heater_checkpoint_round_trips_at_v7() {
     use hares_types::telemetry_keys as tk;
 
     let checkpoint_step = steps_until(MID_BILLING_CHECKPOINT);
@@ -450,8 +450,8 @@ fn heat_pump_water_heater_checkpoint_round_trips_at_v6() {
             .expect("the version token is four bytes"),
     );
     assert_eq!(
-        version, 6,
-        "the heat pump water heater checkpoint version is pinned at 6"
+        version, 7,
+        "the heat pump water heater checkpoint version is pinned at 7"
     );
 
     let mut resumed = dwelling();

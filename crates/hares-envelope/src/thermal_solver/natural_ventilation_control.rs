@@ -26,8 +26,9 @@ pub(crate) struct NaturalVentilationStep {
     pub summary: Option<NaturalVentilationSummary>,
     /// The effective flow after the adjustment factor and `max_ach` cap.
     pub effective_flow_m3_s: f64,
-    /// The requested opening fraction before the HVAC interlock: the base
-    /// fraction scaled by the schedule and the outdoor cutoffs. Observe-only.
+    /// The requested opening fraction before the HVAC interlock: the runtime
+    /// override or the base fraction scaled by the schedule, with the outdoor
+    /// cutoffs applied. Observe-only.
     #[cfg(feature = "observe")]
     pub requested_open_fraction: f64,
     /// The opening fraction actually fed to the AFN after the HVAC interlock.
@@ -43,7 +44,12 @@ pub(crate) struct NaturalVentilationStep {
 /// Resolve the effective opening fraction for one step, before the HVAC
 /// interlock: the configured base fraction scaled by the schedule factor
 /// (through the three-state `UnavailablePeriod` precedence) and the policy's
-/// outdoor cutoffs.
+/// outdoor cutoffs, or the runtime override fraction when one is set.
+///
+/// The override replaces the policy's configured fraction and skips the
+/// stateless schedule read, while `NoVent`, an always-unavailable period,
+/// the outdoor cutoffs and the `AutomaticComfort` gate remain authoritative.
+/// With no override the configured arithmetic executes unchanged.
 ///
 /// # Errors
 ///
@@ -53,22 +59,38 @@ pub(crate) fn requested_open_fraction(
     config: &NaturalVentilationConfig,
     env: &EnvironmentState,
     conditions: &AirflowConditions,
+    open_fraction_override: Option<f64>,
 ) -> Result<f64, HaresError> {
     let policy = &config.policy;
     if matches!(policy, NaturalVentilationPolicy::NoVent) {
         return Ok(0.0);
     }
-    // Three-state precedence: an unavailable period closes, an available one
-    // overrides a closed schedule hour, and the regular schedule otherwise
-    // drives the fraction. The period ordering is the input layer's; this
-    // reads its resolved flag only.
-    let schedule_factor = match env.unavailable_periods.natural_ventilation {
-        Some(false) => 0.0,
-        Some(true) => 1.0,
-        None => match policy.schedule() {
-            Some(schedule) => schedule.value_at_stateless(env)?,
-            None => 1.0,
-        },
+    let unavailable = env.unavailable_periods.natural_ventilation;
+    let requested = match open_fraction_override {
+        Some(fraction) => {
+            // An always-unavailable period still closes the windows; an
+            // always-available period does not change the override, which
+            // replaces the schedule entirely.
+            if unavailable == Some(false) {
+                return Ok(0.0);
+            }
+            fraction
+        }
+        None => {
+            // Three-state precedence: an unavailable period closes, an
+            // available one overrides a closed schedule hour, and the regular
+            // schedule otherwise drives the fraction. The period ordering is
+            // the input layer's; this reads its resolved flag only.
+            let schedule_factor = match unavailable {
+                Some(false) => 0.0,
+                Some(true) => 1.0,
+                None => match policy.schedule() {
+                    Some(schedule) => schedule.value_at_stateless(env)?,
+                    None => 1.0,
+                },
+            };
+            config.open_fraction * schedule_factor
+        }
     };
     // The comfort gate is the `AutomaticComfort` zone-versus-outdoors check;
     // the outdoor cutoffs apply to every active mode.
@@ -84,7 +106,7 @@ pub(crate) fn requested_open_fraction(
     if !outdoor_cutoffs_allow(conditions, min_temp, max_temp, humidity) {
         return Ok(0.0);
     }
-    Ok(config.open_fraction * schedule_factor)
+    Ok(requested)
 }
 
 /// True when the outdoor temperature and humidity cutoffs allow ventilation.
@@ -120,9 +142,10 @@ pub(crate) fn solve_step(
     conditions: &AirflowConditions,
     zone_volume_m3: f64,
     close_windows: bool,
+    open_fraction_override: Option<f64>,
 ) -> Result<NaturalVentilationStep, HaresError> {
     validate_step_inputs(conditions, config.open_fraction)?;
-    let requested = requested_open_fraction(config, env, conditions)?;
+    let requested = requested_open_fraction(config, env, conditions, open_fraction_override)?;
     let effective = if close_windows { 0.0 } else { requested };
     #[cfg(feature = "observe")]
     let hvac_interlocked = close_windows && requested > 0.0;
@@ -173,13 +196,19 @@ pub(crate) fn solve_step(
 }
 
 /// The stateless natural-ventilation schedule's value for this step, or
-/// `None` when the policy declares no schedule. A read error is returned to
-/// the caller, which treats it as an airflow-cache miss so the fresh solve's
-/// error ordering is preserved.
+/// `None` when the policy declares no schedule or an override replaces the
+/// schedule entirely. Under an override the cache always keys `None`, so
+/// schedule transitions do not miss the airflow cache while any override
+/// change does. A read error is returned to the caller, which treats it as
+/// an airflow-cache miss so the fresh solve's error ordering is preserved.
 pub(crate) fn selected_nv_schedule_fraction(
     config: &ThermalSolverConfig,
     env: &EnvironmentState,
+    open_fraction_override: Option<f64>,
 ) -> Result<Option<f64>, HaresError> {
+    if open_fraction_override.is_some() {
+        return Ok(None);
+    }
     match config
         .natural_ventilation
         .as_ref()

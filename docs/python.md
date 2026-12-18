@@ -346,7 +346,7 @@ any state changes. `upgrade_panel` rejects Python `bool` ampacities with
 replay blocker. Effective changes reach installed
 equipment, dynamically added or replaced equipment, and
 `estimate_pv_capacity` without a `service` override, and are persisted in
-checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 35).
+checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 36).
 
 ## Time
 

@@ -535,6 +535,19 @@ fn synthetic_interlock_dwelling(
     deadband_c: f64,
     close_on_hvac: bool,
 ) -> Dwelling {
+    let nv_section =
+        format!("mode = \"forced_open\"\nopen_fraction = 1.0\nclose_on_hvac = {close_on_hvac}");
+    synthetic_ventilation_dwelling(heating_c, cooling_c, deadband_c, &nv_section)
+}
+
+/// Builds a synthetic single-zone dwelling with an operable south window and
+/// the supplied `[natural_ventilation]` table body.
+fn synthetic_ventilation_dwelling(
+    heating_c: f64,
+    cooling_c: f64,
+    deadband_c: f64,
+    nv_section: &str,
+) -> Dwelling {
     let toml = format!(
         r#"
 building_id = 1
@@ -579,15 +592,84 @@ attached_to_wall_id = "wall-south"
 fraction_operable = 0.67
 
 [natural_ventilation]
-mode = "forced_open"
-open_fraction = 1.0
-close_on_hvac = {close_on_hvac}
+{nv_section}
 "#
     );
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("interlock.toml");
     std::fs::write(&path, toml).expect("write the synthetic interlock TOML");
     Dwelling::from_toml_config(&path).expect("the synthetic interlock dwelling builds")
+}
+
+/// Builds a deterministic synthetic dwelling for override comparisons: warm-up
+/// is disabled so two builds with the same seed start from the same initial
+/// zone temperature, and the heating setpoint warms the zone past the comfort
+/// base with the HVAC interlock disabled in the supplied
+/// `[natural_ventilation]` table body.
+fn synthetic_override_ventilation_dwelling(nv_section: &str) -> Dwelling {
+    let toml = format!(
+        r#"
+building_id = 1
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 172800
+warmup = "disabled"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 26.0
+cooling_c = 39.0
+
+[weather]
+outdoor_temp_c = 10.0
+dew_point_c = 5.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+occupants_present = false
+
+[[windows]]
+id = "win-1"
+area_m2 = 6.0
+azimuth_deg = 180.0
+u_factor_w_m2_k = 3.0
+shgc = 0.7
+attached_to_wall_id = "wall-south"
+fraction_operable = 0.67
+
+[natural_ventilation]
+{nv_section}
+"#
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("override-nv.toml");
+    std::fs::write(&path, toml).expect("write the synthetic override TOML");
+    Dwelling::from_toml_config(&path).expect("the synthetic override dwelling builds")
+}
+
+fn hourly_schedule_array(value: f64) -> String {
+    let values = vec![format!("{value}"); 24].join(", ");
+    format!("[{values}]")
 }
 
 /// A cz4a dwelling with a natural-ventilation override and a multi-step run.
@@ -2016,5 +2098,256 @@ fn pv_reeval_preserves_open_windows_for_a_subthreshold_sequential_share() {
             .last_prepared_natural_vent_flow_m3_s()
             > 0.0,
         "PV-time reconciliation must not close windows on the full-zone load"
+    );
+}
+
+/// The Dwelling setter validation matches the solver contract: a fresh
+/// dwelling reports no override, out-of-domain values are rejected without
+/// changing the latch, and -0.0 canonicalizes to +0.0.
+#[test]
+fn natural_ventilation_override_validates_at_the_dwelling_boundary() {
+    let mut dwelling = synthetic_interlock_dwelling(5.0, 39.0, 0.0, true);
+    assert_eq!(dwelling.natural_ventilation_open_fraction_override(), None);
+    for bad in [-0.001, 1.001, f64::NAN, f64::INFINITY] {
+        let err = dwelling
+            .set_natural_ventilation_open_fraction_override(Some(bad))
+            .expect_err("an out-of-domain override must be rejected");
+        assert!(
+            err.to_string().contains("open-fraction override"),
+            "the error names the control: {err}"
+        );
+        assert_eq!(
+            dwelling.natural_ventilation_open_fraction_override(),
+            None,
+            "a rejected override leaves the latch unchanged"
+        );
+    }
+    dwelling
+        .set_natural_ventilation_open_fraction_override(Some(-0.0))
+        .expect("signed zero is valid");
+    assert_eq!(
+        dwelling
+            .natural_ventilation_open_fraction_override()
+            .expect("override set")
+            .to_bits(),
+        0.0_f64.to_bits(),
+        "-0.0 canonicalizes to +0.0"
+    );
+    dwelling
+        .set_natural_ventilation_open_fraction_override(None)
+        .expect("clearing is valid");
+    assert_eq!(dwelling.natural_ventilation_open_fraction_override(), None);
+}
+
+/// A stochastic reset reseeds random streams without releasing the latched
+/// operable-window override.
+#[test]
+fn natural_ventilation_override_survives_stochastic_reset() {
+    let mut dwelling = synthetic_interlock_dwelling(5.0, 39.0, 0.0, true);
+    dwelling
+        .set_natural_ventilation_open_fraction_override(Some(0.4))
+        .expect("valid override");
+
+    dwelling.reseed(11).expect("reseed");
+
+    assert_eq!(
+        dwelling.natural_ventilation_open_fraction_override(),
+        Some(0.4)
+    );
+}
+
+/// The override reaches the dwelling's solver for every policy: Scheduled
+/// and ForcedOpen replace the configured fraction, AutomaticComfort keeps
+/// its comfort gate and adjustment, and NoVent cannot be enabled.
+/// Steps an overridden dwelling and its configured-fraction reference in
+/// lockstep, proving the override's step results and airflow match the
+/// reference bitwise and open the windows within `steps`.
+fn assert_override_matches_reference(
+    label: &str,
+    nv_override: &str,
+    nv_reference: &str,
+    steps: usize,
+) {
+    let mut overridden = synthetic_override_ventilation_dwelling(nv_override);
+    let mut reference = synthetic_override_ventilation_dwelling(nv_reference);
+    overridden
+        .set_natural_ventilation_open_fraction_override(Some(0.8))
+        .expect("valid override");
+    let mut opened = false;
+    for _ in 0..steps {
+        let override_step = overridden.step().expect("override step");
+        let reference_step = reference.step().expect("reference step");
+        let override_flow = overridden
+            .thermal_solver()
+            .component_gains()
+            .natural_vent_m3_s;
+        let reference_flow = reference
+            .thermal_solver()
+            .component_gains()
+            .natural_vent_m3_s;
+        assert_eq!(
+            override_flow.to_bits(),
+            reference_flow.to_bits(),
+            "{label}: override flow must match the configured 0.8 reference"
+        );
+        assert_eq!(override_step, reference_step, "{label}: step results");
+        opened |= override_flow > 0.0;
+    }
+    assert!(opened, "{label}: the override must open the windows");
+}
+
+#[test]
+fn natural_ventilation_override_reaches_the_dwelling_for_each_policy() {
+    // Scheduled: a 0.5 schedule times configured 0.4 is replaced outright by
+    // the 0.8 override, matching configured 0.8 with a unit schedule.
+    assert_override_matches_reference(
+        "scheduled 0.5 with override 0.8",
+        &format!(
+            "mode = \"scheduled\"\nopen_fraction = 0.4\nclose_on_hvac = false\nopen_fraction_schedule = {}",
+            hourly_schedule_array(0.5)
+        ),
+        &format!(
+            "mode = \"scheduled\"\nopen_fraction = 0.8\nclose_on_hvac = false\nopen_fraction_schedule = {}",
+            hourly_schedule_array(1.0)
+        ),
+        3,
+    );
+
+    // ForcedOpen: the override replaces the configured fraction outright.
+    assert_override_matches_reference(
+        "forced_open",
+        "mode = \"forced_open\"\nopen_fraction = 0.4\nclose_on_hvac = false",
+        "mode = \"forced_open\"\nopen_fraction = 0.8\nclose_on_hvac = false",
+        3,
+    );
+
+    // AutomaticComfort: heating warms the zone past the comfort base; the
+    // override then matches configured 0.8 through the comfort gate and
+    // adjustment.
+    assert_override_matches_reference(
+        "automatic_comfort",
+        "mode = \"automatic_comfort\"\nopen_fraction = 0.4\nclose_on_hvac = false\nmax_outdoor_humidity_ratio = 0.02",
+        "mode = \"automatic_comfort\"\nopen_fraction = 0.8\nclose_on_hvac = false\nmax_outdoor_humidity_ratio = 0.02",
+        6,
+    );
+
+    // NoVent: the override is stored without enabling the AFN.
+    let mut no_vent = synthetic_override_ventilation_dwelling("mode = \"no_vent\"");
+    no_vent
+        .set_natural_ventilation_open_fraction_override(Some(1.0))
+        .expect("the override latches on a NoVent home");
+    no_vent.step().expect("no-vent step");
+    assert_eq!(
+        no_vent.thermal_solver().component_gains().natural_vent_m3_s,
+        0.0
+    );
+    assert_eq!(
+        no_vent.natural_ventilation_open_fraction_override(),
+        Some(1.0),
+        "the override is stored even while NoVent suppresses flow"
+    );
+}
+
+/// The HVAC interlock stays authoritative over an override through the
+/// dwelling's prepare and integrate phases.
+#[test]
+fn natural_ventilation_override_keeps_the_dwelling_hvac_interlock() {
+    let mut interlocked = synthetic_interlock_dwelling(38.0, 39.0, 0.0, true);
+    interlocked
+        .set_natural_ventilation_open_fraction_override(Some(0.5))
+        .expect("valid override");
+    let heating_w = step_until_heating(&mut interlocked);
+    assert!(heating_w > 0.0);
+    assert_eq!(
+        interlocked
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the predictive interlock closes overridden windows"
+    );
+    assert_eq!(
+        interlocked
+            .thermal_solver()
+            .component_gains()
+            .natural_vent_m3_s,
+        0.0,
+        "the integrated airflow is closed too"
+    );
+
+    let mut open = synthetic_interlock_dwelling(38.0, 39.0, 0.0, false);
+    open.set_natural_ventilation_open_fraction_override(Some(0.5))
+        .expect("valid override");
+    step_until_heating(&mut open);
+    assert!(
+        open.thermal_solver().last_prepared_natural_vent_flow_m3_s() > 0.0,
+        "close_on_hvac = false keeps the overridden windows open"
+    );
+}
+
+/// The override rides the thermal snapshot across both full checkpoint
+/// restore and building-state restore, reproducing the next step bitwise.
+#[test]
+fn natural_ventilation_override_persists_across_checkpoint_and_building_restore() {
+    let build = || synthetic_interlock_dwelling(5.0, 39.0, 0.0, true);
+
+    let mut continuous = build();
+    continuous
+        .set_natural_ventilation_open_fraction_override(Some(0.4))
+        .expect("valid override");
+    continuous.step().expect("warm step");
+    let checkpoint = continuous.save_checkpoint().expect("save checkpoint");
+    assert_eq!(checkpoint.format_version, hares_core::CHECKPOINT_VERSION);
+    assert_eq!(
+        checkpoint.thermal.schema_version,
+        hares_envelope::THERMAL_SNAPSHOT_SCHEMA_VERSION
+    );
+    assert_eq!(
+        checkpoint
+            .thermal
+            .natural_ventilation_open_fraction_override,
+        Some(0.4)
+    );
+
+    let expected_step = continuous.step().expect("continuous next step");
+    let expected_flow = continuous
+        .thermal_solver()
+        .component_gains()
+        .natural_vent_m3_s;
+    assert!(expected_flow > 0.0);
+
+    let mut restored = build();
+    restored
+        .set_natural_ventilation_open_fraction_override(Some(0.9))
+        .expect("valid override");
+    restored
+        .load_checkpoint(checkpoint.clone())
+        .expect("load checkpoint");
+    assert_eq!(
+        restored.natural_ventilation_open_fraction_override(),
+        Some(0.4),
+        "load_checkpoint restores the thermal snapshot override"
+    );
+    let actual_step = restored.step().expect("restored next step");
+    let actual_flow = restored
+        .thermal_solver()
+        .component_gains()
+        .natural_vent_m3_s;
+    assert_eq!(actual_step, expected_step);
+    assert_eq!(actual_flow.to_bits(), expected_flow.to_bits());
+
+    let mut segment = build();
+    assert_eq!(segment.natural_ventilation_open_fraction_override(), None);
+    segment
+        .restore_building_state(&checkpoint)
+        .expect("building state restores");
+    assert_eq!(
+        segment.natural_ventilation_open_fraction_override(),
+        Some(0.4),
+        "restore_building_state transfers the thermal snapshot override"
+    );
+    segment.step().expect("segment step");
+    assert!(
+        segment.thermal_solver().component_gains().natural_vent_m3_s > 0.0,
+        "the restored override governs the segment's airflow"
     );
 }

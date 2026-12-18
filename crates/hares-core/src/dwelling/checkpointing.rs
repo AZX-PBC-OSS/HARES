@@ -85,6 +85,7 @@ pub struct PreparedDwellingRestore {
     island_component_imbalance: Vec<(f64, f64)>,
     health: RunHealth,
     warnings: WarningLogSnapshot,
+    occupancy_multiplier: f64,
     env_equipment_telemetry: HashMap<String, Telemetry>,
     env_equipment_core: HashMap<EquipmentId, CoreOutput>,
     runtime: PreparedRuntimeState,
@@ -281,6 +282,7 @@ impl Dwelling {
                 service: self.electrical_service.into(),
             },
             warnings: self.warnings.snapshot(),
+            occupancy_multiplier: self.occupancy_multiplier,
         };
         checkpoint.validate_for_json()?;
         Ok(checkpoint)
@@ -501,6 +503,10 @@ impl Dwelling {
         // The restored thermal solver is built once; the environment's zone
         // temperatures come from it, and it commits as-is.
         let thermal_solver = self.restored_thermal_solver(cp)?;
+        // The occupancy multiplier's validation ran in `validate_for_json`;
+        // canonicalize signed zero so a hand-built checkpoint cannot seed
+        // `-0.0` into the restored dwelling.
+        let occupancy_multiplier = hares_types::canonicalize_signed_zero(cp.occupancy_multiplier);
         let mut env = self.staged_environment(
             cp,
             &thermal_solver.zone_temperatures_c(),
@@ -703,6 +709,7 @@ impl Dwelling {
             island_component_imbalance,
             health: cp.health.clone(),
             warnings: cp.warnings.clone(),
+            occupancy_multiplier,
             env_equipment_telemetry,
             env_equipment_core,
             runtime: prepared_runtime,
@@ -741,6 +748,7 @@ impl Dwelling {
             island_component_imbalance,
             health,
             warnings,
+            occupancy_multiplier,
             env_equipment_telemetry,
             env_equipment_core,
             runtime,
@@ -780,6 +788,7 @@ impl Dwelling {
         self.island_excess_w = island_excess_w;
         self.island_component_imbalance = island_component_imbalance;
         self.warnings.restore(warnings);
+        self.occupancy_multiplier = occupancy_multiplier;
         // The checkpoint's actor-facing equipment snapshots are restored
         // directly (the saved run's actors read these exact maps at save
         // time, which can differ from rebuilt equipment telemetry whenever an
