@@ -9,7 +9,8 @@ use hares_types::{
     CoreFlows, CoreOutput, CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError,
     OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource, Telemetry,
-    TelemetryField, TelemetrySlotCache, telemetry_keys as tk,
+    TelemetryField, TelemetrySlotCache, UsageGroup, telemetry_keys as tk,
+    validate_usage_multiplier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +109,7 @@ struct ScheduledLoadState {
     last_non_zero_gas_w: f64,
     last_reactive_power_var: f64,
     load_fraction: f64,
+    runtime_usage_multiplier: f64,
     mode_override: Option<OperatingMode>,
     power_source_state: ScheduleSourceState,
     gas_source_state: Option<ScheduleSourceState>,
@@ -135,6 +137,10 @@ pub struct ScheduledLoad {
     /// resolved schedule draw in `step()` and reported by the
     /// resolved-parameter read-back.
     usage_multiplier: f64,
+    /// Runtime multiplier latched by `ControlSignal::UsageMultiplier`
+    /// (default 1.0). Kept separate from the configured `usage_multiplier`
+    /// so the resolved-parameter read-back stays immutable.
+    runtime_usage_multiplier: f64,
     last_non_zero_power_w: f64,
     last_non_zero_gas_w: f64,
     load_fraction: f64,
@@ -190,7 +196,8 @@ impl ScheduledLoad {
             stage: ExecutionStage::Independent,
             control_capabilities: ControlCapabilities::LOAD_FRACTION
                 | ControlCapabilities::MODE_OVERRIDE
-                | ControlCapabilities::POWER_SETPOINT,
+                | ControlCapabilities::POWER_SETPOINT
+                | ControlCapabilities::USAGE_MULTIPLIER,
             core_capabilities: CoreCapabilities::ELECTRIC,
             telemetry_fields: scheduled_load_telemetry_fields(),
             zone_type: None,
@@ -208,6 +215,7 @@ impl ScheduledLoad {
             zip_pf_cache: hares_physics::zip::PowerFactorCache::new(zip.pf),
             month_multipliers: None,
             usage_multiplier: 1.0,
+            runtime_usage_multiplier: 1.0,
             last_non_zero_power_w: 0.0,
             last_non_zero_gas_w: 0.0,
             load_fraction: 1.0,
@@ -271,6 +279,7 @@ impl ScheduledLoad {
             });
         }
         self.usage_multiplier = usage_multiplier;
+        self.runtime_usage_multiplier = 1.0;
         self.last_non_zero_power_w = 0.0;
         self.last_non_zero_gas_w = 0.0;
         self.load_fraction = 1.0;
@@ -316,6 +325,97 @@ impl ScheduledLoad {
     }
 }
 
+impl ScheduledLoad {
+    /// The expected mean draw before the runtime usage multiplier, which
+    /// [`Equipment::expected_mean_power_w`] applies on top.
+    fn unscaled_expected_mean_power(&self) -> Option<crate::ExpectedMeanPower> {
+        // Gas-only loads draw no real electric power (the electric schedule
+        // is all zeros), so their expected electric draw is exactly zero
+        // rather than schedule-deferred. A zero configured usage multiplier
+        // zeroes every draw for the same reason.
+        if self.descriptor.fuel == FuelType::Gas || self.usage_multiplier == 0.0 {
+            return Some(crate::ExpectedMeanPower::W(0.0));
+        }
+        match &self.power_source {
+            ScheduleSource::ColumnRef { col_idx, .. } => {
+                // `step()` scales every column draw by the usage multiplier
+                // and the runtime month multipliers, so the published
+                // expectation must carry the same factor. Production column
+                // sources carry no runtime multipliers (the resolve layer
+                // bakes monthly scaling into the generated column values), so
+                // the common case is the usage multiplier alone. With runtime
+                // multipliers present: all-zero draws nothing year-round
+                // (zero); a uniform finite value scales every month alike and
+                // folds into `scale`; anything else (non-uniform or
+                // non-finite) is not expressible in `ExpectedMeanPower`, and
+                // an unscaled deferral would weight the premise aggregate by a
+                // draw the equipment cannot take, so it degrades to `None`.
+                match self.month_multipliers {
+                    None => Some(crate::ExpectedMeanPower::ScheduleColumn {
+                        col_idx: *col_idx,
+                        scale: self.usage_multiplier,
+                    }),
+                    Some(m) => {
+                        if m.iter().all(|v| *v == 0.0) {
+                            Some(crate::ExpectedMeanPower::W(0.0))
+                        } else if m.iter().all(|v| *v == m[0]) {
+                            let scale = self.usage_multiplier * m[0];
+                            scale
+                                .is_finite()
+                                .then_some(crate::ExpectedMeanPower::ScheduleColumn {
+                                    col_idx: *col_idx,
+                                    scale,
+                                })
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            source => {
+                // `step()` scales every draw by the usage multiplier and the
+                // runtime month multipliers (`raw * usage_multiplier *
+                // load_fraction * month_scale`), so the published expectation
+                // must describe the same load: the unscaled source mean would
+                // overstate or understate a load's premise weight. Equal-weight
+                // month averaging is the same convention `ScheduleSource::mean()`
+                // uses for DailyProfile months; a daily profile's own month
+                // factors take the multipliers month by month, so the mean is
+                // that of their product.
+                let mean = match (source, self.month_multipliers) {
+                    (
+                        ScheduleSource::DailyProfile {
+                            weekday,
+                            weekend,
+                            month_multipliers,
+                            max_value,
+                        },
+                        Some(scale),
+                    ) => ScheduleSource::DailyProfile {
+                        weekday: *weekday,
+                        weekend: *weekend,
+                        month_multipliers: std::array::from_fn(|m| month_multipliers[m] * scale[m]),
+                        max_value: *max_value,
+                    }
+                    .mean(),
+                    (source, scale) => {
+                        source.mean() * scale.map_or(1.0, |m| m.iter().sum::<f64>() / 12.0)
+                    }
+                };
+                let mean = mean * self.usage_multiplier;
+                // `ScheduleSource::mean()` has no finiteness guard (it is
+                // used for planning hints, not stepping); a non-finite mean
+                // must not be published as a weight-looking `Some` value.
+                if mean.is_finite() {
+                    Some(crate::ExpectedMeanPower::W(mean))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 impl Equipment for ScheduledLoad {
     fn reset_stochastic_state(&mut self) {
         // The schedule sources at their seeds and cursors: the production
@@ -335,14 +435,28 @@ impl Equipment for ScheduledLoad {
         )]
     }
 
-    /// Version 2: the checkpoint carries the moment's assembled base, the
-    /// commanded draw of a `PowerSetpoint` step.
+    /// Version 3: the checkpoint carries the latched runtime usage
+    /// multiplier beside version 2's moment assembled base.
     fn checkpoint_version() -> u32 {
-        2
+        3
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
+    }
+
+    fn usage_group(&self) -> Option<UsageGroup> {
+        if self.descriptor.end_use == EndUse::PLUG_LOADS {
+            Some(UsageGroup::PlugLoads)
+        } else if self.descriptor.end_use == EndUse::REFRIGERATION
+            || self.descriptor.end_use == EndUse::COOKING
+            || self.descriptor.end_use == EndUse::LAUNDRY
+            || self.descriptor.end_use == EndUse::DISHWASHER
+        {
+            Some(UsageGroup::Appliances)
+        } else {
+            None
+        }
     }
 
     fn rename(&mut self, name: String) {
@@ -548,14 +662,22 @@ impl Equipment for ScheduledLoad {
                 let raw_schedule_w = self.power_source.value_at(env)?;
 
                 let scheduled_power_w = if raw_schedule_w > 0.0 {
-                    let scaled =
+                    let base =
                         raw_schedule_w * self.usage_multiplier * self.load_fraction * month_scale;
+                    let scaled = if self.runtime_usage_multiplier == 1.0 {
+                        base
+                    } else {
+                        base * self.runtime_usage_multiplier
+                    };
                     if !scaled.is_finite() {
                         return Err(HaresError::Simulation(format!(
                             "scheduled load `{}` produced a non-finite electric draw: \
                              schedule {raw_schedule_w} W x usage_multiplier {} x load_fraction \
-                             {} x month_scale {month_scale}",
-                            self.descriptor.name, self.usage_multiplier, self.load_fraction,
+                             {} x month_scale {month_scale} x runtime_usage_multiplier {}",
+                            self.descriptor.name,
+                            self.usage_multiplier,
+                            self.load_fraction,
+                            self.runtime_usage_multiplier,
                         )));
                     }
                     scaled
@@ -570,16 +692,25 @@ impl Equipment for ScheduledLoad {
                 };
                 let gas_w = if gas_schedule_value > 0.0 {
                     // OCHRE ScheduledLoad.py:54-55: Load Fraction scales both electric AND gas.
-                    let scaled = gas_schedule_value
+                    let base = gas_schedule_value
                         * self.usage_multiplier
                         * self.load_fraction
                         * month_scale;
+                    let scaled = if self.runtime_usage_multiplier == 1.0 {
+                        base
+                    } else {
+                        base * self.runtime_usage_multiplier
+                    };
                     if !scaled.is_finite() {
                         return Err(HaresError::Simulation(format!(
                             "scheduled load `{}` produced a non-finite gas draw: \
                              schedule {gas_schedule_value} W x usage_multiplier {} x \
-                             load_fraction {} x month_scale {month_scale}",
-                            self.descriptor.name, self.usage_multiplier, self.load_fraction,
+                             load_fraction {} x month_scale {month_scale} x \
+                             runtime_usage_multiplier {}",
+                            self.descriptor.name,
+                            self.usage_multiplier,
+                            self.load_fraction,
+                            self.runtime_usage_multiplier,
                         )));
                     }
                     scaled
@@ -628,6 +759,16 @@ impl Equipment for ScheduledLoad {
         let reactive_power_var = availability.served(reactive_power_var);
         let gas_consumption_w = availability.served(gas_consumption_w);
 
+        let total_gain_source_w = electric_power_w + gas_consumption_w;
+        let Some((gain, total_sensible_w)) = self.gains.checked_of(total_gain_source_w) else {
+            return Err(HaresError::Simulation(format!(
+                "scheduled load `{}` produced a non-finite thermal gain: \
+                 electric {electric_power_w} W + gas {gas_consumption_w} W",
+                self.descriptor.name,
+            )));
+        };
+        let latent_gain_w = gain.latent_w;
+
         if electric_power_w > 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: electric_power_w,
@@ -650,10 +791,6 @@ impl Equipment for ScheduledLoad {
             self.last_non_zero_gas_w = 0.0;
         }
 
-        let total_gain_source_w = (electric_power_w) + gas_consumption_w;
-        let gain = self.gains.of(total_gain_source_w);
-        let total_sensible_w = total_gain_source_w * self.gains.sensible;
-        let latent_gain_w = gain.latent_w;
         accumulate_zone_gain(ports, self.descriptor.zone, gain)?;
         // The base commits only after the step's fallible work: a failed
         // step leaves the checkpointed state unchanged.
@@ -732,90 +869,10 @@ impl Equipment for ScheduledLoad {
     }
 
     fn expected_mean_power_w(&self) -> Option<crate::ExpectedMeanPower> {
-        // Gas-only loads draw no real electric power (the electric schedule
-        // is all zeros), so their expected electric draw is exactly zero
-        // rather than schedule-deferred. A zero usage multiplier zeroes every
-        // draw for the same reason.
-        if self.descriptor.fuel == FuelType::Gas || self.usage_multiplier == 0.0 {
-            return Some(crate::ExpectedMeanPower::W(0.0));
-        }
-        match &self.power_source {
-            ScheduleSource::ColumnRef { col_idx, .. } => {
-                // `step()` scales every column draw by the usage multiplier
-                // and the runtime month multipliers, so the published
-                // expectation must carry the same factor. Production column
-                // sources carry no runtime multipliers (the resolve layer
-                // bakes monthly scaling into the generated column values), so
-                // the common case is the usage multiplier alone. With runtime
-                // multipliers present: all-zero draws nothing year-round
-                // (zero); a uniform finite value scales every month alike and
-                // folds into `scale`; anything else (non-uniform or
-                // non-finite) is not expressible in `ExpectedMeanPower`, and
-                // an unscaled deferral would weight the premise aggregate by a
-                // draw the equipment cannot take, so it degrades to `None`.
-                match self.month_multipliers {
-                    None => Some(crate::ExpectedMeanPower::ScheduleColumn {
-                        col_idx: *col_idx,
-                        scale: self.usage_multiplier,
-                    }),
-                    Some(m) => {
-                        if m.iter().all(|v| *v == 0.0) {
-                            Some(crate::ExpectedMeanPower::W(0.0))
-                        } else if m.iter().all(|v| *v == m[0]) {
-                            let scale = self.usage_multiplier * m[0];
-                            scale
-                                .is_finite()
-                                .then_some(crate::ExpectedMeanPower::ScheduleColumn {
-                                    col_idx: *col_idx,
-                                    scale,
-                                })
-                        } else {
-                            None
-                        }
-                    }
-                }
-            }
-            source => {
-                // `step()` scales every draw by the usage multiplier and the
-                // runtime month multipliers (`raw * usage_multiplier *
-                // load_fraction * month_scale`), so the published expectation
-                // must describe the same load: the unscaled source mean would
-                // overstate or understate a load's premise weight. Equal-weight
-                // month averaging is the same convention `ScheduleSource::mean()`
-                // uses for DailyProfile months; a daily profile's own month
-                // factors take the multipliers month by month, so the mean is
-                // that of their product.
-                let mean = match (source, self.month_multipliers) {
-                    (
-                        ScheduleSource::DailyProfile {
-                            weekday,
-                            weekend,
-                            month_multipliers,
-                            max_value,
-                        },
-                        Some(scale),
-                    ) => ScheduleSource::DailyProfile {
-                        weekday: *weekday,
-                        weekend: *weekend,
-                        month_multipliers: std::array::from_fn(|m| month_multipliers[m] * scale[m]),
-                        max_value: *max_value,
-                    }
-                    .mean(),
-                    (source, scale) => {
-                        source.mean() * scale.map_or(1.0, |m| m.iter().sum::<f64>() / 12.0)
-                    }
-                };
-                let mean = mean * self.usage_multiplier;
-                // `ScheduleSource::mean()` has no finiteness guard (it is
-                // used for planning hints, not stepping); a non-finite mean
-                // must not be published as a weight-looking `Some` value.
-                if mean.is_finite() {
-                    Some(crate::ExpectedMeanPower::W(mean))
-                } else {
-                    None
-                }
-            }
-        }
+        crate::scale_expected_mean_power(
+            self.unscaled_expected_mean_power(),
+            self.runtime_usage_multiplier,
+        )
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
@@ -826,6 +883,7 @@ impl Equipment for ScheduledLoad {
                 last_non_zero_gas_w: self.last_non_zero_gas_w,
                 last_reactive_power_var: self.telemetry.get(tk::REACTIVE_POWER_KVAR).unwrap_or(0.0),
                 load_fraction: self.load_fraction,
+                runtime_usage_multiplier: self.runtime_usage_multiplier,
                 mode_override: self.mode_override,
                 power_source_state: capture_schedule_source_state(&self.power_source),
                 gas_source_state: self.gas_source.as_ref().map(capture_schedule_source_state),
@@ -866,12 +924,20 @@ impl Equipment for ScheduledLoad {
             "ScheduledLoad",
             self.descriptor().id,
         )?;
+        let runtime_usage_multiplier = validate_usage_multiplier(decoded.runtime_usage_multiplier)
+            .map_err(|err| {
+                HaresError::Equipment(format!(
+                    "ScheduledLoad checkpoint has invalid runtime_usage_multiplier: {err}"
+                ))
+            })?;
         self.last_non_zero_power_w = decoded.last_non_zero_power_w;
         self.last_nominal_draw_w = decoded
             .last_nominal_draw_w
             .filter(|nominal_w| nominal_w.is_finite() && *nominal_w > 0.0);
         self.last_non_zero_gas_w = decoded.last_non_zero_gas_w;
         self.load_fraction = decoded.load_fraction;
+        self.runtime_usage_multiplier = runtime_usage_multiplier;
+        self.power_setpoint_override = None;
         self.mode_override = decoded.mode_override;
         restore_schedule_source_state(&mut self.power_source, &decoded.power_source_state)?;
         match (&mut self.gas_source, decoded.gas_source_state.as_ref()) {
@@ -950,6 +1016,10 @@ impl Equipment for ScheduledLoad {
         match signal {
             ControlSignal::LoadFraction { fraction } => {
                 self.load_fraction = fraction.max(0.0);
+                Ok(())
+            }
+            ControlSignal::UsageMultiplier { multiplier } => {
+                self.runtime_usage_multiplier = validate_usage_multiplier(*multiplier)?;
                 Ok(())
             }
             ControlSignal::ModeOverride { mode } => {
@@ -3860,9 +3930,9 @@ mod tests {
     }
 
     /// A column source with no runtime month multipliers defers with the
-    /// usage multiplier as its scale.
+    /// configured and runtime usage multipliers as its scale.
     #[test]
-    fn column_deferral_carries_the_usage_multiplier_without_month_multipliers() {
+    fn column_deferral_carries_configured_and_runtime_usage_multipliers() {
         let extras = [
             (KEY_POWER_SCHEDULE_SOURCE, "column".into()),
             (KEY_POWER_SCHEDULE_COL, 2.0.into()),
@@ -3872,13 +3942,26 @@ mod tests {
         let config = config_with_extras("Lighting", "Lighting", &[0.0], &extras);
         let mut eq = ScheduledLoad::new(config.clone(), hares_types::EndUse::LIGHTING, "Lighting");
         eq.init(&config, &base_env()).unwrap();
+        let deferred = |scale| Some(crate::ExpectedMeanPower::ScheduleColumn { col_idx: 2, scale });
+        assert_eq!(eq.expected_mean_power_w(), deferred(3.0));
+
+        eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: 1.0 })
+            .unwrap();
+        assert_eq!(eq.expected_mean_power_w(), deferred(3.0));
+        eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .unwrap();
+        assert_eq!(eq.expected_mean_power_w(), deferred(6.0));
+        eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: 0.0 })
+            .unwrap();
         assert_eq!(
             eq.expected_mean_power_w(),
-            Some(crate::ExpectedMeanPower::ScheduleColumn {
-                col_idx: 2,
-                scale: 3.0,
-            })
+            Some(crate::ExpectedMeanPower::W(0.0))
         );
+        eq.apply_control(&ControlSignal::UsageMultiplier {
+            multiplier: f64::MAX,
+        })
+        .unwrap();
+        assert_eq!(eq.expected_mean_power_w(), None);
     }
 
     /// A uniform runtime month multiplier folds into the deferred column
@@ -4383,5 +4466,453 @@ mod tests {
             0.0,
             "a dead sub-bus drops the load even with a live MAIN bus"
         );
+    }
+    fn dual_carrier_config() -> EquipmentConfig {
+        config_with_extras(
+            "controlled",
+            "Custom Bench Load",
+            &[1.0],
+            &[
+                (KEY_SENSIBLE_GAIN_FRACTION, 0.0.into()),
+                (KEY_GAS_SCHEDULE_SOURCE, "constant".into()),
+                (KEY_GAS_CONSTANT, 500.0.into()),
+            ],
+        )
+    }
+
+    fn draw_with_controls(
+        config: &EquipmentConfig,
+        multiplier: Option<f64>,
+        fraction: Option<f64>,
+    ) -> (f64, f64) {
+        let mut eq = ScheduledLoad::new(
+            config.clone(),
+            hares_types::EndUse::PLUG_LOADS,
+            "Custom Bench Load",
+        );
+        let env = base_env();
+        eq.init(config, &env).unwrap();
+        if let Some(m) = multiplier {
+            eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: m })
+                .unwrap();
+        }
+        if let Some(f) = fraction {
+            eq.apply_control(&ControlSignal::LoadFraction { fraction: f })
+                .unwrap();
+        }
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        (
+            ports.electrical.net_active_w(),
+            ports.fuel.get(FuelType::Gas),
+        )
+    }
+
+    #[test]
+    fn runtime_usage_multiplier_scales_carriers_orthogonally_to_load_fraction() {
+        let config = dual_carrier_config();
+        let baseline = draw_with_controls(&config, None, None);
+        let explicit_one = draw_with_controls(&config, Some(1.0), None);
+        assert_eq!(
+            baseline.0.to_bits(),
+            explicit_one.0.to_bits(),
+            "multiplier 1.0 must pass the electric draw through bit-identically"
+        );
+        assert_eq!(
+            baseline.1.to_bits(),
+            explicit_one.1.to_bits(),
+            "multiplier 1.0 must pass the gas draw through bit-identically"
+        );
+
+        let zero = draw_with_controls(&config, Some(0.0), None);
+        assert_eq!(zero, (0.0, 0.0));
+        let half = draw_with_controls(&config, Some(0.5), None);
+        assert_eq!(half, (500.0, 250.0));
+        let double = draw_with_controls(&config, Some(2.0), None);
+        assert_eq!(double, (2000.0, 1000.0));
+
+        // Orthogonal scaling: runtime multiplier and LoadFraction multiply
+        // once each, never one another.
+        let double_half = draw_with_controls(&config, Some(2.0), Some(0.5));
+        assert_eq!(double_half, (1000.0, 500.0));
+        let half_half = draw_with_controls(&config, Some(0.5), Some(0.5));
+        assert_eq!(half_half, (250.0, 125.0));
+        let zero_half = draw_with_controls(&config, Some(0.0), Some(0.5));
+        assert_eq!(zero_half, (0.0, 0.0));
+    }
+
+    #[test]
+    fn runtime_usage_multiplier_leaves_power_setpoint_and_resolved_parameters_untouched() {
+        let config = config_with_extras(
+            "setpoint_controlled",
+            "Custom Bench Load",
+            &[1.0],
+            &[
+                (crate::config::KEY_USAGE_MULTIPLIER, 3.0.into()),
+                (KEY_SENSIBLE_GAIN_FRACTION, 0.0.into()),
+            ],
+        );
+        let mut eq = ScheduledLoad::new(
+            config.clone(),
+            hares_types::EndUse::PLUG_LOADS,
+            "Custom Bench Load",
+        );
+        let env = base_env();
+        eq.init(&config, &env).unwrap();
+        eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .unwrap();
+        assert_eq!(
+            eq.resolved_parameters()[0].value,
+            3.0,
+            "the configured usage_multiplier read-back stays immutable"
+        );
+
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        assert!((ports.electrical.net_active_w() - 6000.0).abs() < 1e-9);
+
+        eq.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: 750.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        assert_eq!(
+            ports.electrical.net_active_w(),
+            750.0,
+            "PowerSetpoint commands absolute watts outside both multipliers"
+        );
+    }
+
+    #[test]
+    fn scheduled_load_advertises_usage_multiplier_and_group_classification() {
+        let config = config_with_schedule("grouped", "Custom Bench Load", &[0.0]);
+        let capability = ScheduledLoad::new(
+            config.clone(),
+            hares_types::EndUse::PLUG_LOADS,
+            "Custom Bench Load",
+        );
+        assert!(
+            capability
+                .descriptor()
+                .control_capabilities
+                .contains(hares_types::ControlCapabilities::USAGE_MULTIPLIER)
+        );
+        assert_eq!(
+            capability.usage_group(),
+            Some(hares_types::UsageGroup::PlugLoads)
+        );
+        for end_use in [
+            hares_types::EndUse::REFRIGERATION,
+            hares_types::EndUse::COOKING,
+            hares_types::EndUse::LAUNDRY,
+            hares_types::EndUse::DISHWASHER,
+        ] {
+            let load = ScheduledLoad::new(config.clone(), end_use.clone(), "Custom Bench Load");
+            assert_eq!(
+                load.usage_group(),
+                Some(hares_types::UsageGroup::Appliances),
+                "end use {end_use:?} is an appliance group member"
+            );
+        }
+        for end_use in [hares_types::EndUse::LIGHTING, hares_types::EndUse::OTHER] {
+            let load = ScheduledLoad::new(config.clone(), end_use.clone(), "Custom Bench Load");
+            assert_eq!(load.usage_group(), None, "end use {end_use:?} is ungrouped");
+        }
+    }
+
+    #[test]
+    fn runtime_usage_multiplier_latches_persists_and_resets_only_on_init() {
+        let config = dual_carrier_config();
+        let env = base_env();
+        let mut eq = ScheduledLoad::new(
+            config.clone(),
+            hares_types::EndUse::PLUG_LOADS,
+            "Controlled",
+        );
+        eq.init(&config, &env).unwrap();
+        eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .unwrap();
+
+        // Persistent across no-action steps.
+        assert_eq!(step_w(&mut eq, &env), 2000.0);
+        assert_eq!(step_w(&mut eq, &env), 2000.0);
+
+        // Persistent across stochastic reset.
+        eq.reset_stochastic_state();
+        assert_eq!(step_w(&mut eq, &env), 2000.0);
+
+        // Persisted in checkpoint version 3.
+        assert_eq!(ScheduledLoad::checkpoint_version(), 3);
+        let blob = eq.save_state().unwrap();
+        let mut restored = ScheduledLoad::new(
+            config.clone(),
+            hares_types::EndUse::PLUG_LOADS,
+            "Controlled",
+        );
+        restored.init(&config, &env).unwrap();
+        restored.load_state(&blob).unwrap();
+        assert_eq!(step_w(&mut restored, &env), 2000.0);
+
+        // Full init resets the runtime latch to 1.0.
+        eq.init(&config, &env).unwrap();
+        assert_eq!(step_w(&mut eq, &env), 1000.0);
+    }
+
+    #[test]
+    fn runtime_usage_multiplier_canonicalizes_negative_zero_in_checkpoints() {
+        let config = dual_carrier_config();
+        let env = base_env();
+        let build = || {
+            let mut eq = ScheduledLoad::new(
+                config.clone(),
+                hares_types::EndUse::PLUG_LOADS,
+                "Controlled",
+            );
+            eq.init(&config, &env).unwrap();
+            eq
+        };
+        let mut plus = build();
+        plus.apply_control(&ControlSignal::UsageMultiplier { multiplier: 0.0 })
+            .unwrap();
+        let mut minus = build();
+        minus
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: -0.0 })
+            .unwrap();
+        assert_eq!(
+            plus.save_state().unwrap(),
+            minus.save_state().unwrap(),
+            "latched -0.0 must serialize identically to +0.0"
+        );
+    }
+
+    #[test]
+    fn runtime_usage_multiplier_load_state_clears_transient_power_setpoint() {
+        let config = dual_carrier_config();
+        let env = base_env();
+        let mut source = ScheduledLoad::new(
+            config.clone(),
+            hares_types::EndUse::PLUG_LOADS,
+            "Controlled",
+        );
+        source.init(&config, &env).unwrap();
+        source
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .unwrap();
+        let blob = source.save_state().unwrap();
+
+        let mut target = ScheduledLoad::new(
+            config.clone(),
+            hares_types::EndUse::PLUG_LOADS,
+            "Controlled",
+        );
+        target.init(&config, &env).unwrap();
+        target
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .unwrap();
+        target
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: 750.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .unwrap();
+        target.load_state(&blob).unwrap();
+        assert_eq!(
+            step_w(&mut target, &env),
+            2000.0,
+            "load_state must discard the pre-existing transient PowerSetpoint"
+        );
+    }
+
+    #[test]
+    fn runtime_usage_multiplier_zero_preserves_stochastic_schedule_cadence() {
+        let config = config_with_extras(
+            "cadence",
+            "Custom Bench Load",
+            &[0.0],
+            &[(KEY_SENSIBLE_GAIN_FRACTION, 0.0.into())],
+        );
+        let env = base_env();
+        let source = || ScheduleSource::Stochastic {
+            kind: hares_types::DistributionKind::Uniform {
+                low: 5.0,
+                high: 15.0,
+            },
+            seed: [17_u8; 32],
+            draw_count: 0,
+            rng: ChaCha8Rng::from_seed([17_u8; 32]),
+            clamp_min: None,
+            clamp_max: None,
+        };
+        let build = || {
+            let mut eq =
+                ScheduledLoad::new(config.clone(), hares_types::EndUse::PLUG_LOADS, "Cadence");
+            eq.init(&config, &env).unwrap();
+            eq.power_source = source();
+            eq
+        };
+
+        let mut zeroed = build();
+        zeroed
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 0.0 })
+            .unwrap();
+        assert_eq!(step_w(&mut zeroed, &env), 0.0);
+        let checkpoint = zeroed.save_state().unwrap();
+
+        let mut restored = build();
+        restored.load_state(&checkpoint).unwrap();
+        restored
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 1.0 })
+            .unwrap();
+        let restored_next = step_w(&mut restored, &env);
+
+        let mut reference = build();
+        let first = step_w(&mut reference, &env);
+        let second = step_w(&mut reference, &env);
+        assert_ne!(
+            first, second,
+            "the fixture must distinguish consecutive draws"
+        );
+        assert_eq!(
+            restored_next, second,
+            "a zero runtime multiplier must still advance the schedule draw cadence"
+        );
+
+        let mut corrupt = build();
+        corrupt
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 0.0 })
+            .unwrap();
+        corrupt.power_source = ScheduleSource::Constant(f64::NAN);
+        let mut ports = PortSlots::from_declarations(corrupt.ports());
+        assert!(
+            corrupt
+                .step(&env, Duration::from_secs(900), &mut ports)
+                .is_err(),
+            "a zero runtime multiplier must not launder a corrupt schedule value"
+        );
+    }
+
+    #[test]
+    fn runtime_usage_multiplier_expected_mean_and_overflow_fail_closed() {
+        let config = config_with_schedule("mean", "Custom Bench Load", &[1.0]);
+        let env = base_env();
+        let build = |multiplier: f64| {
+            let mut eq =
+                ScheduledLoad::new(config.clone(), hares_types::EndUse::PLUG_LOADS, "Mean");
+            eq.init(&config, &env).unwrap();
+            eq.apply_control(&ControlSignal::UsageMultiplier { multiplier })
+                .unwrap();
+            eq
+        };
+
+        let zero = build(0.0);
+        assert_eq!(
+            zero.expected_mean_power_w(),
+            Some(crate::ExpectedMeanPower::W(0.0))
+        );
+        let doubled = build(2.0);
+        assert_eq!(
+            doubled.expected_mean_power_w(),
+            Some(crate::ExpectedMeanPower::W(2000.0))
+        );
+        let one = build(1.0);
+        assert_eq!(
+            one.expected_mean_power_w(),
+            Some(crate::ExpectedMeanPower::W(1000.0))
+        );
+        let overflow = build(f64::MAX);
+        assert_eq!(
+            overflow.expected_mean_power_w(),
+            None,
+            "an overflowing runtime multiplier must not publish an invalid mean"
+        );
+
+        let mut overflow = overflow;
+        let mut ports = PortSlots::from_declarations(overflow.ports());
+        assert!(
+            overflow
+                .step(&env, Duration::from_secs(900), &mut ports)
+                .is_err(),
+            "an overflowing runtime multiplier must reject the step"
+        );
+        assert_eq!(ports.electrical.net_active_w(), 0.0);
+        assert_eq!(ports.fuel.get(FuelType::Gas), 0.0);
+
+        // The gas path rejects overflow before any electric or fuel port write.
+        let gas_config = config_with_extras(
+            "gas_overflow",
+            "Custom Bench Load",
+            &[0.0],
+            &[
+                (KEY_SENSIBLE_GAIN_FRACTION, 0.0.into()),
+                (KEY_GAS_SCHEDULE_SOURCE, "constant".into()),
+                (KEY_GAS_CONSTANT, 1000.0.into()),
+            ],
+        );
+        let mut gas = ScheduledLoad::new(
+            gas_config.clone(),
+            hares_types::EndUse::COOKING,
+            "Custom Bench Load",
+        );
+        gas.init(&gas_config, &env).unwrap();
+        gas.apply_control(&ControlSignal::UsageMultiplier {
+            multiplier: f64::MAX,
+        })
+        .unwrap();
+        let mut ports = PortSlots::from_declarations(gas.ports());
+        assert!(
+            gas.step(&env, Duration::from_secs(900), &mut ports)
+                .is_err(),
+            "gas overflow must reject the step"
+        );
+        assert_eq!(ports.electrical.net_active_w(), 0.0);
+        assert_eq!(ports.fuel.get(FuelType::Gas), 0.0);
+    }
+
+    #[test]
+    fn dual_carrier_gain_overflow_rejects_step_before_any_port_write() {
+        let config = config_with_extras(
+            "dual_gain_overflow",
+            "Custom Bench Load",
+            &[0.0],
+            &[
+                (KEY_POWER_CONSTANT_W, (f64::MAX / 2.0).into()),
+                (KEY_SENSIBLE_GAIN_FRACTION, 1.0.into()),
+                (KEY_GAS_SCHEDULE_SOURCE, "constant".into()),
+                (KEY_GAS_CONSTANT, (f64::MAX / 2.0).into()),
+            ],
+        );
+        let env = base_env();
+        let mut eq = ScheduledLoad::new(
+            config.clone(),
+            hares_types::EndUse::COOKING,
+            "Custom Bench Load",
+        );
+        eq.init(&config, &env).unwrap();
+        eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+
+        let err = eq
+            .step(&env, Duration::from_secs(900), &mut ports)
+            .expect_err("the combined electric and gas gain must not overflow");
+        assert!(
+            matches!(err, hares_types::HaresError::Simulation(_)),
+            "combined gain overflow must be a simulation error, got: {err}"
+        );
+
+        assert_eq!(ports.electrical.net_active_w(), 0.0);
+        assert_eq!(ports.fuel.get(FuelType::Gas), 0.0);
+        assert!(ports.thermal.iter().all(|slot| {
+            slot.sensible_gain_w == 0.0
+                && slot.radiant_gain_w == 0.0
+                && slot.latent_gain_w == 0.0
+                && slot.shortwave_gain_w == 0.0
+        }));
     }
 }

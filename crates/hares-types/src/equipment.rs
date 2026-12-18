@@ -310,6 +310,23 @@ impl From<&'static str> for EndUse {
     }
 }
 
+/// Typed classification used by reserved group targets to address a set of
+/// equipment instances without matching on instance names.
+///
+/// Equipment declares its group through `Equipment::usage_group`; equipment
+/// that belongs to no group (HVAC, storage, generation, protocol bridges)
+/// returns `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UsageGroup {
+    /// Plug-load equipment: scheduled loads with `EndUse::PLUG_LOADS`.
+    PlugLoads,
+    /// Appliance loads: event-driven and wet appliances, and scheduled loads
+    /// in the refrigeration, cooking, laundry, and dishwasher end uses.
+    Appliances,
+    /// Domestic hot-water heating equipment.
+    WaterHeaters,
+}
+
 impl From<String> for EndUse {
     fn from(s: String) -> Self {
         Self::custom(s)

@@ -257,3 +257,110 @@ fn vacant_home_draws_no_appliance_hot_water() {
         "a vacant home draws no hot water on any step"
     );
 }
+
+#[test]
+fn wet_appliance_usage_multiplier_does_not_double_scale_the_water_heater_draw() {
+    use hares_types::ControlSignal;
+
+    let start = FixedOffset::east_opt(-7 * 3600)
+        .expect("offset")
+        .with_ymd_and_hms(2023, 1, 1, 0, 0, 0)
+        .single()
+        .expect("start");
+    let step_s = 3600_i64;
+    // The fixture's first clothes-washer event is on day 9, so the window
+    // must include it for both appliance dispatch assertions to be live.
+    let steps = 10 * 24_usize;
+    let horizon = Duration::seconds(86_400 * 10);
+
+    let appliance_names = ["Clothes Washer", "Dishwasher"];
+    let run = |signals: &[(&str, ControlSignal)]| -> (f64, [f64; 2]) {
+        let mut dwelling = Dwelling::from_config(cz4a_config(start, horizon, step_s))
+            .expect("cz4a dwelling builds");
+        let names: Vec<&str> = dwelling
+            .equipment()
+            .iter()
+            .map(|eq| eq.descriptor().name.as_str())
+            .collect();
+        for (name, _) in signals {
+            assert!(
+                names.contains(name),
+                "the fixture must expose the target equipment '{name}'; roster: {names:?}"
+            );
+        }
+        for (name, signal) in signals {
+            dwelling.apply_control(name, signal.clone());
+        }
+
+        let mut mass = 0.0_f64;
+        let mut appliance_active_j = [0.0_f64; 2];
+        for _ in 0..steps {
+            dwelling.step().expect("step");
+            let draw = wh_draw_kg_s(&dwelling, "Heat Pump Water Heater")
+                .expect("the water heater reports its draw");
+            mass += draw * step_s as f64;
+            for (name, active_j) in appliance_names.iter().zip(&mut appliance_active_j) {
+                let active_w = dwelling
+                    .equipment()
+                    .iter()
+                    .find(|eq| eq.descriptor().name == *name)
+                    .and_then(|eq| eq.telemetry().get(tk::ACTIVE_POWER_KW))
+                    .unwrap_or_else(|| panic!("{name} must report active power"));
+                *active_j += active_w * step_s as f64;
+            }
+        }
+        (mass, appliance_active_j)
+    };
+
+    let (baseline, baseline_appliance_j) = run(&[]);
+    assert!(
+        baseline > 0.0,
+        "the baseline must draw hot water for the scaling assertion to be meaningful"
+    );
+    let (scaled_wh, scaled_wh_appliance_j) = run(&[(
+        "Heat Pump Water Heater",
+        ControlSignal::UsageMultiplier { multiplier: 2.0 },
+    )]);
+    let (scaled_both, scaled_both_appliance_j) = run(&[
+        (
+            "Heat Pump Water Heater",
+            ControlSignal::UsageMultiplier { multiplier: 2.0 },
+        ),
+        (
+            "Clothes Washer",
+            ControlSignal::UsageMultiplier { multiplier: 2.0 },
+        ),
+        (
+            "Dishwasher",
+            ControlSignal::UsageMultiplier { multiplier: 2.0 },
+        ),
+    ]);
+
+    let relative_wh = (scaled_wh - 2.0 * baseline).abs() / baseline;
+    assert!(
+        relative_wh < 1e-9,
+        "the water heater UsageMultiplier(2.0) must double its draw once: {scaled_wh} vs 2 x {baseline} (relative {relative_wh})"
+    );
+    let relative_both = (scaled_both - scaled_wh).abs() / scaled_wh;
+    assert!(
+        relative_both < 1e-9,
+        "applying UsageMultiplier(2.0) to the wet appliances must leave the water heater draw unchanged (zero squared multiplier): {scaled_both} vs {scaled_wh} (relative {relative_both})"
+    );
+    for (idx, name) in appliance_names.iter().enumerate() {
+        let baseline_j = baseline_appliance_j[idx];
+        assert!(
+            baseline_j > 0.0,
+            "{name} must have active energy for the dispatch assertion to be meaningful"
+        );
+        let relative_wh_only = (scaled_wh_appliance_j[idx] - baseline_j).abs() / baseline_j;
+        assert!(
+            relative_wh_only < 1e-9,
+            "scaling only the water heater must leave {name} active energy unchanged"
+        );
+        let relative_scaled = (scaled_both_appliance_j[idx] - 2.0 * baseline_j).abs() / baseline_j;
+        assert!(
+            relative_scaled < 1e-9,
+            "{name} UsageMultiplier(2.0) must reach and persist in the real dwelling dispatch"
+        );
+    }
+}

@@ -565,6 +565,9 @@ pub enum PySignal {
     LoadFraction {
         fraction: f64,
     },
+    UsageMultiplier {
+        multiplier: f64,
+    },
     PowerLimit {
         max_power_w: f64,
         ramp_rate_w_per_s: Option<f64>,
@@ -738,6 +741,10 @@ impl PySignal {
             },
             PySignal::ModeOverrideRelease() => ControlSignal::ModeOverrideRelease,
             PySignal::LoadFraction { fraction } => ControlSignal::LoadFraction { fraction },
+            PySignal::UsageMultiplier { multiplier } => ControlSignal::UsageMultiplier {
+                multiplier: hares_types::validate_usage_multiplier(multiplier)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?,
+            },
             PySignal::PowerLimit {
                 max_power_w,
                 ramp_rate_w_per_s,
@@ -921,6 +928,9 @@ impl From<&ControlSignal> for PySignal {
             },
             ControlSignal::LoadFraction { fraction } => PySignal::LoadFraction {
                 fraction: *fraction,
+            },
+            ControlSignal::UsageMultiplier { multiplier } => PySignal::UsageMultiplier {
+                multiplier: *multiplier,
             },
             ControlSignal::GridConnect { connected } => PySignal::GridConnect {
                 connected: *connected,
@@ -1133,6 +1143,22 @@ impl PyDispatchRequest {
         Ok(Self {
             target,
             signal: PySignal::LoadFraction { fraction },
+            priority: priority.unwrap_or(PyPriority::Schedule),
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (target, multiplier, priority=None))]
+    fn usage_multiplier(
+        target: String,
+        multiplier: f64,
+        priority: Option<PyPriority>,
+    ) -> PyResult<Self> {
+        let multiplier = hares_types::validate_usage_multiplier(multiplier)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self {
+            target,
+            signal: PySignal::UsageMultiplier { multiplier },
             priority: priority.unwrap_or(PyPriority::Schedule),
         })
     }
@@ -1570,6 +1596,13 @@ impl PySignal {
     #[staticmethod]
     fn load_fraction(fraction: f64) -> Self {
         PySignal::LoadFraction { fraction }
+    }
+
+    #[staticmethod]
+    fn usage_multiplier(multiplier: f64) -> PyResult<Self> {
+        let multiplier = hares_types::validate_usage_multiplier(multiplier)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(PySignal::UsageMultiplier { multiplier })
     }
 
     #[staticmethod]
@@ -2085,6 +2118,7 @@ mod tests {
                 component: None,
             },
             PySignal::LoadFraction { fraction: 0.7 },
+            PySignal::UsageMultiplier { multiplier: 2.0 },
             PySignal::PowerSetpoint {
                 active_power_w: 2.0,
                 reactive_power_var: None,
@@ -2634,6 +2668,7 @@ mod tests {
                 component: Some(RustDutyCycleComponent::Compressor),
             },
             ControlSignal::LoadFraction { fraction: 0.7 },
+            ControlSignal::UsageMultiplier { multiplier: 2.0 },
             ControlSignal::GridConnect { connected: true },
             ControlSignal::SelfConsumption {
                 enabled: true,
@@ -2692,6 +2727,32 @@ mod tests {
                 "a ControlSignal must survive the PySignal mirror unchanged"
             );
         }
+    }
+
+    #[test]
+    fn usage_multiplier_builders_validate_and_mirror_their_payloads() {
+        let signal = PySignal::usage_multiplier(2.5).expect("valid multiplier");
+        assert!(matches!(
+            signal,
+            PySignal::UsageMultiplier { multiplier } if multiplier == 2.5
+        ));
+        let negative_zero = PySignal::usage_multiplier(-0.0).expect("signed zero is valid");
+        match negative_zero {
+            PySignal::UsageMultiplier { multiplier } => {
+                assert_eq!(multiplier.to_bits(), 0.0_f64.to_bits());
+            }
+            other => panic!("unexpected signal: {other:?}"),
+        }
+        for bad in [-0.1, f64::NAN, f64::INFINITY] {
+            assert!(PySignal::usage_multiplier(bad).is_err());
+            assert!(PyDispatchRequest::usage_multiplier("load".to_string(), bad, None).is_err());
+        }
+        let request = PyDispatchRequest::usage_multiplier("load".to_string(), 2.0, None).unwrap();
+        assert_eq!(request.priority, PyPriority::Schedule);
+        assert_eq!(
+            request.signal.into_control_signal().unwrap(),
+            ControlSignal::UsageMultiplier { multiplier: 2.0 }
+        );
     }
 
     /// The two new variants carry their payload through the mirror.

@@ -12,8 +12,8 @@ use hares_types::{
     EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId,
     FluidType, FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode,
     PortContribution, PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, Telemetry,
-    TelemetryField, TelemetrySlotCache, ThermalCategory, demand_response_command,
-    telemetry_keys as tk,
+    TelemetryField, TelemetrySlotCache, ThermalCategory, UsageGroup, demand_response_command,
+    telemetry_keys as tk, validate_usage_multiplier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +54,8 @@ use super::{
 /// checkpointed moment draw for the premise aggregate.
 /// v6: added the fixture-draw and mains-temperature schedule-source
 /// positions, so a restore continues both where the saved run left them.
-const HPWH_CHECKPOINT_VERSION: u32 = 6;
+/// v7: added the latched runtime usage multiplier.
+const HPWH_CHECKPOINT_VERSION: u32 = 7;
 
 /// The largest internal substep a coarse outer step is partitioned into.
 /// A coarser `dt` is split into exact nanosecond-conserving substeps of at
@@ -106,6 +107,7 @@ struct HpwhState {
     draw_source_state: Option<ScheduleSourceState>,
     mains_source_state: Option<ScheduleSourceState>,
     appliance_draw_source_state: Option<ScheduleSourceState>,
+    runtime_usage_multiplier: f64,
 }
 
 pub struct HeatPumpWH {
@@ -246,6 +248,8 @@ pub struct HeatPumpWH {
     dr_level: DRLevel,
     // Transient load fraction from LoadFraction control signal; reset each step.
     ctrl_load_fraction: f64,
+    /// Latched runtime DHW usage multiplier (default 1.0).
+    runtime_usage_multiplier: f64,
     /// The zone or no-zone location the heater sits in, resolved at init.
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
@@ -703,7 +707,8 @@ impl HeatPumpWH {
                     | ControlCapabilities::MODE_OVERRIDE
                     | ControlCapabilities::LOAD_FRACTION
                     | ControlCapabilities::POWER_LIMIT
-                    | ControlCapabilities::DEMAND_RESPONSE,
+                    | ControlCapabilities::DEMAND_RESPONSE
+                    | ControlCapabilities::USAGE_MULTIPLIER,
                 core_capabilities: CoreCapabilities::ELECTRIC
                     | CoreCapabilities::REACTIVE
                     | CoreCapabilities::HAS_MODE,
@@ -792,6 +797,7 @@ impl HeatPumpWH {
             dr_duration_remaining_s: None,
             dr_level: DRLevel::Normal,
             ctrl_load_fraction: 1.0,
+            runtime_usage_multiplier: 1.0,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
             telemetry_caches: HeatPumpWhTelemetryCaches::default(),
@@ -1174,7 +1180,15 @@ impl HeatPumpWH {
             draw_flow_rate_source,
             mains_temp_c_source,
         )?;
-        let total_draw_kg_s = draw_flow_rate_kg_s + appliance_draw_kg_s;
+        let draws = super::scale_dhw_draws(
+            &self.descriptor.name,
+            draw_flow_rate_kg_s,
+            appliance_draw_kg_s,
+            self.runtime_usage_multiplier,
+        )?;
+        let appliance_draw_kg_s = draws.appliance_kg_s;
+        let draw_flow_rate_kg_s = draws.fixture_kg_s;
+        let total_draw_kg_s = draws.total_kg_s;
         let hot_draw_temp_c = self.tempering_valve_setpoint_c.unwrap_or(self.setpoint_c);
         let tmv = TemperedDrawConfig {
             tempered_draw_temp_c: self.fixture_delivery_temp_c,
@@ -1349,14 +1363,27 @@ impl HeatPumpWH {
             self.tank.n_nodes(),
         );
 
-        // Pre-step top-node density, evaluated once for both pre-step flow
-        // conversions. The post-step conversion below keeps its own call:
-        // step_tempered changes the top node's temperature, and the two
-        // densities must stay bit-identical to the pre-hoist physics
-        // (including NaN propagation from a NaN tank).
+        // Pre-step density serves both flow conversions and validates the
+        // draw-derived values before the tank solve.
         let rho_top_pre = water_density_kg_m3(self.tank.node_temps()[0]);
-        let tempered_flow_m3_s = invariants.draw_flow_rate_kg_s / rho_top_pre;
-        let hot_flow_m3_s = invariants.appliance_draw_kg_s / rho_top_pre;
+        let tempered_flow_m3_s = super::dhw_flow_m3_s(
+            &self.descriptor.name,
+            invariants.draw_flow_rate_kg_s,
+            rho_top_pre,
+        )?;
+        let hot_flow_m3_s = super::dhw_flow_m3_s(
+            &self.descriptor.name,
+            invariants.appliance_draw_kg_s,
+            rho_top_pre,
+        )?;
+        super::validate_storage_draw_volumes_l(
+            &self.descriptor.name,
+            invariants.total_draw_kg_s,
+            rho_top_pre,
+            dt_sub,
+            &self.draw_tracker,
+            env.civil_time().hour(),
+        )?;
         let draw = self.tank.step_tempered(
             TemperedDrawInputs {
                 ambient_temp_c: invariants.inlet.dry_bulb_c,
@@ -1369,9 +1396,15 @@ impl HeatPumpWH {
             dt_sub,
         )?;
 
-        let draw_volume_l = invariants.total_draw_kg_s * dt_sub.as_secs_f64()
-            / water_density_kg_m3(self.tank.node_temps()[0])
-            * 1000.0;
+        // The observer's volume uses the post-step top-node density, as it did
+        // before runtime multipliers; the pre-step call above validates it
+        // against the observer density floor.
+        let draw_volume_l = super::storage_observer_draw_volume_l(
+            &self.descriptor.name,
+            invariants.total_draw_kg_s,
+            self.tank.node_temps()[0],
+            dt_sub,
+        )?;
 
         // OCHRE WaterHeater.py:662: fan runs when compressor is on; parasitic when off.
         // Grid outage (de-energized bus): the standby parasitic draw is also lost:
@@ -1636,8 +1669,11 @@ impl HeatPumpWH {
             (outcome.nominal_component_w > 0.0).then_some(outcome.nominal_component_w);
         self.core_output = core_output;
 
-        self.draw_tracker
-            .accumulate(outcome.draw_volume_l, env.civil_time().hour());
+        self.draw_tracker.accumulate(
+            &self.descriptor.name,
+            outcome.draw_volume_l,
+            env.civil_time().hour(),
+        )?;
 
         // Advance the DR duration once per step, at the step's end: control
         // runs after dispatch and again in this unit's `step`, so a countdown
@@ -1994,6 +2030,7 @@ impl HeatPumpWH {
         self.dr_duration_remaining_s = None;
         self.dr_level = DRLevel::Normal;
         self.ctrl_load_fraction = 1.0;
+        self.runtime_usage_multiplier = 1.0;
         self.descriptor.telemetry_fields = telemetry_fields(n_nodes);
         self.telemetry = default_telemetry();
         self.tank.register_node_telemetry(&mut self.telemetry);
@@ -2039,6 +2076,10 @@ impl Equipment for HeatPumpWH {
 
     fn checkpoint_version() -> u32 {
         HPWH_CHECKPOINT_VERSION
+    }
+
+    fn usage_group(&self) -> Option<UsageGroup> {
+        Some(UsageGroup::WaterHeaters)
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
@@ -2134,6 +2175,27 @@ impl Equipment for HeatPumpWH {
         // resolves before any tank or timer mutation so each cursor advances
         // exactly once per outer step.
         let invariants = self.resolve_step_invariants(env, inlet)?;
+        // Fail closed on non-finite conversions or draw volume before any
+        // substep mutates the tank, timers, or ports.
+        let rho_top_pre = water_density_kg_m3(self.tank.node_temps()[0]);
+        super::dhw_flow_m3_s(
+            &self.descriptor.name,
+            invariants.draw_flow_rate_kg_s,
+            rho_top_pre,
+        )?;
+        super::dhw_flow_m3_s(
+            &self.descriptor.name,
+            invariants.appliance_draw_kg_s,
+            rho_top_pre,
+        )?;
+        super::validate_storage_draw_volumes_l(
+            &self.descriptor.name,
+            invariants.total_draw_kg_s,
+            rho_top_pre,
+            dt,
+            &self.draw_tracker,
+            env.civil_time().hour(),
+        )?;
 
         let total_ns = dt.as_nanos();
         if total_ns <= MAX_HPWH_SUBSTEP_NS {
@@ -2235,6 +2297,7 @@ impl Equipment for HeatPumpWH {
                     .appliance_draw_source
                     .as_ref()
                     .map(capture_schedule_source_state),
+                runtime_usage_multiplier: self.runtime_usage_multiplier,
             },
             Self::checkpoint_version(),
             "HeatPumpWH",
@@ -2267,6 +2330,10 @@ impl Equipment for HeatPumpWH {
             "HeatPumpWH",
             self.descriptor().id,
         )?;
+        let runtime_usage_multiplier = super::restore_runtime_usage_multiplier(
+            "HeatPumpWH",
+            decoded.runtime_usage_multiplier,
+        )?;
         self.setpoint_c = decoded.setpoint_c;
         self.deadband_c = restored_tank_deadband_c(decoded.deadband_c)?;
         self.compressor_on = decoded.compressor_on;
@@ -2295,6 +2362,8 @@ impl Equipment for HeatPumpWH {
             &mut self.appliance_draw_source,
             decoded.appliance_draw_source_state,
         )?;
+        self.runtime_usage_multiplier = runtime_usage_multiplier;
+        self.ctrl_load_fraction = 1.0;
         self.tank.load_state(&decoded.tank_state)?;
 
         self.telemetry
@@ -2414,6 +2483,9 @@ impl Equipment for HeatPumpWH {
             }
             ControlSignal::LoadFraction { fraction } => {
                 self.ctrl_load_fraction = fraction.clamp(0.0, 1.0);
+            }
+            ControlSignal::UsageMultiplier { multiplier } => {
+                self.runtime_usage_multiplier = validate_usage_multiplier(*multiplier)?;
             }
             ControlSignal::PowerLimit { max_power_w, .. } => {
                 let rated_w = self.compressor_power_w + self.backup_element_power_w;
@@ -3758,10 +3830,10 @@ mod tests {
         }
     }
 
-    /// `HpwhState` v6 round-trips byte-identically (the fixture-draw and
-    /// mains schedule positions ride in the checkpoint), the restored unit
-    /// steps on with bit-identical physics and allocation-free steps, and a
-    /// legacy v5 blob is refused.
+    /// `HpwhState` v7 round-trips byte-identically (the runtime usage
+    /// multiplier rides beside the fixture-draw and mains schedule
+    /// positions), the restored unit steps on with bit-identical physics and
+    /// allocation-free steps, and a legacy v5 blob is refused.
     #[test]
     fn checkpoint_round_trips_byte_identically_and_steps_remain_allocation_free() {
         // A v5 blob from before the schedule-source positions were added
@@ -3794,7 +3866,7 @@ mod tests {
         assert!(
             shown.contains("version mismatch")
                 && shown.contains("blob=5")
-                && shown.contains("expected=6"),
+                && shown.contains("expected=7"),
             "the refusal names the version mismatch: {shown}"
         );
 
@@ -3805,8 +3877,8 @@ mod tests {
         let checkpoint = eq.save_state().unwrap();
         assert_eq!(
             &checkpoint[..4],
-            &6u32.to_le_bytes(),
-            "the checkpoint carries the v6 token"
+            &7u32.to_le_bytes(),
+            "the checkpoint carries the v7 token"
         );
 
         let mut restored = HeatPumpWH::new(config.clone());
@@ -4374,6 +4446,29 @@ mod tests {
         environment.zones[0].humidity_ratio = humidity_ratio;
         environment.weather.pressure_kpa = pressure_kpa;
         environment
+    }
+
+    #[test]
+    fn draw_volume_uses_the_post_step_tank_density() {
+        let mut typed = base_typed_config();
+        typed.setpoint_c = Some(40.0);
+        typed.initial_tank_temp_c = Some(52.0);
+        typed.draw_flow_rate_kg_s = Some(0.1);
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &env(24.0)).unwrap();
+
+        eq.step(&env(24.0), Duration::from_secs(60), &mut ports())
+            .unwrap();
+
+        assert!(eq.tank.node_temps()[0] < 52.0);
+        let draw_kg_s = eq.telemetry().get(tk::DRAW_FLOW_RATE_KG_S).unwrap();
+        let expected_l =
+            draw_kg_s * 60.0 / hares_physics::water_density_kg_m3(eq.tank.node_temps()[0]) * 1000.0;
+        assert_eq!(
+            eq.draw_tracker.current_hour_volume_l.to_bits(),
+            expected_l.to_bits()
+        );
     }
 
     /// The draw-volume observer bins by the civil hour: at 2026-01-31 23:30

@@ -466,6 +466,7 @@ class ControlCapabilities:
     EV_DRIVE: ControlCapabilities
     EV_AWAY_CHARGE: ControlCapabilities
     EV_SET_READY_BY: ControlCapabilities
+    USAGE_MULTIPLIER: ControlCapabilities
     @staticmethod
     def from_list(names: list[str]) -> ControlCapabilities: ...
     def __or__(self, other: ControlCapabilities) -> ControlCapabilities: ...
@@ -952,6 +953,8 @@ class ControlSignal:
     @staticmethod
     def load_fraction(fraction: float) -> ControlSignal: ...
     @staticmethod
+    def usage_multiplier(multiplier: float) -> ControlSignal: ...
+    @staticmethod
     def mode_override(mode: Mode) -> ControlSignal: ...
     @staticmethod
     def mode_override_str(mode: str) -> ControlSignal: ...
@@ -1038,6 +1041,10 @@ class Signal:
     class LoadFraction(Signal):
         __match_args__: tuple[Literal["fraction"]]
         fraction: float
+
+    class UsageMultiplier(Signal):
+        __match_args__: tuple[Literal["multiplier"]]
+        multiplier: float
 
     class PowerLimit(Signal):
         __match_args__: tuple[Literal["max_power_w"], Literal["ramp_rate_w_per_s"]]
@@ -1178,6 +1185,8 @@ class Signal:
     @staticmethod
     def load_fraction(fraction: float) -> Signal: ...
     @staticmethod
+    def usage_multiplier(multiplier: float) -> Signal: ...
+    @staticmethod
     def power_limit(
         *,
         max_power_w: float,
@@ -1280,6 +1289,10 @@ class DispatchRequest:
     @staticmethod
     def load_fraction(
         target: str, fraction: float, priority: Priority | None = ...
+    ) -> DispatchRequest: ...
+    @staticmethod
+    def usage_multiplier(
+        target: str, multiplier: float, priority: Priority | None = ...
     ) -> DispatchRequest: ...
     @staticmethod
     def power_limit(
@@ -5199,6 +5212,39 @@ class Dwelling:
         equipment untouched; a candidate equal to the live service is a
         no-op and records no replay blocker."""
         ...
+    @property
+    def occupancy_multiplier(self) -> float:
+        """The runtime occupancy multiplier applied to the scheduled occupant
+        count and the occupancy-driven gains. Starts at ``1.0``, survives
+        steps and checkpoint round-trips, and resets to ``1.0`` on a full
+        reset."""
+        ...
+    def set_occupancy_multiplier(self, multiplier: float) -> None:
+        """Replace the runtime occupancy multiplier. The value must be finite
+        and ``>= 0.0``; ``-0.0`` canonicalizes to ``+0.0``. An invalid value
+        raises ``ValueError`` and leaves the previous multiplier unchanged."""
+        ...
+    @property
+    def natural_ventilation_open_fraction_override(self) -> float | None:
+        """The runtime operable-window open-fraction override, or ``None``
+        when the configured natural-ventilation policy governs."""
+        ...
+    def set_natural_ventilation_open_fraction_override(
+        self, fraction: float | None
+    ) -> None:
+        """Set the operable-window open-fraction override (``None`` releases
+        it back to the configured policy). A non-``None`` value must be finite
+        and in ``[0.0, 1.0]``; ``-0.0`` canonicalizes to ``+0.0``. An invalid
+        value raises ``ValueError`` and leaves the previous override
+        unchanged."""
+        ...
+    def usage_group_targets(self, target: str) -> list[str]:
+        """The sorted equipment names a reserved equipment-group action target
+        addresses on the live roster (``@plug_loads``, ``@appliances`` or
+        ``@water_heaters``), using the engine's typed usage-group
+        classification. A target outside those groups raises ``ValueError``;
+        an empty group returns an empty list."""
+        ...
     def take_warnings(self) -> list[str]: ...
     def push_warning(self, message: str) -> None: ...
     def actor_count(self) -> int: ...
@@ -5457,19 +5503,35 @@ class CalibrationRun:
 class ActionPlan:
     """The frozen RL action plan: the action layout, the per-equipment signal
     types and the per-column clip bounds compiled once into a sorted, typed
-    mapping from a flat action row to control signals. Compilation validates
-    everything decidable without a dwelling (duplicate and case-variant
-    duplicate fields, removed action keys, unknown signal types, a
-    ``deadband_c`` column with no setpoint, an unknown ``ReactiveSetpoint``
-    field, a ``release`` column on any signal kind other than
-    ``ReactiveSetpoint``, a ``ReactiveSetpoint`` without its ``var`` column, a missing
-    required discrete column, a ``duration_s_present`` without a
-    ``duration_s``, malformed bounds) and raises ``ValueError`` on the first
-    fault. A compiled plan is immutable and can be reused for every step of
-    an episode."""
+    mapping from a flat action row to control signals and dwelling-level
+    setters. Five reserved ``@``-prefixed targets address whole equipment
+    groups (``@plug_loads``, ``@appliances``, ``@water_heaters``; signal type
+    ``UsageMultiplier`` with field ``multiplier`` or ``usage_multiplier``) or
+    dwelling state (``@occupancy`` with ``occupancy_multiplier`` or
+    ``multiplier``, signal type ``OccupancyMultiplier``; ``@natural_ventilation``
+    with ``open_fraction`` or ``natural_ventilation_open_fraction``, signal
+    type ``NaturalVentilationOpenFraction``), expanding groups deterministically
+    against each dwelling's live roster in Phase 1 and applying the dwelling
+    targets symmetrically. Compilation validates everything decidable without
+    a dwelling (duplicate and case-variant duplicate fields, removed action
+    keys, unknown signal types and unknown reserved targets, a ``deadband_c``
+    column with no setpoint, an unknown ``ReactiveSetpoint`` field, a
+    ``release`` column on any signal kind other than ``ReactiveSetpoint``, a
+    ``ReactiveSetpoint`` without its ``var`` column, a missing required column,
+    a ``duration_s_present`` without a ``duration_s``, malformed bounds,
+    non-negative multiplier bounds, and operable-window bounds inside ``[0, 1]``
+    or release-enabled ``low == -1.0`` with ``0.0 <= high <= 1.0``) and raises
+    ``ValueError`` on the first fault. A compiled plan is immutable and can be
+    reused for every step of an episode."""
 
     MODE_RELEASE: float
     """The action value (``-1.0``) that releases a stored mode override."""
+
+    NAT_VENT_RELEASE: float
+    """The action value (``-1.0``) that releases a stored operable-window
+    override back to the configured natural-ventilation policy. Accepted only
+    by release-enabled ``@natural_ventilation`` columns; every other negative
+    value fails closed."""
 
     def __init__(
         self,
@@ -5565,7 +5627,9 @@ def clip_action(
     action: list[float],
     action_layout: list[tuple[str, str]],
 ) -> list[float]: ...
-# clip_action refuses a non-finite action with a ValueError naming the
+# clip_action refuses a non-finite action, or a negative value on a
+# @natural_ventilation column other than the exact ActionPlan.NAT_VENT_RELEASE
+# sentinel (-1.0) on release-enabled bounds, with a ValueError naming the
 # layout column and the value, before anything is clamped or counted.
 
 def field_bounds(field: str) -> tuple[float, float]: ...

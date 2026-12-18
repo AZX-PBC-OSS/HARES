@@ -13,6 +13,38 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: runtime multipliers for loads, DHW draws, occupancy, and operable
+  windows. `ControlSignal.usage_multiplier(multiplier)` (and the matching
+  `DispatchRequest` / `Signal` shapes) accepts a finite factor `>= 0.0`
+  (including above `1.0`), scales scheduled load power, event and wet
+  appliance cycles and draws, and all five water heater fixture and appliance
+  draws once without moving configured baselines, and releases with `1.0`.
+  `Dwelling.occupancy_multiplier` / `set_occupancy_multiplier(multiplier)`
+  scales scheduled occupants, occupancy gains, telemetry and the
+  `OccupantsPresent` observation; `Dwelling.natural_ventilation_open_fraction_override`
+  / `set_natural_ventilation_open_fraction_override(fraction)` layers a
+  validated `[0.0, 1.0]` or `None` operable-window override atop the configured
+  policy with the comfort, availability, outdoor-cutoff, HVAC-interlock, and
+  `max_ach` precedence unchanged. `ActionPlan` compiles the five reserved
+  targets `@plug_loads`, `@appliances`, `@water_heaters`, `@occupancy`, and
+  `@natural_ventilation` with `ActionPlan.NAT_VENT_RELEASE = -1.0` (release
+  before clamping, other negatives rejected), expands equipment groups
+  deterministically through the typed usage group (`ProtocolBridge` excluded,
+  `IndirectTank` included, empty groups a no-op).
+  `Dwelling.usage_group_targets(target)` exposes the sorted live-roster
+  membership used by the Python fallback paths. Equipment and dwelling targets
+  apply symmetrically through `batch_step`, `batch_step_with_plan`,
+  `SteppableFleet.step_into_buffers`, and both Gym environments (including the
+  legacy and pure-Python fallbacks). The Gym
+  action vocabulary, `ActionPlan` bounds and `_hares.pyi` stubs carry the new
+  fields with release-enabled operable-window bounds at full type completeness.
+  Checkpoints move from version `35` to `36`, the thermal snapshot schema from
+  `4` to `5`, the `HARESFS\0` fleet envelope from `2` to `3`, and the seven
+  equipment checkpoint versions by one each; default-multiplier runs keep 0-ULP
+  bitwise parity on all twelve golden manifests and the sixty-four OCHRE
+  parity checks. See [docs/python.md](docs/python.md) and
+  [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
+
 - Added: the reactive-mode release signal.
   `ControlSignal.reactive_mode_release()`, `Signal.reactive_mode_release()`
   and `DispatchRequest.reactive_mode_release(target, priority=...)` name

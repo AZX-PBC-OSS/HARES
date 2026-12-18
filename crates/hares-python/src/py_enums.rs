@@ -1068,6 +1068,11 @@ impl PyControlCapabilities {
         inner: RustControlCapabilities::EV_SET_READY_BY,
     };
 
+    #[classattr]
+    const USAGE_MULTIPLIER: Self = Self {
+        inner: RustControlCapabilities::USAGE_MULTIPLIER,
+    };
+
     #[staticmethod]
     fn from_list(_py: Python<'_>, names: &Bound<'_, PyList>) -> PyResult<Self> {
         let mut caps = RustControlCapabilities::empty();
@@ -1098,6 +1103,7 @@ impl PyControlCapabilities {
                 "EV_DRIVE" => caps |= RustControlCapabilities::EV_DRIVE,
                 "EV_AWAY_CHARGE" => caps |= RustControlCapabilities::EV_AWAY_CHARGE,
                 "EV_SET_READY_BY" => caps |= RustControlCapabilities::EV_SET_READY_BY,
+                "USAGE_MULTIPLIER" => caps |= RustControlCapabilities::USAGE_MULTIPLIER,
                 _ => {
                     return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
                         "invalid ControlCapabilities flag: {}",
@@ -1207,6 +1213,12 @@ impl PyControlCapabilities {
             .contains(RustControlCapabilities::INVERTER_PRIORITY_MODE)
         {
             flags.push("INVERTER_PRIORITY_MODE");
+        }
+        if self
+            .inner
+            .contains(RustControlCapabilities::USAGE_MULTIPLIER)
+        {
+            flags.push("USAGE_MULTIPLIER");
         }
         if flags.is_empty() {
             "ControlCapabilities(0)".to_string()
@@ -3363,9 +3375,28 @@ impl From<RustIslandTransfer> for PyIslandTransfer {
 #[cfg(test)]
 mod tests {
     use pyo3::prelude::*;
+    use pyo3::types::PyList;
 
-    use super::PyBmsMode;
+    use super::{PyBmsMode, PyControlCapabilities};
     use hares_types::BmsMode as RustBmsMode;
+    use hares_types::ControlCapabilities as RustControlCapabilities;
+
+    #[test]
+    fn control_capabilities_exposes_usage_multiplier_flag() {
+        let flag = PyControlCapabilities::USAGE_MULTIPLIER;
+        assert!(
+            flag.inner
+                .contains(RustControlCapabilities::USAGE_MULTIPLIER)
+        );
+        assert!(flag.__repr__().contains("USAGE_MULTIPLIER"));
+        Python::attach(|py| {
+            let names = PyList::new(py, ["USAGE_MULTIPLIER"]).unwrap();
+            let parsed = PyControlCapabilities::from_list(py, &names).unwrap();
+            assert_eq!(parsed.inner, RustControlCapabilities::USAGE_MULTIPLIER);
+            let repr = parsed.__repr__();
+            assert!(repr.contains("USAGE_MULTIPLIER"), "got: {repr}");
+        });
+    }
 
     /// The published Python percentile scale is `[0, 100]`; the Rust mode
     /// stores a fraction, so a factory converts exactly once. The defaults

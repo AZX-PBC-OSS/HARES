@@ -377,10 +377,12 @@ u vector.
   (`SimpleOpening`) and the zone reference pressure balances their mass
   flows (see `docs/PHYSICS_DECISIONS.md`, "Natural ventilation is the
   EnergyPlus AirflowNetwork single-zone model")
-- Gating: suppressed if w_out ≥ max_outdoor_humidity_ratio, T_zone ≤ T_out,
-  or T_zone ≤ t_base_c; otherwise scaled by
-  `adj = (T_zone − t_base)/(T_zone − T_out)` clamped to [0, 1] and capped
-  at 20 ACH
+- `automatic_comfort` gating: suppressed if
+  w_out ≥ max_outdoor_humidity_ratio, T_zone ≤ T_out, or T_zone ≤ t_base_c;
+  otherwise scaled by `adj = (T_zone − t_base)/(T_zone − T_out)` clamped to
+  [0, 1]. `scheduled` and `forced_open` bypass this comfort gate and
+  adjustment; every active policy retains its configured outdoor cutoffs and
+  `max_ach` cap (default 20 ACH)
 - The Warren & Parkins (1985) single-sided floor applies when every active
   aperture lies on one facade, or on opposite facades under parallel wind
 
@@ -499,10 +501,13 @@ runtime-mutable inputs: pressure, outdoor temperature and humidity ratio,
 wind speed and direction, the `UnavailablePeriod` availability, the
 scheduled forced flow, the duct-leakage-normalized fan state, the
 `close_windows_for_hvac` bit, the evaluated stateless natural-ventilation
-schedule fraction, the recovery efficiencies, the constant ventilation
-flow, and the per-zone temperature/humidity/volume snapshot. An unchanged
-prepare-to-integrate step reuses the prepare solve; any interlock or
-schedule flip misses the cache and re-solves.
+schedule fraction, the runtime open-fraction override, the recovery
+efficiencies, the constant ventilation flow, and the per-zone
+temperature/humidity/volume snapshot. While an override is active its
+fraction replaces the schedule in the key, so schedule transitions hit but
+override transitions miss. An unchanged prepare-to-integrate step reuses the
+prepare solve; any interlock or relevant schedule flip misses the cache and
+re-solves.
 
 ### Ideal HVAC Capacity
 

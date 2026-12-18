@@ -9,8 +9,8 @@ use hares_types::{
     CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentId, ExecutionStage, FluidType, FuelPower, FuelType, HaresError,
     OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource,
-    ScheduleSourceState, Telemetry, TelemetryField, TelemetrySlotCache, demand_response_command,
-    telemetry_keys as tk,
+    ScheduleSourceState, Telemetry, TelemetryField, TelemetrySlotCache, UsageGroup,
+    demand_response_command, telemetry_keys as tk, validate_usage_multiplier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +30,7 @@ use crate::config::{constructor_equipment_id, equipment_id_from_config};
 const DEFAULT_EF: f64 = 0.9;
 /// Default rated thermal capacity (W). OCHRE uses 20 kW for tankless.
 const DEFAULT_MAX_THERMAL_POWER_W: f64 = 20_000.0;
-const TANKLESS_WH_CHECKPOINT_VERSION: u32 = 3;
+const TANKLESS_WH_CHECKPOINT_VERSION: u32 = 4;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct TanklessState {
     setpoint_c: f64,
@@ -52,6 +52,7 @@ struct TanklessState {
     draw_source_state: Option<ScheduleSourceState>,
     mains_source_state: Option<ScheduleSourceState>,
     appliance_draw_source_state: Option<ScheduleSourceState>,
+    runtime_usage_multiplier: f64,
 }
 
 pub struct TanklessWH {
@@ -105,6 +106,8 @@ pub struct TanklessWH {
     dr_level: DRLevel,
     // Transient load fraction from LoadFraction control signal; reset each step.
     ctrl_load_fraction: f64,
+    /// Latched runtime DHW usage multiplier (default 1.0).
+    runtime_usage_multiplier: f64,
     /// The zone or no-zone location the unit sits in, resolved at init.
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
@@ -154,7 +157,8 @@ impl TanklessWH {
                     | ControlCapabilities::MODE_OVERRIDE
                     | ControlCapabilities::LOAD_FRACTION
                     | ControlCapabilities::POWER_LIMIT
-                    | ControlCapabilities::DEMAND_RESPONSE,
+                    | ControlCapabilities::DEMAND_RESPONSE
+                    | ControlCapabilities::USAGE_MULTIPLIER,
                 core_capabilities: core_capabilities_for_fuel(fuel_type),
                 telemetry_fields: telemetry_fields(),
                 zone_type,
@@ -187,6 +191,7 @@ impl TanklessWH {
             dr_duration_remaining_s: None,
             dr_level: DRLevel::Normal,
             ctrl_load_fraction: 1.0,
+            runtime_usage_multiplier: 1.0,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
             telemetry_caches: TanklessWhTelemetryCaches::default(),
@@ -357,6 +362,7 @@ impl TanklessWH {
         self.dr_duration_remaining_s = None;
         self.dr_level = DRLevel::Normal;
         self.ctrl_load_fraction = 1.0;
+        self.runtime_usage_multiplier = 1.0;
         self.telemetry = default_telemetry();
         self.core_output = CoreOutput::default();
         self.draw_tracker = super::DrawVolumeTracker::new();
@@ -367,6 +373,10 @@ impl TanklessWH {
 impl Equipment for TanklessWH {
     fn checkpoint_version() -> u32 {
         TANKLESS_WH_CHECKPOINT_VERSION
+    }
+
+    fn usage_group(&self) -> Option<UsageGroup> {
+        Some(UsageGroup::WaterHeaters)
     }
 
     fn reset_stochastic_state(&mut self) {
@@ -464,7 +474,6 @@ impl Equipment for TanklessWH {
             mains_temp_c_source,
         )?;
         let delta_t_c = (setpoint_c - inlet_temp_c).max(0.0);
-        let _ = dt; // dt not used for tankless (on-demand model)
 
         // Effective capacity: rated power, optionally clamped by PowerLimit signal.
         let effective_max_w = match self.power_limit_w {
@@ -487,19 +496,44 @@ impl Equipment for TanklessWH {
             })
             .transpose()?
             .unwrap_or(0.0);
-        let total_draw_kg_s = schedule_draw_kg_s + appliance_draw_kg_s;
+        let draws = super::scale_dhw_draws(
+            &self.descriptor.name,
+            schedule_draw_kg_s,
+            appliance_draw_kg_s,
+            self.runtime_usage_multiplier,
+        )?;
+        let total_draw_kg_s = draws.total_kg_s;
 
         // Only the fixture draw is tempered: its hot fraction passes through
         // the heat exchanger, the rest is cold mains blended at the fixture.
         // Appliance draws take hot water directly and stay untempered.
-        let fixture_hot_kg_s = schedule_draw_kg_s
+        let fixture_hot_kg_s = draws.fixture_kg_s
             * tmv_hot_fraction(self.fixture_delivery_temp_c, setpoint_c, inlet_temp_c);
-        let nominal_hot_draw_kg_s = fixture_hot_kg_s + appliance_draw_kg_s;
-
-        let draw_volume_l =
-            total_draw_kg_s * dt.as_secs_f64() / water_density_kg_m3(inlet_temp_c) * 1000.0;
-        self.draw_tracker
-            .accumulate(draw_volume_l, env.civil_time().hour());
+        let nominal_hot_draw_kg_s = fixture_hot_kg_s + draws.appliance_kg_s;
+        // Instantaneous thermal demand of the hot-side flow to reach setpoint,
+        // before the duty-cycle time averaging. Validate it before the
+        // draw tracker or any port sees the scaled draws.
+        let demand_inst_w = nominal_hot_draw_kg_s * CP_LIQUID_WATER_J_KG_K * delta_t_c;
+        if !fixture_hot_kg_s.is_finite()
+            || !nominal_hot_draw_kg_s.is_finite()
+            || !demand_inst_w.is_finite()
+        {
+            return Err(HaresError::Equipment(format!(
+                "{}: tankless hot-side demand is non-finite: hot draw {nominal_hot_draw_kg_s} kg/s, demand {demand_inst_w} W",
+                self.descriptor.name
+            )));
+        }
+        let draw_volume_l = super::dhw_draw_volume_l(
+            &self.descriptor.name,
+            total_draw_kg_s,
+            water_density_kg_m3(inlet_temp_c),
+            dt,
+        )?;
+        self.draw_tracker.validate_accumulation(
+            &self.descriptor.name,
+            draw_volume_l,
+            env.civil_time().hour(),
+        )?;
 
         // The heat exchanger can only fire on real hot-side flow; every
         // non-firing branch adds no heat and passes water through at inlet.
@@ -510,9 +544,6 @@ impl Equipment for TanklessWH {
             && effective_max_w > 0.0;
 
         let (thermal_output_w, outlet_temp_c) = if can_heat {
-            // Instantaneous thermal demand of the hot-side flow to reach
-            // setpoint, before the duty-cycle time averaging.
-            let demand_inst_w = nominal_hot_draw_kg_s * CP_LIQUID_WATER_J_KG_K * delta_t_c;
             if demand_inst_w <= effective_max_w {
                 // Within capacity: deliver setpoint temperature.
                 (demand_inst_w * duty, setpoint_c)
@@ -524,8 +555,8 @@ impl Equipment for TanklessWH {
                     inlet_temp_c,
                     setpoint_c,
                     self.fixture_delivery_temp_c,
-                    schedule_draw_kg_s,
-                    appliance_draw_kg_s,
+                    draws.fixture_kg_s,
+                    draws.appliance_kg_s,
                     effective_max_w,
                 );
                 (effective_max_w * duty, outlet_c)
@@ -538,6 +569,19 @@ impl Equipment for TanklessWH {
         };
 
         let fuel_input_w = thermal_output_w / self.efficiency_factor;
+        if !fuel_input_w.is_finite() {
+            return Err(HaresError::Equipment(format!(
+                "{}: tankless fuel input is non-finite: thermal output {thermal_output_w} W \
+                 at efficiency {}",
+                self.descriptor.name, self.efficiency_factor
+            )));
+        }
+        self.draw_tracker.accumulate(
+            &self.descriptor.name,
+            draw_volume_l,
+            env.civil_time().hour(),
+        )?;
+
         let mut fuel_w_for_core = None;
         let mut parasitic_electric_w_reported = 0.0_f64;
         // An immediate island transfer energizes the bus for only part of
@@ -750,6 +794,7 @@ impl Equipment for TanklessWH {
                     .appliance_draw_source
                     .as_ref()
                     .map(capture_schedule_source_state),
+                runtime_usage_multiplier: self.runtime_usage_multiplier,
             },
             Self::checkpoint_version(),
             "TanklessWH",
@@ -782,6 +827,10 @@ impl Equipment for TanklessWH {
             "TanklessWH",
             self.descriptor().id,
         )?;
+        let runtime_usage_multiplier = super::restore_runtime_usage_multiplier(
+            "TanklessWH",
+            decoded.runtime_usage_multiplier,
+        )?;
         self.setpoint_c = decoded.setpoint_c;
         self.duty_cycle = decoded.duty_cycle;
         self.mode_override = decoded.mode_override;
@@ -798,6 +847,9 @@ impl Equipment for TanklessWH {
             &mut self.appliance_draw_source,
             decoded.appliance_draw_source_state,
         )?;
+        self.runtime_usage_multiplier = runtime_usage_multiplier;
+        self.ctrl_load_fraction = 1.0;
+        self.power_limit_w = None;
 
         self.telemetry
             .insert(tk::OUTLET_TEMP_C, decoded.outlet_temp_c);
@@ -894,6 +946,9 @@ impl Equipment for TanklessWH {
             }
             ControlSignal::LoadFraction { fraction } => {
                 self.ctrl_load_fraction = fraction.clamp(0.0, 1.0);
+            }
+            ControlSignal::UsageMultiplier { multiplier } => {
+                self.runtime_usage_multiplier = validate_usage_multiplier(*multiplier)?;
             }
             ControlSignal::PowerLimit { max_power_w, .. } => {
                 // For gas units, max_power_w caps fuel consumption; thermal limit
@@ -2967,6 +3022,35 @@ mod tests {
         assert_eq!(outlet_c, 20.0);
     }
 
+    #[test]
+    fn fuel_input_overflow_fails_before_tracker_or_port_mutation() {
+        use hares_types::ControlSignal;
+
+        let mut typed = typed_config();
+        typed.energy_factor = Some(1e-6);
+        typed.heating_capacity_w = Some(f64::MAX);
+        typed.draw_flow_rate_kg_s = Some(1.0);
+        let cfg = config_from_typed(typed);
+        let mut eq = TanklessWH::new(cfg.clone());
+        eq.init(&cfg, &env()).unwrap();
+        eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: 1e300 })
+            .unwrap();
+        let before = eq.save_state().unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+
+        let err = eq
+            .step(&env(), Duration::from_secs(60), &mut ports)
+            .expect_err("a finite draw and hot-side demand can still overflow fuel input");
+
+        assert!(
+            err.to_string().contains("fuel input"),
+            "the error names the overflowing derived value: {err}"
+        );
+        assert_eq!(eq.save_state().unwrap(), before);
+        assert_eq!(eq.draw_tracker.current_hour_volume_l, 0.0);
+        assert_eq!(ports.fuel.get(FuelType::Gas), 0.0);
+    }
+
     /// A custom fixture delivery temperature drives the tempered load, and an
     /// invalid value fails closed naming the field.
     #[test]
@@ -3024,14 +3108,13 @@ mod tests {
     }
 
     /// A checkpoint round trip restores the exact per-step state: the next
-    /// step from the restored unit matches the original bit for bit. The
-    /// checkpoint format version stays 3.
+    /// step from the restored unit matches the original bit for bit.
     #[test]
     fn checkpoint_round_trip_preserves_the_next_step_bitwise() {
         assert_eq!(
             <TanklessWH as Equipment>::checkpoint_version(),
-            3,
-            "the tankless checkpoint format version must stay 3"
+            4,
+            "the tankless checkpoint format version carries the runtime usage multiplier"
         );
         let cfg = config();
         let mut eq = TanklessWH::new(cfg.clone());

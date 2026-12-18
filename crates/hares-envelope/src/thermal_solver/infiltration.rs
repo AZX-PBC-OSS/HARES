@@ -125,19 +125,26 @@ pub(crate) fn selected_scheduled_flow_m3_s(
 /// `hvac_active` indicates whether the HVAC fan is running this timestep.  When
 /// true and the config carries non-zero duct leakage flows, the conditioned-zone
 /// infiltration rate is adjusted by the ASHRAE 152 duct-leakage/infiltration
-/// superposition.
+/// superposition. `close_windows` is the HVAC interlock bit, and
+/// `nv_open_fraction_override` is the runtime operable-window opening-fraction
+/// override applied in place of the configured natural-ventilation fraction.
 ///
 /// Returns per-zone `InfiltrationCoupling` structs for semi-implicit treatment
 /// and the validated air density `rho` (kg_da/m³) the screen approved, so a
 /// caller that reports the density does not recompute it. The air density
 /// screen is unconditional: non-finite density from bad weather pressure or
 /// temperature is a typed error in every build profile.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments are the airflow solve's complete input plus its output buffers"
+)]
 pub(crate) fn apply_infiltration_and_ventilation(
     config: &ThermalSolverConfig,
     env: &EnvironmentState,
     natural_ventilation_model: Option<&NaturalVentilationModel>,
     hvac_active: bool,
     close_windows: bool,
+    nv_open_fraction_override: Option<f64>,
     latent_out: &mut HashMap<ZoneId, f64>,
     couplings: &mut Vec<InfiltrationCoupling>,
 ) -> Result<f64, HaresError> {
@@ -259,6 +266,7 @@ pub(crate) fn apply_infiltration_and_ventilation(
                             &conditions,
                             zone.volume_m3,
                             close_windows,
+                            nv_open_fraction_override,
                         )
                         .inspect_err(|_| {
                             couplings.clear();
@@ -593,6 +601,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -653,6 +662,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -708,6 +718,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -765,6 +776,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -814,6 +826,7 @@ mod tests {
             None,
             true,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -863,6 +876,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -909,6 +923,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -945,6 +960,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -981,6 +997,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1021,6 +1038,7 @@ mod tests {
             Some(&model),
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1068,6 +1086,7 @@ mod tests {
             Some(&model),
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1118,6 +1137,7 @@ mod tests {
             Some(&model),
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1180,6 +1200,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1250,6 +1271,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1355,6 +1377,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1417,6 +1440,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut lat_bypass,
             &mut coup_bypass,
         )
@@ -1430,6 +1454,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut lat_rated,
             &mut coup_rated,
         )
@@ -1487,6 +1512,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1505,6 +1531,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1544,6 +1571,7 @@ mod tests {
                 Some(&model),
                 false,
                 false,
+                None,
                 &mut latent,
                 &mut couplings,
             )
@@ -1596,6 +1624,7 @@ mod tests {
             Some(&model),
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1636,6 +1665,7 @@ mod tests {
             Some(&model),
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1661,6 +1691,7 @@ mod tests {
             Some(&model),
             false,
             false,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1727,6 +1758,7 @@ mod tests {
             Some(&model),
             false,
             close_windows,
+            None,
             &mut latent,
             &mut couplings,
         )
@@ -1743,6 +1775,57 @@ mod tests {
         close_windows: bool,
     ) -> f64 {
         natural_vent_coupling(config, env, close_windows).nat_flow_m3_s
+    }
+
+    fn natural_vent_coupling_with_override(
+        config: &ThermalSolverConfig,
+        env: &EnvironmentState,
+        close_windows: bool,
+        open_fraction_override: Option<f64>,
+    ) -> InfiltrationCoupling {
+        let model = natural_ventilation_model(config);
+        let mut latent = HashMap::new();
+        let mut couplings = Vec::new();
+        apply_infiltration_and_ventilation(
+            config,
+            env,
+            Some(&model),
+            false,
+            close_windows,
+            open_fraction_override,
+            &mut latent,
+            &mut couplings,
+        )
+        .expect("the policy solve succeeds");
+        couplings
+            .into_iter()
+            .find(|c| c.zone == ZoneId(1))
+            .expect("the indoor zone has an airflow coupling")
+    }
+
+    fn natural_vent_flow_with_override(
+        config: &ThermalSolverConfig,
+        env: &EnvironmentState,
+        close_windows: bool,
+        open_fraction_override: Option<f64>,
+    ) -> f64 {
+        natural_vent_coupling_with_override(config, env, close_windows, open_fraction_override)
+            .nat_flow_m3_s
+    }
+
+    fn policy_config_with(
+        policy: NaturalVentilationPolicy,
+        open_fraction: f64,
+        max_ach: f64,
+    ) -> ThermalSolverConfig {
+        let mut config = policy_config(policy);
+        let nv = config
+            .natural_ventilation
+            .as_mut()
+            .expect("policy_config declares natural ventilation");
+        nv.open_fraction = open_fraction;
+        nv.max_ach = max_ach;
+        config
     }
 
     #[test]
@@ -1922,6 +2005,434 @@ mod tests {
             natural_vent_flow_m3_s(&config, &env, true),
             0.0,
             "the HVAC interlock closes the windows"
+        );
+    }
+
+    #[test]
+    fn natural_ventilation_override_replaces_the_policy_fraction_across_active_policies() {
+        use crate::thermal_solver::config::{NaturalVentilationConfig, NaturalVentilationPolicy};
+
+        let env = make_env(5.0, 3.0, 26.0, 300.0);
+
+        // Scheduled: configured open_fraction 0.4 times schedule 0.5 is
+        // replaced outright by 0.8, not scaled by the schedule. The reference
+        // sets the configured fraction to 0.8 with a unit schedule, so the
+        // flow must match bitwise.
+        let scheduled_override = policy_config_with(
+            NaturalVentilationPolicy::Scheduled {
+                schedule: schedule(0.5),
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            },
+            0.4,
+            20.0,
+        );
+        let scheduled_reference = policy_config_with(
+            NaturalVentilationPolicy::Scheduled {
+                schedule: schedule(1.0),
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            },
+            0.8,
+            20.0,
+        );
+        let override_flow =
+            natural_vent_flow_with_override(&scheduled_override, &env, false, Some(0.8));
+        let reference_flow = natural_vent_flow_m3_s(&scheduled_reference, &env, false);
+        assert!(
+            override_flow > 0.0,
+            "the scheduled override opens the windows"
+        );
+        assert_eq!(
+            override_flow.to_bits(),
+            reference_flow.to_bits(),
+            "Scheduled with 0.5 schedule and 0.8 override must equal configured 0.8"
+        );
+
+        // ForcedOpen: the override replaces the configured fraction.
+        let forced_override = policy_config_with(
+            NaturalVentilationPolicy::ForcedOpen {
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            },
+            0.35,
+            20.0,
+        );
+        let forced_reference = policy_config_with(
+            NaturalVentilationPolicy::ForcedOpen {
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            },
+            0.8,
+            20.0,
+        );
+        let forced_override_flow =
+            natural_vent_flow_with_override(&forced_override, &env, false, Some(0.8));
+        let forced_reference_flow = natural_vent_flow_m3_s(&forced_reference, &env, false);
+        assert!(forced_override_flow > 0.0);
+        assert_eq!(
+            forced_override_flow.to_bits(),
+            forced_reference_flow.to_bits(),
+            "ForcedOpen override replaces the configured open fraction"
+        );
+
+        // AutomaticComfort: a closed schedule would zero the flow, but the
+        // override replaces the configured times scheduled fraction outright
+        // while still passing the comfort gate.
+        let comfort_override = policy_config_with(
+            NaturalVentilationPolicy::AutomaticComfort {
+                t_base_c: NaturalVentilationConfig::DEFAULT_T_BASE_C,
+                max_outdoor_humidity_ratio: Some(
+                    NaturalVentilationConfig::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
+                ),
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+                schedule: Some(schedule(0.0)),
+            },
+            0.35,
+            20.0,
+        );
+        let comfort_reference = policy_config_with(
+            NaturalVentilationPolicy::AutomaticComfort {
+                t_base_c: NaturalVentilationConfig::DEFAULT_T_BASE_C,
+                max_outdoor_humidity_ratio: Some(
+                    NaturalVentilationConfig::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
+                ),
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+                schedule: None,
+            },
+            0.8,
+            20.0,
+        );
+        let comfort_override_flow =
+            natural_vent_flow_with_override(&comfort_override, &env, false, Some(0.8));
+        let comfort_reference_flow = natural_vent_flow_m3_s(&comfort_reference, &env, false);
+        assert!(comfort_override_flow > 0.0);
+        assert_eq!(
+            comfort_override_flow.to_bits(),
+            comfort_reference_flow.to_bits(),
+            "AutomaticComfort override replaces the configured times scheduled fraction"
+        );
+
+        // NoVent: an override cannot enable the AFN.
+        let no_vent = policy_config_with(NaturalVentilationPolicy::NoVent, 0.2, 20.0);
+        let coupling = natural_vent_coupling_with_override(&no_vent, &env, false, Some(1.0));
+        assert_eq!(coupling.nat_flow_m3_s, 0.0);
+        #[cfg(feature = "observe")]
+        assert_eq!(coupling.natural_ventilation_iterations, 0.0);
+    }
+
+    #[test]
+    fn natural_ventilation_override_skips_the_schedule_read() {
+        use crate::thermal_solver::config::NaturalVentilationPolicy;
+
+        // A ColumnRef with no schedule payload errors when evaluated. With an
+        // override the schedule is skipped, so the solve succeeds; without
+        // one the read error still surfaces.
+        let config = policy_config_with(
+            NaturalVentilationPolicy::Scheduled {
+                schedule: hares_types::ScheduleSource::ColumnRef {
+                    col_idx: 5,
+                    boundary: hares_types::BoundaryPolicy::Wrap,
+                },
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            },
+            0.2,
+            20.0,
+        );
+        let env = make_env(5.0, 3.0, 26.0, 300.0);
+        let model = natural_ventilation_model(&config);
+        let mut latent = HashMap::new();
+        let mut couplings = Vec::new();
+        let without = apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            Some(&model),
+            false,
+            false,
+            None,
+            &mut latent,
+            &mut couplings,
+        );
+        assert!(
+            without.is_err(),
+            "without an override the missing schedule column fails closed"
+        );
+        couplings.clear();
+        let with = apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            Some(&model),
+            false,
+            false,
+            Some(0.8),
+            &mut latent,
+            &mut couplings,
+        );
+        assert!(
+            with.is_ok(),
+            "the override skips the schedule read: {with:?}"
+        );
+        let coupling = couplings
+            .iter()
+            .find(|c| c.zone == ZoneId(1))
+            .expect("the indoor zone coupling is present");
+        assert!(coupling.nat_flow_m3_s > 0.0);
+    }
+
+    #[test]
+    fn natural_ventilation_override_keeps_gates_cutoffs_interlock_and_cap() {
+        use crate::thermal_solver::config::NaturalVentilationPolicy;
+
+        // AutomaticComfort temperature gate: below t_base and reverse-stack
+        // both stay closed under an override.
+        let comfort = policy_config_with(
+            NaturalVentilationPolicy::AutomaticComfort {
+                t_base_c: 22.778,
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+                schedule: None,
+            },
+            0.2,
+            20.0,
+        );
+        let cold_zone = make_env(5.0, 3.0, 20.0, 300.0);
+        assert_eq!(
+            natural_vent_flow_with_override(&comfort, &cold_zone, false, Some(1.0)),
+            0.0,
+            "the comfort base gates an override"
+        );
+        let reverse_stack = make_env(25.0, 3.0, 18.0, 300.0);
+        assert_eq!(
+            natural_vent_flow_with_override(&comfort, &reverse_stack, false, Some(1.0)),
+            0.0,
+            "the reverse-stack gate removes an override"
+        );
+
+        // Outdoor temperature and humidity cutoffs apply under an override.
+        let cutoff = policy_config_with(
+            NaturalVentilationPolicy::ForcedOpen {
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: Some(10.0),
+                max_outdoor_temp_c: Some(20.0),
+            },
+            0.2,
+            20.0,
+        );
+        let cold = make_env(5.0, 3.0, 26.0, 300.0);
+        let warm = make_env(15.0, 3.0, 26.0, 300.0);
+        let hot = make_env(25.0, 3.0, 26.0, 300.0);
+        assert_eq!(
+            natural_vent_flow_with_override(&cutoff, &cold, false, Some(1.0)),
+            0.0,
+            "the minimum outdoor temperature cutoff closes an override"
+        );
+        assert_eq!(
+            natural_vent_flow_with_override(&cutoff, &hot, false, Some(1.0)),
+            0.0,
+            "the maximum outdoor temperature cutoff closes an override"
+        );
+        assert!(
+            natural_vent_flow_with_override(&cutoff, &warm, false, Some(1.0)) > 0.0,
+            "in-band conditions allow the override"
+        );
+        let humid = policy_config_with(
+            NaturalVentilationPolicy::ForcedOpen {
+                max_outdoor_humidity_ratio: Some(0.005),
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            },
+            0.2,
+            20.0,
+        );
+        assert_eq!(
+            natural_vent_flow_with_override(&humid, &warm, false, Some(1.0)),
+            0.0,
+            "the humidity cutoff closes an override at equality"
+        );
+
+        // UnavailablePeriod(Some(false)) still closes every active policy,
+        // including a scheduled policy whose override would otherwise open.
+        let scheduled = policy_config_with(
+            NaturalVentilationPolicy::Scheduled {
+                schedule: schedule(1.0),
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            },
+            0.2,
+            20.0,
+        );
+        let forced = policy_config_with(
+            NaturalVentilationPolicy::ForcedOpen {
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            },
+            0.2,
+            20.0,
+        );
+        let open_env = make_env(15.0, 3.0, 26.0, 300.0);
+        for (policy, config) in [
+            ("scheduled", &scheduled),
+            ("forced_open", &forced),
+            ("automatic_comfort", &comfort),
+        ] {
+            let mut unavailable = open_env.clone();
+            unavailable.unavailable_periods.natural_ventilation = Some(false);
+            assert_eq!(
+                natural_vent_flow_with_override(config, &unavailable, false, Some(1.0)),
+                0.0,
+                "UnavailablePeriod(Some(false)) closes {policy} under an override"
+            );
+            let mut available = open_env.clone();
+            available.unavailable_periods.natural_ventilation = Some(true);
+            assert!(
+                natural_vent_flow_with_override(config, &available, false, Some(1.0)) > 0.0,
+                "UnavailablePeriod(Some(true)) keeps {policy} open under an override"
+            );
+        }
+
+        // The HVAC interlock still closes the windows.
+        assert_eq!(
+            natural_vent_flow_with_override(&forced, &open_env, true, Some(1.0)),
+            0.0,
+            "the HVAC interlock closes an overridden window"
+        );
+
+        // max_ach still caps the overridden flow; the cap is the exact
+        // min(physical flow, max_ach * volume / 3600).
+        let uncapped = natural_vent_flow_with_override(&forced, &open_env, false, Some(1.0));
+        let capped_config = policy_config_with(
+            NaturalVentilationPolicy::ForcedOpen {
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            },
+            0.2,
+            0.1,
+        );
+        let capped = natural_vent_flow_with_override(&capped_config, &open_env, false, Some(1.0));
+        let expected_cap = 0.1_f64 * 300.0 / 3600.0;
+        assert!(
+            uncapped > expected_cap,
+            "the fixture must exceed the cap: uncapped={uncapped}, cap={expected_cap}"
+        );
+        assert_eq!(capped.to_bits(), expected_cap.to_bits());
+
+        // Some(0.0) short-circuits the AFN solve.
+        let coupling = natural_vent_coupling_with_override(&forced, &open_env, false, Some(0.0));
+        assert_eq!(coupling.nat_flow_m3_s, 0.0);
+        #[cfg(feature = "observe")]
+        {
+            assert_eq!(coupling.natural_ventilation_iterations, 0.0);
+            assert_eq!(coupling.nv_requested_open_fraction, 0.0);
+        }
+    }
+
+    #[test]
+    fn natural_ventilation_override_is_a_zero_flow_noop_without_apertures() {
+        use crate::thermal_solver::config::NaturalVentilationConfig;
+
+        let mut config = ThermalSolverConfig::new(ZoneId(1));
+        config.infiltration = vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.0 })];
+        let mut nv = NaturalVentilationConfig::from_window_area(1.0);
+        nv.openings.clear();
+        nv.policy = NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        };
+        config.natural_ventilation = Some(nv);
+        let env = make_env(5.0, 3.0, 26.0, 300.0);
+        let mut latent = HashMap::new();
+        let mut couplings = Vec::new();
+        // The solver builds no AFN model when the openings are empty; the
+        // override must be a zero-flow no-op on that path.
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            false,
+            false,
+            Some(1.0),
+            &mut latent,
+            &mut couplings,
+        )
+        .expect("an unconfigured/zero-aperture home remains a no-op");
+        let coupling = couplings
+            .iter()
+            .find(|c| c.zone == ZoneId(1))
+            .expect("the indoor zone coupling is present");
+        assert_eq!(coupling.nat_flow_m3_s, 0.0);
+
+        // The same with no natural-ventilation configuration at all.
+        config.natural_ventilation = None;
+        couplings.clear();
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            false,
+            false,
+            Some(1.0),
+            &mut latent,
+            &mut couplings,
+        )
+        .expect("an unconfigured home remains a no-op");
+        assert_eq!(
+            couplings
+                .iter()
+                .find(|c| c.zone == ZoneId(1))
+                .expect("the indoor zone coupling is present")
+                .nat_flow_m3_s,
+            0.0
+        );
+    }
+
+    #[test]
+    fn natural_ventilation_without_override_keeps_legacy_fraction_arithmetic() {
+        use crate::thermal_solver::config::NaturalVentilationPolicy;
+
+        let env = make_env(5.0, 3.0, 26.0, 300.0);
+        let scheduled = policy_config_with(
+            NaturalVentilationPolicy::Scheduled {
+                schedule: schedule(0.5),
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            },
+            0.25,
+            20.0,
+        );
+        let reference = policy_config_with(
+            NaturalVentilationPolicy::Scheduled {
+                schedule: schedule(1.0),
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            },
+            0.125,
+            20.0,
+        );
+        let legacy = natural_vent_flow_m3_s(&scheduled, &env, false);
+        let reference_flow = natural_vent_flow_m3_s(&reference, &env, false);
+        assert!(
+            legacy > 0.0,
+            "the fixture must produce natural-ventilation flow"
+        );
+        assert_eq!(
+            legacy.to_bits(),
+            reference_flow.to_bits(),
+            "None override keeps the legacy open_fraction * schedule arithmetic bitwise"
         );
     }
 }

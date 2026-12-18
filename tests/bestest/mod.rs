@@ -887,9 +887,9 @@ fn case_600ff_zone_air_balance_residual_bounded() {
         n, 8736,
         "600FF should run the full simulated year (the engine's own step count)"
     );
-    // Current fixture measurement: max 841 W, mean 159 W. The remaining
-    // residual is the documented port-discretization and surface-injection
-    // reporting terms, not the already-accounted matrix exchange or
+    // Current fixture measurement (2026-12-18): max 1247 W, mean 225 W. The
+    // remaining residual is the documented port-discretization and surface-
+    // injection reporting terms, not the already-accounted matrix exchange or
     // semi-implicit coupling. The bounds leave headroom for those terms while
     // still catching a gross boundary flux leaking into zone terms.
     assert!(

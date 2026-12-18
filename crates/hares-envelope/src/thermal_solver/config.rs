@@ -1345,6 +1345,9 @@ pub enum ThermalSolverError {
     /// A mechanical ventilation flow that is not finite and non-negative.
     #[error("mechanical ventilation flow {value} m3/s must be finite and >= 0")]
     InvalidVentilationFlow { value: f64 },
+    /// An operable-window open-fraction override outside the unit interval.
+    #[error("natural-ventilation open-fraction override {value} must be finite and in [0, 1]")]
+    InvalidOpenFractionOverride { value: f64 },
 }
 
 pub type Result<T> = std::result::Result<T, ThermalSolverError>;

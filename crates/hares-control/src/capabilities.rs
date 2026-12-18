@@ -46,6 +46,10 @@ mod tests {
                 ControlCapabilities::LOAD_FRACTION,
             ),
             (
+                ControlSignal::usage_multiplier(2.0),
+                ControlCapabilities::USAGE_MULTIPLIER,
+            ),
+            (
                 ControlSignal::grid_connect(true),
                 ControlCapabilities::GRID_CONNECT,
             ),

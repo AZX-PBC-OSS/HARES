@@ -46,8 +46,8 @@ use std::time::Duration;
 use hares_types::{
     BmsMode, BusId, ChargingStrategy, ControlSignal, CoreCapabilities, ElectricalService,
     EnvironmentState, EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, EvConnectionState,
-    GridExportRule, HaresError, OperatingMode, PlugInPolicy, PortDeclaration, PortSlots, Warning,
-    ensure_signal_supported,
+    GridExportRule, HaresError, OperatingMode, PlugInPolicy, PortDeclaration, PortSlots,
+    UsageGroup, Warning, ensure_signal_supported,
 };
 
 /// Nameplate pack-preconditioning capability an EV publishes so its driver
@@ -247,6 +247,46 @@ pub enum ExpectedMeanPower {
     },
 }
 
+/// Apply a runtime usage multiplier to a published expected mean draw.
+///
+/// `1.0` returns the base expectation untouched, `0.0` resolves to a known
+/// zero draw even when the base is not computable, and a non-finite
+/// multiplier or overflowing product resolves to `None` rather than
+/// publishing an invalid weight.
+pub(crate) fn scale_expected_mean_power(
+    base: Option<ExpectedMeanPower>,
+    multiplier: f64,
+) -> Option<ExpectedMeanPower> {
+    if !multiplier.is_finite() {
+        return None;
+    }
+    if multiplier == 0.0 {
+        return Some(ExpectedMeanPower::W(0.0));
+    }
+    if multiplier == 1.0 {
+        return base;
+    }
+    Some(match base? {
+        ExpectedMeanPower::W(mean) => {
+            let scaled = mean * multiplier;
+            if !scaled.is_finite() {
+                return None;
+            }
+            ExpectedMeanPower::W(scaled)
+        }
+        ExpectedMeanPower::ScheduleColumn { col_idx, scale } => {
+            let scaled = scale * multiplier;
+            if !scaled.is_finite() {
+                return None;
+            }
+            ExpectedMeanPower::ScheduleColumn {
+                col_idx,
+                scale: scaled,
+            }
+        }
+    })
+}
+
 /// The hybrid battery's net power attribution for one step.
 ///
 /// The balanced internal DC-PV-to-battery transfer lets the end-use ledger
@@ -352,6 +392,15 @@ pub enum ComponentRollback {
 pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
     fn ports(&self) -> &[PortDeclaration];
+
+    /// The reserved action-group this equipment belongs to, if any.
+    ///
+    /// Used to expand reserved group targets into concrete equipment
+    /// instances without matching on names. Equipment that belongs to no
+    /// group (including `ProtocolBridge`) returns `None`.
+    fn usage_group(&self) -> Option<UsageGroup> {
+        None
+    }
 
     /// The electrical input bus this equipment is wired to, read from its
     /// first electrical [`PortDeclaration`]. [`BusId::MAIN`] when the
@@ -2352,6 +2401,21 @@ mod tests {
             (
                 ControlSignal::MaxCapacityFraction { fraction: 0.8 },
                 ControlCapabilities::MAX_CAPACITY_FRACTION,
+            ),
+            (
+                ControlSignal::NonHvacZoneInput {
+                    zone: ZoneId(1),
+                    watts: 100.0,
+                },
+                ControlCapabilities::NON_HVAC_ZONE_INPUT,
+            ),
+            (
+                ControlSignal::ReactiveModeRelease,
+                ControlCapabilities::REACTIVE_SETPOINT,
+            ),
+            (
+                ControlSignal::UsageMultiplier { multiplier: 1.5 },
+                ControlCapabilities::USAGE_MULTIPLIER,
             ),
         ];
 

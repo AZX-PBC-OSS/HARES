@@ -19,7 +19,7 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, PoisonError};
 
-use hares_core::{ActionPlan, Dwelling, PreparedActionRow, StepResult};
+use hares_core::{ActionPlan, ActionTargetCache, Dwelling, PreparedActionRow, StepResult};
 use hares_types::panic_hook::{self, PanicHookGuard};
 use rayon::prelude::*;
 
@@ -65,17 +65,28 @@ pub struct FleetBatchFailure {
 /// every step: the per-home step results, the per-home prepared action row
 /// and its clamp count, and the last step's failures.
 ///
-/// The scratch owns no fleet state: every buffer is re-derived from the
-/// fleet and the caller's inputs on each call, so the same scratch serves any
-/// fleet of the same roster size. Every per-home buffer is keyed by the
-/// dwelling index the fleet is stepped in, never by a position the caller
-/// supplies.
+/// The scratch owns no durable fleet state: every buffer and resolved
+/// target list is re-derived from the fleet and the caller's inputs whenever
+/// its key changes, so the same scratch serves any fleet of the same roster
+/// size. Every per-home buffer is keyed by the dwelling index the fleet is
+/// stepped in, never by a position the caller supplies; each per-dwelling
+/// [`ActionTargetCache`] keys on `(action_plan_id, dwelling_id, roster_epoch)`
+/// (beside the scratch's `(fleet_id, action_plan_id)` key), so a fleet change,
+/// plan change, dwelling replacement, or mid-run roster change never reuses
+/// stale group membership.
 #[derive(Debug, Default)]
 pub struct BatchStepScratch {
     step_results: Vec<std::result::Result<StepResult, SimError>>,
     prepared_rows: Vec<PreparedActionRow>,
     clamped_actions: Vec<u64>,
     failures: Vec<FleetBatchFailure>,
+    /// The `(fleet_id, action_plan_id)` identity the resolved action-target
+    /// caches were expanded under. A fleet or plan change invalidates every
+    /// per-dwelling cache even when two fleets share equal local roster
+    /// epochs, while a per-dwelling roster mutation invalidates that home's
+    /// cache through its own `roster_epoch`.
+    action_cache_key: Option<(u64, u64)>,
+    action_target_caches: Vec<ActionTargetCache>,
 }
 
 impl BatchStepScratch {
@@ -111,8 +122,10 @@ impl SteppableFleet {
     /// `voltages_pu` holds one per-unit grid voltage per dwelling. `actions`
     /// holds the plan and a row-major matrix of one row per dwelling
     /// (`dwellings * plan.n_columns()` values), applied through the plan's own
-    /// [`ActionPlan::validate_row`] and [`ActionPlan::apply_row`]. Both are
-    /// optional; a step with neither still steps and observes.
+    /// Phase-1 validation and apply semantics with the scratch's cached
+    /// resolved targets ([`ActionPlan::validate_row_cached`] and
+    /// [`ActionPlan::apply_row_cached`]). Both are optional; a step with
+    /// neither still steps and observes.
     ///
     /// Everything is checked before anything changes: the fleet is not
     /// finished, every output plan belongs to this fleet, every buffer and
@@ -216,14 +229,29 @@ impl SteppableFleet {
             // validate and nothing to queue, so the step records no
             // external-input override on the homes.
             if width > 0 {
-                // One prepared row per home: the clamp belongs to the row
-                // the caller wrote for that home, so no home ever applies
-                // its neighbour's values.
+                // One prepared row and target cache per home: the clamp and
+                // expansion belong to the home the caller wrote for, so no
+                // home ever applies its neighbour's values.
                 prepare_scratch_rows(scratch, n_dwellings);
+                let cache_key = (self.fleet_id, plan.action_plan_id());
+                if scratch.action_cache_key != Some(cache_key) {
+                    scratch.action_cache_key = Some(cache_key);
+                    for cache in &mut scratch.action_target_caches {
+                        cache.invalidate();
+                    }
+                }
+                scratch
+                    .action_target_caches
+                    .resize_with(n_dwellings, ActionTargetCache::default);
                 for (index, dwelling) in self.dwellings.iter().enumerate() {
                     let row = &rows[index * width..(index + 1) * width];
                     scratch.clamped_actions[index] = plan
-                        .validate_row(dwelling, row, &mut scratch.prepared_rows[index])
+                        .validate_row_cached(
+                            dwelling,
+                            row,
+                            &mut scratch.prepared_rows[index],
+                            &mut scratch.action_target_caches[index],
+                        )
                         .map_err(|source| FleetError::ActionRowRejected {
                             index,
                             bldg_id: dwelling.bldg_id,
@@ -250,10 +278,11 @@ impl SteppableFleet {
                 if dwelling.failed {
                     continue;
                 }
-                plan.apply_row(
+                plan.apply_row_cached(
                     dwelling,
                     &scratch.prepared_rows[index],
                     scratch.clamped_actions[index],
+                    &mut scratch.action_target_caches[index],
                 )
                 .map_err(|source| FleetError::ActionRowRejected {
                     index,

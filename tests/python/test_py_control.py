@@ -1,5 +1,6 @@
 """Tests for ControlSignal Python bindings."""
 
+import math
 from collections.abc import Callable
 from typing import assert_type, cast
 
@@ -63,6 +64,19 @@ class TestControlSignalConstructors:
         assert sig.to_dict()["fraction"] == 1.0
         sig = ControlSignal.load_fraction(0.75)
         assert sig.to_dict()["fraction"] == 0.75
+
+    def test_usage_multiplier_rejects_negative_and_non_finite(self):
+        for bad in [-0.1, float("nan"), float("inf"), float("-inf")]:
+            with pytest.raises(ValueError):
+                ControlSignal.usage_multiplier(bad)
+
+    def test_usage_multiplier_accepts_zero_above_one_and_canonicalizes_negative_zero(self):
+        for ok in [0.0, 0.5, 1.0, 2.0]:
+            sig = ControlSignal.usage_multiplier(ok)
+            assert sig.to_dict()["type"] == "UsageMultiplier"
+            assert sig.to_dict()["multiplier"] == ok
+        signed_zero = ControlSignal.usage_multiplier(-0.0)
+        assert math.copysign(1.0, signed_zero.to_dict()["multiplier"]) == 1.0
 
     def test_soc_target_rejects_out_of_range(self):
         with pytest.raises(ValueError):
@@ -281,6 +295,13 @@ class TestControlSignalConstructors:
         assert d["type"] == "LoadFraction"
         assert d["fraction"] == 0.75
         assert "LoadFraction" in repr(sig)
+
+    def test_usage_multiplier(self):
+        sig = ControlSignal.usage_multiplier(2.0)
+        d = sig.to_dict()
+        assert d["type"] == "UsageMultiplier"
+        assert d["multiplier"] == 2.0
+        assert "UsageMultiplier" in repr(sig)
 
     def test_mode_override_with_enum(self):
         sig = ControlSignal.mode_override(OperatingMode.Heating)
@@ -516,6 +537,7 @@ class TestControlSignalFromDict:
             {"type": "InverterPriorityMode", "priority": "Watt"},
             {"type": "SOCTarget", "target_soc": 0.8},
             {"type": "LoadFraction", "fraction": 0.75},
+            {"type": "UsageMultiplier", "multiplier": 2.0},
             {"type": "ModeOverride", "mode": "Heating"},
             {"type": "ModeOverrideRelease"},
             {"type": "DemandResponse", "level": "High"},
@@ -531,8 +553,8 @@ class TestControlSignalFromDict:
             {"type": "MaxCapacityFraction", "fraction": 0.5},
             {"type": "NonHvacZoneInput", "zone": 1, "watts": 250.0},
         ]
-        assert len(variants) == 30
-        assert len({v["type"] for v in variants}) == 30
+        assert len(variants) == 31
+        assert len({v["type"] for v in variants}) == 31
         exact_round_trip_types = {
             "ChargePowerLimit",
             "NonHvacZoneInput",
@@ -540,6 +562,7 @@ class TestControlSignalFromDict:
             "ReactiveModeRelease",
             "PowerFactorSetpoint",
             "InverterPriorityMode",
+            "UsageMultiplier",
         }
         for v in variants:
             sig = ControlSignal.from_dict(v)
@@ -648,6 +671,8 @@ class TestControlSignalFromDict:
             {"type": "DutyCycle", "on_fraction": 1.5},
             {"type": "DutyCycle", "on_fraction": -0.1},
             {"type": "LoadFraction", "fraction": -0.5},
+            {"type": "UsageMultiplier", "multiplier": -0.5},
+            {"type": "UsageMultiplier", "multiplier": float("inf")},
             {"type": "CurtailmentPercent", "percent": 150.0},
             {"type": "IdealCapacity", "capacity_w": -1.0},
             {"type": "EvDrive", "energy_j": -1.0},
@@ -667,6 +692,7 @@ class TestControlSignalFromDict:
             {"type": "SOCTarget", "target_soc": float("nan")},
             {"type": "DutyCycle", "on_fraction": float("nan")},
             {"type": "LoadFraction", "fraction": float("nan")},
+            {"type": "UsageMultiplier", "multiplier": float("nan")},
             {"type": "CurtailmentPercent", "percent": float("nan")},
             {"type": "IdealCapacity", "capacity_w": float("nan")},
             {"type": "EvDrive", "energy_j": float("nan")},
@@ -689,6 +715,8 @@ class TestControlSignalFromDict:
             {"type": "DutyCycle", "on_fraction": 1.0},
             {"type": "LoadFraction", "fraction": 0.0},
             {"type": "LoadFraction", "fraction": 1.0},
+            {"type": "UsageMultiplier", "multiplier": 0.0},
+            {"type": "UsageMultiplier", "multiplier": 2.0},
             {"type": "CurtailmentPercent", "percent": 0.0},
             {"type": "CurtailmentPercent", "percent": 100.0},
             {"type": "IdealCapacity", "capacity_w": 0.0},
@@ -751,6 +779,14 @@ class TestControlSignalRoundTrip:
     def test_load_fraction_round_trip(self):
         original = ControlSignal.load_fraction(0.75)
         d = original.to_dict()
+        round_trip = ControlSignal.from_dict(d)
+        assert round_trip.to_dict() == d
+
+    def test_usage_multiplier_round_trip(self):
+        original = ControlSignal.usage_multiplier(2.0)
+        d = original.to_dict()
+        assert d["type"] == "UsageMultiplier"
+        assert d["multiplier"] == 2.0
         round_trip = ControlSignal.from_dict(d)
         assert round_trip.to_dict() == d
 
@@ -876,6 +912,7 @@ class TestControlSignalRepr:
             (lambda: ControlSignal.thermal_setpoint_delta(), "ThermalSetpointDelta"),
             (lambda: ControlSignal.ideal_capacity(5000.0), "IdealCapacity"),
             (lambda: ControlSignal.load_fraction(0.5), "LoadFraction"),
+            (lambda: ControlSignal.usage_multiplier(2.0), "UsageMultiplier"),
             (lambda: ControlSignal.mode_override(OperatingMode.Off), "ModeOverride"),
             (lambda: ControlSignal.mode_override_release(), "ModeOverrideRelease"),
             (lambda: ControlSignal.demand_response(DRLevel.Normal), "DemandResponse"),
@@ -1048,6 +1085,15 @@ class TestNewSignalConstructors:
         sig = Signal.charge_power_limit()
         assert "ChargePowerLimit" in repr(sig)
 
+    def test_usage_multiplier(self):
+        sig = Signal.usage_multiplier(2.0)
+        assert "UsageMultiplier" in repr(sig)
+
+    def test_usage_multiplier_rejects_invalid_values(self):
+        for bad in [-0.1, float("nan"), float("inf")]:
+            with pytest.raises(ValueError):
+                Signal.usage_multiplier(bad)
+
     def test_charge_power_limit_rejects_non_finite(self):
         with pytest.raises(ValueError, match="max_charge_w"):
             Signal.charge_power_limit(max_charge_w=float("nan"))
@@ -1111,6 +1157,14 @@ class TestSignalPatternMatching:
                 assert payload == b"\xaa\xbb"
             case _:
                 pytest.fail("the ProtocolNative variant must match")
+
+    def test_usage_multiplier_matches_its_payload(self):
+        signal = Signal.usage_multiplier(2.0)
+        match signal:
+            case Signal.UsageMultiplier(multiplier=multiplier):
+                assert multiplier == 2.0
+            case _:
+                pytest.fail("the UsageMultiplier variant must match")
 
     def test_a_different_variant_falls_through(self):
         signal = Signal.load_fraction(0.5)
@@ -1233,6 +1287,17 @@ class TestNewDispatchRequestConstructors:
         req = DispatchRequest.grid_connect("inverter", True, priority=Priority.Grid)
         assert req.priority == Priority.Grid
 
+    def test_usage_multiplier(self):
+        req = DispatchRequest.usage_multiplier("load", 2.0)
+        assert req.target == "load"
+        assert "UsageMultiplier" in repr(req.signal)
+        assert req.priority == Priority.Schedule
+
+    def test_usage_multiplier_rejects_invalid_values(self):
+        for bad in [-0.1, float("nan"), float("inf")]:
+            with pytest.raises(ValueError):
+                DispatchRequest.usage_multiplier("load", bad)
+
 
 class TestEvSetReadyBy:
     """Regression test: EvSetReadyBy constructor exists and works."""
@@ -1250,15 +1315,16 @@ class TestEvSetReadyBy:
 
 
 class TestAllPySignalVariantsRoundtrip:
-    """Verify all 25 ControlSignal variants have a PySignal path."""
+    """Verify all 26 DispatchRequest signal constructors have a PySignal path."""
 
-    def test_all_25_control_signals_dispatch_construct(self):
-        """Each of the 25 ControlSignal variants is reachable via a DispatchRequest constructor."""
+    def test_all_26_control_signals_dispatch_construct(self):
+        """Each DispatchRequest constructor is reachable with a typed signal."""
         requests = [
             DispatchRequest.thermal_setpoint("hvac", heating_c=20.0),
             DispatchRequest.thermal_setpoint_delta("hvac", heating_delta_c=1.0),
             DispatchRequest.mode_override("hvac", Mode.Off),
             DispatchRequest.load_fraction("hvac", 0.5),
+            DispatchRequest.usage_multiplier("hvac", 2.0),
             DispatchRequest.power_limit(target="hvac", max_power_w=5000.0),
             DispatchRequest.power_setpoint("hvac", active_power_w=3000.0),
             DispatchRequest.soc_target("battery", target_soc=0.8),
@@ -1281,7 +1347,7 @@ class TestAllPySignalVariantsRoundtrip:
             DispatchRequest.ideal_capacity_mode_override("hvac", IdealCapacityMode.on()),
             DispatchRequest.max_capacity_fraction("hvac", 0.5),
         ]
-        assert len(requests) == 25
+        assert len(requests) == 26
         for req in requests:
             assert req.target, f"missing target for {repr(req.signal)}"
             assert req.signal is not None

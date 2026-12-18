@@ -1072,6 +1072,14 @@ pub struct PyDwelling {
     /// first. The mutex is the batch path's handle: it builds dicts from
     /// a shared borrow of the dwelling on the parent thread.
     pub(crate) zone_keys: Mutex<Option<Vec<String>>>,
+    /// Per-dwelling cache of resolved reserved equipment-group expansions for
+    /// `ActionPlan` batch stepping (`batch_step_with_plan` and `batch_step`).
+    /// Keyed inside `ActionTargetCache` by `(action_plan_id, dwelling_id,
+    /// roster_epoch)`, so Phase 1 validation and Phase 2 apply share one
+    /// expansion on the first step and steady-state steps allocate nothing for
+    /// target expansion. Always locked after `self.dwelling` so lock order is
+    /// invariant across every batch path.
+    pub(crate) action_target_cache: Mutex<hares_core::ActionTargetCache>,
     /// The single-step loop's reused result: the step writes it in place
     /// (the `step_into` form), so a Python loop calling `step()` per
     /// timestep pays the zone-temperature allocation once, at the first
@@ -1220,6 +1228,7 @@ impl PyDwelling {
             registry: ActorRegistry::new(),
             equipment_registry: EquipmentRegistry::new(),
             zone_keys: Mutex::new(None),
+            action_target_cache: Mutex::new(hares_core::ActionTargetCache::default()),
             step_scratch: hares_core::StepResult::default(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
@@ -1663,7 +1672,7 @@ impl PyDwelling {
         let mut dwelling = self.acquire()?;
         dwelling
             .upgrade_panel(main_breaker_a, busbar_rating_a)
-            .map_err(electrical_mutation_error)?;
+            .map_err(state_mutation_error)?;
         Ok(())
     }
 
@@ -1678,8 +1687,74 @@ impl PyDwelling {
         let mut dwelling = self.acquire()?;
         dwelling
             .set_electrical_service(service)
-            .map_err(electrical_mutation_error)?;
+            .map_err(state_mutation_error)?;
         Ok(())
+    }
+
+    /// The runtime occupancy multiplier applied to the occupant count the
+    /// schedule carries and the occupancy-driven gains deposit. Starts at
+    /// `1.0`, survives steps and checkpoint round-trips, and is `1.0` again
+    /// after a full reset.
+    #[getter]
+    pub fn occupancy_multiplier(&self) -> PyResult<f64> {
+        let dwelling = self.acquire()?;
+        Ok(dwelling.occupancy_multiplier())
+    }
+
+    /// Replaces the runtime occupancy multiplier. The value must be finite
+    /// and `>= 0.0`; `-0.0` canonicalizes to `+0.0`. An invalid value raises
+    /// `ValueError` and leaves the previous multiplier unchanged.
+    pub fn set_occupancy_multiplier(&self, multiplier: f64) -> PyResult<()> {
+        let mut dwelling = self.acquire()?;
+        dwelling
+            .set_occupancy_multiplier(multiplier)
+            .map_err(state_mutation_error)?;
+        Ok(())
+    }
+
+    /// The runtime operable-window opening-fraction override, or `None` when
+    /// the configured natural-ventilation policy governs.
+    #[getter]
+    pub fn natural_ventilation_open_fraction_override(&self) -> PyResult<Option<f64>> {
+        let dwelling = self.acquire()?;
+        Ok(dwelling.natural_ventilation_open_fraction_override())
+    }
+
+    /// Sets (or clears, with `None`) the runtime operable-window
+    /// opening-fraction override. A `Some` value must be finite and in
+    /// `[0.0, 1.0]`; `-0.0` canonicalizes to `+0.0`. An invalid value raises
+    /// `ValueError` and leaves the previous override unchanged.
+    pub fn set_natural_ventilation_open_fraction_override(
+        &self,
+        fraction: Option<f64>,
+    ) -> PyResult<()> {
+        let mut dwelling = self.acquire()?;
+        dwelling
+            .set_natural_ventilation_open_fraction_override(fraction)
+            .map_err(state_mutation_error)?;
+        Ok(())
+    }
+
+    /// The sorted equipment names a reserved equipment-group action target
+    /// addresses on this dwelling's live roster, using the engine's own typed
+    /// usage-group classification. A target outside the three equipment
+    /// groups raises `ValueError`; an empty group returns an empty list.
+    pub fn usage_group_targets(&self, target: &str) -> PyResult<Vec<String>> {
+        let group =
+            hares_core::action_plan::usage_group_for_reserved_target(target).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "{target:?} is not a reserved equipment-group action target"
+                ))
+            })?;
+        let dwelling = self.acquire()?;
+        let mut names: Vec<String> = dwelling
+            .equipment()
+            .iter()
+            .filter(|equipment| equipment.usage_group() == Some(group))
+            .map(|equipment| equipment.descriptor().name.clone())
+            .collect();
+        names.sort_unstable();
+        Ok(names)
     }
 
     #[cfg(feature = "observe")]
@@ -3192,11 +3267,29 @@ impl PyDwelling {
             registry: ActorRegistry::new(),
             equipment_registry: EquipmentRegistry::new(),
             zone_keys: Mutex::new(None),
+            action_target_cache: Mutex::new(hares_core::ActionTargetCache::default()),
             step_scratch: hares_core::StepResult::default(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
             equipment_errors,
             last_step_error_msg: Mutex::new(None),
+        }
+    }
+
+    /// Lock the dwelling's reusable `ActionTargetCache`. Callers must acquire
+    /// `self.dwelling` first so lock order stays invariant across every batch
+    /// path. If a prior panic poisoned the mutex, the cache is invalidated
+    /// before reuse so no partial expansion can survive.
+    pub(crate) fn lock_action_target_cache(
+        &self,
+    ) -> std::sync::MutexGuard<'_, hares_core::ActionTargetCache> {
+        match self.action_target_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.invalidate();
+                guard
+            }
         }
     }
 
@@ -3643,11 +3736,10 @@ fn panel_ampacity_from_py(value: &Bound<'_, PyAny>, argument: &str) -> PyResult<
     value.extract::<u32>()
 }
 
-/// Map an electrical-service mutation failure to Python: an invalid
-/// candidate is the caller's input error (``ValueError``), matching
-/// ``GridServiceConfig``'s service validation, and any other engine error
-/// keeps its [`to_py_err`] class.
-fn electrical_mutation_error(err: HaresError) -> PyErr {
+/// Map a state-mutation failure to Python: an invalid candidate or runtime
+/// multiplier is the caller's input error (``ValueError``), and any other
+/// engine error keeps its [`to_py_err`] class.
+fn state_mutation_error(err: HaresError) -> PyErr {
     match err {
         HaresError::InvalidState(message) => PyValueError::new_err(message),
         other => to_py_err(other),
@@ -6665,7 +6757,8 @@ mod blueprint_readback_tests {
                 read[1],
                 residents * night_fraction,
                 "occupants_present is the schedule's occupancy fraction times the \
-                 resident count, the product the occupancy gains read"
+                 resident count times the dwelling's runtime occupancy_multiplier \
+                 (1.0 by default), the three-factor product the occupancy gains read"
             );
             assert_eq!(
                 read[2], 0.0,

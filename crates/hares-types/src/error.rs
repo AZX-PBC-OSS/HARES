@@ -201,9 +201,9 @@ pub enum ReplayBlocker {
     /// the caller's.
     #[error("a caller-registered actor is on the dwelling")]
     CallerActor,
-    /// A control signal, dispatch, price signal, grid voltage or clamped
-    /// action count was pushed in by the caller (the gym's actions
-    /// included): inputs no export carries.
+    /// A control signal, dispatch, price signal, grid voltage, runtime
+    /// occupancy or operable-window override, or clamped action count was
+    /// pushed in by the caller (the gym's actions included): inputs no export carries.
     #[error("the run took caller-supplied inputs")]
     ExternalInput,
     /// The dwelling's state was restored from a checkpoint or snapshot,

@@ -1839,9 +1839,22 @@ enum ObserveAllocSite {
     ZoneUpdateCapture,
 }
 
+/// The source of [`Dwelling`]'s process-unique identity: every constructed
+/// dwelling takes the next non-zero value, so caches keyed on dwelling
+/// identity never alias two distinct dwellings even when they share a
+/// `bldg_id` and `roster_epoch`. Never serialized into checkpoints.
+static NEXT_DWELLING_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_dwelling_id() -> u64 {
+    NEXT_DWELLING_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Top-level single-dwelling simulation orchestrator.
 pub struct Dwelling {
     pub bldg_id: i64,
+    /// Process-unique instance identity assigned at construction, never
+    /// persisted in checkpoints.
+    dwelling_id: u64,
     /// Set when the dwelling panicked during [`step()`](Self::step) and must
     /// never be stepped again.  A `failed` dwelling is permanently excluded
     /// from fleet simulation; its state may be inconsistent.
@@ -2132,6 +2145,10 @@ pub struct Dwelling {
     /// convert it to a person count.  Equals `number_of_occupants` from the
     /// Occupancy equipment spec (defaults to 1.0 when unspecified).
     occupancy_scale: f64,
+    /// Runtime occupancy multiplier applied to the scaled occupant count, so
+    /// the deposited gains, telemetry and `OccupantsPresent` observation move
+    /// together. Starts at `1.0`, persisted in [`DwellingCheckpoint`].
+    occupancy_multiplier: f64,
     prev_humidity_ratios: Vec<(ZoneId, f64)>,
     /// Run-total health counters (port rollbacks, rejected control signals,
     /// clamped actions, curve-index clamps, warm-up outcome). Every event is
@@ -3936,6 +3953,7 @@ fn assemble_from_blueprint_with_seed(
 
     let mut dwelling = Dwelling {
         bldg_id: config.bldg_id,
+        dwelling_id: next_dwelling_id(),
         blueprint: Arc::clone(bp),
         resolved,
         electrical_service,
@@ -4028,6 +4046,7 @@ fn assemble_from_blueprint_with_seed(
         observe_allocations: ObserveAllocations::default(),
         occupancy_column_idx,
         occupancy_scale,
+        occupancy_multiplier: 1.0,
         prev_humidity_ratios: init_humidity_ratios,
         health: RunHealth::default(),
         warned_discarded_state: false,
@@ -6811,16 +6830,120 @@ impl Dwelling {
         Ok(slot)
     }
 
+    /// The runtime occupancy multiplier applied to the occupant count the
+    /// schedule carries and `apply_occupancy_gains` deposits. A
+    /// fresh dwelling starts at `1.0`; [`Self::load_checkpoint`] restores the
+    /// checkpoint's value and [`Self::restore_building_state`] keeps the new
+    /// segment's default.
+    #[must_use]
+    pub fn occupancy_multiplier(&self) -> f64 {
+        self.occupancy_multiplier
+    }
+
+    /// Replaces the runtime occupancy multiplier applied to the scaled
+    /// occupant count.
+    ///
+    /// The multiplier must be finite and non-negative; `-0.0` canonicalizes
+    /// to `+0.0`. A valid value latches persistently across steps and
+    /// stochastic resets and rides [`crate::checkpoint::DwellingCheckpoint`].
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::InvalidState`] when `multiplier` is non-finite or
+    /// negative; the previous multiplier is left unchanged.
+    pub fn set_occupancy_multiplier(&mut self, multiplier: f64) -> Result<()> {
+        self.occupancy_multiplier = Self::checked_occupancy_multiplier(multiplier)?;
+        self.record_replay_blocker(hares_types::ReplayBlocker::ExternalInput);
+        Ok(())
+    }
+
+    /// Validates and canonicalizes an occupancy multiplier with the setter's
+    /// contract; shared with the action plan's Phase-1 validation so both
+    /// entry points accept exactly the same values.
+    pub(crate) fn checked_occupancy_multiplier(multiplier: f64) -> Result<f64> {
+        if !multiplier.is_finite() || multiplier < 0.0 {
+            return Err(HaresError::InvalidState(format!(
+                "occupancy_multiplier must be finite and >= 0, got {multiplier}"
+            )));
+        }
+        Ok(hares_types::canonicalize_signed_zero(multiplier))
+    }
+
+    /// Process-unique dwelling identity assigned at construction (never
+    /// serialized into checkpoints). Action target caches key on
+    /// `(action_plan_id, dwelling_id, roster_epoch)` so reusing one cache
+    /// across distinct dwellings with equal roster epochs always refreshes.
+    #[must_use]
+    pub fn dwelling_id(&self) -> u64 {
+        self.dwelling_id
+    }
+
+    /// The monotonic roster-change counter, incremented on every equipment
+    /// or actor roster mutation installed through `install_roster_caches`.
+    /// Action target caches key on it to invalidate expanded group
+    /// membership after a roster change.
+    #[must_use]
+    pub fn roster_epoch(&self) -> u64 {
+        self.roster.roster_epoch
+    }
+
+    /// The runtime operable-window opening-fraction override, or `None` when
+    /// the configured natural-ventilation policy governs. Part of the
+    /// thermal solver state persisted in [`hares_envelope::ThermalSnapshot`].
+    #[must_use]
+    pub fn natural_ventilation_open_fraction_override(&self) -> Option<f64> {
+        self.thermal_solver
+            .natural_ventilation_open_fraction_override()
+    }
+
+    /// Sets (or clears, with `None`) the runtime operable-window
+    /// opening-fraction override.
+    ///
+    /// A value must be finite and in `[0, 1]`; `-0.0` canonicalizes to
+    /// `+0.0`. The override is latched persistent state that replaces the
+    /// policy's configured fraction while `NoVent`, an always-unavailable
+    /// period, the outdoor cutoffs, the `AutomaticComfort` gate and
+    /// adjustment, the HVAC interlock, and `max_ach` remain authoritative.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::InvalidState`] when `Some` is non-finite or outside
+    /// `[0, 1]`; the previous override is left unchanged.
+    pub fn set_natural_ventilation_open_fraction_override(
+        &mut self,
+        override_fraction: Option<f64>,
+    ) -> Result<()> {
+        self.thermal_solver
+            .set_natural_ventilation_open_fraction_override(override_fraction)
+            .map_err(|err| HaresError::InvalidState(err.to_string()))?;
+        self.record_replay_blocker(hares_types::ReplayBlocker::ExternalInput);
+        Ok(())
+    }
+
+    /// The scaled occupant count for `fraction`: the occupancy column's value
+    /// times the resident scale and the runtime occupancy multiplier. The
+    /// single arithmetic behind both [`Self::apply_occupancy_gains`] and the
+    /// occupant count telemetry and `OccupantsPresent` observation, with the
+    /// multiplier's `1.0` pass-through exact on bits.
+    fn scaled_occupancy_count(&self, fraction: f64) -> f64 {
+        let base = fraction * self.occupancy_scale;
+        if self.occupancy_multiplier == 1.0 {
+            base
+        } else {
+            base * self.occupancy_multiplier
+        }
+    }
+
     /// Accumulates occupancy-driven internal heat gains into zone thermal ports.
     ///
     /// The occupant count the schedule carries for the current step: the
-    /// occupancy column's value times the resident scale, the product
-    /// [`Self::apply_occupancy_gains`] deposits as gains. 0.0 when the
-    /// dwelling carries no occupancy column (an intentionally unoccupied
-    /// dwelling: no column, no occupants). NaN before the first step,
-    /// where no schedule row has been read yet (the observation's
-    /// uninitialized contract; the row is unread there). After a step,
-    /// the column with an absent payload cannot occur: the step's own
+    /// occupancy column's value times the resident scale and the runtime
+    /// occupancy multiplier, the product [`Self::apply_occupancy_gains`]
+    /// deposits as gains. 0.0 when the dwelling carries no occupancy column
+    /// (an intentionally unoccupied dwelling: no column, no occupants). NaN
+    /// before the first step, where no schedule row has been read yet (the
+    /// observation's uninitialized contract; the row is unread there). After
+    /// a step, the column with an absent payload cannot occur: the step's own
     /// gains read the same payload and would have failed it.
     fn scheduled_occupants(&self) -> f64 {
         let Some(col_idx) = self.occupancy_column_idx else {
@@ -6832,7 +6955,7 @@ impl Dwelling {
             .get()
             .and_then(|u| u.custom_payload.as_ref())
             .and_then(|p| p.get(col_idx))
-            .map_or(f64::NAN, |fraction| fraction * self.occupancy_scale)
+            .map_or(f64::NAN, |fraction| self.scaled_occupancy_count(*fraction))
     }
 
     /// Reads the current occupancy count from the schedule payload carried in
@@ -6856,7 +6979,7 @@ impl Dwelling {
         // Construction-time validation guarantees the schedule domain exists
         // and carries a payload when occupancy_column_idx is Some.  Absence at
         // step time is a programming error (schedule update not pushed).
-        let n_occupants = self
+        let fraction = self
             .latest_env
             .domains
             .schedule
@@ -6868,9 +6991,16 @@ impl Dwelling {
                 "SCHEDULE_DOMAIN_ID payload absent at step time: \
                  construction validated occupancy column exists in schedule; \
                  environment update must always push the schedule domain payload.",
-            )
-            * self.occupancy_scale;
-
+            );
+        let n_occupants = self.scaled_occupancy_count(fraction);
+        if !n_occupants.is_finite() {
+            return Err(HaresError::Simulation(format!(
+                "dwelling {} occupancy gains produced a non-finite occupant count \
+                 {n_occupants}: schedule fraction {fraction} x occupancy_scale {} x \
+                 occupancy_multiplier {}",
+                self.bldg_id, self.occupancy_scale, self.occupancy_multiplier
+            )));
+        }
         if n_occupants <= 0.0 {
             return Ok(());
         }
@@ -6878,6 +7008,20 @@ impl Dwelling {
         let sensible_w = n_occupants * OCCUPANT_SENSIBLE_GAIN_W * OCCUPANT_CONVECTIVE_FRACTION;
         let radiant_w = n_occupants * OCCUPANT_SENSIBLE_GAIN_W * OCCUPANT_RADIATIVE_FRACTION;
         let latent_w = n_occupants * OCCUPANT_LATENT_GAIN_W;
+        for (channel, value) in [
+            ("convective sensible", sensible_w),
+            ("radiant sensible", radiant_w),
+            ("latent", latent_w),
+        ] {
+            if !value.is_finite() {
+                return Err(HaresError::Simulation(format!(
+                    "dwelling {} occupancy gains produced a non-finite {channel} gain \
+                     {value} for occupant count {n_occupants} (schedule fraction \
+                     {fraction}, occupancy_scale {}, occupancy_multiplier {})",
+                    self.bldg_id, self.occupancy_scale, self.occupancy_multiplier
+                )));
+            }
+        }
 
         let indoor_zone = self.thermal_solver.config().indoor_zone_id;
         self.ports.accumulate(&PortContribution::Thermal {
@@ -13953,6 +14097,248 @@ occupancy = 1.0
                 "non-indoor zone {:?} must not receive latent gain",
                 thermal.zone
             );
+        }
+    }
+
+    #[test]
+    fn occupancy_multiplier_scales_gains_telemetry_and_observation_from_one_count() {
+        use hares_types::DomainUpdate;
+
+        let base_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bestest/600.toml");
+        let indoor_zone = {
+            let dwelling = Dwelling::from_toml_config_with_reports(&base_path, Some(Vec::new()))
+                .expect("build dwelling");
+            dwelling.thermal_solver.config().indoor_zone_id
+        };
+
+        // Base count 0.5 fraction x 4.0 residents = 2.0 occupants.
+        for (multiplier, expected_count) in
+            [(0.0, 0.0), (0.5, 1.0), (1.0, 2.0), (1.5, 3.0), (2.0, 4.0)]
+        {
+            let mut dwelling =
+                Dwelling::from_toml_config_with_reports(&base_path, Some(Vec::new()))
+                    .expect("build dwelling");
+            dwelling.occupancy_column_idx = Some(0);
+            dwelling.occupancy_scale = 4.0;
+            dwelling
+                .set_occupancy_multiplier(multiplier)
+                .expect("valid multiplier");
+            dwelling
+                .latest_env
+                .domains
+                .schedule
+                .set_from(&DomainUpdate {
+                    domain_id: SCHEDULE_DOMAIN_ID,
+                    zone_temperatures_c: vec![],
+                    custom_payload: Some(vec![0.5]),
+                });
+            for thermal in &mut dwelling.ports.thermal {
+                thermal.zero();
+            }
+            dwelling
+                .apply_occupancy_gains()
+                .expect("apply_occupancy_gains");
+
+            let expected_sensible =
+                expected_count * OCCUPANT_SENSIBLE_GAIN_W * OCCUPANT_CONVECTIVE_FRACTION;
+            let expected_radiant =
+                expected_count * OCCUPANT_SENSIBLE_GAIN_W * OCCUPANT_RADIATIVE_FRACTION;
+            let expected_latent = expected_count * OCCUPANT_LATENT_GAIN_W;
+
+            let indoor_port = dwelling
+                .ports
+                .thermal
+                .iter()
+                .find(|t| t.zone == indoor_zone)
+                .expect("indoor zone thermal port");
+            assert_eq!(
+                indoor_port.sensible_gain_w.to_bits(),
+                expected_sensible.to_bits(),
+                "multiplier {multiplier}: convective sensible gain"
+            );
+            assert_eq!(
+                indoor_port.radiant_gain_w.to_bits(),
+                expected_radiant.to_bits(),
+                "multiplier {multiplier}: radiant gain"
+            );
+            assert_eq!(
+                indoor_port.latent_gain_w.to_bits(),
+                expected_latent.to_bits(),
+                "multiplier {multiplier}: latent gain"
+            );
+
+            // Telemetry and the OccupantsPresent observation read the same
+            // scaled count as the deposited gains.
+            assert_eq!(
+                dwelling.scheduled_occupants().to_bits(),
+                expected_count.to_bits(),
+                "multiplier {multiplier}: scheduled occupants"
+            );
+            let telemetry = dwelling.telemetry().expect("telemetry");
+            assert_eq!(
+                telemetry.occupants_present.to_bits(),
+                expected_count.to_bits(),
+                "multiplier {multiplier}: telemetry occupants"
+            );
+            // The observation plan's OccupantsPresent channel reads the same
+            // count once the dwelling has stepped past step 0.
+            dwelling.clock.current_step = 1;
+            let plan = dwelling
+                .observation_plan(&["occupants_present".to_string()])
+                .expect("occupants_present observation plan");
+            let mut observed = [f64::NAN];
+            dwelling
+                .observe_into(&plan, &mut observed)
+                .expect("observe occupants_present");
+            assert_eq!(
+                observed[0].to_bits(),
+                expected_count.to_bits(),
+                "multiplier {multiplier}: OccupantsPresent observation"
+            );
+        }
+    }
+
+    #[test]
+    fn occupancy_multiplier_rejects_invalid_values_and_canonicalizes_negative_zero() {
+        let base_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bestest/600.toml");
+        let mut dwelling = Dwelling::from_toml_config_with_reports(&base_path, Some(Vec::new()))
+            .expect("build dwelling");
+        assert_eq!(dwelling.occupancy_multiplier(), 1.0);
+        dwelling
+            .set_occupancy_multiplier(2.0)
+            .expect("valid multiplier");
+        for invalid in [-0.001, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = dwelling
+                .set_occupancy_multiplier(invalid)
+                .expect_err("an invalid multiplier must be rejected");
+            assert!(
+                err.to_string().contains("occupancy_multiplier"),
+                "the error names the control: {err}"
+            );
+            assert_eq!(
+                dwelling.occupancy_multiplier(),
+                2.0,
+                "a rejected multiplier leaves the previous value unchanged"
+            );
+        }
+        dwelling
+            .set_occupancy_multiplier(-0.0)
+            .expect("signed zero is valid");
+        assert_eq!(
+            dwelling.occupancy_multiplier().to_bits(),
+            0.0_f64.to_bits(),
+            "-0.0 canonicalizes to +0.0"
+        );
+    }
+
+    #[test]
+    fn occupancy_multiplier_latches_across_gain_applications_and_stochastic_reset() {
+        use hares_types::DomainUpdate;
+
+        let base_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bestest/600.toml");
+        let mut dwelling = Dwelling::from_toml_config_with_reports(&base_path, Some(Vec::new()))
+            .expect("build dwelling");
+        dwelling.step().expect("the run steps");
+        dwelling.occupancy_column_idx = Some(0);
+        dwelling.occupancy_scale = 4.0;
+        dwelling
+            .set_occupancy_multiplier(2.0)
+            .expect("valid multiplier");
+        dwelling
+            .latest_env
+            .domains
+            .schedule
+            .set_from(&DomainUpdate {
+                domain_id: SCHEDULE_DOMAIN_ID,
+                zone_temperatures_c: vec![],
+                custom_payload: Some(vec![0.5]),
+            });
+        for _ in 0..2 {
+            for thermal in &mut dwelling.ports.thermal {
+                thermal.zero();
+            }
+            dwelling.apply_occupancy_gains().expect("gains apply");
+        }
+        assert_eq!(dwelling.scheduled_occupants(), 4.0);
+        dwelling.reseed(11).expect("reseed");
+        assert_eq!(
+            dwelling.occupancy_multiplier(),
+            2.0,
+            "the occupancy multiplier survives a stochastic reset"
+        );
+        assert_eq!(dwelling.scheduled_occupants(), 4.0);
+        let result = dwelling.finish().expect("the run finishes");
+        assert!(
+            result
+                .provenance
+                .replay_blockers
+                .contains(&hares_types::ReplayBlocker::ExternalInput),
+            "a caller-supplied occupancy multiplier must prevent exact replay"
+        );
+    }
+
+    #[test]
+    fn occupancy_gain_overflow_fails_before_any_port_write() {
+        use hares_types::DomainUpdate;
+
+        let base_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bestest/600.toml");
+        for (fraction, scale, multiplier, label) in [
+            (1.0, 1.0, f64::MAX, "finite count with overflowing gains"),
+            (f64::MAX, 1.0, 2.0, "overflowing occupant count"),
+            (f64::NAN, 1.0, 1.0, "non-finite schedule fraction"),
+        ] {
+            let mut dwelling =
+                Dwelling::from_toml_config_with_reports(&base_path, Some(Vec::new()))
+                    .expect("build dwelling");
+            dwelling.occupancy_column_idx = Some(0);
+            dwelling.occupancy_scale = scale;
+            dwelling
+                .set_occupancy_multiplier(multiplier)
+                .expect("finite non-negative multiplier");
+            dwelling
+                .latest_env
+                .domains
+                .schedule
+                .set_from(&DomainUpdate {
+                    domain_id: SCHEDULE_DOMAIN_ID,
+                    zone_temperatures_c: vec![],
+                    custom_payload: Some(vec![fraction]),
+                });
+            let indoor_zone = dwelling.thermal_solver.config().indoor_zone_id;
+            for thermal in &mut dwelling.ports.thermal {
+                thermal.zero();
+            }
+            {
+                let indoor = dwelling
+                    .ports
+                    .thermal
+                    .iter_mut()
+                    .find(|t| t.zone == indoor_zone)
+                    .expect("indoor port");
+                indoor.sensible_gain_w = 7.0;
+                indoor.radiant_gain_w = 8.0;
+                indoor.latent_gain_w = 9.0;
+            }
+            let err = dwelling
+                .apply_occupancy_gains()
+                .expect_err("non-finite occupancy gains must fail");
+            assert!(
+                err.to_string().contains("occupancy gains"),
+                "{label}: error names the source: {err}"
+            );
+            let indoor = dwelling
+                .ports
+                .thermal
+                .iter()
+                .find(|t| t.zone == indoor_zone)
+                .expect("indoor port");
+            assert_eq!(indoor.sensible_gain_w, 7.0, "{label}: no partial write");
+            assert_eq!(indoor.radiant_gain_w, 8.0, "{label}: no partial write");
+            assert_eq!(indoor.latent_gain_w, 9.0, "{label}: no partial write");
         }
     }
 

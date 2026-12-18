@@ -4248,3 +4248,416 @@ def test_single_env_rejects_invalid_row_atomically_without_mutating_earlier_equi
         struct.pack("<d", after_rejection["net_electric_power_w"])
         == struct.pack("<d", uncontrolled["net_electric_power_w"])
     )
+
+
+_RESERVED_ACTION_CONFIG: dict[str, list[str]] = {
+    "@plug_loads": ["multiplier"],
+    "@appliances": ["multiplier"],
+    "@water_heaters": ["multiplier"],
+    "@occupancy": ["occupancy_multiplier"],
+    "@natural_ventilation": ["open_fraction"],
+}
+_RESERVED_ALIAS_ACTION_CONFIG: dict[str, list[str]] = {
+    "@plug_loads": ["usage_multiplier"],
+    "@appliances": ["usage_multiplier"],
+    "@water_heaters": ["usage_multiplier"],
+    "@occupancy": ["multiplier"],
+    "@natural_ventilation": ["natural_ventilation_open_fraction"],
+}
+
+
+def test_reserved_action_vocabulary_layout_bounds_and_signal_builder():
+    from hares._hares import ActionPlan
+    from hares.rl.gym_env import (
+        _infer_signal_type,
+        action_bounds,
+        build_control_signal,
+    )
+
+    assert _infer_signal_type(["multiplier"]) == "UsageMultiplier"
+    assert _infer_signal_type(["usage_multiplier"]) == "UsageMultiplier"
+    assert _infer_signal_type(["occupancy_multiplier"]) == "OccupancyMultiplier"
+    assert _infer_signal_type(["open_fraction"]) == "NaturalVentilationOpenFraction"
+    assert (
+        _infer_signal_type(["natural_ventilation_open_fraction"])
+        == "NaturalVentilationOpenFraction"
+    )
+
+    layout, type_by_equipment = sorted_action_layout(_RESERVED_ACTION_CONFIG)
+    assert [equipment for equipment, _ in layout] == [
+        "@appliances",
+        "@natural_ventilation",
+        "@occupancy",
+        "@plug_loads",
+        "@water_heaters",
+    ]
+    assert type_by_equipment == {
+        "@appliances": "UsageMultiplier",
+        "@natural_ventilation": "NaturalVentilationOpenFraction",
+        "@occupancy": "OccupancyMultiplier",
+        "@plug_loads": "UsageMultiplier",
+        "@water_heaters": "UsageMultiplier",
+    }
+    with pytest.raises(ValueError, match="unknown reserved action target"):
+        sorted_action_layout({"@bogus": ["multiplier"]})
+    with pytest.raises(ValueError, match="unsupported UsageMultiplier field"):
+        sorted_action_layout({"@plug_loads": ["not_a_field"]})
+    with pytest.raises(ValueError, match="unsupported UsageMultiplier field"):
+        sorted_action_layout({"MELs": ["multiplier", "not_a_field"]})
+    with pytest.raises(ValueError, match="duplicate action field"):
+        sorted_action_layout({"@occupancy": ["multiplier", "Multiplier"]})
+    with pytest.raises(ValueError, match="applies only to its reserved @-target"):
+        sorted_action_layout({"Gas Furnace": ["occupancy_multiplier"]})
+    with pytest.raises(ValueError, match="applies only to its reserved @-target"):
+        sorted_action_layout({"Gas Furnace": ["open_fraction"]})
+
+    signal = build_control_signal("UsageMultiplier", {"multiplier": 2.0})
+    assert signal.to_dict() == {"type": "UsageMultiplier", "multiplier": 2.0}
+    alias_signal = build_control_signal("UsageMultiplier", {"usage_multiplier": 0.5})
+    assert alias_signal.to_dict() == {"type": "UsageMultiplier", "multiplier": 0.5}
+    with pytest.raises(ValueError, match='requires a "multiplier" field'):
+        build_control_signal("UsageMultiplier", {})
+
+    dwelling = _make_dwelling()
+    release_bounds = (float(ActionPlan.NAT_VENT_RELEASE), 1.0)
+    assert release_bounds == (-1.0, 1.0)
+    assert action_bounds(dwelling, "@natural_ventilation", "open_fraction") == release_bounds
+    assert (
+        action_bounds(dwelling, "@natural_ventilation", "natural_ventilation_open_fraction")
+        == release_bounds
+    )
+    assert action_bounds(dwelling, "@occupancy", "occupancy_multiplier") == field_bounds(
+        "occupancy_multiplier"
+    )
+    assert action_bounds(dwelling, "@plug_loads", "multiplier") == field_bounds("multiplier")
+
+
+def test_gym_reserved_target_vocabulary_matches_engine_action_plan_bidirectionally():
+    from hares._hares import ActionPlan, field_bounds_table
+    from hares.rl.gym_env import DwellingGymEnv, action_bounds
+    from hares.rl.vec_env import VecDwellingGymEnv
+
+    dwelling = _make_dwelling()
+    candidate_targets = [
+        "@plug_loads",
+        "@appliances",
+        "@water_heaters",
+        "@occupancy",
+        "@natural_ventilation",
+        "@unknown",
+        "@hvac",
+        "@lighting",
+        "@water_heater",
+        "@PLUG_LOADS",
+        "@",
+    ]
+    candidate_fields = sorted(
+        {
+            *field_bounds_table().keys(),
+            "not_a_field",
+            "MULTIPLIER",
+            "USAGE_MULTIPLIER",
+            "Occupancy_Multiplier",
+            "Open_Fraction",
+            "Natural_Ventilation_Open_Fraction",
+        }
+    )
+    all_signal_types = [
+        "UsageMultiplier",
+        "OccupancyMultiplier",
+        "NaturalVentilationOpenFraction",
+        "ThermalSetpoint",
+        "PowerSetpoint",
+        "PowerLimit",
+        "SOCTarget",
+        "LoadFraction",
+        "DutyCycle",
+        "HumiditySetpoint",
+        "GridConnect",
+        "SelfConsumption",
+        "ReactiveSetpoint",
+        "ModeOverride",
+        "DemandResponse",
+    ]
+
+    engine_accepted: dict[tuple[str, str], set[str]] = {}
+    gym_accepted: dict[tuple[str, str], str] = {}
+
+    for target in candidate_targets:
+        for field in candidate_fields:
+            compiled_types: set[str] = set()
+            for signal_type in all_signal_types:
+                try:
+                    ActionPlan([(target, field)], {target: signal_type}, [(0.0, 1.0)])
+                except ValueError:
+                    continue
+                compiled_types.add(signal_type)
+            if compiled_types:
+                engine_accepted[(target, field)] = compiled_types
+
+            try:
+                layout, type_by_equipment = sorted_action_layout({target: [field]})
+            except ValueError:
+                assert (target, field) not in engine_accepted, (
+                    f"Gym rejected ({target!r}, {field!r}) that ActionPlan accepted "
+                    f"with {engine_accepted[(target, field)]}"
+                )
+                continue
+
+            gym_signal_type = type_by_equipment[target]
+            gym_accepted[(target, field)] = gym_signal_type
+            bounds = action_bounds(dwelling, target, field)
+            # Every (target, field) Gym accepts must compile cleanly in ActionPlan
+            # with the Gym-resolved signal type and action_bounds.
+            plan = ActionPlan(layout, type_by_equipment, [bounds])
+            assert plan.n_actions == 1
+            assert (target, field) in engine_accepted, (
+                f"Gym accepted ({target!r}, {field!r}) as {gym_signal_type!r} "
+                "but ActionPlan rejected it for every signal type"
+            )
+            assert engine_accepted[(target, field)] == {gym_signal_type}, (
+                f"signal-type mismatch for ({target!r}, {field!r}): "
+                f"Gym={gym_signal_type!r}, ActionPlan={engine_accepted[(target, field)]!r}"
+            )
+
+    # Reverse direction: every (target, field) accepted by ActionPlan must be
+    # accepted by Gym with the identical signal type.
+    assert set(gym_accepted.keys()) == set(engine_accepted.keys())
+    assert len(gym_accepted) > 0
+
+    # Verify both Gym environments construct cleanly for every canonical and
+    # alias lowercase (target, field) pair accepted by ActionPlan.
+    from datetime import timedelta as _timedelta
+
+    for (target, field), signal_type in sorted(gym_accepted.items()):
+        if field != field.lower():
+            continue
+        expected_bounds = action_bounds(dwelling, target, field)
+        env = DwellingGymEnv(
+            config=_DWELLING_CONFIG,
+            observation_fields=["total_power_w"],
+            action_space_config={target: [field]},
+            reward_fn=None,
+            episode_length=_timedelta(minutes=5),
+        )
+        action_space = env.action_space
+        assert isinstance(action_space, spaces.Box)
+        assert action_space.shape == (1,)
+        assert float(action_space.low[0]) == expected_bounds[0]
+        assert float(action_space.high[0]) == expected_bounds[1]
+        assert env._signal_type_by_equipment == {target: signal_type}
+
+        vec = VecDwellingGymEnv(
+            dwellings=[dwelling],
+            observation_fields=["total_power_w"],
+            action_space_config={target: [field]},
+            reward_fn=None,
+            episode_length=_timedelta(minutes=5),
+        )
+        single_action_space = vec.single_action_space
+        assert isinstance(single_action_space, spaces.Box)
+        assert single_action_space.shape == (1,)
+        assert float(single_action_space.low[0]) == expected_bounds[0]
+        assert float(single_action_space.high[0]) == expected_bounds[1]
+
+    # Verify both Gym environments fail closed on unknown reserved targets and
+    # invalid fields symmetrically with ActionPlan.
+    for bad_config in ({"@unknown": ["multiplier"]}, {"@plug_loads": ["open_fraction"]}):
+        with pytest.raises(ValueError):
+            DwellingGymEnv(
+                config=_DWELLING_CONFIG,
+                observation_fields=["total_power_w"],
+                action_space_config=bad_config,
+                reward_fn=None,
+                episode_length=_timedelta(minutes=5),
+            )
+        with pytest.raises(ValueError):
+            VecDwellingGymEnv(
+                dwellings=[dwelling],
+                observation_fields=["total_power_w"],
+                action_space_config=bad_config,
+                reward_fn=None,
+                episode_length=_timedelta(minutes=5),
+            )
+
+    # Concrete-equipment rejection symmetry for reserved-only dwelling signals.
+    for field, signal_type in [
+        ("occupancy_multiplier", "OccupancyMultiplier"),
+        ("open_fraction", "NaturalVentilationOpenFraction"),
+        ("natural_ventilation_open_fraction", "NaturalVentilationOpenFraction"),
+    ]:
+        with pytest.raises(ValueError):
+            sorted_action_layout({"Gas Furnace": [field]})
+        with pytest.raises(ValueError):
+            ActionPlan([("Gas Furnace", field)], {"Gas Furnace": signal_type}, [(0.0, 1.0)])
+
+
+@pytest.mark.parametrize(
+    "action_config",
+    [_RESERVED_ACTION_CONFIG, _RESERVED_ALIAS_ACTION_CONFIG],
+    ids=["canonical_fields", "alias_fields"],
+)
+def test_reserved_actions_match_across_gym_envs_fleet_and_batch_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    action_config: dict[str, list[str]],
+):
+    from datetime import timedelta as _timedelta
+
+    import hares.rl.vec_env as vec_module
+    from hares import Dwelling, DwellingConfig, SteppableFleet
+    from hares._hares import ActionPlan
+    from hares.rl.gym_env import action_bounds
+
+    config = SimulationConfig(
+        start_time="2019-01-01T00:00:00",
+        duration=600,
+        time_res=60,
+        master_seed=0,
+    )
+
+    def fresh_dwelling() -> PyDwelling:
+        dwelling = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=config,
+        )
+        dwelling.initialize()
+        return dwelling
+
+    layout, signal_types = sorted_action_layout(action_config)
+    bounds = [action_bounds(fresh_dwelling(), equipment, field) for equipment, field in layout]
+    plan = ActionPlan(layout, signal_types, bounds)
+    # Sorted layout order: appliances, natural_ventilation, occupancy,
+    # plug_loads, water_heaters. Natural ventilation 1.5 clamps to 1.0.
+    action = np.array([[0.6, 1.5, 1.5, 1.25, 1.1]], dtype=np.float64)
+    fields = ["total_power_w", "occupants_present", "gas_power_w"]
+
+    single = DwellingGymEnv(
+        config=GymDwellingConfig(
+            hpxml=HPXML,
+            schedule=SCHEDULE,
+            weather=WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            sim_config=config,
+        ),
+        observation_fields=fields,
+        action_space_config=action_config,
+        reward_fn=None,
+        episode_length=_timedelta(minutes=5),
+    )
+    single_obs, _, _, _, single_info = single.step(action[0])
+    assert single.dwelling.occupancy_multiplier == 1.5
+    assert single.dwelling.natural_ventilation_open_fraction_override == 1.0
+    assert single.dwelling.health().clamped_actions == 1
+
+    def vec_step(path: str) -> tuple[np.ndarray, dict[str, Any], PyDwelling]:
+        env = VecDwellingGymEnv(
+            dwellings=[fresh_dwelling()],
+            observation_fields=fields,
+            action_space_config=action_config,
+            reward_fn=None,
+            episode_length=_timedelta(minutes=5),
+        )
+        if path == "legacy":
+            _watch_legacy_batch_step(monkeypatch)
+        elif path == "pure":
+            monkeypatch.setattr(vec_module, "rust_batch_step", None)
+        obs, _rewards, _dones, _truncs, infos = env.step(action)
+        return obs[0], infos[0]["step"], env.envs[0]
+
+    for path in ("fast", "legacy", "pure"):
+        vec_obs, vec_step_dict, vec_dwelling = vec_step(path)
+        assert vec_obs.tobytes() == single_obs.tobytes(), path
+        assert vec_step_dict == single_info["step"], path
+        assert vec_dwelling.occupancy_multiplier == 1.5, path
+        assert vec_dwelling.natural_ventilation_open_fraction_override == 1.0, path
+        assert vec_dwelling.health().clamped_actions == 1, path
+        monkeypatch.setattr(vec_module, "rust_batch_step", extension_batch_step)
+
+    fleet = SteppableFleet.from_configs(
+        [
+            DwellingConfig(
+                hpxml=HPXML,
+                schedule=SCHEDULE,
+                weather=WEATHER,
+                config=config,
+                defaults=str(HARES_DEFAULTS),
+                bldg_id=0,
+            )
+        ],
+        n_threads=0,
+    )
+    fleet_plan = fleet.observation_plan(fields)
+    fleet_out = np.zeros((1, len(fields)), dtype=np.float64)
+    failures = fleet.step_into_buffers(
+        [(fleet_plan, fleet_out)],
+        actions=action,
+        action_plan=plan,
+    )
+    assert failures == []
+    assert fleet_out[0].tobytes() == single_obs.tobytes()
+
+
+@pytest.mark.parametrize("path", ["single", "vec_fast", "vec_legacy", "vec_pure"])
+def test_reserved_natural_ventilation_invalid_negative_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, path: str
+):
+    action_config = {"@natural_ventilation": ["open_fraction"]}
+    action = np.array([[-0.5]], dtype=np.float64)
+    env: Any
+    if path == "single":
+        env = DwellingGymEnv(
+            config=_DWELLING_CONFIG,
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+        dwelling = env.dwelling
+    else:
+        import hares.rl.vec_env as vec_module
+
+        env = VecDwellingGymEnv(
+            dwellings=[_make_dwelling(seed=0)],
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+        dwelling = env.envs[0]
+        if path == "vec_legacy":
+            _watch_legacy_batch_step(monkeypatch)
+        elif path == "vec_pure":
+            monkeypatch.setattr(vec_module, "rust_batch_step", None)
+
+    def step_call() -> Any:
+        row: np.ndarray = action[0] if path == "single" else action
+        return env.step(row)
+
+    dwelling.set_natural_ventilation_open_fraction_override(0.4)
+    with pytest.raises(ValueError, match="only accepted negative value is -1"):
+        step_call()
+    assert dwelling.natural_ventilation_open_fraction_override == 0.4
+    assert dwelling.telemetry().timestep_index == 0
+    assert dwelling.health().clamped_actions == 0
+
+
+def test_single_env_natural_ventilation_release_and_clamp_count():
+    env = DwellingGymEnv(
+        config=_DWELLING_CONFIG,
+        observation_fields=_OBS_FIELDS,
+        action_space_config={"@natural_ventilation": ["open_fraction"]},
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    assert isinstance(env.action_space, spaces.Box)
+    env.dwelling.set_natural_ventilation_open_fraction_override(0.4)
+    env.step(np.array([float(env.action_space.low[0])], dtype=np.float64))
+    assert env.dwelling.natural_ventilation_open_fraction_override is None
+    assert env.dwelling.health().clamped_actions == 0
+
+    env.step(np.array([float(env.action_space.high[0]) + 0.5], dtype=np.float64))
+    assert env.dwelling.natural_ventilation_open_fraction_override == 1.0
+    assert env.dwelling.health().clamped_actions == 1

@@ -287,6 +287,11 @@ pub struct ThermalSolver {
     /// infiltration solve so the hot loop performs no `pow`, `sin` or `cos` and
     /// no heap allocation.
     natural_ventilation_model: Option<NaturalVentilationModel>,
+    /// Runtime operable-window opening-fraction override applied in place of
+    /// the policy's configured fraction while `Some`, or `None` when the
+    /// policy's configured arithmetic governs. Latched solver state persisted
+    /// in [`ThermalSnapshot`].
+    natural_ventilation_open_fraction_override: Option<f64>,
     /// Pre-allocated scratch buffer for per-zone infiltration gains; swapped into component_gains.
     infiltration_by_zone_buf: Vec<(ZoneId, f64)>,
     /// Pre-allocated buffer for solar distribution absorbed values.
@@ -1053,6 +1058,37 @@ impl ThermalSolver {
             return Err(ThermalSolverError::InvalidVentilationFlow { value: flow_m3_s });
         }
         self.config.ventilation_flow_m3_s = flow_m3_s;
+        Ok(())
+    }
+
+    /// The runtime operable-window opening-fraction override, or `None` when
+    /// the configured policy governs.
+    #[must_use]
+    pub fn natural_ventilation_open_fraction_override(&self) -> Option<f64> {
+        self.natural_ventilation_open_fraction_override
+    }
+
+    /// Sets (or clears, with `None`) the runtime operable-window
+    /// opening-fraction override. A value must be finite and in `[0, 1]`;
+    /// `-0.0` canonicalizes to `+0.0`.
+    ///
+    /// While set, the override replaces the policy's configured opening
+    /// fraction and skips the stateless schedule read; `NoVent`, an
+    /// always-unavailable period, the outdoor cutoffs, the `AutomaticComfort`
+    /// gate and adjustment, the HVAC interlock, and `max_ach` remain
+    /// authoritative. It is latched persistent state, part of
+    /// [`ThermalSnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// [`ThermalSolverError::InvalidOpenFractionOverride`] when `Some(f)` is
+    /// not finite or lies outside `[0, 1]`.
+    pub fn set_natural_ventilation_open_fraction_override(
+        &mut self,
+        override_fraction: Option<f64>,
+    ) -> Result<()> {
+        self.natural_ventilation_open_fraction_override =
+            snapshot::validate_open_fraction_override(override_fraction)?;
         Ok(())
     }
 
@@ -2111,6 +2147,7 @@ impl ThermalSolver {
             infiltration_buf: Vec::with_capacity(env.zones.len()),
             airflow_cache: AirflowCache::default(),
             natural_ventilation_model,
+            natural_ventilation_open_fraction_override: None,
             infiltration_by_zone_buf: Vec::with_capacity(env.zones.len()),
             solar_absorbed_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_by_zone_buf: Vec::with_capacity(n_lwr_zones),
@@ -2915,10 +2952,10 @@ impl ThermalSolver {
     ///
     /// A schedule read error is a miss, not an early return: the solve below
     /// re-reads the column and returns the error only after its air-density
-    /// screen, preserving the original error order. The recovery/flow setters
-    /// deliberately do not invalidate the cache; the identity catches a real
-    /// value change, so a per-step HRV/ERV write of an unchanged value still
-    /// hits.
+    /// screen, preserving the original error order. The recovery/flow and
+    /// open-fraction-override setters deliberately do not invalidate the cache;
+    /// the identity catches a real value change, so a per-step write of an
+    /// unchanged value still hits.
     fn apply_airflow(
         &mut self,
         env: &EnvironmentState,
@@ -2927,8 +2964,12 @@ impl ThermalSolver {
         latent_by_zone: &mut HashMap<ZoneId, f64>,
     ) -> std::result::Result<f64, HaresError> {
         let scheduled_flow = selected_scheduled_flow_m3_s(&self.config, env);
-        let nv_schedule_fraction =
-            natural_ventilation_control::selected_nv_schedule_fraction(&self.config, env);
+        let nv_override = self.natural_ventilation_open_fraction_override;
+        let nv_schedule_fraction = natural_ventilation_control::selected_nv_schedule_fraction(
+            &self.config,
+            env,
+            nv_override,
+        );
         if let (Ok(flow), Ok(nv_fraction)) = (&scheduled_flow, &nv_schedule_fraction)
             && self.airflow_cache.matches(
                 &self.config,
@@ -2937,6 +2978,7 @@ impl ThermalSolver {
                 *flow,
                 close_windows,
                 *nv_fraction,
+                nv_override,
             )
         {
             self.infiltration_buf.clear();
@@ -2952,6 +2994,7 @@ impl ThermalSolver {
             self.natural_ventilation_model.as_ref(),
             hvac_active,
             close_windows,
+            nv_override,
             latent_by_zone,
             &mut self.infiltration_buf,
         )?;
@@ -2967,6 +3010,7 @@ impl ThermalSolver {
                 flow,
                 close_windows,
                 nv_fraction,
+                nv_override,
                 rho,
                 &self.infiltration_buf,
                 latent_by_zone,
@@ -10300,6 +10344,99 @@ mod tests {
         );
     }
 
+    /// The natural-ventilation open-fraction override validates its domain,
+    /// canonicalizes signed zero, and leaves the previous value unchanged on
+    /// rejection.
+    #[test]
+    fn set_natural_ventilation_open_fraction_override_validates_and_canonicalizes() {
+        let env = env_for_temp(20.0, 5.0);
+        let mut solver = one_zone_solver(&env);
+        assert_eq!(
+            solver.natural_ventilation_open_fraction_override(),
+            None,
+            "a fresh solver has no override"
+        );
+        for accepted in [0.0, 0.25, 1.0] {
+            solver
+                .set_natural_ventilation_open_fraction_override(Some(accepted))
+                .unwrap();
+            assert_eq!(
+                solver
+                    .natural_ventilation_open_fraction_override()
+                    .expect("the override is set"),
+                accepted
+            );
+        }
+        solver
+            .set_natural_ventilation_open_fraction_override(Some(-0.0))
+            .unwrap();
+        assert_eq!(
+            solver
+                .natural_ventilation_open_fraction_override()
+                .expect("the override is set")
+                .to_bits(),
+            0.0_f64.to_bits(),
+            "-0.0 canonicalizes to +0.0"
+        );
+        solver
+            .set_natural_ventilation_open_fraction_override(Some(0.5))
+            .unwrap();
+        for bad in [-0.001, 1.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = solver
+                .set_natural_ventilation_open_fraction_override(Some(bad))
+                .expect_err("an out-of-domain override must be rejected");
+            assert!(
+                err.to_string().contains("open-fraction override"),
+                "the error names the control: {err}"
+            );
+            assert_eq!(
+                solver.natural_ventilation_open_fraction_override(),
+                Some(0.5),
+                "a rejected override leaves the previous value unchanged"
+            );
+        }
+        solver
+            .set_natural_ventilation_open_fraction_override(None)
+            .unwrap();
+        assert_eq!(solver.natural_ventilation_open_fraction_override(), None);
+    }
+
+    /// The override rides the thermal snapshot across restore_state, and an
+    /// invalid snapshot override rejects the restore atomically.
+    #[test]
+    fn restore_state_restores_natural_ventilation_open_fraction_override() {
+        let env = env_for_temp(20.0, 5.0);
+        let mut original = one_zone_solver(&env);
+        original
+            .set_natural_ventilation_open_fraction_override(Some(0.42))
+            .unwrap();
+        let snap = original.snapshot_state();
+        assert_eq!(snap.natural_ventilation_open_fraction_override, Some(0.42));
+
+        let mut restored = one_zone_solver(&env);
+        restored
+            .set_natural_ventilation_open_fraction_override(Some(0.9))
+            .unwrap();
+        restored.restore_state(&snap).unwrap();
+        assert_eq!(
+            restored.natural_ventilation_open_fraction_override(),
+            Some(0.42)
+        );
+        assert_eq!(
+            restored.snapshot_state(),
+            snap,
+            "the restored override round-trips through the snapshot"
+        );
+
+        let mut bad_snap = snap.clone();
+        bad_snap.natural_ventilation_open_fraction_override = Some(1.5);
+        assert_restore_rejected_atomically(
+            &mut restored,
+            &bad_snap,
+            "natural-ventilation open-fraction override",
+        );
+    }
+
     /// A flow that is not finite and non-negative is the typed error.
     #[test]
     fn set_ventilation_flow_rejects_values_outside_the_domain() {
@@ -11813,6 +11950,159 @@ mod tests {
             solver.airflow_computations,
             computations + 1,
             "integrate reuses the changed schedule's prepare airflow"
+        );
+    }
+
+    /// With an override active the schedule fraction is keyed as `None`, so a
+    /// schedule transition hits the airflow cache while any override change
+    /// misses and re-solves the AFN.
+    #[test]
+    fn natural_ventilation_override_schedule_transitions_hit_and_override_changes_miss() {
+        let mut env = env_cache_env();
+        env.domains.schedule.set_from(&DomainUpdate {
+            domain_id: hares_types::SCHEDULE_DOMAIN_ID,
+            zone_temperatures_c: vec![(ZoneId(1), 24.0)],
+            custom_payload: Some(vec![1.0]),
+        });
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut natural_ventilation = NaturalVentilationConfig::from_window_area(12.0);
+        natural_ventilation.policy = NaturalVentilationPolicy::Scheduled {
+            schedule: hares_types::ScheduleSource::ColumnRef {
+                col_idx: 0,
+                boundary: hares_types::BoundaryPolicy::Wrap,
+            },
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        };
+        let mut solver =
+            env_cache_solver_with_boundary_diagnostics(&env, Vec::new(), Some(natural_ventilation));
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver
+            .set_natural_ventilation_open_fraction_override(Some(0.8))
+            .unwrap();
+
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let override_flow = solver.last_prepared_natural_vent_flow_m3_s();
+        solver.integrate(&ports, &env, &mut out).unwrap();
+        let computations = solver.airflow_computations;
+        assert_eq!(computations, 1, "the first build solves the airflow");
+        assert!(override_flow > 0.0, "the override opens the windows");
+
+        // A schedule transition under the override is not part of the key:
+        // the cached airflow still holds.
+        env.domains.schedule.set_from(&DomainUpdate {
+            domain_id: hares_types::SCHEDULE_DOMAIN_ID,
+            zone_temperatures_c: vec![(ZoneId(1), 24.0)],
+            custom_payload: Some(vec![0.2]),
+        });
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.airflow_computations, computations,
+            "schedule transitions must hit the cache while an override is active"
+        );
+        assert_eq!(
+            solver.last_prepared_natural_vent_flow_m3_s().to_bits(),
+            override_flow.to_bits(),
+            "the cached airflow is the override's"
+        );
+
+        // Rewriting the same override hits; changing it misses and re-solves.
+        solver
+            .set_natural_ventilation_open_fraction_override(Some(0.8))
+            .unwrap();
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.airflow_computations, computations,
+            "rewriting the same override must hit"
+        );
+        solver
+            .set_natural_ventilation_open_fraction_override(Some(0.4))
+            .unwrap();
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let changed_flow = solver.last_prepared_natural_vent_flow_m3_s();
+        assert_eq!(
+            solver.airflow_computations,
+            computations + 1,
+            "a changed override must miss the airflow cache"
+        );
+        assert!(
+            changed_flow > 0.0 && changed_flow < override_flow,
+            "the fresh solve uses the new override: changed {changed_flow}, original {override_flow}"
+        );
+
+        // Clearing the override restores the schedule-driven fraction and
+        // misses again.
+        solver
+            .set_natural_ventilation_open_fraction_override(None)
+            .unwrap();
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.airflow_computations,
+            computations + 2,
+            "clearing the override must miss"
+        );
+    }
+
+    /// An override remains closed by both the pipeline's predictive bit and
+    /// the solver's actual-port HVAC fail-safe.
+    #[test]
+    fn natural_ventilation_override_keeps_predictive_and_actual_port_hvac_interlock() {
+        let env = env_cache_env();
+        let mut natural_ventilation = NaturalVentilationConfig::from_window_area(12.0);
+        natural_ventilation.policy = NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        };
+        let mut solver =
+            env_cache_solver_with_boundary_diagnostics(&env, Vec::new(), Some(natural_ventilation));
+        solver
+            .set_natural_ventilation_open_fraction_override(Some(1.0))
+            .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+
+        // Predictive closure from the pipeline control bit.
+        solver
+            .prepare_inputs_with_control(
+                &ports,
+                &env,
+                AirflowControl {
+                    close_windows_for_hvac: true,
+                    hvac_delivery_call: true,
+                    actual_dehumidifier_active: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            solver.last_prepared_natural_vent_flow_m3_s(),
+            0.0,
+            "the predictive HVAC interlock closes overridden windows"
+        );
+
+        // Actual space-conditioning port delivery closes windows on the
+        // legacy default-control path too.
+        ports.thermal[0].add(2000.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.last_prepared_natural_vent_flow_m3_s(),
+            0.0,
+            "an actual HVAC port delivery closes overridden windows"
+        );
+
+        // With no predictive closure and no actual port delivery the
+        // override opens the windows.
+        ports.thermal[0].zero();
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert!(
+            solver.last_prepared_natural_vent_flow_m3_s() > 0.0,
+            "an idle unit leaves overridden windows open"
         );
     }
 

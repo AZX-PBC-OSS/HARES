@@ -724,3 +724,128 @@ class TestPanelUpgrades:
         }
         assert math.isnan(dw.telemetry().panel_headroom_w)
         assert math.isnan(dw.telemetry().panel_headroom_va)
+
+
+class TestRuntimeMultipliers:
+    """The runtime occupancy multiplier and operable-window override setters
+    validate at the Python boundary, canonicalize signed zero, and leave the
+    previous state untouched on a refusal."""
+
+    def _dwelling(self):
+        from hares import Dwelling
+
+        return Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
+
+    def test_occupancy_multiplier_getter_setter_and_boundaries(self):
+        import struct
+
+        dw = self._dwelling()
+        assert dw.occupancy_multiplier == 1.0
+
+        dw.set_occupancy_multiplier(2.5)
+        assert dw.occupancy_multiplier == 2.5
+
+        for bad in (-0.001, -1.0, float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="occupancy_multiplier"):
+                dw.set_occupancy_multiplier(bad)
+            assert dw.occupancy_multiplier == 2.5
+
+        dw.set_occupancy_multiplier(-0.0)
+        assert struct.pack("<d", dw.occupancy_multiplier) == struct.pack("<d", 0.0)
+
+    def test_natural_ventilation_override_getter_setter_and_boundaries(self):
+        import struct
+
+        dw = self._dwelling()
+        assert dw.natural_ventilation_open_fraction_override is None
+
+        for accepted in (0.0, 0.25, 1.0):
+            dw.set_natural_ventilation_open_fraction_override(accepted)
+            assert dw.natural_ventilation_open_fraction_override == accepted
+
+        for bad in (-0.001, -1.0, 1.001, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="natural.ventilation open.fraction override"):
+                dw.set_natural_ventilation_open_fraction_override(bad)
+            assert dw.natural_ventilation_open_fraction_override == 1.0
+
+        dw.set_natural_ventilation_open_fraction_override(-0.0)
+        zero_override = dw.natural_ventilation_open_fraction_override
+        assert zero_override is not None
+        assert struct.pack("<d", zero_override) == struct.pack("<d", 0.0)
+
+        dw.set_natural_ventilation_open_fraction_override(None)
+        assert dw.natural_ventilation_open_fraction_override is None
+
+    def test_usage_group_targets_cover_indirect_tank_and_exclude_protocol_bridge(self):
+        from hares import (
+            DwellingBlueprint,
+            EndUse,
+            IndirectTank,
+            ProtocolBridge,
+        )
+
+        bp = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=60,
+            ),
+        )
+        bp.remove_equipment_by_end_use([EndUse.WATER_HEATING])
+        bp.add_equipment(
+            IndirectTank(
+                "AutoIndirect",
+                autosize=True,
+                zone_id=1,
+                hx_ua_w_per_k=150.0,
+                avg_water_draw_l_per_day=200.0,
+            )
+        )
+        dw = bp.build()
+        dw.initialize()
+        dw.add_protocol_bridge(ProtocolBridge("Bridge"))
+
+        assert dw.usage_group_targets("@water_heaters") == ["AutoIndirect"]
+        assert dw.usage_group_targets("@plug_loads") == ["MELs", "TV"]
+        assert "Bridge" not in dw.usage_group_targets("@appliances")
+        for group in ("@plug_loads", "@appliances", "@water_heaters"):
+            assert "Bridge" not in dw.usage_group_targets(group)
+        with pytest.raises(ValueError, match="not a reserved equipment-group"):
+            dw.usage_group_targets("@occupancy")
+
+    def test_usage_group_targets_returns_empty_for_an_absent_group(self):
+        from hares import DwellingBlueprint, EndUse, SimulationConfig
+
+        bp = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=60,
+            ),
+        )
+        bp.remove_equipment_by_end_use([EndUse.PLUG_LOADS])
+        dw = bp.build()
+        dw.initialize()
+        assert dw.usage_group_targets("@plug_loads") == []

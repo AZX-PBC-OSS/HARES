@@ -120,8 +120,10 @@ impl PyTelemetry {
     }
 
     /// The occupant count the occupancy gains read this step: the
-    /// schedule's occupancy column value times the resident count. 0.0
-    /// when the dwelling carries no occupancy column.
+    /// schedule's occupancy column value times the resident count times the
+    /// dwelling's runtime `occupancy_multiplier` (`fraction * occupancy_scale *
+    /// occupancy_multiplier`). 0.0 when the dwelling carries no occupancy
+    /// column.
     #[getter]
     pub fn occupants_present(&self) -> f64 {
         self.inner.occupants_present

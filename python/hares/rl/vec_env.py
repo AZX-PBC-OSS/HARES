@@ -20,19 +20,20 @@ import numpy as np
 from hares._hares import batch_step as _extension_batch_step
 
 # isort: split
-from hares._hares import ActionPlan, clip_action
+from hares._hares import ActionPlan
 from hares._hares import Dwelling as PyDwelling
 from hares._hares import batch_step_with_plan as _extension_batch_step_with_plan
 
 from .gym_env import (
     RewardContext,
     action_bounds,
+    apply_action_dispatch,
     build_control_signal,
     drain_step_warnings,
     field_bounds,
     observation_field_bounds,
+    prepare_action_dispatch,
     sorted_action_layout,
-    validate_discrete_action,
     validate_episode_length,
     validate_reward_fn,
     validated_auto_reset,
@@ -590,41 +591,19 @@ class VecDwellingGymEnv(_VectorEnvBase):
         self, dwelling: PyDwelling, action: np.ndarray
     ) -> list[tuple[str, Any]]:
         """Validate one dwelling's action row without changing the
-        dwelling: the same finite screen and per-column clip the extension
-        applies, and the same queue-time acceptance check each signal must
-        pass. Returns the signals to dispatch once every environment's row
-        is accepted, so a refused row in one environment leaves every
-        dwelling untouched, the ``batch_step`` contract."""
-        raw = [float(value) for value in action]
-        for index, (equipment, field) in enumerate(self._action_layout):
-            if not math.isfinite(raw[index]):
-                raise ValueError(
-                    f"action value at index {index} for {equipment}.{field} "
-                    f"is not finite: {raw[index]}"
-                )
-            validate_discrete_action(
-                self._signal_type_by_equipment[equipment], field, raw[index]
-            )
-        clipped = np.clip(action, self._action_low, self._action_high)
-        action_values: dict[str, dict[str, float]] = {}
-        for (equipment, field), value in zip(self._action_layout, clipped, strict=True):
-            action_values.setdefault(equipment, {})[field] = float(value)
-        signals: list[tuple[str, Any]] = []
-        for equipment in sorted(action_values):
-            signal = build_control_signal(
-                self._signal_type_by_equipment[equipment],
-                action_values[equipment],
-            )
-            # Queue-time acceptance: the same ValueError refusal the native
-            # batch paths raise, before any signal reaches any equipment.
-            try:
-                dwelling.check_control(equipment, signal)
-            except ValueError:
-                raise
-            except Exception as exc:
-                raise ValueError(str(exc)) from exc
-            signals.append((equipment, signal))
-        return signals
+        dwelling: the same finite screen, per-column clip, reserved-group
+        expansion and queue-time acceptance check the extension applies.
+        Returns the dispatch list applied once every environment's row is
+        accepted, so a refused row in one environment leaves every dwelling
+        untouched, the ``batch_step`` contract."""
+        return prepare_action_dispatch(
+            dwelling,
+            self._action_layout,
+            self._signal_type_by_equipment,
+            self._action_low,
+            self._action_high,
+            [float(value) for value in action],
+        )
 
     def _apply_actions(
         self, dwelling: PyDwelling, action: np.ndarray, signals: list[tuple[str, Any]]
@@ -632,10 +611,14 @@ class VecDwellingGymEnv(_VectorEnvBase):
         """One dwelling's prepared action row through the batch path's own
         counted clip: the extension's ``clip_action`` records the clamp
         count on the acting dwelling's run health in every build, then the
-        signals the pre-pass already accepted dispatch by sorted name."""
-        clip_action(dwelling, [float(value) for value in action], self._action_layout)
-        for equipment, signal in signals:
-            dwelling.apply_control(equipment, signal)
+        equipment signals, expanded group members and dwelling setters the
+        pre-pass already accepted dispatch in sorted target order."""
+        apply_action_dispatch(
+            dwelling,
+            self._action_layout,
+            [float(value) for value in action],
+            signals,
+        )
 
     def _fast_path_ready(self) -> bool:
         """Whether this step may run the extension's precompiled plan: the

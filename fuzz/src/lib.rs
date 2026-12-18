@@ -259,7 +259,7 @@ pub mod checkpoint {
     /// The frame layout this builder writes is the wire contract the decoder
     /// validates; a layout change updates both together.
     const FLEET_MAGIC: [u8; 8] = *b"HARESFS\0";
-    const FLEET_ENVELOPE_VERSION: u16 = 2;
+    const FLEET_ENVELOPE_VERSION: u16 = 3;
     /// The most directory entries a framed fleet input carries: enough for
     /// the walk to see a multi-entry directory while keeping each framed
     /// input small.

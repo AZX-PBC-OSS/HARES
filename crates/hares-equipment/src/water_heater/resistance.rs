@@ -11,8 +11,8 @@ use hares_types::{
     EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId,
     FluidType, FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode,
     PortContribution, PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState,
-    ServicePhase, Telemetry, TelemetryField, TelemetrySlotCache, ThermalCategory, Warning,
-    demand_response_command, telemetry_keys as tk,
+    ServicePhase, Telemetry, TelemetryField, TelemetrySlotCache, ThermalCategory, UsageGroup,
+    Warning, demand_response_command, telemetry_keys as tk, validate_usage_multiplier,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -60,7 +60,7 @@ use super::{
 
 const DEFAULT_DEADBAND_C: f64 = 5.555_555_556; // 10°F (OCHRE default)
 const DEFAULT_ELEMENT_POWER_W: f64 = 4_500.0;
-const RESISTANCE_WH_CHECKPOINT_VERSION: u32 = 3;
+const RESISTANCE_WH_CHECKPOINT_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ResistanceWhState {
@@ -90,6 +90,7 @@ struct ResistanceWhState {
     draw_source_state: Option<ScheduleSourceState>,
     mains_source_state: Option<ScheduleSourceState>,
     appliance_draw_source_state: Option<ScheduleSourceState>,
+    runtime_usage_multiplier: f64,
 }
 
 pub struct ResistanceWH {
@@ -146,6 +147,8 @@ pub struct ResistanceWH {
     dr_level: DRLevel,
     // Transient load fraction from LoadFraction control signal; reset each step.
     ctrl_load_fraction: f64,
+    /// Latched runtime DHW usage multiplier (default 1.0).
+    runtime_usage_multiplier: f64,
     /// The zone or no-zone location the tank sits in, resolved at init.
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
@@ -252,7 +255,8 @@ impl ResistanceWH {
                     | ControlCapabilities::MODE_OVERRIDE
                     | ControlCapabilities::LOAD_FRACTION
                     | ControlCapabilities::POWER_LIMIT
-                    | ControlCapabilities::DEMAND_RESPONSE,
+                    | ControlCapabilities::DEMAND_RESPONSE
+                    | ControlCapabilities::USAGE_MULTIPLIER,
                 core_capabilities: CoreCapabilities::ELECTRIC
                     | CoreCapabilities::REACTIVE
                     | CoreCapabilities::HAS_MODE,
@@ -302,6 +306,7 @@ impl ResistanceWH {
             dr_duration_remaining_s: None,
             dr_level: DRLevel::Normal,
             ctrl_load_fraction: 1.0,
+            runtime_usage_multiplier: 1.0,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
             electrical_service: None,
@@ -558,6 +563,7 @@ impl ResistanceWH {
         self.dr_duration_remaining_s = None;
         self.dr_level = DRLevel::Normal;
         self.ctrl_load_fraction = 1.0;
+        self.runtime_usage_multiplier = 1.0;
         self.descriptor.telemetry_fields = telemetry_fields(n_nodes);
         self.telemetry = default_telemetry();
         self.tank.register_node_telemetry(&mut self.telemetry);
@@ -770,6 +776,10 @@ impl Equipment for ResistanceWH {
         RESISTANCE_WH_CHECKPOINT_VERSION
     }
 
+    fn usage_group(&self) -> Option<UsageGroup> {
+        Some(UsageGroup::WaterHeaters)
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The draw, mains and appliance sources at their seeds and
         // cursors: the production phase reads them from the construction
@@ -871,6 +881,54 @@ impl Equipment for ResistanceWH {
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
         let ambient_c = self.siting.dry_bulb_c(env, &self.descriptor.name)?;
+        let draw_l_per_min_source = self.draw_l_per_min_source.as_mut();
+        let mains_temp_c_source = self.mains_temp_c_source.as_mut();
+        let (mains_temp_c, draw_flow_rate_kg_s) = resolve_storage_step_inputs(
+            env,
+            &self.descriptor.name,
+            self.mains_temp_c,
+            self.draw_flow_rate_kg_s,
+            draw_l_per_min_source,
+            mains_temp_c_source,
+        )?;
+        // The wet appliances' untempered draw rides its own schedule column
+        // beside the tempered fixture draw: the full hot withdrawal, at the
+        // hot supply temperature, never mixed with cold mains.
+        let appliance_draw_kg_s = self
+            .appliance_draw_source
+            .as_mut()
+            .map(|source| {
+                source
+                    .value_at(env)
+                    .map_err(|err| {
+                        HaresError::Equipment(format!("{}: {err}", self.descriptor.name))
+                    })
+                    .map(|v| v.max(0.0))
+            })
+            .transpose()?
+            .unwrap_or(0.0);
+        let draws = super::scale_dhw_draws(
+            &self.descriptor.name,
+            draw_flow_rate_kg_s,
+            appliance_draw_kg_s,
+            self.runtime_usage_multiplier,
+        )?;
+        let total_draw_kg_s = draws.total_kg_s;
+        let rho_top = water_density_kg_m3(self.tank.node_temps()[0]);
+        let tempered_flow_m3_s =
+            super::dhw_flow_m3_s(&self.descriptor.name, draws.fixture_kg_s, rho_top)?;
+        let hot_flow_m3_s =
+            super::dhw_flow_m3_s(&self.descriptor.name, draws.appliance_kg_s, rho_top)?;
+        // Validate the draw-derived values before control or tank state mutates.
+        super::validate_storage_draw_volumes_l(
+            &self.descriptor.name,
+            total_draw_kg_s,
+            rho_top,
+            dt,
+            &self.draw_tracker,
+            env.civil_time().hour(),
+        )?;
+
         // The thermal pipeline runs `update_control` twice before this step
         // (Step 1c and Step 2a), so the single dt-driven ramp commit lives
         // here: committing once advances the setpoint by exactly one
@@ -988,32 +1046,6 @@ impl Equipment for ResistanceWH {
         }
         let heat_injections = &heat_buf[..n];
 
-        let draw_l_per_min_source = self.draw_l_per_min_source.as_mut();
-        let mains_temp_c_source = self.mains_temp_c_source.as_mut();
-        let (mains_temp_c, draw_flow_rate_kg_s) = resolve_storage_step_inputs(
-            env,
-            &self.descriptor.name,
-            self.mains_temp_c,
-            self.draw_flow_rate_kg_s,
-            draw_l_per_min_source,
-            mains_temp_c_source,
-        )?;
-        // The wet appliances' untempered draw rides its own schedule column
-        // beside the tempered fixture draw: the full hot withdrawal, at the
-        // hot supply temperature, never mixed with cold mains.
-        let appliance_draw_kg_s = self
-            .appliance_draw_source
-            .as_mut()
-            .map(|source| {
-                source
-                    .value_at(env)
-                    .map_err(|err| {
-                        HaresError::Equipment(format!("{}: {err}", self.descriptor.name))
-                    })
-                    .map(|v| v.max(0.0))
-            })
-            .transpose()?;
-        let total_draw_kg_s = draw_flow_rate_kg_s + appliance_draw_kg_s.unwrap_or(0.0);
         // Use step_tempered: TMV mixes hot tank water with cold mains to deliver
         // at fixture_delivery_temp_c, reducing the actual hot-water withdrawal.
         let hot_draw_temp_c = self.hot_draw_temp_c.unwrap_or(self.setpoint_c);
@@ -1022,10 +1054,6 @@ impl Equipment for ResistanceWH {
             hot_draw_temp_c,
             setpoint_temp_c: self.setpoint_c,
         };
-        let tempered_flow_m3_s =
-            draw_flow_rate_kg_s / water_density_kg_m3(self.tank.node_temps()[0]);
-        let hot_flow_m3_s =
-            appliance_draw_kg_s.unwrap_or(0.0) / water_density_kg_m3(self.tank.node_temps()[0]);
         let draw = self.tank.step_tempered(
             TemperedDrawInputs {
                 ambient_temp_c: ambient_c,
@@ -1038,12 +1066,19 @@ impl Equipment for ResistanceWH {
             dt,
         )?;
 
-        // Track hourly draw volumes for observer capture and invariant checks.
-        let draw_volume_l = total_draw_kg_s * dt.as_secs_f64()
-            / water_density_kg_m3(self.tank.node_temps()[0])
-            * 1000.0;
-        self.draw_tracker
-            .accumulate(draw_volume_l, env.civil_time().hour());
+        // Track the volume at the post-step top-node density, preserving the
+        // established observer arithmetic at every runtime multiplier.
+        let draw_volume_l = super::storage_observer_draw_volume_l(
+            &self.descriptor.name,
+            total_draw_kg_s,
+            self.tank.node_temps()[0],
+            dt,
+        )?;
+        self.draw_tracker.accumulate(
+            &self.descriptor.name,
+            draw_volume_l,
+            env.civil_time().hour(),
+        )?;
 
         // Grid outage is gated at the root in `evaluate_control` (elements are
         // forced off when the bus is de-energized), so delivered tank heat and metered draw
@@ -1255,6 +1290,7 @@ impl Equipment for ResistanceWH {
                     .appliance_draw_source
                     .as_ref()
                     .map(capture_schedule_source_state),
+                runtime_usage_multiplier: self.runtime_usage_multiplier,
             },
             Self::checkpoint_version(),
             "ResistanceWH",
@@ -1287,6 +1323,10 @@ impl Equipment for ResistanceWH {
             "ResistanceWH",
             self.descriptor().id,
         )?;
+        let runtime_usage_multiplier = super::restore_runtime_usage_multiplier(
+            "ResistanceWH",
+            decoded.runtime_usage_multiplier,
+        )?;
         self.setpoint_c = decoded.setpoint_c;
         self.target_setpoint_c = decoded.target_setpoint_c;
         self.deadband_c = restored_tank_deadband_c(decoded.deadband_c)?;
@@ -1306,6 +1346,8 @@ impl Equipment for ResistanceWH {
             &mut self.appliance_draw_source,
             decoded.appliance_draw_source_state,
         )?;
+        self.runtime_usage_multiplier = runtime_usage_multiplier;
+        self.ctrl_load_fraction = 1.0;
         self.tank.load_state(&decoded.tank_state)?;
 
         self.telemetry
@@ -1402,6 +1444,9 @@ impl Equipment for ResistanceWH {
             }
             ControlSignal::LoadFraction { fraction } => {
                 self.ctrl_load_fraction = fraction.clamp(0.0, 1.0);
+            }
+            ControlSignal::UsageMultiplier { multiplier } => {
+                self.runtime_usage_multiplier = validate_usage_multiplier(*multiplier)?;
             }
             ControlSignal::PowerLimit { max_power_w, .. } => {
                 // Clamp element power to respect the limit by reducing ctrl_load_fraction.
@@ -1876,6 +1921,29 @@ mod tests {
             humidity: vec![],
             electrical_sub_buses: Vec::new(),
         }
+    }
+
+    #[test]
+    fn draw_volume_uses_the_post_step_tank_density() {
+        let mut typed = typed_config();
+        typed.setpoint_c = Some(40.0);
+        typed.initial_tank_temp_c = Some(52.0);
+        typed.draw_flow_rate_kg_s = Some(0.1);
+        let cfg = config_from_typed(typed);
+        let mut eq = ResistanceWH::new(cfg.clone());
+        eq.init(&cfg, &env(21.0)).unwrap();
+
+        eq.step(&env(21.0), Duration::from_secs(60), &mut ports())
+            .unwrap();
+
+        assert!(eq.tank.node_temps()[0] < 52.0);
+        let draw_kg_s = eq.telemetry().get(tk::DRAW_FLOW_RATE_KG_S).unwrap();
+        let expected_l =
+            draw_kg_s * 60.0 / hares_physics::water_density_kg_m3(eq.tank.node_temps()[0]) * 1000.0;
+        assert_eq!(
+            eq.draw_tracker.current_hour_volume_l.to_bits(),
+            expected_l.to_bits()
+        );
     }
 
     /// The draw-volume observer bins by the civil hour: at 2026-01-31 23:30

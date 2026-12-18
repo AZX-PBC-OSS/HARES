@@ -39,7 +39,14 @@ use crate::state_space::ZERO_GAIN_EPSILON;
 /// transfer in against that raw vector, and the first post-restore solve
 /// runs before the next prepare rebuilds it, so it must travel with the
 /// snapshot rather than be reconstructed from the corrected `last_u`.
-pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 4;
+///
+/// v5: the runtime operable-window opening-fraction override the next step
+/// reads, as last set by
+/// [`ThermalSolver::set_natural_ventilation_open_fraction_override`]. The
+/// override is latched solver state that outlives a step, so a checkpoint or
+/// building-state restore must hand the resumed solver the written run's
+/// override rather than the rebuilding solver's default.
+pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 5;
 
 /// Captured thermal state for checkpoint save/restore: every piece of
 /// mutable solver state that a step's or an ideal-capacity solve's result
@@ -94,6 +101,11 @@ pub struct ThermalSnapshot {
     /// the last integrate, sorted by zone: the estimate the next
     /// ideal-capacity solve subtracts.
     pub non_hvac_zone_input_w: Vec<(ZoneId, f64)>,
+    /// Runtime operable-window opening-fraction override applied in place of
+    /// the policy's configured fraction while `Some`, as last set by
+    /// [`ThermalSolver::set_natural_ventilation_open_fraction_override`].
+    /// `None` executes the policy's configured arithmetic.
+    pub natural_ventilation_open_fraction_override: Option<f64>,
 }
 
 /// Every coupling's forcing is its implicit coefficient `d` times a
@@ -105,6 +117,20 @@ pub struct ThermalSnapshot {
 /// the coupled update `(forcing − d·x_i)/(1 + d)` stays within the
 /// reference and state magnitudes.
 const MAX_COUPLING_REFERENCE_TEMPERATURE_C: f64 = 1.0e4;
+
+/// Validate and canonicalize an operable-window open-fraction override: a
+/// `Some` value must be finite and in `[0, 1]`, with `-0.0` canonicalized to
+/// `+0.0` so the airflow cache and checkpoint bits never distinguish signed
+/// zeros.
+pub(super) fn validate_open_fraction_override(value: Option<f64>) -> Result<Option<f64>> {
+    match value {
+        None => Ok(None),
+        Some(fraction) if fraction.is_finite() && (0.0..=1.0).contains(&fraction) => {
+            Ok(Some(hares_types::canonicalize_signed_zero(fraction)))
+        }
+        Some(fraction) => Err(ThermalSolverError::InvalidOpenFractionOverride { value: fraction }),
+    }
+}
 
 pub(super) fn validate_recovery_efficiencies(sensible: f64, latent: f64) -> Result<()> {
     for (kind, value) in [("sensible", sensible), ("latent", latent)] {
@@ -177,6 +203,8 @@ impl ThermalSolver {
             ideal_capacity_failure_counts: sorted_zone_pairs(&self.ideal_capacity_failure_counts),
             last_good_capacity_w: sorted_zone_pairs(&self.last_good_capacity_w),
             non_hvac_zone_input_w: sorted_zone_pairs(&self.non_hvac_zone_input_w),
+            natural_ventilation_open_fraction_override: self
+                .natural_ventilation_open_fraction_override,
         }
     }
 
@@ -184,10 +212,10 @@ impl ThermalSolver {
     /// `schema_version` is this build's, every vector has this solver's
     /// dimensions and finite entries, every coupling keeps the coupled solve
     /// finite and leaves every zone's ideal-capacity gain as solvable as the
-    /// uncoupled model makes it, the recovery efficiencies are in `[0, 1]`,
-    /// the active flow variant names one of this solver's configured
-    /// variants, and the fallback state names only zones this solver
-    /// solves, in zone order. Reads the solver only.
+    /// uncoupled model makes it, the recovery efficiencies and the optional
+    /// open-fraction override are in `[0, 1]`, the active flow variant names
+    /// one of this solver's configured variants, and the fallback state names
+    /// only zones this solver solves, in zone order. Reads the solver only.
     pub fn validate_snapshot(&self, snap: &ThermalSnapshot) -> Result<()> {
         if snap.schema_version != THERMAL_SNAPSHOT_SCHEMA_VERSION {
             return Err(invalid(format!(
@@ -249,6 +277,8 @@ impl ThermalSolver {
                 snap.ventilation_flow_m3_s
             )));
         }
+        validate_open_fraction_override(snap.natural_ventilation_open_fraction_override)
+            .map_err(|err| invalid(err.to_string()))?;
         self.validate_zone_pairs(
             "ideal_capacity_failure_counts",
             &snap.ideal_capacity_failure_counts,
@@ -390,6 +420,9 @@ impl ThermalSolver {
         self.config.ventilation.sensible_recovery_efficiency = snap.sensible_recovery_efficiency;
         self.config.ventilation.latent_recovery_efficiency = snap.latent_recovery_efficiency;
         self.config.ventilation_flow_m3_s = snap.ventilation_flow_m3_s;
+        self.natural_ventilation_open_fraction_override = snap
+            .natural_ventilation_open_fraction_override
+            .map(hares_types::canonicalize_signed_zero);
         self.ideal_capacity_failure_counts.clear();
         self.ideal_capacity_failure_counts
             .extend(snap.ideal_capacity_failure_counts.iter().copied());

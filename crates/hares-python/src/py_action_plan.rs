@@ -1,8 +1,8 @@
 //! The Python handle over the pure-Rust [`hares_core::ActionPlan`].
 //!
 //! The plan itself lives in `hares-core` (zero PyO3 dependency, shared by
-//! the gym and the future fleet stepping); this module only exposes the
-//! compile-once constructor and the read-only accessors Python needs.
+//! the gym and fleet stepping); this module only exposes the compile-once
+//! constructor and the read-only accessors Python needs.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,13 +24,22 @@ impl PyActionPlan {
     #[classattr]
     const MODE_RELEASE: f64 = hares_core::action_plan::MODE_RELEASE;
 
+    /// The action value that releases a stored operable-window override back
+    /// to the configured natural-ventilation policy. Accepted only by
+    /// release-enabled `@natural_ventilation` columns; every other negative
+    /// value fails closed.
+    #[classattr]
+    const NAT_VENT_RELEASE: f64 = hares_core::action_plan::NAT_VENT_RELEASE;
+
     /// Compile `action_layout`, `signal_type_by_equipment` and
     /// `action_bounds` once, validating everything decidable without a
     /// dwelling. A duplicate field (including a case-variant duplicate), a
-    /// removed action key, an unknown signal type, a `deadband_c` column with
-    /// no setpoint, an unknown `ReactiveSetpoint` field, a `ReactiveSetpoint`
-    /// without its `var` column, a missing required discrete column, or a
-    /// malformed bounds pair raises `ValueError`.
+    /// removed action key, an unknown signal type or unknown reserved target,
+    /// an unsupported field (including a `release` column on any signal kind
+    /// other than `ReactiveSetpoint`), a `ReactiveSetpoint` without its `var`
+    /// column, a missing required column, a `deadband_c` column with no
+    /// setpoint, a `duration_s_present` without a `duration_s`, or a malformed
+    /// or target-incompatible bounds pair raises `ValueError`.
     #[new]
     pub fn new(
         action_layout: Vec<(String, String)>,
