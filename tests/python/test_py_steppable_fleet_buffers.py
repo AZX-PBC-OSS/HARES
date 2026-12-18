@@ -1123,3 +1123,155 @@ def test_batch_buffer_step_reactive_setpoint_release_and_fail_closed() -> None:
         0.44 * 7000.0 - 1000.0,
         abs_tol=1e-6,
     )
+
+
+_ALL_NORTH_HPXML = BASE_HPXML.parents[1] / "base-all-north.xml"
+_FIVE_COLUMN_LAYOUT = [
+    ("@plug_loads", "multiplier"),
+    ("@appliances", "multiplier"),
+    ("@water_heaters", "multiplier"),
+    ("@occupancy", "occupancy_multiplier"),
+    ("@natural_ventilation", "open_fraction"),
+]
+_FIVE_COLUMN_PLAN = ActionPlan(
+    _FIVE_COLUMN_LAYOUT,
+    {
+        "@plug_loads": "UsageMultiplier",
+        "@appliances": "UsageMultiplier",
+        "@water_heaters": "UsageMultiplier",
+        "@occupancy": "OccupancyMultiplier",
+        "@natural_ventilation": "NaturalVentilationOpenFraction",
+    },
+    [(0.0, 10.0), (0.0, 10.0), (0.0, 10.0), (0.0, 10.0), (-1.0, 1.0)],
+)
+
+
+def test_step_into_buffers_five_column_matrix_scales_loads_occupancy_and_windows() -> None:
+    config = DwellingConfig(
+        hpxml=str(_ALL_NORTH_HPXML),
+        schedule=None,
+        weather=str(DENVER_EPW),
+        defaults=str(PACKAGED_DEFAULTS),
+        bldg_id=42,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=600,
+            time_res=60,
+            master_seed=0,
+            schedule_diversity="off",
+        ),
+        overrides={
+            "natural_ventilation": {
+                "mode": "forced_open",
+                "open_fraction": 0.5,
+                "close_on_hvac": False,
+            }
+        },
+    )
+    fleet = SteppableFleet.from_configs([config, config], n_threads=0)
+    assert fleet.build_errors == []
+    fields = [
+        "end_use_electric_w[plug_loads]",
+        "end_use_electric_w[other]",
+        "occupants_present",
+        "heat_flow[natural_ventilation]",
+    ]
+    plan = fleet.observation_plan(fields)
+    out = np.zeros((2, len(fields)), dtype=np.float64)
+    actions = np.array(
+        [
+            [2.0, 2.0, 2.0, 2.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    failures = fleet.step_into_buffers(
+        [(plan, out)], actions=actions, action_plan=_FIVE_COLUMN_PLAN
+    )
+    assert failures == []
+    rows = np.asarray(out, dtype=np.float64)
+    plug_loads = fields.index("end_use_electric_w[plug_loads]")
+    appliance_loads = fields.index("end_use_electric_w[other]")
+    occupants = fields.index("occupants_present")
+    windows = fields.index("heat_flow[natural_ventilation]")
+    assert rows[1, plug_loads] > 0.0
+    assert rows[0, plug_loads] == rows[1, plug_loads] * 2.0
+    assert rows[1, appliance_loads] > 0.0
+    assert rows[0, appliance_loads] == rows[1, appliance_loads] * 2.0
+    assert rows[1, occupants] > 0.0
+    assert rows[0, occupants] == rows[1, occupants] * 2.0
+    assert rows[1, windows] == 0.0
+    assert abs(rows[0, windows]) > 0.0
+
+
+def test_step_into_buffers_runtime_multipliers_survive_snapshot_restore() -> None:
+    fleet = SteppableFleet.from_configs(
+        [
+            _buffer_config(1, duration=600, time_res=60),
+            _buffer_config(2, duration=600, time_res=60),
+        ],
+        n_threads=0,
+    )
+    fields = ["total_power_w", "occupants_present", "gas_power_w"]
+    plan = fleet.observation_plan(fields)
+    out = np.zeros((2, len(fields)), dtype=np.float64)
+    actions = np.array(
+        [
+            [1.25, 0.8, 1.1, 1.5, 0.4],
+            [0.95, 1.2, 0.9, 0.8, -1.0],
+        ],
+        dtype=np.float64,
+    )
+
+    assert fleet.step_into_buffers(
+        [(plan, out)], actions=actions, action_plan=_FIVE_COLUMN_PLAN
+    ) == []
+    state = fleet.snapshot_state()
+    assert state.startswith(b"HARESFS\0")
+    forward = [_snapshot(out)]
+    for _ in range(2):
+        assert fleet.step_into_buffers([(plan, out)]) == []
+        forward.append(_snapshot(out))
+    assert fleet.current_step() == 3
+
+    fleet.restore_state(state)
+    assert fleet.current_step() == 1
+    out.fill(123.0)
+    replay = []
+    for _ in range(2):
+        assert fleet.step_into_buffers([(plan, out)]) == []
+        replay.append(_snapshot(out))
+    assert fleet.current_step() == 3
+    assert replay == forward[1:]
+
+
+def test_step_into_buffers_rejects_invalid_natural_ventilation_negative_atomically() -> None:
+    fleet = SteppableFleet.from_configs(
+        [_buffer_config(1, duration=300, time_res=60)], n_threads=0
+    )
+    observation_plan = fleet.observation_plan(["total_power_w"])
+    action_plan = ActionPlan(
+        [("@natural_ventilation", "open_fraction")],
+        {"@natural_ventilation": "NaturalVentilationOpenFraction"},
+        [(-1.0, 1.0)],
+    )
+    output = np.full((1, 1), 7.0, dtype=np.float64)
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers(
+            [(observation_plan, output)],
+            actions=np.array([[-0.5]], dtype=np.float64),
+            action_plan=action_plan,
+        ),
+        buffers=(output,),
+        match="only accepted negative value is -1",
+    )
+    assert (
+        fleet.step_into_buffers(
+            [(observation_plan, output)],
+            actions=np.array([[-1.0]], dtype=np.float64),
+            action_plan=action_plan,
+        )
+        == []
+    )
+    assert math.isfinite(float(output[0, 0]))

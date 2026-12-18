@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 import pytest
 from conftest import (
     HARES_DEFAULTS,
+    HPXML,
     ROOT,
     SCHEDULE,
     WEATHER,
@@ -2500,3 +2501,313 @@ def test_assembled_checkpoint_restore_reports_nan_until_the_next_step():
     for field in step_derived:
         assert math.isfinite(row[field]), field
     assert _assembled_equipment_soc(dwelling) == floor
+
+
+_RESERVED_LAYOUT = [
+    ("@plug_loads", "multiplier"),
+    ("@appliances", "multiplier"),
+    ("@water_heaters", "multiplier"),
+    ("@occupancy", "occupancy_multiplier"),
+    ("@natural_ventilation", "open_fraction"),
+]
+_RESERVED_SIGNAL_TYPES = {
+    "@plug_loads": "UsageMultiplier",
+    "@appliances": "UsageMultiplier",
+    "@water_heaters": "UsageMultiplier",
+    "@occupancy": "OccupancyMultiplier",
+    "@natural_ventilation": "NaturalVentilationOpenFraction",
+}
+_RESERVED_BOUNDS = [
+    (0.0, 10.0),
+    (0.0, 10.0),
+    (0.0, 10.0),
+    (0.0, 10.0),
+    (-1.0, 1.0),
+]
+
+
+def _reserved_plan():
+    from hares._hares import ActionPlan
+
+    return ActionPlan(_RESERVED_LAYOUT, dict(_RESERVED_SIGNAL_TYPES), _RESERVED_BOUNDS)
+
+
+def test_action_plan_exposes_nat_vent_release_and_reserved_vocabulary():
+    from hares._hares import ActionPlan
+
+    assert ActionPlan.MODE_RELEASE == -1.0
+    assert ActionPlan.NAT_VENT_RELEASE == -1.0
+    plan = _reserved_plan()
+    assert plan.n_actions == len(_RESERVED_LAYOUT)
+
+    with pytest.raises(ValueError, match="unknown reserved target"):
+        ActionPlan([("@bogus", "multiplier")], {"@bogus": "UsageMultiplier"}, [(0.0, 1.0)])
+    with pytest.raises(ValueError, match="requires signal type"):
+        ActionPlan(
+            [("@occupancy", "occupancy_multiplier")],
+            {"@occupancy": "UsageMultiplier"},
+            [(0.0, 1.0)],
+        )
+    with pytest.raises(ValueError, match="unsupported UsageMultiplier field"):
+        ActionPlan(
+            [("@plug_loads", "not_a_field")],
+            {"@plug_loads": "UsageMultiplier"},
+            [(0.0, 1.0)],
+        )
+    with pytest.raises(ValueError, match="natural_ventilation"):
+        ActionPlan(
+            [("@natural_ventilation", "open_fraction")],
+            {"@natural_ventilation": "NaturalVentilationOpenFraction"},
+            [(-0.5, 1.0)],
+        )
+    with pytest.raises(ValueError, match="non-negative"):
+        ActionPlan(
+            [("@plug_loads", "multiplier")],
+            {"@plug_loads": "UsageMultiplier"},
+            [(-0.1, 2.0)],
+        )
+
+
+def test_batch_step_five_column_matrix_scales_loads_and_windows():
+    from hares._hares import batch_step_with_plan
+
+    fields = [
+        "end_use_electric_w[plug_loads]",
+        "end_use_electric_w[other]",
+        "heat_flow[natural_ventilation]",
+    ]
+    from hares import NaturalVentilationConfig
+
+    plan = _reserved_plan()
+    start = "2019-01-01T12:00:00"
+    ventilation = NaturalVentilationConfig(
+        mode="forced_open", open_fraction=0.5, close_on_hvac=False
+    )
+
+    baseline = make_dwelling(
+        duration_s=600, start_time=start, natural_ventilation=ventilation
+    )
+    control = make_dwelling(
+        duration_s=600, start_time=start, natural_ventilation=ventilation
+    )
+    baseline_buffer = _zero_buffer(1, len(fields))
+    control_buffer = _zero_buffer(1, len(fields))
+    baseline_rows = batch_step_with_plan(
+        [baseline],
+        array("d", [1.0, 1.0, 1.0, 1.0, -1.0]),
+        [_plan(baseline, fields)],
+        plan,
+        baseline_buffer,
+        False,
+    )
+    control_rows = batch_step_with_plan(
+        [control],
+        array("d", [2.0, 2.0, 1.0, 1.5, 1.0]),
+        [_plan(control, fields)],
+        plan,
+        control_buffer,
+        False,
+    )
+    assert baseline_rows[0]["info"]["warning_count"] == 0
+    assert control_rows[0]["info"]["warning_count"] == 0
+    assert control.occupancy_multiplier == 1.5
+    assert control.natural_ventilation_open_fraction_override == 1.0
+    assert baseline.natural_ventilation_open_fraction_override is None
+    base_values = list(baseline_buffer)
+    control_values = list(control_buffer)
+    assert base_values[0] > 0.0 and control_values[0] == base_values[0] * 2.0
+    assert base_values[1] > 0.0 and control_values[1] == base_values[1] * 2.0
+    assert abs(control_values[2]) > abs(base_values[2])
+
+
+def test_batch_step_water_heater_group_scales_the_draw_flow():
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    plan = ActionPlan(
+        [("@water_heaters", "multiplier")],
+        {"@water_heaters": "UsageMultiplier"},
+        [(0.0, 10.0)],
+    )
+    start = "2019-01-01T10:00:00"
+    baseline = make_dwelling(duration_s=600, start_time=start)
+    controlled = make_dwelling(duration_s=600, start_time=start)
+    buffer = _zero_buffer(1, len(_OBS_FIELDS))
+    for dwelling, action in ((baseline, 1.0), (controlled, 2.0)):
+        rows = batch_step_with_plan(
+            [dwelling],
+            array("d", [action]),
+            [_plan(dwelling)],
+            plan,
+            buffer,
+            False,
+        )
+        assert rows[0]["info"]["warning_count"] == 0
+    baseline_draw = next(
+        eq.telemetry()["draw_flow_rate_kg_s"]
+        for eq in baseline.equipment()
+        if "Water Heater" in eq.name
+    )
+    controlled_draw = next(
+        eq.telemetry()["draw_flow_rate_kg_s"]
+        for eq in controlled.equipment()
+        if "Water Heater" in eq.name
+    )
+    assert baseline_draw > 0.0
+    assert controlled_draw == baseline_draw * 2.0
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_batch_step_natural_ventilation_release_and_invalid_negative(use_plan):
+    from hares._hares import ActionPlan, batch_step, batch_step_with_plan
+
+    layout = [("@natural_ventilation", "open_fraction")]
+    signal_types = {"@natural_ventilation": "NaturalVentilationOpenFraction"}
+    bounds = [(-1.0, 1.0)]
+    plan = ActionPlan(layout, signal_types, bounds)
+    fields = ["heat_flow[natural_ventilation]"]
+    start = "2019-07-01T12:00:00"
+
+    def run(dwelling, buffer, value):
+        if use_plan:
+            return batch_step_with_plan(
+                [dwelling],
+                array("d", [value]),
+                [_plan(dwelling, fields)],
+                plan,
+                buffer,
+                False,
+            )
+        return batch_step(
+            [dwelling],
+            array("d", [value]),
+            [_plan(dwelling, fields)],
+            layout,
+            signal_types,
+            bounds,
+            buffer,
+            False,
+        )
+
+    baseline = make_dwelling(duration_s=600, start_time=start)
+    baseline_buffer = _zero_buffer(1, len(fields))
+    run(baseline, baseline_buffer, -1.0)
+    assert baseline.telemetry().timestep_index == 1
+
+    released = make_dwelling(duration_s=600, start_time=start)
+    released.set_natural_ventilation_open_fraction_override(0.4)
+    released_buffer = _zero_buffer(1, len(fields))
+    rows = run(released, released_buffer, -1.0)
+    assert rows[0]["info"]["warning_count"] == 0
+    assert released.natural_ventilation_open_fraction_override is None
+    assert released.health().clamped_actions == 0
+    assert released_buffer.tobytes() == baseline_buffer.tobytes()
+
+    invalid = make_dwelling(duration_s=600, start_time=start)
+    invalid.set_natural_ventilation_open_fraction_override(0.4)
+    invalid_buffer = _zero_buffer(1, len(fields))
+    before = bytes(invalid_buffer)
+    with pytest.raises(ValueError, match="only accepted negative value is -1"):
+        run(invalid, invalid_buffer, -0.5)
+    assert invalid.natural_ventilation_open_fraction_override == 0.4
+    assert invalid.telemetry().timestep_index == 0
+    assert invalid.health().clamped_actions == 0
+    assert bytes(invalid_buffer) == before
+
+
+def test_batch_step_reserved_targets_expand_heterogeneous_roster_and_empty_group():
+    from hares import (
+        DwellingBlueprint,
+        EndUse,
+        IndirectTank,
+        ProtocolBridge,
+        SimulationConfig,
+    )
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    def build(*, indirect: bool, plug_loads: bool = True):
+        bp = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T10:00:00",
+                duration=600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
+        if indirect:
+            bp.remove_equipment_by_end_use([EndUse.WATER_HEATING])
+            bp.add_equipment(
+                IndirectTank(
+                    "AutoIndirect",
+                    autosize=True,
+                    zone_id=1,
+                    hx_ua_w_per_k=150.0,
+                    avg_water_draw_l_per_day=200.0,
+                )
+            )
+        if not plug_loads:
+            bp.remove_equipment_by_end_use([EndUse.PLUG_LOADS])
+        dwelling = bp.build()
+        dwelling.initialize()
+        dwelling.add_protocol_bridge(ProtocolBridge("Bridge"))
+        return dwelling
+
+    baseline = build(indirect=True)
+    controlled = build(indirect=True)
+    assert controlled.usage_group_targets("@water_heaters") == ["AutoIndirect"]
+    for group in ("@plug_loads", "@appliances", "@water_heaters"):
+        assert "Bridge" not in controlled.usage_group_targets(group)
+
+    plan = ActionPlan(
+        [("@water_heaters", "multiplier")],
+        {"@water_heaters": "UsageMultiplier"},
+        [(0.0, 10.0)],
+    )
+    buffer = _zero_buffer(1, len(_OBS_FIELDS))
+    for dwelling, multiplier in ((baseline, 1.0), (controlled, 2.0)):
+        rows = batch_step_with_plan(
+            [dwelling], array("d", [multiplier]), [_plan(dwelling)], plan, buffer, False
+        )
+        assert rows[0]["info"]["warning_count"] == 0
+    base_draw = next(
+        eq.telemetry()["draw_flow_rate_kg_s"]
+        for eq in baseline.equipment()
+        if eq.name == "AutoIndirect"
+    )
+    scaled_draw = next(
+        eq.telemetry()["draw_flow_rate_kg_s"]
+        for eq in controlled.equipment()
+        if eq.name == "AutoIndirect"
+    )
+    assert base_draw > 0.0
+    assert scaled_draw == base_draw * 2.0
+
+    empty_baseline = build(indirect=False, plug_loads=False)
+    empty_control = build(indirect=False, plug_loads=False)
+    assert empty_control.usage_group_targets("@plug_loads") == []
+    plug_plan = ActionPlan(
+        [("@plug_loads", "multiplier")],
+        {"@plug_loads": "UsageMultiplier"},
+        [(0.0, 10.0)],
+    )
+    fields = ["total_power_w", "gas_power_w"]
+    base_buffer = _zero_buffer(1, len(fields))
+    control_buffer = _zero_buffer(1, len(fields))
+    for dwelling, multiplier, out in (
+        (empty_baseline, 1.0, base_buffer),
+        (empty_control, 2.0, control_buffer),
+    ):
+        rows = batch_step_with_plan(
+            [dwelling],
+            array("d", [multiplier]),
+            [_plan(dwelling, fields)],
+            plug_plan,
+            out,
+            False,
+        )
+        assert rows[0]["info"]["warning_count"] == 0
+    assert base_buffer.tobytes() == control_buffer.tobytes()

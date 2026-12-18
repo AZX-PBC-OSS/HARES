@@ -586,3 +586,31 @@ class TestPanelHeadroomCheckpointResume:
         assert resumed.resolved_model()["electrical_service"] == expected_service
         assert self._headroom_bits(resumed) == pre_save_headroom
         assert [resumed.step() for _ in range(2)] == forward_steps
+
+
+class TestRuntimeMultiplierCheckpointResume:
+    """The persistent occupancy multiplier and operable-window override ride
+    the checkpoint and continue to the uninterrupted run's exact steps."""
+
+    def test_runtime_multipliers_round_trip_and_resume_bitwise(self):
+        import struct
+
+        from conftest import make_dwelling
+
+        donor = make_dwelling(duration_s=600)
+        donor.set_occupancy_multiplier(2.5)
+        donor.set_natural_ventilation_open_fraction_override(0.35)
+        donor.step()
+        state = bytes(donor.save_checkpoint())
+        forward = [donor.step() for _ in range(3)]
+
+        resumed = make_dwelling(duration_s=600)
+        resumed.load_state(state)
+        assert resumed.occupancy_multiplier == 2.5
+        assert resumed.natural_ventilation_open_fraction_override == 0.35
+        assert struct.pack("<d", resumed.occupancy_multiplier) == struct.pack(
+            "<d", 2.5
+        )
+        assert [resumed.step() for _ in range(3)] == forward
+        assert resumed.occupancy_multiplier == 2.5
+        assert resumed.natural_ventilation_open_fraction_override == 0.35

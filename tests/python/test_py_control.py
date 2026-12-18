@@ -1315,10 +1315,10 @@ class TestEvSetReadyBy:
 
 
 class TestAllPySignalVariantsRoundtrip:
-    """Verify all 25 ControlSignal variants have a PySignal path."""
+    """Verify all 26 DispatchRequest signal constructors have a PySignal path."""
 
-    def test_all_25_control_signals_dispatch_construct(self):
-        """Each of the 25 ControlSignal variants is reachable via a DispatchRequest constructor."""
+    def test_all_26_control_signals_dispatch_construct(self):
+        """Each DispatchRequest constructor is reachable with a typed signal."""
         requests = [
             DispatchRequest.thermal_setpoint("hvac", heating_c=20.0),
             DispatchRequest.thermal_setpoint_delta("hvac", heating_delta_c=1.0),

@@ -547,9 +547,13 @@ impl Equipment for IndirectTank {
             super::dhw_flow_m3_s(&self.descriptor.name, draws.fixture_kg_s, rho_top)?;
         let hot_flow_m3_s =
             super::dhw_flow_m3_s(&self.descriptor.name, draws.appliance_kg_s, rho_top)?;
-        // Validate the tracker value before control or tank state mutates.
-        let draw_volume_l =
-            super::dhw_draw_volume_l(&self.descriptor.name, total_draw_kg_s, rho_top, dt)?;
+        // Validate the draw-derived values before control or tank state mutates.
+        super::validate_storage_draw_volumes_l(
+            &self.descriptor.name,
+            total_draw_kg_s,
+            rho_top,
+            dt,
+        )?;
 
         let mode = self.update_control(env);
         let dt_s = dt.as_secs_f64();
@@ -593,6 +597,14 @@ impl Equipment for IndirectTank {
             dt,
         )?;
 
+        // Track the volume at the post-step top-node density, preserving the
+        // established observer arithmetic at every runtime multiplier.
+        let draw_volume_l = super::storage_observer_draw_volume_l(
+            &self.descriptor.name,
+            total_draw_kg_s,
+            self.tank.node_temps()[0],
+            dt,
+        )?;
         self.draw_tracker
             .accumulate(draw_volume_l, env.civil_time().hour());
 
@@ -1107,6 +1119,36 @@ mod control_domain_tests {
         assert!(
             shown.contains("Indirect Tank") && shown.contains("no fluid loop id"),
             "the error names the equipment and the missing loop id: {shown}"
+        );
+    }
+
+    #[test]
+    fn draw_volume_uses_the_post_step_tank_density() {
+        use hares_types::telemetry_keys as tk;
+
+        let mut typed = config().typed::<IndirectTankConfig>().unwrap();
+        typed.setpoint_c = Some(40.0);
+        typed.initial_tank_temp_c = Some(52.0);
+        typed.draw_flow_rate_kg_s = Some(0.1);
+        let cfg = crate::EquipmentConfig::from_typed(
+            "indirect".to_string(),
+            "Indirect Tank".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = IndirectTank::new(cfg.clone());
+        eq.init(&cfg, &env()).unwrap();
+
+        eq.step(&env(), Duration::from_secs(60), &mut ports())
+            .unwrap();
+
+        assert!(eq.tank.node_temps()[0] < 52.0);
+        let draw_kg_s = eq.telemetry().get(tk::DRAW_FLOW_RATE_KG_S).unwrap();
+        let expected_l =
+            draw_kg_s * 60.0 / hares_physics::water_density_kg_m3(eq.tank.node_temps()[0]) * 1000.0;
+        assert_eq!(
+            eq.draw_tracker.current_hour_volume_l.to_bits(),
+            expected_l.to_bits()
         );
     }
 

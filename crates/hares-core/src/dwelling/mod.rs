@@ -6839,6 +6839,7 @@ impl Dwelling {
     /// negative; the previous multiplier is left unchanged.
     pub fn set_occupancy_multiplier(&mut self, multiplier: f64) -> Result<()> {
         self.occupancy_multiplier = Self::checked_occupancy_multiplier(multiplier)?;
+        self.record_replay_blocker(hares_types::ReplayBlocker::ExternalInput);
         Ok(())
     }
 
@@ -6891,7 +6892,9 @@ impl Dwelling {
     ) -> Result<()> {
         self.thermal_solver
             .set_natural_ventilation_open_fraction_override(override_fraction)
-            .map_err(|err| HaresError::InvalidState(err.to_string()))
+            .map_err(|err| HaresError::InvalidState(err.to_string()))?;
+        self.record_replay_blocker(hares_types::ReplayBlocker::ExternalInput);
+        Ok(())
     }
 
     /// The scaled occupant count for `fraction`: the occupancy column's value
@@ -14215,6 +14218,7 @@ occupancy = 1.0
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bestest/600.toml");
         let mut dwelling = Dwelling::from_toml_config_with_reports(&base_path, Some(Vec::new()))
             .expect("build dwelling");
+        dwelling.step().expect("the run steps");
         dwelling.occupancy_column_idx = Some(0);
         dwelling.occupancy_scale = 4.0;
         dwelling
@@ -14243,6 +14247,14 @@ occupancy = 1.0
             "the occupancy multiplier survives a stochastic reset"
         );
         assert_eq!(dwelling.scheduled_occupants(), 4.0);
+        let result = dwelling.finish().expect("the run finishes");
+        assert!(
+            result
+                .provenance
+                .replay_blockers
+                .contains(&hares_types::ReplayBlocker::ExternalInput),
+            "a caller-supplied occupancy multiplier must prevent exact replay"
+        );
     }
 
     #[test]

@@ -7,7 +7,8 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
-use hares_core::{ActionPlan, PreparedActionRow};
+use hares_core::action_plan::NAT_VENT_RELEASE;
+use hares_core::{ActionPlan, ActionRowError, PreparedActionRow};
 
 use hares_types::panic_hook::{self, PanicHookGuard};
 use pyo3::Python;
@@ -206,13 +207,18 @@ fn field_bounds_entries() -> &'static [(&'static str, (f64, f64))] {
         ("min_rh", (0.0, 1.0)),
         ("min_soc", (0.0, 1.0)),
         ("mode", (-1.0, 12.0)),
+        ("multiplier", (0.0, 1.0e6)),
+        ("natural_ventilation_open_fraction", (0.0, 1.0)),
+        ("occupancy_multiplier", (0.0, 1.0e6)),
         ("on_fraction", (0.0, 1.0)),
+        ("open_fraction", (0.0, 1.0)),
         ("release", (0.0, 1.0)),
         ("setpoint_c", (-50.0, 80.0)),
         ("soc", (0.0, 1.0)),
         ("solar_only_charging", (0.0, 1.0)),
         ("target_rh", (0.0, 1.0)),
         ("target_soc", (0.0, 1.0)),
+        ("usage_multiplier", (0.0, 1.0e6)),
         ("var", (-1.0e6, 1.0e6)),
     ]
 }
@@ -262,11 +268,44 @@ fn resolve_action_bounds(
                         "equipment {equipment:?} has no thermostat band for a deadband_c action"
                     )
                 })
+            } else if equipment == "@natural_ventilation"
+                && matches!(
+                    field.to_lowercase().as_str(),
+                    "open_fraction" | "natural_ventilation_open_fraction"
+                )
+            {
+                Ok((NAT_VENT_RELEASE, 1.0))
             } else {
                 Ok(field_bounds(field))
             }
         })
         .collect()
+}
+
+/// The natural-ventilation columns' fail-closed negative screen: the exact
+/// release sentinel is accepted, every other negative value is refused before
+/// clamping.
+fn check_natural_ventilation_negatives(
+    action_layout: &[(String, String)],
+    action: &[f64],
+) -> Result<(), String> {
+    for (idx, (equipment, field)) in action_layout.iter().enumerate() {
+        if equipment == "@natural_ventilation"
+            && matches!(
+                field.to_lowercase().as_str(),
+                "open_fraction" | "natural_ventilation_open_fraction"
+            )
+            && action[idx] < 0.0
+            && action[idx] != NAT_VENT_RELEASE
+        {
+            return Err(format!(
+                "natural ventilation value at index {idx} for {equipment}.{field} is \
+                 negative ({}): the only accepted negative value is {NAT_VENT_RELEASE} (release)",
+                action[idx]
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Every action value is finite: a NaN or infinite value survives
@@ -566,35 +605,70 @@ fn execute_env(
                 // matrix copy.
                 plan.prepare_row(row, prepared)
                     .map_err(|err| StepFailure::message(err.to_string(), false))?;
-                guard
-                    .record_clamped_actions(clamped_count)
-                    .map_err(|err| as_step_failure(err, guard.has_terminal_error()))?;
-                plan.try_for_each_signal(prepared, |equipment, signal| {
-                    let terminal_preexisting = guard.has_terminal_error();
-                    let apply =
-                        || guard.apply_control_validated_arc(Arc::clone(equipment), signal, None);
-                    if terminal_preexisting {
-                        // A control hook may still run after an earlier
-                        // terminal failure. Scope its recording so the row
-                        // carries its own exception without consuming or
-                        // replacing the exception the run already latched.
-                        let (result, recorded) = dwelling.scope_equipment_error(apply);
-                        debug_assert!(
-                            result.is_err() || recorded.is_none(),
-                            "planned control apply recorded an exception but returned success"
-                        );
-                        result.map_err(|err| {
-                            let mut failure = as_step_failure(err, true);
-                            failure.terminal_preexisting = true;
-                            failure.recorded_exception = recorded;
-                            failure
-                        })
-                    } else {
-                        let result = apply();
-                        let terminal = guard.has_terminal_error();
-                        result.map_err(|err| as_step_failure(err, terminal))
-                    }
-                })?;
+                enum ApplyFailure {
+                    TerminalPreexisting(Option<PyErr>),
+                    Ordinary { terminal: bool },
+                }
+                let mut apply_failure: Option<ApplyFailure> = None;
+                let applied = plan.apply_row_with(
+                    &mut guard,
+                    prepared,
+                    clamped_count,
+                    |inner, equipment, signal| {
+                        let terminal_preexisting = inner.has_terminal_error();
+                        if terminal_preexisting {
+                            // A control hook may still run after an earlier
+                            // terminal failure. Scope its recording so the row
+                            // carries its own exception without consuming or
+                            // replacing the exception the run already latched.
+                            let (result, recorded) = dwelling.scope_equipment_error(|| {
+                                inner.apply_control_validated_arc(
+                                    Arc::clone(equipment),
+                                    signal,
+                                    None,
+                                )
+                            });
+                            debug_assert!(
+                                result.is_err() || recorded.is_none(),
+                                "planned control apply recorded an exception but returned success"
+                            );
+                            if let Err(err) = result {
+                                apply_failure = Some(ApplyFailure::TerminalPreexisting(recorded));
+                                return Err(err);
+                            }
+                            Ok(())
+                        } else {
+                            let result = inner.apply_control_validated_arc(
+                                Arc::clone(equipment),
+                                signal,
+                                None,
+                            );
+                            let terminal = inner.has_terminal_error();
+                            if let Err(err) = result {
+                                apply_failure = Some(ApplyFailure::Ordinary { terminal });
+                                return Err(err);
+                            }
+                            Ok(())
+                        }
+                    },
+                );
+                if let Err(error) = applied {
+                    return Err(match error {
+                        ActionRowError::Dwelling { source } => match apply_failure {
+                            Some(ApplyFailure::TerminalPreexisting(recorded)) => {
+                                let mut failure = as_step_failure(source, true);
+                                failure.terminal_preexisting = true;
+                                failure.recorded_exception = recorded;
+                                failure
+                            }
+                            Some(ApplyFailure::Ordinary { terminal }) => {
+                                as_step_failure(source, terminal)
+                            }
+                            None => as_step_failure(source, guard.has_terminal_error()),
+                        },
+                        other => StepFailure::message(other.to_string(), false),
+                    });
+                }
             }
             Ok(step_and_observe(
                 dwelling,
@@ -696,22 +770,37 @@ fn run_legacy_attached(
         // health immediately before its signals apply; a refused call above
         // reached no dwelling and records nothing.
         let mut guard = dwelling.acquire()?;
-        // The clamp record keeps the health-policy error mapping the
-        // single-dwelling path uses (a `HealthPolicyViolation` carries its
-        // fields as exception attributes).
-        guard
-            .record_clamped_actions(clamped_counts[idx])
-            .map_err(to_py_err)?;
-        plan.try_for_each_signal(&prepared, |equipment, signal| {
-            let (result, recorded) = dwelling.scope_equipment_error(|| {
-                guard.apply_control_validated_arc(Arc::clone(equipment), signal, None)
+        let mut closure_failed = false;
+        let applied = plan.apply_row_with(
+            &mut guard,
+            &prepared,
+            clamped_counts[idx],
+            |inner, equipment, signal| {
+                let (result, recorded) = dwelling.scope_equipment_error(|| {
+                    inner.apply_control_validated_arc(Arc::clone(equipment), signal, None)
+                });
+                debug_assert!(
+                    result.is_err() || recorded.is_none(),
+                    "attached control apply recorded an exception but returned success"
+                );
+                if result.is_err() {
+                    closure_failed = true;
+                }
+                result
+            },
+        );
+        if let Err(error) = applied {
+            return Err(match error {
+                ActionRowError::Dwelling { source } if closure_failed => {
+                    PyValueError::new_err(source.to_string())
+                }
+                // The clamp record keeps the health-policy error mapping the
+                // single-dwelling path uses (a `HealthPolicyViolation` carries
+                // its fields as exception attributes).
+                ActionRowError::Dwelling { source } => to_py_err(source),
+                other => PyValueError::new_err(other.to_string()),
             });
-            debug_assert!(
-                result.is_err() || recorded.is_none(),
-                "attached control apply recorded an exception but returned success"
-            );
-            result.map_err(|err| PyValueError::new_err(err.to_string()))
-        })?;
+        }
     }
     Ok(())
 }
@@ -1242,6 +1331,7 @@ pub fn clip_action_py(
     // The same screen as the batch path: a non-finite action is a refused
     // call, not a clamp count.
     check_actions_finite(&action_layout, &action).map_err(PyValueError::new_err)?;
+    check_natural_ventilation_negatives(&action_layout, &action).map_err(PyValueError::new_err)?;
     let (values, clamped_count) = clamp_action(&action, &action_bounds);
     dwelling.record_clamped_actions(clamped_count)?;
     Ok(values)

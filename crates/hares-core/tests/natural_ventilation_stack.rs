@@ -2137,6 +2137,15 @@ fn natural_ventilation_override_validates_at_the_dwelling_boundary() {
         .set_natural_ventilation_open_fraction_override(None)
         .expect("clearing is valid");
     assert_eq!(dwelling.natural_ventilation_open_fraction_override(), None);
+    dwelling.step().expect("the run steps");
+    let result = dwelling.finish().expect("the run finishes");
+    assert!(
+        result
+            .provenance
+            .replay_blockers
+            .contains(&hares_types::ReplayBlocker::ExternalInput),
+        "a caller-supplied operable-window override must prevent exact replay"
+    );
 }
 
 /// A stochastic reset reseeds random streams without releasing the latched

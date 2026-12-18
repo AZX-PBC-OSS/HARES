@@ -1363,8 +1363,8 @@ impl HeatPumpWH {
             self.tank.n_nodes(),
         );
 
-        // One pre-step density serves both flow conversions and the tracker
-        // volume, so every draw-derived value is validated before the tank solve.
+        // Pre-step density serves both flow conversions and validates the
+        // draw-derived values before the tank solve.
         let rho_top_pre = water_density_kg_m3(self.tank.node_temps()[0]);
         let tempered_flow_m3_s = super::dhw_flow_m3_s(
             &self.descriptor.name,
@@ -1376,7 +1376,7 @@ impl HeatPumpWH {
             invariants.appliance_draw_kg_s,
             rho_top_pre,
         )?;
-        let draw_volume_l = super::dhw_draw_volume_l(
+        super::validate_storage_draw_volumes_l(
             &self.descriptor.name,
             invariants.total_draw_kg_s,
             rho_top_pre,
@@ -1391,6 +1391,16 @@ impl HeatPumpWH {
             },
             &self.heat_injections_scratch,
             invariants.tmv,
+            dt_sub,
+        )?;
+
+        // The observer's volume uses the post-step top-node density, as it did
+        // before runtime multipliers; the pre-step call above validates it
+        // against the observer density floor.
+        let draw_volume_l = super::storage_observer_draw_volume_l(
+            &self.descriptor.name,
+            invariants.total_draw_kg_s,
+            self.tank.node_temps()[0],
             dt_sub,
         )?;
 
@@ -2173,7 +2183,7 @@ impl Equipment for HeatPumpWH {
             invariants.appliance_draw_kg_s,
             rho_top_pre,
         )?;
-        super::dhw_draw_volume_l(
+        super::validate_storage_draw_volumes_l(
             &self.descriptor.name,
             invariants.total_draw_kg_s,
             rho_top_pre,
@@ -4429,6 +4439,29 @@ mod tests {
         environment.zones[0].humidity_ratio = humidity_ratio;
         environment.weather.pressure_kpa = pressure_kpa;
         environment
+    }
+
+    #[test]
+    fn draw_volume_uses_the_post_step_tank_density() {
+        let mut typed = base_typed_config();
+        typed.setpoint_c = Some(40.0);
+        typed.initial_tank_temp_c = Some(52.0);
+        typed.draw_flow_rate_kg_s = Some(0.1);
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &env(24.0)).unwrap();
+
+        eq.step(&env(24.0), Duration::from_secs(60), &mut ports())
+            .unwrap();
+
+        assert!(eq.tank.node_temps()[0] < 52.0);
+        let draw_kg_s = eq.telemetry().get(tk::DRAW_FLOW_RATE_KG_S).unwrap();
+        let expected_l =
+            draw_kg_s * 60.0 / hares_physics::water_density_kg_m3(eq.tank.node_temps()[0]) * 1000.0;
+        assert_eq!(
+            eq.draw_tracker.current_hour_volume_l.to_bits(),
+            expected_l.to_bits()
+        );
     }
 
     /// The draw-volume observer bins by the civil hour: at 2026-01-31 23:30

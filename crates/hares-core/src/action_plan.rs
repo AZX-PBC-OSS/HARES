@@ -70,6 +70,20 @@ const MULTIPLIER_FIELD: &str = "multiplier";
 const OCCUPANCY_MULTIPLIER_FIELD: &str = "occupancy_multiplier";
 const OPEN_FRACTION_FIELD: &str = "open_fraction";
 
+/// The usage group a reserved equipment-group target addresses, or `None`
+/// for a dwelling target or an unknown target name. The canonical mapping
+/// for callers (such as the Python bindings) that expand a reserved target
+/// against a live roster without compiling an [`ActionPlan`].
+#[must_use]
+pub fn usage_group_for_reserved_target(target: &str) -> Option<UsageGroup> {
+    match target {
+        PLUG_LOADS_TARGET => Some(UsageGroup::PlugLoads),
+        APPLIANCES_TARGET => Some(UsageGroup::Appliances),
+        WATER_HEATERS_TARGET => Some(UsageGroup::WaterHeaters),
+        _ => None,
+    }
+}
+
 /// The legacy control-signal shapes plus the usage multiplier and the two
 /// dwelling-level reserved-target shapes. A signal type outside the set is a
 /// compile error naming it.
@@ -1275,30 +1289,23 @@ fn target_for(
     target_names: &BTreeMap<&str, Arc<str>>,
 ) -> Result<SignalTarget, ActionPlanError> {
     if equipment.starts_with('@') {
-        let (target, expected_kind) = match equipment {
-            PLUG_LOADS_TARGET => (
-                SignalTarget::UsageGroup(UsageGroup::PlugLoads),
-                SignalKind::UsageMultiplier,
-            ),
-            APPLIANCES_TARGET => (
-                SignalTarget::UsageGroup(UsageGroup::Appliances),
-                SignalKind::UsageMultiplier,
-            ),
-            WATER_HEATERS_TARGET => (
-                SignalTarget::UsageGroup(UsageGroup::WaterHeaters),
-                SignalKind::UsageMultiplier,
-            ),
-            OCCUPANCY_TARGET => (SignalTarget::Occupancy, SignalKind::OccupancyMultiplier),
-            NATURAL_VENTILATION_TARGET => (
-                SignalTarget::NaturalVentilation,
-                SignalKind::NaturalVentilationOpenFraction,
-            ),
-            other => {
-                return Err(ActionPlanError::UnknownReservedTarget {
-                    target: other.to_string(),
-                });
-            }
-        };
+        let (target, expected_kind) =
+            if let Some(group) = usage_group_for_reserved_target(equipment) {
+                (SignalTarget::UsageGroup(group), SignalKind::UsageMultiplier)
+            } else {
+                match equipment {
+                    OCCUPANCY_TARGET => (SignalTarget::Occupancy, SignalKind::OccupancyMultiplier),
+                    NATURAL_VENTILATION_TARGET => (
+                        SignalTarget::NaturalVentilation,
+                        SignalKind::NaturalVentilationOpenFraction,
+                    ),
+                    other => {
+                        return Err(ActionPlanError::UnknownReservedTarget {
+                            target: other.to_string(),
+                        });
+                    }
+                }
+            };
         if kind != expected_kind {
             return Err(ActionPlanError::ReservedTargetSignalType {
                 target: equipment.to_string(),

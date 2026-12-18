@@ -282,6 +282,51 @@ pub(crate) fn dhw_draw_volume_l(
     Ok(volume_l)
 }
 
+/// Conservative lower bound on liquid-water density [kg/m³] for the storage
+/// observer guard. This is far below any liquid-water state on the Kell
+/// correlation (whose minimum over the valid liquid range is about 917 kg/m³),
+/// so a draw whose floor-density volume is finite cannot overflow after the
+/// tank step lowers the top-node density.
+const STORAGE_OBSERVER_DENSITY_FLOOR_KG_M3: f64 = 1.0;
+
+/// Validate the storage draw volume and the post-step observer-volume bound
+/// before control or tank state mutates.
+///
+/// `pre_step_density_kg_m3` validates the pre-step conversion arithmetic; the
+/// same mass-time load is also checked at the observer density floor so the
+/// post-step observer expression is guaranteed finite.
+pub(crate) fn validate_storage_draw_volumes_l(
+    equipment_name: &str,
+    total_kg_s: f64,
+    pre_step_density_kg_m3: f64,
+    dt: Duration,
+) -> crate::Result<()> {
+    dhw_draw_volume_l(equipment_name, total_kg_s, pre_step_density_kg_m3, dt)?;
+    dhw_draw_volume_l(
+        equipment_name,
+        total_kg_s,
+        STORAGE_OBSERVER_DENSITY_FLOOR_KG_M3,
+        dt,
+    )?;
+    Ok(())
+}
+
+/// Volumetric DHW draw [L] recorded by a storage heater's observer, evaluated
+/// at the post-step top-node temperature's density.
+pub(crate) fn storage_observer_draw_volume_l(
+    equipment_name: &str,
+    total_kg_s: f64,
+    post_step_top_temp_c: f64,
+    dt: Duration,
+) -> crate::Result<f64> {
+    dhw_draw_volume_l(
+        equipment_name,
+        total_kg_s,
+        hares_physics::water_density_kg_m3(post_step_top_temp_c),
+        dt,
+    )
+}
+
 /// Validate a checkpointed runtime usage multiplier and return its canonical
 /// value, naming the equipment when a corrupt value is restored.
 pub(crate) fn restore_runtime_usage_multiplier(

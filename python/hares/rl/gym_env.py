@@ -296,6 +296,50 @@ def validated_bounds_overrides(
             )
 
 
+# The reserved action-target vocabulary and the fields each accepts, the
+# canonical peer of the engine's ActionPlan target/signal-kind pairing.
+_RESERVED_TARGET_FIELDS: dict[str, tuple[str, ...]] = {
+    "@plug_loads": ("multiplier", "usage_multiplier"),
+    "@appliances": ("multiplier", "usage_multiplier"),
+    "@water_heaters": ("multiplier", "usage_multiplier"),
+    "@occupancy": ("occupancy_multiplier", "multiplier"),
+    "@natural_ventilation": ("open_fraction", "natural_ventilation_open_fraction"),
+}
+_RESERVED_TARGET_SIGNAL_TYPES: dict[str, str] = {
+    "@plug_loads": "UsageMultiplier",
+    "@appliances": "UsageMultiplier",
+    "@water_heaters": "UsageMultiplier",
+    "@occupancy": "OccupancyMultiplier",
+    "@natural_ventilation": "NaturalVentilationOpenFraction",
+}
+_USAGE_GROUP_TARGETS: frozenset[str] = frozenset(
+    {"@plug_loads", "@appliances", "@water_heaters"}
+)
+_OCCUPANCY_TARGET = "@occupancy"
+_NAT_VENT_TARGET = "@natural_ventilation"
+_NAT_VENT_FIELDS: frozenset[str] = frozenset(
+    {"open_fraction", "natural_ventilation_open_fraction"}
+)
+
+
+def _reserved_target_signal_type(equipment: str, fields: Sequence[str]) -> str:
+    """The signal type a reserved target compiles to, refusing an unknown
+    ``@`` target or a field outside its canonical vocabulary."""
+    expected = _RESERVED_TARGET_SIGNAL_TYPES.get(equipment)
+    if expected is None:
+        supported = ", ".join(sorted(_RESERVED_TARGET_SIGNAL_TYPES))
+        raise ValueError(
+            f"unknown reserved action target {equipment!r}; supported targets are {supported}"
+        )
+    allowed = _RESERVED_TARGET_FIELDS[equipment]
+    for field in fields:
+        if field.lower() not in allowed:
+            raise ValueError(
+                f"unsupported {expected} field {field!r} on reserved target {equipment!r}"
+            )
+    return expected
+
+
 def sorted_action_layout(
     action_space_config: Mapping[str, Sequence[str]],
 ) -> tuple[list[tuple[str, str]], dict[str, str]]:
@@ -305,7 +349,27 @@ def sorted_action_layout(
         fields = sorted(str(field) for field in action_space_config[equipment])
         if not fields:
             raise ValueError(f"action_space_config[{equipment!r}] must not be empty")
-        sig_type = _infer_signal_type(fields)
+        seen_fields: set[str] = set()
+        for field in fields:
+            normalized = field.lower()
+            if normalized in seen_fields:
+                raise ValueError(
+                    f"duplicate action field {field!r} on target {equipment!r}; "
+                    "field names are case-insensitive"
+                )
+            seen_fields.add(normalized)
+        if equipment.startswith("@"):
+            sig_type = _reserved_target_signal_type(equipment, fields)
+        else:
+            sig_type = _infer_signal_type(fields)
+            if sig_type in {
+                "OccupancyMultiplier",
+                "NaturalVentilationOpenFraction",
+            }:
+                raise ValueError(
+                    f"action_space_config[{equipment!r}] infers {sig_type}, which "
+                    "applies only to its reserved @-target"
+                )
         if (
             sig_type == "ThermalSetpoint"
             and not {field.lower() for field in fields} & _SETPOINT_FIELDS
@@ -356,6 +420,14 @@ def _infer_signal_type(fields: Sequence[str]) -> str:
         return "PowerLimit"
     if normalized & {"target_soc", "soc", "min_soc", "max_soc"}:
         return "SOCTarget"
+    if "occupancy_multiplier" in normalized:
+        return "OccupancyMultiplier"
+    if normalized & {"multiplier", "usage_multiplier"}:
+        for field in sorted(normalized - {"multiplier", "usage_multiplier"}):
+            raise ValueError(f"unsupported UsageMultiplier field {field!r}")
+        return "UsageMultiplier"
+    if normalized & _NAT_VENT_FIELDS:
+        return "NaturalVentilationOpenFraction"
     if normalized & {"fraction", "load_fraction"}:
         return "LoadFraction"
     if normalized & {"on_fraction", "duty_cycle", "period_s"}:
@@ -398,13 +470,18 @@ _ACTION_FIELD_BOUNDS: dict[str, tuple[float, float]] = {
     "min_rh": (0.0, 1.0),
     "min_soc": (0.0, 1.0),
     "mode": (-1.0, 12.0),
+    "multiplier": (0.0, 1.0e6),
+    "natural_ventilation_open_fraction": (0.0, 1.0),
+    "occupancy_multiplier": (0.0, 1.0e6),
     "on_fraction": (0.0, 1.0),
+    "open_fraction": (0.0, 1.0),
     "release": (0.0, 1.0),
     "setpoint_c": (-50.0, 80.0),
     "soc": (0.0, 1.0),
     "solar_only_charging": (0.0, 1.0),
     "target_rh": (0.0, 1.0),
     "target_soc": (0.0, 1.0),
+    "usage_multiplier": (0.0, 1.0e6),
     "var": (-1.0e6, 1.0e6),
 }
 
@@ -417,7 +494,9 @@ def field_bounds(field: str) -> tuple[float, float]:
 
 
 def action_bounds(dwelling: PyDwelling, equipment: str, field: str) -> tuple[float, float]:
-    """A deadband is held to the range of the target's thermostat class."""
+    """A deadband is held to the range of the target's thermostat class; the
+    operable-window target carries the release-enabled ``[-1, 1]`` interval so
+    ``ActionPlan.NAT_VENT_RELEASE`` is an accepted action value."""
     if field.lower() == "deadband_c":
         band = dwelling.thermostat_band_range(equipment)
         if band is None:
@@ -425,6 +504,8 @@ def action_bounds(dwelling: PyDwelling, equipment: str, field: str) -> tuple[flo
                 f"equipment {equipment!r} has no thermostat band for a deadband_c action"
             )
         return band
+    if equipment == _NAT_VENT_TARGET and field.lower() in _NAT_VENT_FIELDS:
+        return (float(ActionPlan.NAT_VENT_RELEASE), 1.0)
     return field_bounds(field)
 
 
@@ -624,7 +705,149 @@ def build_control_signal(signal_type: str, values: Mapping[str, float]) -> Any:
             enabled=lower.get("enabled", 0.0) >= 0.5,
             solar_only_charging=lower.get("solar_only_charging", 0.0) >= 0.5,
         )
+    if signal_type == "UsageMultiplier":
+        if "multiplier" in lower:
+            multiplier = lower["multiplier"]
+        elif "usage_multiplier" in lower:
+            multiplier = lower["usage_multiplier"]
+        else:
+            raise ValueError('UsageMultiplier requires a "multiplier" field')
+        return PyControlSignal.usage_multiplier(multiplier)
     raise ValueError(f"unsupported signal type: {signal_type!r}")
+
+
+def _alias_action_value(
+    values: Mapping[str, float], names: Sequence[str]
+) -> float:
+    lower = {key.lower(): value for key, value in values.items()}
+    for name in names:
+        if name in lower:
+            return lower[name]
+    raise ValueError(f"missing required field: one of {list(names)}")
+
+
+def _check_control(dwelling: PyDwelling, equipment: str, signal: Any) -> None:
+    """Refuse a signal the named equipment would refuse at queue time,
+    preserving a ``ValueError`` and mapping any other exception to one."""
+    try:
+        dwelling.check_control(equipment, signal)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def prepare_action_dispatch(
+    dwelling: PyDwelling,
+    action_layout: Sequence[tuple[str, str]],
+    signal_type_by_equipment: Mapping[str, str],
+    action_low: np.ndarray,
+    action_high: np.ndarray,
+    action: Sequence[float],
+) -> list[tuple[str, Any]]:
+    """Validate and prepare one dwelling's action row without changing the
+    dwelling, returning the ordered dispatch list the apply step consumes.
+
+    The screen is the compiled plan's own: finite values, exact integer
+    discrete codes, fail-closed rejection of a negative operable-window value
+    other than the exact release sentinel, then the per-column clip. Reserved
+    equipment groups expand against the live roster through the engine's typed
+    usage-group classification and every matched unit is capability-checked
+    before any mutation; ``@occupancy`` and ``@natural_ventilation`` produce
+    their dwelling setter payloads. A refused row leaves the dwelling
+    untouched.
+    """
+    raw = [float(value) for value in action]
+    release = float(ActionPlan.NAT_VENT_RELEASE)
+    for index, (equipment, field) in enumerate(action_layout):
+        value = raw[index]
+        if not math.isfinite(value):
+            raise ValueError(
+                f"action value at index {index} for {equipment}.{field} "
+                f"is not finite: {value}"
+            )
+        validate_discrete_action(
+            signal_type_by_equipment[equipment], field, value
+        )
+        if (
+            equipment == _NAT_VENT_TARGET
+            and field.lower() in _NAT_VENT_FIELDS
+            and value < 0.0
+            and value != release
+        ):
+            raise ValueError(
+                f"natural ventilation value at index {index} for {equipment}.{field} "
+                f"is negative ({value}): the only accepted negative value is "
+                f"{release} (release)"
+            )
+
+    clipped = np.clip(
+        np.asarray(raw, dtype=np.float64), action_low, action_high
+    )
+    action_values: dict[str, dict[str, float]] = {}
+    for (equipment, field), value in zip(
+        action_layout, clipped, strict=True
+    ):
+        action_values.setdefault(equipment, {})[field] = float(value)
+
+    dispatch: list[tuple[str, Any]] = []
+    for equipment in sorted(action_values):
+        values = action_values[equipment]
+        if equipment in _USAGE_GROUP_TARGETS:
+            signal = build_control_signal(
+                signal_type_by_equipment[equipment], values
+            )
+            for member in dwelling.usage_group_targets(equipment):
+                _check_control(dwelling, member, signal)
+                dispatch.append((member, signal))
+        elif equipment == _OCCUPANCY_TARGET:
+            multiplier = _alias_action_value(
+                values, ("occupancy_multiplier", "multiplier")
+            )
+            if not math.isfinite(multiplier) or multiplier < 0.0:
+                raise ValueError(
+                    f"occupancy_multiplier must be finite and >= 0, got {multiplier}"
+                )
+            dispatch.append((equipment, multiplier))
+        elif equipment == _NAT_VENT_TARGET:
+            value = _alias_action_value(
+                values, ("open_fraction", "natural_ventilation_open_fraction")
+            )
+            if value == release:
+                override: float | None = None
+            elif not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ValueError(
+                    "natural_ventilation_open_fraction_override must be finite "
+                    f"and in [0, 1], got {value}"
+                )
+            else:
+                override = value
+            dispatch.append((equipment, override))
+        else:
+            signal = build_control_signal(
+                signal_type_by_equipment[equipment], values
+            )
+            _check_control(dwelling, equipment, signal)
+            dispatch.append((equipment, signal))
+    return dispatch
+
+
+def apply_action_dispatch(
+    dwelling: PyDwelling,
+    action_layout: Sequence[tuple[str, str]],
+    action: Sequence[float],
+    dispatch: Sequence[tuple[str, Any]],
+) -> None:
+    """Record the row's clamp count through the extension's counted clip,
+    then dispatch every prepared equipment signal and dwelling setter."""
+    clip_action(dwelling, [float(value) for value in action], list(action_layout))
+    for target, payload in dispatch:
+        if target == _OCCUPANCY_TARGET:
+            dwelling.set_occupancy_multiplier(payload)
+        elif target == _NAT_VENT_TARGET:
+            dwelling.set_natural_ventilation_open_fraction_override(payload)
+        else:
+            dwelling.apply_control(target, payload)
 
 
 def drain_step_warnings(dwelling: Any) -> tuple[int, list[str]]:
@@ -804,46 +1027,24 @@ class DwellingGymEnv(_GYM_BASE):
         return row
 
     def _apply_action(self, action: np.ndarray) -> None:
-        # Validate finiteness, discrete codes, and every equipment's signal
-        # before clamping/counting or mutating any equipment on the dwelling,
+        # Validate finiteness, discrete codes, every equipment/group signal and
+        # dwelling target before clamping/counting or mutating the dwelling,
         # matching VecDwellingGymEnv and native ActionPlan atomic row validation.
         raw = [float(value) for value in action]
-        for index, ((equipment, field), value) in enumerate(
-            zip(self._action_layout, raw, strict=True)
-        ):
-            if not math.isfinite(value):
-                raise ValueError(
-                    f"action value at index {index} for {equipment}.{field} "
-                    f"is not finite: {value}"
-                )
-            validate_discrete_action(
-                self._signal_type_by_equipment[equipment], field, value
-            )
-        clipped = np.clip(action, self._action_low_arr, self._action_high_arr)
-        action_values: dict[str, dict[str, float]] = {}
-        for (equipment, field), value in zip(self._action_layout, clipped, strict=True):
-            action_values.setdefault(equipment, {})[field] = float(value)
-
-        signals: list[tuple[str, Any]] = []
-        for equipment in sorted(action_values):
-            signal = build_control_signal(
-                self._signal_type_by_equipment[equipment],
-                action_values[equipment],
-            )
-            try:
-                self._dwelling.check_control(equipment, signal)
-            except ValueError:
-                raise
-            except Exception as exc:
-                raise ValueError(str(exc)) from exc
-            signals.append((equipment, signal))
-
-        # The extension clamps each continuous value to the declared bounds
-        # and counts the clamped values on the dwelling's run health, in
-        # every build: the same record the batch path's steps carry.
-        clip_action(self._dwelling, raw, self._action_layout)
-        for equipment, signal in signals:
-            self._dwelling.apply_control(equipment, signal)
+        dispatch = prepare_action_dispatch(
+            self._dwelling,
+            self._action_layout,
+            self._signal_type_by_equipment,
+            self._action_low_arr,
+            self._action_high_arr,
+            raw,
+        )
+        apply_action_dispatch(
+            self._dwelling,
+            self._action_layout,
+            raw,
+            dispatch,
+        )
 
     def reset(
         self,

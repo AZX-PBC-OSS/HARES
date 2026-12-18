@@ -2426,6 +2426,17 @@ fn storage_draw_volume_validation_is_atomic_at_density_boundary() {
                     "{}: a completed step must publish the validated draw",
                     kind.label()
                 );
+                let top_temp_c = wh
+                    .telemetry()
+                    .get("tank_node_0_c")
+                    .expect("storage tank publishes its top-node temperature");
+                let observer_volume_l =
+                    fixture_kg_s * 60.0 / water_density_kg_m3(top_temp_c) * 1000.0;
+                assert!(
+                    observer_volume_l.is_finite(),
+                    "{}: a completed step must not accumulate a non-finite observer volume",
+                    kind.label()
+                );
             }
             Err(err) => {
                 assert!(

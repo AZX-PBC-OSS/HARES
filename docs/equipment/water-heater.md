@@ -78,8 +78,8 @@ graph LR
   step, before TMV mixing, the tank or tankless solve, the draw tracker, any
   fluid or thermal port contribution, and telemetry. A multiplier of `1.0`
   passes both streams through bitwise unchanged; non-finite draws, conversions,
-  draw volumes, or tankless hot-side demand fail closed before tank state
-  mutates or a port is written
+  draw volumes, tankless hot-side demand, or tankless fuel input fail closed
+  before tank state mutates or a port is written
 
 ## Reactive Power
 

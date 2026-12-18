@@ -1510,6 +1510,86 @@ once. The EV driver's behavioural defaults are named SI constants
 (`ev_driver::defaults`) written from the documented values (30 mi,
 30 mph, 20 mi, 6.6 kW); no value moved.
 
+## Runtime multipliers scale loads, DHW draws, occupancy, and operable windows once
+
+The runtime multiplier controls are persistent zero-order-hold state: every
+piece starts at its neutral value (`1.0` for the usage and occupancy
+multipliers, `None` for the operable-window override), latches until replaced,
+survives no-action steps, stochastic resets, checkpoints, and `SteppableFleet`
+snapshots, returns to neutral on a full rebuild (`reset_with_seed` or fresh
+construction), and is released by writing its neutral value. `ControlSignal::UsageMultiplier` validates a finite
+factor `>= 0.0` (canonicalizing `-0.0` to `+0.0`; factors above `1.0` are
+supported) and carries the `Schedule` priority tier.
+
+**Loads.** `ScheduledLoad`, `EventBasedLoad`, and `WetAppliance` keep a
+separate runtime usage multiplier beside any configured schedule
+`usage_multiplier`, so `resolved_parameters()` reports the configured baseline
+unchanged. The multiplier is applied once to the base power on the electric
+and fuel schedule and event-cycle paths, orthogonally to `LoadFraction` and
+leaving absolute `PowerSetpoint` values unscaled: `let scaled = if m == 1.0 {
+base } else { base * m };`. The explicit `1.0` branch is bitwise pass-through,
+an event or stochastic schedule still advances its RNG, replay cursors, and
+phase timing at `m == 0.0`, and a non-finite product fails closed before any
+port write. `expected_mean_power_w()` carries the same multiplier, and
+restoring an equipment checkpoint clears the transient
+`power_setpoint_override`.
+
+**Water heaters.** All five water heater models (`HeatPumpWH`, `ResistanceWH`,
+`GasWH`, `TanklessWH`, `IndirectTank`) route their fixture and untempered
+appliance draw streams through one `water_heater::scale_dhw_draws` helper
+immediately after reading the fixture, appliance, and mains sources and before
+the total-flow sum, tempering valve, tank or tankless solve, draw-volume
+tracker, fluid port contribution, and telemetry. At `m == 1.0` both streams
+pass through on bits; otherwise both streams scale once. Before control or
+tank state mutates, each storage model validates its scaled streams and the
+pre-step mass-to-volume and draw-volume calculations through
+`water_heater::validate_storage_draw_volumes_l`, which also checks the mass-time
+load against the observer density floor so the post-step observer volume is
+finite. After the tank solve, `water_heater::storage_observer_draw_volume_l`
+records the volume at the established post-step top-node density, preserving
+default behavior there as well. Tankless hot-side demand and fuel input are
+likewise validated before its tracker or ports. Because the multiplier scales
+only the draw and `LoadFraction` remains strictly on heating duty, a wet
+appliance also holding a usage multiplier scales its water-heater draw once,
+never squared.
+Restoring a water heater checkpoint clears its transient `ctrl_load_fraction`
+and `TanklessWH.power_limit_w`.
+
+**Occupancy.** `Dwelling` validates the occupancy multiplier as finite and
+`>= 0.0` (canonicalizing `-0.0` to `+0.0`). One shared calculation computes
+`base = fraction * occupancy_scale` and, when the multiplier is not exactly
+`1.0`, `base * occupancy_multiplier`; that single count drives
+`apply_occupancy_gains()`, `Telemetry.occupants_present`, and the
+`OccupantsPresent` observation, and the count and all three gain channels are
+checked for finiteness before any port write. The value rides
+`DwellingCheckpoint`; `load_checkpoint` replaces it after pre-mutation
+validation, while `restore_building_state` keeps the new segment's default.
+
+**Operable windows.** `Dwelling` validates the open-fraction override as
+finite in `[0.0, 1.0]` (canonicalizing `-0.0` to `+0.0`) or `None`. The
+precedence is exact across the four policies:
+
+- `no_vent` always yields `0.0`; the override is stored but cannot enable the
+  airflow network.
+- `automatic_comfort` with `Some(f)` replaces
+  `config.open_fraction * schedule_factor` with `f` directly and skips schedule
+  evaluation while still enforcing the policy's temperature gate
+  (`T_in > t_base_c` and `T_out < T_in`) and post-AFN adjustment.
+- `scheduled` with `Some(f)` replaces
+  `config.open_fraction * schedule_factor` with `f` directly and skips schedule
+  evaluation.
+- `forced_open` with `Some(f)` replaces `config.open_fraction` with `f`.
+
+Across every active policy, `UnavailablePeriod(Some(false))` still forces
+`0.0`, the outdoor temperature and humidity cutoffs, the predictive and actual
+port HVAC interlock (`close_on_hvac`), and `max_ach` remain authoritative;
+`None` executes the legacy arithmetic bit-for-bit, `Some(0.0)` short-circuits
+the airflow solve, and zero-aperture or unconfigured homes remain zero-flow
+no-ops. `AirflowIdentity` keys the override bitwise and keys
+`nv_schedule_fraction` as `None` while overridden, so schedule transitions hit
+the airflow cache while any override change misses. The override rides
+`ThermalSnapshot` across both checkpoints and building-state restores.
+
 ## Natural ventilation is the EnergyPlus AirflowNetwork single-zone model
 
 The natural-ventilation model in

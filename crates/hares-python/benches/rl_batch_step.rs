@@ -317,6 +317,78 @@ fn bench_rl_batch_step(c: &mut Criterion) {
     });
 }
 
+/// One steppable-fleet benchmark's action columns and per-home rows.
+struct SteppableActionSpec {
+    layout: Vec<(String, String)>,
+    signal_types: HashMap<String, String>,
+    bounds: Vec<(f64, f64)>,
+    rows: Vec<Vec<f64>>,
+}
+
+impl SteppableActionSpec {
+    fn setpoint(n_homes: usize) -> Self {
+        Self {
+            layout: vec![("Gas Furnace".to_string(), "heating_setpoint_c".to_string())],
+            signal_types: HashMap::from([(
+                "Gas Furnace".to_string(),
+                "ThermalSetpoint".to_string(),
+            )]),
+            bounds: vec![ACTION_BOUNDS],
+            rows: (0..n_homes)
+                .map(|index| vec![if index % 2 == 0 { 21.0 } else { 20.0 }])
+                .collect(),
+        }
+    }
+
+    /// The five-column reserved-target matrix: equipment groups, occupancy
+    /// multiplier, and the release-enabled operable-window override.
+    fn runtime_multipliers(n_homes: usize) -> Self {
+        let layout = [
+            ("@plug_loads", "multiplier", "UsageMultiplier"),
+            ("@appliances", "multiplier", "UsageMultiplier"),
+            ("@water_heaters", "multiplier", "UsageMultiplier"),
+            ("@occupancy", "occupancy_multiplier", "OccupancyMultiplier"),
+            (
+                "@natural_ventilation",
+                "open_fraction",
+                "NaturalVentilationOpenFraction",
+            ),
+        ];
+        let rows = (0..n_homes)
+            .map(|index| {
+                if index % 2 == 0 {
+                    vec![1.25, 0.8, 1.1, 1.5, 0.6]
+                } else {
+                    vec![0.95, 1.2, 0.9, 0.8, -1.0]
+                }
+            })
+            .collect();
+        Self {
+            layout: layout
+                .iter()
+                .map(|(target, field, _)| ((*target).to_string(), (*field).to_string()))
+                .collect(),
+            signal_types: layout
+                .iter()
+                .map(|(target, _, signal_type)| ((*target).to_string(), (*signal_type).to_string()))
+                .collect(),
+            bounds: vec![(0.0, 3.0), (0.0, 3.0), (0.0, 3.0), (0.0, 3.0), (-1.0, 1.0)],
+            rows,
+        }
+    }
+
+    fn columns(&self) -> usize {
+        self.layout.len()
+    }
+
+    fn flat_actions(&self) -> Vec<f64> {
+        self.rows
+            .iter()
+            .flat_map(|row| row.iter().copied())
+            .collect()
+    }
+}
+
 /// The 598-home mixed-roster fleet benchmark: alternating plain and
 /// PV+battery HPXML homes share one weather file and schedule, with per-home
 /// action rows and grid voltages filling dual meter and diagnostic output
@@ -338,7 +410,12 @@ struct SteppableFleetBench {
 }
 
 impl SteppableFleetBench {
-    fn new(py: Python<'_>, n_homes: usize, weather: &Bound<'_, PyAny>) -> PyResult<Self> {
+    fn new(
+        py: Python<'_>,
+        n_homes: usize,
+        weather: &Bound<'_, PyAny>,
+        spec: SteppableActionSpec,
+    ) -> PyResult<Self> {
         let base_path = repo_path("tests/fixtures/hpxml/ochre_samples/base.xml");
         let battery_path = repo_path("data/examples/pv_battery_example.xml");
         let schedule_path = repo_path("data/examples/BEopt_example_schedule.csv");
@@ -389,14 +466,13 @@ impl SteppableFleetBench {
         let diagnostic_fields = PyList::new(py, MIXED_DIAGNOSTIC_FIELDS)?;
         let meter_plan = Py::new(py, fleet.observation_plan(meter_fields.as_any())?)?;
         let diagnostic_plan = Py::new(py, fleet.observation_plan(diagnostic_fields.as_any())?)?;
-        let actions_data: Vec<f64> = (0..n_homes)
-            .map(|index| if index % 2 == 0 { 21.0 } else { 20.0 })
-            .collect();
+        let columns = spec.columns();
+        let actions_data = spec.flat_actions();
         let voltages_data: Vec<f64> = (0..n_homes)
             .map(|index| if index % 2 == 0 { 0.98 } else { 1.02 })
             .collect();
         let actions = PyArray1::from_slice(py, &actions_data)
-            .reshape([n_homes, 1])?
+            .reshape([n_homes, columns])?
             .into_any()
             .unbind();
         let voltages = PyArray1::from_slice(py, &voltages_data).into_any().unbind();
@@ -424,11 +500,7 @@ impl SteppableFleetBench {
         let outputs = PyList::new(py, [meter_pair, diagnostic_pair])?.unbind();
         let action_plan = Py::new(
             py,
-            PyActionPlan::new(
-                vec![("Gas Furnace".to_string(), "heating_setpoint_c".to_string())],
-                HashMap::from([("Gas Furnace".to_string(), "ThermalSetpoint".to_string())]),
-                vec![ACTION_BOUNDS],
-            )?,
+            PyActionPlan::new(spec.layout, spec.signal_types, spec.bounds)?,
         )?;
         Ok(Self {
             fleet,
@@ -528,13 +600,18 @@ impl SteppableFleetBench {
         let before = read_allocations();
         self.engine_step(py)?;
         let engine_allocations = read_allocations().saturating_sub(before);
+        assert_eq!(
+            engine_allocations, 0,
+            "the engine-only steady-state step must make zero calling-thread allocations, \
+             got {engine_allocations}"
+        );
 
         self.restore(py, snapshot)?;
         Ok((engine_allocations, python_allocations))
     }
 }
 
-fn bench_steppable_fleet_step(c: &mut Criterion) {
+fn run_steppable_fleet_bench(c: &mut Criterion, group_name: &str, spec: SteppableActionSpec) {
     Python::attach(|py| {
         let weather_path = repo_path("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw");
         let weather = py
@@ -545,7 +622,7 @@ fn bench_steppable_fleet_step(c: &mut Criterion) {
             )
             .expect("the shared weather parses");
 
-        let mut fleet = SteppableFleetBench::new(py, MIXED_FLEET_HOMES, &weather)
+        let mut fleet = SteppableFleetBench::new(py, MIXED_FLEET_HOMES, &weather, spec)
             .expect("the mixed-roster benchmark fleet builds");
         let snapshot = fleet
             .checked_warmup(py)
@@ -555,11 +632,11 @@ fn bench_steppable_fleet_step(c: &mut Criterion) {
             .expect("the steady-state allocation measurement steps succeed");
         let label = format!("{MIXED_FLEET_HOMES}_mixed_homes");
         eprintln!(
-            "steppable_fleet_step/{label}: engine_only {engine_allocations} calling-thread \
+            "{group_name}/{label}: engine_only {engine_allocations} calling-thread \
              allocations/step, python_buffers {python_allocations} calling-thread allocations/step"
         );
 
-        let mut group = c.benchmark_group("steppable_fleet_step");
+        let mut group = c.benchmark_group(group_name);
         group.sample_size(10);
         group.warm_up_time(Duration::from_secs(2));
         group.measurement_time(Duration::from_secs(5));
@@ -605,5 +682,27 @@ fn bench_steppable_fleet_step(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_rl_batch_step, bench_steppable_fleet_step);
+fn bench_steppable_fleet_step(c: &mut Criterion) {
+    run_steppable_fleet_bench(
+        c,
+        "steppable_fleet_step",
+        SteppableActionSpec::setpoint(MIXED_FLEET_HOMES),
+    );
+}
+
+fn bench_runtime_multipliers(c: &mut Criterion) {
+    run_steppable_fleet_bench(
+        c,
+        "runtime_multipliers",
+        SteppableActionSpec::runtime_multipliers(MIXED_FLEET_HOMES),
+    );
+}
+
+criterion_group!(
+    benches,
+    bench_rl_batch_step,
+    bench_steppable_fleet_step,
+    bench_runtime_multipliers
+);
+
 criterion_main!(benches);

@@ -173,7 +173,7 @@ fn active_power_w(dwelling: &Dwelling, name: &str) -> f64 {
         .equipment()
         .iter()
         .find(|eq| eq.descriptor().name == name)
-        .unwrap_or_else(|| panic!("probe '{name}' missing from the dwelling"))
+        .unwrap_or_else(|| panic!("equipment '{name}' missing from the dwelling"))
         .telemetry()
         .get(tk::ACTIVE_POWER_KW)
         .expect("event load publishes active power")
@@ -183,18 +183,23 @@ fn is_on(dwelling: &Dwelling, name: &str) -> bool {
     active_power_w(dwelling, name) > 0.0
 }
 
+const RUNTIME_MULTIPLIER_LOAD: &str = "EventBasedLoad";
+
 #[test]
 fn usage_multiplier_dispatches_through_dwelling_and_holds_across_steps() {
-    let mut reference = build(&[PROBE_A]);
-    let mut doubled = build(&[PROBE_A]);
-    doubled.apply_control(PROBE_A, ControlSignal::UsageMultiplier { multiplier: 2.0 });
+    let mut reference = build(&[RUNTIME_MULTIPLIER_LOAD]);
+    let mut doubled = build(&[RUNTIME_MULTIPLIER_LOAD]);
+    doubled.apply_control(
+        RUNTIME_MULTIPLIER_LOAD,
+        ControlSignal::UsageMultiplier { multiplier: 2.0 },
+    );
     let mut saw_active_event = false;
 
     for _ in 0..STEPS {
         reference.step().expect("reference step");
         doubled.step().expect("doubled step");
-        let reference_w = active_power_w(&reference, PROBE_A);
-        let doubled_w = active_power_w(&doubled, PROBE_A);
+        let reference_w = active_power_w(&reference, RUNTIME_MULTIPLIER_LOAD);
+        let doubled_w = active_power_w(&doubled, RUNTIME_MULTIPLIER_LOAD);
         saw_active_event |= reference_w > 0.0;
         assert_eq!(
             doubled_w.to_bits(),

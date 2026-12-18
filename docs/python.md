@@ -692,6 +692,71 @@ the same four snake_case (`daily_profile`, `column_ref`,
 `forced_open` with its `open_fraction`, not a constant schedule, and a
 `kind = "constant"` dict is refused with that guidance.
 
+At runtime, `Dwelling.natural_ventilation_open_fraction_override` reads and
+`Dwelling.set_natural_ventilation_open_fraction_override(fraction)` sets (or
+clears, with `None`) an operable-window opening-fraction override. A value
+must be finite and in `[0.0, 1.0]` (`-0.0` canonicalizes to `+0.0`); a refusal
+raises `ValueError` and leaves the previous override unchanged. While set,
+`Some(f)` replaces the policy's configured fraction and skips schedule
+evaluation while `no_vent`, `UnavailablePeriod`, the outdoor cutoffs, the
+`automatic_comfort` temperature gate and adjustment, the HVAC interlock
+(`close_on_hvac`), and `max_ach` remain authoritative; `None` restores the
+configured arithmetic exactly. The override survives checkpoints and
+`SteppableFleet` snapshots.
+
+## Runtime multipliers
+
+The runtime multiplier controls are persistent latched state that starts at
+`1.0` (`None` for the operable-window override), survives steps and checkpoints,
+and returns to neutral on a full rebuild (`reset_with_seed` or fresh
+construction):
+
+- `ControlSignal.usage_multiplier(multiplier)` (and the matching
+  `DispatchRequest.usage_multiplier` / `Signal.UsageMultiplier` shapes) accepts
+  a finite factor `>= 0.0`, canonicalizes `-0.0` to `+0.0`, and accepts factors
+  above `1.0`. It scales scheduled loads, event-driven and wet appliances, and
+  all five water heater models. The multiplier is applied once at the load that
+  draws the power or water: `load_fraction` remains orthogonal on load power and
+  heating duty, absolute power setpoints are unscaled, and an explicit `1.0`
+  is an exact pass-through. Sending `1.0` releases the override.
+- `Dwelling.occupancy_multiplier` reads and
+  `Dwelling.set_occupancy_multiplier(multiplier)` sets the occupancy factor
+  (finite and `>= 0.0`, `-0.0` canonicalized to `+0.0`, `ValueError` on a
+  refusal leaving the previous value untouched). It scales the scheduled
+  occupant count that drives occupancy gains, `Telemetry.occupants_present` and
+  the `OccupantsPresent` observation from one shared product.
+- `Dwelling.natural_ventilation_open_fraction_override` and its setter layer
+  the operable-window override described under "Natural ventilation".
+
+`ActionPlan` compiles five reserved `@`-prefixed action targets beside the
+named equipment targets, validated in Phase 1 before any dwelling mutates:
+
+| Target | Signal type | Fields | Bounds |
+|--------|-------------|--------|--------|
+| `@plug_loads` | `UsageMultiplier` | `multiplier`, `usage_multiplier` | non-negative, finite |
+| `@appliances` | `UsageMultiplier` | `multiplier`, `usage_multiplier` | non-negative, finite |
+| `@water_heaters` | `UsageMultiplier` | `multiplier`, `usage_multiplier` | non-negative, finite |
+| `@occupancy` | `OccupancyMultiplier` | `occupancy_multiplier`, `multiplier` | non-negative, finite |
+| `@natural_ventilation` | `NaturalVentilationOpenFraction` | `open_fraction`, `natural_ventilation_open_fraction` | `[lo, hi]` in `[0, 1]`, or release-enabled `lo == -1.0`, `0.0 <= hi <= 1.0` |
+
+`ActionPlan.NAT_VENT_RELEASE` is `-1.0`. On a release-enabled column the exact
+`-1.0` decodes to `None` (release) before clamping, every other negative value
+fails closed with `ValueError`, and nonnegative values clamp to `Some(f)` in
+`[0, hi]`. `@plug_loads` expands to scheduled plug loads, `@appliances` to
+event-driven and wet appliances plus scheduled refrigeration, cooking, laundry
+and dishwasher loads, and `@water_heaters` to every water heater model
+including `IndirectTank`; `ProtocolBridge` belongs to no group and an empty
+group is an explicit no-op. Equipment-group expansion is the engine's typed
+`Equipment::usage_group` classification, capability-checked for every matched
+unit before any mutation, and cached per `(plan identity, roster epoch)` for
+zero steady-state batch allocations. `Dwelling.usage_group_targets(target)`
+reads the sorted roster names an equipment-group target addresses on the live
+dwelling (an absent group returns an empty list; a non-group target raises
+`ValueError`). The same Phase-1 validation and Phase-2 apply semantics serve
+`batch_step`, `batch_step_with_plan`, `SteppableFleet.step_into_buffers`, and
+both Gym environments. Unknown `@` targets, mismatched signal types, and
+fields outside a target's vocabulary fail closed at compile time.
+
 ## Python-implemented equipment
 
 `hares.CustomEquipment` is a subclassable base class for a physical
@@ -968,12 +1033,24 @@ build; the count is exposed with the run's `RunResult`, alongside the other
 run-total counters. On every path, a discrete action column (`mode`,
 `level`, `duration_s_present`, `release`) is validated as an exact integer
 within its declared bounds and is never clipped; an invalid value is refused
-before any dwelling steps. The reward contract is one default on both
-environments:
-`reward_fn=None` pays minus the step's net electric power in **kW**,
-converted once from the step dict's `net_electric_power_w` in **W** (a 1 kW
-step pays -1.0), and a custom `reward_fn` reads the same context's watts
-and owns its own scale. An episode's truncating step finalises the run
+before any dwelling steps. Action columns may target equipment names or the
+five reserved `@`-prefixed targets through the same action-field vocabulary as
+`ActionPlan`: `multiplier` / `usage_multiplier` (usage multiplier),
+`occupancy_multiplier` (occupancy multiplier), and `open_fraction` /
+`natural_ventilation_open_fraction` (operable-window override). The Gym action
+space gives `@natural_ventilation` the release-enabled `[-1.0, 1.0]` interval
+so `ActionPlan.NAT_VENT_RELEASE` is an accepted action, rejects any other
+negative value before clamping, and uses the non-negative multiplier bounds
+for the multiplier fields; `field_bounds` and `field_bounds_table` carry the
+canonical field bounds. The single-dwelling environment and every vector path
+(compiled fast path, legacy batch step, and pure-Python fallback) expand
+equipment groups against the live roster and apply the dwelling targets with
+the same atomic validation and clamp counting as the compiled plan. The reward
+contract is one default on both environments: `reward_fn=None` pays minus the
+step's net electric power in **kW**, converted once from the step dict's
+`net_electric_power_w` in **W** (a 1 kW step pays -1.0), and a custom
+`reward_fn` reads the same context's watts and owns its own scale. An episode's
+truncating step finalises the run
 through `finish()`; the finished `RunResult` is the wrapper's `run_result`
 (one dwelling) or `run_results` (the vector), and the underlying dwellings
 are reachable (`env.dwelling`, `envs`), so `health()` reads at any step.
@@ -1091,14 +1168,18 @@ The lower-level `ActionPlan` + `batch_step_with_plan` pair is the
 precompiled action-plan path for the same contract: `ActionPlan(action_layout,
 signal_type_by_equipment, action_bounds)` validates the layout once
 (duplicate and case-variant duplicate fields, removed action keys, unknown
-signal types, a `deadband_c` column with no setpoint, an unknown
-`ReactiveSetpoint` field, a `release` column on any signal kind other than
-`ReactiveSetpoint`, a `ReactiveSetpoint` without its `var` column, a
-missing required `mode`/`level` column, a
-`duration_s_present` without a `duration_s`, malformed bounds) and
-`batch_step_with_plan(dwellings, actions, plans, plan, obs_out,
-include_step_dict=False)` steps with two lock acquisitions per environment
-on the Rayon pool and deterministic target order. Precompiling eliminates
+signal types and unknown reserved `@` targets, a `deadband_c` column with no
+setpoint, an unknown `ReactiveSetpoint` field, a `release` column on any signal
+kind other than `ReactiveSetpoint`, a `ReactiveSetpoint` without its `var`
+column, a missing required `mode`/`level`/`multiplier`/`occupancy_multiplier`/
+`open_fraction` column, a `duration_s_present` without a `duration_s`,
+malformed bounds, negative multiplier bounds, and operable-window bounds
+outside `[0, 1]` unless release-enabled) and `ActionPlan.NAT_VENT_RELEASE`
+exposes the operable-window release sentinel. `batch_step_with_plan(dwellings,
+actions, plans, plan, obs_out, include_step_dict=False)` steps with two lock
+acquisitions per environment on the Rayon pool and deterministic target order,
+expanding the reserved equipment groups per dwelling in Phase 1. Precompiling
+eliminates
 per-step Python action-layout and bounds marshaling and plan compilation,
 reducing calling-thread allocations 2-3x on eligible batches, while total
 wall-clock latency remains governed by Rayon step execution on small
@@ -1588,6 +1669,23 @@ Maturin builds against the Python in the active virtualenv. Verify with
 `uv run python --version`: it should be 3.12.x or 3.13.x.
 
 ## Numeric changes
+
+- 2026-12-18: Runtime multipliers for loads, DHW draws, occupancy, and
+  operable windows. `ControlSignal::UsageMultiplier` (appended as the last
+  signal variant), `Dwelling` occupancy multiplier, and the operable-window
+  open-fraction override are persistent latched state with default `1.0`/
+  `None`, so every default-multiplier run keeps bitwise 0-ULP parity with all
+  twelve `frame_golden` manifests and the sixty-four OCHRE parity checks.
+  Checkpoint schema version moves from `35` to `36` (re-pinning the schema
+  digest and fuzz corpus), the thermal snapshot schema from `4` to `5`, the
+  `HARESFS\0` fleet envelope from `2` to `3`, and the seven equipment
+  checkpoint versions by one each (`ScheduledLoad` 2 to 3, `EventBasedLoad` /
+  `WetAppliance` 4 to 5, `HeatPumpWH` 6 to 7, `ResistanceWH` / `GasWH` /
+  `TanklessWH` 3 to 4, `IndirectTank` 2 to 3; `StratifiedTank` stays at 1).
+  `ActionPlan` adds the five reserved `@` targets and `NAT_VENT_RELEASE`,
+  and the Gym action vocabulary adds the multiplier and operable-window
+  fields with release-enabled operable-window bounds. See
+  [docs/PHYSICS_DECISIONS.md](PHYSICS_DECISIONS.md).
 
 - 2026-12-18: discrete multi-stage DX ideal-mode staging and top-stage
   rated reporting. Cooling and heating units with `TwoSpeedSetpoint`,

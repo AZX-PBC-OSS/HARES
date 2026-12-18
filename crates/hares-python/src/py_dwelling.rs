@@ -1663,7 +1663,7 @@ impl PyDwelling {
         let mut dwelling = self.acquire()?;
         dwelling
             .upgrade_panel(main_breaker_a, busbar_rating_a)
-            .map_err(electrical_mutation_error)?;
+            .map_err(state_mutation_error)?;
         Ok(())
     }
 
@@ -1678,8 +1678,74 @@ impl PyDwelling {
         let mut dwelling = self.acquire()?;
         dwelling
             .set_electrical_service(service)
-            .map_err(electrical_mutation_error)?;
+            .map_err(state_mutation_error)?;
         Ok(())
+    }
+
+    /// The runtime occupancy multiplier applied to the occupant count the
+    /// schedule carries and the occupancy-driven gains deposit. Starts at
+    /// `1.0`, survives steps and checkpoint round-trips, and is `1.0` again
+    /// after a full reset.
+    #[getter]
+    pub fn occupancy_multiplier(&self) -> PyResult<f64> {
+        let dwelling = self.acquire()?;
+        Ok(dwelling.occupancy_multiplier())
+    }
+
+    /// Replaces the runtime occupancy multiplier. The value must be finite
+    /// and `>= 0.0`; `-0.0` canonicalizes to `+0.0`. An invalid value raises
+    /// `ValueError` and leaves the previous multiplier unchanged.
+    pub fn set_occupancy_multiplier(&self, multiplier: f64) -> PyResult<()> {
+        let mut dwelling = self.acquire()?;
+        dwelling
+            .set_occupancy_multiplier(multiplier)
+            .map_err(state_mutation_error)?;
+        Ok(())
+    }
+
+    /// The runtime operable-window opening-fraction override, or `None` when
+    /// the configured natural-ventilation policy governs.
+    #[getter]
+    pub fn natural_ventilation_open_fraction_override(&self) -> PyResult<Option<f64>> {
+        let dwelling = self.acquire()?;
+        Ok(dwelling.natural_ventilation_open_fraction_override())
+    }
+
+    /// Sets (or clears, with `None`) the runtime operable-window
+    /// opening-fraction override. A `Some` value must be finite and in
+    /// `[0.0, 1.0]`; `-0.0` canonicalizes to `+0.0`. An invalid value raises
+    /// `ValueError` and leaves the previous override unchanged.
+    pub fn set_natural_ventilation_open_fraction_override(
+        &self,
+        fraction: Option<f64>,
+    ) -> PyResult<()> {
+        let mut dwelling = self.acquire()?;
+        dwelling
+            .set_natural_ventilation_open_fraction_override(fraction)
+            .map_err(state_mutation_error)?;
+        Ok(())
+    }
+
+    /// The sorted equipment names a reserved equipment-group action target
+    /// addresses on this dwelling's live roster, using the engine's own typed
+    /// usage-group classification. A target outside the three equipment
+    /// groups raises `ValueError`; an empty group returns an empty list.
+    pub fn usage_group_targets(&self, target: &str) -> PyResult<Vec<String>> {
+        let group =
+            hares_core::action_plan::usage_group_for_reserved_target(target).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "{target:?} is not a reserved equipment-group action target"
+                ))
+            })?;
+        let dwelling = self.acquire()?;
+        let mut names: Vec<String> = dwelling
+            .equipment()
+            .iter()
+            .filter(|equipment| equipment.usage_group() == Some(group))
+            .map(|equipment| equipment.descriptor().name.clone())
+            .collect();
+        names.sort_unstable();
+        Ok(names)
     }
 
     #[cfg(feature = "observe")]
@@ -3643,11 +3709,10 @@ fn panel_ampacity_from_py(value: &Bound<'_, PyAny>, argument: &str) -> PyResult<
     value.extract::<u32>()
 }
 
-/// Map an electrical-service mutation failure to Python: an invalid
-/// candidate is the caller's input error (``ValueError``), matching
-/// ``GridServiceConfig``'s service validation, and any other engine error
-/// keeps its [`to_py_err`] class.
-fn electrical_mutation_error(err: HaresError) -> PyErr {
+/// Map a state-mutation failure to Python: an invalid candidate or runtime
+/// multiplier is the caller's input error (``ValueError``), and any other
+/// engine error keeps its [`to_py_err`] class.
+fn state_mutation_error(err: HaresError) -> PyErr {
     match err {
         HaresError::InvalidState(message) => PyValueError::new_err(message),
         other => to_py_err(other),

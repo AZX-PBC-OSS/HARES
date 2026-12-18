@@ -529,8 +529,6 @@ impl Equipment for TanklessWH {
             water_density_kg_m3(inlet_temp_c),
             dt,
         )?;
-        self.draw_tracker
-            .accumulate(draw_volume_l, env.civil_time().hour());
 
         // The heat exchanger can only fire on real hot-side flow; every
         // non-firing branch adds no heat and passes water through at inlet.
@@ -566,6 +564,16 @@ impl Equipment for TanklessWH {
         };
 
         let fuel_input_w = thermal_output_w / self.efficiency_factor;
+        if !fuel_input_w.is_finite() {
+            return Err(HaresError::Equipment(format!(
+                "{}: tankless fuel input is non-finite: thermal output {thermal_output_w} W \
+                 at efficiency {}",
+                self.descriptor.name, self.efficiency_factor
+            )));
+        }
+        self.draw_tracker
+            .accumulate(draw_volume_l, env.civil_time().hour());
+
         let mut fuel_w_for_core = None;
         let mut parasitic_electric_w_reported = 0.0_f64;
         // An immediate island transfer energizes the bus for only part of
@@ -3004,6 +3012,35 @@ mod tests {
         let (thermal_w, outlet_c) = stepped_output(&mut eq, &env);
         assert_eq!(thermal_w, 0.0);
         assert_eq!(outlet_c, 20.0);
+    }
+
+    #[test]
+    fn fuel_input_overflow_fails_before_tracker_or_port_mutation() {
+        use hares_types::ControlSignal;
+
+        let mut typed = typed_config();
+        typed.energy_factor = Some(1e-6);
+        typed.heating_capacity_w = Some(f64::MAX);
+        typed.draw_flow_rate_kg_s = Some(1.0);
+        let cfg = config_from_typed(typed);
+        let mut eq = TanklessWH::new(cfg.clone());
+        eq.init(&cfg, &env()).unwrap();
+        eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: 1e300 })
+            .unwrap();
+        let before = eq.save_state().unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+
+        let err = eq
+            .step(&env(), Duration::from_secs(60), &mut ports)
+            .expect_err("a finite draw and hot-side demand can still overflow fuel input");
+
+        assert!(
+            err.to_string().contains("fuel input"),
+            "the error names the overflowing derived value: {err}"
+        );
+        assert_eq!(eq.save_state().unwrap(), before);
+        assert_eq!(eq.draw_tracker.current_hour_volume_l, 0.0);
+        assert_eq!(ports.fuel.get(FuelType::Gas), 0.0);
     }
 
     /// A custom fixture delivery temperature drives the tempered load, and an
