@@ -27,8 +27,9 @@ use crate::telemetry::ObservationWarnOnce;
 use hares_control::DispatchRequest;
 use hares_envelope::ThermalSnapshot;
 use hares_types::{
-    BusId, ElectricalSummary, EquipmentId, GridState, HaresError, OperatingMode, PriceSignal,
-    ReplayBlocker, SubBusGridState, ZoneId,
+    BusId, BusbarRule, ElectricalService, ElectricalStandard, ElectricalSummary, EquipmentId,
+    GridState, HaresError, OperatingMode, PriceSignal, ReplayBlocker, ServicePhase,
+    SubBusGridState, ZoneId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -226,7 +227,13 @@ use serde::{Deserialize, Serialize};
 /// network. The serde schema is unchanged (the input and LWR vectors keep
 /// their types); only the version gate moves. Checkpoints written by v33
 /// builds are rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 34;
+///
+/// v35: the electrical section carries the dwelling's live electrical
+/// service (the seven fields of [`ElectricalServiceCheckpoint`]), so a
+/// panel upgrade applied mid-run survives checkpoint and fleet snapshot
+/// restore. The new field changes the checkpoint schema. Checkpoints
+/// written by v34 builds are rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 35;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -380,7 +387,8 @@ pub struct ReportSection {
 /// last solve (the net powers the observation's power fields and the
 /// telemetry's totals report), the per-bus breakdown the per-bus telemetry
 /// and output columns read, the island imbalance the step's own accounting
-/// derived from that net, and the environment's committed grid view.
+/// derived from that net, the environment's committed grid view, and the
+/// live electrical service restored with the dwelling.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ElectricalCheckpoint {
     pub net_active_w: f64,
@@ -406,17 +414,94 @@ pub struct ElectricalCheckpoint {
     pub island_components: Vec<ElectricalIslandCheckpoint>,
     /// The environment grid view resolved at the restored step.
     pub grid: GridStateCheckpoint,
+    /// The live electrical service at the restored step: the panel
+    /// topology, voltages, standard, busbar rule and declared ampacities.
+    /// Restored through the dwelling's validated electrical-service funnel
+    /// so a mid-run panel upgrade survives the restart.
+    pub service: ElectricalServiceCheckpoint,
+}
+
+/// Serializable form of [`ElectricalService`]: the plain derived seven-field
+/// record carried by [`ElectricalCheckpoint`].
+///
+/// [`ElectricalService`]'s own `Deserialize` accepts a preset string or an
+/// explicit table through `deserialize_any`, which `serde_reflection`
+/// cannot trace. This record fixes the field layout the checkpoint schema
+/// pin covers. Conversion is lossless: every field is carried verbatim and
+/// revalidated through [`ElectricalService::validate`] on the way back.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ElectricalServiceCheckpoint {
+    /// The service's phase topology.
+    pub phase: ServicePhase,
+    /// Nominal line-to-neutral voltage in volts.
+    pub line_to_neutral_v: f64,
+    /// Nominal line-to-line voltage in volts, absent for single phase.
+    pub line_to_line_v: Option<f64>,
+    /// The installation standard the service follows.
+    pub standard: ElectricalStandard,
+    /// The interconnection rule a distributed source must satisfy.
+    pub busbar_rule: BusbarRule,
+    /// The main service breaker rating in amperes, when declared.
+    pub main_breaker_a: Option<u32>,
+    /// The busbar (panelboard) rating in amperes, when declared.
+    pub busbar_rating_a: Option<u32>,
+}
+
+impl From<ElectricalService> for ElectricalServiceCheckpoint {
+    fn from(service: ElectricalService) -> Self {
+        Self {
+            phase: service.phase,
+            line_to_neutral_v: service.line_to_neutral_v,
+            line_to_line_v: service.line_to_line_v,
+            standard: service.standard,
+            busbar_rule: service.busbar_rule,
+            main_breaker_a: service.main_breaker_a,
+            busbar_rating_a: service.busbar_rating_a,
+        }
+    }
+}
+
+impl ElectricalServiceCheckpoint {
+    /// Converts the record back to a validated [`ElectricalService`].
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::InvalidState`] naming the field and rule when the
+    /// decoded values fail [`ElectricalService::validate`].
+    pub fn to_service(&self) -> Result<ElectricalService, HaresError> {
+        let service = ElectricalService {
+            phase: self.phase,
+            line_to_neutral_v: self.line_to_neutral_v,
+            line_to_line_v: self.line_to_line_v,
+            standard: self.standard,
+            busbar_rule: self.busbar_rule,
+            main_breaker_a: self.main_breaker_a,
+            busbar_rating_a: self.busbar_rating_a,
+        };
+        service.validate()?;
+        Ok(service)
+    }
+}
+
+impl TryFrom<ElectricalServiceCheckpoint> for ElectricalService {
+    type Error = HaresError;
+
+    fn try_from(service: ElectricalServiceCheckpoint) -> Result<Self, Self::Error> {
+        service.to_service()
+    }
 }
 
 /// The environment grid view resolved at the checkpoint step: the
 /// island-formed main bus voltage and energization fraction and every
 /// declared sub-bus's island and energization state.
 ///
-/// The utility service voltage and frequency are run inputs, not checkpoint
-/// state: a restore reads frequency from the dwelling it restores into, and
-/// reconciles the between-steps `latest_env.grid.voltage_pu` from
+/// The grid frequency and per-unit voltage input are run inputs, not fields
+/// of this record: a restore reads frequency from the dwelling it restores
+/// into and reconciles the between-steps `latest_env.grid.voltage_pu` from
 /// [`GridStateCheckpoint::was_utility_outage`] so the restored view agrees
-/// with the checkpointed step. The fields carried are the step-resolved
+/// with the checkpointed step. The nominal service topology and voltages are
+/// live state carried separately by [`ElectricalCheckpoint`]'s `service`
+/// field. The fields carried here are the step-resolved
 /// outputs a between-steps bus read (the Python env dict's `grid_buses`, the
 /// observation's per-bus energization) reads before the next step
 /// re-resolves the grid.
@@ -698,7 +783,8 @@ impl DwellingCheckpoint {
     /// `env_equipment_core` (flows, state, and performance floats), the
     /// metrics accumulators, `prior_electrical_summary`, `electrical` (the
     /// aggregate fields, every nested per-bus and per-island-component value,
-    /// and the resolved grid view), health totals, and closed billing summaries.
+    /// the resolved grid view, and the live service), health totals, and closed
+    /// billing summaries.
     ///
     /// JSON has no `NaN` or `Infinity` representation, so `serde_json` encodes
     /// non-finite floats as `null`, which fails strict `f64` deserialization on
@@ -845,6 +931,7 @@ impl DwellingCheckpoint {
                 component.island_excess_w,
             )?;
         }
+        self.electrical.service.to_service()?;
         check_fraction(
             "electrical.grid.main_energized_fraction",
             self.electrical.grid.main_energized_fraction,
@@ -1089,8 +1176,8 @@ mod tests {
 
     use super::{
         ActorStateCheckpoint, CHECKPOINT_VERSION, DwellingCheckpoint, ElectricalCheckpoint,
-        EquipmentStateCheckpoint, FleetDwellingRuntimeState, GridStateCheckpoint,
-        ObservationWarnOnce, PriceSignal, ReportSection,
+        ElectricalServiceCheckpoint, EquipmentStateCheckpoint, FleetDwellingRuntimeState,
+        GridStateCheckpoint, ObservationWarnOnce, PriceSignal, ReportSection,
     };
     use hares_envelope::{THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalSnapshot};
     use hares_types::{BusId, ElectricalSummary, GridState, SubBusGridState, ZoneId};
@@ -1117,6 +1204,12 @@ mod tests {
 
     fn checkpoint_path() -> (tempfile::TempDir, std::path::PathBuf) {
         crate::temp_file::temp_file("checkpoint.json")
+    }
+
+    fn service_checkpoint() -> ElectricalServiceCheckpoint {
+        ElectricalServiceCheckpoint::from(
+            hares_types::ElectricalService::north_america_split_phase(),
+        )
     }
 
     /// A checkpoint with every field holding a distinct, non-default value.
@@ -1276,6 +1369,7 @@ mod tests {
                     main_energized_fraction: 0.75,
                     sub_buses: vec![SubBusGridState::islanded(BusId(1), 1.0)],
                 },
+                service: service_checkpoint(),
             },
             health: crate::health::RunHealth {
                 port_rollbacks: 1,
@@ -1344,9 +1438,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 34;
+    const PINNED_VERSION: u32 = 35;
     const PINNED_SCHEMA_SHA256: &str =
-        "9ade33a9e0c9f75c153d8227a164c560f6a21bca8875e7d32c3eb10909bf180e";
+        "eb4df779ca17ddda8cf47a7dd5937c818495149dbb6ba86c9239d42266418823";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -1371,6 +1465,16 @@ mod tests {
                 .map(|_| ())?;
             tracer
                 .trace_simple_type::<hares_types::OperatingMode>()
+                .map(|_| ())?;
+            // The checkpointed electrical service's classification enums.
+            tracer
+                .trace_simple_type::<hares_types::ServicePhase>()
+                .map(|_| ())?;
+            tracer
+                .trace_simple_type::<hares_types::ElectricalStandard>()
+                .map(|_| ())?;
+            tracer
+                .trace_simple_type::<hares_types::BusbarRule>()
                 .map(|_| ())?;
             tracer
                 .trace_simple_type::<DwellingCheckpoint>()
@@ -1439,6 +1543,109 @@ mod tests {
     }
 
     #[test]
+    fn electrical_service_checkpoint_round_trips_and_validates_every_rule() {
+        let services = [
+            hares_types::ElectricalService::north_america_split_phase(),
+            hares_types::ElectricalService {
+                main_breaker_a: Some(100),
+                busbar_rating_a: Some(125),
+                ..hares_types::ElectricalService::north_america_split_phase()
+            },
+            hares_types::ElectricalService {
+                main_breaker_a: Some(63),
+                busbar_rating_a: Some(80),
+                ..hares_types::ElectricalService::iec_single_phase_230v()
+            },
+            hares_types::ElectricalService {
+                main_breaker_a: Some(100),
+                ..hares_types::ElectricalService::iec_three_phase_400v()
+            },
+        ];
+        for service in services {
+            let record = ElectricalServiceCheckpoint::from(service);
+            assert_eq!(
+                record.to_service().expect("valid service converts"),
+                service
+            );
+            assert_eq!(
+                hares_types::ElectricalService::try_from(record).expect("TryFrom converts"),
+                service
+            );
+            let mut cp = populated_checkpoint();
+            cp.electrical.service = record;
+            cp.validate_for_json()
+                .expect("a valid service checkpoint validates");
+        }
+
+        let valid = ElectricalServiceCheckpoint::from(hares_types::ElectricalService {
+            main_breaker_a: Some(100),
+            busbar_rating_a: Some(125),
+            ..hares_types::ElectricalService::north_america_split_phase()
+        });
+        for (label, service, expected) in [
+            (
+                "zero main breaker",
+                ElectricalServiceCheckpoint {
+                    main_breaker_a: Some(0),
+                    ..valid
+                },
+                "main_breaker_a",
+            ),
+            (
+                "busbar below main breaker",
+                ElectricalServiceCheckpoint {
+                    main_breaker_a: Some(200),
+                    busbar_rating_a: Some(125),
+                    ..valid
+                },
+                "busbar_rating_a",
+            ),
+            (
+                "single phase carrying a line-to-line voltage",
+                ElectricalServiceCheckpoint {
+                    phase: hares_types::ServicePhase::SinglePhase,
+                    line_to_line_v: Some(240.0),
+                    ..valid
+                },
+                "line_to_line_v",
+            ),
+            (
+                "split phase without a line-to-line voltage",
+                ElectricalServiceCheckpoint {
+                    line_to_line_v: None,
+                    ..valid
+                },
+                "line_to_line_v",
+            ),
+            (
+                "non-finite line-to-neutral voltage",
+                ElectricalServiceCheckpoint {
+                    line_to_neutral_v: f64::NAN,
+                    ..valid
+                },
+                "line_to_neutral_v",
+            ),
+        ] {
+            let err = service
+                .to_service()
+                .expect_err("the malformed service must fail closed");
+            assert!(
+                err.to_string().contains(expected),
+                "{label}: expected the error to name '{expected}', got: {err}"
+            );
+            let mut cp = populated_checkpoint();
+            cp.electrical.service = service;
+            let err = cp
+                .validate_for_json()
+                .expect_err("validate_for_json rejects the malformed service");
+            assert!(
+                err.to_string().contains(expected),
+                "{label}: validate_for_json must name '{expected}', got: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn save_then_load_round_trip() {
         let cp = populated_checkpoint();
 
@@ -1486,6 +1693,7 @@ mod tests {
                 buses: Vec::new(),
                 island_components: Vec::new(),
                 grid: GridStateCheckpoint::default(),
+                service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1531,6 +1739,7 @@ mod tests {
                 buses: Vec::new(),
                 island_components: Vec::new(),
                 grid: GridStateCheckpoint::default(),
+                service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1739,6 +1948,7 @@ mod tests {
                 buses: Vec::new(),
                 island_components: Vec::new(),
                 grid: GridStateCheckpoint::default(),
+                service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1803,6 +2013,7 @@ mod tests {
                 buses: Vec::new(),
                 island_components: Vec::new(),
                 grid: GridStateCheckpoint::default(),
+                service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -2574,6 +2785,7 @@ occupancy = 0.0
                 buses: Vec::new(),
                 island_components: Vec::new(),
                 grid: GridStateCheckpoint::default(),
+                service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -2625,6 +2837,7 @@ occupancy = 0.0
                 buses: Vec::new(),
                 island_components: Vec::new(),
                 grid: GridStateCheckpoint::default(),
+                service: service_checkpoint(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };

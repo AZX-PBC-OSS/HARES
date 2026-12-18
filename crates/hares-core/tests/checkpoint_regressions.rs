@@ -6,6 +6,7 @@ use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, Float64Array, RecordBatch};
 use arrow::compute::concat_batches;
@@ -2128,6 +2129,307 @@ fn corrupted_electrical_checkpoint_is_rejected_without_mutating_the_dwelling() {
             "a rejected electrical checkpoint changed the dwelling"
         );
     }
+}
+
+/// A host equipment that records the electrical service handed to it, so a
+/// checkpoint restore can be checked through the real installed-equipment
+/// service propagation path.
+struct ServiceRecorder {
+    descriptor: hares_types::EquipmentDescriptor,
+    telemetry: hares_types::Telemetry,
+    core_output: hares_types::CoreOutput,
+    observed: Arc<Mutex<Option<hares_types::ElectricalService>>>,
+    initialized: bool,
+}
+
+impl ServiceRecorder {
+    fn new(name: &str, observed: Arc<Mutex<Option<hares_types::ElectricalService>>>) -> Self {
+        Self {
+            descriptor: hares_types::EquipmentDescriptor {
+                id: EquipmentId(0),
+                name: name.to_string(),
+                end_use: EndUse::OTHER,
+                equipment_type: std::borrow::Cow::Borrowed("ServiceRecorder"),
+                zone: None,
+                fuel: hares_types::FuelType::Electric,
+                stage: hares_types::ExecutionStage::Independent,
+                control_capabilities: hares_types::ControlCapabilities::empty(),
+                core_capabilities: hares_types::CoreCapabilities::empty(),
+                telemetry_fields: Vec::new(),
+                zone_type: None,
+            },
+            telemetry: hares_types::Telemetry::new(),
+            core_output: hares_types::CoreOutput::default(),
+            observed,
+            initialized: false,
+        }
+    }
+}
+
+impl Equipment for ServiceRecorder {
+    fn descriptor(&self) -> &hares_types::EquipmentDescriptor {
+        &self.descriptor
+    }
+
+    fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+        Vec::new()
+    }
+
+    fn rename(&mut self, name: String) {
+        self.descriptor.name = name;
+    }
+
+    fn set_equipment_id(&mut self, id: EquipmentId) -> Result<(), hares_types::HaresError> {
+        hares_equipment::apply_identity_write(self.is_initialized(), &mut self.descriptor, id)
+    }
+
+    fn ports(&self) -> &[hares_types::PortDeclaration] {
+        &[]
+    }
+
+    fn set_electrical_service(&mut self, service: hares_types::ElectricalService) {
+        *self.observed.lock().expect("recorder observation lock") = Some(service);
+    }
+
+    fn init(
+        &mut self,
+        _config: &EquipmentConfig,
+        _env: &hares_types::EnvironmentState,
+    ) -> Result<(), hares_types::HaresError> {
+        Ok(())
+    }
+
+    fn apply_signal(
+        &mut self,
+        _signal: &hares_types::ControlSignal,
+    ) -> Result<(), hares_types::HaresError> {
+        Ok(())
+    }
+
+    fn update_control(
+        &mut self,
+        _env: &hares_types::EnvironmentState,
+    ) -> hares_types::OperatingMode {
+        hares_types::OperatingMode::Off
+    }
+
+    fn step(
+        &mut self,
+        _env: &hares_types::EnvironmentState,
+        _dt: std::time::Duration,
+        _ports: &mut hares_types::PortSlots,
+    ) -> Result<(), hares_types::HaresError> {
+        Ok(())
+    }
+
+    fn telemetry(&self) -> &hares_types::Telemetry {
+        &self.telemetry
+    }
+
+    fn core_output(&self) -> &hares_types::CoreOutput {
+        &self.core_output
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, hares_types::HaresError> {
+        Ok(Vec::new())
+    }
+
+    fn load_state(&mut self, _state: &[u8]) -> Result<(), hares_types::HaresError> {
+        Ok(())
+    }
+
+    fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    fn mark_initialized(&mut self) {
+        self.initialized = true;
+    }
+
+    fn unmark_initialized(&mut self) {
+        self.initialized = false;
+    }
+}
+
+/// Malformed or inconsistent `ElectricalServiceCheckpoint` payloads are
+/// rejected by `prepare_checkpoint_restore` before any live state changes.
+#[test]
+fn malformed_electrical_service_checkpoint_is_rejected_without_mutating_the_dwelling() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_toml, mut donor) = build_dwelling_with_base_load(dir.path());
+    donor.upgrade_panel(200, Some(225)).expect("donor upgrade");
+    donor.step().expect("donor step");
+    let valid = donor.save_checkpoint().expect("save donor checkpoint");
+
+    let mut zero_breaker = valid.clone();
+    zero_breaker.electrical.service.main_breaker_a = Some(0);
+    let mut busbar_below_main = valid.clone();
+    busbar_below_main.electrical.service.busbar_rating_a = Some(100);
+    let mut single_phase_with_line_to_line = valid.clone();
+    single_phase_with_line_to_line.electrical.service.phase =
+        hares_types::ServicePhase::SinglePhase;
+    single_phase_with_line_to_line
+        .electrical
+        .service
+        .line_to_line_v = Some(240.0);
+
+    for (label, bad, expected) in [
+        ("zero main breaker", zero_breaker, "main_breaker_a"),
+        (
+            "busbar below main breaker",
+            busbar_below_main,
+            "busbar_rating_a",
+        ),
+        (
+            "single phase carrying line-to-line voltage",
+            single_phase_with_line_to_line,
+            "line_to_line_v",
+        ),
+    ] {
+        let (_target_toml, mut offered) = build_dwelling_with_base_load(dir.path());
+        let observed = Arc::new(Mutex::new(None));
+        offered
+            .add_uninitialized_equipment(Box::new(ServiceRecorder::new(
+                "Service Recorder",
+                Arc::clone(&observed),
+            )))
+            .expect("recorder joins offered dwelling");
+        offered
+            .upgrade_panel(150, Some(150))
+            .expect("offered upgrade");
+        offered.step().expect("offered step");
+        let before = offered.save_checkpoint().expect("save offered");
+        let before_service = offered.electrical_service();
+        let err = offered
+            .load_checkpoint(bad.clone())
+            .expect_err("a malformed service checkpoint must fail closed");
+        assert!(
+            err.to_string().contains(expected),
+            "{label}: the error names '{expected}': {err}"
+        );
+        let err = offered
+            .restore_building_state(&bad)
+            .expect_err("building-state restore also validates the service");
+        assert!(
+            err.to_string().contains(expected),
+            "{label}: building-state restore names '{expected}': {err}"
+        );
+        assert_eq!(
+            offered.electrical_service(),
+            before_service,
+            "{label}: the live service must be unchanged"
+        );
+        assert_eq!(
+            offered.resolved_model().electrical_service,
+            before_service,
+            "{label}: the resolved service must be unchanged"
+        );
+        assert_eq!(
+            *observed.lock().expect("offered observation"),
+            Some(before_service),
+            "{label}: installed equipment service state must be unchanged"
+        );
+        assert_eq!(
+            offered.save_checkpoint().expect("save after rejection"),
+            before,
+            "{label}: the rejected checkpoint must not mutate live state"
+        );
+    }
+}
+
+/// A restore applies the checkpointed electrical service to every installed
+/// equipment through the same funnel as a live mutation.
+#[test]
+fn checkpoint_restore_applies_the_persisted_service_to_installed_equipment() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let toml_path = dir.path().join("service-recorder.toml");
+    common::write_synthetic_dwelling_toml(&toml_path, 4321, 600, None);
+
+    let mut source = Dwelling::from_toml_config(&toml_path).expect("build source");
+    let source_observed = Arc::new(Mutex::new(None));
+    source
+        .add_uninitialized_equipment(Box::new(ServiceRecorder::new(
+            "Service Recorder",
+            Arc::clone(&source_observed),
+        )))
+        .expect("recorder joins source");
+    let initial = source.electrical_service();
+    assert_eq!(
+        *source_observed.lock().expect("source observation"),
+        Some(initial)
+    );
+    source.step().expect("source step");
+    let candidate = hares_types::ElectricalService {
+        phase: hares_types::ServicePhase::ThreePhaseWye,
+        line_to_neutral_v: 230.0,
+        line_to_line_v: Some(400.0),
+        standard: hares_types::ElectricalStandard::Iec,
+        busbar_rule: hares_types::BusbarRule::IecLoadSideSummation,
+        main_breaker_a: Some(200),
+        busbar_rating_a: Some(225),
+    };
+    assert_ne!(candidate, initial);
+    source
+        .set_electrical_service(candidate)
+        .expect("whole-service replacement applies");
+    let checkpoint = source.save_checkpoint().expect("save checkpoint");
+
+    let mut target = Dwelling::from_toml_config(&toml_path).expect("build target");
+    let target_observed = Arc::new(Mutex::new(None));
+    target
+        .add_uninitialized_equipment(Box::new(ServiceRecorder::new(
+            "Service Recorder",
+            Arc::clone(&target_observed),
+        )))
+        .expect("recorder joins target");
+    target.step().expect("target step");
+    assert_eq!(
+        *target_observed.lock().expect("target observation"),
+        Some(initial)
+    );
+
+    target
+        .load_checkpoint(checkpoint)
+        .expect("restore checkpoint");
+    assert_eq!(target.electrical_service(), candidate);
+    assert_eq!(target.resolved_model().electrical_service, candidate);
+    assert_eq!(
+        *target_observed.lock().expect("target observation"),
+        Some(candidate),
+        "installed equipment receives the restored electrical service"
+    );
+}
+
+/// `restore_building_state` keeps the restoring dwelling's live electrical
+/// service; the checkpoint's service is validated but never applied there.
+#[test]
+fn restore_building_state_preserves_the_restoring_dwellings_electrical_service() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_toml, mut donor) = build_dwelling_with_base_load(dir.path());
+    donor.upgrade_panel(200, Some(225)).expect("donor upgrade");
+    donor.step().expect("donor step");
+    let checkpoint = donor.save_checkpoint().expect("save donor checkpoint");
+
+    let (_target_toml, mut restored) = build_dwelling_with_base_load(dir.path());
+    restored
+        .upgrade_panel(150, Some(175))
+        .expect("target upgrade");
+    let target_service = restored.electrical_service();
+    assert_ne!(target_service, donor.electrical_service());
+
+    restored
+        .restore_building_state(&checkpoint)
+        .expect("building state restores");
+    assert_eq!(
+        restored.electrical_service(),
+        target_service,
+        "restore_building_state must not overwrite the live electrical service"
+    );
+    assert_eq!(
+        restored.resolved_model().electrical_service,
+        target_service,
+        "the resolved model keeps the restoring dwelling's service"
+    );
 }
 
 /// An actor whose `load_state` fails unconditionally, driving both the

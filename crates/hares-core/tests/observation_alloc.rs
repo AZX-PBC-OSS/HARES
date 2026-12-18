@@ -1166,8 +1166,9 @@ fn panel_headroom_channels_report_units_and_live_upgrade_delta() {
 }
 
 /// Headroom channels derive from restored state rather than completed-step
-/// diagnostics, so they stay readable immediately after a checkpoint load and
-/// a fleet snapshot restore while the step-derived channels remain NaN.
+/// diagnostics, so they stay readable immediately after a checkpoint or fleet
+/// snapshot restore, including a mid-run panel upgrade, while the step-derived
+/// channels remain NaN.
 #[test]
 fn panel_headroom_remains_readable_after_checkpoint_and_fleet_restore() {
     let fields = vec![
@@ -1180,6 +1181,14 @@ fn panel_headroom_remains_readable_after_checkpoint_and_fleet_restore() {
     for _ in 0..2 {
         source.step().expect("source steps");
     }
+    let before_upgrade = source
+        .telemetry()
+        .expect("source telemetry")
+        .to_observation_vec(&field_refs)
+        .expect("source snapshot before upgrade");
+    source
+        .upgrade_panel(200, None)
+        .expect("the live panel upgrade applies");
     let checkpoint = source.save_checkpoint().expect("checkpoint saves");
     let source_values = source
         .telemetry()
@@ -1189,6 +1198,10 @@ fn panel_headroom_remains_readable_after_checkpoint_and_fleet_restore() {
     assert!(
         source_values.iter().all(|value| value.is_finite()),
         "the rated source reports finite headroom"
+    );
+    assert_ne!(
+        source_values, before_upgrade,
+        "the source's headroom must reflect the upgraded panel"
     );
 
     let mut restored = Dwelling::from_config(rated_base_xml_config()).expect("restored loads");
@@ -1234,6 +1247,11 @@ fn panel_headroom_remains_readable_after_checkpoint_and_fleet_restore() {
     for _ in 0..2 {
         fleet.step().expect("fleet step");
     }
+    let fleet_before_snapshot = fleet
+        .telemetry(0)
+        .expect("fleet telemetry")
+        .to_observation_vec(&field_refs)
+        .expect("fleet snapshot read before saving");
     let fleet_snapshot = fleet.snapshot_state(None).expect("fleet snapshot");
     fleet
         .restore_state(&fleet_snapshot, None)
@@ -1247,4 +1265,15 @@ fn panel_headroom_remains_readable_after_checkpoint_and_fleet_restore() {
         restored_fleet.iter().all(|value| value.is_finite()),
         "fleet-restored headroom stays readable immediately: {restored_fleet:?}"
     );
+    for (index, (restored_value, saved_value)) in restored_fleet
+        .iter()
+        .zip(&fleet_before_snapshot)
+        .enumerate()
+    {
+        assert_eq!(
+            restored_value.to_bits(),
+            saved_value.to_bits(),
+            "fleet-restored channel {index} equals the pre-save value on bits"
+        );
+    }
 }

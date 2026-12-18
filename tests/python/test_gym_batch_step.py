@@ -2351,7 +2351,7 @@ def test_assembled_checkpoint_restore_reports_nan_until_the_next_step():
         assert math.isfinite(row[field]), field
 
     checkpoint = dwelling.save_checkpoint()
-    assert json.loads(checkpoint)["format_version"] == 34
+    assert json.loads(checkpoint)["format_version"] == 35
 
     # Move the pack without naming any bounds, then restore. The hard
     # discharge after the restore is unbounded too: landing on the saved

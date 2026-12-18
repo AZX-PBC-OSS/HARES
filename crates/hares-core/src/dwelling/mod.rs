@@ -4743,8 +4743,8 @@ impl Dwelling {
     }
 
     /// The dwelling's live electrical service: the blueprint's single
-    /// resolution at build, refreshed by
-    /// [`Self::set_electrical_service`] and [`Self::upgrade_panel`].
+    /// resolution at build, refreshed by [`Self::set_electrical_service`]
+    /// and [`Self::upgrade_panel`], and restored by [`Self::load_checkpoint`].
     #[must_use]
     pub fn electrical_service(&self) -> ElectricalService {
         self.electrical_service
