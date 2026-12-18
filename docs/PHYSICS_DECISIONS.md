@@ -1105,7 +1105,7 @@ ideal mode; the divergence is recorded as D-054 in
 Direction of the delta: no committed golden or OCHRE parity fixture
 carries multi-stage DX, so all 12 golden manifests and 13 OCHRE parity
 fixtures remain bitwise identical with zero recaptures. Global
-`CHECKPOINT_VERSION` (`34`) and `AC_CHECKPOINT_VERSION` (`7`) are
+`CHECKPOINT_VERSION` (`35`) and `AC_CHECKPOINT_VERSION` (`7`) are
 unchanged, while `HEATER_CHECKPOINT_VERSION` bumps from `7` to `8` to
 persist `plf_state` directly on `HeaterState` for exact restore-instant
 PLF parity across ideal full-on and non-ideal full-duty operation. Outside the shared zero-capacity

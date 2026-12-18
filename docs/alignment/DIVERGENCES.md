@@ -2993,7 +2993,7 @@ the references' differing scopes.
 - **Measured impact:** no committed golden manifest or OCHRE parity
   fixture carries multi-stage DX, so all 12 golden manifests and 13 OCHRE
   parity fixtures remain bitwise identical with zero recaptures.
-  `CHECKPOINT_VERSION` stays at `34` and `AC_CHECKPOINT_VERSION` stays
+  `CHECKPOINT_VERSION` stays at `35` and `AC_CHECKPOINT_VERSION` stays
   at `7`, while `HEATER_CHECKPOINT_VERSION` bumps from `7` to `8` to
   persist `plf_state` on `HeaterState`. No committed golden or parity fixture
   exercises the omitted-scalar multi-stage fallback, so existing single-stage,

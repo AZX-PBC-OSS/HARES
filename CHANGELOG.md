@@ -36,7 +36,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   below-Stage-0 ideal-discrete cycling. `HEATER_CHECKPOINT_VERSION` bumps
   from `7` to `8` to persist `plf_state` on `HeaterState` (matching
   `AirConditionerState` for exact restore-instant PLF parity across ideal
-  and non-ideal runs), while global `CHECKPOINT_VERSION` stays `34`,
+  and non-ideal runs), while global `CHECKPOINT_VERSION` stays `35`,
   `AC_CHECKPOINT_VERSION` stays `7`, and no golden manifests re-capture;
   the ideal-mode discrete divergence from OCHRE is documented as D-054 in
   [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md), and the

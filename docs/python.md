@@ -1480,7 +1480,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
-- 2026-12-17: discrete multi-stage DX ideal-mode staging and top-stage
+- 2026-12-18: discrete multi-stage DX ideal-mode staging and top-stage
   rated reporting. Cooling and heating units with `TwoSpeedSetpoint`,
   `TwoSpeedTime`, `TwoSpeedAlternating`, or `MultiSpeedInterpolated` now
   stage across the curve-corrected capacity ladder in ideal mode instead
@@ -1499,7 +1499,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
   single-speed units are unchanged. For a heat-pump cooler with no scalar
   cooling EIR, the top-stage fallback also supplies the SEER-derived PLF
   cycling coefficient used by `MultiSpeedInterpolated` fine-cycling
-  operation. Global `CHECKPOINT_VERSION` stays at `34` and
+  operation. Global `CHECKPOINT_VERSION` stays at `35` and
   `AC_CHECKPOINT_VERSION` stays at `7`, while `HEATER_CHECKPOINT_VERSION`
   bumps from `7` to `8` to persist `plf_state` on `HeaterState`. No
   golden manifest re-captures and no

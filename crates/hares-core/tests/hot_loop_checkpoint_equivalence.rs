@@ -374,7 +374,7 @@ fn two_stage_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
 /// bits, with the checkpoint format and both equipment state versions pinned.
 #[test]
 fn mid_bracket_two_stage_ideal_checkpoint_restores_bit_identically() {
-    const CHECKPOINT_VERSION_PIN: u32 = 34;
+    const CHECKPOINT_VERSION_PIN: u32 = 35;
     const AC_CHECKPOINT_VERSION_PIN: u32 = 7;
     const HEATER_CHECKPOINT_VERSION_PIN: u32 = 8;
     const TAIL_STEPS: usize = 4;
