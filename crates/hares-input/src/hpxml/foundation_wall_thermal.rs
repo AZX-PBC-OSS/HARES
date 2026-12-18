@@ -33,14 +33,26 @@ const DEFAULT_HEIGHT_M: f64 = 0.3048;
 /// The HPXML default interior finish thickness: 0.5 in.
 const DEFAULT_INTERIOR_FINISH_THICKNESS_M: f64 = 0.0127;
 
+/// The rigid insulation thermal properties OpenStudio-HPXML assigns to
+/// foundation wall insulation (`BaseMaterial.InsulationRigid`), in SI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct InsulationThermalProps {
+    /// Thermal conductivity [W/(m*K)].
+    conductivity_w_m_k: f64,
+    /// Density [kg/m^3].
+    density_kg_m3: f64,
+    /// Specific heat [J/(kg*K)].
+    specific_heat_j_kg_k: f64,
+}
+
 /// The rigid insulation properties OpenStudio-HPXML assigns to foundation
 /// wall insulation (`BaseMaterial.InsulationRigid`), in SI.
-fn rigid_insulation_properties() -> (f64, f64, f64) {
-    (
-        conv::conductivity_btu_in_h_ft2_f_to_w_m_k(0.204),
-        conv::density_lb_ft3_to_kg_m3(2.0),
-        conv::specific_heat_btu_lb_f_to_j_kg_k(0.29),
-    )
+fn rigid_insulation_properties() -> InsulationThermalProps {
+    InsulationThermalProps {
+        conductivity_w_m_k: conv::conductivity_btu_in_h_ft2_f_to_w_m_k(0.204),
+        density_kg_m3: conv::density_lb_ft3_to_kg_m3(2.0),
+        specific_heat_j_kg_k: conv::specific_heat_btu_lb_f_to_j_kg_k(0.29),
+    }
 }
 
 /// The HPXML `<FoundationWall><Type>` structure.
@@ -515,8 +527,14 @@ fn build_spec(
                      film and the structural wall",
                 ));
             }
-            let (rho_ins, cp_ins, k_ins) = rigid_insulation_properties();
-            (r_ins, rho_ins * cp_ins * k_ins * r_ins / 1000.0, 0.0, 0.0)
+            let props = rigid_insulation_properties();
+            (
+                r_ins,
+                props.conductivity_w_m_k * props.density_kg_m3 * props.specific_heat_j_kg_k * r_ins
+                    / 1000.0,
+                0.0,
+                0.0,
+            )
         }
         FoundationWallInsulation::Layers(layers) => {
             resolve_layer_insulation(&layers, strip_start, strip_end, strip_length, r_base)
@@ -571,7 +589,7 @@ fn resolve_layer_insulation(
     if strip_length <= 0.0 {
         return (0.0, 0.0, 0.0, 0.0);
     }
-    let (rho_ins, cp_ins, k_ins) = rigid_insulation_properties();
+    let props = rigid_insulation_properties();
     let mut exterior_nominal = 0.0;
     let mut interior_nominal = 0.0;
     let mut exterior_c = 0.0;
@@ -583,7 +601,12 @@ fn resolve_layer_insulation(
             continue;
         }
         let coverage = (overlap / strip_length).min(1.0);
-        let capacitance = rho_ins * cp_ins * k_ins * layer.resistance_m2_k_w * coverage / 1000.0;
+        let capacitance = props.conductivity_w_m_k
+            * props.density_kg_m3
+            * props.specific_heat_j_kg_k
+            * layer.resistance_m2_k_w
+            * coverage
+            / 1000.0;
         match layer.placement {
             InsulationPlacement::Exterior => {
                 exterior_nominal += layer.resistance_m2_k_w;
@@ -976,5 +999,86 @@ mod tests {
             .expect("the wall spec resolves");
             assert_eq!(spec.layers.len(), 1, "structure alone");
         }
+    }
+
+    /// The rigid-insulation capacitance computed by the prior positional
+    /// tuple unpack. Its misleading local names made the effective order
+    /// conductivity * density * specific heat, which must remain bit-identical.
+    fn prior_rigid_insulation_capacitance(resistance_m2_k_w: f64, coverage: f64) -> f64 {
+        conv::conductivity_btu_in_h_ft2_f_to_w_m_k(0.204)
+            * conv::density_lb_ft3_to_kg_m3(2.0)
+            * conv::specific_heat_btu_lb_f_to_j_kg_k(0.29)
+            * resistance_m2_k_w
+            * coverage
+            / 1000.0
+    }
+
+    /// Each rigid insulation property matches the OpenStudio-HPXML
+    /// `BaseMaterial.InsulationRigid` SI value.
+    #[test]
+    fn rigid_insulation_properties_match_hpxml_insulation_rigid_si_values() {
+        let props = rigid_insulation_properties();
+        assert_eq!(
+            props.conductivity_w_m_k,
+            conv::conductivity_btu_in_h_ft2_f_to_w_m_k(0.204)
+        );
+        assert_eq!(props.density_kg_m3, conv::density_lb_ft3_to_kg_m3(2.0));
+        assert_eq!(
+            props.specific_heat_j_kg_k,
+            conv::specific_heat_btu_lb_f_to_j_kg_k(0.29)
+        );
+    }
+
+    /// The assembly-effective path's insulation capacitance is bitwise
+    /// identical to the prior positional tuple computation.
+    #[test]
+    fn assembly_effective_capacitance_is_bitwise_invariant_to_the_prior_tuple_order() {
+        let spec = resolve_foundation_wall_spec(
+            &wall(
+                "<Height>8.0</Height><DepthBelowGrade>7.0</DepthBelowGrade>\
+                 <InteriorFinish><Type>gypsum board</Type></InteriorFinish>\
+                 <Insulation><AssemblyEffectiveRValue>20.0</AssemblyEffectiveRValue></Insulation>",
+            ),
+            FoundationWallStrip::BelowGrade,
+        )
+        .expect("the wall spec resolves");
+
+        let structure = 0.2032 / conv::conductivity_btu_in_h_ft2_f_to_w_m_k(12.5);
+        let finish = 0.0127 / conv::conductivity_btu_in_h_ft2_f_to_w_m_k(1.1112);
+        let r_ins =
+            conv::r_value_ip_to_si(20.0) - HPXML_INTERIOR_WALL_FILM_R_M2_K_W - structure - finish;
+        let expected = prior_rigid_insulation_capacitance(r_ins, 1.0);
+        assert_eq!(spec.layers.len(), 3, "insulation, structure, finish");
+        assert_eq!(
+            spec.layers[0].capacitance_kj_m2_k.to_bits(),
+            expected.to_bits()
+        );
+    }
+
+    /// The layered path's insulation capacitance is bitwise identical to the
+    /// prior positional tuple computation, including the coverage factor for
+    /// a layer covering half of the above-grade strip.
+    #[test]
+    fn layered_capacitance_is_bitwise_invariant_to_the_prior_tuple_order() {
+        let spec = resolve_foundation_wall_spec(
+            &wall(
+                "<Height>8.0</Height><DepthBelowGrade>4.0</DepthBelowGrade>\
+                 <Insulation><Layer><InstallationType>continuous - exterior</InstallationType>\
+                 <NominalRValue>10</NominalRValue>\
+                 <DistanceToTopOfInsulation>0.0</DistanceToTopOfInsulation>\
+                 <DistanceToBottomOfInsulation>2.0</DistanceToBottomOfInsulation>\
+                 </Layer></Insulation>",
+            ),
+            FoundationWallStrip::AboveGrade,
+        )
+        .expect("the wall spec resolves");
+
+        let r10 = conv::r_value_ip_to_si(10.0);
+        let expected = prior_rigid_insulation_capacitance(r10, 0.5);
+        assert_eq!(spec.layers.len(), 2, "exterior insulation plus structure");
+        assert_eq!(
+            spec.layers[0].capacitance_kj_m2_k.to_bits(),
+            expected.to_bits()
+        );
     }
 }
