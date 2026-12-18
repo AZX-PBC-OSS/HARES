@@ -110,6 +110,13 @@ pub(super) fn tabulated_model() -> PvInverterModelConfig {
     }
 }
 
+pub(super) fn pvwatts_model() -> PvInverterModelConfig {
+    PvInverterModelConfig::PvWatts {
+        nominal_efficiency: 0.96,
+        dc_ac_ratio: 1.10,
+    }
+}
+
 pub(super) fn part_load_config(
     model: PvInverterModelConfig,
     export_limit_w: Option<f64>,

@@ -175,8 +175,10 @@ pub struct PvConfig {
     pub iam: Option<PvIamConfig>,
 
     /// System-level part-load inverter model, applied to the aggregate DC
-    /// output. Mutually exclusive with `inverter_efficiency` and requires
-    /// `inverter_capacity_w` as the single source of the AC rating.
+    /// output. Mutually exclusive with `inverter_efficiency`. `sandia` and
+    /// `tabulated` require `inverter_capacity_w` as the AC rating; `pv_watts`
+    /// derives it from `dc_ac_ratio` and the DC capacity when
+    /// `inverter_capacity_w` is omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inverter_model: Option<PvInverterModelConfig>,
 
@@ -407,14 +409,23 @@ impl PvConfig {
         self.as_harvest_spec().roof_attachments()
     }
 
-    /// The inverter's active-power rating `[W]` the apparent-power rating
-    /// defaults to and may not fall below: the explicit
-    /// `inverter_capacity_w`, else the array's DC capacity at a 1:1 DC/AC
-    /// ratio (the OCHRE `PV.py:122` default the model applies at init).
+    /// The inverter's active-power rating `[W]` the apparent-power rating,
+    /// part-load curve, and grid-code response use: the explicit
+    /// `inverter_capacity_w`, else the array's DC capacity divided by the
+    /// `pv_watts` `dc_ac_ratio` when that model is configured, else the DC
+    /// capacity at the 1:1 DC/AC default (the OCHRE `PV.py:122` default).
     #[must_use]
     pub fn effective_inverter_capacity_w(&self) -> f64 {
-        self.inverter_capacity_w
-            .unwrap_or_else(|| self.as_harvest_spec().total_dc_capacity())
+        if let Some(capacity_w) = self.inverter_capacity_w {
+            return capacity_w;
+        }
+        let total_dc_capacity = self.as_harvest_spec().total_dc_capacity();
+        match &self.inverter_model {
+            Some(PvInverterModelConfig::PvWatts { dc_ac_ratio, .. }) => {
+                total_dc_capacity / dc_ac_ratio
+            }
+            _ => total_dc_capacity,
+        }
     }
 
     /// Validate fields for physical plausibility.
@@ -433,19 +444,22 @@ impl PvConfig {
             )));
         }
         if let Some(model) = &self.inverter_model {
-            let Some(p_ac0_w) = self.inverter_capacity_w else {
-                return Err(HaresError::Equipment(
-                    "PV inverter_model requires inverter_capacity_w as the AC rating".to_string(),
-                ));
-            };
             if self.inverter_efficiency.is_some() {
                 return Err(HaresError::Equipment(
                     "PV inverter_model is mutually exclusive with inverter_efficiency".to_string(),
                 ));
             }
+            let derives_rating = matches!(model, PvInverterModelConfig::PvWatts { .. });
+            if !derives_rating && self.inverter_capacity_w.is_none() {
+                return Err(HaresError::Equipment(
+                    "PV inverter_model requires inverter_capacity_w as the AC rating".to_string(),
+                ));
+            }
             // Resolving here validates the curve (monotonicity and the first
-            // law) at the boundary rather than at init.
-            model.resolve(p_ac0_w)?;
+            // law) at the boundary rather than at init. For `pv_watts` the AC
+            // rating derives from the DC capacity and dc_ac_ratio when
+            // `inverter_capacity_w` is omitted.
+            model.resolve(self.effective_inverter_capacity_w())?;
         }
 
         if self.inverter_model.is_some() {
@@ -608,7 +622,11 @@ impl hares_types::DescribeFields for PvConfig {
             (
                 "inverter_capacity_w",
                 hares_types::FieldMeta {
-                    description: Some("the inverter's capacity, watts"),
+                    description: Some(
+                        "the inverter's explicit active-power rating, watts; \
+                         absent resolves to the DC capacity divided by the \
+                         pv_watts dc_ac_ratio when configured, else 1:1",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -707,7 +725,10 @@ impl hares_types::DescribeFields for PvConfig {
                 hares_types::FieldMeta {
                     description: Some(
                         "the part-load inverter model; mutually exclusive with \
-                         inverter_efficiency and requiring inverter_capacity_w",
+                         inverter_efficiency; sandia and tabulated require \
+                         inverter_capacity_w, while pv_watts derives the AC \
+                         rating from the DC capacity and dc_ac_ratio when \
+                         omitted",
                     ),
                     ..Default::default()
                 },
@@ -1305,6 +1326,135 @@ mod tests {
         cfg.capacity_w = 4000.0;
         cfg.inverter_capacity_w = None;
         assert_eq!(cfg.effective_inverter_capacity_w(), 4000.0);
+    }
+
+    #[test]
+    fn the_effective_active_rating_uses_the_pvwatts_dc_ac_ratio_when_capacity_is_omitted() {
+        let mut cfg = minimal_pv_config();
+        cfg.capacity_w = 5500.0;
+        cfg.inverter_model = Some(PvInverterModelConfig::PvWatts {
+            nominal_efficiency: 0.96,
+            dc_ac_ratio: 1.10,
+        });
+        assert!((cfg.effective_inverter_capacity_w() - 5000.0).abs() < 1e-9);
+        // An explicit capacity is authoritative; dc_ac_ratio is then only a
+        // sizing default and does not change the rating.
+        cfg.inverter_capacity_w = Some(4200.0);
+        assert_eq!(cfg.effective_inverter_capacity_w(), 4200.0);
+        // Non-pv_watts models and the plain default keep the 1:1 DC/AC ratio.
+        cfg.inverter_capacity_w = None;
+        cfg.inverter_model = Some(PvInverterModelConfig::Sandia {
+            p_dc0_w: 5500.0,
+            p_s0_w: 100.0,
+            c0_per_w: 0.0,
+        });
+        assert_eq!(cfg.effective_inverter_capacity_w(), 5500.0);
+    }
+
+    #[test]
+    fn pvwatts_derives_the_active_rating_from_the_summed_array_capacity() {
+        let mut cfg = minimal_pv_config();
+        // The tolerated top-level mismatch distinguishes the summed array
+        // capacity (5500 W) from the declared top-level value.
+        cfg.capacity_w = 5500.0005;
+        cfg.arrays = Some(vec![
+            array(3000.0, Some(30.0), Some(180.0)),
+            array(2500.0, Some(20.0), Some(90.0)),
+        ]);
+        cfg.inverter_model = Some(PvInverterModelConfig::PvWatts {
+            nominal_efficiency: 0.96,
+            dc_ac_ratio: 1.10,
+        });
+        cfg.inverter_capacity_va = Some(5000.0);
+
+        assert!((cfg.effective_inverter_capacity_w() - 5000.0).abs() < 1e-9);
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+    }
+
+    #[test]
+    fn validate_enforces_the_pvwatts_va_floor_for_derived_and_explicit_ratings() {
+        let mut cfg = minimal_pv_config();
+        cfg.capacity_w = 5500.0;
+        cfg.tilt_deg = Some(30.0);
+        cfg.azimuth_deg = Some(180.0);
+        cfg.inverter_model = Some(PvInverterModelConfig::PvWatts {
+            nominal_efficiency: 0.96,
+            dc_ac_ratio: 1.10,
+        });
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+        // The VA floor follows the derived active-power rating (5000 W).
+        cfg.inverter_capacity_va = Some(5000.0);
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+        cfg.inverter_capacity_va = Some(4999.0);
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("inverter_capacity_va"), "{err}");
+
+        // An explicit active-power rating is authoritative for the same floor.
+        cfg.inverter_capacity_w = Some(4000.0);
+        cfg.inverter_capacity_va = Some(4000.0);
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+        cfg.inverter_capacity_va = Some(3999.0);
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("inverter_capacity_va"), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_invalid_pvwatts_parameters() {
+        for (nominal_efficiency, dc_ac_ratio, needle) in [
+            (0.9951, 1.10, "nominal_efficiency"),
+            (0.0, 1.10, "nominal_efficiency"),
+            (f64::NAN, 1.10, "nominal_efficiency"),
+            (0.96, 0.2, "dc_ac_ratio"),
+            (0.96, 2.6, "dc_ac_ratio"),
+            (0.96, f64::INFINITY, "dc_ac_ratio"),
+        ] {
+            let mut cfg = minimal_pv_config();
+            cfg.capacity_w = 5500.0;
+            cfg.tilt_deg = Some(30.0);
+            cfg.azimuth_deg = Some(180.0);
+            cfg.inverter_model = Some(PvInverterModelConfig::PvWatts {
+                nominal_efficiency,
+                dc_ac_ratio,
+            });
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "{nominal_efficiency}/{dc_ac_ratio}: {err}"
+            );
+        }
+        // An explicit inverter_capacity_w does not bypass validation of the
+        // ignored sizing default `dc_ac_ratio`.
+        let mut cfg = minimal_pv_config();
+        cfg.capacity_w = 5500.0;
+        cfg.tilt_deg = Some(30.0);
+        cfg.azimuth_deg = Some(180.0);
+        cfg.inverter_capacity_w = Some(4000.0);
+        cfg.inverter_model = Some(PvInverterModelConfig::PvWatts {
+            nominal_efficiency: 0.96,
+            dc_ac_ratio: 2.6,
+        });
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("dc_ac_ratio"), "{err}");
+    }
+
+    #[test]
+    fn pv_config_round_trips_a_pvwatts_inverter_model() {
+        let mut cfg = minimal_pv_config();
+        cfg.capacity_w = 5500.0;
+        cfg.tilt_deg = Some(30.0);
+        cfg.azimuth_deg = Some(180.0);
+        cfg.inverter_model = Some(PvInverterModelConfig::PvWatts {
+            nominal_efficiency: 0.95,
+            dc_ac_ratio: 1.25,
+        });
+        let ec = EquipmentConfig::from_typed(
+            "test_pv_pvwatts".to_string(),
+            "PV".to_string(),
+            cfg.clone(),
+        )
+        .unwrap();
+        let recovered: PvConfig = ec.typed().unwrap();
+        assert_eq!(recovered, cfg);
     }
 
     /// A supplied apparent-power rating must cover the active-power rating;

@@ -1345,8 +1345,9 @@ movements for the two re-captured manifests; the other ten manifests
 
 ## The part-load inverter omits night tare so PV generation stays non-negative
 
-The part-load inverter models (the nominal-voltage Sandia model and the
-tabulated efficiency curve) have a self-consumption onset `P_s0` below
+The part-load inverter models (the nominal-voltage Sandia model, the
+tabulated efficiency curve, and the PVWatts curve lowered into Sandia) have a
+self-consumption onset `P_s0` below
 which a physical inverter draws a small night-time tare. HARES does not
 model that draw: it clamps the AC output to `0.0 W`
 (`ElectricPower::Generation(0.0)`) whenever `P_dc <= P_s0`, matching NREL

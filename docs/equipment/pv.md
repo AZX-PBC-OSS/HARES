@@ -237,22 +237,37 @@ Without an `inverter_model`, each array's DC output is multiplied by the
 scalar `inverter_efficiency` (default 0.96), and the resulting AC outputs are
 summed, preserving the legacy per-array arithmetic. An `inverter_model`
 replaces that scalar with a part-load curve resolved once at `init_typed`
-against `inverter_capacity_w`, which is the single source of the rated AC
-power `P_ac0`.
+against the effective inverter capacity, which is the single source of the
+rated AC power `P_ac0`: the explicit `inverter_capacity_w`, else the array's
+DC capacity divided by the `pv_watts` `dc_ac_ratio`, else the DC capacity at
+the 1:1 DC/AC default.
 
 | `model` | Fields | Effect |
 |---------|--------|--------|
-| `sandia` | `p_dc0_w`, `p_s0_w`, optional `c0_per_w` (default 0.0) | Nominal-voltage Sandia Inverter Performance Model (King et al. 2007, SAND2007-5036). `P_ac0` comes from `inverter_capacity_w`. |
-| `tabulated` | `points` (ascending `(load_fraction, efficiency)` pairs ending at 1.0), optional `p_s0_w` (0.0), optional `p_dc_rated_w` (derived from `P_ac0 / eta(1.0)`) | Piecewise-linear efficiency keyed on the normalized DC load `P_dc / P_dc_rated`. |
+| `sandia` | `p_dc0_w`, `p_s0_w`, optional `c0_per_w` (default 0.0) | Nominal-voltage Sandia Inverter Performance Model (King et al. 2007, SAND2007-5036). Requires an explicit `inverter_capacity_w` for `P_ac0`. |
+| `tabulated` | `points` (ascending `(load_fraction, efficiency)` pairs ending at 1.0), optional `p_s0_w` (0.0), optional `p_dc_rated_w` (derived from `P_ac0 / eta(1.0)`) | Piecewise-linear efficiency keyed on the normalized DC load `P_dc / P_dc_rated`. Requires an explicit `inverter_capacity_w` for `P_ac0`. |
+| `pv_watts` | optional `nominal_efficiency` (default 0.96, valid `(0, 0.995]`), optional `dc_ac_ratio` (default 1.10, valid `[0.25, 2.5]`) | NREL PVWatts part-load efficiency curve `eta = (A * plr + B / plr + C) * nominal_efficiency / eta_ref` with `A = -0.0162`, `B = -0.0059`, `C = 0.9858`, `eta_ref = 0.9637`. When `inverter_capacity_w` is omitted the AC rating is total DC capacity divided by `dc_ac_ratio`; an explicit `inverter_capacity_w` wins and `dc_ac_ratio` is only a validated sizing default. |
 
-An `inverter_model` requires `inverter_capacity_w` and is mutually exclusive
-with `inverter_efficiency`; a curve that is not strictly increasing or that
-violates the first law (`eta <= 1`) is rejected at the boundary. The model
-converts the summed array DC once, so unequal-capacity arrays share one
-conversion. `INVERTER_EFFICIENCY` then reports the realised ratio
-`final_p_w / total_dc_power_w` (or `0.0` when the DC input is zero) instead of
-the scalar constant. `dc_from_ac` is the exact analytical inverse used when a
-`der_1547` frequency droop curtails the AC reference.
+The `pv_watts` curve is lowered algebraically at init into the existing Sandia
+quadratic (its onset `P_s0 = r0 * P_dc0`, where `P_dc0 = P_ac0 /
+nominal_efficiency` and `r0` is the curve's zero-load efficiency root, and
+its curvature `C0 = (nominal_efficiency / eta_ref) * A / P_dc0`), so runtime
+evaluation adds no curve variant or branch and `dc_from_ac` stays an exact
+allocation-free inverse. `nominal_efficiency` is bounded at 0.995 to keep the
+curve's peak efficiency at or below unity (First Law). Delivered AC matches
+the EnergyPlus/NREL PVWatts inverter equation for `plr` in `[0, 1.5]`,
+including dark operation at or below `P_s0` and clipping at `P_ac0` above
+`P_dc0`. Within that range, the raw Sandia extension above `P_dc0` continues
+linearly so a concave curvature never bends the unclipped curve downward.
+
+An `inverter_model` is mutually exclusive with `inverter_efficiency`; a curve
+that is not strictly increasing or that violates the first law (`eta <= 1`) is
+rejected at the boundary. The model converts the summed array DC once, so
+unequal-capacity arrays share one conversion. `INVERTER_EFFICIENCY` then
+reports the realised ratio `final_p_w / total_dc_power_w` (or `0.0` when the
+DC input is zero) instead of the scalar constant. `dc_from_ac` is the exact
+analytical inverse used when a `der_1547` frequency droop curtails the AC
+reference.
 
 ### Night tare
 
@@ -275,13 +290,18 @@ unsupported negative generation; the rationale is recorded in
 `inverter_capacity_va` is the inverter's apparent-power rating: the base an
 IEEE 1547-2018 Volt-VAR request converts to vars, and the VA circle its active
 and reactive output is limited to while the profile carries a voltage
-response. An omitted value resolves to the effective
-active-power rating (the explicit `inverter_capacity_w`, else the array's DC
-capacity at the model's 1:1 DC/AC default); a supplied value below it is
-rejected at the config boundary, because it cannot describe an inverter. A
-VA-oversized inverter (for example 1.11x, the common Category B case) is
-modelled by this rating alone: the DC/AC ratio bounds and the Sandia inverter
-resolution stay active-power quantities.
+response. An omitted value resolves to the effective active-power rating (the
+explicit `inverter_capacity_w`, else the array's DC capacity divided by the
+`pv_watts` `dc_ac_ratio` when configured, else the array's DC capacity at the
+model's 1:1 DC/AC default); a supplied value below it is rejected at the
+config boundary, because it cannot describe an inverter. The same effective
+active-power rating is the part-load curve's `P_ac0`, the stored
+`inverter_capacity_w`, and the IEEE 1547 Volt-Watt and frequency-Watt
+active-power base, so active-power droop targets never exceed `P_ac0`.
+Volt-VAR uses the apparent-power rating described above. A VA-oversized
+inverter (for example 1.11x, the common Category B case) is modelled by this
+rating alone: the DC/AC ratio bounds and the Sandia inverter resolution stay
+active-power quantities.
 
 ## Autonomous Voltage Response
 
@@ -332,10 +352,10 @@ site-level export limit. The active electrical pipeline (taken when
 3. Apply `min(power_limit_w, export_limit_w)` and book the reduction as
    `curtailment_kw`.
 4. Gate the dead bus (anti-islanding).
-5. Run the `der_1547` trip and frequency-droop layer, using the hardware
-   rating `inverter_capacity_w` as `p_max_w` even when
-   `export_limit_w == 0.0`, and backing the DC operating point out through the
-   active model's exact `dc_from_ac` on droop.
+5. Run the `der_1547` trip and frequency-droop layer, using the effective
+   active-power rating as `p_max_w` even when `export_limit_w == 0.0`, and
+   backing the DC operating point out through the active model's exact
+   `dc_from_ac` on droop.
 6. Compute the autonomous voltage response (Volt-Watt caps the injection and
    backs the DC operating point out; Volt-VAR requests reactive power), then
    apply the inverter priority limit and its VA circle.
