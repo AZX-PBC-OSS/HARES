@@ -579,7 +579,7 @@ impl HvacEquipment {
         steady_capacity_w * mult
     }
 
-    /// Stage-0 rated capacity [W] used by operational EBM and cycling-netting
+    /// Stage-0 rated capacity (W) used by operational EBM and cycling-netting
     /// helpers.
     ///
     /// Operational helpers intentionally reference Stage 0; full-load top-stage
@@ -674,7 +674,7 @@ impl HvacEquipment {
     }
 
     /// Blended full-on indoor fan power across a discrete multi-stage bracket
-    /// [W].
+    /// (W).
     ///
     /// Each stage contributes its full-on fan power at its own nominal
     /// capacity, blended linearly by the bracket weight. Blending the stage
