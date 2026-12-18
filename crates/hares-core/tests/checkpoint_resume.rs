@@ -252,6 +252,30 @@ fn checkpoint_path(name: &str) -> std::path::PathBuf {
 /// value's bits, including the distinction between `0.0` and `-0.0`.
 fn checkpoint_digest(dwelling: &Dwelling) -> String {
     let checkpoint = dwelling.save_checkpoint().expect("checkpoint saves");
+    #[cfg(feature = "observe")]
+    let value = {
+        let mut value = serde_json::to_value(checkpoint).expect("checkpoint converts to JSON");
+        // Under `observe`, `STARTUP_TIMER_RESET_COUNT` counts off-to-on starts
+        // since the equipment instance was constructed and is not persisted in
+        // HVAC state blobs; strip only that non-persisted diagnostic counter so
+        // every persisted state, report, metric, and telemetry field stays pinned.
+        if let Some(telemetry_map) = value
+            .get_mut("env_equipment_telemetry")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for entry in telemetry_map.values_mut() {
+                if let Some(fields) = entry
+                    .as_array_mut()
+                    .and_then(|pair| pair.first_mut())
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    fields.remove(hares_types::telemetry_keys::STARTUP_TIMER_RESET_COUNT);
+                }
+            }
+        }
+        value
+    };
+    #[cfg(not(feature = "observe"))]
     let value = serde_json::to_value(checkpoint).expect("checkpoint converts to JSON");
     serde_json::to_string(&value).expect("canonical JSON serializes")
 }
