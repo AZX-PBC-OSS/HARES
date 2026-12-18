@@ -1023,7 +1023,7 @@ allocation, no transcendentals) so the step stays allocation-free.
 Ideal discrete callers pass the bracket's `speed_frac` directly to
 `interpolated_biquadratic` so the high-stage curve is evaluated,
 leaving `HvacEquipment::curve_interpolation_frac` and every non-ideal
-`TwoSpeed*` and fine-cycling path unchanged.
+`TwoSpeed*` curve-selection path unchanged.
 
 Heating brackets against the post-defrost ladder
 `C_k_post = post_defrost_capacity_w(step, C_k_pre)`, falling back to the
@@ -1041,11 +1041,15 @@ multiplier and the capacity-weighted corrected EIR so downstream defrost
 power multipliers and extra power compose exactly. Preview, staging,
 emergency-resistance demand, and commit all read one shared
 `hp_available_operating_point`. In ideal mode the emergency-resistance
-demand compares the gross pre-duct-loss request with the top stage's
-available heat (post-defrost capacity, delivering fan heat, and defrost
-zone heat) using strict `>`. When the compressor is unavailable, any
-positive gross request is eligible for backup subject to the existing
-temperature, cycle, and lockout gates. The residual formula remains
+demand compares the gross pre-duct-loss request with available heat at the
+selected operating point: post-defrost, startup-degraded, externally capped
+compressor delivery plus delivering fan heat and defrost zone heat, using
+strict `>`. At full startup without external curtailment, an above-top
+request therefore tests against the top-stage ceiling; startup degradation
+or curtailment can require backup below the nameplate ceiling. When the
+compressor is unavailable, any positive gross request is eligible for
+backup subject to the existing temperature, cycle, and lockout gates. The
+residual formula remains
 `clamp(gross - hp_capacity - fan_power - defrost_zone_heat_w, 0, backup_capacity)`.
 
 Non-mini-split heater initialization now honors an explicit
@@ -1054,7 +1058,10 @@ mapping when it is absent. `resolved_cooling_parameters` and
 `resolved_parameters` read the stage ladder's last capacity and EIR
 (and the four omitted-scalar EIR fallbacks do the same), so multi-stage
 units publish their full-load top stage as `rated_capacity_w` and
-`rated_eir`; single-speed units are unchanged.
+`rated_eir`; single-speed units are unchanged. When a heat-pump cooler
+omits its scalar cooling EIR, the top-stage fallback also supplies the
+SEER-derived PLF cycling coefficient used by `MultiSpeedInterpolated`
+fine-cycling operation.
 
 Reference: EnergyPlus `DXCoils.cc`
 (`CalcMultiSpeedDXCoilCooling:13300-13364`,
@@ -1070,11 +1077,15 @@ Direction of the delta: no committed golden or OCHRE parity fixture
 carries multi-stage DX, so all 12 golden manifests and 13 OCHRE parity
 fixtures remain bitwise identical with zero recaptures, and
 `CHECKPOINT_VERSION` (`34`) plus the air-conditioner and heater
-checkpoint versions (`7`) are unchanged. `VariableSpeedIdeal`,
-single-speed, and every fine-cycling path remain bitwise unchanged. The
-staging and blending rules are pinned by the staging, cooling, and
-heating unit tests, the assembled staging, checkpoint, and allocation
-integration tests, and the Python HVAC and checkpoint tests.
+checkpoint versions (`7`) are unchanged. Outside the shared zero-capacity
+correction, which releases the compressor at a zero external ceiling and
+suppresses discrete defrost delivery without a positive pre-defrost power
+basis, and the omitted-scalar top-stage PLF derivation described above,
+`VariableSpeedIdeal`, single-speed, and every fine-cycling path retain
+their previous arithmetic; existing snapshots remain bitwise unchanged.
+The staging and blending rules are pinned by the staging,
+cooling, and heating unit tests, the assembled staging, checkpoint, and
+allocation integration tests, and the Python HVAC and checkpoint tests.
 
 ## The ideal-mode defrost ceiling and the 47 F capacity-retention pivot
 

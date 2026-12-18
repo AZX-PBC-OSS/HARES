@@ -20,13 +20,17 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   SHR, and fan power extensively with unity PLR, PLF, and RTF; heating
   brackets against the post-defrost ladder, nets a continuous resistive
   defrost element before sizing the coil, and, when the compressor is
-  available, engages electric-resistance backup only above top-stage
-  available heat; compressor unavailability or curtailment can still
-  require backup below that ceiling. Non-mini-split heat-pump
-  heaters now honor an explicit `speed_control_mode`, and
+  available, engages electric-resistance backup when the gross request
+  exceeds available heat at the selected operating point. Startup
+  degradation, external curtailment, or compressor unavailability can
+  require backup below the nameplate top-stage ceiling. Non-mini-split
+  heat-pump heaters now honor an explicit `speed_control_mode`, and
   `resolved_model()["equipment"]` reports the full-load top stage for
-  `rated_capacity_w` and `rated_eir`. No checkpoint version changes and no
-  golden manifests re-capture (`CHECKPOINT_VERSION` stays `34`); the
+  `rated_capacity_w` and `rated_eir`. For a heat-pump cooler with no
+  scalar cooling EIR, the top-stage fallback also supplies the
+  SEER-derived PLF cycling coefficient used by `MultiSpeedInterpolated`
+  fine-cycling operation. No checkpoint version changes and no golden
+  manifests re-capture (`CHECKPOINT_VERSION` stays `34`); the
   ideal-mode discrete divergence from OCHRE is documented as D-054 in
   [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md), and the
   physics rationale in

@@ -402,6 +402,66 @@ fn multi_speed_ideal_three_and_four_stage_brackets_blend_extensively() {
 }
 
 #[test]
+fn discrete_ideal_startup_ramp_scales_extensive_delivery_power_and_er_residual() {
+    let startup_cd = 0.25;
+    let mut cfg = discrete_heating_config_with(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.33, 0.25],
+        &identity_ratios(2),
+        false,
+        |_| {},
+    );
+    cfg.test_extras_mut()
+        .insert("startup_cd".to_string(), startup_cd.into());
+    let env = warm_env(18.0, 60);
+    let request_w = 6_000.0;
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &env).expect("heater init");
+    eq.set_sequential_allocation_mode(true);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: request_w,
+        degraded: false,
+    })
+    .expect("ideal capacity signal");
+    let mode = eq.update_control(&env);
+    eq.step(&env, Duration::from_secs(60), &mut make_ports())
+        .expect("heater step");
+
+    let t_full_min = 20.0 * startup_cd + 0.4;
+    let startup_multiplier =
+        (-1.025_f64 * (-3.799_36_f64 * 0.5 / t_full_min).exp() + 1.025).clamp(0.0, 1.0);
+    let expected_hp_w = request_w * startup_multiplier;
+    let expected_fan_w =
+        0.5 * (fan_power_for_nominal(4_000.0, 8_000.0) + fan_power_for_nominal(8_000.0, 8_000.0));
+    let expected_full_on_compressor_w = 0.5 * 4_000.0 * 0.33 + 0.5 * 8_000.0 * 0.25;
+    let expected_compressor_w = expected_full_on_compressor_w * startup_multiplier;
+    let expected_er_w = request_w - expected_hp_w - expected_fan_w;
+    assert_eq!(mode, OperatingMode::HeatingHPAndER);
+    let tel = eq.telemetry();
+    let hp_w = tel.get(tk::HP_CAPACITY_W).unwrap();
+    let compressor_w = tel.get(tk::COMPRESSOR_KW).unwrap();
+    let fan_w = tel.get(tk::FAN_KW).unwrap();
+    let er_w = tel.get(tk::ER_CAPACITY_W).unwrap();
+    let thermal_w = tel.get(tk::THERMAL_OUTPUT_W).unwrap();
+    assert_eq!(tel.get(tk::SPEED_FRAC), Some(0.5));
+    assert_eq!(tel.get(tk::EIR_RATIO), Some(1.0));
+    assert_eq!(tel.get(tk::DEFROST_TIME_FRACTION), Some(0.0));
+    assert_eq!(tel.get(tk::STARTUP_MULTIPLIER), Some(startup_multiplier));
+    assert!(
+        (hp_w - expected_hp_w).abs() < 1e-6,
+        "startup delivery must be {expected_hp_w} W, got {hp_w} W"
+    );
+    assert!(
+        (compressor_w - expected_compressor_w).abs() < 1e-6,
+        "extensive startup compressor power must be {expected_compressor_w} W, got {compressor_w} W"
+    );
+    assert!((fan_w - expected_fan_w).abs() < 1e-6);
+    assert!((er_w - expected_er_w).abs() < 1e-6);
+    assert!((thermal_w - request_w).abs() < 1e-6);
+}
+
+#[test]
 fn discrete_ideal_exact_interior_stage_boundary_runs_full_on() {
     let cfg = discrete_heating_config(
         SpeedControlMode::MultiSpeedInterpolated,
@@ -1295,6 +1355,51 @@ fn zero_capacity_limit_suppresses_discrete_resistive_defrost_and_uses_backup() {
     let tel = eq.telemetry();
     assert_eq!(tel.get(tk::HP_CAPACITY_W), Some(0.0));
     assert_eq!(tel.get(tk::ER_CAPACITY_W), Some(500.0));
+    assert_eq!(tel.get(tk::DEFROST_EXTRA_POWER_W), Some(0.0));
+}
+
+#[test]
+fn forced_ideal_zero_capacity_limit_suppresses_discrete_resistive_defrost() {
+    let cfg = discrete_heating_config_with(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.33, 0.33],
+        &identity_ratios(2),
+        true,
+        |typed| {
+            typed.common.backup_capacity_w = Some(8_000.0);
+            typed.common.fan_power_w = Some(0.0);
+            typed.defrost.control = DefrostControl::OnDemand;
+            typed.defrost.strategy = DefrostStrategy::Resistive;
+            typed.defrost.defrost_discrete_cycle = true;
+            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+            typed.defrost.resistive_defrost_zone_fraction = 1.0;
+        },
+    );
+    let env = cold_defrost_env(18.0, 60);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &env).expect("heater init");
+    eq.core.defrost_cycle_tracker.state = DefrostCycleState::Defrosting;
+    eq.core.defrost_cycle_tracker.defrost_elapsed_s = 0.0;
+    eq.apply_control(&ControlSignal::ModeOverride {
+        mode: OperatingMode::HeatingHP,
+    })
+    .expect("forced heating mode");
+    eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.0 })
+        .expect("capacity limit");
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 500.0,
+        degraded: false,
+    })
+    .expect("ideal capacity signal");
+
+    assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
+    eq.step(&env, Duration::from_secs(60), &mut make_ports())
+        .expect("step");
+
+    let tel = eq.telemetry();
+    assert_eq!(tel.get(tk::HP_CAPACITY_W), Some(0.0));
+    assert_eq!(tel.get(tk::ER_CAPACITY_W), Some(0.0));
     assert_eq!(tel.get(tk::DEFROST_EXTRA_POWER_W), Some(0.0));
 }
 

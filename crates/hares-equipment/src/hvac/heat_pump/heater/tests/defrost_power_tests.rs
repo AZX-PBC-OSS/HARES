@@ -828,6 +828,98 @@ fn ideal_mode_zero_capacity_limit_suppresses_defrost_power() {
     assert_eq!(electric_w(&eq), 0.0);
 }
 
+/// A zero external capacity ceiling also suppresses a single-stage unit's
+/// discrete resistive-defrost event; the backup element carries the request.
+#[test]
+fn ideal_mode_zero_capacity_limit_suppresses_discrete_resistive_defrost() {
+    let cfg = ideal_heater_config(|typed| {
+        typed.common.heating_capacity_w = Some(6_000.0);
+        typed.common.backup_capacity_w = Some(8_000.0);
+        typed.common.backup_eir = Some(1.0);
+        typed.common.fan_power_w = Some(0.0);
+        typed.defrost.control = DefrostControl::OnDemand;
+        typed.defrost.strategy = DefrostStrategy::Resistive;
+        typed.defrost.defrost_discrete_cycle = true;
+        typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+        typed.defrost.resistive_defrost_zone_fraction = 1.0;
+    });
+
+    let environment = env(18.0, 0.0, 0.004);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &environment).unwrap();
+    eq.core.defrost_cycle_tracker.state = DefrostCycleState::Defrosting;
+    eq.core.defrost_cycle_tracker.defrost_elapsed_s = 0.0;
+    eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.0 })
+        .unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 500.0,
+        degraded: false,
+    })
+    .unwrap();
+
+    assert_eq!(eq.update_control(&environment), OperatingMode::HeatingER);
+    let mut ports = thermal_ports();
+    eq.step(&environment, Duration::from_secs(60), &mut ports)
+        .unwrap();
+
+    assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W), Some(500.0));
+    assert_eq!(eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W), Some(0.0));
+}
+
+/// A zero curve-corrected capacity can leave the compressor call latched for
+/// fan heat, but it provides no power basis for a discrete defrost event.
+#[test]
+fn ideal_mode_zero_curve_capacity_suppresses_discrete_resistive_defrost() {
+    let mut cfg = ideal_heater_config(|typed| {
+        typed.common.heating_capacity_w = Some(6_000.0);
+        typed.common.backup_capacity_w = Some(8_000.0);
+        typed.common.backup_eir = Some(1.0);
+        typed.common.fan_power_w = Some(200.0);
+        typed.hp_lockout_temp_c = Some(-50.0);
+        typed.defrost.control = DefrostControl::OnDemand;
+        typed.defrost.strategy = DefrostStrategy::Resistive;
+        typed.defrost.defrost_discrete_cycle = true;
+        typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+        typed.defrost.resistive_defrost_zone_fraction = 1.0;
+    });
+    let curves = [
+        [0.6, 0.0, 0.0, 0.05, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    ];
+    cfg.test_extras_mut().insert(
+        "biquadratic_coeffs".to_string(),
+        serde_json::to_string(&curves)
+            .expect("cold-condition curves serialize")
+            .into(),
+    );
+
+    let environment = env(18.0, -20.0, 0.004);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &environment).unwrap();
+    eq.core.defrost_cycle_tracker.state = DefrostCycleState::Defrosting;
+    eq.core.defrost_cycle_tracker.defrost_elapsed_s = 0.0;
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 500.0,
+        degraded: false,
+    })
+    .unwrap();
+
+    assert_eq!(
+        eq.update_control(&environment),
+        OperatingMode::HeatingHPAndER
+    );
+    let mut ports = thermal_ports();
+    eq.step(&environment, Duration::from_secs(60), &mut ports)
+        .unwrap();
+
+    assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::FAN_KW), Some(200.0));
+    assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W), Some(300.0));
+    assert_eq!(eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::THERMAL_OUTPUT_W), Some(500.0));
+}
+
 /// Discrete Accumulating operation applies the bare 0.954 power multiplier
 /// to pre-defrost compressor capacity while the frost derate bounds heat.
 #[test]

@@ -2019,11 +2019,12 @@ fn heat_pump_zero_curve_capacity_delivery_follows_fan_heat() {
     }
 }
 
-/// A multi-speed unit whose selected stage clamps to zero must not claim
-/// delivery from a different stage's positive curve. Preview and the solved
-/// request must follow the stage the committing pass actually uses.
+/// A multi-speed ideal request brackets across a zero-capacity low stage and
+/// a positive high stage. Preview, the solved-request predicate, and the step
+/// must agree on the blended delivery instead of reporting the low stage's
+/// zero curve.
 #[test]
-fn heat_pump_selected_zero_stage_reports_no_delivery() {
+fn heat_pump_zero_low_stage_brackets_into_positive_high_stage() {
     use hares_equipment::hvac::SpeedControlMode;
 
     let cfg = EquipmentConfig::from_typed(
@@ -2063,53 +2064,26 @@ fn heat_pump_selected_zero_stage_reports_no_delivery() {
         eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
     }
 
-    eq.prepare_control(&env);
-    let preview = eq.preview_hvac_call(&env);
-    let has_delivery = eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0);
     eq.apply_control(&ControlSignal::IdealCapacity {
         capacity_w: 5_000.0,
         degraded: false,
     })
     .unwrap();
-    eq.update_control(&env);
-    let mut ports = ports_for_zone1();
-    eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
-    assert_eq!(
-        (
-            preview,
-            has_delivery,
-            ports.thermal[0].sensible_gain_w.abs() > 1.0
-        ),
-        (false, false, false),
-        "the selected zero-capacity stage must suppress every delivery read; got {:.3} W",
-        ports.thermal[0].sensible_gain_w
-    );
-
-    // Once the minimum stage time has elapsed, a falling zone selects the
-    // positive high stage. Prepared reads must anticipate that transition
-    // rather than retaining the previous stage's zero curve.
-    env.current_time += ChronoDuration::seconds(300);
-    env.zones[0].temperature_c = 17.0;
     eq.prepare_control(&env);
     let preview = eq.preview_hvac_call(&env);
     let has_delivery = eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0);
-    eq.apply_control(&ControlSignal::IdealCapacity {
-        capacity_w: 5_000.0,
-        degraded: false,
-    })
-    .unwrap();
     eq.update_control(&env);
     let mut ports = ports_for_zone1();
     eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+    let delivered_w = ports.thermal[0].sensible_gain_w;
     assert_eq!(
-        (
-            preview,
-            has_delivery,
-            ports.thermal[0].sensible_gain_w.abs() > 1.0
-        ),
+        (preview, has_delivery, delivered_w.abs() > 1.0),
         (true, true, true),
-        "the transition to the positive stage must be visible before the commit; got {:.3} W",
-        ports.thermal[0].sensible_gain_w
+        "the zero low stage must bracket into the positive high stage; got {delivered_w:.3} W"
+    );
+    assert!(
+        (delivered_w - 5_000.0).abs() < 1.0,
+        "halfway up the zero-to-positive ladder must deliver the request; got {delivered_w:.3} W"
     );
 }
 

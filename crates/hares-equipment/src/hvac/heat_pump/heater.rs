@@ -2504,6 +2504,7 @@ impl HeatPumpHeaterCore {
                 || (self.ideal_capacity_w > f64::EPSILON
                     && gross_ideal_capacity_w <= f64::EPSILON));
         let hp_on_control = !ideal_request_holds_off
+            && self.hvac.control.max_capacity_fraction > 0.0
             && matches!(
                 self.operating_mode,
                 OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
@@ -2811,8 +2812,10 @@ impl HeatPumpHeaterCore {
         // compressor is off, but the multipliers only apply during actual
         // compressor operation, otherwise the equipment reports phantom
         // draw while commanded off.
-        let is_discrete_defrosting =
-            discrete_cycle && self.defrost_cycle_tracker.is_defrosting() && hp_on;
+        let is_discrete_defrosting = discrete_cycle
+            && self.defrost_cycle_tracker.is_defrosting()
+            && hp_on
+            && power_capacity_w > 0.0;
 
         // The weather evaluation was computed once in `step_inner`; here it is
         // composed with the step's compressor capacity and runtime fraction.
@@ -3629,48 +3632,59 @@ impl HeatPumpHeaterCore {
         let er_turn_off_c = self.er_turn_off_c(setpoint);
         let er_thermostat_call = self.er_thermostat_call(zone_temp_c, setpoint);
 
-        let hp_on = hp_available && speed.part_load_ratio > 0.0;
+        let ideal_operating_point = if ideal_heating_call
+            && hp_available
+            && gross_ideal_capacity_w > f64::EPSILON
+        {
+            if let Some(point) = discrete_operating_point {
+                Some(point)
+            } else {
+                let curve_capacity_w = if let Some(max_capacity_w) = variable_speed_max_capacity_w {
+                    max_capacity_w
+                } else {
+                    self.stage_curve_corrected_capacity_w(
+                        env,
+                        zone_temp_c,
+                        speed.speed_index,
+                        speed.speed_frac,
+                    )
+                };
+                Some(self.hp_available_operating_point(
+                    env,
+                    HpCurveSelection {
+                        curve_capacity_w,
+                        stage_capacity_w:
+                            self.stage_nominal_capacity_w(speed.speed_index, speed.speed_frac),
+                        speed_index: speed.speed_index,
+                        speed_frac: speed.speed_frac,
+                        zone_temp_c,
+                        selected_plr: variable_speed_max_capacity_w.map(|_| speed.part_load_ratio),
+                        discrete_ideal_bracket: false,
+                    },
+                    Some(gross_ideal_capacity_w),
+                ))
+            }
+        } else {
+            None
+        };
+        let hp_on = hp_available
+            && speed.part_load_ratio > 0.0
+            && ideal_operating_point
+                .as_ref()
+                .is_none_or(|point| point.part_load_ratio > 0.0);
         // The branch entry stays on the raw request so a zero-DSE request does
         // not fall through to the thermostat ER call; the capacity comparisons
         // use the inverted demand so the backup engages on the pre-DSE load.
         let er_demand = if ideal_heating_call {
             if hp_available {
-                if let Some(point) = discrete_operating_point {
+                if let Some(point) = ideal_operating_point.as_ref() {
                     let fan_heat_w = point.discrete.map_or(0.0, |bracket| bracket.fan_power_w);
                     let available_heat_w = point.capacity_w
                         + fan_heat_w
-                        + self.step_defrost_delivery(&point).zone_heat_w;
+                        + self.step_defrost_delivery(point).zone_heat_w;
                     gross_ideal_capacity_w > available_heat_w
                 } else {
-                    let curve_capacity_w =
-                        if let Some(max_capacity_w) = variable_speed_max_capacity_w {
-                            max_capacity_w
-                        } else {
-                            self.stage_curve_corrected_capacity_w(
-                                env,
-                                zone_temp_c,
-                                speed.speed_index,
-                                speed.speed_frac,
-                            )
-                        };
-                    let operating_point = self.hp_available_operating_point(
-                        env,
-                        HpCurveSelection {
-                            curve_capacity_w,
-                            stage_capacity_w: self
-                                .stage_nominal_capacity_w(speed.speed_index, speed.speed_frac),
-                            speed_index: speed.speed_index,
-                            speed_frac: speed.speed_frac,
-                            zone_temp_c,
-                            selected_plr: variable_speed_max_capacity_w
-                                .map(|_| speed.part_load_ratio),
-                            discrete_ideal_bracket: false,
-                        },
-                        Some(gross_ideal_capacity_w),
-                    );
-                    let available_heat_w = operating_point.capacity_w
-                        + self.step_defrost_delivery(&operating_point).zone_heat_w;
-                    gross_ideal_capacity_w > available_heat_w
+                    gross_ideal_capacity_w > f64::EPSILON
                 }
             } else {
                 gross_ideal_capacity_w > f64::EPSILON

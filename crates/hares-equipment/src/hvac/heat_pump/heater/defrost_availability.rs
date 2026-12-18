@@ -638,7 +638,9 @@ impl HeatPumpHeaterCore {
             } else {
                 post_defrost_w
             };
-        let part_load_ratio = if variable_speed {
+        let part_load_ratio = if self.hvac.control.max_capacity_fraction <= 0.0 {
+            0.0
+        } else if variable_speed {
             if let Some(request_w) = ideal_request_w {
                 if element_capacity_w > 0.0 {
                     self.ideal_part_load_ratio(
@@ -797,11 +799,15 @@ impl HeatPumpHeaterCore {
             return StepDefrostDelivery::default();
         };
         if step.discrete_defrosting {
-            if point.discrete.is_some() && point.power_capacity_w <= 0.0 {
+            // A discrete defrost event needs a compressor power basis: with a
+            // zero external capacity ceiling (or any zero pre-defrost
+            // operating point) there is nothing to defrost, so the element
+            // must not deliver phantom zone heat or draw.
+            if point.power_capacity_w <= 0.0 {
                 return StepDefrostDelivery::default();
             }
             return match self.defrost_config.strategy {
-                DefrostStrategy::ReverseCycle if point.power_capacity_w > 0.0 => {
+                DefrostStrategy::ReverseCycle => {
                     let duty = if step.weather.active && step.weather.time_fraction > 0.0 {
                         step.weather.time_fraction
                     } else {
@@ -815,7 +821,6 @@ impl HeatPumpHeaterCore {
                         ..StepDefrostDelivery::default()
                     }
                 }
-                DefrostStrategy::ReverseCycle => StepDefrostDelivery::default(),
                 DefrostStrategy::Resistive => {
                     let (zone_heat_w, _) = resistive_defrost_destination(
                         self.defrost_config.resistive_defrost_capacity_w,

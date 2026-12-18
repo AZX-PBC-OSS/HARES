@@ -2967,23 +2967,32 @@ the references' differing scopes.
   at the top stage. Heating brackets against the post-defrost ladder
   with a pre-defrost fallback for discrete defrost events, nets a
   continuous resistive defrost element before sizing the coil,
-  evaluates emergency resistance against top-stage available heat with
+  evaluates emergency resistance against available heat at the selected
+  operating point (post-defrost, startup-degraded, externally capped
+  compressor delivery plus delivering fan heat and defrost zone heat) with
   strict `>` when the compressor is available, allows backup for a
   positive request when it is unavailable, and preserves the residual
   backup equation. Non-mini-split
   heater initialization honors an explicit `speed_control_mode`, and the
   resolved rated parameters report the full-load top stage of the ladder.
+  For a heat-pump cooler with no scalar cooling EIR, the top-stage fallback
+  also supplies the SEER-derived PLF cycling coefficient used by
+  `MultiSpeedInterpolated` fine-cycling operation.
 - **Justification:** class (a). EnergyPlus is the authoritative
   multi-speed DX reference and its default `PLRImpact = false` produces
   exactly the extensive stage sums; OCHRE keeps discrete selectors out
   of its controls-first ideal path. HARES follows the deeper reference
-  while leaving single-speed, `VariableSpeedIdeal`, and every
-  fine-cycling path unchanged.
+  while otherwise preserving single-speed, `VariableSpeedIdeal`, and
+  fine-cycling arithmetic outside that omitted-scalar coefficient
+  derivation. The shared zero-capacity correction releases the compressor
+  and suppresses discrete defrost delivery when no positive pre-defrost
+  power basis remains.
 - **Measured impact:** no committed golden manifest or OCHRE parity
   fixture carries multi-stage DX, so all 12 golden manifests and 13 OCHRE
   parity fixtures remain bitwise identical with zero recaptures.
   `CHECKPOINT_VERSION` stays at `34` and the air-conditioner and heater
-  checkpoint versions stay at `7`. Existing single-stage,
+  checkpoint versions stay at `7`. No committed golden or parity fixture
+  exercises the omitted-scalar multi-stage fallback, so existing single-stage,
   `VariableSpeedIdeal`, and fine-cycling snapshots are 0-ULP unchanged.
 - **Pinning tests:** `crates/hares-equipment/src/hvac/staging.rs` (the
   blending helpers),
