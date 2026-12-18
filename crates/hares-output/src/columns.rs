@@ -124,6 +124,8 @@ pub const FAN_POWER_W_SUFFIX: &str = "Fan Power (W)";
 
 /// Per-heat-pump detail column suffixes for verbosity 8.
 pub const PAN_HEATER_POWER_SUFFIX: &str = "Pan Heater Power (kW)";
+/// Per-heat-pump crankcase heater electric power column suffix for verbosity 8.
+pub const CRANKCASE_POWER_SUFFIX: &str = "Crankcase Power (kW)";
 pub const HP_CAPACITY_SUFFIX: &str = "Heat Pump Capacity (W)";
 pub const ER_CAPACITY_SUFFIX: &str = "ER Capacity (W)";
 
@@ -1109,8 +1111,20 @@ mod tests {
         // Heat-pump-specific columns.
         assert!(names.contains(&"ASHP Heater Supply Air Temperature (C)"));
         assert!(names.contains(&"ASHP Heater Pan Heater Power (kW)"));
+        assert!(names.contains(&"ASHP Heater Crankcase Power (kW)"));
         assert!(names.contains(&"ASHP Heater Heat Pump Capacity (W)"));
         assert!(names.contains(&"ASHP Heater ER Capacity (W)"));
+
+        let default_schema = build_schema_for_specs(&specs, 7, &[]);
+        let default_names: Vec<&str> = default_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert!(
+            !default_names.contains(&"ASHP Heater Crankcase Power (kW)"),
+            "the crankcase diagnostic must not change verbosity-7 output schemas"
+        );
     }
 
     /// PV equipment gets diagnostic columns at v8.

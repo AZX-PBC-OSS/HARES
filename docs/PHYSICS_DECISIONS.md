@@ -4854,9 +4854,9 @@ within `1 C` to the midpoint `+/- 0.5 C` (`schedule.py:620-629`,
 OpenStudio-HPXML does not apply. On the inverted
 `resstock_bldg0112631_24h` fixture (`72 F / 68 F`) that leaves OCHRE at
 `20.611 / 21.611 C` and HARES at the midpoint `21.111 / 21.111 C`; the
-resulting HVAC energy (`59.3228 kWh` against OCHRE `44.6493 kWh`,
-`+32.9 %`) and peak power (`1.0702 kW` against OCHRE `0.5147 kW`,
-`+107.9 %`) divergence is recorded as D-052 in
+resulting HVAC energy (`59.2372 kWh` against OCHRE `44.6493 kWh`,
+`+32.7 %`) and peak power (`0.9210 kW` against OCHRE `0.5147 kW`,
+`+78.9 %`) divergence is recorded as D-052 in
 `docs/alignment/DIVERGENCES.md` and locked two-sided in
 `tests/parity/metrics.rs`, not tuned away.
 
@@ -4946,3 +4946,130 @@ a restore or a live `upgrade_panel` call between steps. The raw
 islanded outage reports the zeroed pair rather than island capacity. No
 default `hares-output` report column is added: existing runs keep their
 bitwise output parity.
+
+## Air-source heat pump crankcase heating is owned by the heating side with an overlap-only companion interlock
+
+The crankcase heater is a standby resistive load that keeps the shared
+compressor sump warm whenever outdoor air is below the equipment's
+activation threshold and the compressor is not running. HARES now follows
+the EnergyPlus and OpenStudio-HPXML equation in one shared helper
+(`crates/hares-equipment/src/hvac/crankcase.rs`): when the rated power is
+finite and positive, outdoor air is finite and below the threshold, and the
+optional quadratic capacity curve `[c0, c1, c2]` evaluates non-negative,
+the draw is `rated_w * curve_factor * (1 - max(heating_rtf, cooling_rtf))`
+with both runtime fractions clamped to `[0, 1]`. A non-positive rated
+or non-finite rated power, non-finite outdoor air, a NaN threshold, or
+outdoor air at or above the threshold returns zero.
+
+Ownership follows the physical compressor's operating axis. A paired or
+heating-only air-source heat pump (ASHP, 50 W default at a 10.0 C
+threshold; MSHP, 15 W default at 0.0 C) assigns the crankcase heater to
+`HeatPumpHeater` on `EndUse::HVAC_HEATING` and leaves the paired cooler at
+0 W, so the load is billed once where the compressor belongs. A
+cooling-only air-source heat pump assigns it to `HpCooler` on
+`EndUse::HVAC_COOLING`. Direct `HeatPumpCoolerConfig` construction defaults
+to 0 W because it cannot know whether a paired heater owns the compressor;
+the HPXML cooling-only path supplies the defaults above explicitly, while a
+direct cooling-only caller enables the draw with explicit
+`crankcase_heater_w`. A standalone central air conditioner keeps the 50 W
+default with a 12.8 C direct-construction threshold and the 12.78 C HPXML
+threshold; a room air conditioner defaults to 0 W; ground- and water-source
+heat pumps disable the heater with an explicit zero and reject any explicit
+positive watts fail-closed at initialization and resolution. HPXML
+`<HeatPump>` accepts both the standard
+`<extension><CrankcaseHeaterPowerWatts>` and the direct
+`<CrankcaseHeaterWatts>` fallback, rejecting negative or non-finite values
+fail-closed.
+
+`HeatPumpHeater` evaluates the draw with the final post-duty,
+post-demand-response and post-`PowerLimit` compressor runtime fraction
+(ER-only operation has a zero heating runtime fraction, so the crankcase
+remains energized, matching the EnergyPlus compressor lockout). The draw
+follows bus energization, energized-fraction availability, nominal-draw
+accounting and the resistive `(V / V0)^2` voltage response, contributes
+zero reactive power and zero indoor sensible heat, and is not scaled by
+the served-zone `space_fraction`. It publishes `CRANKCASE_KW` telemetry in
+SI watts and a verbosity-8 `Crankcase Power (kW)` column; `MAIN_POWER_KW`
+and COP remain compressor-only.
+
+A paired cooler and heater share one physical compressor, so a cooler's
+delivered compressor runtime fraction suppresses the heater's crankcase
+draw through `max(heating_rtf, cooling_rtf)`. With default thresholds the
+cooling lockout (`10.0 C` ASHP, `10.0 C` MSHP) is at or above the crankcase
+threshold (`10.0 C` ASHP, `0.0 C` MSHP), so cooling and crankcase heating
+can never overlap: roster planning leaves the companion map empty, the
+equipment execution order is bitwise unchanged, and the step pipeline does
+no extra work. When a custom configuration genuinely overlaps
+(`cooling_min_oat_c < crankcase_threshold_c`), roster planning orders the
+cooler before the heater and forwards the cooler's delivered compressor
+runtime fraction (or zero after a failed or rolled-back cooler step) into
+the heater, which consumes and clears the transient companion input at the
+start of `compute_step` so an early return cannot leak it into a later
+step. Pairing uses only the explicit `compressor_pair_id` hook; zone
+equality, names, ranks and adjacency are never inferred. Two same-axis
+units sharing one non-empty identifier fail closed, and an overlapping
+heater/cooler pair with an unidentified side fails closed naming the need
+for explicit matching identifiers or distinct identifiers for separate
+physical compressors. Non-overlapping defaults, single-mode units with no
+overlapping unidentified opposite-axis unit, and explicit half-pairs
+(including after a partner is removed mid-run) remain accepted without cost.
+
+`EnvironmentState` carries no companion runtime field. `CHECKPOINT_VERSION`
+stays at `35`, `PINNED_SCHEMA_SHA256` and every per-equipment checkpoint
+version stay unchanged, and `load_state` resets the transient crankcase
+draw and companion runtime fraction.
+
+## HVAC blower electric power follows the cubic affinity law with one shared design airflow
+
+Forced-air HVAC blowers now follow the fan affinity law
+(`crates/hares-equipment/src/hvac/staging.rs`):
+
+```text
+fan_power_w(q) = (q / q_design)^2 * fan_power_w_per_m3_s * q
+```
+
+with explicit multiplication (no `powi`) and an exact bitwise linear
+short-circuit at `q == q_design` (and while `q_design <= 0.0`), so a
+single-speed unit or a paired unit at its shared design point keeps its
+rated draw at 0 ULP. Non-positive flow or specific fan power returns zero.
+`blend_discrete_stage_fan_power_w` evaluates each bracketing stage's
+full-on fan power through the same law and blends linearly, so discrete
+multi-stage staging inherits cubic scaling without Jensen bias.
+
+Every forced-air typed config (`CentralAirConditionerConfig`,
+`RoomAcConfig`, `GasFurnaceConfig`, `ElectricFurnaceConfig` and
+`HeatPumpCommonConfig`) carries an optional `design_airflow_m3_s` override
+with SI `DescribeFields` metadata. Initialization rejects an explicit
+non-finite or non-positive value and an explicit value below the unit's
+own maximum primary-stage airflow by more than `1e-6` relative, and
+defaults an absent value to that own maximum.
+
+A heating and cooling unit that share one air handler run against one
+physical blower. Immediately before equipment construction, `Dwelling`
+resolves `Q_design = max(Q_heat_max, Q_cool_max)` once from the final
+effective post-autosize, post-override merged configs. The resolution uses
+only primary heating and cooling stages (backup capacity, separate backup
+furnaces and economizer outdoor-air flow are excluded) and only explicit
+physical pairing identities: paired HPXML heat pumps matched one-to-one by
+the shared heat-pump system identifier (or the deterministic paired
+element token when a `<HeatPump>` omits its identifier), programmatic
+heat-pump pairs matched one-to-one by their shared explicit
+`compressor_pair_id`, and non-backup HPXML furnaces paired one-to-one with
+central air conditioners sharing one `DistributionSystem/@idref`. Zone
+equality, equipment names and sequence ranks are never used as pairing
+evidence. Missing, unpaired or ambiguous identities fall back to each
+unit's own maximum airflow, and an explicit
+caller `design_airflow_m3_s` always wins over the derived value.
+
+During ER-only heating, the indoor fans size their airflow from the full
+primary heating design capacity
+(`heating_capacities_w.last()`, never Stage 0 and never backup capacity)
+multiplied by the part-load ratio, consistently in the step and in both
+delivery previews; during `HeatingHPAndER` the selected compressor stage
+airflow governs. The economizer outdoor-air damper penalty remains the
+linear incremental term `oa_flow * fan_power_w_per_m3_s`
+(`linear_fan_power_w`) so the cubic law is not applied across the combined
+coil and damper flow, while the cooling coil's entering-air shaft heat
+routes through the cubic `fan_power_w`. `design_airflow_m3_s` is immutable
+initialization config and adds no checkpoint state; `CHECKPOINT_VERSION`
+and every per-equipment version stay unchanged.

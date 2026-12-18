@@ -20,7 +20,7 @@ There is exactly one numeric encoding of operating modes: `OperatingMode::as_cod
 
 ## Sub-Metering Telemetry
 
-The served extensive telemetry channels carry the unit's actual delivered values at up to 100 percent of its nameplate: the declared HPXML load fraction is not a runtime multiplier (see [Sequential HVAC Load Allocation](#sequential-hvac-load-allocation)), it is consumed by the sequential plan and by autosizing. The per-component power sub-meters (`compressor_kw`, `fan_kw`, `crankcase_kw`, `backup_er_kw`, `pan_heater_kw`, `pump_power_kw`), the thermal and moisture channels, and the capacity and duct-loss channels sum to the unit total. The served cooling channels (`coil_sensible_cooling_w`, `coil_latent_cooling_w`, `sensible_cooling_w`, `latent_cooling_w`, `latent_gains_w`, `fan_heat_w`, `duct_loss_w`, `economizer_free_cooling_w`, `economizer_oa_flow_m3_s`) and the served heating channels (`thermal_output_w`, `hp_capacity_w`, `er_capacity_w`, `heating_latent_w`, `defrost_q_w`, `defrost_extra_power_w`, `duct_loss_w`) feed the step's thermal-port and humidity-port contributions, EBM thermal input, and `CoreOutput` flows, with DSE and fan/economizer netting applied where those boundaries require it. The GSHP cooling borehole balance pairs served coil sensible and latent cooling with the compressor draw (`last_compressor_w`, post-voltage). The GSHP heating balance records `-(hp_capacity_w - step.compressor_w)`, likewise from served compressor-coil heat and compressor draw, excluding resistive-defrost zone heat. The telemetry keys keep their reporting spellings; power values use watts (SI), while flows and other physical channels keep their declared SI units. `defrost_extra_power_w` is served like the other channels and is a diagnostic in W of the defrost draw at the unit (for reverse-cycle defrost it is already contained in `compressor_kw`; for resistive defrost it is a separate resistive element reported only by this key). `hp_capacity_w` is compressor-coil delivery; continuous and discrete resistive-defrost zone heat instead joins backup resistance delivery in `er_capacity_w`.
+The served extensive telemetry channels carry the unit's actual delivered values at up to 100 percent of its nameplate: the declared HPXML load fraction is not a runtime multiplier (see [Sequential HVAC Load Allocation](#sequential-hvac-load-allocation)), it is consumed by the sequential plan and by autosizing. The per-component power sub-meters (`compressor_kw`, `fan_kw`, `crankcase_kw`, `backup_er_kw`, `pan_heater_kw`, `pump_power_kw`), the thermal and moisture channels, and the capacity and duct-loss channels sum to the unit total; verbosity 8 reports `Crankcase Power (kW)` on heat-pump heaters beside the other heater diagnostic columns. The served cooling channels (`coil_sensible_cooling_w`, `coil_latent_cooling_w`, `sensible_cooling_w`, `latent_cooling_w`, `latent_gains_w`, `fan_heat_w`, `duct_loss_w`, `economizer_free_cooling_w`, `economizer_oa_flow_m3_s`) and the served heating channels (`thermal_output_w`, `hp_capacity_w`, `er_capacity_w`, `heating_latent_w`, `defrost_q_w`, `defrost_extra_power_w`, `duct_loss_w`) feed the step's thermal-port and humidity-port contributions, EBM thermal input, and `CoreOutput` flows, with DSE and fan/economizer netting applied where those boundaries require it. The GSHP cooling borehole balance pairs served coil sensible and latent cooling with the compressor draw (`last_compressor_w`, post-voltage). The GSHP heating balance records `-(hp_capacity_w - step.compressor_w)`, likewise from served compressor-coil heat and compressor draw, excluding resistive-defrost zone heat. The telemetry keys keep their reporting spellings; power values use watts (SI), while flows and other physical channels keep their declared SI units. `defrost_extra_power_w` is served like the other channels and is a diagnostic in W of the defrost draw at the unit (for reverse-cycle defrost it is already contained in `compressor_kw`; for resistive defrost it is a separate resistive element reported only by this key). `hp_capacity_w` is compressor-coil delivery; continuous and discrete resistive-defrost zone heat instead joins backup resistance delivery in `er_capacity_w`.
 
 ## Sequential HVAC Load Allocation
 
@@ -161,7 +161,7 @@ When a parent flat bound and `curves.bounds` disagree on the same axis, `curves.
 
 `RoomAC`, `MSHPCooler`, and `MSHPHeater` are first-class constructors. All six DX constructors accept `curves`, `rating`, and their applicable stage ladder and speed-control keywords. Central and heat-pump cooling constructors also accept `stage_shrs`, every cooling constructor accepts `plf_cd`, and heat-pump heaters accept `min_compressor_fraction`. On fixed-capacity multi-stage equipment, `stage_capacities_w` can replace a redundant scalar `capacity_w`: the final stage supplies the rated scalar during composition. Likewise, the final `stage_eirs` entry supplies an omitted scalar EIR. The `curves` keyword is a plain dict deserialized into `HvacCurveSetConfig`; `rating` is a `{kind, value}` dict using the canonical uppercase metric names. `RoomAC` is scalar: it has no `fan_power_w` parameter or multi-stage parameters and rejects a multi-stage `curves` set. A declared `rating` conflicts with an explicit `eir`/`eer`/`seer`/`hspf` on the same constructor. The eight applicable HVAC constructors (`AirConditioner`, `RoomAC`, `ASHPHeater`, `ASHPCooler`, `MSHPHeater`, `MSHPCooler`, `ElectricFurnace`, `ElectricBoiler`) also accept a keyword-only `secondary_pf` table that retargets a secondary motor's reactive power factor. The six DX constructors and `ElectricFurnace` accept `{"fan": pf}`; `ElectricBoiler` accepts `{"pump": pf}`. A component the unit does not have is refused at construction.
 
-A mini-split routes to the `MSHP Cooler` / `MSHP Heater` class, so it takes the mini-split defaults (a four-speed variable-speed ladder, the mini-split curve family, and a crankcase default with no required ASHP backup capacity). `ASHPCooler(..., is_mini_split=True)` and `ASHPHeater(..., is_mini_split=True)` take the same route.
+A mini-split routes to the `MSHP Cooler` / `MSHP Heater` class, so it takes the mini-split defaults (a four-speed variable-speed ladder, the mini-split curve family, the 15 W / 0 C crankcase default on the HPXML heating side or a cooling-only cooler, and no required ASHP backup capacity). `ASHPCooler(..., is_mini_split=True)` and `ASHPHeater(..., is_mini_split=True)` take the same route.
 
 ### Stage-Table Inspection
 
@@ -171,6 +171,70 @@ Two read-only surfaces expose the composition-resolved stage table of a DX unit:
 - `Dwelling.hvac_stage_table(name)` reads the post-autosize spec with dwelling-level overrides applied, so `stage_capacities_w` and overridden `curves` reflect the running unit even for an autosized or overridden system.
 
 Both return `None` for an absent, non-DX, replaced, or runtime-added equipment name, and the returned `HvacStageTable` dict carries the capacity ladder, the ratios, the stage EIRs, the optional stage SHRs, the typed `curves`, the speed-control mode (as its Python literal token), the PLF coefficient, and the declared `rating`.
+
+## Blower Affinity Law and Design Airflow
+
+**Source**: `crates/hares-equipment/src/hvac/staging.rs`, `crates/hares-equipment/src/hvac/core_config.rs`, `crates/hares-core/src/dwelling/design_airflow.rs`
+
+Forced-air HVAC fans follow the cubic affinity law:
+
+```text
+fan_power_w(q) = (q / q_design)^2 * fan_power_w_per_m3_s * q
+```
+
+where `q` is the delivered airflow [m3/s] and `q_design` is the shared
+blower design airflow [m3/s]. The arithmetic uses explicit multiplication
+(no `powi`), returns zero for non-positive flow or specific fan power,
+and short-circuits to the exact linear product
+`fan_power_w_per_m3_s * q` when `q == q_design` or `q_design <= 0.0`, so
+the design point is bitwise identical (0 ULP) to the rated draw. Discrete
+multi-stage blending evaluates each bracketing stage's full-on fan power
+through the same law and blends linearly, which applies cubic scaling
+without Jensen bias.
+
+Every forced-air typed configuration (`CentralAirConditionerConfig`,
+`RoomAcConfig`, `GasFurnaceConfig`, `ElectricFurnaceConfig`, and
+`HeatPumpCommonConfig`, also reachable through typed equipment overrides)
+carries an optional `design_airflow_m3_s` field in m3/s with SI
+`DescribeFields` metadata. Initialization rejects an explicit value that
+is non-finite or not positive, and rejects an explicit value below the
+unit's own maximum primary-stage airflow by more than `1e-6` relative;
+an absent value defaults to that own maximum.
+
+When a heating and cooling unit share one air handler, `Dwelling` resolves
+one `Q_design = max(Q_heat_max, Q_cool_max)` across primary heating and
+cooling stages once from the final post-autosize, post-override merged
+configs immediately before equipment construction. Backup capacity,
+separate backup furnaces, and economizer outdoor-air flow are excluded.
+Pairing uses only explicit physical identities:
+
+- Paired HPXML heat pumps are matched one-to-one by the shared heat-pump
+  system identifier (or the deterministic paired element token when a
+  `<HeatPump>` omits `<SystemIdentifier>`).
+- Programmatic heat-pump heater and cooler pairs are matched one-to-one by
+  their shared explicit `compressor_pair_id` under the same ambiguity rules.
+- A non-backup HPXML furnace and central air conditioner are matched
+  one-to-one by their shared `DistributionSystem/@idref`.
+
+Zone equality, equipment names, and sequence ranks are never used as
+pairing evidence. Missing, unpaired, or ambiguous identities fall back to
+each unit's own maximum airflow, and an explicit caller
+`design_airflow_m3_s` always wins over the derived value. The derived
+`design_airflow_m3_s` is immutable initialization config and adds no
+checkpoint state.
+
+Two mode-specific invariants hold across the step and both delivery
+previews:
+
+- **ER-only heating** uses the full primary heating design capacity
+  (`heating_capacities_w.last()`, never Stage 0 and never backup capacity)
+  multiplied by the part-load ratio for its airflow. `HeatingHPAndER`
+  keeps the selected compressor stage airflow.
+- **Economizer and coil entering air:** the outdoor-air economizer damper
+  penalty stays the linear incremental term
+  `oa_flow * fan_power_w_per_m3_s` (`linear_fan_power_w`), while the
+  cooling coil's entering-air fan shaft heat routes through the cubic
+  `fan_power_w`.
 
 ## Heat Pump
 
@@ -228,27 +292,83 @@ Two modes, both activated when OAT <= 4.4C:
 
 Both support ReverseCycle or Resistive heat delivery.
 
-### Crankcase Heater
+### Crankcase Heater and Companion Interlock
 
-- ASHP default: 50 W @ 12.8C activation threshold
-- MSHP default: 15 W @ 0C
-- Optional capacity curve: `effective_cap = rated * (c0 + c1*T + c2*T²)`
-- Scales with the cooling coil's off fraction: `effective_cap * (1 - cooling_rtf)`,
-  drawing power only on off-steps below the threshold
+**Source**: `crates/hares-equipment/src/hvac/crankcase.rs`, `crates/hares-equipment/src/hvac/heat_pump/`, `crates/hares-core/src/dwelling/companion_interlock.rs`
 
-**No companion-heating RTF input.** The crankcase model reads the
-cooler's own cooling runtime fraction alone. A companion-RTF plumbing
-(the heater exposing its last heating RTF, the cooler accepting it and
-refining the crankcase draw to `rated * (1 - max(cooling_rtf,
-heating_rtf))`, and a companion-aware branch in the coil's latent
-degradation) existed unused: no coordinator ever passed the value, so
-every consumer read `None` and the refinement never fired. The plumbing
-is deleted; OCHRE's crankcase is mode-gated (`HVAC.py:1076`, full draw
-when the compressor is off) with no runtime-fraction refinement at all,
-so the deleted machinery had no parity contract behind it. If a future
-coordinator wants the refinement, it is a one-line pass at the dwelling
-level plus this model's max form, and this paragraph is the place the
-decision is recorded.
+The crankcase heater is a standby resistive load that draws whenever
+outdoor air is below the unit's threshold and the shared compressor is not
+running:
+
+```text
+draw_w = 0                                           if rated_w <= 0 or OAT >= threshold
+       = rated_w * curve(OAT) * (1 - max(heating_rtf, cooling_rtf))
+```
+
+`curve(OAT)` is the optional quadratic `c0 + c1*T + c2*T^2`, clamped
+non-negative. The runtime fractions are the final post-duty,
+post-demand-response, and post-`PowerLimit` values clamped to `[0, 1]`;
+ER-only operation has zero heating runtime fraction and therefore keeps
+the crankcase energized. The draw follows bus energization,
+energized-fraction availability, nominal-draw accounting, and the
+resistive `(V / V0)^2` voltage response, produces zero reactive power and
+zero indoor sensible heat, and is not scaled by the served-zone
+`space_fraction`. It is reported under `CRANKCASE_KW` (SI watts) and the
+verbosity-8 `Crankcase Power (kW)` column; `MAIN_POWER_KW` and COP remain
+compressor-only.
+
+Ownership and defaults:
+
+| Configuration | Owner | Default rated power | Default threshold | End use |
+|---------------|-------|---------------------|-------------------|---------|
+| Paired or heating-only ASHP | `HeatPumpHeater` | 50 W (or explicit HPXML watts) | 10.0 C | `HVAC_HEATING` |
+| HPXML cooling-only ASHP | `HpCooler` | 50 W (or explicit HPXML watts) | 10.0 C | `HVAC_COOLING` |
+| Paired or heating-only MSHP | `HeatPumpHeater` | 15 W (or explicit HPXML watts) | 0.0 C | `HVAC_HEATING` |
+| HPXML cooling-only MSHP | `HpCooler` | 15 W (or explicit HPXML watts) | 0.0 C | `HVAC_COOLING` |
+| Standalone central AC | `AirConditioner` | 50 W (or explicit HPXML watts) | 12.8 C direct, 12.78 C HPXML | `HVAC_COOLING` |
+| Room AC | `RoomAC` | 0 W (explicit watts honored) | existing direct default | `HVAC_COOLING` |
+| GSHP / WSHP | none | 0 W | disabled (`None`) | none |
+
+A paired air-source heat pump leaves its cooler's crankcase draw at zero
+so the load is never double counted. Direct `HeatPumpCoolerConfig`
+construction likewise defaults to 0 W because that config cannot know
+whether a paired heater owns the compressor; HPXML cooling-only resolution
+supplies the table's rated watts explicitly. A directly constructed
+cooling-only unit enables the draw with explicit `crankcase_heater_w`.
+GSHP and WSHP configurations stamp an explicit zero and reject explicit
+positive watts fail-closed at both resolution and initialization. HPXML
+`<HeatPump>` accepts both `<extension><CrankcaseHeaterPowerWatts>` and the direct
+`<CrankcaseHeaterWatts>` fallback, rejecting negative or non-finite values
+fail-closed.
+
+`HeatPumpCommonConfig::compressor_pair_id` is the explicit physical
+compressor-pair identifier shared by a heater and cooler. HPXML resolution
+stamps the paired `<HeatPump>` system identifier on both sides (falling
+back to a deterministic per-element pair token when `<SystemIdentifier>`
+is omitted), while heating-only and cooling-only heat pumps leave it
+unset. Programmatic non-overlapping defaults and single-mode units with no
+overlapping unidentified opposite-axis unit accept
+`compressor_pair_id = None`. When programmatic heat-pump heater and cooler
+thresholds overlap (`cooling_min_oat_c < crankcase_threshold_c`), both
+sides must carry explicit matching `compressor_pair_id` values: roster
+planning fails closed when a side omits the identifier or when two heaters
+or two coolers share the same identifier on the same axis. Distinct
+identifiers keep genuinely separate overlapping single-mode heat pumps
+unpaired, and an explicit half-pair (including after its partner is
+removed mid-run) remains safe. Same-zone co-location is never inferred as
+pairing; zone equality, names, ranks, and adjacency are ignored.
+
+With default thresholds (cooling minimum outdoor air at or above the
+crankcase activation threshold), the companion map is empty, equipment
+execution order is unchanged, and the step pipeline does no extra work.
+When a custom configuration overlaps, the paired cooler executes before
+the heater in the thermal stage and its cooling group precedes the heating
+group on the shared zone; `step_equipment_observed` forwards the cooler's
+delivered compressor runtime fraction (zero on cooler step failure or
+rollback) into the heater, which consumes and clears the transient
+companion input at the start of `compute_step` so an early return cannot
+leak it into a later step. `EnvironmentState` stays unchanged and
+`load_state` resets both transient fields.
 
 ### Backup/Auxiliary Electric Resistance
 
@@ -290,8 +410,8 @@ graph LR
 
 - Heater: `ThermalCategory::HvacHeating`, applies `duct_dse`
 - Cooler: negative sensible + latent via SHR split, `ThermalCategory::HvacCooling`
-- Electrical (heater): compressor + fan + ER backup + pan heater (MSHP), plus reactive power per [power-factor](./power-factor.md)
-- Electrical (cooler): compressor + fan + crankcase, plus reactive power per the same rule (the crankcase heater is the cooler's model, matching OCHRE's class layout)
+- Electrical (heater): compressor + fan + ER backup + crankcase heater + pan heater (MSHP), plus reactive power per [power-factor](./power-factor.md)
+- Electrical (cooler): compressor + fan + crankcase heater (cooling-only ASHP/MSHP and standalone AC; zero for a paired heat-pump cooler), plus reactive power per the same rule
 
 ### Reactive Power
 
@@ -457,7 +577,7 @@ EnergyPlus applies only to continuous-fan operation
 ### Port Interactions
 
 - **Thermal**: negative sensible (cooling) + latent, both with `duct_dse`
-- **Electrical**: compressor + fan + crankcase heater, plus reactive power per [power-factor.md](./power-factor.md)
+- **Electrical**: compressor + fan + crankcase heater (zero on a paired heat-pump cooler), plus reactive power per [power-factor.md](./power-factor.md)
 
 **Reactive power**: per component (`hvac::reactive`): compressor PF 0.96 (HVAC_COOLING class, or `"zip"` override), fan PF 0.87, crankcase heater resistive (Q ≡ 0). Same component PFs across Central AC, Room AC, ASHP/MSHP/GSHP/WSHP cooler; GSHP/WSHP coolers add their loop pump at PF 0.84 (PUMPS class).
 

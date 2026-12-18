@@ -13,6 +13,51 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: air-source heat pump crankcase heater ownership, defaults, and
+  thresholds, and the HVAC blower cubic affinity law. Paired and
+  heating-only ASHP/MSHP units now own the crankcase heater on
+  `HeatPumpHeater` (`EndUse::HVAC_HEATING`) at the EnergyPlus and
+  OpenStudio-HPXML thresholds (ASHP 50 W at 10.0 C, MSHP 15 W at 0.0 C)
+  with the final post-duty, post-`PowerLimit` compressor runtime fraction,
+  resistive `(V / V0)^2` voltage response, zero reactive power, zero indoor
+  sensible heat, and no served-zone `space_fraction` scaling; the paired
+  cooler stays at 0 W, cooling-only ASHP/MSHP units own the heater on
+  `HpCooler`, standalone central AC keeps 50 W / 12.78 C HPXML, room AC
+  defaults to 0 W, and GSHP/WSHP disable the heater and reject explicit
+  positive watts fail-closed at resolution and initialization. HPXML
+  `<HeatPump>` accepts both `<extension><CrankcaseHeaterPowerWatts>` and
+  `<CrankcaseHeaterWatts>`. `HeatPumpCommonConfig` adds
+  `compressor_pair_id` for the explicit overlap-only heater/cooler
+  companion interlock: roster planning orders an overlapping cooler before
+  its heater, forwards the delivered cooling compressor runtime fraction
+  (zero on failure or rollback) to suppress crankcase draw, fails closed on
+  duplicate same-axis identifiers or overlapping unidentified heater/cooler
+  pairs, and leaves default non-overlapping or single-mode configurations
+  with `None` accepted at zero cost. `CRANKCASE_KW` telemetry reports SI
+  watts and verbosity 8 adds a `Crankcase Power (kW)` heater column.
+
+  Forced-air blowers now follow the cubic affinity law
+  `(q / q_design)^2 * fan_power_w_per_m3_s * q` with an exact bitwise
+  linear short-circuit at `q == q_design`. Every forced-air typed config
+  adds an optional SI `design_airflow_m3_s` override validated fail-closed
+  against the unit's own maximum primary-stage airflow; `Dwelling` resolves
+  one shared `Q_design = max(Q_heat_max, Q_cool_max)` per air handler once
+  after autosizing and config overrides from explicit HPXML heat-pump
+  system identifiers, programmatic `compressor_pair_id` values, or one-to-one
+  furnace plus central-AC `DistributionSystem/@idref` pairs, excluding backup
+  capacity and economizer outdoor-air flow. ER-only heating uses full primary
+  heating design airflow across the step and delivery previews, the economizer
+  OA damper penalty keeps its linear incremental form, and the cooling coil's
+  entering-air shaft heat uses the cubic law. Nine golden manifests
+  re-captured cleanly with `git_dirty=false`; the numeric log is in
+  [docs/python.md](docs/python.md) under "Numeric changes", the physics
+  rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md), and
+  the OCHRE divergences in
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-055 and
+  D-056. `CHECKPOINT_VERSION` stays `35`, `PINNED_SCHEMA_SHA256` and every
+  per-equipment checkpoint version are unchanged, and `load_state` resets
+  the transient crankcase and companion runtime fractions.
+
 - Added: runtime multipliers for loads, DHW draws, occupancy, and operable
   windows. `ControlSignal.usage_multiplier(multiplier)` (and the matching
   `DispatchRequest` / `Signal` shapes) accepts a finite factor `>= 0.0`

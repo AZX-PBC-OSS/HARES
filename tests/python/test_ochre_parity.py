@@ -291,7 +291,29 @@ ZERO_ABS_TOL_KWH = 1e-12
 # The Lighting mark came off (2026-10-07): columns.rs's LIGHTING arm tags
 # "Exterior Lighting", the aggregate holds indoor plus exterior, and the case
 # passes within the tolerance.
-PARITY_XFAILS: dict[str, str] = {}
+# Re-captured 2026-12-18 for the air-source heat pump crankcase threshold and
+# end-use ownership: at the 12.2 to 13.9 C parity hour OCHRE's 12.78 C cooler
+# crankcase threshold draws its heater into the cooling end-use while HARES
+# follows EnergyPlus/OpenStudio-HPXML, activates crankcase heating only below
+# 10.0 C, and bills it to the paired heater end-use (DIVERGENCES D-055).
+PARITY_XFAILS: dict[str, str] = {
+    "HVAC Cooling Electric Power (kW)": (
+        "OCHRE 0.025 kWh against HARES 0.0 kWh: OCHRE bills the air-source heat "
+        "pump's crankcase heater to the cooling end-use below its 12.78 C "
+        "threshold while HARES follows EnergyPlus/OpenStudio-HPXML, activates "
+        "crankcase heating only below 10.0 C, and bills it to the paired heater "
+        "end-use (DIVERGENCES D-055)"
+    ),
+    "Total Electric Power (kW)": (
+        "OCHRE 0.402 kWh against HARES 0.377 kWh: the sole difference is OCHRE's "
+        "0.025 kWh cooling end-use crankcase draw above (DIVERGENCES D-055)"
+    ),
+}
+
+PARITY_COOLING_OCHRE_KWH = 0.0250
+PARITY_COOLING_HARES_KWH = 0.0000
+PARITY_TOTAL_OCHRE_KWH = 0.4020
+PARITY_TOTAL_HARES_KWH = 0.3770
 
 
 def _parity_cases() -> list[object]:
@@ -358,12 +380,49 @@ def test_parity(
     )
 
 
+def _assert_recorded_kwh(
+    name: str, measured: float, record: float, window: str
+) -> None:
+    if record == 0.0:
+        assert measured == 0.0, (
+            f"{name}: measured {measured:.6f} kWh against a recorded zero draw"
+        )
+        return
+    rel = abs(measured - record) / abs(record)
+    assert rel <= 0.02, (
+        f"{name}: measured {measured:.4f} kWh is {rel:.1%} off its "
+        f"record {record:.4f} kWh; re-capture the {window} record with "
+        "the delta and the cause"
+    )
+
+
+def test_parity_records(
+    ochre_results: dict[str, float], hares_results: dict[str, float]
+) -> None:
+    """The one-hour xfail reasons' measured pairs cannot go stale."""
+    for col, o_record, h_record in [
+        (
+            "HVAC Cooling Electric Power (kW)",
+            PARITY_COOLING_OCHRE_KWH,
+            PARITY_COOLING_HARES_KWH,
+        ),
+        (
+            "Total Electric Power (kW)",
+            PARITY_TOTAL_OCHRE_KWH,
+            PARITY_TOTAL_HARES_KWH,
+        ),
+    ]:
+        o_val, h_val = _lookup(col, ochre_results, hares_results)
+        _assert_recorded_kwh(f"{col} OCHRE", o_val, o_record, "one-hour")
+        _assert_recorded_kwh(f"{col} HARES", h_val, h_record, "one-hour")
+
+
 # ---------------------------------------------------------------------------
 # 24 h window (seeded both sides)
 #
 # One hour cannot see gaps that build up over a day. Measured over the 24 h
-# from 2019-05-05 00:00 at the 2026-10-07 physics tip, the schedule-driven
-# end uses agree to floating-point rounding (worst measured relative error
+# from 2019-05-05 00:00, the schedule-driven end uses agree to floating-point
+# rounding (worst measured relative error
 # 1.9e-14, the Other aggregate), and the end uses below differ because OCHRE
 # deviates from the reference:
 #
@@ -378,7 +437,7 @@ def test_parity(
 #   40.6 C delivery temperature is 8.1 kWh of delivered enthalpy, plus the
 #   tank's standby and the appliances' draws (whose daily volumes follow
 #   OpenStudio-HPXML's cycles rule, not OCHRE's older equations).
-# - HVAC Heating: HARES 24.477 kWh against OCHRE's 30.997 kWh (-21.0%).
+# - HVAC Heating: HARES 24.384 kWh against OCHRE's 30.997 kWh (-21.3%).
 #   HARES resolves the single-speed HSPF to its 47 F gross rated compressor
 #   COP through the OpenStudio-HPXML regression, while OCHRE 0.9.2 keeps the
 #   seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is
@@ -390,7 +449,8 @@ def test_parity(
 #   class), the corrected duct-leakage fraction re-couples the zone, and the
 #   slab floor's ISO 13370 ground model (DIVERGENCES D-043) replaces the
 #   legacy F-factor path, so the thermostat's duty integrates differently
-#   over a day.
+#   over a day. Heating-side crankcase ownership and threshold plus cubic
+#   part-load blower scaling also reduce the current record.
 # - Other Electric: HARES 7.356 kWh against OCHRE's 7.409 kWh (-0.7%). The
 #   wet appliances' annual energy and hot water follow OpenStudio-HPXML's
 #   cycles rule (operational in residents, Addendum 81 asset otherwise)
@@ -456,23 +516,40 @@ def test_parity(
 # OnDemand defrost draw raise the 24 h heating draw 23.7491 to 24.4770 kWh
 # and the total 46.1065 to 46.8344 kWh (the OCHRE side and the water heating
 # record are unchanged).
+# Re-captured 2026-12-18 for the air-source heat pump crankcase ownership and
+# threshold plus the cubic blower affinity law: HARES moves the overnight
+# crankcase heater from the cooler's end-use to the paired heater (10.0 C
+# threshold against OCHRE's 12.78 C) and applies cubic part-load blower
+# power, so the heating draw falls 24.4770 to 24.3841 kWh, the cooling
+# end-use draw falls 0.9500 to 0.0000 kWh, and the total falls 46.8344 to
+# 45.7915 kWh (the OCHRE side and the water heating record are unchanged).
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
-PARITY_24H_HEATING_HARES_KWH = 24.4770
+PARITY_24H_HEATING_HARES_KWH = 24.3841
+PARITY_24H_COOLING_OCHRE_KWH = 0.9500
+PARITY_24H_COOLING_HARES_KWH = 0.0000
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
 PARITY_24H_WATER_HEATING_HARES_KWH = 11.3668
 PARITY_24H_TOTAL_OCHRE_KWH = 43.0500
-PARITY_24H_TOTAL_HARES_KWH = 46.8344
+PARITY_24H_TOTAL_HARES_KWH = 45.7915
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 24.477 kWh over 24 h (-21.0%): HARES "
+        "OCHRE 30.997 kWh against HARES 24.384 kWh over 24 h (-21.3%): HARES "
         "converts the single-speed HSPF to its 47 F gross rated compressor COP "
         "through the OpenStudio-HPXML regression while OCHRE 0.9.2 keeps the "
         "seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is "
         "higher and its heating draw lower; the defrost consolidation, the two "
         "envelope models' capacitance placement (DIVERGENCES D-012's class), "
-        "the true HPXML Percent duct-leakage fraction, and the slab floor's "
-        "ISO 13370 ground model (DIVERGENCES D-043) widen the gap"
+        "the true HPXML Percent duct-leakage fraction, the slab floor's "
+        "ISO 13370 ground model (DIVERGENCES D-043), and the cubic blower "
+        "affinity law (DIVERGENCES D-056) widen the gap"
+    ),
+    "HVAC Cooling Electric Power (kW)": (
+        "OCHRE 0.950 kWh against HARES 0.0 kWh over 24 h: OCHRE bills the "
+        "air-source heat pump's overnight crankcase heater to the cooling "
+        "end-use while HARES follows EnergyPlus/OpenStudio-HPXML and bills it "
+        "to the paired heater's heating end-use; the compressor never cools in "
+        "this window (DIVERGENCES D-055)"
     ),
     "Water Heating Electric Power (kW)": (
         "OCHRE 1.008 kWh against HARES 11.367 kWh over 24 h (11.3x): OCHRE's tank "
@@ -487,8 +564,8 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 46.834 kWh over 24 h: the sum of the "
-        "three declared end-use divergences above"
+        "OCHRE 43.050 kWh against HARES 45.791 kWh over 24 h: the sum of the "
+        "four declared end-use divergences above"
     ),
 }
 
@@ -547,6 +624,11 @@ def test_parity_24h_records(
             PARITY_24H_HEATING_HARES_KWH,
         ),
         (
+            "HVAC Cooling Electric Power (kW)",
+            PARITY_24H_COOLING_OCHRE_KWH,
+            PARITY_24H_COOLING_HARES_KWH,
+        ),
+        (
             "Water Heating Electric Power (kW)",
             PARITY_24H_WATER_HEATING_OCHRE_KWH,
             PARITY_24H_WATER_HEATING_HARES_KWH,
@@ -558,13 +640,5 @@ def test_parity_24h_records(
         ),
     ]:
         o_val, h_val = _lookup(col, ochre_results_24h, hares_results_24h)
-        for name, measured, record in [
-            (f"{col} OCHRE", o_val, o_record),
-            (f"{col} HARES", h_val, h_record),
-        ]:
-            rel = abs(measured - record) / abs(record)
-            assert rel <= 0.02, (
-                f"{name}: measured {measured:.4f} kWh is {rel:.1%} off its "
-                f"record {record:.4f} kWh; re-capture the 24 h record with the "
-                f"delta and the cause"
-            )
+        _assert_recorded_kwh(f"{col} OCHRE", o_val, o_record, "24 h")
+        _assert_recorded_kwh(f"{col} HARES", h_val, h_record, "24 h")

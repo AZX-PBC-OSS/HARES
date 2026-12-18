@@ -2211,6 +2211,15 @@ static HP_HEATER_V8_COLUMNS: &[TelemetryColumn] = &[
         "Pan heater electric power"
     ),
     telemetry_column!(
+        "crankcase_kw",
+        "Crankcase Power (kW)",
+        Unit::Kilowatt,
+        VariableKind::Power,
+        Aggregation::Mean,
+        Sampling::IntervalMean,
+        "Crankcase heater electric power"
+    ),
+    telemetry_column!(
         "hp_capacity_w",
         "Heat Pump Capacity (W)",
         Unit::Watt,
