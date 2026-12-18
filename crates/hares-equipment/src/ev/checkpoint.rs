@@ -1,21 +1,21 @@
 use hares_types::{DRLevel, EvConnectionState, OperatingMode};
 use serde::{Deserialize, Serialize};
 
-/// Extra EV live step-published fields carried inside [`crate::serial::CoreRollbackEnvelope`]
+/// Extra EV live step-published fields carried inside [`crate::EquipmentRollback`]
 /// when rolling back a failed checkpoint restore.
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct EvRollbackExtra {
-    pub(super) active_power_w: f64,
-    pub(super) reactive_power_var: f64,
-    pub(super) heater_draw_w: f64,
-    pub(super) heater_active: bool,
-    pub(super) v2l_active: bool,
-    pub(super) v2l_power_w: f64,
-    pub(super) last_mode: OperatingMode,
-    pub(super) ohmic_loss_w: f64,
-    pub(super) pack_net_charge_w: f64,
-    pub(super) der1547_vv_q_pu: f64,
-    pub(super) der1547_vw_limit_pu: f64,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvRollbackExtra {
+    pub(crate) active_power_w: f64,
+    pub(crate) reactive_power_var: f64,
+    pub(crate) heater_draw_w: f64,
+    pub(crate) heater_active: bool,
+    pub(crate) v2l_active: bool,
+    pub(crate) v2l_power_w: f64,
+    pub(crate) last_mode: OperatingMode,
+    pub(crate) ohmic_loss_w: f64,
+    pub(crate) pack_net_charge_w: f64,
+    pub(crate) der1547_vv_q_pu: f64,
+    pub(crate) der1547_vw_limit_pu: f64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

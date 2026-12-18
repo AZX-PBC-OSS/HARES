@@ -662,33 +662,29 @@ impl Equipment for HeatPumpHeaterCore {
         self.save_state()
     }
 
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
-        crate::serial::save_core_rollback(
+    fn save_rollback_state(&self) -> crate::Result<crate::EquipmentRollback> {
+        Ok(crate::serial::save_core_rollback(
             self.save_state()?,
             &self.core_output,
             &self.telemetry,
-            (self.hvac.force_ideal_capacity, self.last_backup_er_w),
-            "HeatPumpHeater rollback",
-        )
+            crate::serial::RollbackExtra::Heater {
+                force_ideal_capacity: self.hvac.force_ideal_capacity,
+                last_backup_er_w: self.last_backup_er_w,
+            },
+        ))
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
-        crate::serial::rollback_core_envelope::<(bool, Option<f64>), _>(
-            state,
-            "HeatPumpHeater rollback",
-            self.descriptor.id,
-            |env| {
-                self.load_state(&env.checkpoint)?;
-                self.hvac.force_ideal_capacity = env.extra.0;
-                self.last_backup_er_w = env.extra.1;
-                crate::serial::restore_telemetry_values(
-                    &mut self.telemetry,
-                    &env.telemetry_entries,
-                );
-                self.core_output = env.core_output;
-                Ok(())
-            },
-        )
+    fn rollback_state(&mut self, state: &crate::EquipmentRollback) -> crate::ComponentRollback {
+        crate::serial::rollback_core_snapshot(state, "HeatPumpHeater", self.descriptor.id, |snap| {
+            let (force_ideal_capacity, last_backup_er_w) =
+                snap.extra_heater("HeatPumpHeater", self.descriptor.id)?;
+            self.load_state(&snap.checkpoint)?;
+            self.hvac.force_ideal_capacity = force_ideal_capacity;
+            self.last_backup_er_w = last_backup_er_w;
+            self.telemetry.clone_from(&snap.telemetry);
+            self.core_output.clone_from(&snap.core_output);
+            Ok(())
+        })
     }
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {

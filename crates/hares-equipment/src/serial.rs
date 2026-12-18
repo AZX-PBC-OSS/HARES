@@ -10,94 +10,264 @@
 //! enum-variant changes in checkpoint structs are caught with a descriptive
 //! error rather than a generic postcard failure.
 
-use hares_types::{CoreOutput, EquipmentId, HaresError, Telemetry};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use hares_types::{CoreOutput, EquipmentId, HaresError, OperatingMode, Telemetry};
+use serde::{Serialize, de::DeserializeOwned};
 
-/// Version token for the in-process [`CoreRollbackEnvelope`] wrapper.
-///
-/// This envelope is never written to persistent checkpoints; it lives only
-/// inside a single `prepare_checkpoint_restore` rollback sequence.
-const CORE_ROLLBACK_ENVELOPE_VERSION: u32 = 1;
-
-/// Lossless in-process rollback envelope pairing an equipment's persisted
-/// checkpoint blob with its live step-published [`CoreOutput`], full telemetry
-/// slot map, and any extra non-checkpointed fields that `load_state` resets or
-/// normalizes.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct CoreRollbackEnvelope<Extra = ()> {
-    pub(crate) checkpoint: Vec<u8>,
-    pub(crate) core_output: CoreOutput,
-    pub(crate) telemetry_entries: Vec<(String, Option<f64>)>,
-    pub(crate) extra: Extra,
+/// Stack-only extra non-checkpointed fields captured alongside a built-in
+/// equipment's checkpoint blob for lossless in-process rollback.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RollbackExtra {
+    None,
+    Bool(bool),
+    F64(f64),
+    OperatingMode(OperatingMode),
+    Heater {
+        force_ideal_capacity: bool,
+        last_backup_er_w: Option<f64>,
+    },
+    Dehumidifier {
+        operating_mode: OperatingMode,
+        last_nominal_draw_w: Option<f64>,
+        nonpositive_curve_warned: bool,
+    },
+    Ev(crate::ev::EvRollbackExtra),
 }
 
-/// Captures a lossless pre-restore backup using [`CoreRollbackEnvelope`].
-#[must_use = "serialization errors should be handled, not silently discarded"]
-pub(crate) fn save_core_rollback<Extra: Serialize>(
+/// Lossless in-process rollback snapshot for built-in equipment, pairing its
+/// persisted checkpoint blob with live step-published [`CoreOutput`],
+/// [`Telemetry`], and any non-checkpointed [`RollbackExtra`] fields.
+#[derive(Debug)]
+pub(crate) struct CoreRollbackSnapshot {
+    pub(crate) checkpoint: Vec<u8>,
+    pub(crate) core_output: CoreOutput,
+    pub(crate) telemetry: Telemetry,
+    pub(crate) extra: RollbackExtra,
+}
+
+impl CoreRollbackSnapshot {
+    fn extra_mismatch(equipment_type: &str, equipment_id: EquipmentId) -> HaresError {
+        HaresError::Equipment(format!(
+            "{equipment_type} rollback extra kind mismatch for equipment {equipment_id:?}"
+        ))
+    }
+
+    pub(crate) fn extra_none(
+        &self,
+        equipment_type: &str,
+        equipment_id: EquipmentId,
+    ) -> crate::Result<()> {
+        match self.extra {
+            RollbackExtra::None => Ok(()),
+            _ => Err(Self::extra_mismatch(equipment_type, equipment_id)),
+        }
+    }
+
+    pub(crate) fn extra_bool(
+        &self,
+        equipment_type: &str,
+        equipment_id: EquipmentId,
+    ) -> crate::Result<bool> {
+        match self.extra {
+            RollbackExtra::Bool(v) => Ok(v),
+            _ => Err(Self::extra_mismatch(equipment_type, equipment_id)),
+        }
+    }
+
+    pub(crate) fn extra_f64(
+        &self,
+        equipment_type: &str,
+        equipment_id: EquipmentId,
+    ) -> crate::Result<f64> {
+        match self.extra {
+            RollbackExtra::F64(v) => Ok(v),
+            _ => Err(Self::extra_mismatch(equipment_type, equipment_id)),
+        }
+    }
+
+    pub(crate) fn extra_mode(
+        &self,
+        equipment_type: &str,
+        equipment_id: EquipmentId,
+    ) -> crate::Result<OperatingMode> {
+        match self.extra {
+            RollbackExtra::OperatingMode(mode) => Ok(mode),
+            _ => Err(Self::extra_mismatch(equipment_type, equipment_id)),
+        }
+    }
+
+    pub(crate) fn extra_heater(
+        &self,
+        equipment_type: &str,
+        equipment_id: EquipmentId,
+    ) -> crate::Result<(bool, Option<f64>)> {
+        match self.extra {
+            RollbackExtra::Heater {
+                force_ideal_capacity,
+                last_backup_er_w,
+            } => Ok((force_ideal_capacity, last_backup_er_w)),
+            _ => Err(Self::extra_mismatch(equipment_type, equipment_id)),
+        }
+    }
+
+    pub(crate) fn extra_dehumidifier(
+        &self,
+        equipment_type: &str,
+        equipment_id: EquipmentId,
+    ) -> crate::Result<(OperatingMode, Option<f64>, bool)> {
+        match self.extra {
+            RollbackExtra::Dehumidifier {
+                operating_mode,
+                last_nominal_draw_w,
+                nonpositive_curve_warned,
+            } => Ok((
+                operating_mode,
+                last_nominal_draw_w,
+                nonpositive_curve_warned,
+            )),
+            _ => Err(Self::extra_mismatch(equipment_type, equipment_id)),
+        }
+    }
+
+    pub(crate) fn extra_ev(
+        &self,
+        equipment_type: &str,
+        equipment_id: EquipmentId,
+    ) -> crate::Result<crate::ev::EvRollbackExtra> {
+        match self.extra {
+            RollbackExtra::Ev(extra) => Ok(extra),
+            _ => Err(Self::extra_mismatch(equipment_type, equipment_id)),
+        }
+    }
+}
+
+/// Lossless in-process rollback snapshot for outer cooler wrappers
+/// (`GshpCooler`, `WshpCooler`) that fold loop-pump contributions onto an
+/// inner [`EquipmentRollback`].
+#[derive(Debug)]
+pub(crate) struct CoolerWrapperRollback {
+    pub(crate) inner: EquipmentRollback,
+    pub(crate) core_output: CoreOutput,
+    pub(crate) last_nominal_draw_w: Option<f64>,
+}
+
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every built-in equipment uses Core; storing it inline avoids an extra heap Box allocation per equipment on every restore"
+)]
+enum EquipmentRollbackInner {
+    Bytes(Vec<u8>),
+    Core(CoreRollbackSnapshot),
+    CoolerWrapper(Box<CoolerWrapperRollback>),
+}
+
+/// Opaque in-process pre-restore backup returned by
+/// [`crate::Equipment::save_rollback_state`] and passed to
+/// [`crate::Equipment::rollback_state`] when a checkpoint or snapshot restore
+/// fails.
+///
+/// Built-in equipment stores its persisted checkpoint blob alongside in-memory
+/// copies of live step-published outputs rather than re-serializing them, so
+/// happy-path restores avoid secondary encoding passes and per-channel string
+/// allocations. External or host-backed equipment implementations construct a
+/// raw-byte backup via [`EquipmentRollback::from_bytes`] and inspect it via
+/// [`EquipmentRollback::as_bytes`].
+#[derive(Debug)]
+pub struct EquipmentRollback {
+    inner: EquipmentRollbackInner,
+}
+
+impl EquipmentRollback {
+    /// Wraps a raw serialized state blob for external or host-backed equipment
+    /// implementations.
+    #[must_use]
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            inner: EquipmentRollbackInner::Bytes(bytes),
+        }
+    }
+
+    /// Returns the raw byte slice when this backup was created with
+    /// [`Self::from_bytes`], or `None` for structured built-in snapshots.
+    #[must_use]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match &self.inner {
+            EquipmentRollbackInner::Bytes(bytes) => Some(bytes.as_slice()),
+            EquipmentRollbackInner::Core(_) | EquipmentRollbackInner::CoolerWrapper(_) => None,
+        }
+    }
+
+    pub(crate) fn from_core(snapshot: CoreRollbackSnapshot) -> Self {
+        Self {
+            inner: EquipmentRollbackInner::Core(snapshot),
+        }
+    }
+
+    pub(crate) fn from_cooler_wrapper(
+        inner: EquipmentRollback,
+        core_output: CoreOutput,
+        last_nominal_draw_w: Option<f64>,
+    ) -> Self {
+        Self {
+            inner: EquipmentRollbackInner::CoolerWrapper(Box::new(CoolerWrapperRollback {
+                inner,
+                core_output,
+                last_nominal_draw_w,
+            })),
+        }
+    }
+
+    pub(crate) fn as_core(&self) -> Option<&CoreRollbackSnapshot> {
+        match &self.inner {
+            EquipmentRollbackInner::Core(snapshot) => Some(snapshot),
+            EquipmentRollbackInner::Bytes(_) | EquipmentRollbackInner::CoolerWrapper(_) => None,
+        }
+    }
+
+    pub(crate) fn as_cooler_wrapper(&self) -> Option<&CoolerWrapperRollback> {
+        match &self.inner {
+            EquipmentRollbackInner::CoolerWrapper(wrapper) => Some(wrapper),
+            EquipmentRollbackInner::Bytes(_) | EquipmentRollbackInner::Core(_) => None,
+        }
+    }
+}
+
+/// Captures a lossless in-process pre-restore backup without secondary
+/// serialization or per-channel string allocations.
+#[must_use]
+pub(crate) fn save_core_rollback(
     checkpoint: Vec<u8>,
     core_output: &CoreOutput,
     telemetry: &Telemetry,
-    extra: Extra,
-    equipment_type: &str,
-) -> crate::Result<Vec<u8>> {
-    let envelope = CoreRollbackEnvelope {
+    extra: RollbackExtra,
+) -> EquipmentRollback {
+    EquipmentRollback::from_core(CoreRollbackSnapshot {
         checkpoint,
         core_output: core_output.clone(),
-        telemetry_entries: capture_telemetry_values(telemetry),
+        telemetry: telemetry.clone(),
         extra,
-    };
-    try_save_versioned(&envelope, CORE_ROLLBACK_ENVELOPE_VERSION, equipment_type)
+    })
 }
 
-/// Decodes a [`CoreRollbackEnvelope`] and runs `apply` to reload the checkpoint
-/// and restore live `core_output`, telemetry, and any extra fields.
-pub(crate) fn rollback_core_envelope<Extra, F>(
-    state: &[u8],
+/// Unpacks an in-process [`CoreRollbackSnapshot`] and runs `apply` to reload
+/// the checkpoint and restore live `core_output`, telemetry, and extra fields.
+pub(crate) fn rollback_core_snapshot<F>(
+    state: &EquipmentRollback,
     equipment_type: &str,
     equipment_id: EquipmentId,
     apply: F,
 ) -> crate::ComponentRollback
 where
-    Extra: DeserializeOwned,
-    F: FnOnce(CoreRollbackEnvelope<Extra>) -> crate::Result<()>,
+    F: FnOnce(&CoreRollbackSnapshot) -> crate::Result<()>,
 {
-    let envelope: CoreRollbackEnvelope<Extra> = match load_versioned(
-        state,
-        CORE_ROLLBACK_ENVELOPE_VERSION,
-        equipment_type,
-        equipment_id,
-    ) {
-        Ok(envelope) => envelope,
-        Err(err) => return crate::ComponentRollback::Corrupted(err),
+    let Some(snapshot) = state.as_core() else {
+        return crate::ComponentRollback::Corrupted(HaresError::Equipment(format!(
+            "{equipment_type} rollback snapshot kind mismatch for equipment {equipment_id:?}"
+        )));
     };
-    match apply(envelope) {
+    match apply(snapshot) {
         Ok(()) => crate::ComponentRollback::Restored,
         Err(err) => crate::ComponentRollback::Corrupted(err),
-    }
-}
-
-/// Captures every registered telemetry slot (including withdrawn slots as
-/// `None`) for lossless in-process rollback without altering schema sealing or
-/// slot caches.
-pub(crate) fn capture_telemetry_values(telemetry: &Telemetry) -> Vec<(String, Option<f64>)> {
-    telemetry
-        .iter_all()
-        .map(|(key, value)| (key.to_string(), value.is_finite().then_some(value)))
-        .collect()
-}
-
-/// Restores telemetry slot values captured by [`capture_telemetry_values`] in
-/// place, keeping the existing schema generation, sealed key set, and slot
-/// caches intact.
-pub(crate) fn restore_telemetry_values(
-    telemetry: &mut Telemetry,
-    entries: &[(String, Option<f64>)],
-) {
-    for (key, value) in entries {
-        match value {
-            Some(v) => telemetry.set(key, *v),
-            None => telemetry.remove(key),
-        }
     }
 }
 
@@ -413,8 +583,224 @@ mod tests {
         }
 
         let bad = AlwaysFails;
-        // This must not panic — the whole point of try_save_postcard
+        // This must not panic -- the whole point of try_save_postcard
         let result = try_save_postcard(&bad);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn equipment_rollback_bytes_round_trip_and_structured_as_bytes_is_none() {
+        let raw = EquipmentRollback::from_bytes(vec![1, 2, 3, 4]);
+        assert_eq!(raw.as_bytes(), Some(&[1, 2, 3, 4][..]));
+        assert!(raw.as_core().is_none());
+        assert!(raw.as_cooler_wrapper().is_none());
+
+        let core = save_core_rollback(
+            vec![9, 8],
+            &CoreOutput::default(),
+            &Telemetry::new(),
+            RollbackExtra::None,
+        );
+        assert_eq!(core.as_bytes(), None);
+        assert!(core.as_core().is_some());
+        assert!(core.as_cooler_wrapper().is_none());
+
+        let wrapped =
+            EquipmentRollback::from_cooler_wrapper(core, CoreOutput::default(), Some(42.0));
+        assert_eq!(wrapped.as_bytes(), None);
+        assert!(wrapped.as_core().is_none());
+        let inner = wrapped.as_cooler_wrapper().expect("cooler wrapper present");
+        assert_eq!(inner.last_nominal_draw_w, Some(42.0));
+        assert_eq!(
+            inner.inner.as_core().expect("inner core").checkpoint,
+            &[9, 8]
+        );
+    }
+
+    #[test]
+    fn default_rollback_state_rejects_structured_snapshots_even_when_empty_bytes_succeed() {
+        use std::borrow::Cow;
+        use std::time::Duration;
+
+        use hares_types::{
+            ControlCapabilities, ControlSignal, CoreCapabilities, EndUse, EnvironmentState,
+            EquipmentDescriptor, ExecutionStage, FuelType, PortDeclaration, PortSlots,
+        };
+
+        use crate::{ComponentRollback, Equipment, EquipmentConfig};
+
+        struct EmptyStateEquipment {
+            descriptor: EquipmentDescriptor,
+            telemetry: Telemetry,
+            core_output: CoreOutput,
+        }
+
+        impl Equipment for EmptyStateEquipment {
+            fn descriptor(&self) -> &EquipmentDescriptor {
+                &self.descriptor
+            }
+
+            fn ports(&self) -> &[PortDeclaration] {
+                &[]
+            }
+
+            fn init(
+                &mut self,
+                _config: &EquipmentConfig,
+                _env: &EnvironmentState,
+            ) -> crate::Result<()> {
+                Ok(())
+            }
+
+            fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
+                OperatingMode::Off
+            }
+
+            fn step(
+                &mut self,
+                _env: &EnvironmentState,
+                _dt: Duration,
+                _ports: &mut PortSlots,
+            ) -> Result<(), HaresError> {
+                Ok(())
+            }
+
+            fn telemetry(&self) -> &Telemetry {
+                &self.telemetry
+            }
+
+            fn core_output(&self) -> &CoreOutput {
+                &self.core_output
+            }
+
+            fn save_state(&self) -> crate::Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+
+            fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
+                if state.is_empty() {
+                    Ok(())
+                } else {
+                    Err(HaresError::Equipment("expected empty state".to_string()))
+                }
+            }
+
+            fn rename(&mut self, name: String) {
+                self.descriptor.name = name;
+            }
+
+            fn set_equipment_id(&mut self, id: EquipmentId) -> crate::Result<()> {
+                self.descriptor.id = id;
+                Ok(())
+            }
+
+            fn apply_signal(&mut self, _signal: &ControlSignal) -> crate::Result<()> {
+                Ok(())
+            }
+
+            fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+                Vec::new()
+            }
+        }
+
+        let mut eq = EmptyStateEquipment {
+            descriptor: EquipmentDescriptor {
+                id: EquipmentId(7),
+                name: "EmptyState".to_string(),
+                end_use: EndUse::OTHER,
+                equipment_type: Cow::Borrowed("EmptyState"),
+                zone: None,
+                fuel: FuelType::Electric,
+                stage: ExecutionStage::Electrical,
+                control_capabilities: ControlCapabilities::empty(),
+                core_capabilities: CoreCapabilities::empty(),
+                telemetry_fields: Vec::new(),
+                zone_type: None,
+            },
+            telemetry: Telemetry::new(),
+            core_output: CoreOutput::default(),
+        };
+
+        let raw_empty = EquipmentRollback::from_bytes(Vec::new());
+        assert!(matches!(
+            eq.rollback_state(&raw_empty),
+            ComponentRollback::Restored
+        ));
+
+        let core_snapshot = save_core_rollback(
+            Vec::new(),
+            &CoreOutput::default(),
+            &Telemetry::new(),
+            RollbackExtra::None,
+        );
+        match eq.rollback_state(&core_snapshot) {
+            ComponentRollback::Corrupted(err) => {
+                assert!(
+                    err.to_string().contains("snapshot kind mismatch"),
+                    "expected kind-mismatch error for Core snapshot, got: {err}"
+                );
+            }
+            other => panic!("expected Corrupted for Core snapshot, got: {other:?}"),
+        }
+
+        let wrapped_snapshot =
+            EquipmentRollback::from_cooler_wrapper(core_snapshot, CoreOutput::default(), None);
+        match eq.rollback_state(&wrapped_snapshot) {
+            ComponentRollback::Corrupted(err) => {
+                assert!(
+                    err.to_string().contains("snapshot kind mismatch"),
+                    "expected kind-mismatch error for CoolerWrapper snapshot, got: {err}"
+                );
+            }
+            other => panic!("expected Corrupted for CoolerWrapper snapshot, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rollback_core_snapshot_rejects_kind_and_extra_mismatches() {
+        let raw = EquipmentRollback::from_bytes(vec![1, 2, 3]);
+        let outcome = rollback_core_snapshot(&raw, "TestEq", EquipmentId(5), |_| Ok(()));
+        assert!(matches!(outcome, crate::ComponentRollback::Corrupted(_)));
+
+        let core_bool = save_core_rollback(
+            vec![],
+            &CoreOutput::default(),
+            &Telemetry::new(),
+            RollbackExtra::Bool(true),
+        );
+        let outcome = rollback_core_snapshot(&core_bool, "TestEq", EquipmentId(5), |snap| {
+            let _ = snap.extra_f64("TestEq", EquipmentId(5))?;
+            Ok(())
+        });
+        assert!(matches!(outcome, crate::ComponentRollback::Corrupted(_)));
+    }
+
+    #[test]
+    fn core_rollback_preserves_withdrawn_telemetry_slots_via_clone_from() {
+        let mut telemetry = Telemetry::new();
+        telemetry.insert("active_power_kw", 1.5);
+        telemetry.insert("optional_kw", 0.5);
+        telemetry.remove("optional_kw");
+
+        let backup = save_core_rollback(
+            vec![],
+            &CoreOutput::default(),
+            &telemetry,
+            RollbackExtra::None,
+        );
+
+        // Mutate telemetry as a failed load_state might.
+        telemetry.set("active_power_kw", 0.0);
+        telemetry.set("optional_kw", 9.0);
+
+        let outcome = rollback_core_snapshot(&backup, "TestEq", EquipmentId(1), |snap| {
+            snap.extra_none("TestEq", EquipmentId(1))?;
+            telemetry.clone_from(&snap.telemetry);
+            Ok(())
+        });
+        assert!(matches!(outcome, crate::ComponentRollback::Restored));
+        assert_eq!(telemetry.get("active_power_kw"), Some(1.5));
+        assert_eq!(telemetry.get("optional_kw"), None);
+        assert!(telemetry.contains_key("optional_kw"));
     }
 }

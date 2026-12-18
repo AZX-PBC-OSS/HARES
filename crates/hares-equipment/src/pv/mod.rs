@@ -48,9 +48,8 @@ use hares_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::serial::restore_telemetry_values;
 use crate::{
-    ComponentRollback, Equipment, EquipmentConfig, EquipmentRegistry,
+    ComponentRollback, Equipment, EquipmentConfig, EquipmentRegistry, EquipmentRollback,
     EquipmentSiteExportAllowances, load_versioned, try_save_versioned,
 };
 
@@ -1730,29 +1729,24 @@ impl Equipment for PV {
         )
     }
 
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
-        crate::serial::save_core_rollback(
+    fn save_rollback_state(&self) -> crate::Result<EquipmentRollback> {
+        Ok(crate::serial::save_core_rollback(
             self.save_state()?,
             &self.core_output,
             &self.telemetry,
-            self.last_ac_power_w,
-            "PV rollback",
-        )
+            crate::serial::RollbackExtra::F64(self.last_ac_power_w),
+        ))
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> ComponentRollback {
-        crate::serial::rollback_core_envelope::<f64, _>(
-            state,
-            "PV rollback",
-            self.descriptor().id,
-            |env| {
-                self.load_state(&env.checkpoint)?;
-                self.last_ac_power_w = env.extra;
-                restore_telemetry_values(&mut self.telemetry, &env.telemetry_entries);
-                self.core_output = env.core_output;
-                Ok(())
-            },
-        )
+    fn rollback_state(&mut self, state: &EquipmentRollback) -> ComponentRollback {
+        crate::serial::rollback_core_snapshot(state, "PV", self.descriptor().id, |snap| {
+            let last_ac_power_w = snap.extra_f64("PV", self.descriptor().id)?;
+            self.load_state(&snap.checkpoint)?;
+            self.last_ac_power_w = last_ac_power_w;
+            self.telemetry.clone_from(&snap.telemetry);
+            self.core_output.clone_from(&snap.core_output);
+            Ok(())
+        })
     }
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {

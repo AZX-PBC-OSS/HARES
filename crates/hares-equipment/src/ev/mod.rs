@@ -27,9 +27,8 @@ use crate::der1547_voltage::{
 use crate::inverter_limit::{
     enforce_apparent_power_circle, pre_commit_active_ceiling_w, reactive_headroom_var,
 };
-use crate::serial::restore_telemetry_values;
 use crate::{
-    ComponentRollback, Equipment, EquipmentConfig, EquipmentRegistry,
+    ComponentRollback, Equipment, EquipmentConfig, EquipmentRegistry, EquipmentRollback,
     EquipmentSiteExportAllowances, load_versioned, try_save_versioned,
 };
 
@@ -40,6 +39,7 @@ mod config;
 mod telemetry;
 
 pub use charging_curve::{ChargingCurveLut, parse_pybamm_lut_csv};
+pub(crate) use checkpoint::EvRollbackExtra;
 pub use config::{
     EV_AC_MAX_CHARGING_POWER_W, EV_L1_DEFAULT_CHARGING_POWER_W, EvConfig, parse_charging_level,
 };
@@ -3409,8 +3409,8 @@ impl Equipment for Ev {
         )
     }
 
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
-        let extra = checkpoint::EvRollbackExtra {
+    fn save_rollback_state(&self) -> crate::Result<EquipmentRollback> {
+        let extra = EvRollbackExtra {
             active_power_w: self.active_power_w,
             reactive_power_var: self.reactive_power_var,
             heater_draw_w: self.heater_draw_w,
@@ -3423,38 +3423,33 @@ impl Equipment for Ev {
             der1547_vv_q_pu: self.der1547_vv_q_pu,
             der1547_vw_limit_pu: self.der1547_vw_limit_pu,
         };
-        crate::serial::save_core_rollback(
+        Ok(crate::serial::save_core_rollback(
             self.save_state()?,
             &self.core_output,
             &self.telemetry,
-            extra,
-            "Ev rollback",
-        )
+            crate::serial::RollbackExtra::Ev(extra),
+        ))
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> ComponentRollback {
-        crate::serial::rollback_core_envelope::<checkpoint::EvRollbackExtra, _>(
-            state,
-            "Ev rollback",
-            self.descriptor().id,
-            |env| {
-                self.load_state(&env.checkpoint)?;
-                self.active_power_w = env.extra.active_power_w;
-                self.reactive_power_var = env.extra.reactive_power_var;
-                self.heater_draw_w = env.extra.heater_draw_w;
-                self.heater_active = env.extra.heater_active;
-                self.v2l_active = env.extra.v2l_active;
-                self.v2l_power_w = env.extra.v2l_power_w;
-                self.last_mode = env.extra.last_mode;
-                self.ohmic_loss_w = env.extra.ohmic_loss_w;
-                self.pack_net_charge_w = env.extra.pack_net_charge_w;
-                self.der1547_vv_q_pu = env.extra.der1547_vv_q_pu;
-                self.der1547_vw_limit_pu = env.extra.der1547_vw_limit_pu;
-                restore_telemetry_values(&mut self.telemetry, &env.telemetry_entries);
-                self.core_output = env.core_output;
-                Ok(())
-            },
-        )
+    fn rollback_state(&mut self, state: &EquipmentRollback) -> ComponentRollback {
+        crate::serial::rollback_core_snapshot(state, "Ev", self.descriptor().id, |snap| {
+            let extra = snap.extra_ev("Ev", self.descriptor().id)?;
+            self.load_state(&snap.checkpoint)?;
+            self.active_power_w = extra.active_power_w;
+            self.reactive_power_var = extra.reactive_power_var;
+            self.heater_draw_w = extra.heater_draw_w;
+            self.heater_active = extra.heater_active;
+            self.v2l_active = extra.v2l_active;
+            self.v2l_power_w = extra.v2l_power_w;
+            self.last_mode = extra.last_mode;
+            self.ohmic_loss_w = extra.ohmic_loss_w;
+            self.pack_net_charge_w = extra.pack_net_charge_w;
+            self.der1547_vv_q_pu = extra.der1547_vv_q_pu;
+            self.der1547_vw_limit_pu = extra.der1547_vw_limit_pu;
+            self.telemetry.clone_from(&snap.telemetry);
+            self.core_output.clone_from(&snap.core_output);
+            Ok(())
+        })
     }
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {

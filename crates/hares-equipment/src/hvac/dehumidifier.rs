@@ -1168,38 +1168,31 @@ impl Equipment for Dehumidifier {
         )
     }
 
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
-        crate::serial::save_core_rollback(
+    fn save_rollback_state(&self) -> crate::Result<crate::EquipmentRollback> {
+        Ok(crate::serial::save_core_rollback(
             self.save_state()?,
             &self.core_output,
             &self.telemetry,
-            (
-                self.operating_mode,
-                self.last_nominal_draw_w,
-                self.nonpositive_curve_warned,
-            ),
-            "Dehumidifier rollback",
-        )
+            crate::serial::RollbackExtra::Dehumidifier {
+                operating_mode: self.operating_mode,
+                last_nominal_draw_w: self.last_nominal_draw_w,
+                nonpositive_curve_warned: self.nonpositive_curve_warned,
+            },
+        ))
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
-        crate::serial::rollback_core_envelope::<(OperatingMode, Option<f64>, bool), _>(
-            state,
-            "Dehumidifier rollback",
-            self.descriptor().id,
-            |env| {
-                self.load_state(&env.checkpoint)?;
-                self.operating_mode = env.extra.0;
-                self.last_nominal_draw_w = env.extra.1;
-                self.nonpositive_curve_warned = env.extra.2;
-                crate::serial::restore_telemetry_values(
-                    &mut self.telemetry,
-                    &env.telemetry_entries,
-                );
-                self.core_output = env.core_output;
-                Ok(())
-            },
-        )
+    fn rollback_state(&mut self, state: &crate::EquipmentRollback) -> crate::ComponentRollback {
+        crate::serial::rollback_core_snapshot(state, "Dehumidifier", self.descriptor().id, |snap| {
+            let (operating_mode, last_nominal_draw_w, nonpositive_curve_warned) =
+                snap.extra_dehumidifier("Dehumidifier", self.descriptor().id)?;
+            self.load_state(&snap.checkpoint)?;
+            self.operating_mode = operating_mode;
+            self.last_nominal_draw_w = last_nominal_draw_w;
+            self.nonpositive_curve_warned = nonpositive_curve_warned;
+            self.telemetry.clone_from(&snap.telemetry);
+            self.core_output.clone_from(&snap.core_output);
+            Ok(())
+        })
     }
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {

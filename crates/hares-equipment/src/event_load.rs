@@ -1227,28 +1227,25 @@ impl Equipment for EventBasedLoad {
         )
     }
 
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
-        crate::serial::save_core_rollback(
+    fn save_rollback_state(&self) -> crate::Result<crate::EquipmentRollback> {
+        Ok(crate::serial::save_core_rollback(
             self.save_state()?,
             &self.core_output,
             &self.telemetry,
-            (),
-            "EventBasedLoad rollback",
-        )
+            crate::serial::RollbackExtra::None,
+        ))
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
-        crate::serial::rollback_core_envelope::<(), _>(
+    fn rollback_state(&mut self, state: &crate::EquipmentRollback) -> crate::ComponentRollback {
+        crate::serial::rollback_core_snapshot(
             state,
-            "EventBasedLoad rollback",
+            "EventBasedLoad",
             self.descriptor().id,
-            |env| {
-                self.load_state(&env.checkpoint)?;
-                crate::serial::restore_telemetry_values(
-                    &mut self.telemetry,
-                    &env.telemetry_entries,
-                );
-                self.core_output = env.core_output;
+            |snap| {
+                snap.extra_none("EventBasedLoad", self.descriptor().id)?;
+                self.load_state(&snap.checkpoint)?;
+                self.telemetry.clone_from(&snap.telemetry);
+                self.core_output.clone_from(&snap.core_output);
                 Ok(())
             },
         )
@@ -1908,31 +1905,23 @@ impl Equipment for WetAppliance {
         )
     }
 
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
-        crate::serial::save_core_rollback(
+    fn save_rollback_state(&self) -> crate::Result<crate::EquipmentRollback> {
+        Ok(crate::serial::save_core_rollback(
             self.save_state()?,
             &self.core_output,
             &self.telemetry,
-            (),
-            "WetAppliance rollback",
-        )
+            crate::serial::RollbackExtra::None,
+        ))
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
-        crate::serial::rollback_core_envelope::<(), _>(
-            state,
-            "WetAppliance rollback",
-            self.descriptor().id,
-            |env| {
-                self.load_state(&env.checkpoint)?;
-                crate::serial::restore_telemetry_values(
-                    &mut self.telemetry,
-                    &env.telemetry_entries,
-                );
-                self.core_output = env.core_output;
-                Ok(())
-            },
-        )
+    fn rollback_state(&mut self, state: &crate::EquipmentRollback) -> crate::ComponentRollback {
+        crate::serial::rollback_core_snapshot(state, "WetAppliance", self.descriptor().id, |snap| {
+            snap.extra_none("WetAppliance", self.descriptor().id)?;
+            self.load_state(&snap.checkpoint)?;
+            self.telemetry.clone_from(&snap.telemetry);
+            self.core_output.clone_from(&snap.core_output);
+            Ok(())
+        })
     }
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {

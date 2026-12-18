@@ -1438,32 +1438,24 @@ impl Equipment for Ventilation {
         )
     }
 
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
-        crate::serial::save_core_rollback(
+    fn save_rollback_state(&self) -> crate::Result<crate::EquipmentRollback> {
+        Ok(crate::serial::save_core_rollback(
             self.save_state()?,
             &self.core_output,
             &self.telemetry,
-            self.mode,
-            "Ventilation rollback",
-        )
+            crate::serial::RollbackExtra::OperatingMode(self.mode),
+        ))
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
-        crate::serial::rollback_core_envelope::<OperatingMode, _>(
-            state,
-            "Ventilation rollback",
-            self.descriptor().id,
-            |env| {
-                self.load_state(&env.checkpoint)?;
-                self.mode = env.extra;
-                crate::serial::restore_telemetry_values(
-                    &mut self.telemetry,
-                    &env.telemetry_entries,
-                );
-                self.core_output = env.core_output;
-                Ok(())
-            },
-        )
+    fn rollback_state(&mut self, state: &crate::EquipmentRollback) -> crate::ComponentRollback {
+        crate::serial::rollback_core_snapshot(state, "Ventilation", self.descriptor().id, |snap| {
+            let mode = snap.extra_mode("Ventilation", self.descriptor().id)?;
+            self.load_state(&snap.checkpoint)?;
+            self.mode = mode;
+            self.telemetry.clone_from(&snap.telemetry);
+            self.core_output.clone_from(&snap.core_output);
+            Ok(())
+        })
     }
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {

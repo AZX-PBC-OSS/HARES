@@ -74,11 +74,14 @@ macro_rules! delegate_equipment {
                 self.$inner.load_state(state)
             }
 
-            fn save_rollback_state(&self) -> $crate::Result<Vec<u8>> {
+            fn save_rollback_state(&self) -> $crate::Result<$crate::EquipmentRollback> {
                 self.$inner.save_rollback_state()
             }
 
-            fn rollback_state(&mut self, state: &[u8]) -> $crate::ComponentRollback {
+            fn rollback_state(
+                &mut self,
+                state: &$crate::EquipmentRollback,
+            ) -> $crate::ComponentRollback {
                 self.$inner.rollback_state(state)
             }
 

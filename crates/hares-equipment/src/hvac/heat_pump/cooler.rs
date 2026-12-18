@@ -343,11 +343,11 @@ impl Equipment for HpCooler {
         self.inner.save_state()
     }
 
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+    fn save_rollback_state(&self) -> crate::Result<crate::EquipmentRollback> {
         self.inner.save_rollback_state()
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+    fn rollback_state(&mut self, state: &crate::EquipmentRollback) -> crate::ComponentRollback {
         self.inner.rollback_state(state)
     }
 
@@ -855,25 +855,25 @@ impl Equipment for GshpCooler {
         self.inner.save_state()
     }
 
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
-        let payload = (
+    fn save_rollback_state(&self) -> crate::Result<crate::EquipmentRollback> {
+        Ok(crate::EquipmentRollback::from_cooler_wrapper(
             self.inner.save_rollback_state()?,
             self.core_output.clone(),
             self.last_nominal_draw_w,
-        );
-        crate::try_save_versioned(&payload, 1, "GshpCooler rollback")
+        ))
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
-        let (inner_state, core_output, last_nominal_draw_w): (Vec<u8>, CoreOutput, Option<f64>) =
-            match crate::load_versioned(state, 1, "GshpCooler rollback", self.descriptor.id) {
-                Ok(decoded) => decoded,
-                Err(err) => return crate::ComponentRollback::Corrupted(err),
-            };
-        let status = self.inner.rollback_state(&inner_state);
+    fn rollback_state(&mut self, state: &crate::EquipmentRollback) -> crate::ComponentRollback {
+        let Some(wrapper) = state.as_cooler_wrapper() else {
+            return crate::ComponentRollback::Corrupted(HaresError::Equipment(format!(
+                "GshpCooler rollback snapshot kind mismatch for equipment {:?}",
+                self.descriptor.id
+            )));
+        };
+        let status = self.inner.rollback_state(&wrapper.inner);
         if matches!(status, crate::ComponentRollback::Restored) {
-            self.core_output = core_output;
-            self.last_nominal_draw_w = last_nominal_draw_w;
+            self.core_output.clone_from(&wrapper.core_output);
+            self.last_nominal_draw_w = wrapper.last_nominal_draw_w;
         }
         status
     }
@@ -1358,25 +1358,25 @@ impl Equipment for WshpCooler {
         self.inner.save_state()
     }
 
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
-        let payload = (
+    fn save_rollback_state(&self) -> crate::Result<crate::EquipmentRollback> {
+        Ok(crate::EquipmentRollback::from_cooler_wrapper(
             self.inner.save_rollback_state()?,
             self.core_output.clone(),
             self.last_nominal_draw_w,
-        );
-        crate::try_save_versioned(&payload, 1, "WshpCooler rollback")
+        ))
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
-        let (inner_state, core_output, last_nominal_draw_w): (Vec<u8>, CoreOutput, Option<f64>) =
-            match crate::load_versioned(state, 1, "WshpCooler rollback", self.descriptor.id) {
-                Ok(decoded) => decoded,
-                Err(err) => return crate::ComponentRollback::Corrupted(err),
-            };
-        let status = self.inner.rollback_state(&inner_state);
+    fn rollback_state(&mut self, state: &crate::EquipmentRollback) -> crate::ComponentRollback {
+        let Some(wrapper) = state.as_cooler_wrapper() else {
+            return crate::ComponentRollback::Corrupted(HaresError::Equipment(format!(
+                "WshpCooler rollback snapshot kind mismatch for equipment {:?}",
+                self.descriptor.id
+            )));
+        };
+        let status = self.inner.rollback_state(&wrapper.inner);
         if matches!(status, crate::ComponentRollback::Restored) {
-            self.core_output = core_output;
-            self.last_nominal_draw_w = last_nominal_draw_w;
+            self.core_output.clone_from(&wrapper.core_output);
+            self.last_nominal_draw_w = wrapper.last_nominal_draw_w;
         }
         status
     }

@@ -422,26 +422,36 @@ pub trait Equipment: Send + Sync {
     /// Captures a lossless pre-restore backup that [`Self::rollback_state`]
     /// reloads if a checkpoint or snapshot restore fails.
     ///
-    /// The default delegates to [`Self::save_state`]. Equipment whose
-    /// checkpoint format normalizes or zeroes step-published outputs on save
-    /// or load overrides both this method and [`Self::rollback_state`] so a
-    /// rolled-back restore leaves live telemetry, core output, and operating
-    /// mode bit-for-bit identical to before the restore attempt.
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
-        self.save_state()
+    /// The default delegates to [`Self::save_state`] and wraps the raw bytes
+    /// in [`EquipmentRollback::from_bytes`]. Equipment whose checkpoint format
+    /// normalizes or zeroes step-published outputs on save or load overrides
+    /// both this method and [`Self::rollback_state`] so a rolled-back restore
+    /// leaves live telemetry, core output, and operating mode bit-for-bit
+    /// identical to before the restore attempt.
+    fn save_rollback_state(&self) -> crate::Result<EquipmentRollback> {
+        self.save_state().map(EquipmentRollback::from_bytes)
     }
 
     /// Rolls the equipment back to a pre-restore backup captured by
     /// [`Self::save_rollback_state`] after a checkpoint or snapshot restore
     /// fails.
     ///
-    /// The default delegates to [`Self::load_state`], classifying any failure
-    /// as [`ComponentRollback::Corrupted`]. Host-backed adapters that restore
-    /// a detached pre-restore snapshot even when a user hook raises override
-    /// this to return [`ComponentRollback::RestoredWithHookError`] so the
-    /// dwelling does not falsely poison itself when component state is intact.
-    fn rollback_state(&mut self, state: &[u8]) -> ComponentRollback {
-        match self.load_state(state) {
+    /// The default delegates to [`Self::load_state`] when
+    /// [`EquipmentRollback::as_bytes`] yields raw bytes, failing closed with
+    /// [`ComponentRollback::Corrupted`] on snapshot kind mismatch or any load
+    /// error. Host-backed adapters that restore a detached pre-restore snapshot
+    /// even when a user hook raises override this to return
+    /// [`ComponentRollback::RestoredWithHookError`] so the dwelling does not
+    /// falsely poison itself when component state is intact.
+    fn rollback_state(&mut self, state: &EquipmentRollback) -> ComponentRollback {
+        let Some(bytes) = state.as_bytes() else {
+            return ComponentRollback::Corrupted(HaresError::Equipment(format!(
+                "{} rollback snapshot kind mismatch for equipment {:?}: expected raw bytes",
+                self.descriptor().equipment_type,
+                self.descriptor().id
+            )));
+        };
+        match self.load_state(bytes) {
             Ok(()) => ComponentRollback::Restored,
             Err(err) => ComponentRollback::Corrupted(err),
         }
@@ -1342,7 +1352,9 @@ pub trait Equipment: Send + Sync {
 }
 
 /// Re-export postcard CRC32 serialisation helpers from the serial module.
-pub use serial::{load_postcard, load_versioned, try_save_postcard, try_save_versioned};
+pub use serial::{
+    EquipmentRollback, load_postcard, load_versioned, try_save_postcard, try_save_versioned,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1516,14 +1528,22 @@ mod tests {
             Ok(())
         }
 
-        fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+        fn rollback_state(&mut self, state: &crate::EquipmentRollback) -> crate::ComponentRollback {
             self.rollback_state_calls += 1;
             if self.rollback_hook_error {
                 return crate::ComponentRollback::RestoredWithHookError(
                     hares_types::HaresError::Equipment("mock hook error".to_string()),
                 );
             }
-            match self.load_state(state) {
+            let Some(bytes) = state.as_bytes() else {
+                return crate::ComponentRollback::Corrupted(hares_types::HaresError::Equipment(
+                    format!(
+                        "Mock rollback snapshot kind mismatch for equipment {:?}: expected raw bytes",
+                        self.descriptor().id
+                    ),
+                ));
+            };
+            match self.load_state(bytes) {
                 Ok(()) => crate::ComponentRollback::Restored,
                 Err(err) => crate::ComponentRollback::Corrupted(err),
             }
@@ -1832,13 +1852,20 @@ mod tests {
         assert_eq!(
             wrapper
                 .save_rollback_state()
-                .expect("save_rollback_state forwards"),
-            wrapper.inner.save_state().expect("inner save_state"),
+                .expect("save_rollback_state forwards")
+                .as_bytes(),
+            Some(
+                wrapper
+                    .inner
+                    .save_state()
+                    .expect("inner save_state")
+                    .as_slice()
+            ),
         );
         wrapper.inner.rollback_hook_error = true;
         assert!(
             matches!(
-                wrapper.rollback_state(&[]),
+                wrapper.rollback_state(&crate::EquipmentRollback::from_bytes(Vec::new())),
                 crate::ComponentRollback::RestoredWithHookError(_)
             ),
             "rollback_state through the wrapper must forward the inner equipment's ComponentRollback outcome"

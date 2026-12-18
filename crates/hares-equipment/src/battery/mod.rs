@@ -27,10 +27,10 @@ use serde::{Deserialize, Serialize};
 
 use hares_physics::constants::SECONDS_PER_HOUR;
 
-use crate::serial::restore_telemetry_values;
 use crate::{
     BypassDownstreamLoad, ComponentRollback, Equipment, EquipmentConfig, EquipmentPowerAttribution,
-    EquipmentRegistry, EquipmentSiteExportAllowances, load_versioned, try_save_versioned,
+    EquipmentRegistry, EquipmentRollback, EquipmentSiteExportAllowances, load_versioned,
+    try_save_versioned,
 };
 
 pub use config::BatteryConfig;
@@ -4311,29 +4311,24 @@ impl Equipment for Battery {
         )
     }
 
-    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
-        crate::serial::save_core_rollback(
+    fn save_rollback_state(&self) -> crate::Result<EquipmentRollback> {
+        Ok(crate::serial::save_core_rollback(
             self.save_state()?,
             &self.core_output,
             &self.telemetry,
-            self.mode,
-            "Battery rollback",
-        )
+            crate::serial::RollbackExtra::OperatingMode(self.mode),
+        ))
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> ComponentRollback {
-        crate::serial::rollback_core_envelope::<OperatingMode, _>(
-            state,
-            "Battery rollback",
-            self.descriptor().id,
-            |env| {
-                self.load_state(&env.checkpoint)?;
-                self.mode = env.extra;
-                restore_telemetry_values(&mut self.telemetry, &env.telemetry_entries);
-                self.core_output = env.core_output;
-                Ok(())
-            },
-        )
+    fn rollback_state(&mut self, state: &EquipmentRollback) -> ComponentRollback {
+        crate::serial::rollback_core_snapshot(state, "Battery", self.descriptor().id, |snap| {
+            let mode = snap.extra_mode("Battery", self.descriptor().id)?;
+            self.load_state(&snap.checkpoint)?;
+            self.mode = mode;
+            self.telemetry.clone_from(&snap.telemetry);
+            self.core_output.clone_from(&snap.core_output);
+            Ok(())
+        })
     }
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
