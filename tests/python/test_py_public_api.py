@@ -201,6 +201,18 @@ class TestTypedHandles:
         assert_type(service["main_breaker_a"], int | None)
         assert_type(service["busbar_rating_a"], int | None)
 
+    def test_resolved_service_read_back_is_accepted_by_mutation(self) -> None:
+        from conftest import make_dwelling
+
+        dwelling = make_dwelling()
+        service: hares.ResolvedElectricalServiceDict = dwelling.resolved_model()[
+            "electrical_service"
+        ]
+
+        dwelling.set_electrical_service(service)
+
+        assert dwelling.resolved_model()["electrical_service"] == service
+
     def test_simulation_config_guard_handle(self) -> None:
         cfg = hares.SimulationConfig(start_time="2024-01-01T00:00:00Z", duration=3600)
         assert_type(cfg.metrics_min_hvac_runtime_fraction, float)

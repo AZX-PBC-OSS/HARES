@@ -2095,16 +2095,16 @@ def test_live_service_replacement_reaches_added_and_replaced_custom_equipment():
 
     seen: list[tuple[str, float]] = []
 
-    class VoltageProbe(CustomEquipment):
-        def __init__(self, probe_name: str):
+    class VoltageRecorder(CustomEquipment):
+        def __init__(self, equipment_name: str):
             super().__init__()
-            self.probe_name = probe_name
+            self.equipment_name = equipment_name
 
         def descriptor(self) -> EquipmentDescriptor:
             return EquipmentDescriptor(
-                name=self.probe_name,
+                name=self.equipment_name,
                 end_use=EndUse.OTHER,
-                equipment_type="VoltageProbe",
+                equipment_type="VoltageRecorder",
                 fuel_type=FuelType.Electric,
                 core_capabilities=CoreCapabilities.ELECTRIC,
                 telemetry_fields=[TelemetryField("power", "W", "power")],
@@ -2114,7 +2114,7 @@ def test_live_service_replacement_reaches_added_and_replaced_custom_equipment():
             return [PortDeclaration.electrical()]
 
         def init(self, context):
-            seen.append((self.probe_name, context.nominal_voltage_v))
+            seen.append((self.equipment_name, context.nominal_voltage_v))
             return CoreOutput(electric_w=0.0, electric_convention="consumption")
 
         def step(self, env, dt_s, ports):
@@ -2130,8 +2130,8 @@ def test_live_service_replacement_reaches_added_and_replaced_custom_equipment():
         "main_breaker_a": 63,
     }
     dw = make_dwelling()
-    dw.add_custom_equipment(VoltageProbe("Before"))
+    dw.add_custom_equipment(VoltageRecorder("Before"))
     dw.set_electrical_service(service)
-    dw.add_custom_equipment(VoltageProbe("After"))
-    dw.replace_equipment("Before", VoltageProbe("Replaced"))
+    dw.add_custom_equipment(VoltageRecorder("After"))
+    dw.replace_equipment("Before", VoltageRecorder("Replaced"))
     assert seen == [("Before", 120.0), ("After", 230.0), ("Replaced", 230.0)]

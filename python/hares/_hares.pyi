@@ -5152,10 +5152,12 @@ class Dwelling:
         rejected with ``TypeError``."""
         ...
     def set_electrical_service(
-        self, service: ElectricalService | ElectricalServiceName
+        self,
+        service: ElectricalService | ResolvedElectricalServiceDict | ElectricalServiceName,
     ) -> None:
         """Replace the dwelling's electrical service mid-run with a preset
-        name or an explicit ``ElectricalService`` table. The candidate is
+        name, an explicit ``ElectricalService`` table, or the uniform
+        ``ResolvedElectricalServiceDict`` read-back. The candidate is
         validated in full before any state changes, so an invalid service
         leaves the dwelling, its resolved model and every installed
         equipment untouched; a candidate equal to the live service is a

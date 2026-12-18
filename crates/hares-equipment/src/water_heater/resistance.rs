@@ -150,9 +150,9 @@ pub struct ResistanceWH {
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
     draw_tracker: super::DrawVolumeTracker,
-    /// The dwelling's resolved electrical service, handed over immediately
-    /// before [`Equipment::init`]. Runtime-only: it is an init input, never
-    /// part of the checkpoint.
+    /// The dwelling's live electrical service, handed over immediately before
+    /// [`Equipment::init`] and refreshed after each live service mutation.
+    /// Runtime-only: never part of the checkpoint.
     electrical_service: Option<ElectricalService>,
     /// Warnings raised at init (branch-circuit adequacy), cleared at the
     /// start of [`ResistanceWH::init_typed`] and drained by
