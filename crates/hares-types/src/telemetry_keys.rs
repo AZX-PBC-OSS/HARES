@@ -795,8 +795,8 @@ pub const MIN_COMPRESSOR_FRACTION: &str = "min_compressor_fraction";
 /// scope: internal
 pub const PUMP_POWER_KW: &str = "pump_power_kw";
 
-/// Crankcase heater electric draw (kW), space_fraction-scaled like the other
-/// per-component sub-meters so components sum to the unit total.
+/// Crankcase heater electric draw (kW), a per-component sub-meter so the
+/// components sum to the unit total.
 ///
 /// scope: internal
 pub const CRANKCASE_KW: &str = "crankcase_kw";

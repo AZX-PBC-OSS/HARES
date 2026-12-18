@@ -50,6 +50,9 @@ use super::ac_config::{
     default_cooling_curve_pair, default_telemetry, telemetry_fields,
 };
 use super::coil_physics::{CoilResult, calculate_shr};
+use super::crankcase::{
+    DEFAULT_CRANKCASE_HEATER_THRESHOLD_C, DEFAULT_CRANKCASE_HEATER_W, crankcase_power_w,
+};
 use super::default_curves::BiquadraticCurveSource;
 use super::heat_pump::mini_split_fallback_capacity_ratios;
 use super::hvac_core::BiquadraticStageEvaluation;
@@ -70,9 +73,6 @@ use super::{
     thermostat::DrSetpoint,
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
-
-const CRANKCASE_HEATER_W: f64 = 50.0;
-const CRANKCASE_HEATER_THRESHOLD_C: f64 = 12.8;
 
 pub struct AirConditioner {
     pub(super) core: CoolingCore,
@@ -96,7 +96,7 @@ pub(super) struct CoolingCore {
     cycle_off_steps: u64,
     crankcase_heater_on: bool,
     crankcase_heater_w: f64,
-    /// Rated crankcase heater power [kW]; loaded from config, variant-dependent default.
+    /// Rated crankcase heater power [W]; loaded from config, variant-dependent default.
     pub(super) crankcase_rated_w: f64,
     /// Outdoor temperature threshold [°C] below which crankcase heater activates.
     pub(super) crankcase_threshold_c: f64,
@@ -508,44 +508,14 @@ impl AirConditioner {
         (sensible, latent)
     }
 
-    /// Override crankcase heater parameters after `init()`.
-    /// Used by `HpCooler::mshp_cooler` to apply MSHP-specific defaults
-    /// (15 W / 0 °C) when the user did not supply explicit config keys.
-    pub(super) fn set_crankcase_defaults_if_unconfigured(
-        &mut self,
-        config: &EquipmentConfig,
-        rated_w: f64,
-        threshold_c: f64,
-    ) {
-        let crankcase_kw_configured = config
-            .typed::<CentralAirConditionerConfig>()
-            .ok()
-            .and_then(|cfg| cfg.crankcase_heater_w)
-            .or_else(|| {
-                config
-                    .typed::<RoomAcConfig>()
-                    .ok()
-                    .and_then(|cfg| cfg.crankcase_heater_w)
-            })
-            .is_some();
-        let crankcase_threshold_configured = config
-            .typed::<CentralAirConditionerConfig>()
-            .ok()
-            .and_then(|cfg| cfg.crankcase_heater_threshold_c)
-            .or_else(|| {
-                config
-                    .typed::<RoomAcConfig>()
-                    .ok()
-                    .and_then(|cfg| cfg.crankcase_heater_threshold_c)
-            })
-            .is_some();
+    /// The inner cooler's post-`PowerLimit` compressor runtime fraction.
+    pub(super) fn last_cooling_rtf(&self) -> f64 {
+        self.core.last_cooling_rtf
+    }
 
-        if !crankcase_kw_configured {
-            self.core.crankcase_rated_w = rated_w;
-        }
-        if !crankcase_threshold_configured {
-            self.core.crankcase_threshold_c = threshold_c;
-        }
+    /// The inner cooler's minimum outdoor temperature for compressor cooling.
+    pub(super) fn cooling_min_oat_c(&self) -> f64 {
+        self.core.min_oat_cooling_c
     }
 }
 
@@ -1061,8 +1031,8 @@ impl CoolingCore {
             cycle_off_steps: 0,
             crankcase_heater_on: false,
             crankcase_heater_w: 0.0,
-            crankcase_rated_w: CRANKCASE_HEATER_W,
-            crankcase_threshold_c: CRANKCASE_HEATER_THRESHOLD_C,
+            crankcase_rated_w: DEFAULT_CRANKCASE_HEATER_W,
+            crankcase_threshold_c: DEFAULT_CRANKCASE_HEATER_THRESHOLD_C,
             crankcase_capacity_curve: None,
             last_cooling_rtf: 0.0,
             last_compressor_w: 0.0,
@@ -1416,15 +1386,15 @@ impl CoolingCore {
                     // Default to 0.0 W, not the central-AC default of 50 W.
                     cfg.crankcase_heater_w.unwrap_or(0.0),
                     cfg.crankcase_heater_threshold_c
-                        .unwrap_or(CRANKCASE_HEATER_THRESHOLD_C),
+                        .unwrap_or(DEFAULT_CRANKCASE_HEATER_THRESHOLD_C),
                     cfg.crankcase_capacity_curve_coeffs,
                 )
             } else {
                 let cfg = config.require_typed::<CentralAirConditionerConfig>("Air Conditioner")?;
                 (
-                    cfg.crankcase_heater_w.unwrap_or(CRANKCASE_HEATER_W),
+                    cfg.crankcase_heater_w.unwrap_or(DEFAULT_CRANKCASE_HEATER_W),
                     cfg.crankcase_heater_threshold_c
-                        .unwrap_or(CRANKCASE_HEATER_THRESHOLD_C),
+                        .unwrap_or(DEFAULT_CRANKCASE_HEATER_THRESHOLD_C),
                     cfg.crankcase_capacity_curve_coeffs,
                 )
             };
@@ -2019,7 +1989,6 @@ impl CoolingCore {
                 * self.dr_load_fraction
                 * self.dr_duty_cycle)
                 .clamp(0.0, 1.0);
-            self.last_cooling_rtf = (perf.rtf * effective_load).clamp(0.0, 1.0);
 
             // Apply PowerLimit: clamp electric, proportionally reduce thermal.
             let total_electric_w = compressor_w + fan_w;
@@ -2032,6 +2001,10 @@ impl CoolingCore {
                 (total_electric_w, 1.0)
             };
             thermal_ratio = applied_thermal_ratio;
+            // The delivered runtime fraction reflects both the load multipliers
+            // and the PowerLimit reduction, so the crankcase heater and the
+            // companion interlock read the compressor's actual duty.
+            self.last_cooling_rtf = (perf.rtf * effective_load * thermal_ratio).clamp(0.0, 1.0);
 
             compressor_w = (compressor_w * thermal_ratio * effective_load).max(0.0);
             fan_w = (fan_w * thermal_ratio * effective_load).max(0.0);
@@ -2599,18 +2572,14 @@ impl CoolingCore {
     /// with the fraction of time the cooling coil is not running:
     /// `rated * (1 - cooling_rtf)`.
     fn crankcase_heater_power_internal(&self, outdoor_temp_c: f64, cooling_rtf: f64) -> f64 {
-        if outdoor_temp_c >= self.crankcase_threshold_c {
-            return 0.0;
-        }
-        let max_rtf = cooling_rtf;
-        let effective_rated = match self.crankcase_capacity_curve {
-            Some([c0, c1, c2]) => {
-                let t = outdoor_temp_c;
-                self.crankcase_rated_w * (c0 + c1 * t + c2 * t * t).max(0.0)
-            }
-            None => self.crankcase_rated_w,
-        };
-        effective_rated * (1.0 - max_rtf.clamp(0.0, 1.0))
+        crankcase_power_w(
+            self.crankcase_rated_w,
+            self.crankcase_threshold_c,
+            self.crankcase_capacity_curve,
+            outdoor_temp_c,
+            0.0,
+            cooling_rtf,
+        )
     }
 
     /// The entering air's flow and dry-bulb for one stage: the airflow the
@@ -3398,6 +3367,9 @@ impl CoolingCore {
         self.cycle_on_steps = decoded.cycle_on_steps;
         self.cycle_off_steps = decoded.cycle_off_steps;
         self.crankcase_heater_on = decoded.crankcase_heater_on;
+        // Crankcase draw is recomputed by the next step; never restore a
+        // transient pre-checkpoint draw.
+        self.crankcase_heater_w = 0.0;
         self.hvac.runtime.startup.c_d = decoded.startup_c_d;
         self.hvac.runtime.startup.time_since_start_min = decoded.startup_time_since_start_min;
         self.hvac.runtime.startup.was_on = decoded.startup_was_on;
@@ -3437,6 +3409,7 @@ impl CoolingCore {
         self.hvac.thermostat_fsm.min_off_time_s = decoded.min_off_time_s;
 
         self.telemetry.insert(tk::ELECTRIC_KW, decoded.electric_w);
+        self.telemetry.insert(tk::CRANKCASE_KW, 0.0);
         self.telemetry
             .insert(tk::SENSIBLE_COOLING_W, decoded.sensible_cooling_w);
         self.telemetry
@@ -11499,6 +11472,135 @@ mod crankcase_tests {
         assert!(
             (port_w - 100.0).abs() < 1.0,
             "port electrical draw must equal crankcase rated 100 W (0.10 kW), got {port_w}"
+        );
+    }
+
+    #[test]
+    fn standalone_ac_has_no_heat_pump_companion_identity() {
+        let eq = AirConditioner::new(ac_config());
+
+        assert_eq!(Equipment::compressor_pair_id(&eq), None);
+        assert_eq!(Equipment::cooling_min_oat_c(&eq), None);
+    }
+
+    #[test]
+    fn standalone_central_ac_direct_default_threshold_is_12_8_c() {
+        let cfg = ac_config(); // crankcase_heater_w and threshold both None
+        assert!(
+            (step_ac_off(&cfg, 12.79) - 50.0).abs() < 1e-6,
+            "just below the 12.8 C direct default threshold the 50 W heater must draw"
+        );
+        assert_eq!(
+            step_ac_off(&cfg, 12.8),
+            0.0,
+            "at the 12.8 C direct default threshold the heater must be off"
+        );
+    }
+
+    #[test]
+    fn last_cooling_rtf_reflects_power_limit_thermal_ratio() {
+        use hares_types::ControlSignal;
+
+        let cfg = base_config(); // 100 W crankcase heater, 12.8 C threshold
+        let e = env(28.0, 0.010, 20.0, 5.0); // cooling at cold OAT, crankcase overlaps
+
+        let run = |power_limit_w: Option<f64>| {
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &e).unwrap();
+            if let Some(max_power_w) = power_limit_w {
+                eq.apply_control(&ControlSignal::PowerLimit {
+                    max_power_w,
+                    ramp_rate_w_per_s: None,
+                })
+                .unwrap();
+            }
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.update_control(&e);
+            eq.step(&e, Duration::from_secs(60), &mut ports).unwrap();
+            (
+                eq.last_cooling_rtf(),
+                eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0),
+                eq.telemetry().get(tk::CRANKCASE_KW).unwrap_or(0.0),
+                eq.telemetry().get(tk::COMPRESSOR_KW).unwrap_or(0.0)
+                    + eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0),
+            )
+        };
+
+        let (base_rtf, base_electric, base_crankcase, base_components) = run(None);
+        assert!(
+            base_rtf > 0.0,
+            "fixture: the cooling call must run the compressor; rtf={base_rtf}"
+        );
+        assert!(
+            base_crankcase.abs() < 1e-9,
+            "fixture: full compressor runtime leaves no crankcase draw; got {base_crankcase}"
+        );
+        assert!(base_components > 0.0);
+
+        let half_limit = base_components * 0.5;
+        let (capped_rtf, capped_electric, capped_crankcase, capped_components) =
+            run(Some(half_limit));
+        let expected_rtf = base_rtf * 0.5;
+        assert!(
+            (capped_rtf - expected_rtf).abs() < 1e-9,
+            "last_cooling_rtf must include the PowerLimit thermal ratio: got {capped_rtf}, expected {expected_rtf}"
+        );
+        assert!(
+            (capped_components - half_limit).abs() < 1e-6,
+            "PowerLimit must cap the compressor-plus-fan components: got {capped_components}, expected {half_limit}"
+        );
+        assert!(
+            (capped_crankcase - 100.0 * (1.0 - expected_rtf)).abs() < 1e-6,
+            "crankcase draw must see the post-PowerLimit RTF: got {capped_crankcase}"
+        );
+        assert!(
+            (capped_electric - (capped_components + capped_crankcase)).abs() < 1e-6,
+            "electric total must include the crankcase draw above the capped components: electric={capped_electric}"
+        );
+        let _ = base_electric;
+    }
+
+    #[test]
+    fn load_state_clears_transient_crankcase_draw() {
+        let cfg = base_config();
+        let warm = cold_env(20.0, 20.0);
+        let mut source = AirConditioner::new(cfg.clone());
+        source.init(&cfg, &warm).unwrap();
+        source.update_control(&warm);
+        let mut source_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        source
+            .step(&warm, Duration::from_secs(60), &mut source_ports)
+            .unwrap();
+        let checkpoint = source.save_state().unwrap();
+
+        let cold = cold_env(5.0, 20.0);
+        let mut restored = AirConditioner::new(cfg.clone());
+        restored.init(&cfg, &cold).unwrap();
+        restored.update_control(&cold);
+        let mut restored_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        restored
+            .step(&cold, Duration::from_secs(60), &mut restored_ports)
+            .unwrap();
+        assert_eq!(restored.telemetry().get(tk::CRANKCASE_KW), Some(100.0));
+
+        restored.load_state(&checkpoint).unwrap();
+
+        assert_eq!(
+            restored.telemetry().get(tk::CRANKCASE_KW),
+            Some(0.0),
+            "restore must not retain the replaced run's transient crankcase draw"
         );
     }
 

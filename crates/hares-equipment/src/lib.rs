@@ -750,6 +750,36 @@ pub trait Equipment: Send + Sync {
     /// roster freeze after a restore.
     fn set_sequential_allocation_mode(&mut self, _enabled: bool) {}
 
+    /// The explicit physical compressor-pair identifier shared by a heat
+    /// pump's paired heater and cooler, when the unit belongs to one.
+    fn compressor_pair_id(&self) -> Option<&str> {
+        None
+    }
+
+    /// The most recent step's delivered compressor runtime fraction, after
+    /// duty, demand-response, and power-limit scaling.
+    fn last_compressor_rtf(&self) -> f64 {
+        0.0
+    }
+
+    /// Minimum outdoor temperature for compressor cooling when this unit is
+    /// a heat-pump cooler; `None` for standalone air conditioners and other
+    /// equipment that cannot be a heater's compressor companion.
+    fn cooling_min_oat_c(&self) -> Option<f64> {
+        None
+    }
+
+    /// The crankcase heater's outdoor activation threshold when this unit
+    /// owns an active crankcase heater, else `None`.
+    fn crankcase_threshold_c(&self) -> Option<f64> {
+        None
+    }
+
+    /// Supplies the paired cooling compressor's delivered runtime fraction
+    /// for the current step's crankcase interlock. The heater clears this
+    /// transient input when it computes its step.
+    fn set_companion_compressor_rtf(&mut self, _rtf: f64) {}
+
     /// The resolved parameters the physics uses, read back: the values
     /// this equipment steps with, after defaults, autosizing and
     /// overrides, each SI, under the name the resolved model reports it

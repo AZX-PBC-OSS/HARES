@@ -886,6 +886,9 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                     heating_capacity_retention_fraction: None,
                     heating_capacity_retention_temp_c: None,
                     defrost: DefrostConfig::default(),
+                    crankcase_capacity_curve_coeffs: None,
+                    crankcase_heater_threshold_c: None,
+                    crankcase_heater_w: None,
                 },
             )
         }
@@ -938,6 +941,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 crankcase_heater_w: None,
                 crankcase_heater_threshold_c: None,
                 min_oat_cooling_c: 10.0,
+                crankcase_capacity_curve_coeffs: None,
             },
         ),
         "Ideal HVAC" => typed_alias_config(
@@ -2228,6 +2232,9 @@ fn gshp_heater_pump_power_in_telemetry_and_ports() {
         heating_capacity_retention_fraction: None,
         heating_capacity_retention_temp_c: None,
         defrost: DefrostConfig::default(),
+        crankcase_capacity_curve_coeffs: None,
+        crankcase_heater_threshold_c: None,
+        crankcase_heater_w: None,
     };
     let mut cfg = EquipmentConfig::from_typed(
         "Test GSHP Heater".to_string(),
@@ -2303,6 +2310,7 @@ fn gshp_cooler_pump_power_in_telemetry_and_ports() {
         crankcase_heater_w: None,
         crankcase_heater_threshold_c: None,
         min_oat_cooling_c: 10.0,
+        crankcase_capacity_curve_coeffs: None,
     };
     let mut cfg = EquipmentConfig::from_typed(
         "Test GSHP Cooler".to_string(),

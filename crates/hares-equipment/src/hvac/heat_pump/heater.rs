@@ -24,6 +24,10 @@ use super::super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, SpeedControlMode, SpeedSelection,
     ThermostatMode,
     ac_config::HeatPumpHeaterConfig,
+    crankcase::{
+        ASHP_CRANKCASE_HEATER_THRESHOLD_C, DEFAULT_CRANKCASE_HEATER_W,
+        DEFAULT_MSHP_CRANKCASE_HEATER_W, MSHP_CRANKCASE_HEATER_THRESHOLD_C, crankcase_power_w,
+    },
     helpers::{
         HvacHelperTelemetryCaches, cycling_load_fraction, lookup_zone, netted_cycling_duty,
         outage_forces_off, publish_high_side_curve_clamp, register_ebm_telemetry_keys,
@@ -273,6 +277,23 @@ struct HeatPumpHeaterCore {
     /// fails closed to `NaN`, so a stale fraction can never be reported
     /// before the first step or after a restore.
     last_backup_er_w: Option<f64>,
+    /// Rated crankcase heater power [W]. Air-source variants default to
+    /// 50 W (ASHP) or 15 W (MSHP); ground- and water-source variants disable
+    /// the heater.
+    crankcase_rated_w: f64,
+    /// Outdoor temperature threshold [C] below which the crankcase heater
+    /// activates.
+    crankcase_threshold_c: f64,
+    /// Optional outdoor-temperature capacity curve coefficients `[c0, c1, c2]`.
+    crankcase_capacity_curve: Option<[f64; 3]>,
+    /// Served crankcase heater draw of the most recent step [W]. Transient:
+    /// cleared by `init`, `load_state`, and the start of every step.
+    crankcase_heater_w: f64,
+    /// Paired cooling compressor's runtime fraction forwarded for the current
+    /// step's interlock. Transient, cleared when the step computes.
+    companion_compressor_rtf: f64,
+    /// The explicit physical compressor-pair identifier stored at init.
+    compressor_pair_id: Option<String>,
     telemetry_caches: HeaterTelemetryCaches,
 }
 
@@ -291,6 +312,7 @@ struct HeaterTelemetryCaches {
     cop: TelemetrySlotCache,
     runtime_fraction: TelemetrySlotCache,
     compressor_kw: TelemetrySlotCache,
+    crankcase_kw: TelemetrySlotCache,
     main_power_kw: TelemetrySlotCache,
     duct_loss_w: TelemetrySlotCache,
     defrost_time_fraction: TelemetrySlotCache,
@@ -489,6 +511,8 @@ struct HeaterStep {
     /// Ground-loop circulation pump electrical power [W]. GSHP only; zero
     /// for air-source equipment.
     pump_w: f64,
+    /// Served crankcase heater electrical power [W].
+    crankcase_w: f64,
     /// The moment's assembled base (the final components' pre-scaling sum),
     /// committed by the outer step once all its fallible work has succeeded.
     nominal_draw_w: Option<f64>,
@@ -541,6 +565,22 @@ impl WshpHeater {
 impl Equipment for HeatPumpHeaterCore {
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.hvac.hvac_load_fraction()
+    }
+
+    fn compressor_pair_id(&self) -> Option<&str> {
+        self.compressor_pair_id.as_deref()
+    }
+
+    fn crankcase_threshold_c(&self) -> Option<f64> {
+        (self.crankcase_rated_w > 0.0).then_some(self.crankcase_threshold_c)
+    }
+
+    fn set_companion_compressor_rtf(&mut self, rtf: f64) {
+        self.companion_compressor_rtf = if rtf.is_finite() {
+            rtf.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
@@ -961,6 +1001,12 @@ impl HeatPumpHeaterCore {
             pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
             last_backup_er_w: None,
+            crankcase_rated_w: 0.0,
+            crankcase_threshold_c: f64::NEG_INFINITY,
+            crankcase_capacity_curve: None,
+            crankcase_heater_w: 0.0,
+            companion_compressor_rtf: 0.0,
+            compressor_pair_id: None,
             telemetry_caches: HeaterTelemetryCaches::default(),
         }
     }
@@ -988,6 +1034,8 @@ impl HeatPumpHeaterCore {
         self.soft_lockout_elapsed_s = 0.0;
         self.step_er_allowed_by_lockout = false;
         self.last_backup_er_w = None;
+        self.crankcase_heater_w = 0.0;
+        self.companion_compressor_rtf = 0.0;
         self.hp_available = env.weather.outdoor_temp_c >= self.hp_lockout_temp_c;
         self.run_time_s = 0.0;
         self.cycle_on_steps = 0;
@@ -1060,6 +1108,50 @@ impl HeatPumpHeaterCore {
                 config.name
             )));
         }
+        // Ground- and water-source heat pumps have no crankcase heater: a
+        // positive configured draw fails closed rather than being silently
+        // discarded.
+        if matches!(self.variant, HeaterVariant::Gshp | HeaterVariant::Wshp)
+            && let Some(w) = cfg.crankcase_heater_w
+            && w > 0.0
+        {
+            return Err(HaresError::Equipment(format!(
+                "{}: crankcase_heater_w={w} is not applicable; a ground- or water-source \
+                 heat pump has no crankcase heater",
+                config.name
+            )));
+        }
+        let (default_crankcase_w, default_crankcase_threshold_c) = match self.variant {
+            HeaterVariant::Ashp => (
+                DEFAULT_CRANKCASE_HEATER_W,
+                ASHP_CRANKCASE_HEATER_THRESHOLD_C,
+            ),
+            HeaterVariant::Minisplit => (
+                DEFAULT_MSHP_CRANKCASE_HEATER_W,
+                MSHP_CRANKCASE_HEATER_THRESHOLD_C,
+            ),
+            HeaterVariant::Gshp | HeaterVariant::Wshp => (0.0, f64::NEG_INFINITY),
+        };
+        self.crankcase_rated_w =
+            if matches!(self.variant, HeaterVariant::Gshp | HeaterVariant::Wshp) {
+                0.0
+            } else {
+                cfg.crankcase_heater_w.unwrap_or(default_crankcase_w)
+            };
+        self.crankcase_threshold_c =
+            if matches!(self.variant, HeaterVariant::Gshp | HeaterVariant::Wshp) {
+                f64::NEG_INFINITY
+            } else {
+                cfg.crankcase_heater_threshold_c
+                    .unwrap_or(default_crankcase_threshold_c)
+            };
+        self.crankcase_capacity_curve =
+            if matches!(self.variant, HeaterVariant::Gshp | HeaterVariant::Wshp) {
+                None
+            } else {
+                cfg.crankcase_capacity_curve_coeffs
+            };
+        self.compressor_pair_id = cfg.common.compressor_pair_id.clone();
         // The `pump` override applies only to ground- and water-source units;
         // an air-source or mini-split heat pump has no circulation pump.
         if let Some(pf) = &cfg.common.secondary_pf
@@ -1809,6 +1901,7 @@ impl HeatPumpHeaterCore {
         // the fallible work so a failed step fails closed to a `NaN`
         // numerator, set only when the step commits.
         self.last_backup_er_w = None;
+        self.crankcase_heater_w = 0.0;
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
@@ -1900,6 +1993,8 @@ impl HeatPumpHeaterCore {
         step.backup_thermal_w = availability.served(step.backup_thermal_w);
         step.defrost_extra_power_w = availability.served(step.defrost_extra_power_w);
         step.defrost_q_w = availability.served(step.defrost_q_w);
+        step.crankcase_w = availability.served(step.crankcase_w);
+        self.crankcase_heater_w = step.crankcase_w;
 
         // The declared load fraction no longer scales the served extensive
         // thermal, defrost, and borehole surfaces; the sequential allocator
@@ -2217,6 +2312,11 @@ impl HeatPumpHeaterCore {
             step.pan_heater_w,
         );
         self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.crankcase_kw,
+            tk::CRANKCASE_KW,
+            self.crankcase_heater_w,
+        );
+        self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.hp_capacity_w,
             tk::HP_CAPACITY_W,
             served_hp_capacity_w,
@@ -2414,6 +2514,11 @@ impl HeatPumpHeaterCore {
         discrete_cycle: bool,
         step_defrost: Option<StepDefrost>,
     ) -> crate::Result<HeaterStep> {
+        // The companion cooling compressor's runtime fraction belongs to this
+        // step only: consume it once and clear it for the next step even if
+        // the step returns early.
+        let companion_compressor_rtf = self.companion_compressor_rtf;
+        self.companion_compressor_rtf = 0.0;
         let dt_min = dt_s / 60.0;
         let zone = lookup_zone(env, self.hvac.config.served_zone()?)?;
 
@@ -3247,6 +3352,7 @@ impl HeatPumpHeaterCore {
         // For fuel backup, electric_w excludes ER (fuel_w carries it); the limit
         // still triggers ER shedding when fuel_w would exceed the threshold, removing
         // the thermal contribution, but the electric draw is unaffected.
+        let mut power_limit_ratio = 1.0;
         if self.ctrl_power_limit_w.is_finite() {
             let total_w = electric_w + (fuel_w);
             if self.power_limit_sheds_backup(total_w) {
@@ -3269,6 +3375,7 @@ impl HeatPumpHeaterCore {
                     step_backup_thermal_w = 0.0;
                     er_stages_on = 0;
                     let ratio = self.ctrl_power_limit_w / hp_only_total_w.max(f64::MIN_POSITIVE);
+                    power_limit_ratio = ratio;
                     electric_w = self.ctrl_power_limit_w;
                     thermal_output_w = (thermal_output_w - backup_thermal_w) * ratio;
                     step_er_capacity_w = (step_er_capacity_w - backup_thermal_w) * ratio;
@@ -3288,6 +3395,39 @@ impl HeatPumpHeaterCore {
         } else if hp_on {
             self.hvac.update_supply_air_temp(env);
         }
+
+        // Crankcase heater: a standby resistive load whose draw sees the
+        // shared compressor's final delivered runtime fraction after duty,
+        // demand response, and the power limit. ER-only and compressor-off
+        // steps leave the compressor stopped, so the heater runs at full
+        // rating. The drawn power is outside the power limit and contributes
+        // no zone heat or reactive power.
+        let compressor_running = compressor_w > 1e-6;
+        let heating_rtf = if compressor_running
+            && matches!(
+                self.operating_mode,
+                OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
+            ) {
+            (rtf * effective_load * power_limit_ratio).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bus_id = self.electrical_bus_id();
+        let crankcase_nominal_w =
+            if env.grid.bus_energized(bus_id) && self.hvac.config.space_fraction > 0.0 {
+                crankcase_power_w(
+                    self.crankcase_rated_w,
+                    self.crankcase_threshold_c,
+                    self.crankcase_capacity_curve,
+                    env.weather.outdoor_temp_c,
+                    heating_rtf,
+                    companion_compressor_rtf,
+                )
+            } else {
+                0.0
+            };
+        let crankcase_w = crankcase_nominal_w * resistive_multiplier;
+        electric_w += crankcase_w;
 
         // Heating-side latent gain.
         // During normal heating (no defrost) the outdoor coil condensate drains
@@ -3371,7 +3511,8 @@ impl HeatPumpHeaterCore {
                 + pan_nominal_w
                 + defrost_nominal_w
         };
-        let nominal_component_w = reference_electric_w + pump_w / pump_multiplier;
+        let nominal_component_w =
+            reference_electric_w + crankcase_nominal_w + pump_w / pump_multiplier;
         let nominal_draw_w = if nominal_component_w.is_finite() && nominal_component_w > 0.0 {
             Some(nominal_component_w)
         } else {
@@ -3400,6 +3541,7 @@ impl HeatPumpHeaterCore {
             eir_ratio,
             latent_gain_w,
             pump_w: pump_w.max(0.0),
+            crankcase_w: crankcase_w.max(0.0),
             nominal_draw_w,
         })
     }
@@ -4452,6 +4594,10 @@ impl HeatPumpHeaterCore {
         // The electric-resistance strip's delivered power belongs to the
         // attempted step only: cleared before the work, set on commit.
         self.last_backup_er_w = None;
+        // Crankcase draw and any companion interlock input are transient
+        // and recomputed by the next step after a restore.
+        self.crankcase_heater_w = 0.0;
+        self.companion_compressor_rtf = 0.0;
         let _ = self.hvac.take_control_error();
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
@@ -4516,6 +4662,7 @@ impl HeatPumpHeaterCore {
         self.telemetry
             .insert(tk::PART_LOAD_FACTOR, decoded.plf_state);
         self.telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
+        self.telemetry.insert(tk::CRANKCASE_KW, 0.0);
         self.telemetry.insert(
             tk::DEFROST_ACTIVE,
             if decoded.defrost_active { 1.0 } else { 0.0 },
@@ -4920,6 +5067,9 @@ mod tests {
             heating_capacity_retention_fraction: None,
             heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
+            crankcase_capacity_curve_coeffs: None,
+            crankcase_heater_threshold_c: None,
+            crankcase_heater_w: Some(0.0),
         }
     }
 
@@ -4988,6 +5138,9 @@ mod tests {
             heating_capacity_retention_fraction: None,
             heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
+            crankcase_capacity_curve_coeffs: None,
+            crankcase_heater_threshold_c: None,
+            crankcase_heater_w: None,
         }
     }
 
@@ -10534,6 +10687,7 @@ mod tests {
                 hysteresis_c: Some(1.0),
                 ..HeatPumpCommonConfig::default()
             },
+            crankcase_heater_w: Some(0.0),
             ..Default::default()
         };
         mutator(&mut typed);
@@ -12336,6 +12490,7 @@ mod tests {
         eq.telemetry().get(tk::BACKUP_ER_KW).unwrap_or(0.0)
     }
 
+    mod crankcase_tests;
     mod defrost_power_tests;
 
     #[test]
@@ -13299,6 +13454,9 @@ mod tests {
                 heating_capacity_retention_fraction: None,
                 heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
+                crankcase_capacity_curve_coeffs: None,
+                crankcase_heater_threshold_c: None,
+                crankcase_heater_w: None,
             },
         )
         .unwrap()
@@ -14164,6 +14322,9 @@ mod ideal_capacity_tests {
                 heating_capacity_retention_fraction: None,
                 heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
+                crankcase_capacity_curve_coeffs: None,
+                crankcase_heater_threshold_c: None,
+                crankcase_heater_w: None,
             },
         )
         .unwrap();
@@ -14401,6 +14562,9 @@ mod ideal_capacity_tests {
                 heating_capacity_retention_fraction: None,
                 heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
+                crankcase_capacity_curve_coeffs: None,
+                crankcase_heater_threshold_c: None,
+                crankcase_heater_w: None,
             },
         )
         .unwrap();
@@ -14608,6 +14772,9 @@ mod ideal_capacity_tests {
                 heating_capacity_retention_fraction: None,
                 heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
+                crankcase_capacity_curve_coeffs: None,
+                crankcase_heater_threshold_c: None,
+                crankcase_heater_w: None,
             },
         )
         .unwrap();
@@ -14748,6 +14915,9 @@ mod ideal_capacity_tests {
                 heating_capacity_retention_fraction: None,
                 heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
+                crankcase_capacity_curve_coeffs: None,
+                crankcase_heater_threshold_c: None,
+                crankcase_heater_w: None,
             },
         )
         .unwrap();

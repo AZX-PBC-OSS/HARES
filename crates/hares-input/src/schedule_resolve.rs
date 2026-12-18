@@ -4024,6 +4024,7 @@ mod tests {
                     crankcase_heater_w: None,
                     crankcase_heater_threshold_c: None,
                     min_oat_cooling_c: 10.0,
+                    crankcase_capacity_curve_coeffs: None,
                 },
             ),
         ];
@@ -5739,6 +5740,7 @@ mod tests {
                     crankcase_heater_w: None,
                     crankcase_heater_threshold_c: None,
                     min_oat_cooling_c: 10.0,
+                    crankcase_capacity_curve_coeffs: None,
                 },
             ),
         ];
@@ -5909,6 +5911,7 @@ mod tests {
                     crankcase_heater_w: None,
                     crankcase_heater_threshold_c: None,
                     min_oat_cooling_c: 10.0,
+                    crankcase_capacity_curve_coeffs: None,
                 },
             ),
         ];

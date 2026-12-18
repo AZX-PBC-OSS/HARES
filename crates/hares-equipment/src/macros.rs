@@ -163,6 +163,26 @@ macro_rules! delegate_equipment {
                 self.$inner.set_sequential_allocation_mode(enabled)
             }
 
+            fn compressor_pair_id(&self) -> Option<&str> {
+                self.$inner.compressor_pair_id()
+            }
+
+            fn last_compressor_rtf(&self) -> f64 {
+                self.$inner.last_compressor_rtf()
+            }
+
+            fn cooling_min_oat_c(&self) -> Option<f64> {
+                self.$inner.cooling_min_oat_c()
+            }
+
+            fn crankcase_threshold_c(&self) -> Option<f64> {
+                self.$inner.crankcase_threshold_c()
+            }
+
+            fn set_companion_compressor_rtf(&mut self, rtf: f64) {
+                self.$inner.set_companion_compressor_rtf(rtf)
+            }
+
             fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
                 self.$inner.resolved_parameters()
             }

@@ -87,6 +87,11 @@ pub struct HeatPumpCommonConfig {
     pub speed_control_mode: Option<SpeedControlMode>,
     #[serde(default)]
     pub is_mini_split: bool,
+    /// Explicit physical compressor-pair identifier shared by a heat pump's
+    /// heater and cooler. Used to wire the crankcase companion interlock
+    /// between the two sides without inferring pairing from positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor_pair_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shr: Option<f64>,
     /// Explicit part-load-factor cycling degradation coefficient (PLF Cd).
@@ -284,6 +289,7 @@ impl Default for HeatPumpCommonConfig {
             number_of_speeds: 1,
             speed_control_mode: None,
             is_mini_split: false,
+            compressor_pair_id: None,
             shr: None,
             plf_cd: None,
             fan_power_w: None,
@@ -371,6 +377,52 @@ impl HeatPumpCommonConfig {
                 .unwrap_or(defaults.pipe_conductivity_w_per_m_k),
         }
     }
+}
+
+/// Reject blank explicit compressor-pair identifiers.
+fn validate_compressor_pair_id(
+    common: &HeatPumpCommonConfig,
+    config_name: &str,
+) -> crate::Result<()> {
+    if let Some(id) = &common.compressor_pair_id
+        && id.trim().is_empty()
+    {
+        return Err(hares_types::HaresError::Equipment(format!(
+            "{config_name}: compressor_pair_id must not be empty or whitespace-only"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_crankcase_fields(
+    config_name: &str,
+    crankcase_heater_w: Option<f64>,
+    crankcase_heater_threshold_c: Option<f64>,
+    crankcase_capacity_curve_coeffs: Option<[f64; 3]>,
+) -> crate::Result<()> {
+    use hares_types::HaresError;
+    if let Some(v) = crankcase_heater_w
+        && (!v.is_finite() || v < 0.0)
+    {
+        return Err(HaresError::Equipment(format!(
+            "{config_name}: crankcase_heater_w must be finite and >= 0, got {v}"
+        )));
+    }
+    if let Some(v) = crankcase_heater_threshold_c
+        && !v.is_finite()
+    {
+        return Err(HaresError::Equipment(format!(
+            "{config_name}: crankcase_heater_threshold_c must be finite, got {v}"
+        )));
+    }
+    if let Some(coeffs) = crankcase_capacity_curve_coeffs
+        && coeffs.iter().any(|v| !v.is_finite())
+    {
+        return Err(HaresError::Equipment(format!(
+            "{config_name}: crankcase_capacity_curve_coeffs must be finite"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate the borehole geometry shared by heating and cooling equipment.
@@ -512,6 +564,22 @@ pub struct HeatPumpHeaterConfig {
     /// declared at, from HPXML `<HeatingCapacityRetention><Temperature>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heating_capacity_retention_temp_c: Option<f64>,
+    /// Crankcase heater rated power [W]. Applied as a standby load when the
+    /// outdoor air is below the threshold and the shared compressor is off.
+    /// Air-source heat pumps default to 50 W (ASHP) or 15 W (MSHP); ground-
+    /// and water-source heat pumps disable the heater and reject explicit
+    /// positive values at init.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crankcase_heater_w: Option<f64>,
+    /// Crankcase heater activation threshold [C]. The heater draws power when
+    /// the outdoor temperature is below this threshold and the compressor is
+    /// off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crankcase_heater_threshold_c: Option<f64>,
+    /// Crankcase heater capacity curve coefficients `[c0, c1, c2]` over the
+    /// outdoor temperature [C].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crankcase_capacity_curve_coeffs: Option<[f64; 3]>,
     /// Defrost configuration: control mode, strategy, timing, capacity.
     /// Flattened into the same JSON namespace as heater-only fields.
     /// All fields default to the OnDemand/ReverseCycle values matching
@@ -1139,6 +1207,37 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                 },
             ),
             (
+                "compressor_pair_id",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the explicit physical compressor-pair identifier shared by the \
+                         paired heater and cooler",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crankcase_heater_w",
+                hares_types::FieldMeta {
+                    description: Some("the crankcase heater's power, watts"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crankcase_heater_threshold_c",
+                hares_types::FieldMeta {
+                    description: Some("the crankcase heater's outdoor threshold, Celsius"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crankcase_capacity_curve_coeffs",
+                hares_types::FieldMeta {
+                    description: Some("the crankcase heater's capacity curve coefficients"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "curves",
                 hares_types::FieldMeta {
                     description: Some(
@@ -1161,6 +1260,11 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
         ]);
         crate::describe_fields::patch_object_field(&mut schemas, "curves");
         crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
+        crate::describe_fields::patch_field_type(
+            &mut schemas,
+            "compressor_pair_id",
+            hares_types::ValueType::String,
+        );
         schemas
     }
 }
@@ -1630,6 +1734,23 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                 },
             ),
             (
+                "crankcase_capacity_curve_coeffs",
+                hares_types::FieldMeta {
+                    description: Some("the crankcase heater's capacity curve coefficients"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "compressor_pair_id",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the explicit physical compressor-pair identifier shared by the \
+                         paired heater and cooler",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
                 "min_oat_cooling_c",
                 hares_types::FieldMeta {
                     description: Some(
@@ -1661,6 +1782,11 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
         ]);
         crate::describe_fields::patch_object_field(&mut schemas, "curves");
         crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
+        crate::describe_fields::patch_field_type(
+            &mut schemas,
+            "compressor_pair_id",
+            hares_types::ValueType::String,
+        );
         schemas
     }
 }
@@ -1733,6 +1859,13 @@ impl HeatPumpHeaterConfig {
     pub fn validate(&self) -> crate::Result<()> {
         use hares_types::HaresError;
         validate_borehole_fields(&self.common, "HeatPumpHeaterConfig")?;
+        validate_compressor_pair_id(&self.common, "HeatPumpHeaterConfig")?;
+        validate_crankcase_fields(
+            "HeatPumpHeaterConfig",
+            self.crankcase_heater_w,
+            self.crankcase_heater_threshold_c,
+            self.crankcase_capacity_curve_coeffs,
+        )?;
         if let Some(pf) = &self.common.secondary_pf {
             pf.validate("HeatPumpHeaterConfig")?;
         }
@@ -1940,16 +2073,20 @@ pub struct HeatPumpCoolerConfig {
     /// Per-stage sensible heat ratios.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_shrs: Option<Vec<f64>>,
-    /// Crankcase heater rated power (kW). Applied as parasitic load when the
+    /// Crankcase heater rated power [W]. Applied as a standby load when the
     /// compressor is off and outdoor air temperature is below the threshold.
-    /// ASHP default 0.050 kW (50 W) at 12.78°C (55°F); MSHP default 0.015 kW
-    /// (15 W) at 0°C (32°F). OCHRE HVAC.py AirConditioner class.
+    /// A direct cooler config defaults to 0 W so a paired heater is the sole
+    /// owner; cooling-only paths supply explicit watts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_w: Option<f64>,
-    /// Crankcase heater activation threshold [°C]. The heater draws power when
+    /// Crankcase heater activation threshold [C]. The heater draws power when
     /// OAT < this threshold and the compressor is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_threshold_c: Option<f64>,
+    /// Crankcase heater capacity curve coefficients `[c0, c1, c2]` over the
+    /// outdoor temperature [C].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crankcase_capacity_curve_coeffs: Option<[f64; 3]>,
     /// Minimum outdoor air temperature for cooling compressor operation [°C].
     /// Below this temperature the cooling compressor is locked out and the heat
     /// pump relies on the economizer for free cooling.
@@ -1984,6 +2121,7 @@ impl Default for HeatPumpCoolerConfig {
             stage_shrs: None,
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
+            crankcase_capacity_curve_coeffs: None,
             min_oat_cooling_c: default_min_oat_cooling_c(),
             reject_unknown_keys: crate::RejectUnknownKeys,
         }
@@ -2064,6 +2202,13 @@ impl HeatPumpCoolerConfig {
         use hares_types::HaresError;
 
         validate_borehole_fields(&self.common, "HeatPumpCoolerConfig")?;
+        validate_compressor_pair_id(&self.common, "HeatPumpCoolerConfig")?;
+        validate_crankcase_fields(
+            "HeatPumpCoolerConfig",
+            self.crankcase_heater_w,
+            self.crankcase_heater_threshold_c,
+            self.crankcase_capacity_curve_coeffs,
+        )?;
         self.common.duct.validate("HeatPumpCoolerConfig")?;
         if let Some(pf) = &self.common.secondary_pf {
             pf.validate("HeatPumpCoolerConfig")?;
@@ -2287,6 +2432,9 @@ mod tests {
             heating_capacity_retention_fraction: None,
             heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
+            crankcase_capacity_curve_coeffs: None,
+            crankcase_heater_threshold_c: None,
+            crankcase_heater_w: None,
         };
         let ec = typed_config(cfg.clone());
         let recovered: HeatPumpHeaterConfig = ec.typed().unwrap();
@@ -2376,6 +2524,7 @@ mod tests {
             stage_shrs: Some(vec![0.78, 0.72]),
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
+            crankcase_capacity_curve_coeffs: None,
             min_oat_cooling_c: 10.0,
         };
         let ec =
@@ -2622,6 +2771,9 @@ mod tests {
             heating_capacity_retention_fraction: None,
             heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
+            crankcase_capacity_curve_coeffs: None,
+            crankcase_heater_threshold_c: None,
+            crankcase_heater_w: None,
         };
         let value = serde_json::to_value(&cfg).unwrap();
         let recovered: HeatPumpHeaterConfig = serde_json::from_value(value.clone()).unwrap();
@@ -2673,6 +2825,7 @@ mod tests {
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
             min_oat_cooling_c: 10.0,
+            crankcase_capacity_curve_coeffs: None,
         };
         cfg.common.capacity_biquadratic_coeffs =
             Some("[[1.0,0,0,0,0,0],[1.1,0,0,0,0,0]]".to_string());
@@ -2766,6 +2919,7 @@ mod tests {
             stage_shrs: None,
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
+            crankcase_capacity_curve_coeffs: None,
             min_oat_cooling_c: 10.0,
         };
         let err = cfg_below.validate().unwrap_err();
@@ -2796,6 +2950,7 @@ mod tests {
             stage_shrs: None,
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
+            crankcase_capacity_curve_coeffs: None,
             min_oat_cooling_c: 10.0,
         };
         for bad in [-0.1, 1.5, f64::NAN, f64::INFINITY] {

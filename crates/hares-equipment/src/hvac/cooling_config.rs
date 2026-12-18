@@ -78,7 +78,7 @@ pub struct CentralAirConditionerConfig {
     /// Fraction of zone load served by this equipment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_load_served: Option<f64>,
-    /// Crankcase heater rated power (kW).
+    /// Crankcase heater rated power (W).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_w: Option<f64>,
     /// Crankcase activation threshold (C).
@@ -463,7 +463,7 @@ pub struct RoomAcConfig {
     /// `[0.0, 1.0]` when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plf_cd: Option<f64>,
-    /// Crankcase heater rated power (kW).
+    /// Crankcase heater rated power (W).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_w: Option<f64>,
     /// Crankcase activation threshold (C).

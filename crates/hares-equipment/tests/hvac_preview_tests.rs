@@ -91,6 +91,7 @@ fn ashp_heater_preview_config(name: &str) -> EquipmentConfig {
                 setpoint: HvacSetpointConfig::default(),
                 ..Default::default()
             },
+            crankcase_heater_w: Some(0.0),
             ..Default::default()
         },
     )
@@ -131,6 +132,7 @@ fn ashp_heater_lockout_config(
                 ..Default::default()
             },
             hp_lockout_temp_c: Some(hp_lockout_temp_c),
+            crankcase_heater_w: Some(0.0),
             ..Default::default()
         },
     )

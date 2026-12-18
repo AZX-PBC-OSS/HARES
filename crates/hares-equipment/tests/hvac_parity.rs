@@ -236,6 +236,9 @@ fn cfg(name: &str, class: &str, pairs: &[(&str, f64)]) -> EquipmentConfig {
                 heating_capacity_retention_fraction: None,
                 heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
+                crankcase_capacity_curve_coeffs: None,
+                crankcase_heater_threshold_c: None,
+                crankcase_heater_w: None,
             },
         )
         .unwrap(),
@@ -336,6 +339,7 @@ fn hp_cooler_cfg(
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
             min_oat_cooling_c: 10.0,
+            crankcase_capacity_curve_coeffs: None,
         },
     )
     .unwrap()
@@ -2074,6 +2078,9 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
             heating_capacity_retention_fraction: None,
             heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
+            crankcase_capacity_curve_coeffs: None,
+            crankcase_heater_threshold_c: None,
+            crankcase_heater_w: None,
         },
     )
     .unwrap();
@@ -2100,7 +2107,11 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
         OperatingMode::Off,
         "between the ER and HP lockouts neither heat source should be available"
     );
-    assert!(shoulder_step.electric_w.abs() < 1e-6);
+    assert!(
+        (shoulder_step.electric_w - 50.0).abs() < 1e-6,
+        "only the 50 W crankcase standby heater draws between the lockouts; got {:.3} W",
+        shoulder_step.electric_w
+    );
     assert!(shoulder_step.sensible_w.abs() < 1e-6);
 
     let mut cold = registry.create("ASHP Heater", cfg.clone()).unwrap();

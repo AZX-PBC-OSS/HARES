@@ -302,6 +302,9 @@ fn sample_heat_pump_config() -> HeatPumpConfig {
         heating_capacity_retention_temp_c: None,
         defrost: DefrostConfig::default(),
         reject_unknown_keys: hares_equipment::RejectUnknownKeys,
+        crankcase_capacity_curve_coeffs: None,
+        crankcase_heater_threshold_c: None,
+        crankcase_heater_w: None,
     }
 }
 

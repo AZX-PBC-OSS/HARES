@@ -9,6 +9,7 @@ pub mod cooling_config;
 #[cfg(test)]
 pub(crate) mod cooling_conservation;
 pub(super) mod core_config;
+pub mod crankcase;
 pub mod curve_config;
 pub(super) mod default_curves;
 pub mod dehumidifier;

@@ -9,6 +9,10 @@ use hares_equipment::hvac::ThermalSetpoints;
 use hares_equipment::hvac::cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
 };
+use hares_equipment::hvac::crankcase::{
+    ASHP_CRANKCASE_HEATER_THRESHOLD_C, DEFAULT_CRANKCASE_HEATER_W, DEFAULT_MSHP_CRANKCASE_HEATER_W,
+    HPXML_CRANKCASE_HEATER_THRESHOLD_C, MSHP_CRANKCASE_HEATER_THRESHOLD_C,
+};
 use hares_equipment::hvac::heat_pump::CapacityRetention;
 use hares_equipment::hvac::heat_pump::defrost::{DefrostConfig, DefrostControl, DefrostStrategy};
 use hares_equipment::hvac::heat_pump_config::{
@@ -2679,9 +2683,9 @@ fn try_build_central_ac_config(
             params
                 .get("crankcase_heater_w")
                 .and_then(Value::as_f64)
-                .unwrap_or(50.0),
+                .unwrap_or(DEFAULT_CRANKCASE_HEATER_W),
         ),
-        crankcase_heater_threshold_c: Some(12.78),
+        crankcase_heater_threshold_c: Some(HPXML_CRANKCASE_HEATER_THRESHOLD_C),
         crankcase_capacity_curve_coeffs: None,
         duct,
         system_type,
@@ -3055,6 +3059,10 @@ fn try_build_heat_pump_heater_config(
         common: HeatPumpCommonConfig {
             plf_cd: params.get("plf_cd").and_then(Value::as_f64),
             speed_control_mode: speed_control_mode_from_params(params, true),
+            compressor_pair_id: params
+                .get("compressor_pair_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             equipment_id: None,
             zone_id,
             heating_capacity_w,
@@ -3170,6 +3178,11 @@ fn try_build_heat_pump_heater_config(
         heating_capacity_retention_temp_c: params
             .get("heating_capacity_retention_temp_c")
             .and_then(Value::as_f64),
+        crankcase_heater_w: params.get("crankcase_heater_w").and_then(Value::as_f64),
+        crankcase_heater_threshold_c: params
+            .get("crankcase_heater_threshold_c")
+            .and_then(Value::as_f64),
+        crankcase_capacity_curve_coeffs: None,
         defrost: {
             let mut d = DefrostConfig::default();
             if let Some(s) = params.get("defrost_control").and_then(Value::as_str)
@@ -3339,6 +3352,10 @@ fn try_build_heat_pump_cooler_config(
         common: HeatPumpCommonConfig {
             plf_cd: params.get("plf_cd").and_then(Value::as_f64),
             speed_control_mode: speed_control_mode_from_params(params, false),
+            compressor_pair_id: params
+                .get("compressor_pair_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             equipment_id: None,
             zone_id,
             heating_capacity_w,
@@ -3441,22 +3458,14 @@ fn try_build_heat_pump_cooler_config(
             secondary_pf: secondary_pf_from_params(params, name)?,
         },
         stage_shrs: extract_stage_values(params, "shr"),
-        // Crankcase heater: power (W) from HPXML extension, stored in W:
-        // no conversion on either side.
-        // ASHP defaults: 50 W at 12.78°C (55°F); MSHP defaults: 15 W at 0°C (32°F).
-        // OCHRE HVAC.py AirConditioner / MinisplitAHSPCooler classes.
-        crankcase_heater_w: params.get("crankcase_heater_w").and_then(Value::as_f64).or(
-            if is_mini_split {
-                Some(15.0)
-            } else {
-                Some(50.0)
-            },
-        ),
-        crankcase_heater_threshold_c: if is_mini_split {
-            Some(0.0)
-        } else {
-            Some(12.78)
-        },
+        // Crankcase heater: the resolver stamps the explicit watts and
+        // threshold for the axis that owns the heater, and an explicit zero
+        // on the paired side that must not double count.
+        crankcase_heater_w: params.get("crankcase_heater_w").and_then(Value::as_f64),
+        crankcase_heater_threshold_c: params
+            .get("crankcase_heater_threshold_c")
+            .and_then(Value::as_f64),
+        crankcase_capacity_curve_coeffs: None,
         // Minimum OAT for cooling compressor lockout [°C]. Default 10.0 °C per
         // ASHRAE 90.1-2022 §6.5.1.4 economizer changeover guidance.
         min_oat_cooling_c: params
@@ -4099,6 +4108,14 @@ pub(super) fn resolve_hvac(
         // OpenStudio-HPXML uses extension/CrankcaseHeaterPowerWatts (W).
         // Non-standard HPXML files may carry a direct CrankcaseHeaterWatts (W) child.
         let crankcase_w = child_f64(cooling, &CRANKCASE_HEATER_WATTS)?;
+        if let Some(v) = crankcase_w {
+            validate_non_negative_hpxml_power(
+                v,
+                "CoolingSystem/CrankcaseHeaterWatts",
+                "CoolingSystem",
+                element_id(cooling).as_deref().unwrap_or(&name),
+            )?;
+        }
         if let Some(ext) = cooling.child(&EXTENSION) {
             let cooling_id = element_id(cooling);
             if let Some(w_per_cfm) =
@@ -4131,6 +4148,12 @@ pub(super) fn resolve_hvac(
             if let Some(v) =
                 child_f64_in_system(ext, &CRANKCASE_HEATER_POWER_WATTS, cooling_id.as_deref())?
             {
+                validate_non_negative_hpxml_power(
+                    v,
+                    "CoolingSystem/extension/CrankcaseHeaterPowerWatts",
+                    "CoolingSystem",
+                    cooling_id.as_deref().unwrap_or(&name),
+                )?;
                 params.insert("crankcase_heater_w".to_string(), json!(v));
             }
         }
@@ -4138,6 +4161,19 @@ pub(super) fn resolve_hvac(
         // files that pre-date the OpenStudio-HPXML extension convention).
         if let Some(w) = crankcase_w {
             params.insert("crankcase_heater_w".to_string(), json!(w));
+        }
+        // A cooling-only mini-split owns its crankcase heater on the cooling
+        // side, defaulting to 15 W and a 0 C threshold.
+        if name == "MSHP Cooler" {
+            let w = params
+                .get("crankcase_heater_w")
+                .and_then(Value::as_f64)
+                .unwrap_or(DEFAULT_MSHP_CRANKCASE_HEATER_W);
+            params.insert("crankcase_heater_w".to_string(), json!(w));
+            params.insert(
+                "crankcase_heater_threshold_c".to_string(),
+                json!(MSHP_CRANKCASE_HEATER_THRESHOLD_C),
+            );
         }
         insert_autosizing_params(&mut params, cooling, false, true, false)?;
         for (k, v) in &setpoint_params {
@@ -4229,7 +4265,18 @@ pub(super) fn resolve_hvac(
             }
         };
 
+        let hp_sys_id = element_id(heat_pump);
+        let heating_active = system.fraction_heat_load_served.unwrap_or(1.0) > 0.0;
+        let cooling_active = system.fraction_cool_load_served.unwrap_or(1.0) > 0.0;
+        let paired = heating_active && cooling_active;
         let mut params = Map::new();
+        if paired {
+            let pair_id = hp_sys_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| format!("hpxml_heat_pump_{heat_pump_idx}"));
+            params.insert("compressor_pair_id".to_string(), json!(pair_id));
+        }
         insert_capacity_param(&mut params, system.heating_capacity_w, "heating_capacity_w");
         insert_capacity_param(&mut params, system.cooling_capacity_w, "cooling_capacity_w");
         // HPXML MinimumCapacity → min_compressor_fraction when HeatingCapacity is available.
@@ -4420,6 +4467,7 @@ pub(super) fn resolve_hvac(
             fraction_system_id,
             system.fraction_cool_load_served.unwrap_or(1.0),
         ));
+        let mut hp_crankcase_w: Option<f64> = None;
         if let Some(ext) = heat_pump.child(&EXTENSION) {
             let hp_id = element_id(heat_pump);
             if let Some(w_per_cfm) =
@@ -4451,8 +4499,25 @@ pub(super) fn resolve_hvac(
             if let Some(v) =
                 child_f64_in_system(ext, &CRANKCASE_HEATER_POWER_WATTS, hp_id.as_deref())?
             {
-                params.insert("crankcase_heater_w".to_string(), json!(v));
+                validate_non_negative_hpxml_power(
+                    v,
+                    "HeatPump/extension/CrankcaseHeaterPowerWatts",
+                    "HeatPump",
+                    hp_id.as_deref().unwrap_or(cooler_name),
+                )?;
+                hp_crankcase_w = Some(v);
             }
+        }
+        // Non-standard direct CrankcaseHeaterWatts child, matching the
+        // CoolingSystem reader; a present direct value wins.
+        if let Some(v) = child_f64(heat_pump, &CRANKCASE_HEATER_WATTS)? {
+            validate_non_negative_hpxml_power(
+                v,
+                "HeatPump/CrankcaseHeaterWatts",
+                "HeatPump",
+                hp_sys_id.as_deref().unwrap_or(cooler_name),
+            )?;
+            hp_crankcase_w = Some(v);
         }
         insert_autosizing_params(&mut params, heat_pump, true, true, true)?;
         for (k, v) in &setpoint_params {
@@ -4468,8 +4533,68 @@ pub(super) fn resolve_hvac(
         );
 
         let is_mini_split = heat_pump_type == "mini-split";
+        let is_air_source = matches!(heat_pump_type.as_str(), "air-to-air" | "mini-split");
+        let (
+            heater_crankcase_w,
+            heater_crankcase_threshold_c,
+            cooler_crankcase_w,
+            cooler_crankcase_threshold_c,
+        ) = if is_air_source {
+            let default_w = if is_mini_split {
+                DEFAULT_MSHP_CRANKCASE_HEATER_W
+            } else {
+                DEFAULT_CRANKCASE_HEATER_W
+            };
+            let default_threshold_c = if is_mini_split {
+                MSHP_CRANKCASE_HEATER_THRESHOLD_C
+            } else {
+                ASHP_CRANKCASE_HEATER_THRESHOLD_C
+            };
+            let owner_w = hp_crankcase_w.unwrap_or(default_w);
+            if heating_active {
+                (Some(owner_w), Some(default_threshold_c), Some(0.0), None)
+            } else if cooling_active {
+                (Some(0.0), None, Some(owner_w), Some(default_threshold_c))
+            } else {
+                (Some(0.0), None, Some(0.0), None)
+            }
+        } else {
+            if let Some(w) = hp_crankcase_w
+                && w > 0.0
+            {
+                return Err(HpxmlError::InvalidField {
+                    path: "HeatPump/CrankcaseHeaterWatts",
+                    system_kind: "HeatPump",
+                    system_id: hp_sys_id.as_deref().unwrap_or(cooler_name).to_string(),
+                    value_received: format!("{w} W"),
+                    reason: "a ground- or water-source heat pump has no crankcase heater; \
+                             a positive CrankcaseHeaterWatts value is rejected"
+                        .into(),
+                });
+            }
+            (Some(0.0), None, Some(0.0), None)
+        };
         let mut heater_params = params.clone();
         let mut cooler_params = params;
+        let insert_crankcase =
+            |params: &mut Map<String, Value>, watts: Option<f64>, threshold_c: Option<f64>| {
+                if let Some(w) = watts {
+                    params.insert("crankcase_heater_w".to_string(), json!(w));
+                }
+                if let Some(t) = threshold_c {
+                    params.insert("crankcase_heater_threshold_c".to_string(), json!(t));
+                }
+            };
+        insert_crankcase(
+            &mut heater_params,
+            heater_crankcase_w,
+            heater_crankcase_threshold_c,
+        );
+        insert_crankcase(
+            &mut cooler_params,
+            cooler_crankcase_w,
+            cooler_crankcase_threshold_c,
+        );
         apply_multispeed_heating_parameters(
             &mut heater_params,
             defaults,
@@ -4508,7 +4633,6 @@ pub(super) fn resolve_hvac(
             defaults,
         );
         heater_spec.typed_config = heater_typed;
-        let hp_sys_id = element_id(heat_pump);
         heater_spec.system_id = hp_sys_id.clone();
         heater_spec.hvac_sequence_rank = Some(sequence_ranks.heat_pump_heating[heat_pump_idx]);
         if let Some(ref id) = hp_sys_id {
@@ -16446,4 +16570,5 @@ mod tests {
             "the fixture's cooling aggregate must stay 0.9999, got {cooling_sum}"
         );
     }
+    mod crankcase_tests;
 }

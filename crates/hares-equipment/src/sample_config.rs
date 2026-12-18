@@ -259,6 +259,9 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                     capacity_ratio_at_17f: None,
                     heating_capacity_retention_fraction: None,
                     heating_capacity_retention_temp_c: None,
+                    crankcase_heater_w: None,
+                    crankcase_heater_threshold_c: None,
+                    crankcase_capacity_curve_coeffs: None,
                     defrost: DefrostConfig::default(),
                 },
             )
@@ -284,6 +287,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 stage_shrs: None,
                 crankcase_heater_w: None,
                 crankcase_heater_threshold_c: None,
+                crankcase_capacity_curve_coeffs: None,
                 min_oat_cooling_c: 10.0,
             },
         ),

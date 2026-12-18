@@ -113,6 +113,9 @@ fn ashp_heater_config() -> EquipmentConfig {
         heating_capacity_retention_fraction: None,
         heating_capacity_retention_temp_c: None,
         defrost: DefrostConfig::default(),
+        crankcase_capacity_curve_coeffs: None,
+        crankcase_heater_threshold_c: None,
+        crankcase_heater_w: None,
     };
     EquipmentConfig::from_typed(
         "ashp_trace_gate_pin".to_string(),
