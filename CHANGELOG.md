@@ -13,6 +13,25 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: multi-stage DX ideal-mode staging and full-load top-stage rated
+  reporting. Discrete multi-stage cooling and heating modes now bracket
+  the ideal request across the curve-corrected capacity ladder instead of
+  locking at Stage 0, blending adjacent stage capacity, compressor power,
+  SHR, and fan power extensively with unity PLR, PLF, and RTF; heating
+  brackets against the post-defrost ladder, nets a continuous resistive
+  defrost element before sizing the coil, and, when the compressor is
+  available, engages electric-resistance backup only above top-stage
+  available heat; compressor unavailability or curtailment can still
+  require backup below that ceiling. Non-mini-split heat-pump
+  heaters now honor an explicit `speed_control_mode`, and
+  `resolved_model()["equipment"]` reports the full-load top stage for
+  `rated_capacity_w` and `rated_eir`. No checkpoint version changes and no
+  golden manifests re-capture (`CHECKPOINT_VERSION` stays `34`); the
+  ideal-mode discrete divergence from OCHRE is documented as D-054 in
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md), and the
+  physics rationale in
+  [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
+
 - Added: electrical service panel ampacity, instantaneous panel headroom
   channels, and live mid-run panel upgrades. HPXML
   `<ElectricPanels><ElectricPanel>` `<MaxCurrentRating>` (decimal strings

@@ -9,13 +9,14 @@
 //! and the omitted-`<CompressorType>` default reaches the four-stage
 //! ladder's top.
 
-use hares_types::telemetry_keys as tk;
+use hares_types::{EndUse, telemetry_keys as tk};
 
 #[path = "../../../tests/support/hvac_assembled.rs"]
 mod hvac_assembled;
 
 use hvac_assembled::{
-    build, cooling_telemetry, hpxml_warnings, hpxml_with_hvac, hvac, hvac_telemetry, parameter,
+    build, build_at, build_with_overrides_at, cooling_telemetry, hpxml_warnings, hpxml_with_hvac,
+    hvac, hvac_telemetry, parameter, two_stage_air_source_heat_pump,
 };
 
 /// A 12,000 Btu/h cooling-only mini-split with an optional declared
@@ -221,9 +222,10 @@ fn two_stage_mini_split_downsamples_and_never_reaches_the_four_stage_ladder() {
         3.0,
         "the four-stage default must reach its top stage under these conditions"
     );
-    assert!(
-        peak_cooling_speed(&mut dwelling) <= 1.0,
-        "a two-stage cooler must never reach a third stage"
+    assert_eq!(
+        peak_cooling_speed(&mut dwelling),
+        1.0,
+        "a two-stage cooler must use its top stage and never reach a third stage"
     );
 }
 
@@ -395,4 +397,160 @@ fn kind_missed_variable_speed_mini_split_keeps_four_stage_cooling_and_heating_la
         "the four-stage top overdrive stage (1.2 * rated) must deliver above rated capacity \
          ({rated_w} W) at 35 C outdoor, got {peak_coil_w} W"
     );
+}
+
+/// A two-stage HPXML heat pump across 60 s, 900 s and 3600 s steps: the ideal
+/// path (900 s and 3600 s) brackets the heating load between Stage 0 and the
+/// top stage with unity PLR, PLF and RTF and no emergency-resistance backup,
+/// while the 60 s fine-cycling path keeps its thermostat staging and reaches
+/// the high stage.
+#[test]
+fn two_stage_heat_pump_heating_stages_without_premature_backup_across_resolutions() {
+    for time_res in [60_i64, 900, 3600] {
+        let (_dir, mut dwelling) = build_with_overrides_at(
+            &two_stage_air_source_heat_pump(4000.0),
+            5.0,
+            serde_json::json!({"ASHP Heater": {"er_lockout_temp_c": 100.0}}),
+            chrono::Duration::seconds(time_res),
+        );
+        let mut high_stage_steps = 0;
+        let mut mid_bracket_steps = 0;
+        let mut low_stage_cycling_steps = 0;
+        let mut backup_steps = 0;
+        for _ in 0..dwelling.clock.total_steps() {
+            let result = dwelling.step().expect("the two-stage heat pump steps");
+            if result.hvac_heating_w <= 1e-6 {
+                continue;
+            }
+            let speed =
+                hvac_telemetry(&dwelling, &EndUse::HVAC_HEATING, tk::SPEED_INDEX).unwrap_or(-1.0);
+            let speed_frac =
+                hvac_telemetry(&dwelling, &EndUse::HVAC_HEATING, tk::SPEED_FRAC).unwrap_or(-1.0);
+            let er_w = hvac_telemetry(&dwelling, &EndUse::HVAC_HEATING, tk::ER_CAPACITY_W)
+                .expect("the heating equipment must publish its resistance capacity");
+            if speed == 1.0 {
+                high_stage_steps += 1;
+            }
+            if er_w > 0.0 {
+                backup_steps += 1;
+            }
+            if speed == 0.0 && speed_frac > 0.0 && speed_frac < 1.0 {
+                if time_res < 300 {
+                    low_stage_cycling_steps += 1;
+                } else {
+                    mid_bracket_steps += 1;
+                    assert_eq!(
+                        er_w, 0.0,
+                        "time_res={time_res}: a mid-bracket heating step below top-stage capacity \
+                         must not fire emergency resistance"
+                    );
+                    assert_eq!(
+                        hvac_telemetry(&dwelling, &EndUse::HVAC_HEATING, tk::PART_LOAD_RATIO),
+                        Some(1.0),
+                        "time_res={time_res}: a mid-bracket heating bracket runs full-on"
+                    );
+                    assert_eq!(
+                        hvac_telemetry(&dwelling, &EndUse::HVAC_HEATING, tk::PART_LOAD_FACTOR),
+                        Some(1.0),
+                        "time_res={time_res}: a mid-bracket heating bracket has no cycling penalty"
+                    );
+                    assert_eq!(
+                        hvac_telemetry(&dwelling, &EndUse::HVAC_HEATING, tk::RUNTIME_FRACTION),
+                        Some(1.0),
+                        "time_res={time_res}: a mid-bracket heating bracket runs continuously"
+                    );
+                }
+            }
+        }
+        assert!(
+            high_stage_steps > 0,
+            "time_res={time_res}: the heating run must reach the top stage"
+        );
+        if time_res >= 300 {
+            assert!(
+                backup_steps > 0,
+                "time_res={time_res}: the above-top load must prove backup is eligible"
+            );
+        }
+        if time_res < 300 {
+            assert!(
+                low_stage_cycling_steps > 0,
+                "time_res={time_res}: the 60 s fine-cycling path must keep its low-stage cycles"
+            );
+        } else {
+            assert!(
+                mid_bracket_steps > 0,
+                "time_res={time_res}: the ideal heating run must land mid-bracket"
+            );
+        }
+    }
+}
+
+/// A two-stage HPXML heat pump across 60 s, 900 s and 3600 s cooling steps:
+/// the ideal path brackets the load extensively between Stage 0 and the top
+/// stage (speed_frac blends the top stage, with unity PLR, PLF and RTF),
+/// while the 60 s fine-cycling path keeps its thermostat staging and reaches
+/// the high stage.
+#[test]
+fn two_stage_heat_pump_cooling_blends_the_top_stage_across_resolutions() {
+    for time_res in [60_i64, 900, 3600] {
+        let (_dir, mut dwelling) = build_at(
+            &two_stage_air_source_heat_pump(6000.0),
+            40.0,
+            chrono::Duration::seconds(time_res),
+        );
+        let mut high_stage_steps = 0;
+        let mut mid_bracket_steps = 0;
+        let mut low_stage_steps = 0;
+        for _ in 0..dwelling.clock.total_steps() {
+            let result = dwelling.step().expect("the two-stage heat pump steps");
+            if result.hvac_cooling_w <= 1e-6 {
+                continue;
+            }
+            let speed =
+                hvac_telemetry(&dwelling, &EndUse::HVAC_COOLING, tk::SPEED_INDEX).unwrap_or(-1.0);
+            let speed_frac =
+                hvac_telemetry(&dwelling, &EndUse::HVAC_COOLING, tk::SPEED_FRAC).unwrap_or(-1.0);
+            if speed == 1.0 {
+                high_stage_steps += 1;
+            }
+            if speed == 0.0 && speed_frac > 0.0 && speed_frac < 1.0 {
+                if time_res < 300 {
+                    low_stage_steps += 1;
+                } else {
+                    mid_bracket_steps += 1;
+                    assert_eq!(
+                        hvac_telemetry(&dwelling, &EndUse::HVAC_COOLING, tk::PART_LOAD_RATIO),
+                        Some(1.0),
+                        "time_res={time_res}: a mid-bracket cooling bracket runs full-on"
+                    );
+                    assert_eq!(
+                        hvac_telemetry(&dwelling, &EndUse::HVAC_COOLING, tk::PART_LOAD_FACTOR),
+                        Some(1.0),
+                        "time_res={time_res}: a mid-bracket cooling bracket has no cycling penalty"
+                    );
+                    assert_eq!(
+                        hvac_telemetry(&dwelling, &EndUse::HVAC_COOLING, tk::RUNTIME_FRACTION),
+                        Some(1.0),
+                        "time_res={time_res}: a mid-bracket cooling bracket runs continuously"
+                    );
+                }
+            }
+        }
+        assert!(
+            high_stage_steps > 0,
+            "time_res={time_res}: the cooling run must use the top stage"
+        );
+        if time_res < 300 {
+            assert!(
+                low_stage_steps > 0,
+                "time_res={time_res}: the 60 s fine-cycling path must keep its low-stage cycles"
+            );
+        } else {
+            assert!(
+                mid_bracket_steps > 0,
+                "time_res={time_res}: the ideal cooling run must land mid-bracket"
+            );
+        }
+    }
 }

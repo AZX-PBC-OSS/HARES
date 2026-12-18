@@ -351,6 +351,37 @@ impl HvacEquipment {
         (selection, max_capacity_w)
     }
 
+    /// Bracket a request against an already curve-corrected capacity ladder.
+    /// The external capacity limit clips the request before interpolation,
+    /// matching the ideal-capacity selection contract. Pure and stack-only.
+    pub(crate) fn bracket_against_capacity_ladder(
+        &self,
+        ladder: &[f64; super::hvac_core::MAX_SPEEDS],
+        num_speeds: usize,
+        request_w: f64,
+    ) -> SpeedSelection {
+        let max_capacity_w = num_speeds
+            .checked_sub(1)
+            .map(|top| ladder[top])
+            .unwrap_or(0.0);
+        if num_speeds == 0 || max_capacity_w <= 0.0 {
+            return SpeedSelection {
+                speed_index: 0,
+                speed_frac: 0.0,
+                part_load_ratio: 0.0,
+            };
+        }
+        let mut fractions = [0.0_f64; super::hvac_core::MAX_SPEEDS];
+        for stage in 0..num_speeds {
+            fractions[stage] = ladder[stage] / max_capacity_w;
+        }
+        let requested_capacity_w = request_w
+            .abs()
+            .min(max_capacity_w * self.control.max_capacity_fraction);
+        let requested_fraction = (requested_capacity_w / max_capacity_w).clamp(0.0, 1.0);
+        interpolate_speed_stages(requested_fraction, &fractions[..num_speeds], true)
+    }
+
     /// [`Self::select_curve_corrected_bracket`] without the runtime write: the
     /// bracket selection is a pure function of the ladder and the request, so
     /// a `&self` caller (the ideal delivery predicate) can resolve the same
@@ -363,8 +394,6 @@ impl HvacEquipment {
         source_temp_c: f64,
         flow_fraction_correction: f64,
     ) -> (SpeedSelection, f64) {
-        use super::hvac_core::MAX_SPEEDS;
-
         let (corrected, num_speeds) = self.curve_corrected_ladder(
             heating,
             entering_temp_c,
@@ -377,26 +406,8 @@ impl HvacEquipment {
             .checked_sub(1)
             .map(|top| corrected[top])
             .unwrap_or(0.0);
-        let selection = if num_speeds == 0 || max_capacity_w <= 0.0 {
-            SpeedSelection {
-                speed_index: 0,
-                speed_frac: 0.0,
-                part_load_ratio: 0.0,
-            }
-        } else {
-            let mut fractions = [0.0_f64; MAX_SPEEDS];
-            for stage in 0..num_speeds {
-                fractions[stage] = corrected[stage] / max_capacity_w;
-            }
-            // Match the base ideal-capacity clamp ordering: the external
-            // capacity limit clips the request before the dynamic unit chooses
-            // its speed.
-            let requested_capacity_w = requested_capacity_w
-                .abs()
-                .min(max_capacity_w * self.control.max_capacity_fraction);
-            let requested_fraction = (requested_capacity_w / max_capacity_w).clamp(0.0, 1.0);
-            interpolate_speed_stages(requested_fraction, &fractions[..num_speeds], true)
-        };
+        let selection =
+            self.bracket_against_capacity_ladder(&corrected, num_speeds, requested_capacity_w);
         (selection, max_capacity_w)
     }
 

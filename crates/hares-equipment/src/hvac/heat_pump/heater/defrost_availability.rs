@@ -18,7 +18,7 @@ use super::super::defrost::{
 use super::HeatPumpHeaterCore;
 use crate::hvac::helpers::lookup_zone;
 use crate::hvac::hvac_core::MAX_SPEEDS;
-use crate::hvac::speed_control::{SpeedControlMode, SpeedSelection, interpolate_speed_stages};
+use crate::hvac::speed_control::SpeedControlMode;
 use crate::hvac::staging::{blend_discrete_stage_capacity_weighted, blend_discrete_stage_rate};
 
 /// The defrost state a step's compressor output faces: the weather- and
@@ -344,36 +344,6 @@ impl HeatPumpHeaterCore {
         high
     }
 
-    /// Bracket one request against a capacity ladder with the same clamp and
-    /// interpolation ordering as `curve_corrected_selection`. Stack-only.
-    fn bracket_against_capacity_ladder(
-        &self,
-        ladder: &[f64; MAX_SPEEDS],
-        num_speeds: usize,
-        request_w: f64,
-    ) -> SpeedSelection {
-        let max_capacity_w = num_speeds
-            .checked_sub(1)
-            .map(|top| ladder[top])
-            .unwrap_or(0.0);
-        if num_speeds == 0 || max_capacity_w <= 0.0 {
-            return SpeedSelection {
-                speed_index: 0,
-                speed_frac: 0.0,
-                part_load_ratio: 0.0,
-            };
-        }
-        let mut fractions = [0.0_f64; MAX_SPEEDS];
-        for stage in 0..num_speeds {
-            fractions[stage] = ladder[stage] / max_capacity_w;
-        }
-        let requested_capacity_w = request_w
-            .abs()
-            .min(max_capacity_w * self.hvac.control.max_capacity_fraction);
-        let requested_fraction = (requested_capacity_w / max_capacity_w).clamp(0.0, 1.0);
-        interpolate_speed_stages(requested_fraction, &fractions[..num_speeds], true)
-    }
-
     /// Resolve the discrete multi-stage ideal heating bracket and operating
     /// point against the post-defrost capacity ladder. Pure and stack-only:
     /// the pre- and post-defrost ladders live in fixed arrays and every
@@ -415,7 +385,12 @@ impl HeatPumpHeaterCore {
         let mut speed_frac = 0.0_f64;
         let mut part_load_ratio = 0.0_f64;
         let mut full_on = false;
-        if populated > 0 && max_pre_capacity_w > 0.0 {
+        // A zero external ceiling must release the compressor before the
+        // continuous element can solve a positive duty with no power basis.
+        if populated > 0
+            && max_pre_capacity_w > 0.0
+            && self.hvac.control.max_capacity_fraction > 0.0
+        {
             if element_capacity_w > 0.0 && request_w <= post_ladder[0] + element_capacity_w {
                 let stage0_capacity_w = capacities.first().copied().unwrap_or(0.0);
                 part_load_ratio = self.ideal_part_load_ratio(
@@ -428,9 +403,14 @@ impl HeatPumpHeaterCore {
             } else if element_capacity_w > 0.0 {
                 let coil_target_w = (request_w - element_capacity_w).max(0.0);
                 let selection = if max_post_capacity_w <= 0.0 {
-                    self.bracket_against_capacity_ladder(&pre_ladder, populated, coil_target_w)
+                    self.hvac
+                        .bracket_against_capacity_ladder(&pre_ladder, populated, coil_target_w)
                 } else {
-                    self.bracket_against_capacity_ladder(&post_ladder, populated, coil_target_w)
+                    self.hvac.bracket_against_capacity_ladder(
+                        &post_ladder,
+                        populated,
+                        coil_target_w,
+                    )
                 };
                 speed_index = selection.speed_index;
                 speed_frac = selection.speed_frac;
@@ -439,9 +419,11 @@ impl HeatPumpHeaterCore {
             } else {
                 let use_post_ladder = max_post_capacity_w > 0.0;
                 let selection = if use_post_ladder {
-                    self.bracket_against_capacity_ladder(&post_ladder, populated, request_w)
+                    self.hvac
+                        .bracket_against_capacity_ladder(&post_ladder, populated, request_w)
                 } else {
-                    self.bracket_against_capacity_ladder(&pre_ladder, populated, request_w)
+                    self.hvac
+                        .bracket_against_capacity_ladder(&pre_ladder, populated, request_w)
                 };
                 speed_index = selection.speed_index;
                 speed_frac = selection.speed_frac;

@@ -352,6 +352,75 @@ class TestSubBusImmediateSwitchoverCheckpointResume:
             assert a[column].to_list() == b[column].to_list(), column
 
 
+TWO_STAGE_HPXML = FIXTURES / "hpxml" / "ochre_samples" / "base.xml"
+
+
+def _build_two_stage_dwelling():
+    """A two-stage HPXML heat pump dwelling whose January heating load lands
+    mid-bracket on the ideal 900 s path."""
+    from hares import ASHPHeater, DwellingBlueprint, EndUse, SimulationConfig
+
+    bp = DwellingBlueprint.from_hpxml(
+        str(TWO_STAGE_HPXML),
+        str(SCHEDULE),
+        str(WEATHER),
+        defaults=str(DEFAULTS),
+        bldg_id=42,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=12 * 3600,
+            time_res=TIME_RES_S,
+            master_seed=0,
+        ),
+        overrides={"ASHP Heater": {"er_lockout_temp_c": 100.0}},
+    )
+    bp.remove_equipment_by_end_use([EndUse.HVAC_HEATING, EndUse.HVAC_COOLING])
+    bp.add_equipment(
+        ASHPHeater(
+            "Two Stage Heater",
+            autosize=False,
+            stage_capacities_w=[6_000.0, 10_000.0],
+            stage_eirs=[0.40, 0.35],
+            backup_capacity_w=10_000.0,
+            speed_control_mode="two_speed_setpoint",
+        )
+    )
+    dw = bp.build()
+    dw.initialize()
+    return dw
+
+
+def _heater_telemetry(dwelling):
+    return next(eq for eq in dwelling.equipment() if eq.name == "Two Stage Heater").telemetry()
+
+
+class TestTwoStageMidBracketCheckpointResume:
+    """A two-stage ideal heating bracket checkpointed at a fractional
+    ``speed_frac`` resumes bit for bit, including the staged telemetry."""
+
+    def test_mid_bracket_speed_fraction_resumes_bit_for_bit(self):
+        continuous = _build_two_stage_dwelling()
+        checkpointed = False
+        for _ in range(48):
+            continuous.step()
+            telemetry = _heater_telemetry(continuous)
+            if telemetry["speed_index"] == 0.0 and 0.4 <= telemetry["speed_frac"] <= 0.6:
+                checkpointed = True
+                break
+        assert checkpointed, "the run must reach a mid-bracket heating step near speed_frac 0.5"
+        assert _heater_telemetry(continuous)["speed_index"] == 0.0
+
+        state = bytes(continuous.save_state())
+        resumed = _build_two_stage_dwelling()
+        resumed.load_state(state)
+
+        for _ in range(3):
+            continuous_step = continuous.step()
+            resumed_step = resumed.step()
+            assert resumed_step == continuous_step
+            assert _heater_telemetry(resumed) == _heater_telemetry(continuous)
+
+
 class TestNaturalVentilationCheckpointResume:
     """A natural-ventilation policy with the default HVAC interlock survives
     a mid-run checkpoint.

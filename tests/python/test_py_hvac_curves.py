@@ -77,6 +77,7 @@ def _blueprint(
     duration_s: int = 3600,
     time_res_s: int = 60,
     start_time: str = "2019-01-01T00:00:00",
+    overrides: dict[str, Any] | None = None,
 ) -> DwellingBlueprint:
     return DwellingBlueprint.from_hpxml(
         HPXML,
@@ -89,6 +90,7 @@ def _blueprint(
             time_res=time_res_s,
             start_time=start_time,
         ),
+        overrides=overrides,
     )
 
 
@@ -808,6 +810,153 @@ def _resolved_parameters(dwelling, name: str) -> dict[str, object]:
                 for parameter in entry["parameters"]
             }
     raise AssertionError(f"equipment {name!r} is absent from the resolved model")
+
+
+class TestTwoStageMultiResolution:
+    DURATION_S = 6 * 3600
+    HEATING_START = "2019-01-01T00:00:00"
+    COOLING_START = "2019-07-15T12:00:00"
+
+    @pytest.mark.parametrize(
+        "time_res_s", [60, 900, 3600], ids=["60s", "900s", "3600s"]
+    )
+    def test_two_stage_heating_uses_the_high_stage_without_premature_er(
+        self, time_res_s: int
+    ) -> None:
+        heater = ASHPHeater(
+            "Two Stage Heater",
+            autosize=False,
+            stage_capacities_w=[6_000.0, 10_000.0],
+            stage_eirs=[0.40, 0.35],
+            backup_capacity_w=10_000.0,
+            speed_control_mode="two_speed_setpoint",
+        )
+        bp = _replace_hvac(
+            _blueprint(
+                duration_s=self.DURATION_S,
+                time_res_s=time_res_s,
+                start_time=self.HEATING_START,
+                overrides={"ASHP Heater": {"er_lockout_temp_c": 100.0}},
+            ),
+            heating=heater,
+        )
+        dw = bp.build()
+        dw.initialize()
+
+        params = _resolved_parameters(dw, "Two Stage Heater")
+        assert params["rated_capacity_w"] == pytest.approx(10_000.0)
+        assert params["rated_eir"] == pytest.approx(0.35)
+
+        observations: list[tuple[float, float, float, float, float, float, float]] = []
+        for _ in range(self.DURATION_S // time_res_s):
+            result = dw.step()
+            telemetry = next(
+                eq for eq in dw.equipment() if eq.name == "Two Stage Heater"
+            ).telemetry()
+            observations.append(
+                (
+                    result["hvac_heating_w"],
+                    telemetry["speed_index"],
+                    telemetry["speed_frac"],
+                    telemetry["part_load_ratio"],
+                    telemetry["part_load_factor"],
+                    telemetry["runtime_fraction"],
+                    telemetry["er_capacity_w"],
+                )
+            )
+        active = [row for row in observations if row[0] > 0.0]
+        assert active, f"the {time_res_s} s heating run must deliver heat"
+        assert any(row[1] == 1.0 for row in active), (
+            f"the {time_res_s} s heating run must use the high stage"
+        )
+        if time_res_s >= 300:
+            mid_bracket = [
+                row for row in active if row[1] == 0.0 and 0.0 < row[2] < 1.0
+            ]
+            assert mid_bracket, (
+                f"the {time_res_s} s ideal heating run must land mid-bracket"
+            )
+            assert all(row[6] == 0.0 for row in mid_bracket), (
+                f"the {time_res_s} s ideal heating run must not fire emergency resistance "
+                "on mid-bracket steps below top-stage capacity"
+            )
+            assert all(
+                row[3] == 1.0 and row[4] == 1.0 and row[5] == 1.0
+                for row in mid_bracket
+            ), f"the {time_res_s} s ideal mid-bracket steps must run full-on"
+        else:
+            low_stage = [
+                row for row in active if row[1] == 0.0 and 0.0 < row[2] < 1.0
+            ]
+            assert low_stage, (
+                "the 60 s fine-cycling heating run must keep its low-stage cycles"
+            )
+
+    @pytest.mark.parametrize(
+        "time_res_s", [60, 900, 3600], ids=["60s", "900s", "3600s"]
+    )
+    def test_two_stage_cooling_blends_the_high_stage(self, time_res_s: int) -> None:
+        cooler = ASHPCooler(
+            "Two Stage Cooler",
+            autosize=False,
+            stage_capacities_w=[1_300.0, 2_100.0],
+            stage_eirs=[0.40, 0.35],
+            speed_control_mode="two_speed_setpoint",
+        )
+        bp = _replace_hvac(
+            _blueprint(
+                duration_s=self.DURATION_S,
+                time_res_s=time_res_s,
+                start_time=self.COOLING_START,
+            ),
+            cooling=cooler,
+        )
+        dw = bp.build()
+        dw.initialize()
+
+        params = _resolved_parameters(dw, "Two Stage Cooler")
+        assert params["rated_capacity_w"] == pytest.approx(2_100.0)
+        assert params["rated_eir"] == pytest.approx(0.35)
+
+        observations: list[tuple[float, float, float, float, float, float]] = []
+        for _ in range(self.DURATION_S // time_res_s):
+            result = dw.step()
+            telemetry = next(
+                eq for eq in dw.equipment() if eq.name == "Two Stage Cooler"
+            ).telemetry()
+            observations.append(
+                (
+                    result["hvac_cooling_w"],
+                    telemetry["speed_index"],
+                    telemetry["speed_frac"],
+                    telemetry["part_load_ratio"],
+                    telemetry["part_load_factor"],
+                    telemetry["runtime_fraction"],
+                )
+            )
+        active = [row for row in observations if row[0] > 0.0]
+        assert active, f"the {time_res_s} s cooling run must deliver cooling"
+        assert any(row[1] == 1.0 for row in active), (
+            f"the {time_res_s} s cooling run must use the high stage"
+        )
+        if time_res_s >= 300:
+            mid_bracket = [
+                row for row in active if row[1] == 0.0 and 0.0 < row[2] < 1.0
+            ]
+            assert mid_bracket, (
+                f"the {time_res_s} s ideal cooling run must land mid-bracket"
+            )
+            assert all(
+                row[3] == 1.0 and row[4] == 1.0 and row[5] == 1.0
+                for row in mid_bracket
+            ), f"the {time_res_s} s ideal mid-bracket cooling steps must run full-on"
+        else:
+            low_stage = [
+                row for row in active if row[1] == 0.0 and 0.0 < row[2] < 1.0
+            ]
+            assert low_stage, (
+                "the 60 s fine-cycling cooling run must keep its low-stage cycles"
+            )
 
 
 class TestElectricResistanceEir:

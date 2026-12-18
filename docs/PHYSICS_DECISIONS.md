@@ -983,6 +983,99 @@ not move: the trace runs 60 s steps, inside the discrete regime the
 guard does not touch, and its defrost-window pins stand re-verified with
 this cause.
 
+## Discrete multi-stage DX staging in ideal mode and full-load top-stage reporting
+
+Before this change the ideal-capacity path short-circuited discrete
+multi-stage speed selection to Stage 0 on both axes. Cooling's
+`update_control` returned the Stage 0 selection and reserved
+curve-corrected bracket reselection for `VariableSpeedIdeal`, while
+heating fell through to `select_speed_with_zone_temp`, whose
+`TwoSpeedTime` branch only upshifted on a declining zone temperature.
+Because the emergency-resistance demand compared the request against
+Stage 0 capacity, a load above Stage 0 both fired COP 1.0 backup and
+held the zone at setpoint so the high stage stayed unreachable.
+Separately, `HeatPumpHeaterCore::init_from_typed` overwrote an explicit
+`speed_control_mode` with its count-derived default, and the resolved
+rated parameters reported the stage table's first entry instead of the
+full-load top stage.
+
+The ideal path now routes every discrete multi-stage mode
+(`TwoSpeedSetpoint`, `TwoSpeedTime`, `TwoSpeedAlternating`,
+`MultiSpeedInterpolated`) through the existing stack-only
+`curve_corrected_selection` / `select_curve_corrected_bracket` against
+the current-condition curve-corrected capacity ladder
+`C_0 <= ... <= C_top`. For a gross pre-DSE request `Q`:
+
+- `0 < Q <= C_0`: Stage 0 cycles with `PLR = Q / C_0`, its PLF curve,
+  and `F_0 * PLR` fan power.
+- `C_k < Q < C_{k+1}`: the bracket weight is
+  `f = (Q - C_k) / (C_{k+1} - C_k)` and `PLR = PLF = RTF = 1.0`.
+  Capacity, sensible ratio (cooling), and compressor power blend
+  extensively as `(1 - f) X_k + f X_{k+1}`; the effective EIR is the
+  capacity-weighted ratio `P_compressor / Q`; fan power blends each
+  stage's full-on draw.
+- `Q >= C_top`: the top stage runs full-on with the same unity factors.
+
+The shared helpers `blend_discrete_stage_rate`,
+`blend_discrete_stage_capacity_weighted`, and
+`blend_discrete_stage_fan_power_w` are pure stack arithmetic (no
+allocation, no transcendentals) so the step stays allocation-free.
+Ideal discrete callers pass the bracket's `speed_frac` directly to
+`interpolated_biquadratic` so the high-stage curve is evaluated,
+leaving `HvacEquipment::curve_interpolation_frac` and every non-ideal
+`TwoSpeed*` and fine-cycling path unchanged.
+
+Heating brackets against the post-defrost ladder
+`C_k_post = post_defrost_capacity_w(step, C_k_pre)`, falling back to the
+pre-defrost ladder whenever the post-defrost ceiling is zero while the
+pre-defrost ceiling is positive (a discrete defrost event or melt term),
+so the compressor remains on with metered defrost draw and heat while
+emergency resistance covers the load. A continuous resistive defrost
+element `E_elem` is netted before sizing the coil: at or below
+`C_0_post + E_elem` Stage 0 solves its part-load ratio with the element
+included and writes the duty cycle back; above it the element runs full
+and the coil targets `Q_gross - E_elem`, preserving continuity at the
+boundary. The compressor power basis for a mid-bracket heating step is
+the pre-defrost extensive capacity blend scaled by the startup
+multiplier and the capacity-weighted corrected EIR so downstream defrost
+power multipliers and extra power compose exactly. Preview, staging,
+emergency-resistance demand, and commit all read one shared
+`hp_available_operating_point`. In ideal mode the emergency-resistance
+demand compares the gross pre-duct-loss request with the top stage's
+available heat (post-defrost capacity, delivering fan heat, and defrost
+zone heat) using strict `>`. When the compressor is unavailable, any
+positive gross request is eligible for backup subject to the existing
+temperature, cycle, and lockout gates. The residual formula remains
+`clamp(gross - hp_capacity - fan_power - defrost_zone_heat_w, 0, backup_capacity)`.
+
+Non-mini-split heater initialization now honors an explicit
+`cfg.common.speed_control_mode`, preserving the count-derived default
+mapping when it is absent. `resolved_cooling_parameters` and
+`resolved_parameters` read the stage ladder's last capacity and EIR
+(and the four omitted-scalar EIR fallbacks do the same), so multi-stage
+units publish their full-load top stage as `rated_capacity_w` and
+`rated_eir`; single-speed units are unchanged.
+
+Reference: EnergyPlus `DXCoils.cc`
+(`CalcMultiSpeedDXCoilCooling:13300-13364`,
+`CalcMultiSpeedDXCoilHeating:14153-14175`) blends discrete multi-stage
+total, sensible, and latent rates and full-on compressor powers
+extensively by `SpeedRatio` with `PLF = 1.0` at the default
+`PLRImpact = false` (`Energy+.idd.in:54700-54709, 57646-57650`). OCHRE
+(`HVAC.py:859-928, 990-1054`) forbids discrete thermostat selectors in
+ideal mode; the divergence is recorded as D-054 in
+`docs/alignment/DIVERGENCES.md`.
+
+Direction of the delta: no committed golden or OCHRE parity fixture
+carries multi-stage DX, so all 12 golden manifests and 13 OCHRE parity
+fixtures remain bitwise identical with zero recaptures, and
+`CHECKPOINT_VERSION` (`34`) plus the air-conditioner and heater
+checkpoint versions (`7`) are unchanged. `VariableSpeedIdeal`,
+single-speed, and every fine-cycling path remain bitwise unchanged. The
+staging and blending rules are pinned by the staging, cooling, and
+heating unit tests, the assembled staging, checkpoint, and allocation
+integration tests, and the Python HVAC and checkpoint tests.
+
 ## The ideal-mode defrost ceiling and the 47 F capacity-retention pivot
 
 An air-source heat pump's ideal-mode heating runs the solver's capacity

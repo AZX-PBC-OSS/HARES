@@ -96,11 +96,14 @@ use hares_input::{
     DefaultsSource, Destination, Frequency, InputSource, ReportSpec, Selection, SimulationConfig,
     WeatherInput,
 };
-use hares_types::IslandTransfer;
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
+use hares_types::{EndUse, IslandTransfer, telemetry_keys as tk};
 use std::path::PathBuf;
 
 mod common;
+
+#[path = "../../../tests/support/hvac_assembled.rs"]
+mod hvac_assembled;
 
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
@@ -999,6 +1002,95 @@ fn sequential_multi_system_dwelling(steps: usize) -> Dwelling {
         settings: DwellingSettings::new(sim_config, None, 1, None),
     })
     .expect("the multi-system dwelling builds")
+}
+
+/// Steps a two-stage HPXML heat pump at 900 s through a warm-in and an
+/// asserted window, confirming the asserted window actually executes the
+/// discrete ideal bracket with a fractional top-stage weight and allocates
+/// nothing.
+fn assert_discrete_ideal_window_allocates_nothing(
+    label: &str,
+    capacity_btu_h: f64,
+    outdoor_c: f64,
+    overrides: serde_json::Value,
+    end_use: EndUse,
+) {
+    let (_dir, mut dwelling) = hvac_assembled::build_with_overrides_at(
+        &hvac_assembled::two_stage_air_source_heat_pump(capacity_btu_h),
+        outdoor_c,
+        overrides,
+        chrono::Duration::seconds(900),
+    );
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 40, label);
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let mut active_steps = 0usize;
+    let mut mid_bracket_steps = 0usize;
+    for step in 0..32 {
+        dwelling
+            .step_into(&mut step_result)
+            .unwrap_or_else(|err| panic!("{label} asserted step {step} must succeed: {err:?}"));
+        let delivered_w = if end_use == EndUse::HVAC_HEATING {
+            step_result.hvac_heating_w
+        } else {
+            step_result.hvac_cooling_w
+        };
+        if delivered_w <= 1e-6 {
+            continue;
+        }
+        active_steps += 1;
+        let speed =
+            hvac_assembled::hvac_telemetry(&dwelling, &end_use, tk::SPEED_INDEX).unwrap_or(-1.0);
+        let speed_frac =
+            hvac_assembled::hvac_telemetry(&dwelling, &end_use, tk::SPEED_FRAC).unwrap_or(-1.0);
+        if speed == 0.0 && speed_frac > 0.0 && speed_frac < 1.0 {
+            mid_bracket_steps += 1;
+        }
+    }
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    assert!(
+        active_steps > 0,
+        "{label}: the asserted window must run the equipment"
+    );
+    assert!(
+        mid_bracket_steps > 0,
+        "{label}: the asserted window must execute the discrete ideal bracket"
+    );
+    assert_eq!(
+        after - before,
+        0,
+        "{label}: the discrete two-stage ideal step allocated {} times over 32 \
+         steady-state steps; the bracket blend and curve evaluation must stay \
+         allocation-free",
+        after - before,
+    );
+}
+
+/// The discrete two-stage ideal heating witness: after the warm-in, the
+/// mid-bracket heating steps allocate nothing.
+#[test]
+fn the_discrete_two_stage_ideal_heating_step_allocates_nothing_in_steady_state() {
+    assert_discrete_ideal_window_allocates_nothing(
+        "discrete ideal heating",
+        4000.0,
+        5.0,
+        serde_json::json!({"ASHP Heater": {"er_lockout_temp_c": 100.0}}),
+        EndUse::HVAC_HEATING,
+    );
+}
+
+/// The discrete two-stage ideal cooling witness: after the warm-in, the
+/// mid-bracket cooling steps allocate nothing.
+#[test]
+fn the_discrete_two_stage_ideal_cooling_step_allocates_nothing_in_steady_state() {
+    assert_discrete_ideal_window_allocates_nothing(
+        "discrete ideal cooling",
+        6000.0,
+        40.0,
+        serde_json::json!({}),
+        EndUse::HVAC_COOLING,
+    );
 }
 
 /// The sequential-allocation steady state: after a two-day warm-in fills the

@@ -105,6 +105,36 @@ pub fn hvac(plant: &str, heating_setpoint_f: f64, cooling_setpoint_f: f64) -> St
     )
 }
 
+/// A two-stage air-to-air heat pump with electric-resistance backup at the
+/// given rated capacity, usable as either a heating or cooling fixture.
+pub fn two_stage_air_source_heat_pump(capacity_btu_h: f64) -> String {
+    hpxml_with_hvac(&hvac(
+        &format!(
+            r#"<PrimarySystems>
+                 <PrimaryHeatingSystem idref="HeatPump1"/>
+                 <PrimaryCoolingSystem idref="HeatPump1"/>
+               </PrimarySystems>
+               <HeatPump>
+                 <SystemIdentifier id="HeatPump1"/>
+                 <HeatPumpType>air-to-air</HeatPumpType>
+                 <HeatPumpFuel>electricity</HeatPumpFuel>
+                 <HeatingCapacity>{capacity_btu_h}</HeatingCapacity>
+                 <CoolingCapacity>{capacity_btu_h}</CoolingCapacity>
+                 <CompressorType>two stage</CompressorType>
+                 <AnnualHeatingEfficiency><Units>HSPF</Units><Value>9.2</Value></AnnualHeatingEfficiency>
+                 <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>
+                 <SensibleHeatFraction>0.73</SensibleHeatFraction>
+                 <BackupType>integrated</BackupType>
+                 <BackupSystemFuel>electricity</BackupSystemFuel>
+                 <BackupAnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></BackupAnnualHeatingEfficiency>
+                 <BackupHeatingCapacity>12000.0</BackupHeatingCapacity>
+               </HeatPump>"#
+        ),
+        68.0,
+        78.0,
+    ))
+}
+
 /// A one-year synthetic EPW at a constant dry-bulb temperature, at the
 /// fixture offset. A constant temperature keeps each case's load direction
 /// unambiguous.
@@ -189,6 +219,15 @@ pub type DefaultsOverrides = BTreeMap<String, InputSource>;
 /// the written fixtures and must outlive the dwelling.
 pub fn build(hpxml: &str, outdoor_c: f64) -> (tempfile::TempDir, Dwelling) {
     build_with_defaults(hpxml, outdoor_c, DefaultsOverrides::new())
+}
+
+/// [`build`] at an explicit timestep, for a case that spans several
+/// integration resolutions.
+pub fn build_at(hpxml: &str, outdoor_c: f64, time_res: Duration) -> (tempfile::TempDir, Dwelling) {
+    let (dir, config) = dwelling_config(hpxml, outdoor_c, DefaultsOverrides::new(), None, time_res)
+        .expect("the config builds");
+    let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    (dir, dwelling)
 }
 
 /// [`build`] with dwelling-level equipment overrides, for a case that must

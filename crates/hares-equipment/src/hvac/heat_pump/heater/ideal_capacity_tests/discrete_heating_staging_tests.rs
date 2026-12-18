@@ -1207,6 +1207,54 @@ fn zero_capacity_ladder_releases_discrete_resistive_defrost_and_uses_backup() {
 }
 
 #[test]
+fn zero_capacity_limit_releases_continuous_resistive_defrost_and_uses_backup() {
+    let cfg = discrete_heating_config_with(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.33, 0.33],
+        &identity_ratios(2),
+        true,
+        |typed| {
+            typed.common.backup_capacity_w = Some(8_000.0);
+            typed.defrost.control = DefrostControl::Timed;
+            typed.defrost.strategy = DefrostStrategy::Resistive;
+            typed.defrost.defrost_discrete_cycle = false;
+            typed.defrost.defrost_time_fraction = 0.1;
+            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+            typed.defrost.resistive_defrost_zone_fraction = 0.5;
+        },
+    );
+    let env = cold_defrost_env(18.0, 900);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &env).expect("heater init");
+    eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.0 })
+        .expect("capacity limit");
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 500.0,
+        degraded: false,
+    })
+    .expect("ideal capacity signal");
+
+    assert_eq!(
+        eq.update_control(&env),
+        OperatingMode::HeatingER,
+        "a zero external ceiling must release the compressor instead of solving a defrost-duty HP call"
+    );
+    eq.step(&env, Duration::from_secs(900), &mut make_ports())
+        .expect("step");
+    let tel = eq.telemetry();
+    assert_eq!(tel.get(tk::HP_CAPACITY_W), Some(0.0));
+    assert_eq!(tel.get(tk::COMPRESSOR_KW), Some(0.0));
+    assert_eq!(tel.get(tk::DEFROST_EXTRA_POWER_W), Some(0.0));
+    let backup_w = tel.get(tk::BACKUP_ER_KW).unwrap();
+    let fan_w = tel.get(tk::FAN_KW).unwrap();
+    assert!(
+        (backup_w + fan_w - 500.0).abs() < 1e-6,
+        "backup and its blower must close the request without the compressor: backup={backup_w}, fan={fan_w}"
+    );
+}
+
+#[test]
 fn zero_capacity_limit_suppresses_discrete_resistive_defrost_and_uses_backup() {
     let cfg = discrete_heating_config_with(
         SpeedControlMode::TwoSpeedSetpoint,

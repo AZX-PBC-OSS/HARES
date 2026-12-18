@@ -29,7 +29,11 @@ use std::path::PathBuf;
 use hares_core::telemetry::DwellingTelemetry;
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, SimulationConfig, StepResult};
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
+use hares_types::{EndUse, telemetry_keys as tk};
 use serde_json::json;
+
+#[path = "../../../tests/support/hvac_assembled.rs"]
+mod hvac_assembled;
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -131,9 +135,9 @@ fn step_digest(result: &StepResult) -> String {
 }
 
 /// The telemetry snapshot as its exact float bits, including every actor
-/// channel: the telemetry caches are exactly what this test exists to
-/// keep bit-faithful.
-fn telemetry_digest(telemetry: &DwellingTelemetry) -> String {
+/// channel and the staged equipment channels: the telemetry caches are
+/// exactly what this test exists to keep bit-faithful.
+fn telemetry_digest(dwelling: &Dwelling, telemetry: &DwellingTelemetry) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
@@ -179,6 +183,26 @@ fn telemetry_digest(telemetry: &DwellingTelemetry) -> String {
         }
         out.push(';');
     }
+    for equipment in dwelling.equipment() {
+        let _ = write!(out, "staged={}:", equipment.descriptor().name);
+        for key in [
+            tk::SPEED_INDEX,
+            tk::SPEED_FRAC,
+            tk::PART_LOAD_RATIO,
+            tk::PART_LOAD_FACTOR,
+            tk::RUNTIME_FRACTION,
+            tk::DUTY_CYCLE,
+            tk::HP_CAPACITY_W,
+            tk::ER_CAPACITY_W,
+            tk::COMPRESSOR_KW,
+            tk::FAN_KW,
+        ] {
+            if let Some(value) = equipment.telemetry().get(key) {
+                let _ = write!(out, "{key}={},", f64_hex(value));
+            }
+        }
+        out.push(';');
+    }
     out
 }
 
@@ -188,7 +212,7 @@ fn record(dwelling: &mut Dwelling, count: usize) -> Vec<(String, String)> {
         .map(|_| {
             let result = dwelling.step().expect("the step completes");
             let telemetry = dwelling.telemetry().expect("telemetry is observable");
-            (step_digest(&result), telemetry_digest(&telemetry))
+            (step_digest(&result), telemetry_digest(dwelling, &telemetry))
         })
         .collect()
 }
@@ -332,4 +356,100 @@ fn assembled_fixture_exercises_every_hot_loop_class() {
         actor_names.iter().any(|name| name.starts_with("EvDriver")),
         "the fixture must seed the EV driver actor, found {actor_names:?}"
     );
+}
+
+/// A two-stage HPXML heat pump dwelling whose cooling load crosses the ideal
+/// bracket at the 900 s step.
+fn two_stage_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
+    hvac_assembled::build_at(
+        &hvac_assembled::two_stage_air_source_heat_pump(6000.0),
+        40.0,
+        chrono::Duration::seconds(900),
+    )
+}
+
+/// Checkpointing a two-stage ideal DX cooling bracket at `speed_index = 0`
+/// with a fractional `speed_frac` near 0.5 and restoring it into a fresh
+/// dwelling reproduces every following step result and telemetry snapshot on
+/// bits, with the checkpoint format and both equipment state versions pinned.
+#[test]
+fn mid_bracket_two_stage_ideal_checkpoint_restores_bit_identically() {
+    const CHECKPOINT_VERSION_PIN: u32 = 34;
+    const EQUIPMENT_CHECKPOINT_VERSION_PIN: u32 = 7;
+    const TAIL_STEPS: usize = 4;
+
+    let (_continuous_dir, mut continuous) = two_stage_checkpoint_dwelling();
+    let total_steps = continuous.clock.total_steps() as usize;
+    let mut checkpoint_step = 0usize;
+    loop {
+        continuous.step().expect("the continuous run steps");
+        checkpoint_step += 1;
+        let speed =
+            hvac_assembled::hvac_telemetry(&continuous, &EndUse::HVAC_COOLING, tk::SPEED_INDEX)
+                .unwrap_or(-1.0);
+        let speed_frac =
+            hvac_assembled::hvac_telemetry(&continuous, &EndUse::HVAC_COOLING, tk::SPEED_FRAC)
+                .unwrap_or(-1.0);
+        if speed == 0.0 && (speed_frac - 0.5).abs() <= 0.05 {
+            break;
+        }
+        assert!(
+            checkpoint_step < total_steps,
+            "the run must reach a mid-bracket cooling step near speed_frac 0.5: \
+             last speed={speed}, speed_frac={speed_frac}"
+        );
+    }
+    let checkpoint_speed =
+        hvac_assembled::hvac_telemetry(&continuous, &EndUse::HVAC_COOLING, tk::SPEED_INDEX)
+            .unwrap_or(-1.0);
+    let checkpoint_frac =
+        hvac_assembled::hvac_telemetry(&continuous, &EndUse::HVAC_COOLING, tk::SPEED_FRAC)
+            .unwrap_or(-1.0);
+    assert_eq!(
+        checkpoint_speed, 0.0,
+        "the checkpoint must sit on the low stage of the discrete bracket"
+    );
+    assert!(
+        0.0 < checkpoint_frac && checkpoint_frac < 1.0,
+        "the checkpoint must land on a fractional mid-bracket speed weight"
+    );
+
+    let checkpoint = continuous.save_checkpoint().expect("the checkpoint saves");
+    assert_eq!(
+        checkpoint.format_version, CHECKPOINT_VERSION_PIN,
+        "the checkpoint format version stays pinned"
+    );
+    assert_eq!(
+        checkpoint.format_version,
+        hares_core::CHECKPOINT_VERSION,
+        "the checkpoint uses the live format version"
+    );
+    for name in ["ASHP Cooler", "ASHP Heater"] {
+        let state = checkpoint
+            .equipment_states
+            .iter()
+            .find(|state| state.name == name)
+            .unwrap_or_else(|| panic!("the checkpoint carries '{name}' state"));
+        assert!(
+            state.blob.len() >= 4,
+            "{name} carries its four-byte version token"
+        );
+        let version = u32::from_le_bytes(
+            state.blob[..4]
+                .try_into()
+                .expect("the version token is four bytes"),
+        );
+        assert_eq!(
+            version, EQUIPMENT_CHECKPOINT_VERSION_PIN,
+            "{name} keeps its pinned equipment checkpoint version"
+        );
+    }
+
+    let continuous_tail = record(&mut continuous, TAIL_STEPS);
+    let (_restored_dir, mut restored) = two_stage_checkpoint_dwelling();
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("the checkpoint restores into a freshly assembled dwelling");
+    let restored_tail = record(&mut restored, TAIL_STEPS);
+    assert_tails_match(&continuous_tail, &restored_tail, checkpoint_step);
 }

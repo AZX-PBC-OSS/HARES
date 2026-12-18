@@ -1480,6 +1480,30 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-17: discrete multi-stage DX ideal-mode staging and top-stage
+  rated reporting. Cooling and heating units with `TwoSpeedSetpoint`,
+  `TwoSpeedTime`, `TwoSpeedAlternating`, or `MultiSpeedInterpolated` now
+  stage across the curve-corrected capacity ladder in ideal mode instead
+  of locking at Stage 0: mid-bracket steps blend adjacent stage capacity,
+  capacity-weighted EIR and SHR, and full-on fan power extensively with
+  `PLR = PLF = RTF = 1.0`; heating brackets against the post-defrost
+  ladder with pre-defrost fallback, nets a continuous resistive defrost
+  element before sizing the coil, and, when the compressor is available,
+  sizes emergency resistance against top-stage available heat so backup
+  starts only above that ceiling; compressor unavailability or curtailment
+  can still require backup below it.
+  Non-mini-split heater initialization now honors an explicit
+  `speed_control_mode`. `Dwelling.resolved_model()["equipment"]` and
+  `DwellingBlueprint.validate()` now report the stage ladder's full-load
+  top stage for `rated_capacity_w` and `rated_eir` instead of Stage 0;
+  single-speed units are unchanged. No checkpoint version changes
+  (`CHECKPOINT_VERSION` stays at `34`; air-conditioner and heater
+  checkpoint versions stay at `7`). No golden manifest re-captures and no
+  OCHRE parity record moves: no committed golden or parity fixture carries
+  multi-stage DX. See `docs/PHYSICS_DECISIONS.md`, "Discrete multi-stage
+  DX staging in ideal mode and full-load top-stage reporting", and
+  `docs/alignment/DIVERGENCES.md` D-054.
+
 - 2026-12-18: Electrical service panel ampacity, instantaneous panel
   headroom and live panel upgrades. HPXML `<ElectricPanels><ElectricPanel>`
   ampacity resolves onto the dwelling's live service, and
