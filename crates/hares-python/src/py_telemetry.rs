@@ -154,8 +154,9 @@ impl PyTelemetry {
     /// capacity [W]: the further unity-power-factor import available at the
     /// current reactive power before reaching the apparent-power circle.
     /// `NaN` before the first completed step, without a declared main
-    /// breaker, or on non-finite inputs; `NaN` when `|Q|` exceeds the
-    /// capacity; exactly `0.0` during a raw utility outage.
+    /// breaker, or on negative or non-finite inputs (even during a utility
+    /// outage); otherwise exactly `0.0` during a raw utility outage
+    /// (`voltage_pu == 0.0`), and `NaN` when `|Q|` exceeds the capacity.
     #[getter]
     pub fn panel_headroom_w(&self) -> f64 {
         self.inner.panel_headroom_w
@@ -165,8 +166,9 @@ impl PyTelemetry {
     /// capacity [VA]: capacity minus `hypot(P, Q)`, so it goes negative on
     /// import overload, reverse-power export overload and reactive overload
     /// alike. `NaN` before the first completed step, without a declared main
-    /// breaker, or on non-finite inputs; exactly `0.0` during a raw utility
-    /// outage.
+    /// breaker, or on negative or non-finite inputs (even during a utility
+    /// outage); otherwise exactly `0.0` during a raw utility outage
+    /// (`voltage_pu == 0.0`).
     #[getter]
     pub fn panel_headroom_va(&self) -> f64 {
         self.inner.panel_headroom_va

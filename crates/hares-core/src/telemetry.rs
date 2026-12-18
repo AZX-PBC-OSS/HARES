@@ -128,13 +128,15 @@ pub struct DwellingTelemetry {
     /// The instantaneous unity-power-factor active import headroom (W) below
     /// the declared panel capacity at the current reactive power, from
     /// `((S_cap - |Q|) * (S_cap + |Q|)).sqrt() - P`. `NaN` before the first
-    /// step, without a declared main breaker, or when `|Q| > S_cap`; exactly
-    /// `0.0` during a raw utility outage.
+    /// step, without a declared main breaker, or on negative or non-finite
+    /// inputs (even during a utility outage); otherwise exactly `0.0` during a
+    /// raw utility outage (`voltage_pu == 0.0`), and `NaN` when `|Q| > S_cap`.
     pub panel_headroom_w: f64,
     /// The instantaneous apparent-power headroom (VA) below the declared panel
-    /// capacity, `S_cap - libm::hypot(P, Q)`. `NaN` before the first step or
-    /// without a declared main breaker; exactly `0.0` during a raw utility
-    /// outage.
+    /// capacity, `S_cap - libm::hypot(P, Q)`. `NaN` before the first step,
+    /// without a declared main breaker, or on negative or non-finite inputs
+    /// (even during a utility outage); otherwise exactly `0.0` during a raw
+    /// utility outage (`voltage_pu == 0.0`).
     pub panel_headroom_va: f64,
     /// The grid interchange (W): the net active power crossing the
     /// service connection. Exactly 0.0 whenever the utility is out (the
@@ -264,53 +266,148 @@ pub struct DwellingTelemetry {
 
 impl PartialEq for DwellingTelemetry {
     fn eq(&self, other: &Self) -> bool {
-        self.timestep_index == other.timestep_index
-            && self.current_time == other.current_time
-            && self.zone_names == other.zone_names
-            && self.zone_ids == other.zone_ids
-            && self.zone_types == other.zone_types
-            && self.zone_is_conditioned == other.zone_is_conditioned
-            && self.zone_temperatures_c == other.zone_temperatures_c
-            && self.equipment_names == other.equipment_names
-            && self.equipment_modes == other.equipment_modes
-            && self.equipment_soc == other.equipment_soc
-            && self.equipment_power_w == other.equipment_power_w
-            && self.equipment_der1547_tripped == other.equipment_der1547_tripped
-            && self.setpoint_heat_c == other.setpoint_heat_c
-            && self.setpoint_cool_c == other.setpoint_cool_c
-            && self.energy_balance_residuals == other.energy_balance_residuals
-            && self.total_power_w == other.total_power_w
-            && self.reactive_power_var == other.reactive_power_var
-            && (self.panel_headroom_w == other.panel_headroom_w
-                || self.panel_headroom_w.is_nan() && other.panel_headroom_w.is_nan())
-            && (self.panel_headroom_va == other.panel_headroom_va
-                || self.panel_headroom_va.is_nan() && other.panel_headroom_va.is_nan())
-            && self.grid_interchange_w == other.grid_interchange_w
-            && self.islanded == other.islanded
-            && self.bus_voltage_pu == other.bus_voltage_pu
-            && self.grid_frequency_hz == other.grid_frequency_hz
-            && self.bus_telemetry == other.bus_telemetry
-            && self.switchover_unserved_energy_j == other.switchover_unserved_energy_j
-            && self.nominal_frequency_hz == other.nominal_frequency_hz
-            && self.island_unserved_w == other.island_unserved_w
-            && self.island_excess_w == other.island_excess_w
-            && self.outdoor_temp_c == other.outdoor_temp_c
-            && self.outdoor_humidity_ratio == other.outdoor_humidity_ratio
-            && self.schedule_row == other.schedule_row
-            && self.occupants_present == other.occupants_present
-            && self.gas_power_w == other.gas_power_w
-            && self.conditioned_living_air_temp_c == other.conditioned_living_air_temp_c
-            && self.mass_node_temperatures == other.mass_node_temperatures
-            && self.aux_strip_frac == other.aux_strip_frac
-            && self.equipment_ev_connected == other.equipment_ev_connected
-            && self.equipment_ev_connected_soc == other.equipment_ev_connected_soc
-            && self.end_use_electric_w == other.end_use_electric_w
-            && self.end_use_fuel_w == other.end_use_fuel_w
-            && self.heat_flow_w == other.heat_flow_w
-            && self.diagnostics_valid == other.diagnostics_valid
-            && self.actor_telemetry == other.actor_telemetry
-            && self.dwelling_failed == other.dwelling_failed
-            && self.initialized == other.initialized
+        let Self {
+            timestep_index,
+            current_time,
+            zone_names,
+            zone_ids,
+            zone_types,
+            zone_is_conditioned,
+            zone_temperatures_c,
+            equipment_names,
+            equipment_modes,
+            equipment_soc,
+            equipment_power_w,
+            equipment_der1547_tripped,
+            setpoint_heat_c,
+            setpoint_cool_c,
+            energy_balance_residuals,
+            total_power_w,
+            reactive_power_var,
+            panel_headroom_w,
+            panel_headroom_va,
+            grid_interchange_w,
+            islanded,
+            bus_voltage_pu,
+            grid_frequency_hz,
+            bus_telemetry,
+            switchover_unserved_energy_j,
+            nominal_frequency_hz,
+            island_unserved_w,
+            island_excess_w,
+            outdoor_temp_c,
+            outdoor_humidity_ratio,
+            schedule_row,
+            occupants_present,
+            gas_power_w,
+            conditioned_living_air_temp_c,
+            mass_node_temperatures,
+            aux_strip_frac,
+            equipment_ev_connected,
+            equipment_ev_connected_soc,
+            end_use_electric_w,
+            end_use_fuel_w,
+            heat_flow_w,
+            diagnostics_valid,
+            actor_telemetry,
+            dwelling_failed,
+            initialized,
+        } = self;
+        let Self {
+            timestep_index: other_timestep_index,
+            current_time: other_current_time,
+            zone_names: other_zone_names,
+            zone_ids: other_zone_ids,
+            zone_types: other_zone_types,
+            zone_is_conditioned: other_zone_is_conditioned,
+            zone_temperatures_c: other_zone_temperatures_c,
+            equipment_names: other_equipment_names,
+            equipment_modes: other_equipment_modes,
+            equipment_soc: other_equipment_soc,
+            equipment_power_w: other_equipment_power_w,
+            equipment_der1547_tripped: other_equipment_der1547_tripped,
+            setpoint_heat_c: other_setpoint_heat_c,
+            setpoint_cool_c: other_setpoint_cool_c,
+            energy_balance_residuals: other_energy_balance_residuals,
+            total_power_w: other_total_power_w,
+            reactive_power_var: other_reactive_power_var,
+            panel_headroom_w: other_panel_headroom_w,
+            panel_headroom_va: other_panel_headroom_va,
+            grid_interchange_w: other_grid_interchange_w,
+            islanded: other_islanded,
+            bus_voltage_pu: other_bus_voltage_pu,
+            grid_frequency_hz: other_grid_frequency_hz,
+            bus_telemetry: other_bus_telemetry,
+            switchover_unserved_energy_j: other_switchover_unserved_energy_j,
+            nominal_frequency_hz: other_nominal_frequency_hz,
+            island_unserved_w: other_island_unserved_w,
+            island_excess_w: other_island_excess_w,
+            outdoor_temp_c: other_outdoor_temp_c,
+            outdoor_humidity_ratio: other_outdoor_humidity_ratio,
+            schedule_row: other_schedule_row,
+            occupants_present: other_occupants_present,
+            gas_power_w: other_gas_power_w,
+            conditioned_living_air_temp_c: other_conditioned_living_air_temp_c,
+            mass_node_temperatures: other_mass_node_temperatures,
+            aux_strip_frac: other_aux_strip_frac,
+            equipment_ev_connected: other_equipment_ev_connected,
+            equipment_ev_connected_soc: other_equipment_ev_connected_soc,
+            end_use_electric_w: other_end_use_electric_w,
+            end_use_fuel_w: other_end_use_fuel_w,
+            heat_flow_w: other_heat_flow_w,
+            diagnostics_valid: other_diagnostics_valid,
+            actor_telemetry: other_actor_telemetry,
+            dwelling_failed: other_dwelling_failed,
+            initialized: other_initialized,
+        } = other;
+
+        timestep_index == other_timestep_index
+            && current_time == other_current_time
+            && zone_names == other_zone_names
+            && zone_ids == other_zone_ids
+            && zone_types == other_zone_types
+            && zone_is_conditioned == other_zone_is_conditioned
+            && zone_temperatures_c == other_zone_temperatures_c
+            && equipment_names == other_equipment_names
+            && equipment_modes == other_equipment_modes
+            && equipment_soc == other_equipment_soc
+            && equipment_power_w == other_equipment_power_w
+            && equipment_der1547_tripped == other_equipment_der1547_tripped
+            && setpoint_heat_c == other_setpoint_heat_c
+            && setpoint_cool_c == other_setpoint_cool_c
+            && energy_balance_residuals == other_energy_balance_residuals
+            && total_power_w == other_total_power_w
+            && reactive_power_var == other_reactive_power_var
+            && (panel_headroom_w == other_panel_headroom_w
+                || panel_headroom_w.is_nan() && other_panel_headroom_w.is_nan())
+            && (panel_headroom_va == other_panel_headroom_va
+                || panel_headroom_va.is_nan() && other_panel_headroom_va.is_nan())
+            && grid_interchange_w == other_grid_interchange_w
+            && islanded == other_islanded
+            && bus_voltage_pu == other_bus_voltage_pu
+            && grid_frequency_hz == other_grid_frequency_hz
+            && bus_telemetry == other_bus_telemetry
+            && switchover_unserved_energy_j == other_switchover_unserved_energy_j
+            && nominal_frequency_hz == other_nominal_frequency_hz
+            && island_unserved_w == other_island_unserved_w
+            && island_excess_w == other_island_excess_w
+            && outdoor_temp_c == other_outdoor_temp_c
+            && outdoor_humidity_ratio == other_outdoor_humidity_ratio
+            && schedule_row == other_schedule_row
+            && occupants_present == other_occupants_present
+            && gas_power_w == other_gas_power_w
+            && conditioned_living_air_temp_c == other_conditioned_living_air_temp_c
+            && mass_node_temperatures == other_mass_node_temperatures
+            && aux_strip_frac == other_aux_strip_frac
+            && equipment_ev_connected == other_equipment_ev_connected
+            && equipment_ev_connected_soc == other_equipment_ev_connected_soc
+            && end_use_electric_w == other_end_use_electric_w
+            && end_use_fuel_w == other_end_use_fuel_w
+            && heat_flow_w == other_heat_flow_w
+            && diagnostics_valid == other_diagnostics_valid
+            && actor_telemetry == other_actor_telemetry
+            && dwelling_failed == other_dwelling_failed
+            && initialized == other_initialized
     }
 }
 

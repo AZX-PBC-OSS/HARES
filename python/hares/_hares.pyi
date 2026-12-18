@@ -1512,16 +1512,19 @@ class Telemetry:
         capacity at fixed reactive power: the further unity-power-factor
         import before the apparent-power circle is reached. ``NaN`` before
         the first completed step, without a declared main breaker, or on
-        non-finite inputs; ``NaN`` when ``|Q|`` exceeds the capacity;
-        exactly ``0.0`` during a raw utility outage."""
+        negative or non-finite inputs (even during a utility outage);
+        otherwise exactly ``0.0`` during a raw utility outage
+        (``voltage_pu == 0.0``), and ``NaN`` when ``|Q|`` exceeds the
+        capacity."""
         ...
     @property
     def panel_headroom_va(self) -> float:
         """Instantaneous apparent-power headroom [VA] below the declared
         panel capacity: capacity minus ``hypot(P, Q)``, negative on import,
         export or reactive overload. ``NaN`` before the first completed
-        step, without a declared main breaker, or on non-finite inputs;
-        exactly ``0.0`` during a raw utility outage."""
+        step, without a declared main breaker, or on negative or non-finite
+        inputs (even during a utility outage); otherwise exactly ``0.0``
+        during a raw utility outage (``voltage_pu == 0.0``)."""
         ...
     @property
     def grid_interchange_w(self) -> float: ...

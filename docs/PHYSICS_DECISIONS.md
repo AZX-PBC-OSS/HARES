@@ -4641,7 +4641,7 @@ weekday and weekend profiles, and resolution logs a `tracing` warning
 with the inverted-hour count and worst inversion, while no
 fleet-degrading warning is emitted. The pure arithmetic is IEEE-754
 adds, subtracts, multiplies and compares only, so `CHECKPOINT_VERSION`
-(`35`) and every per-equipment checkpoint version are unchanged.
+(`34`) and every per-equipment checkpoint version are unchanged.
 
 ## Instantaneous panel capacity references 100% of the main breaker
 

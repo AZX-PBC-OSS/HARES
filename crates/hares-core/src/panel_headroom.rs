@@ -55,21 +55,15 @@ pub(crate) fn panel_headroom(
     active_power_w: f64,
     reactive_power_var: f64,
 ) -> PanelHeadroom {
-    if !initialized
-        || service.main_breaker_a.is_none()
-        || !voltage_pu.is_finite()
-        || voltage_pu < 0.0
-        || !active_power_w.is_finite()
-        || !reactive_power_var.is_finite()
-    {
+    if !initialized || !active_power_w.is_finite() || !reactive_power_var.is_finite() {
         return PanelHeadroom::NAN;
     }
+    let Some(capacity_va) = service.nominal_capacity_va(voltage_pu) else {
+        return PanelHeadroom::NAN;
+    };
     if voltage_pu == 0.0 {
         return PanelHeadroom::OUTAGE;
     }
-    let capacity_va = service
-        .nominal_capacity_va(voltage_pu)
-        .expect("guarded above: the breaker is declared and voltage is positive finite");
     let headroom_va = capacity_va - libm::hypot(active_power_w, reactive_power_var);
     let q_abs = reactive_power_var.abs();
     let headroom_w = if q_abs > capacity_va {
@@ -121,6 +115,21 @@ mod tests {
         assert!(reactive_overload.headroom_w.is_nan());
         assert!(reactive_overload.headroom_va < 0.0);
         assert_eq!(reactive_overload.headroom_va, -6_000.0);
+    }
+
+    #[test]
+    fn mixed_active_and_reactive_interior_circle_margins_match_exact_geometry() {
+        // 100 A * 240 V = 24 000 VA = 5 * 4 800 VA.
+        // At P = 10 800 W (= 3 * 3 600) and |Q| = 14 400 var (= 4 * 3 600 = 3 * 4 800):
+        // - apparent power |S| = 5 * 3 600 = 18 000 VA, so headroom_va = 6 000 VA;
+        // - circle active intercept sqrt(S_cap^2 - Q^2) = 4 * 4 800 = 19 200 W,
+        //   so headroom_w = 19 200 - 10 800 = 8 400 W.
+        let service = split_phase(Some(100));
+        for q in [14_400.0, -14_400.0] {
+            let margin = headroom(service, 10_800.0, q);
+            assert_eq!(margin.headroom_w, 8_400.0);
+            assert_eq!(margin.headroom_va, 6_000.0);
+        }
     }
 
     #[test]
@@ -199,6 +208,10 @@ mod tests {
         let unrated = split_phase(None);
         assert!(headroom(unrated, 1_000.0, 0.0).headroom_w.is_nan());
         assert!(headroom(unrated, 1_000.0, 0.0).headroom_va.is_nan());
+
+        let unrated_outage = panel_headroom(unrated, true, 0.0, 0.0, 0.0);
+        assert!(unrated_outage.headroom_w.is_nan());
+        assert!(unrated_outage.headroom_va.is_nan());
 
         let pre_step = panel_headroom(rated, false, 1.0, 1_000.0, 0.0);
         assert!(pre_step.headroom_w.is_nan());

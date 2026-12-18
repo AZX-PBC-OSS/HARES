@@ -931,7 +931,9 @@ impl DwellingCheckpoint {
                 component.island_excess_w,
             )?;
         }
-        self.electrical.service.to_service()?;
+        self.electrical.service.to_service().map_err(|err| {
+            HaresError::InvalidState(format!("checkpoint electrical.service: {err}"))
+        })?;
         check_fraction(
             "electrical.grid.main_energized_fraction",
             self.electrical.grid.main_energized_fraction,
@@ -1207,9 +1209,11 @@ mod tests {
     }
 
     fn service_checkpoint() -> ElectricalServiceCheckpoint {
-        ElectricalServiceCheckpoint::from(
-            hares_types::ElectricalService::north_america_split_phase(),
-        )
+        ElectricalServiceCheckpoint::from(hares_types::ElectricalService {
+            main_breaker_a: Some(100),
+            busbar_rating_a: Some(125),
+            ..hares_types::ElectricalService::iec_three_phase_400v()
+        })
     }
 
     /// A checkpoint with every field holding a distinct, non-default value.

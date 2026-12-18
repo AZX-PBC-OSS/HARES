@@ -316,8 +316,9 @@ current aggregate solved nets and raw utility voltage:
 - `panel_headroom_w` is the further active import at fixed reactive power
   before the apparent-power circle, `NaN` when `|Q| > S_cap`.
 - Both are `NaN` before the first completed step, without a declared main
-  breaker, or on non-finite inputs; both are exactly `0.0` during a raw
-  utility outage (`voltage_pu == 0.0`).
+  breaker, or on negative or non-finite inputs (taking precedence even during
+  a utility outage); otherwise both are exactly `0.0` during a raw utility
+  outage (`voltage_pu == 0.0`).
 
 The same values are available on `ObservationPlan` as `panel_headroom_w`
 and `panel_headroom_va` (units `"W"` and `"VA"`), readable immediately

@@ -684,10 +684,12 @@ impl Dwelling {
         })
     }
 
-    /// Phase 2 of an atomic restore: installs the staged state. Strictly
-    /// infallible, and a move, swap or direct assignment per field (every
-    /// allocation and derivation happened in Phase 1), so a prepared restore
-    /// always commits cleanly once Phase 1 has returned it.
+    /// Phase 2 of an atomic restore: installs the staged state. Every core
+    /// allocation and derivation happened in Phase 1, so core dwelling fields
+    /// are installed by move, swap, or direct assignment before
+    /// `apply_electrical_service` pushes the restored service to installed
+    /// equipment (where host/custom equipment setters can still allocate or
+    /// panic).
     pub fn commit_prepared_restore(&mut self, prepared: PreparedDwellingRestore) {
         let PreparedDwellingRestore {
             env,
@@ -1255,7 +1257,10 @@ impl Dwelling {
             )));
         }
 
-        electrical.service.to_service()?;
+        electrical
+            .service
+            .to_service()
+            .map_err(|err| HaresError::Io(format!("checkpoint electrical.service: {err}")))?;
         let check_finite = |section: &str, value: f64| -> Result<()> {
             if !value.is_finite() {
                 return Err(HaresError::Io(format!(

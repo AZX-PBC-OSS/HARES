@@ -57,9 +57,10 @@ pub struct DwellingBlueprint {
     pub(super) custom_equipment_factories: Vec<CustomEquipmentFactory>,
     /// Warnings raised while building the blueprint, in the order they are
     /// reported: the HPXML parse warnings first, then the climate zone
-    /// resolution's, then the equipment resolution warnings. The dwelling
-    /// build moves these into its warning log before the
-    /// schedule-injection warnings and each equipment's `init` warnings.
+    /// resolution's, then any electrical-panel ambiguity warning, then the
+    /// equipment resolution warnings. The dwelling build moves these into its
+    /// warning log before the schedule-injection warnings and each equipment's
+    /// `init` warnings.
     pub(super) equipment_warnings: Vec<Warning>,
     pub(super) local_start: DateTime<FixedOffset>,
     pub(super) init_chrono: Duration,
@@ -445,9 +446,10 @@ impl DwellingBlueprintBuilder {
 
         // The blueprint's construction-time warnings, in report order: the
         // HPXML parse warnings first, then the climate zone resolution's,
-        // then the equipment resolution warnings. The parsed building's
-        // own warnings are the shared parse's; the zone warning is this
-        // blueprint's (it names the weather file's station).
+        // then any electrical-panel ambiguity warning, then the equipment
+        // resolution warnings. The parsed building's own warnings are the
+        // shared parse's; the zone warning is this blueprint's (it names the
+        // weather file's station).
         let mut equipment_warnings: Vec<Warning> = building.parse_warnings.clone();
         if let Some(warning) = &inputs.climate_zone_warning {
             equipment_warnings.push(warning.clone());

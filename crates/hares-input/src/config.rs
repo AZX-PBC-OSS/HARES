@@ -350,12 +350,11 @@ impl GridServiceConfig {
         Ok(())
     }
 
-    /// The service declared directly on this grid configuration: `service`
-    /// when present, else the North American `120/240 V` split-phase default.
-    /// This is the launch-config resolution for callers such as service-aware
-    /// sizing. A built dwelling instead owns a live service resolved from this
-    /// declaration or its HPXML panel, and later runtime mutations do not
-    /// rewrite this configuration value.
+    /// Config-level resolution helper returning the service declared directly
+    /// on this grid configuration: `service` when present, else the North
+    /// American `120/240 V` split-phase default. A built dwelling instead owns
+    /// a live service resolved from this declaration or its HPXML panel, and
+    /// later runtime mutations do not rewrite this configuration value.
     #[must_use]
     pub fn resolved_service(&self) -> ElectricalService {
         self.service
