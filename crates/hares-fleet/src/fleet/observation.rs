@@ -53,9 +53,10 @@ impl BatchObservationPlan {
         }
         let mut dwelling_plans: Vec<ObservationPlan> = Vec::with_capacity(dwellings.len());
         let mut resolved_anywhere = vec![false; fields.len()];
+        let mut warned = hares_core::ObservationWarnOnce::default();
         for (index, dwelling) in dwellings.iter().enumerate() {
             let plan = dwelling
-                .observation_plan_with_policy(fields, MissingFieldPolicy::NaN)
+                .observation_plan_with_policy_and_warn(fields, MissingFieldPolicy::NaN, &mut warned)
                 .map_err(|source| FleetError::ObservationPlanRejected {
                     index,
                     bldg_id: dwelling.bldg_id,

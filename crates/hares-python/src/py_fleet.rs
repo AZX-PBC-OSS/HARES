@@ -668,7 +668,7 @@ impl PyFleetObservationPlan {
         self.plan.batch().fields().to_vec()
     }
 
-    /// The fields' SI unit symbols, in plan order.
+    /// The fields' unit symbols, in plan order.
     #[getter]
     pub fn field_units(&self) -> Vec<String> {
         self.plan
@@ -916,7 +916,7 @@ fn validate_voltages_shape(buffer: &F64Buffer, n_dwellings: usize) -> PyResult<(
 
 /// Converts the batch step's per-home failures into the Python list of
 /// `FleetStepError` dicts. A healthy step passes an empty slice, so the one
-/// empty list object is the binding's only allocation.
+/// empty list object is the binding's only Python allocation.
 fn batch_failures_to_py(py: Python<'_>, failures: &[FleetBatchFailure]) -> PyResult<Py<PyList>> {
     let list = PyList::empty(py);
     for failure in failures {
@@ -962,22 +962,25 @@ impl PySteppableFleet {
     /// home, or one entry per home. `schedule_paths` is absent (a schedule
     /// generated from the default profiles), one path or `ParsedSchedule`
     /// broadcast over every home, or one entry per home; a sequence entry
-    /// may be `None` for a generated schedule on that home. `bldg_ids`
-    /// defaults to each document's zero-based position. `overrides` is one
-    /// dict (or `None`) per home. An already-parsed handle is used as
-    /// parsed: the file it came from is never read again, so a handle whose
-    /// source has moved or been removed still builds.
+    /// may be `None` for a generated schedule on that home. `defaults`
+    /// supplies the shared defaults directory path or `ParsedDefaults` handle
+    /// (the packaged defaults tree when omitted). `bldg_ids` defaults to each
+    /// document's zero-based position. `overrides` is one dict (or `None`)
+    /// per home. An already-parsed handle is used as parsed: the file it came
+    /// from is never read again, so a handle whose source has moved or been
+    /// removed still builds.
     ///
     /// Without a `config`, both `start_time` and `duration` are required and
     /// `dt_seconds` (default 900) sets the timestep; a `config` supplies the
     /// whole span verbatim and is mutually exclusive with those three
     /// keywords. `enable_zip_voltage` selects the defaults tree's
-    /// voltage-dependent ZIP table (`True`) or constant active/reactive
-    /// power across every class the tree resolves, custom rows included
-    /// (`False`). Typed HVAC keeps its documented physical voltage terms
-    /// outside the defaults table (fan/pump motor rows and the resistive
-    /// `P = V^2/R` deep-sag share) either way: those are model physics, not
-    /// defaults rows.
+    /// voltage-dependent ZIP table (`True`) or rewrites every defaults-carried
+    /// primary equipment row to constant active and reactive power, including
+    /// custom rows, gas-furnace blower rows, and gas-boiler pump rows
+    /// (`False`). Hard-coded secondary motor rows (`FAN_MOTOR_ZIP` and
+    /// `LOOP_PUMP_ZIP` on electric HVAC, AC, and heat pumps) and direct
+    /// resistive `P = V^2/R` deep-sag physics remain outside the defaults
+    /// table either way.
     #[classmethod]
     #[pyo3(signature = (
         hpxml_paths,

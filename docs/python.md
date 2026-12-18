@@ -1171,12 +1171,13 @@ documents instead of hand-built `DwellingConfig`s. `hpxml_paths` holds one
 path or `ParsedHpxml` handle per home; `weather_paths` is one path or
 `ParsedWeather` broadcast over every home, or one entry per home;
 `schedule_paths` is absent (a generated schedule), one path or
-`ParsedSchedule` broadcast over every home, or one entry per home;
+`ParsedSchedule` broadcast over every home, or one entry per home (where an
+entry may be `None` for a generated schedule on that home);
 `bldg_ids` defaults to each document's zero-based position and `overrides`
-supplies each home's override dict; `defaults` supplies the defaults tree
-(the packaged tree when omitted) and `n_threads` sets the dedicated worker
-pool's thread count (0 builds serially and steps on the global Rayon pool).
-An already-parsed handle is used as parsed,
+supplies each home's override dict (or `None` per home); `defaults` supplies
+the defaults tree (the packaged tree when omitted) and `n_threads` sets the
+dedicated worker pool's thread count (0 builds serially and steps on the
+global Rayon pool). An already-parsed handle is used as parsed,
 so the file it came from is not read again. Without `config`, both
 `start_time` and `duration` are required and `dt_seconds` (default
 `900.0`) sets the timestep as a finite, positive whole number of seconds;
@@ -1184,10 +1185,12 @@ a `config` supplies the whole span
 verbatim and is mutually exclusive with those three keywords.
 `enable_zip_voltage=True` (the default) runs the defaults tree's
 voltage-dependent ZIP table, the conservation voltage reduction response;
-`False` rewrites every class the tree resolves, custom rows included, to
-constant active and reactive power. Typed HVAC keeps its documented
-physical voltage terms (fan and pump motor rows and the resistive deep-sag
-share) outside the defaults table either way. An empty batch, a per-home
+`False` rewrites every defaults-carried primary equipment row to constant
+active and reactive power (including custom rows, gas-furnace blower rows,
+and gas-boiler pump rows), while hard-coded secondary motor rows
+(`FAN_MOTOR_ZIP`/`LOOP_PUMP_ZIP` on electric HVAC, AC, and heat pumps) and
+direct resistive deep-sag physics remain outside the defaults table. An
+empty batch, a per-home
 sequence length mismatch, an invalid simulation span, and a negative
 `n_threads` raise `ValueError`; a home that fails to build stays in
 `build_errors` while the other homes run.
@@ -1214,8 +1217,8 @@ and fills every `(FleetObservationPlan, buffer)` output pair from the same
 post-step state: each output buffer is a writable C-contiguous aligned
 float64 buffer of shape `[n_dwellings, plan.n_fields]` or flat
 `[n_dwellings * plan.n_fields]`. `actions` and `action_plan` are supplied
-together (an `ActionPlan` with the flat `[n_dwellings,
-action_plan.n_actions]` or `[n_dwellings * action_plan.n_actions]` row
+together (an `ActionPlan` with the `[n_dwellings,
+action_plan.n_actions]` or flat `[n_dwellings * action_plan.n_actions]` row
 matrix; passing either alone raises `ValueError`), and `voltages_pu` is
 the per-home voltage vector when the caller does not set it separately.
 Read-only input buffers are accepted without copying. All supplied
@@ -1224,7 +1227,10 @@ GIL is released or anything mutates: dtype, alignment when non-empty,
 C-contiguity, shapes with checked multiplication, writable outputs,
 `actions`/`action_plan` pairing, and pairwise byte-range non-overlap
 across every input and output buffer (output-output and output-input
-aliases are refused with `ValueError`). The caller contract: no other
+aliases are refused with `ValueError`). Action rows targeting missing
+equipment, deadband-band violations, and fleets whose health policy sets
+`max_clamped_actions` are likewise rejected atomically with `ValueError`.
+The caller contract: no other
 Python thread may access any supplied buffer or an alias until the call
 returns. A healthy step returns `[]` with no per-home Python allocations;
 a home whose step or observation fails has its row filled with `NaN` and

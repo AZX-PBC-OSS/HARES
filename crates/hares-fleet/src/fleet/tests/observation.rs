@@ -529,3 +529,42 @@ fn fleet_identity_is_unique_and_survives_snapshot_and_restore() {
         "the plan keeps the identity it was compiled under"
     );
 }
+
+/// Compiling a batch observation plan with an actor-telemetry channel over a
+/// multi-home fleet emits the throttled actor-resolution warning once per
+/// batch compile rather than once per dwelling.
+#[test]
+fn actor_channel_compile_warns_once_per_fleet_batch() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let fleet = battery_roster_fleet(dir.path());
+    assert!(
+        fleet.len() >= 2,
+        "deduplication requires at least two homes"
+    );
+    let fields = vec![
+        "BatteryManagementActor:Battery.soc".to_string(),
+        "soc".to_string(),
+    ];
+
+    let logs = captured_logs(tracing::Level::WARN, || {
+        fleet
+            .observation_plan(&fields)
+            .expect("every battery home publishes the actor channel");
+    });
+
+    let dot_warnings = logs
+        .matches("resolving observation field via actor_telemetry (throttled to once per run)")
+        .count();
+    let bare_warnings = logs
+        .matches("resolving observation field via actor_telemetry (bare name, throttled to once per run)")
+        .count();
+    assert_eq!(
+        dot_warnings, 1,
+        "dot actor-telemetry resolution warns once per batch compile, got {dot_warnings}:\n{logs}"
+    );
+    assert_eq!(
+        bare_warnings, 1,
+        "bare actor-telemetry resolution warns once per batch compile, got {bare_warnings}:\n{logs}"
+    );
+}

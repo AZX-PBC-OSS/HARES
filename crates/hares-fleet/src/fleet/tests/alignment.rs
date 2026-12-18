@@ -1,51 +1,12 @@
 use super::*;
 
-/// A tracing writer capturing formatted events into a shared buffer, so
-/// the pre-pass tests can read the serial diagnostics emission.
-#[derive(Clone)]
-struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
-    type Writer = CapturedLogWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        CapturedLogWriter(Arc::clone(&self.0))
-    }
-}
-
-struct CapturedLogWriter(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for CapturedLogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .flush()
-    }
-}
-
 /// Run `f` under a DEBUG-level capturing subscriber and return the log
 /// text. The pre-pass emits its diagnostics serially on the calling
 /// thread, so the thread-local subscriber captures them; a worker
 /// thread's events would not be captured, which is the point: the
 /// pre-pass's workers emit nothing.
 fn captured_debug(f: impl FnOnce()) -> String {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .with_writer(CapturedLog(Arc::clone(&buf)))
-        .finish();
-    tracing::subscriber::with_default(subscriber, f);
-    let captured = buf.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    String::from_utf8(captured).expect("the log buffer is utf-8")
+    captured_logs(tracing::Level::DEBUG, f)
 }
 
 /// Two identical homes at different UTC offsets (one site override),

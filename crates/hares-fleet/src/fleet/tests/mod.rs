@@ -55,6 +55,7 @@ mod fixture_start;
 mod lut_gap_defaults;
 
 mod alignment;
+mod batch_stepping;
 mod construction;
 mod folding;
 mod observation;
@@ -573,4 +574,49 @@ fn label_text(ms: i64) -> String {
         .naive_utc()
         .format("%Y-%m-%dT%H:%M:%S")
         .to_string()
+}
+
+/// A tracing writer capturing formatted events into a shared buffer, so
+/// unit tests can assert on tracing emissions on the calling thread.
+#[derive(Clone)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CapturedLogWriter(Arc::clone(&self.0))
+    }
+}
+
+struct CapturedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flush()
+    }
+}
+
+/// Run `f` under a capturing tracing subscriber at `max_level` and return
+/// the formatted log output emitted on the calling thread.
+fn captured_logs(max_level: tracing::Level, f: impl FnOnce()) -> String {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(max_level)
+        .with_ansi(false)
+        .with_writer(CapturedLog(Arc::clone(&buf)))
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    let captured = buf.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    String::from_utf8(captured).expect("the log buffer is utf-8")
 }

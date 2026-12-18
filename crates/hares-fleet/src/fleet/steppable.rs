@@ -7,11 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, DwellingTelemetry, StepResult};
 use hares_input::ParsedInputs;
 use hares_types::panic_hook::{self, PanicHookGuard, record_double_panic_prevented};
-use hares_types::{ControlSignal, PriceSignal};
+use hares_types::{ControlSignal, HaresError, PriceSignal};
 use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 
-use super::batch::{build_dwelling_isolated, build_prepared_dwelling_isolated};
+use super::batch::{
+    build_dwelling_isolated, build_from_inputs, build_isolated, build_prepared_dwelling_isolated,
+};
 use super::{DwellingBuildError, FleetError, Result, SimError};
 
 /// The source of [`SteppableFleet`]'s process-unique identity: every
@@ -138,6 +140,37 @@ impl SteppableFleet {
         let step_pool = build_step_pool(n_threads)?;
         Self::assemble_fleet(step_pool, |pool| {
             build_homes(&homes, pool, build_prepared_dwelling_isolated)
+        })
+    }
+
+    /// Builds and initializes a steppable fleet by preparing and constructing
+    /// each entry in `items` on the step pool (when multi-home and
+    /// multi-worker), isolating preparation errors, blueprint errors, and
+    /// panics per home in deterministic `0..N` input order.
+    ///
+    /// Returns partial success as `(fleet, errors)`. If every dwelling fails,
+    /// returns `Err`.
+    pub fn try_from_prepared<T, F>(
+        items: &[T],
+        n_threads: usize,
+        bldg_id_of: impl Fn(&T) -> i64 + Send + Sync,
+        prepare: F,
+    ) -> Result<(Self, Vec<DwellingBuildError>)>
+    where
+        T: Sync,
+        F: Fn(&T) -> std::result::Result<PreparedDwelling, HaresError> + Send + Sync,
+    {
+        if items.is_empty() {
+            return Err(FleetError::EmptySteppableFleetConfig);
+        }
+
+        let step_pool = build_step_pool(n_threads)?;
+        Self::assemble_fleet(step_pool, |pool| {
+            build_homes(items, pool, |item| {
+                build_isolated(bldg_id_of(item), || {
+                    prepare(item).and_then(|home| build_from_inputs(&home))
+                })
+            })
         })
     }
 

@@ -38,7 +38,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `error`, `skipped`, `observation_index`) with their rows set to `NaN`.
   `FleetObservationPlan` and `FleetStepError` are exported from `hares`;
   callers must not access a supplied buffer or alias from another Python
-  thread until the call returns.
+  thread until the call returns. `DwellingConfig` raises `ValueError` when
+  handed a generated `ParsedSchedule` handle because record-based configs
+  require a file- or text-backed schedule source.
 
 - Fixed: air-source heat pump ideal-mode defrost and HPXML
   `<HeatingCapacityRetention>`. The ideal-mode compressor now bounds its

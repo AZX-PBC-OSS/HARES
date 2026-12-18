@@ -2084,9 +2084,9 @@ pub struct Dwelling {
     test_panic_on_step: bool,
     #[cfg(debug_assertions)]
     test_assert_panic_on_step: bool,
-    /// Test-only: causes the next observation read
-    /// ([`Dwelling::observe_into`]) to panic, so the caller's per-home
-    /// isolation of a panicking observation can be exercised.
+    /// Test-only: once armed, causes every [`Dwelling::observe_into`] call to
+    /// panic so the caller's per-home isolation of a panicking observation can
+    /// be exercised.
     #[cfg(any(test, debug_assertions))]
     test_observe_panic: bool,
     /// Test-only: causes the next thermal invariant check in
@@ -4399,8 +4399,9 @@ impl Dwelling {
         self.test_assert_panic_on_step = true;
     }
 
-    /// Test-only hook: causes one [`Dwelling::observe_into`] call to panic,
-    /// the fault a batch observation pass isolates per home.
+    /// Test-only hook: arms a persistent flag that causes every
+    /// [`Dwelling::observe_into`] call to panic, the fault a batch observation
+    /// pass isolates per home.
     #[cfg(any(test, debug_assertions))]
     pub fn set_test_observe_panic(&mut self) {
         self.test_observe_panic = true;
@@ -5690,6 +5691,25 @@ impl Dwelling {
         fields: &[String],
         policy: MissingFieldPolicy,
     ) -> Result<ObservationPlan> {
+        let mut warned = ObservationWarnOnce::default();
+        self.observation_plan_with_policy_and_warn(fields, policy, &mut warned)
+    }
+
+    /// [`Self::observation_plan_with_policy`] sharing a caller-owned
+    /// [`ObservationWarnOnce`] gate, so compiling one field list across every
+    /// dwelling in a fleet emits each throttled actor-telemetry warning once
+    /// per batch instead of once per dwelling.
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Control` naming the first field whose name resolves to
+    /// nothing under `policy`.
+    pub fn observation_plan_with_policy_and_warn(
+        &self,
+        fields: &[String],
+        policy: MissingFieldPolicy,
+        warned: &mut ObservationWarnOnce,
+    ) -> Result<ObservationPlan> {
         // The plan's zone names and ids come from the assembly-time
         // read-back, the same zones the telemetry snapshot reports, so the
         // live and snapshot executors resolve a field to the same zone.
@@ -5738,8 +5758,7 @@ impl Dwelling {
             actors: actor_channels.into_iter().collect(),
         };
         let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
-        let mut warned = ObservationWarnOnce::default();
-        ObservationPlan::from_surface(&surface, &refs, &mut warned, policy)
+        ObservationPlan::from_surface(&surface, &refs, warned, policy)
     }
 
     /// Writes the planned observation into `out`, allocation-free: the

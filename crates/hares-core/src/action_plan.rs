@@ -701,6 +701,29 @@ impl ActionPlan {
         raw: &[f64],
         prepared: &mut PreparedActionRow,
     ) -> Result<u64, ActionRowError> {
+        self.validate_row_with_check(dwelling, raw, prepared, |equipment, signal| {
+            dwelling.check_control(equipment, signal)
+        })
+    }
+
+    /// Validate one dwelling's raw action row against this plan, delegating
+    /// each built signal's queue-time check to `check_control`.
+    ///
+    /// This holds the single canonical Phase-1 check (deadband band range,
+    /// [`Self::prepare_row`], and queue-time signal validation) so callers
+    /// that wrap `dwelling.check_control` (for example, to scope a host
+    /// exception slot) share the exact same validation policy.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionRowError`] naming the first fault.
+    pub fn validate_row_with_check(
+        &self,
+        dwelling: &Dwelling,
+        raw: &[f64],
+        prepared: &mut PreparedActionRow,
+        mut check_control: impl FnMut(&Arc<str>, &ControlSignal) -> Result<(), HaresError>,
+    ) -> Result<u64, ActionRowError> {
         for column in self.deadband_columns() {
             let band = dwelling
                 .band_range_of(&column.equipment)
@@ -725,9 +748,7 @@ impl ActionPlan {
             .prepare_row(raw, prepared)
             .map_err(ActionRowError::Plan)?;
         self.try_for_each_signal(prepared, |equipment, signal| {
-            dwelling
-                .check_control(equipment, &signal)
-                .map_err(|source| ActionRowError::Dwelling { source })
+            check_control(equipment, &signal).map_err(|source| ActionRowError::Dwelling { source })
         })?;
         Ok(clamped)
     }

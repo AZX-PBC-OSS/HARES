@@ -1126,7 +1126,10 @@ pub(super) fn build_prepared_dwelling_isolated(
 /// [`DwellingBuildError`] rather than unwinding the build. The double-panic
 /// mapping names the home and logs when the error handler itself panics, so a
 /// construction failure never masquerades as a fleet-wide abort.
-fn build_isolated<F>(bldg_id: i64, build: F) -> std::result::Result<Dwelling, DwellingBuildError>
+pub(super) fn build_isolated<F>(
+    bldg_id: i64,
+    build: F,
+) -> std::result::Result<Dwelling, DwellingBuildError>
 where
     F: FnOnce() -> std::result::Result<Dwelling, HaresError>,
 {
@@ -1181,7 +1184,7 @@ fn build_dwelling(
 
 /// The dwelling one parsed home builds: the frozen blueprint from the shared
 /// handles, then the dwelling built from it.
-fn build_from_inputs(
+pub(super) fn build_from_inputs(
     home: &super::steppable::PreparedDwelling,
 ) -> std::result::Result<Dwelling, HaresError> {
     build_blueprint(home.inputs.clone(), &home.settings)

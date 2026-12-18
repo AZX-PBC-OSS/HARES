@@ -1,13 +1,14 @@
 //! The resolution behind `SteppableFleet.from_hpxml_batch`: one batch of
 //! HPXML documents into one shared defaults handle, one simulation span and
-//! one prepared home per document for
-//! [`SteppableFleet::from_parsed_inputs`].
+//! parallel per-home preparation for [`SteppableFleet::try_from_prepared`].
 //!
 //! Nothing here builds a second fleet or duplicates the ZIP engine: the
 //! voltage toggle rewrites the defaults tree's effective ZIP rows through
 //! `hares-input`'s public seam, every per-home source parses once through
-//! the batch's shared cache, and an already-parsed handle is used as parsed,
-//! so the constructor never re-reads a file a caller handed over as a handle.
+//! the batch's shared cache, a shared undiversified default schedule is
+//! generated at most once per batch when any home omits a schedule, and an
+//! already-parsed handle is used as parsed, so the constructor never re-reads
+//! a file a caller handed over as a handle.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyDict, PyString};
 
 use hares_core::DwellingSettings;
-use hares_fleet::{DwellingBuildError, FleetError, PreparedDwelling, SteppableFleet};
+use hares_fleet::{DwellingBuildError, PreparedDwelling, SteppableFleet};
 use hares_input::{
     ParsedDefaults, ParsedHpxml, ParsedInputs, ParsedInputsCache, ParsedSchedule, ParsedWeather,
     SimulationConfig, ZipOverride,
@@ -85,9 +86,19 @@ pub(crate) fn resolve_batch_inputs(
     })
 }
 
+/// One zipped home's inputs passed into [`SteppableFleet::try_from_prepared`].
+struct BatchHomeInput {
+    hpxml: HpxmlArg,
+    weather: WeatherArg,
+    schedule: Option<ScheduleArg>,
+    bldg_id: i64,
+    overrides: Option<serde_json::Value>,
+}
+
 /// Build the fleet from the resolved inputs, with the GIL released: the
-/// shared defaults tree (when the voltage toggle rewrites it) and every
-/// dwelling's construction are the heavy work.
+/// shared defaults tree (when the voltage toggle rewrites it), at-most-once
+/// undiversified default schedule generation, and parallel per-home
+/// preparation and construction on the step pool.
 pub(crate) fn build_fleet(
     py: Python<'_>,
     inputs: BatchInputs,
@@ -95,118 +106,102 @@ pub(crate) fn build_fleet(
     n_threads: usize,
 ) -> PyResult<(SteppableFleet, Vec<DwellingBuildError>)> {
     crate::py_dwelling::construct_detached(py, move || {
-        let (homes, mut build_errors) = inputs
-            .into_prepared_dwellings(enable_zip_voltage)
-            .map_err(to_py_err_display)?;
-        if homes.is_empty() {
-            return Err(to_py_err_display(all_failed_with_preparation_causes(
-                &build_errors,
-                Vec::new(),
-            )));
-        }
-        let (fleet, errors) = match SteppableFleet::from_parsed_inputs(homes, n_threads) {
-            Ok(built) => built,
-            Err(FleetError::AllSteppableDwellingsFailed { causes, .. }) => {
-                return Err(to_py_err_display(all_failed_with_preparation_causes(
-                    &build_errors,
-                    causes,
-                )));
-            }
-            Err(error) => return Err(to_py_err_display(error)),
-        };
-        build_errors.extend(errors);
-        Ok((fleet, build_errors))
-    })
-}
-
-/// Preserve source-preparation causes when the homes that parsed far enough
-/// to build also fail, so an all-failed batch still names every home.
-fn all_failed_with_preparation_causes(
-    build_errors: &[DwellingBuildError],
-    causes: Vec<String>,
-) -> FleetError {
-    let mut all_causes: Vec<String> = build_errors
-        .iter()
-        .map(|error| format!("dwelling {}: {}", error.bldg_id, error.message))
-        .collect();
-    all_causes.extend(causes);
-    FleetError::AllSteppableDwellingsFailed {
-        count: all_causes.len(),
-        causes: all_causes,
-    }
-}
-
-impl BatchInputs {
-    /// The hand-off to the fleet engine: one prepared home per readable
-    /// HPXML document, all sharing the one parsed defaults handle. Each
-    /// source parses once per unique input through the batch cache while a
-    /// caller-supplied handle is used as parsed, so the files behind the
-    /// batch's handles are never read. A home's source error joins the
-    /// fleet's build errors instead of discarding the other homes.
-    fn into_prepared_dwellings(
-        self,
-        enable_zip_voltage: bool,
-    ) -> Result<(Vec<PreparedDwelling>, Vec<DwellingBuildError>), HaresError> {
+        let BatchInputs {
+            hpxml,
+            weather,
+            schedule,
+            defaults,
+            sim_config,
+            bldg_ids,
+            overrides,
+        } = inputs;
         let cache = ParsedInputsCache::new();
-        let defaults = resolve_defaults(self.defaults, enable_zip_voltage, &cache)?;
-        let mut homes = Vec::with_capacity(self.hpxml.len());
-        let mut build_errors = Vec::new();
-        for ((((hpxml, weather), schedule), bldg_id), overrides) in self
-            .hpxml
-            .into_iter()
-            .zip(self.weather)
-            .zip(self.schedule)
-            .zip(self.bldg_ids)
-            .zip(self.overrides)
-        {
-            let prepared: Result<PreparedDwelling, HaresError> = (|| {
-                let settings =
-                    DwellingSettings::new(self.sim_config.clone(), overrides, bldg_id, None);
+        let defaults =
+            resolve_defaults(defaults, enable_zip_voltage, &cache).map_err(to_py_err_display)?;
+        let shared_generated: Option<Result<Arc<ParsedSchedule>, HaresError>> =
+            schedule.iter().any(Option::is_none).then(|| {
+                let settings = DwellingSettings::new(sim_config.clone(), None, 0, None);
                 let generation = settings.schedule_generation()?;
-                let weather = weather_handle(weather, &cache)?;
-                let hpxml = hpxml_handle(hpxml, &cache)?;
-                let schedule = schedule
-                    .map(|schedule| schedule_handle(schedule, &weather, &cache))
-                    .transpose()?;
+                ParsedSchedule::generate(
+                    generation.start,
+                    generation.duration,
+                    generation.interval,
+                    &defaults.profiles(),
+                )
+                .map(Arc::new)
+            });
+        let homes: Vec<BatchHomeInput> = hpxml
+            .into_iter()
+            .zip(weather)
+            .zip(schedule)
+            .zip(bldg_ids)
+            .zip(overrides)
+            .map(
+                |((((hpxml, weather), schedule), bldg_id), overrides)| BatchHomeInput {
+                    hpxml,
+                    weather,
+                    schedule,
+                    bldg_id,
+                    overrides,
+                },
+            )
+            .collect();
+
+        SteppableFleet::try_from_prepared(
+            &homes,
+            n_threads,
+            |home| home.bldg_id,
+            |home| {
+                let settings = DwellingSettings::new(
+                    sim_config.clone(),
+                    home.overrides.clone(),
+                    home.bldg_id,
+                    None,
+                );
+                let weather = weather_handle(&home.weather, &cache)?;
+                let hpxml = hpxml_handle(&home.hpxml, &cache)?;
+                let schedule = match &home.schedule {
+                    Some(schedule) => schedule_handle(schedule, &weather, &cache)?,
+                    None => match shared_generated.as_ref() {
+                        Some(Ok(generated)) => Arc::clone(generated),
+                        Some(Err(err)) => return Err(err.clone()),
+                        None => unreachable!(
+                            "shared_generated is populated whenever any home omits a schedule"
+                        ),
+                    },
+                };
                 let inputs = ParsedInputs::from_handles(
                     hpxml,
-                    schedule,
+                    Some(schedule),
                     weather,
                     Arc::clone(&defaults),
-                    Some(generation),
+                    None,
                 )?;
                 Ok(PreparedDwelling { inputs, settings })
-            })();
-            match prepared {
-                Ok(home) => homes.push(home),
-                Err(error) => build_errors.push(DwellingBuildError {
-                    bldg_id,
-                    message: error.to_string(),
-                }),
-            }
-        }
-        Ok((homes, build_errors))
-    }
+            },
+        )
+        .map_err(to_py_err_display)
+    })
 }
 
 /// One home's HPXML handle: a parsed handle is shared as is, a path parses
 /// once per unique path across the batch.
-fn hpxml_handle(arg: HpxmlArg, cache: &ParsedInputsCache) -> Result<Arc<ParsedHpxml>, HaresError> {
+fn hpxml_handle(arg: &HpxmlArg, cache: &ParsedInputsCache) -> Result<Arc<ParsedHpxml>, HaresError> {
     match arg {
-        HpxmlArg::Parsed(handle) => Ok(handle),
-        HpxmlArg::Source(source) => cache.parsed_hpxml(&source),
+        HpxmlArg::Parsed(handle) => Ok(Arc::clone(handle)),
+        HpxmlArg::Source(source) => cache.parsed_hpxml(source),
     }
 }
 
 /// One home's weather handle: a parsed handle is shared as is, a path parses
 /// once per unique file across the batch.
 fn weather_handle(
-    arg: WeatherArg,
+    arg: &WeatherArg,
     cache: &ParsedInputsCache,
 ) -> Result<Arc<ParsedWeather>, HaresError> {
     match arg {
-        WeatherArg::Parsed(handle) => Ok(handle),
-        WeatherArg::Source(source) => cache.parsed_weather(&source),
+        WeatherArg::Parsed(handle) => Ok(Arc::clone(handle)),
+        WeatherArg::Source(source) => cache.parsed_weather(source),
     }
 }
 
@@ -214,13 +209,13 @@ fn weather_handle(
 /// schedule's own series included), a path parses once per unique file
 /// against the home's weather meta.
 fn schedule_handle(
-    arg: ScheduleArg,
+    arg: &ScheduleArg,
     weather: &ParsedWeather,
     cache: &ParsedInputsCache,
 ) -> Result<Arc<ParsedSchedule>, HaresError> {
     match arg {
-        ScheduleArg::Parsed(handle) => Ok(handle),
-        ScheduleArg::Source(source) => cache.parsed_schedule(&source, weather),
+        ScheduleArg::Parsed(handle) => Ok(Arc::clone(handle)),
+        ScheduleArg::Source(source) => cache.parsed_schedule(source, weather),
     }
 }
 

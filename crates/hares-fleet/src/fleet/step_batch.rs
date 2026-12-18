@@ -8,12 +8,13 @@
 //! input leaves every dwelling, the step counter and every buffer exactly as
 //! the caller left them. Once the inputs are proven, the fleet applies them
 //! in home order, steps once through [`SteppableFleet::step_into`], and then
-//! fills every output's rows in parallel. A home whose step failed, whose
-//! observation failed, or whose observation panicked fills its rows with NaN
-//! and lands in the scratch's failure list, while its healthy siblings
-//! complete normally: one home's failure never turns into a batch that looks
-//! like it succeeded, and never into a row carrying the previous step's
-//! values.
+//! fills every output's rows in parallel. An ordinary observation error
+//! NaN-fills only that failed output's row and records a failure for that
+//! output, whereas a step failure fills every output's row with NaN and an
+//! observation panic marks the home failed and NaN-fills that output and all
+//! subsequent outputs, while its healthy siblings complete normally: one
+//! home's failure never turns into a batch that looks like it succeeded, and
+//! never into a row carrying the previous step's values.
 
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, PoisonError};
@@ -121,9 +122,11 @@ impl SteppableFleet {
     /// output buffer untouched.
     ///
     /// A validated step then applies the inputs, steps once, and observes.
-    /// Homes are isolated from each other: a home whose step fails, whose
-    /// observation fails or whose observation panics has its rows filled with
-    /// NaN and is reported through [`BatchStepScratch::failures`], while the
+    /// Homes are isolated from each other: an ordinary observation error
+    /// NaN-fills only that failed output's row, whereas a step failure
+    /// NaN-fills every output's row and an observation panic marks the home
+    /// failed and NaN-fills that output and all subsequent outputs. Every
+    /// failure is reported through [`BatchStepScratch::failures`], while the
     /// remaining homes complete normally.
     ///
     /// # Errors

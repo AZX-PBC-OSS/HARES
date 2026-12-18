@@ -523,39 +523,16 @@ fn validate_plan_row(
     prepared: &mut PreparedActionRow,
 ) -> Result<u64, String> {
     let guard = dwelling.acquire_string().map_err(|failure| failure.msg())?;
-    for column in plan.deadband_columns() {
-        let (min, max) = guard
-            .band_range_of(&column.equipment)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| {
-                format!(
-                    "equipment {:?} has no thermostat band for a deadband_c action",
-                    column.equipment
-                )
-            })?;
-        let (low, high) = column.bounds;
-        if low < min || high > max {
-            return Err(format!(
-                "action_bounds for {}.{} are ({low}, {high}), outside the ({min}, {max}) band \
-                 range of its thermostat in this dwelling; bounds are per call, so every \
-                 dwelling's unit must hold them",
-                column.equipment, column.field,
-            ));
-        }
-    }
-    let clamped_count = plan
-        .prepare_row(raw, prepared)
-        .map_err(|err| err.to_string())?;
-    plan.try_for_each_signal(prepared, |equipment, signal| {
+    plan.validate_row_with_check(&guard, raw, prepared, |equipment, signal| {
         let (result, recorded) =
-            dwelling.scope_equipment_error(|| guard.check_control(equipment, &signal));
+            dwelling.scope_equipment_error(|| guard.check_control(equipment, signal));
         debug_assert!(
             result.is_err() || recorded.is_none(),
             "queue-time control validation recorded an exception but returned success"
         );
-        result.map_err(|err| err.to_string())
-    })?;
-    Ok(clamped_count)
+        result
+    })
+    .map_err(|err| err.to_string())
 }
 
 /// Run one environment's detached execution. For a non-empty action row, the

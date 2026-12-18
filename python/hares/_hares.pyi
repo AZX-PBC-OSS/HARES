@@ -4679,6 +4679,7 @@ class FleetObservationPlan:
     def fields(self) -> list[str]: ...
     @property
     def field_units(self) -> list[str]: ...
+    def __repr__(self) -> str: ...
 
 class SteppableFleet:
     @classmethod
@@ -4714,7 +4715,9 @@ class SteppableFleet:
         schedule generated from the default profiles), one path or
         ``ParsedSchedule`` broadcast over every home, or one entry per home
         where an entry may be ``None`` for a generated schedule on that
-        home. ``bldg_ids`` defaults to each document's zero-based position;
+        home. ``defaults`` supplies the shared defaults directory path or
+        ``ParsedDefaults`` handle (the packaged defaults tree when omitted).
+        ``bldg_ids`` defaults to each document's zero-based position;
         ``overrides`` is one dict (or ``None``) per home. An already-parsed
         handle is used as parsed: the file it came from is never read again,
         so a handle whose source has moved or been removed still builds.
@@ -4727,12 +4730,12 @@ class SteppableFleet:
 
         ``enable_zip_voltage=True`` runs the defaults tree's voltage-
         dependent ZIP table (conservation voltage reduction response);
-        ``False`` runs constant active and reactive power across every
-        class the tree resolves, including custom rows. Typed HVAC
-        carries further documented physical voltage terms outside the
-        defaults ZIP table (fan and pump motor rows and the resistive
-        ``P = V^2/R`` deep-sag share); those are model physics and keep
-        their voltage response either way.
+        ``False`` rewrites every defaults-carried primary equipment row to
+        constant active and reactive power (including custom rows,
+        gas-furnace blower rows, and gas-boiler pump rows), while hard-coded
+        secondary motor rows (``FAN_MOTOR_ZIP``/``LOOP_PUMP_ZIP`` on
+        electric HVAC, AC, and heat pumps) and direct resistive
+        ``P = V^2/R`` deep-sag physics remain outside the defaults table.
 
         An empty ``hpxml_paths``, a per-home sequence whose length differs
         from the batch, an invalid simulation span and a negative
@@ -4771,8 +4774,11 @@ class SteppableFleet:
         Every supplied buffer is validated before anything changes: native
         float64, C-contiguity, alignment when non-empty, writable outputs,
         exact 1-D/2-D shapes, matching ``actions``/``action_plan`` pairing,
-        and pairwise non-overlap across all input and output buffers. The
-        caller contract: no other Python thread may access any supplied
+        and pairwise non-overlap across all input and output buffers. Action
+        rows targeting missing equipment, deadband-band violations, and
+        fleets whose health policy sets ``max_clamped_actions`` are also
+        rejected atomically with ``ValueError`` before any dwelling mutates.
+        The caller contract: no other Python thread may access any supplied
         buffer or an alias until the call returns.
 
         Returns one ``FleetStepError`` per failed dwelling or observation
