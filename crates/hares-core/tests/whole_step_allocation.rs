@@ -1137,3 +1137,125 @@ fn the_sequential_multi_system_step_allocates_nothing_in_steady_state() {
         after - before,
     );
 }
+
+/// Active IEEE 1547-2018 Volt-VAR and Volt-Watt steady-state allocation guard:
+/// runs the `cz6b_pv_battery_ev` multi-DER roster (PV, Battery, V2G EV) with
+/// both voltage-response curves active at `1.08 pu` (driving Volt-VAR reactive
+/// absorption, Volt-Watt active curtailment, VA-circle limiting, reactive
+/// headroom clamping, signed storage composition, and resolved priority
+/// refresh on every step). After a two-day warm-in settles one-time
+/// registrations, the 96-step window must allocate nothing while proving
+/// active DER voltage response on all three DERs.
+#[test]
+fn the_active_der_voltage_response_step_allocates_nothing_in_steady_state() {
+    use hares_types::{ControlSignal, telemetry_keys as tk};
+
+    let profile = common::der_voltage_profile(5.0);
+    let mut dwelling =
+        common::build_multi_der_dwelling("2023-06-01T00:00:00-07:00", 288 * 900, 900, &profile);
+    let (pv_name, bat_name, ev_name) = common::multi_der_names(&dwelling);
+
+    // Confirm all three DERs carry both Volt-VAR and Volt-Watt curves.
+    for name in [&pv_name, &bat_name, &ev_name] {
+        let entry = dwelling
+            .resolved_model()
+            .equipment
+            .iter()
+            .find(|e| &e.name == name)
+            .unwrap_or_else(|| panic!("{name} must be in resolved_model"));
+        let der = entry
+            .der_1547
+            .unwrap_or_else(|| panic!("{name} must carry a resolved der_1547 profile"));
+        assert!(der.volt_var.is_some(), "{name} must configure Volt-VAR");
+        assert!(der.volt_watt.is_some(), "{name} must configure Volt-Watt");
+    }
+
+    dwelling
+        .set_grid_voltage(1.08)
+        .expect("overvoltage override accepted");
+    dwelling
+        .apply_control_validated(
+            &bat_name,
+            ControlSignal::PowerSetpoint {
+                active_power_w: -2_000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            },
+            None,
+        )
+        .expect("battery discharge setpoint accepted");
+    dwelling
+        .apply_control_validated(
+            &ev_name,
+            ControlSignal::PowerSetpoint {
+                active_power_w: -3_000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            },
+            None,
+        )
+        .expect("EV export setpoint accepted");
+
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 192, "DER warm-in");
+
+    let mut pv_vv_steps = 0usize;
+    let mut bat_vv_steps = 0usize;
+    let mut ev_vv_steps = 0usize;
+    let mut vw_active_steps = 0usize;
+    let mut nonzero_q_steps = 0usize;
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    for step in 0..96 {
+        dwelling
+            .step_into(&mut step_result)
+            .unwrap_or_else(|err| panic!("DER asserted step {step} fails: {err:?}"));
+        let mut net_q_var = 0.0;
+        for eq in dwelling.equipment() {
+            net_q_var += eq.core_output().flows.reactive_power_var.unwrap_or(0.0);
+            let name = eq.descriptor().name.as_str();
+            let vv = eq.telemetry().get(tk::DER1547_VV_Q_PU).unwrap_or(0.0);
+            let vw = eq.telemetry().get(tk::DER1547_VW_LIMIT_PU).unwrap_or(0.0);
+            let src = eq.telemetry().get(tk::Q_SOURCE).unwrap_or(0.0);
+            if name == pv_name && vv.abs() > 0.1 && (src - 4.0).abs() < 1e-9 {
+                pv_vv_steps += 1;
+            }
+            if name == bat_name && vv.abs() > 0.1 && (src - 4.0).abs() < 1e-9 {
+                bat_vv_steps += 1;
+            }
+            if name == ev_name && vv.abs() > 0.1 && (src - 4.0).abs() < 1e-9 {
+                ev_vv_steps += 1;
+            }
+            if (name == pv_name || name == bat_name || name == ev_name) && vw > 0.0 && vw < 1.0 {
+                vw_active_steps += 1;
+            }
+        }
+        if net_q_var.abs() > 100.0 {
+            nonzero_q_steps += 1;
+        }
+    }
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    assert!(
+        pv_vv_steps > 0 && bat_vv_steps > 0 && ev_vv_steps > 0,
+        "precondition: all three DERs must run active Volt-VAR during the window \
+         (pv={pv_vv_steps}, bat={bat_vv_steps}, ev={ev_vv_steps})"
+    );
+    assert!(
+        vw_active_steps > 0,
+        "precondition: Volt-Watt ceiling must be active during the window"
+    );
+    assert!(
+        nonzero_q_steps > 0,
+        "precondition: dwelling must carry nonzero reactive power during the window"
+    );
+    assert_eq!(
+        after - before,
+        0,
+        "the active DER Volt-VAR / Volt-Watt step allocated {} times over 96 \
+         steady-state steps",
+        after - before,
+    );
+}

@@ -36,6 +36,7 @@ mod py_metrics;
 mod py_output_decl;
 mod py_pv_sizing;
 mod py_report;
+mod py_resolved;
 mod py_result;
 mod py_scenario;
 mod py_schema;

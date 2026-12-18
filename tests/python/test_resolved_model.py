@@ -16,10 +16,15 @@ from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER, make_dwelli
 from hares import Dwelling, DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
 from hares._hares import HaresConfigError
 from hares._hares_types import (
+    ResolvedDer1547Dict,
     ResolvedElectricalServiceDict,
+    ResolvedEquipmentDict,
     ResolvedOverhangDict,
+    ResolvedParameterDict,
     ResolvedZoneDict,
     TelemetryZoneDict,
+    VoltVarCurveDict,
+    VoltWattCurveDict,
 )
 
 
@@ -164,7 +169,7 @@ def test_resolved_model_boundaries_layers_sum_to_the_effective_resistance():
     model = read_back()
     checked = 0
     for boundary in model["boundaries"]:
-        if boundary["kind"] in ("slab", "window", "skylight"):
+        if boundary["kind"] in ("Slab", "Window", "Skylight"):
             continue
         if boundary["r_source"] == "ISO 13370 foundation wall":
             # The below-grade wall reports its ISO zone-to-ground resistance
@@ -325,8 +330,8 @@ def test_resolved_model_lut_is_none_for_non_lut_boundaries():
     and the ISO 13370 slab. At least one opaque boundary carries provenance,
     so the ``None`` assertions are not vacuous."""
     model = read_back()
-    windows = [b for b in model["boundaries"] if b["kind"] == "window"]
-    slabs = [b for b in model["boundaries"] if b["kind"] == "slab"]
+    windows = [b for b in model["boundaries"] if b["kind"] == "Window"]
+    slabs = [b for b in model["boundaries"] if b["kind"] == "Slab"]
     assert windows, "the fixture has windows"
     assert slabs, "the fixture has a slab"
     assert all(b["lut"] is None for b in windows + slabs)
@@ -339,7 +344,7 @@ def test_resolved_model_slab_reports_the_iso13370_r_source():
     capacitance (the base dwelling's slab is concrete, so exactly one
     capacitor survives the massless ISO soil outside it)."""
     model = read_back()
-    slabs = [b for b in model["boundaries"] if b["kind"] == "slab"]
+    slabs = [b for b in model["boundaries"] if b["kind"] == "Slab"]
     assert slabs, "the fixture has a slab"
     for slab in slabs:
         assert slab["r_source"] == "ISO 13370 slab"
@@ -1229,3 +1234,121 @@ def test_resolved_electrical_service_updates_live_after_mutations():
         "busbar_rating_a": None,
     }
     assert set(replaced) == set(get_type_hints(ResolvedElectricalServiceDict))
+
+
+# ---------------------------------------------------------------------------
+# Resolved DER metadata
+# ---------------------------------------------------------------------------
+
+
+def test_resolved_model_exposes_live_der_metadata():
+    """Every equipment entry carries the live DER read-back: the apparent
+    rating and the resolved grid-code profile, both ``None`` for equipment
+    that models no DER."""
+    from hares import PV, Battery
+
+    dwelling = make_dwelling(duration_s=300, time_res_s=60)
+    dwelling.add_pv(
+        PV(
+            "TestPV",
+            capacity_w=5000,
+            tilt=30.0,
+            azimuth=180.0,
+            inverter_capacity_va=5550,
+            der_1547={
+                "category": "III",
+                "volt_var": {"open_loop_response_time_s": 2.0},
+                "volt_watt": {"open_loop_response_time_s": 3.0},
+            },
+        )
+    )
+    dwelling.add_battery(
+        Battery(
+            "TestBattery",
+            capacity_j=36_000_000,
+            max_charge_w=5000,
+            max_discharge_w=5000,
+            inverter_capacity_va=7000,
+            der_1547={"category": "III", "volt_var": {}},
+        )
+    )
+
+    model = dwelling.resolved_model()
+    entries = names(model)
+    equipment_keys = set(get_type_hints(ResolvedEquipmentDict))
+    der_keys = set(get_type_hints(ResolvedDer1547Dict))
+    volt_var_keys = set(get_type_hints(VoltVarCurveDict))
+    volt_watt_keys = set(get_type_hints(VoltWattCurveDict))
+    parameter_keys = set(get_type_hints(ResolvedParameterDict))
+    for entry in model["equipment"]:
+        assert set(entry) == equipment_keys, entry["name"]
+        for parameter in entry["parameters"]:
+            assert set(parameter) == parameter_keys, entry["name"]
+
+    pv = entries["TestPV"]
+    assert pv["inverter_capacity_va"] == 5550.0
+    pv_der = pv["der_1547"]
+    assert pv_der is not None
+    assert set(pv_der) == der_keys
+    assert pv_der["grid_code"] == "ieee_1547_cat_iii"
+    assert pv_der["technology"] == "non_synchronous"
+    assert pv_der["inverter_priority"] == "Var"
+    assert pv_der["volt_var"] is not None
+    assert set(pv_der["volt_var"]) == volt_var_keys
+    assert pv_der["volt_var"]["v4_pu"] == pytest.approx(1.08)
+    assert pv_der["volt_var"]["q4_pu"] == pytest.approx(-0.44)
+    assert pv_der["volt_var"]["open_loop_response_time_s"] == 2.0
+    assert pv_der["volt_var"]["q_at_night"] is False
+    assert pv_der["volt_watt"] is not None
+    assert set(pv_der["volt_watt"]) == volt_watt_keys
+    assert pv_der["volt_watt"]["p2_pu"] == pytest.approx(0.0)
+    assert pv_der["volt_watt"]["open_loop_response_time_s"] == 3.0
+
+    battery = entries["TestBattery"]
+    assert battery["inverter_capacity_va"] == 7000.0
+    battery_der = battery["der_1547"]
+    assert battery_der is not None
+    assert battery_der["technology"] == "energy_storage"
+    assert battery_der["inverter_priority"] == "Var"
+    assert battery_der["volt_var"]["q_at_night"] is True
+    assert battery_der["volt_watt"] is None
+
+    furnace = entries["Gas Furnace"]
+    assert furnace["inverter_capacity_va"] is None
+    assert furnace["der_1547"] is None
+
+
+def test_resolved_model_tracks_runtime_inverter_priority():
+    """The live DER read-back follows a priority pin applied by control
+    dispatch, not just the profile priority captured at assembly."""
+    from hares import Battery, ControlSignal, InverterPriority
+
+    dwelling = make_dwelling(duration_s=300, time_res_s=60)
+    dwelling.add_battery(
+        Battery(
+            "TestBattery",
+            capacity_j=36_000_000,
+            max_charge_w=5000,
+            max_discharge_w=5000,
+            inverter_capacity_va=7000,
+            bms_mode="Manual",
+            der_1547={
+                "category": "III",
+                "volt_var": {},
+                "priority": "Watt",
+            },
+        )
+    )
+    initial = names(dwelling.resolved_model())["TestBattery"]["der_1547"]
+    assert initial is not None
+    assert initial["inverter_priority"] == "Watt"
+
+    dwelling.apply_control(
+        "TestBattery",
+        ControlSignal.inverter_priority_mode(InverterPriority.Var),
+    )
+    dwelling.step()
+
+    pinned = names(dwelling.resolved_model())["TestBattery"]["der_1547"]
+    assert pinned is not None
+    assert pinned["inverter_priority"] == "Var"

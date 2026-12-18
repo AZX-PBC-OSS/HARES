@@ -662,6 +662,35 @@ impl Equipment for HeatPumpHeaterCore {
         self.save_state()
     }
 
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        crate::serial::save_core_rollback(
+            self.save_state()?,
+            &self.core_output,
+            &self.telemetry,
+            (self.hvac.force_ideal_capacity, self.last_backup_er_w),
+            "HeatPumpHeater rollback",
+        )
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+        crate::serial::rollback_core_envelope::<(bool, Option<f64>), _>(
+            state,
+            "HeatPumpHeater rollback",
+            self.descriptor.id,
+            |env| {
+                self.load_state(&env.checkpoint)?;
+                self.hvac.force_ideal_capacity = env.extra.0;
+                self.last_backup_er_w = env.extra.1;
+                crate::serial::restore_telemetry_values(
+                    &mut self.telemetry,
+                    &env.telemetry_entries,
+                );
+                self.core_output = env.core_output;
+                Ok(())
+            },
+        )
+    }
+
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
         self.load_state(state)
     }

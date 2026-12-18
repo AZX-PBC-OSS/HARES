@@ -2,13 +2,18 @@
 //! computed at assembly, after defaults, autosizing and overrides and
 //! before warm-up, and read back through [`crate::Dwelling::resolved_model`]
 //! and `DwellingBlueprint::validate` (the runtime-memory ledger's read-back
-//! entry). SI units throughout the parameter values.
+//! entry). SI units throughout the parameter values. Live roster changes
+//! keep the equipment entries aligned. Live DER updates, runtime priority
+//! dispatch, and checkpoint/fleet restores refresh DER metadata without
+//! moving assembly-time parameters; replacement rebuilds the equipment's
+//! whole entry.
 
 use chrono::NaiveDateTime;
 use hares_envelope::NaturalVentilationConfig;
 use hares_envelope::boundary_rc::{
     BoundaryDiagnostic, BoundaryInput, ExteriorTarget, cut_same_zone_fin, plan_material_layers,
 };
+use hares_equipment::Equipment;
 use hares_input::hpxml::BoundaryType;
 use hares_input::hpxml::ZoneType;
 use hares_input::{SetpointSource, SiteLocation};
@@ -16,6 +21,11 @@ use hares_physics::natural_ventilation::OpeningSpec;
 use hares_types::{
     ElectricalService, EndUse, EquipmentId, HaresError, ResolvedParameter, Warning, ZoneId,
 };
+
+/// The live DER grid-code read-back a [`ResolvedEquipment`] carries, so a
+/// caller reading [`ResolvedEquipment::der_1547`] does not need to import
+/// `hares-equipment` directly.
+pub use hares_equipment::ResolvedDer1547;
 
 /// The envelope LUT provenance types a [`ResolvedBoundary::lut`] carries, so a
 /// caller reads a boundary's selected construction through [`crate::resolved`]
@@ -121,6 +131,9 @@ pub struct ResolvedEquipment {
     pub name: String,
     pub id: EquipmentId,
     pub end_use: EndUse,
+    /// The equipment's resolved parameters. A live DER update or checkpoint
+    /// restore never moves these; the DER metadata below is refreshed instead.
+    /// Equipment replacement rebuilds them from the replacement.
     pub parameters: Vec<ResolvedParameter>,
     /// The active heating-side setpoint source, copied from the spec the
     /// schedule resolution stamped (`SetpointSource`, the inputs ledger's
@@ -128,6 +141,82 @@ pub struct ResolvedEquipment {
     pub heating_setpoint: Option<SetpointSource>,
     /// The active cooling-side setpoint source.
     pub cooling_setpoint: Option<SetpointSource>,
+    /// The live inverter or EVSE apparent-power rating in VA for PV, battery,
+    /// and EV equipment (including unidirectional EVs, which always report
+    /// their live `charger_capacity_va`), or `None` for all other equipment.
+    /// This field is not a DER export-capability sentinel; check `der_1547`
+    /// for whether a grid-code layer is configured.
+    pub inverter_capacity_va: Option<f64>,
+    /// The DER's live grid-code configuration and effective voltage-response
+    /// curves, or `None` for equipment with no configured grid-code layer.
+    pub der_1547: Option<ResolvedDer1547>,
+}
+
+impl ResolvedEquipment {
+    /// Assembles one equipment's read-back entry, deriving its live DER
+    /// metadata from the equipment itself.
+    pub(crate) fn from_equipment(
+        eq: &dyn Equipment,
+        heating_setpoint: Option<SetpointSource>,
+        cooling_setpoint: Option<SetpointSource>,
+    ) -> Self {
+        let desc = eq.descriptor();
+        Self {
+            name: desc.name.clone(),
+            id: desc.id,
+            end_use: desc.end_use.clone(),
+            parameters: eq.resolved_parameters(),
+            heating_setpoint,
+            cooling_setpoint,
+            inverter_capacity_va: eq.inverter_capacity_va(),
+            der_1547: eq.resolved_der(),
+        }
+    }
+
+    /// Rebuilds a replaced equipment's entry. A previous spec's setpoint
+    /// source survives only when the replacement reuses its name and serves
+    /// the same thermostat axis.
+    pub(crate) fn from_replacement(eq: &dyn Equipment, previous: Option<&Self>) -> Self {
+        let same_name = previous.is_some_and(|entry| entry.name == eq.descriptor().name);
+        let thermostat_axes = eq.thermostat_axes();
+        let heating_setpoint = if same_name
+            && thermostat_axes.is_some_and(|axes| axes.serves(hares_types::ThermostatAxis::Heating))
+        {
+            previous.and_then(|entry| entry.heating_setpoint.clone())
+        } else {
+            None
+        };
+        let cooling_setpoint = if same_name
+            && thermostat_axes.is_some_and(|axes| axes.serves(hares_types::ThermostatAxis::Cooling))
+        {
+            previous.and_then(|entry| entry.cooling_setpoint.clone())
+        } else {
+            None
+        };
+        Self::from_equipment(eq, heating_setpoint, cooling_setpoint)
+    }
+}
+
+/// The live DER metadata captured from one equipment so a Phase-2 restore
+/// commit can assign it without calling into the equipment or allocating.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResolvedEquipmentDer {
+    pub(crate) inverter_capacity_va: Option<f64>,
+    pub(crate) der_1547: Option<ResolvedDer1547>,
+}
+
+impl ResolvedEquipmentDer {
+    pub(crate) fn capture(eq: &dyn Equipment) -> Self {
+        Self {
+            inverter_capacity_va: eq.inverter_capacity_va(),
+            der_1547: eq.resolved_der(),
+        }
+    }
+
+    pub(crate) fn apply(self, entry: &mut ResolvedEquipment) {
+        entry.inverter_capacity_va = self.inverter_capacity_va;
+        entry.der_1547 = self.der_1547;
+    }
 }
 
 /// Where a boundary's resistance came from: the winner of the opaque-R

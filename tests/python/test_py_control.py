@@ -251,6 +251,13 @@ class TestControlSignalConstructors:
         assert "ModeOverrideRelease" in repr(ControlSignal.mode_override_release())
         assert "ModeOverrideRelease" in repr(Signal.mode_override_release())
 
+    def test_reactive_mode_release_form_carries_nothing(self):
+        d = ControlSignal.reactive_mode_release().to_dict()
+        assert d == {"type": "ReactiveModeRelease"}
+        assert ControlSignal.from_dict(d).to_dict() == d
+        assert "ReactiveModeRelease" in repr(ControlSignal.reactive_mode_release())
+        assert "ReactiveModeRelease" in repr(Signal.reactive_mode_release())
+
     def test_thermal_setpoint_delta(self):
         sig = ControlSignal.thermal_setpoint_delta(
             heating_delta_c=1.0, cooling_delta_c=-0.5
@@ -491,18 +498,20 @@ class TestControlSignalFromDict:
         sig = ControlSignal.from_dict(d)
         assert sig.to_dict()["heating_setpoint_c"] == 20.0
 
-    def test_from_dict_all_26_variants(self):
+    def test_from_dict_covers_every_variant(self):
         variants = [
             {"type": "PowerSetpoint", "active_power_w": 1.0},
             {"type": "ThermalSetpoint", "heating_setpoint_c": 20.0},
             {"type": "ThermalSetpointDelta", "heating_delta_c": 1.0},
             {"type": "HumiditySetpoint", "target_rh": 50.0},
             {"type": "PowerLimit", "max_power_w": 5000.0},
+            {"type": "ChargePowerLimit", "max_charge_w": 3000.0},
             {"type": "DutyCycle", "on_fraction": 0.5},
             {"type": "GridConnect", "connected": True},
             {"type": "SelfConsumption", "enabled": True, "solar_only_charging": True},
             {"type": "CurtailmentPercent", "percent": 50.0},
             {"type": "ReactiveSetpoint", "var": 1.0},
+            {"type": "ReactiveModeRelease"},
             {"type": "PowerFactorSetpoint", "power_factor": 0.95},
             {"type": "InverterPriorityMode", "priority": "Watt"},
             {"type": "SOCTarget", "target_soc": 0.8},
@@ -517,13 +526,57 @@ class TestControlSignalFromDict:
             {"type": "EvDrive", "energy_j": 1.8e7},
             {"type": "EvAwayCharge", "power_w": 11_500.0},
             {"type": "EvSetReadyBy", "departure_hour": 7.0, "target_soc": 0.85},
+            {"type": "EvClearReadyBy"},
             {"type": "EventDelay", "delay_s": 300.0},
             {"type": "MaxCapacityFraction", "fraction": 0.5},
+            {"type": "NonHvacZoneInput", "zone": 1, "watts": 250.0},
         ]
-        assert len(variants) == 26
+        assert len(variants) == 30
+        assert len({v["type"] for v in variants}) == 30
+        exact_round_trip_types = {
+            "ChargePowerLimit",
+            "NonHvacZoneInput",
+            "ReactiveSetpoint",
+            "ReactiveModeRelease",
+            "PowerFactorSetpoint",
+            "InverterPriorityMode",
+        }
         for v in variants:
             sig = ControlSignal.from_dict(v)
-            assert sig.to_dict()["type"] == v["type"]
+            as_dict = sig.to_dict()
+            assert as_dict["type"] == v["type"]
+            if v["type"] in exact_round_trip_types:
+                assert as_dict == v, (
+                    f"{v['type']} decoded payload must match input literal"
+                )
+            assert ControlSignal.from_dict(as_dict).to_dict() == as_dict
+
+    def test_from_dict_charge_power_limit_and_non_hvac_zone_input_validation(self):
+        # ChargePowerLimit accepts absent or None max_charge_w (clears cap).
+        cleared = ControlSignal.from_dict({"type": "ChargePowerLimit"})
+        assert cleared.to_dict() == {"type": "ChargePowerLimit"}
+        cleared_none = ControlSignal.from_dict(
+            {"type": "ChargePowerLimit", "max_charge_w": None}
+        )
+        assert cleared_none.to_dict() == {"type": "ChargePowerLimit"}
+        with pytest.raises(ValueError, match="max_charge_w"):
+            ControlSignal.from_dict({"type": "ChargePowerLimit", "max_charge_w": -1.0})
+        with pytest.raises(ValueError, match="max_charge_w"):
+            ControlSignal.from_dict(
+                {"type": "ChargePowerLimit", "max_charge_w": float("nan")}
+            )
+
+        # NonHvacZoneInput requires a non-bool integer zone id and finite watts.
+        with pytest.raises(ValueError, match="zone"):
+            ControlSignal.from_dict({"type": "NonHvacZoneInput", "watts": 100.0})
+        with pytest.raises(ValueError, match="zone"):
+            ControlSignal.from_dict(
+                {"type": "NonHvacZoneInput", "zone": True, "watts": 100.0}
+            )
+        with pytest.raises(ValueError, match="watts"):
+            ControlSignal.from_dict(
+                {"type": "NonHvacZoneInput", "zone": 1, "watts": float("inf")}
+            )
 
     def test_from_dict_accepts_string_mode(self):
         d = {"type": "ModeOverride", "mode": "Heating"}
@@ -787,6 +840,12 @@ class TestControlSignalRoundTrip:
         round_trip = ControlSignal.from_dict(d)
         assert round_trip.to_dict() == d
 
+    def test_reactive_mode_release_round_trip(self):
+        original = ControlSignal.reactive_mode_release()
+        d = original.to_dict()
+        round_trip = ControlSignal.from_dict(d)
+        assert round_trip.to_dict() == d
+
     def test_power_factor_setpoint_round_trip(self):
         original = ControlSignal.power_factor_setpoint(0.95)
         d = original.to_dict()
@@ -828,6 +887,10 @@ class TestControlSignalRepr:
             (lambda: ControlSignal.self_consumption(True, True), "SelfConsumption"),
             (lambda: ControlSignal.curtailment_percent(50.0), "CurtailmentPercent"),
             (lambda: ControlSignal.reactive_setpoint(var=1.0), "ReactiveSetpoint"),
+            (
+                lambda: ControlSignal.reactive_mode_release(),
+                "ReactiveModeRelease",
+            ),
             (lambda: ControlSignal.power_factor_setpoint(0.95), "PowerFactorSetpoint"),
             (
                 lambda: ControlSignal.inverter_priority_mode(InverterPriority.Watt),
@@ -956,6 +1019,10 @@ class TestNewSignalConstructors:
     def test_reactive_setpoint(self):
         sig = Signal.reactive_setpoint(var=1.0)
         assert "ReactiveSetpoint" in repr(sig)
+
+    def test_reactive_mode_release(self):
+        sig = Signal.reactive_mode_release()
+        assert "ReactiveModeRelease" in repr(sig)
 
     def test_power_factor_setpoint(self):
         sig = Signal.power_factor_setpoint(0.95)
@@ -1088,6 +1155,16 @@ class TestNewDispatchRequestConstructors:
         req = DispatchRequest.reactive_setpoint(target="inverter", var=2.0)
         assert req.target == "inverter"
         assert "ReactiveSetpoint" in repr(req.signal)
+
+    def test_reactive_mode_release(self):
+        req = DispatchRequest.reactive_mode_release(target="inverter")
+        assert req.target == "inverter"
+        assert req.priority == Priority.Schedule
+        assert "ReactiveModeRelease" in repr(req.signal)
+
+    def test_reactive_mode_release_carries_a_priority(self):
+        req = DispatchRequest.reactive_mode_release("inverter", priority=Priority.Grid)
+        assert req.priority == Priority.Grid
 
     def test_power_factor_setpoint(self):
         req = DispatchRequest.power_factor_setpoint("inverter", 0.9)

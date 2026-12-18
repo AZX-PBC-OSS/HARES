@@ -48,13 +48,22 @@ use hares_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::serial::restore_telemetry_values;
 use crate::{
-    Equipment, EquipmentConfig, EquipmentRegistry, EquipmentSiteExportAllowances, load_versioned,
-    try_save_versioned,
+    ComponentRollback, Equipment, EquipmentConfig, EquipmentRegistry,
+    EquipmentSiteExportAllowances, load_versioned, try_save_versioned,
 };
 
 use crate::config::constructor_equipment_id;
-use crate::der1547::{Der1547Controller, Der1547State, trip_reason};
+use crate::der1547::{
+    Der1547Controller, Der1547ControllerSnapshot, DerRating, DerUpdate, ResolvedDer1547,
+    trip_reason,
+};
+use crate::der1547_voltage::{
+    PowerWindow, Q_SOURCE_POWER_SETPOINT, Q_SOURCE_REACTIVE_SETPOINT, ReactiveControlMode,
+    compose_power_reference_w, reactive_q_source_code,
+};
+use crate::inverter_limit::enforce_apparent_power_circle;
 
 /// Nominal operating cell temperature for SAM PVWatts v8 open-rack (array_type=0).
 ///
@@ -126,27 +135,37 @@ const NOCT_WIND_COEFFICIENT: f64 = 3.8;
 struct PvCheckpoint {
     power_limit_w: Option<f64>,
     curtailment_fraction: f64,
-    /// Reactive-power override [kVAR]. `None` = no override (baseline
+    /// Reactive-power override [var]. `None` = no override (baseline
     /// power-factor path); `Some(0.0)` is a commanded zero and forces Q = 0.
     q_setpoint_var: Option<f64>,
-    inverter_priority: InverterPriority,
+    /// v7: the live inverter priority, when a runtime
+    /// [`ControlSignal::InverterPriorityMode`] pinned one. `None` keeps the
+    /// priority the live `der_1547` profile resolves.
+    inverter_priority_override: Option<InverterPriority>,
     power_factor: f64,
     soiling_config: Option<soiling::SoilingConfig>,
     soiling_state: Option<soiling::SoilingState>,
-    /// v3: whether an explicit Q override is active (distinct from `q_setpoint_var == Some(0.0)`).
-    q_setpoint_active: bool,
     /// v4: source of the active Q override (0 = none, 1 = ReactiveSetpoint,
     /// 3 = PowerSetpoint.reactive_power_var). Must be persisted alongside
-    /// `q_setpoint_active`: it is a derived field that drives `q_source`
-    /// telemetry and the ReactiveSetpoint invariant, so restoring
-    /// `q_setpoint_active` without it would leave a stale live value after a
+    /// the external reactive setpoint: it is a derived field that drives
+    /// `q_source` telemetry and the ReactiveSetpoint invariant, so restoring
+    /// the setpoint without it would leave a stale live value after a
     /// checkpoint load onto already-stepped equipment.
     q_setpoint_source: u8,
-    /// v5: the IEEE 1547 layer's run state (trip timers, the trip latch,
-    /// the enter-service accumulation, the frequency-droop latch) and the
-    /// unconfigured layer's excursion count and warn latch. A checkpoint
-    /// taken mid-disturbance restores the inverter's exact 1547 state.
-    der1547_state: Der1547State,
+    /// v7: which reactive authority drives the inverter, so a released or
+    /// externally commanded inverter resumes the same authority.
+    reactive_mode: ReactiveControlMode,
+    /// v8: the reactive source published by the last step. This is distinct
+    /// from the live authority because a between-step command does not
+    /// rewrite telemetry until the next step.
+    q_source: f64,
+    /// v7: the live apparent-power rating [VA], which a live reconfiguration
+    /// may have changed since the equipment was built.
+    inverter_capacity_va: f64,
+    /// v7: the live grid-code controller (profile, run state and
+    /// voltage-response filters), absent when the layer was removed by a live
+    /// reconfiguration.
+    der1547: Option<Der1547ControllerSnapshot>,
     der1547_unconfigured_excursions: u32,
     der1547_unconfigured_warned: bool,
     der1547_unconfigured_in_excursion: bool,
@@ -231,6 +250,23 @@ pub struct PV {
     inverter_efficiency: f64,
     /// AC output cap imposed by physical inverter size (DC/AC ratio scenarios).
     inverter_capacity_w: Option<f64>,
+    /// The inverter's apparent-power rating [VA]: the base the Volt-VAR
+    /// request converts to bus var and, while a voltage response is
+    /// configured, the circle its output is limited to. The no-curve legacy
+    /// limit keeps using the active-power rating. Resolved at init from
+    /// `PvConfig::inverter_capacity_va`, defaulting to
+    /// the effective active-power rating, and changed live by
+    /// [`Equipment::update_der`].
+    inverter_capacity_va: f64,
+    /// The active-power base the grid-code response ramps against, resolved
+    /// once at init before the inverter-capacity default so the legacy scalar
+    /// path keeps its nameplate-times-efficiency base. A live DER
+    /// reconfiguration scales by this same rating.
+    der_active_rating_w: f64,
+    /// The nominal frequency of the service the dwelling is connected to:
+    /// the profile a live [`Equipment::update_der`] installs must match it,
+    /// exactly as the initial profile did.
+    service_nominal_freq_hz: f64,
     /// The resolved part-load inverter model. `None` keeps the scalar
     /// `inverter_efficiency` path (and the legacy 0-ULP arithmetic).
     inverter_model: Option<ResolvedInverterModel>,
@@ -239,26 +275,32 @@ pub struct PV {
     /// the only ceiling.
     export_limit_w: Option<f64>,
     power_factor: f64,
+    /// The config's displacement power factor: the Automatic mode baseline a
+    /// [`ControlSignal::ReactiveModeRelease`] restores. `power_factor` carries
+    /// the live value a `PowerFactorSetpoint` commanded.
+    baseline_power_factor: f64,
     power_limit_w: Option<f64>,
     curtailment_fraction: f64,
-    inverter_priority: InverterPriority,
+    /// The live inverter priority a runtime
+    /// [`ControlSignal::InverterPriorityMode`] pinned, if any. `None` keeps the
+    /// priority the live `der_1547` profile resolves, which is `Var` for a
+    /// profile with a Volt-VAR curve and `Watt` otherwise.
+    inverter_priority_override: Option<InverterPriority>,
     inverter_min_pf: Option<f64>,
     /// Memo of `inverter_min_pf`'s trig factors, minted at construction; the
     /// bit guard re-evaluates exactly if the factor ever changes.
     min_pf_trig_cache: InverterMinPfCache,
     /// Reactive-power override (from ReactiveSetpoint or
-    /// PowerSetpoint.reactive_power_var) [kVAR]. `None` = no override, fall
-    /// through to the displacement power-factor baseline; `Some(0.0)` is a
-    /// *commanded zero* that forces Q = 0 even over a pf < 1 baseline.
+    /// PowerSetpoint.reactive_power_var) [var]. `Some(0.0)` is a *commanded
+    /// zero* that overrides every other reactive authority; the value is read
+    /// only while [`Self::reactive_mode`] is
+    /// [`ReactiveControlMode::ExternalQ`].
     q_setpoint_var: Option<f64>,
-    /// `true` when an explicit reactive-power override is active (set by
-    /// ReactiveSetpoint or PowerSetpoint.reactive_power_var). Cleared by
-    /// PowerFactorSetpoint. Provides mutual-exclusivity between explicit Q
-    /// commands and the PF baseline that `Option<f64>` alone cannot express
-    /// (both `None` and `Some(0.0)` are valid Q values, but a caller may
-    /// need to interrogate whether an explicit override is active without
-    /// inspecting the kvar magnitude).
-    q_setpoint_active: bool,
+    /// Which reactive authority drives the inverter: an external
+    /// reactive-power command outranks an explicit power factor, which
+    /// outranks the autonomous response. [`ControlSignal::ReactiveModeRelease`]
+    /// returns it to [`ReactiveControlMode::Automatic`].
+    reactive_mode: ReactiveControlMode,
     /// Source of the most recent explicit Q command: 0 = none,
     /// 1 = ReactiveSetpoint, 3 = PowerSetpoint.reactive_power_var.
     /// Used to populate the `q_source` telemetry field.
@@ -325,6 +367,8 @@ struct PvTelemetryCaches {
     der1547_enter_service_s: TelemetrySlotCache,
     der1547_fw_adj_pu: TelemetrySlotCache,
     der1547_unconfigured_excursions: TelemetrySlotCache,
+    der1547_vv_q_pu: TelemetrySlotCache,
+    der1547_vw_limit_pu: TelemetrySlotCache,
 }
 
 impl PV {
@@ -378,6 +422,8 @@ impl PV {
         telemetry.insert(tk::DER1547_ENTER_SERVICE_S, 0.0);
         telemetry.insert(tk::DER1547_FW_ADJ_PU, 0.0);
         telemetry.insert(tk::DER1547_UNCONFIGURED_EXCURSIONS, 0.0);
+        telemetry.insert(tk::DER1547_VV_Q_PU, 0.0);
+        telemetry.insert(tk::DER1547_VW_LIMIT_PU, 0.0);
 
         Self {
             descriptor,
@@ -388,16 +434,20 @@ impl PV {
             capacity_w: 0.0,
             inverter_efficiency: DEFAULT_INVERTER_EFFICIENCY,
             inverter_capacity_w: None,
+            inverter_capacity_va: 0.0,
+            der_active_rating_w: 0.0,
+            service_nominal_freq_hz: 0.0,
             inverter_model: None,
             export_limit_w: None,
             power_factor: DEFAULT_POWER_FACTOR,
+            baseline_power_factor: DEFAULT_POWER_FACTOR,
             power_limit_w: None,
             curtailment_fraction: 0.0,
-            inverter_priority: InverterPriority::Watt,
+            inverter_priority_override: None,
             inverter_min_pf: Some(0.8),
             min_pf_trig_cache: InverterMinPfCache::new(Some(0.8)),
             q_setpoint_var: None,
-            q_setpoint_active: false,
+            reactive_mode: ReactiveControlMode::Automatic,
             q_setpoint_source: 0,
             zip_pf: ZipLoad::constant_power(),
             zip_pf_cache: PowerFactorCache::new(0.0),
@@ -521,6 +571,83 @@ impl PV {
         }
     }
 
+    /// The inverter's active-power rating [W]: the AC cap physical inverter
+    /// size imposes, or the array's DC capacity at a 1:1 DC/AC ratio when the
+    /// config omitted a rating.
+    fn active_rating_w(&self) -> f64 {
+        self.inverter_capacity_w
+            .unwrap_or_else(|| self.total_dc_capacity())
+    }
+
+    /// The inverter ratings the grid-code response scales by: the active
+    /// rating its frequency- and Volt-Watt responses ramp against, and the
+    /// apparent rating its Volt-VAR request converts to bus var and its VA
+    /// circle limits.
+    fn der_rating(&self, inverter_capacity_va: f64) -> DerRating {
+        DerRating {
+            p_max_w: self.der_active_rating_w,
+            s_rated_va: inverter_capacity_va,
+        }
+    }
+
+    /// The inverter priority the VA circle runs: the runtime
+    /// `InverterPriorityMode` pin when one is set, else the live profile's own
+    /// resolution (`Var` for a profile that configures Volt-VAR, `Watt`
+    /// otherwise), else `Watt` for an inverter with no grid-code layer.
+    fn resolved_inverter_priority(&self) -> InverterPriority {
+        self.inverter_priority_override
+            .or_else(|| self.der1547.as_ref().map(|c| c.tables().inverter_priority))
+            .unwrap_or(InverterPriority::Watt)
+    }
+
+    /// True when the live profile configures a Volt-VAR curve.
+    fn volt_var_configured(&self) -> bool {
+        self.der1547
+            .as_ref()
+            .is_some_and(|c| c.tables().volt_var.is_some())
+    }
+
+    /// True when the live profile configures an autonomous voltage response:
+    /// the condition under which the inverter delivers its reactive power
+    /// through the continuous VA circle rather than the legacy minimum-power-
+    /// factor clamp.
+    fn voltage_response_configured(&self) -> bool {
+        self.der1547.as_ref().is_some_and(|c| {
+            let tables = c.tables();
+            tables.volt_var.is_some() || tables.volt_watt.is_some()
+        })
+    }
+
+    /// Rebuilds the power-factor carrier and its tangent memo from the live
+    /// displacement power factor, so every Q computation reads one value.
+    fn sync_power_factor(&mut self) {
+        self.zip_pf = ZipLoad::reactive_only(0.0, 0.0, 1.0, self.power_factor);
+        self.zip_pf_cache = PowerFactorCache::new(self.zip_pf.pf);
+    }
+
+    /// Hands reactive control to an external command: an absolute reactive
+    /// setpoint outranks the explicit power factor and the autonomous
+    /// response until a release returns the inverter to Automatic.
+    fn command_external_q(&mut self, q_var: f64, source: u8) {
+        self.reactive_mode = ReactiveControlMode::ExternalQ;
+        self.q_setpoint_var = Some(q_var);
+        self.q_setpoint_source = source;
+    }
+
+    /// Returns reactive control to the autonomous response with a bumpless
+    /// transfer: the Volt-VAR filter already tracks the reactive power the
+    /// inverter delivered, so the next request ramps from it through the
+    /// profile's open-loop response time instead of jumping. Without a
+    /// Volt-VAR curve the automatic authority is the config's displacement
+    /// power factor restored here.
+    fn release_reactive_mode(&mut self) {
+        self.reactive_mode = ReactiveControlMode::Automatic;
+        self.q_setpoint_var = None;
+        self.q_setpoint_source = 0;
+        self.power_factor = self.baseline_power_factor;
+        self.sync_power_factor();
+    }
+
     fn apply_inverter_limits(&self, p_w: f64, q_var: f64) -> (f64, f64) {
         let inv_cap = match self.inverter_capacity_w {
             Some(cap) => cap,
@@ -543,7 +670,7 @@ impl PV {
             return (p_w, q_var);
         }
 
-        match self.inverter_priority {
+        match self.resolved_inverter_priority() {
             InverterPriority::Watt => {
                 let p_out = p_w.min(inv_cap);
                 let q_max = (inv_cap * inv_cap - p_out * p_out).max(0.0).sqrt();
@@ -655,34 +782,41 @@ impl PV {
         // power_factor that is non-finite or outside (0, 1], matching
         // battery/EV config validation — a misconfigured pf fails at init
         // rather than being silently clamped.
-        self.power_factor = c.power_factor.unwrap_or(DEFAULT_POWER_FACTOR);
-        // Carrier for the baseline displacement PF; its cached tangent is used
+        self.baseline_power_factor = c.power_factor.unwrap_or(DEFAULT_POWER_FACTOR);
+        self.power_factor = self.baseline_power_factor;
+        // Carrier for the live displacement PF; its cached tangent is used
         // in step() to compute the supplying-vars reactive output. pf=1.0 (default) →
         // tan_phi = 0 → no reactive output.
-        self.zip_pf = ZipLoad::reactive_only(0.0, 0.0, 1.0, self.power_factor);
-        self.zip_pf_cache = PowerFactorCache::new(self.zip_pf.pf);
+        self.sync_power_factor();
+        // The apparent-power rating: the configured VA rating, else the
+        // effective active-power rating (a unity-power-factor inverter).
+        // `PvConfig::validate` rejects a supplied rating below that floor.
+        self.inverter_capacity_va = c
+            .inverter_capacity_va
+            .unwrap_or_else(|| c.effective_inverter_capacity_w());
+        self.service_nominal_freq_hz = env.grid.nominal_frequency_hz;
         // The grid-code layer: built from the config's `der_1547` block.
         // The active electrical path's droop base is the same hardware
         // rating the conversion and apparent-power limit use: the explicit
         // inverter capacity, else total DC capacity. Preserve the legacy
         // nameplate-times-efficiency base only when that path is inactive.
-        self.der1547 = match &c.der_1547 {
-            Some(settings) => {
-                let p_max_w = self.inverter_capacity_w.unwrap_or_else(|| {
-                    if self.inverter_model.is_some() || self.export_limit_w.is_some() {
-                        self.total_dc_capacity()
-                    } else {
-                        self.capacity_w * self.inverter_efficiency
-                    }
-                });
-                Some(Der1547Controller::new(
-                    settings,
-                    crate::der1547::Der1547Technology::NonSynchronous,
-                    p_max_w,
-                    &self.descriptor.name,
-                    env.grid.nominal_frequency_hz,
-                )?)
+        // Resolved before the inverter-capacity default below so that base
+        // keeps its legacy value, and retained for live reconfiguration.
+        self.der_active_rating_w = self.inverter_capacity_w.unwrap_or_else(|| {
+            if self.inverter_model.is_some() || self.export_limit_w.is_some() {
+                self.total_dc_capacity()
+            } else {
+                self.capacity_w * self.inverter_efficiency
             }
+        });
+        self.der1547 = match &c.der_1547 {
+            Some(settings) => Some(Der1547Controller::new(
+                settings,
+                crate::der1547::Der1547Technology::NonSynchronous,
+                self.der_rating(self.inverter_capacity_va),
+                &self.descriptor.name,
+                self.service_nominal_freq_hz,
+            )?),
             None => None,
         };
 
@@ -806,6 +940,78 @@ impl Equipment for PV {
         )]
     }
 
+    /// Applies a live DER reconfiguration atomically: the apparent-power
+    /// rating and the grid-code profile are validated in full before anything
+    /// mutates, so a rejected request leaves the controller, the harvest and
+    /// the soiling state as they were. A runtime `InverterPriorityMode` pin
+    /// survives the update; without one the live priority follows whatever
+    /// profile the update leaves in place.
+    fn update_der(&mut self, update: &DerUpdate) -> crate::Result<bool> {
+        let owner = self.descriptor.name.as_str();
+        // Validate the request and every field it implies before anything
+        // mutates, then build the replacement controller beside the live one
+        // so a rejected profile leaves the inverter, its controllers, its
+        // harvest and its soiling state exactly as they were.
+        update.validate(self.der1547.as_ref(), owner)?;
+        if let Some(capacity_va) = update.inverter_capacity_va {
+            let active_rating_w = self.active_rating_w();
+            if !(capacity_va.is_finite() && capacity_va >= active_rating_w) {
+                return Err(HaresError::Equipment(format!(
+                    "{owner}: a DER update requires an inverter_capacity_va that is \
+                     finite and at least the active-power rating ({active_rating_w} W), \
+                     got {capacity_va} VA"
+                )));
+            }
+        }
+        let capacity_va = update
+            .inverter_capacity_va
+            .unwrap_or(self.inverter_capacity_va);
+        let rating = self.der_rating(capacity_va);
+        let mut controller = self.der1547.clone();
+        match &update.der_1547 {
+            None => {
+                if let Some(live) = controller.as_mut() {
+                    live.set_rating(rating, owner)?;
+                }
+            }
+            Some(None) => controller = None,
+            Some(Some(settings)) => {
+                let installed = match controller.as_mut() {
+                    Some(live) => {
+                        live.reconfigure(settings, rating, owner)?;
+                        None
+                    }
+                    None => Some(Der1547Controller::new(
+                        settings,
+                        crate::der1547::Der1547Technology::NonSynchronous,
+                        rating,
+                        owner,
+                        self.service_nominal_freq_hz,
+                    )?),
+                };
+                if let Some(installed) = installed {
+                    controller = Some(installed);
+                }
+            }
+        }
+        let changed = self.inverter_capacity_va != capacity_va || self.der1547 != controller;
+        self.inverter_capacity_va = capacity_va;
+        self.der1547 = controller;
+        Ok(changed)
+    }
+
+    fn resolved_der(&self) -> Option<ResolvedDer1547> {
+        self.der1547.as_ref().map(|controller| {
+            let mut resolved = controller.resolved();
+            resolved.inverter_priority = self.resolved_inverter_priority();
+            resolved
+        })
+    }
+
+    fn inverter_capacity_va(&self) -> Option<f64> {
+        Some(self.inverter_capacity_va)
+    }
+
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }
@@ -927,6 +1133,14 @@ impl Equipment for PV {
             // because of its rating: book no hardware clipping for the step.
             hw_clipping_w = 0.0;
         }
+        let active_rating_w = self.active_rating_w();
+        let pre_grid_support_ac_w = total_ac_power_w;
+        let pre_grid_support_hw_clipping_w = hw_clipping_w;
+        // The continuous-circle path reports hardware clipping separately
+        // from grid-support curtailment. Keep the pre-response reference so
+        // a Volt-Watt ceiling at the hardware rating does not erase the clip.
+        let mut voltage_response_clipping_w = pre_grid_support_hw_clipping_w
+            + (pre_grid_support_ac_w - pre_grid_support_ac_w.min(active_rating_w)).max(0.0);
 
         // The configured grid-code layer: the abnormal-condition trip
         // tables, the frequency-droop (frequency-Watt) function and the
@@ -945,44 +1159,112 @@ impl Equipment for PV {
         let mut der1547_ride_through_s = 0.0;
         let mut der1547_enter_service_s = 0.0;
         let mut der1547_fw_adj_pu = 0.0;
+        let mut der1547_vv_q_pu = 0.0;
+        let mut der1547_vw_limit_pu = 0.0;
+        // The grid-support active-power reference, when the layer asks for
+        // one that differs from the model's own output.
+        let mut grid_support_p_ref_w: Option<f64> = None;
+        // The autonomous Volt-VAR request for this step, in bus var.
+        let mut volt_var_request_var: Option<f64> = None;
         let bus_id = self.electrical_bus_id();
         match &mut self.der1547 {
             Some(controller) => {
+                let v_pu = env.grid.bus_voltage_pu(bus_id);
+                let frequency_hz = env.grid.frequency_hz;
+                // Only an observed recovery retires an edge the unconfigured
+                // watcher latched before a live install. A configured step
+                // inside the same disturbance leaves that edge intact, so a
+                // later removal cannot count the disturbance a second time.
+                let in_excursion = env.grid.bus_energized(bus_id)
+                    && Der1547Controller::excursion_present(
+                        v_pu,
+                        frequency_hz,
+                        env.grid.nominal_frequency_hz,
+                    );
+                let dt_s = dt.as_secs_f64();
                 let outcome = controller.step(
-                    env.grid.bus_voltage_pu(bus_id),
-                    env.grid.frequency_hz,
-                    dt.as_secs_f64(),
+                    v_pu,
+                    frequency_hz,
+                    dt_s,
                     true,
                     total_ac_power_w,
                     total_ac_power_w,
                     0.0,
                 )?;
+                if !in_excursion {
+                    self.der1547_unconfigured_in_excursion = false;
+                }
+                // Volt-Watt caps the same injection the frequency-Watt droop
+                // commands, so the tighter of the two grid-support
+                // references governs. The ceiling's own open-loop response
+                // advances here, once per step, and stays in force while an
+                // external reactive command or power factor drives the
+                // inverter's reactive output.
+                let volt_watt_ceiling_w = controller.volt_watt_ceiling_w(v_pu, dt_s, 0.0);
+                der1547_vw_limit_pu = volt_watt_ceiling_w
+                    .map_or(0.0, |ceiling_w| ceiling_w / self.der_active_rating_w);
                 if outcome.tripped {
                     total_ac_power_w = 0.0;
                     total_dc_power_w = 0.0;
                     hw_clipping_w = 0.0;
+                    voltage_response_clipping_w = 0.0;
                     inverter_online = false;
-                } else if outcome.p_ref_w != total_ac_power_w {
+                } else {
+                    let p_ref_w = match volt_watt_ceiling_w {
+                        Some(ceiling_w) => compose_power_reference_w(
+                            outcome.p_ref_w,
+                            ceiling_w,
+                            PowerWindow {
+                                available_w: total_ac_power_w,
+                                floor_w: 0.0,
+                            },
+                        ),
+                        None => outcome.p_ref_w,
+                    };
                     // The reference governs whenever it differs from the
                     // model's own output, even when the droop's net
                     // adjustment is zero (a zero pre-disturbance anchor
-                    // holds injection at zero). When the droop is inactive
-                    // the layer returns the model's output bitwise, so this
-                    // comparison leaves the nominal path untouched. The
-                    // reference arrives inside the deliverable window (the
-                    // layer caps both ramp directions at the available
-                    // injection, which is this array's irradiance-capped
-                    // output), so no re-clamp applies here: the battery's
-                    // caller re-clamps because its temperature and
-                    // charging-curve capability is invisible to the
-                    // layer's operator-bound inputs, while this
-                    // availability input already is the full capability.
-                    total_ac_power_w = outcome.p_ref_w;
-                    total_dc_power_w = self.dc_from_ac(total_ac_power_w)?;
-                    // Both the part-load inverse and the scalar division return
-                    // the unclipped DC operating point for `outcome.p_ref_w`,
-                    // so pre-droop hardware clipping no longer applies.
-                    hw_clipping_w = 0.0;
+                    // holds injection at zero). When no grid-support
+                    // response is active the layer returns the model's
+                    // output bitwise, so this comparison leaves the nominal
+                    // path untouched. The reference arrives inside the
+                    // deliverable window (the layer caps both ramp
+                    // directions at the available injection, which is this
+                    // array's irradiance-capped output), so no re-clamp
+                    // applies here: the battery's caller re-clamps because
+                    // its temperature and charging-curve capability is
+                    // invisible to the layer's operator-bound inputs, while
+                    // this availability input already is the full
+                    // capability.
+                    if p_ref_w != total_ac_power_w {
+                        // Hardware clipping survives only while the composed
+                        // response stays at or above the active rating. The
+                        // frequency-Watt reference determines how much of the
+                        // reduction belongs to frequency support rather than
+                        // to the hardware cap; a lower Volt-Watt ceiling
+                        // clears the pre-response clip entirely.
+                        voltage_response_clipping_w = if p_ref_w >= active_rating_w {
+                            pre_grid_support_hw_clipping_w
+                                + (outcome.p_ref_w.min(pre_grid_support_ac_w) - active_rating_w)
+                                    .max(0.0)
+                        } else {
+                            0.0
+                        };
+                        grid_support_p_ref_w = Some(p_ref_w);
+                        total_ac_power_w = p_ref_w;
+                    }
+                    // The autonomous Volt-VAR request, ramped by the
+                    // profile's open-loop response time from the reactive
+                    // power the inverter last delivered. It runs only while
+                    // the autonomous response governs: an external reactive
+                    // command or power factor replaces the request, and
+                    // advancing the response there would wind its
+                    // anti-windup filter toward a target the inverter is not
+                    // delivering.
+                    if self.reactive_mode == ReactiveControlMode::Automatic && inverter_online {
+                        volt_var_request_var =
+                            controller.volt_var_request_var(v_pu, dt_s, pre_grid_support_ac_w);
+                    }
                 }
                 der1547_tripped = outcome.tripped;
                 der1547_reason = outcome.trip_reason;
@@ -1014,57 +1296,119 @@ impl Equipment for PV {
             }
         }
 
-        // Compute ONE signed bus reactive power [kVAR] used identically for
+        if let Some(p_ref_w) = grid_support_p_ref_w {
+            // Both inverses return the unclipped DC operating point. The
+            // legacy clipping account clears with it; the continuous-circle
+            // path keeps its separate account for a reference that still
+            // reaches the hardware rating.
+            total_dc_power_w = self.dc_from_ac(p_ref_w)?;
+            hw_clipping_w = 0.0;
+        }
+
+        // Compute ONE signed bus reactive power [var] used identically for
         // the port push, CoreOutput, and telemetry (§3.14 sign convention:
         // positive = inductive/absorbing vars, negative = supplying vars).
         //
-        // Control precedence (plan §1): (1) a nonzero `q_setpoint_var`
-        //     (from ReactiveSetpoint or PowerSetpoint.reactive_power_var)
-        //     is an absolute override, passed through as-commanded — positive
-        //     = absorbing, negative = supplying; (2) else the displacement
-        //     power factor (baseline `PvConfig.power_factor` or the latest
-        //     PowerFactorSetpoint) produces `Q = -|P_gen| · tan(acos(pf))` —
-        //     a generating inverter at pf < 1 *supplies* vars, so bus Q is
-        //     negative; (3) pf = 1.0 (default) → tan_phi = 0 → Q = 0.
-        // A `Some` q_setpoint (including a commanded 0.0) is an absolute
-        // override; only `None` falls through to the power-factor baseline.
-        // A tripped inverter (de-energized bus) produces no vars regardless
-        // of any commanded setpoint.
-        let (bus_q_var, q_source) = if !inverter_online || part_load_inverter_dark {
+        // Control precedence: (1) an external reactive command (from
+        //     ReactiveSetpoint or PowerSetpoint.reactive_power_var) is an
+        //     absolute override, passed through as-commanded (positive =
+        //     absorbing, negative = supplying); (2) an explicit power factor
+        //     (PowerFactorSetpoint) produces `Q = -|P_gen| · tan(acos(pf))`
+        //     (a generating inverter at pf < 1 *supplies* vars, so bus Q is
+        //     negative); (3) the autonomous response: the Volt-VAR curve when
+        //     the profile configures one, else the config's displacement
+        //     power factor (pf = 1.0, the default, gives tan_phi = 0 and so
+        //     Q = 0). A tripped or de-energized inverter produces no vars
+        //     regardless of any commanded setpoint. The part-load model's
+        //     night-tare clamp suppresses external and baseline power-factor vars;
+        //     only the autonomous Volt-VAR response may override that clamp, under
+        //     its own nighttime policy.
+        let voltage_response = self.voltage_response_configured();
+        let part_load_suppresses_q = part_load_inverter_dark
+            && (self.reactive_mode != ReactiveControlMode::Automatic
+                || !self.volt_var_configured());
+        let (bus_q_var, q_source) = if !inverter_online || part_load_suppresses_q {
             (0.0, 0.0_f64)
         } else {
-            match self.q_setpoint_var {
-                Some(q) => (q, self.q_setpoint_source as f64),
-                // `total_ac_power_w` is the positive generation magnitude; the
-                // negative sign encodes "supplying vars to the bus."
-                None => {
-                    let q_pf = -total_ac_power_w * self.zip_pf_cache.tan_phi(self.zip_pf.pf);
-                    let source = if self.power_factor < 1.0 {
-                        2.0_f64
-                    } else {
-                        0.0_f64
-                    };
-                    (q_pf, source)
+            let q_source = reactive_q_source_code(
+                self.reactive_mode,
+                self.q_setpoint_source,
+                self.power_factor,
+                self.volt_var_configured(),
+            );
+            let q_var = match self.reactive_mode {
+                ReactiveControlMode::ExternalQ => self.q_setpoint_var.ok_or_else(|| {
+                    HaresError::Equipment(format!(
+                        "PV '{}': the external reactive mode has no commanded setpoint",
+                        self.descriptor.name
+                    ))
+                })?,
+                ReactiveControlMode::PowerFactor => {
+                    // `total_ac_power_w` is the positive generation
+                    // magnitude; the negative sign encodes "supplying vars
+                    // to the bus."
+                    -total_ac_power_w * self.zip_pf_cache.tan_phi(self.zip_pf.pf)
                 }
-            }
+                ReactiveControlMode::Automatic => match volt_var_request_var {
+                    Some(q_var) => {
+                        // The telemetry channel reports the request in per
+                        // unit of the apparent-power rating, IEEE
+                        // injection-positive.
+                        der1547_vv_q_pu = -q_var / self.inverter_capacity_va;
+                        q_var
+                    }
+                    None => -total_ac_power_w * self.zip_pf_cache.tan_phi(self.zip_pf.pf),
+                },
+            };
+            (q_var, q_source)
         };
 
-        // Apply smart inverter limits (handles clipping and priority). The
-        // function receives the signed bus_q and returns a magnitude-clamped
-        // signed q that respects the inverter's apparent-power rating.
-        let (final_p_w, final_q_var) = self.apply_inverter_limits(total_ac_power_w, bus_q_var);
-        let inverter_clipping_w = hw_clipping_w + (total_ac_power_w - final_p_w).max(0.0);
+        // Deliver the request through the inverter's apparent-power limit. A
+        // profile with an autonomous voltage response runs the continuous VA
+        // circle, so a Var-priority inverter may deliver the standard's
+        // Table 7 example (PF = 0.414 at 0.20 P and 0.44 Q of the rating) that
+        // the legacy minimum-power-factor clamp cut away. A profile with no
+        // voltage response keeps the legacy limit bit for bit.
+        let (final_p_w, final_q_var) = if voltage_response {
+            let p_supported_w = total_ac_power_w.min(self.active_rating_w());
+            let (p_w, q_var) = enforce_apparent_power_circle(
+                p_supported_w,
+                bus_q_var,
+                self.inverter_capacity_va,
+                self.resolved_inverter_priority(),
+            );
+            if p_w != p_supported_w {
+                // The inverter traded active power for reactive headroom: the
+                // array backs off its DC operating point, so the extracted DC
+                // follows the delivered AC instead of counting energy the
+                // array never produced. Because delivery is now strictly below
+                // the active hardware rating, no DC/AC capacity clipping
+                // remains either.
+                total_dc_power_w = self.dc_from_ac(p_w)?;
+                voltage_response_clipping_w = 0.0;
+            }
+            (p_w, q_var)
+        } else {
+            self.apply_inverter_limits(total_ac_power_w, bus_q_var)
+        };
+        let inverter_clipping_w = if voltage_response {
+            // Only the hardware's active-power rating clips DC/AC capacity
+            // here; the circle's reactive trade-off already reduced the
+            // extracted DC above.
+            voltage_response_clipping_w
+        } else {
+            hw_clipping_w + (total_ac_power_w - final_p_w).max(0.0)
+        };
 
-        // T-0424 invariant: if an explicit ReactiveSetpoint { var: 0.0 }
-        // was applied (q_setpoint_active && q_setpoint_source == 1 for
-        // ReactiveSetpoint), then reactive_power_var must be 0.0 and no PF
-        // override may have occurred. This guards against the original bug
-        // where q_setpoint_var = 0.0 was indistinguishable from "unset".
-        // Debug-build control-logic check.
+        // Invariant: while an external ReactiveSetpoint commands exactly zero
+        // (the external reactive mode with source 1), the delivered reactive
+        // power must be zero: no power-factor path may have taken over. It
+        // guards the case a bare `Option<f64>` cannot express, where a
+        // commanded zero is indistinguishable from "unset". Debug builds only.
         #[cfg(debug_assertions)]
         {
             // q_setpoint_source == 1 is ReactiveSetpoint.
-            if self.q_setpoint_active
+            if self.reactive_mode == ReactiveControlMode::ExternalQ
                 && self.q_setpoint_source == 1
                 && self.q_setpoint_var == Some(0.0)
                 && (final_q_var - 0.0_f64).abs() >= 1e-12
@@ -1131,6 +1475,16 @@ impl Equipment for PV {
         let total_dc_power_w = availability.served(total_dc_power_w);
         let final_p_w = availability.served(final_p_w);
         let final_q_var = availability.served(final_q_var);
+        // Anti-windup: the Volt-VAR response ramps from the reactive power the
+        // inverter actually delivered this step, so a VA-circle clip, an
+        // external override or a dark inverter never winds the next request
+        // past what the inverter produced. Tracking the same value is what
+        // makes a `ReactiveModeRelease` transfer bumpless: the first
+        // autonomous request ramps from the last externally commanded
+        // delivery through the profile's open-loop response time.
+        if let Some(controller) = &mut self.der1547 {
+            controller.volt_var_track_delivered(final_q_var);
+        }
         // Port push: active power is negated (generation subtracts from the
         // load accumulator), but reactive power is pushed signed and
         // **un-negated** so the port reactive delta equals CoreOutput and
@@ -1267,6 +1621,16 @@ impl Equipment for PV {
             tk::DER1547_UNCONFIGURED_EXCURSIONS,
             f64::from(self.der1547_unconfigured_excursions),
         );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_vv_q_pu,
+            tk::DER1547_VV_Q_PU,
+            der1547_vv_q_pu,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_vw_limit_pu,
+            tk::DER1547_VW_LIMIT_PU,
+            der1547_vw_limit_pu,
+        );
         if lut_nn_fallback {
             let prev = self
                 .telemetry_caches
@@ -1331,7 +1695,15 @@ impl Equipment for PV {
         // v6: dropped the static shading model; shading is immutable init
         //     configuration resolved per array, like the array list and the
         //     1547 settings.
-        6
+        // v7: the full live DER state: the apparent-power rating, the
+        //     inverter-priority pin, the reactive control mode, and the whole
+        //     grid-code controller snapshot (profile, run state and
+        //     voltage-response filters) in place of the run state alone, so a
+        //     checkpoint taken after a live reconfiguration restores the
+        //     inverter it was taken from.
+        // v8: the last step's published reactive source, so restoring over
+        //     already-stepped equipment cannot retain the target's source.
+        8
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
@@ -1340,23 +1712,46 @@ impl Equipment for PV {
                 power_limit_w: self.power_limit_w,
                 curtailment_fraction: self.curtailment_fraction,
                 q_setpoint_var: self.q_setpoint_var,
-                inverter_priority: self.inverter_priority,
+                inverter_priority_override: self.inverter_priority_override,
                 power_factor: self.power_factor,
                 soiling_config: self.harvest.soiling_config().cloned(),
                 soiling_state: self.harvest.soiling_state().cloned(),
-                q_setpoint_active: self.q_setpoint_active,
                 q_setpoint_source: self.q_setpoint_source,
-                der1547_state: self
-                    .der1547
-                    .as_ref()
-                    .map(|c| c.state().clone())
-                    .unwrap_or_default(),
+                reactive_mode: self.reactive_mode,
+                q_source: self.telemetry.get(tk::Q_SOURCE).unwrap_or(0.0),
+                inverter_capacity_va: self.inverter_capacity_va,
+                der1547: self.der1547.as_ref().map(Der1547Controller::snapshot),
                 der1547_unconfigured_excursions: self.der1547_unconfigured_excursions,
                 der1547_unconfigured_warned: self.der1547_unconfigured_warned,
                 der1547_unconfigured_in_excursion: self.der1547_unconfigured_in_excursion,
             },
             Self::checkpoint_version(),
             "PV",
+        )
+    }
+
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        crate::serial::save_core_rollback(
+            self.save_state()?,
+            &self.core_output,
+            &self.telemetry,
+            self.last_ac_power_w,
+            "PV rollback",
+        )
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> ComponentRollback {
+        crate::serial::rollback_core_envelope::<f64, _>(
+            state,
+            "PV rollback",
+            self.descriptor().id,
+            |env| {
+                self.load_state(&env.checkpoint)?;
+                self.last_ac_power_w = env.extra;
+                restore_telemetry_values(&mut self.telemetry, &env.telemetry_entries);
+                self.core_output = env.core_output;
+                Ok(())
+            },
         )
     }
 
@@ -1367,24 +1762,120 @@ impl Equipment for PV {
             "PV",
             self.descriptor().id,
         )?;
+        // Validate the whole payload before anything mutates: a rejected
+        // checkpoint leaves the live inverter exactly as it was.
+        let owner = self.descriptor.name.as_str();
+        if decoded
+            .power_limit_w
+            .is_some_and(|limit_w| !limit_w.is_finite() || limit_w < 0.0)
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: PV checkpoint power_limit_w {:?} is not a finite non-negative \
+                 active-power limit",
+                decoded.power_limit_w
+            )));
+        }
+        if !(decoded.curtailment_fraction.is_finite()
+            && (0.0..=1.0).contains(&decoded.curtailment_fraction))
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: PV checkpoint curtailment_fraction {} is not a finite fraction \
+                 in [0, 1]",
+                decoded.curtailment_fraction
+            )));
+        }
+        if !(decoded.power_factor.is_finite()
+            && decoded.power_factor > 0.0
+            && decoded.power_factor <= 1.0)
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: PV checkpoint power_factor {} is not a displacement power \
+                 factor in (0, 1]",
+                decoded.power_factor
+            )));
+        }
+        if decoded
+            .q_setpoint_var
+            .is_some_and(|q_var| !q_var.is_finite())
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: PV checkpoint q_setpoint_var {:?} is not a finite reactive-power \
+                 setpoint",
+                decoded.q_setpoint_var
+            )));
+        }
+        let reactive_authority_valid = match decoded.reactive_mode {
+            ReactiveControlMode::ExternalQ => {
+                decoded.q_setpoint_var.is_some()
+                    && matches!(
+                        decoded.q_setpoint_source,
+                        Q_SOURCE_REACTIVE_SETPOINT | Q_SOURCE_POWER_SETPOINT
+                    )
+            }
+            ReactiveControlMode::Automatic | ReactiveControlMode::PowerFactor => {
+                decoded.q_setpoint_var.is_none() && decoded.q_setpoint_source == 0
+            }
+        };
+        if !reactive_authority_valid {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: PV checkpoint reactive authority is inconsistent: mode \
+                 {:?}, q_setpoint_var {:?}, q_setpoint_source {}",
+                decoded.reactive_mode, decoded.q_setpoint_var, decoded.q_setpoint_source
+            )));
+        }
+        if !matches!(decoded.q_source, 0.0 | 1.0 | 2.0 | 3.0 | 4.0) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: PV checkpoint reactive source {} is not a published source code",
+                decoded.q_source
+            )));
+        }
+        let active_rating_w = self.active_rating_w();
+        if !(decoded.inverter_capacity_va.is_finite()
+            && decoded.inverter_capacity_va >= active_rating_w)
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: PV checkpoint inverter_capacity_va {} VA is not a finite \
+                 apparent-power rating of at least the active-power rating \
+                 ({active_rating_w} W)",
+                decoded.inverter_capacity_va
+            )));
+        }
+        // Rebuild the grid-code controller from the snapshot's own profile
+        // and rating, validating the run state against it, so a checkpoint
+        // taken after a live reconfiguration restores that configuration
+        // rather than the one the equipment was built with.
+        let der1547 = match decoded.der1547 {
+            Some(snapshot) => {
+                let mut controller = Der1547Controller::new(
+                    &snapshot.settings.to_settings(),
+                    crate::der1547::Der1547Technology::NonSynchronous,
+                    self.der_rating(decoded.inverter_capacity_va),
+                    owner,
+                    self.service_nominal_freq_hz,
+                )?;
+                controller.restore_snapshot(snapshot, owner)?;
+                Some(controller)
+            }
+            None => None,
+        };
+
         self.power_limit_w = decoded.power_limit_w;
         self.curtailment_fraction = decoded.curtailment_fraction;
         self.q_setpoint_var = decoded.q_setpoint_var;
-        self.inverter_priority = decoded.inverter_priority;
+        self.inverter_priority_override = decoded.inverter_priority_override;
+        self.inverter_capacity_va = decoded.inverter_capacity_va;
+        self.der1547 = der1547;
         self.power_factor = decoded.power_factor;
         // Re-derive the cached ZIP from the restored power factor. Without
         // this, a PowerFactorSetpoint applied before the checkpoint would be
         // silently dropped: step() computes baseline Q from `zip_pf`, which
         // init() derived from the *config* power factor.
-        self.zip_pf = ZipLoad::reactive_only(0.0, 0.0, 1.0, self.power_factor);
-        self.zip_pf_cache = PowerFactorCache::new(self.zip_pf.pf);
-        self.q_setpoint_active = decoded.q_setpoint_active;
+        self.sync_power_factor();
+        self.reactive_mode = decoded.reactive_mode;
         // Restore the source unconditionally, mirroring every other field:
         // load_state runs on already-live, already-stepped equipment
         // (Dwelling::load_checkpoint), so any live value must be fully
-        // overwritten by the checkpoint. `q_setpoint_source` is kept in sync
-        // with `q_setpoint_active` at every write site, so the checkpoint's
-        // paired values are authoritative.
+        // overwritten by the checkpoint.
         self.q_setpoint_source = decoded.q_setpoint_source;
         // Recompute effective losses: soiling_config may have been restored
         // from a checkpoint where the Kimber model was active, and
@@ -1392,15 +1883,75 @@ impl Equipment for PV {
         // load_state() was called.
         self.harvest
             .restore_soiling(decoded.soiling_config, decoded.soiling_state);
-        // The grid-code layer's run state: restored into the live
-        // controller when the layer is configured (init_typed built it
-        // from the config before load_state ran).
         self.der1547_unconfigured_excursions = decoded.der1547_unconfigured_excursions;
         self.der1547_unconfigured_warned = decoded.der1547_unconfigured_warned;
         self.der1547_unconfigured_in_excursion = decoded.der1547_unconfigured_in_excursion;
-        if let Some(controller) = &mut self.der1547 {
-            controller.restore_state(decoded.der1547_state);
-        }
+
+        // Replace the destination's previous step outcome with the restored
+        // controller state. The response-request channels are per-step
+        // scratch and restart at zero; the source is the checkpoint's last
+        // published value, even when a later command changed the authority.
+        let (tripped, reason, ride_through_s, enter_service_s, fw_adj_pu) = self
+            .der1547
+            .as_ref()
+            .map(|controller| {
+                let state = controller.state();
+                (
+                    state.tripped,
+                    state.trip_reason,
+                    state.max_accumulator_s(),
+                    state.es_s,
+                    state.last_fw_adj_pu,
+                )
+            })
+            .unwrap_or((false, 0, 0.0, 0.0, 0.0));
+        self.telemetry.set(tk::DER1547_TRIPPED, f64::from(tripped));
+        self.telemetry
+            .set(tk::DER1547_TRIP_REASON, f64::from(reason));
+        self.telemetry
+            .set(tk::DER1547_RIDE_THROUGH_S, ride_through_s);
+        self.telemetry
+            .set(tk::DER1547_ENTER_SERVICE_S, enter_service_s);
+        self.telemetry.set(tk::DER1547_FW_ADJ_PU, fw_adj_pu);
+        self.telemetry.set(
+            tk::DER1547_UNCONFIGURED_EXCURSIONS,
+            if self.der1547.is_some() {
+                0.0
+            } else {
+                f64::from(self.der1547_unconfigured_excursions)
+            },
+        );
+        self.telemetry.set(tk::DER1547_VV_Q_PU, 0.0);
+        self.telemetry.set(tk::DER1547_VW_LIMIT_PU, 0.0);
+        self.telemetry.set(tk::Q_SOURCE, decoded.q_source);
+        // Match the restore-instant zero flows below instead of retaining
+        // the destination's previous delivery or loss accounts.
+        self.last_ac_power_w = 0.0;
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.ac_power_kw,
+            tk::AC_POWER_KW,
+            0.0,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.dc_power_kw,
+            tk::DC_POWER_KW,
+            0.0,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            0.0,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.curtailment_kw,
+            tk::CURTAILMENT_KW,
+            0.0,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.inverter_clipping_kw,
+            tk::INVERTER_CLIPPING_KW,
+            0.0,
+        );
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 // PV generation depends on live irradiance and environmental
@@ -1468,9 +2019,7 @@ impl Equipment for PV {
                             "PV PowerSetpoint reactive_power_var must be finite".to_string(),
                         ));
                     }
-                    self.q_setpoint_var = Some(*q);
-                    self.q_setpoint_active = true;
-                    self.q_setpoint_source = 3; // power_setpoint
+                    self.command_external_q(*q, Q_SOURCE_POWER_SETPOINT);
                 }
                 Ok(())
             }
@@ -1489,9 +2038,11 @@ impl Equipment for PV {
                         "PV ReactiveSetpoint var must be finite".to_string(),
                     ));
                 }
-                self.q_setpoint_var = Some(*var);
-                self.q_setpoint_active = true;
-                self.q_setpoint_source = 1; // reactive_setpoint
+                self.command_external_q(*var, Q_SOURCE_REACTIVE_SETPOINT);
+                Ok(())
+            }
+            ControlSignal::ReactiveModeRelease => {
+                self.release_reactive_mode();
                 Ok(())
             }
             ControlSignal::PowerFactorSetpoint { power_factor } => {
@@ -1514,15 +2065,14 @@ impl Equipment for PV {
                 // changed — only the produced sign is now consistent with the
                 // rest of HARES.
                 self.power_factor = *power_factor;
-                self.zip_pf = ZipLoad::reactive_only(0.0, 0.0, 1.0, *power_factor);
-                self.zip_pf_cache = PowerFactorCache::new(self.zip_pf.pf);
+                self.sync_power_factor();
+                self.reactive_mode = ReactiveControlMode::PowerFactor;
                 self.q_setpoint_var = None;
-                self.q_setpoint_active = false;
                 self.q_setpoint_source = 0;
                 Ok(())
             }
             ControlSignal::InverterPriorityMode { priority } => {
-                self.inverter_priority = *priority;
+                self.inverter_priority_override = Some(*priority);
                 Ok(())
             }
             _ => Err(HaresError::Control(format!(
@@ -1608,9 +2158,10 @@ fn telemetry_fields() -> Vec<TelemetryField> {
                 "reactive_setpoint",
                 "power_factor",
                 "power_setpoint",
+                "volt_var",
             ],
             "Reactive-power source: 0.0 = none, 1.0 = reactive_setpoint, \
-                 2.0 = power_factor, 3.0 = power_setpoint",
+                 2.0 = power_factor, 3.0 = power_setpoint, 4.0 = volt_var",
         ),
         TelemetryField::code_code(
             tk::DER1547_TRIPPED,
@@ -1644,6 +2195,19 @@ fn telemetry_fields() -> Vec<TelemetryField> {
             tk::DER1547_UNCONFIGURED_EXCURSIONS,
             hares_types::Unit::Count,
             "Grid excursions seen while no der_1547 tables were configured",
+        ),
+        TelemetryField::ratio(
+            tk::DER1547_VV_Q_PU,
+            "The autonomous Volt-VAR reactive-power request this step, per \
+                 unit of the inverter's apparent-power rating, IEEE \
+                 injection-positive (0.0 while an external reactive command or \
+                 power factor replaces the request, and with no curve)",
+        ),
+        TelemetryField::ratio(
+            tk::DER1547_VW_LIMIT_PU,
+            "The Volt-Watt active-power ceiling this step, per unit of the \
+                 inverter's active-power rating, IEEE injection-positive (0.0 \
+                 with no curve)",
         ),
     ]
 }
@@ -1758,6 +2322,7 @@ mod tests {
             system_losses_fraction: Some(DEFAULT_SYSTEM_LOSSES_FRACTION),
             inverter_efficiency: Some(0.96),
             inverter_capacity_w: None,
+            inverter_capacity_va: None,
             power_factor: Some(DEFAULT_POWER_FACTOR),
             surface_resolution_deg: Some(5.0),
             sam_lut_path: None,
@@ -2036,6 +2601,9 @@ mod tests {
             category: Some(crate::der1547::Der1547Category::CatII),
             grid_code: None,
             overrides: None,
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         }
     }
 
@@ -2064,6 +2632,9 @@ mod tests {
                 of2_s: Some(0.2),
                 ..Default::default()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         }
     }
 
@@ -2222,6 +2793,9 @@ mod tests {
                 es_delay_s: Some(10_000.0),
                 ..Default::default()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let config = config_single_with_der1547(settings);
         let mut pv = PV::new(config.clone());
@@ -3063,6 +3637,7 @@ mod tests {
                 system_losses_fraction: Some(DEFAULT_SYSTEM_LOSSES_FRACTION),
                 inverter_efficiency: Some(0.96),
                 inverter_capacity_w: None,
+                inverter_capacity_va: None,
                 power_factor: Some(DEFAULT_POWER_FACTOR),
                 surface_resolution_deg: Some(5.0),
                 sam_lut_path: None,
@@ -4154,8 +4729,9 @@ mod tests {
     #[test]
     fn inverter_watt_priority_preserves_p_reduces_q() {
         let (mut pv, env) = make_inverter_pv(4000.0);
-        pv.inverter_priority = InverterPriority::Watt;
-        pv.q_setpoint_var = Some(3000.0);
+        pv.inverter_priority_override = Some(InverterPriority::Watt);
+        pv.apply_control(&ControlSignal::ReactiveSetpoint { var: 3000.0 })
+            .unwrap();
         let mut ports = PortSlots::default();
         pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
         let p = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
@@ -4163,8 +4739,10 @@ mod tests {
         let s = (p * p + q * q).sqrt();
         let p_raw = {
             let (mut pv_unlimited, env_unlimited) = make_inverter_pv(6000.0);
-            pv_unlimited.inverter_priority = InverterPriority::Watt;
-            pv_unlimited.q_setpoint_var = Some(3000.0);
+            pv_unlimited.inverter_priority_override = Some(InverterPriority::Watt);
+            pv_unlimited
+                .apply_control(&ControlSignal::ReactiveSetpoint { var: 3000.0 })
+                .unwrap();
             let mut ports_unlimited = PortSlots::default();
             pv_unlimited
                 .step(
@@ -4196,8 +4774,9 @@ mod tests {
     #[test]
     fn inverter_var_priority_preserves_q_reduces_p() {
         let (mut pv, env) = make_inverter_pv(4000.0);
-        pv.inverter_priority = InverterPriority::Var;
-        pv.q_setpoint_var = Some(2000.0);
+        pv.inverter_priority_override = Some(InverterPriority::Var);
+        pv.apply_control(&ControlSignal::ReactiveSetpoint { var: 2000.0 })
+            .unwrap();
         pv.inverter_min_pf = None;
         let mut ports = PortSlots::default();
         pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
@@ -4213,8 +4792,9 @@ mod tests {
     #[test]
     fn inverter_cpf_priority_scales_proportionally() {
         let (mut pv, env) = make_inverter_pv(3000.0);
-        pv.inverter_priority = InverterPriority::Cpf;
-        pv.q_setpoint_var = Some(2000.0);
+        pv.inverter_priority_override = Some(InverterPriority::Cpf);
+        pv.apply_control(&ControlSignal::ReactiveSetpoint { var: 2000.0 })
+            .unwrap();
         let mut ports = PortSlots::default();
         pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
         let p = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
@@ -4222,8 +4802,10 @@ mod tests {
         let s = (p * p + q * q).sqrt();
         assert!(s <= 3000.0 + 1e-6, "S={s} exceeds the inverter cap 3000 W");
         let (mut pv_unlimited, env_unlimited) = make_inverter_pv(6000.0);
-        pv_unlimited.inverter_priority = InverterPriority::Cpf;
-        pv_unlimited.q_setpoint_var = Some(2000.0);
+        pv_unlimited.inverter_priority_override = Some(InverterPriority::Cpf);
+        pv_unlimited
+            .apply_control(&ControlSignal::ReactiveSetpoint { var: 2000.0 })
+            .unwrap();
         let mut ports_unlimited = PortSlots::default();
         pv_unlimited
             .step(
@@ -4250,7 +4832,7 @@ mod tests {
     #[test]
     fn inverter_under_capacity_no_clipping() {
         let (mut pv, env) = make_inverter_pv(6000.0);
-        pv.inverter_priority = InverterPriority::Watt;
+        pv.inverter_priority_override = Some(InverterPriority::Watt);
         let mut ports = PortSlots::default();
         pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
         let clipping = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
@@ -4266,7 +4848,7 @@ mod tests {
         // first apparent-power overload would curtail real generation to
         // hold reactive output no controller asked for.
         let (pv, _env) = make_inverter_pv(4000.0);
-        assert_eq!(pv.inverter_priority, InverterPriority::Watt);
+        assert_eq!(pv.resolved_inverter_priority(), InverterPriority::Watt);
     }
 
     #[test]
@@ -4275,12 +4857,15 @@ mod tests {
         // an apparent-power overload must preserve real power (Watt
         // priority), not curtail it to hold vars.
         let (mut pv, env) = make_inverter_pv(4000.0);
-        pv.q_setpoint_var = Some(3000.0);
+        pv.apply_control(&ControlSignal::ReactiveSetpoint { var: 3000.0 })
+            .unwrap();
         let mut ports = PortSlots::default();
         pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
         let p = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
         let (mut pv_unlimited, env_unlimited) = make_inverter_pv(6000.0);
-        pv_unlimited.q_setpoint_var = Some(3000.0);
+        pv_unlimited
+            .apply_control(&ControlSignal::ReactiveSetpoint { var: 3000.0 })
+            .unwrap();
         let mut ports_unlimited = PortSlots::default();
         pv_unlimited
             .step(
@@ -4309,17 +4894,17 @@ mod tests {
         //   up to the rating (full Q at zero P, capped at S).
         let q_requested = 5000.0;
         let mut pv = make_inverter_pv(4000.0).0;
-        pv.inverter_priority = InverterPriority::Watt;
+        pv.inverter_priority_override = Some(InverterPriority::Watt);
         let (p_watt, q_watt) = pv.apply_inverter_limits(0.0, q_requested);
         approx_eq(p_watt, 0.0);
         approx_eq(q_watt, 0.0);
 
-        pv.inverter_priority = InverterPriority::Var;
+        pv.inverter_priority_override = Some(InverterPriority::Var);
         let (p_var, q_var) = pv.apply_inverter_limits(0.0, q_requested);
         approx_eq(p_var, 0.0);
         approx_eq(q_var, 0.0);
 
-        pv.inverter_priority = InverterPriority::Cpf;
+        pv.inverter_priority_override = Some(InverterPriority::Cpf);
         let (p_cpf, q_cpf) = pv.apply_inverter_limits(0.0, q_requested);
         approx_eq(p_cpf, 0.0);
         approx_eq(q_cpf, 4000.0);
@@ -4585,7 +5170,7 @@ mod tests {
         for &q_cmd in &[8000.0_f64, -8000.0_f64] {
             let (mut pv, env) = make_inverter_pv(4000.0);
             pv.inverter_min_pf = None;
-            pv.inverter_priority = InverterPriority::Var;
+            pv.inverter_priority_override = Some(InverterPriority::Var);
             pv.apply_control(&ControlSignal::ReactiveSetpoint { var: q_cmd })
                 .unwrap();
             let mut ports = PortSlots::default();
@@ -4620,12 +5205,12 @@ mod tests {
             priority: InverterPriority::Watt,
         })
         .unwrap();
-        assert_eq!(pv.inverter_priority, InverterPriority::Watt);
+        assert_eq!(pv.resolved_inverter_priority(), InverterPriority::Watt);
         pv.apply_control(&ControlSignal::InverterPriorityMode {
             priority: InverterPriority::Cpf,
         })
         .unwrap();
-        assert_eq!(pv.inverter_priority, InverterPriority::Cpf);
+        assert_eq!(pv.resolved_inverter_priority(), InverterPriority::Cpf);
     }
 
     // --- Telemetry field declarations test ---
@@ -4655,9 +5240,11 @@ mod tests {
         let mut pv = PV::new(config_single());
         pv.power_limit_w = Some(3.5);
         pv.curtailment_fraction = 0.25;
-        pv.q_setpoint_var = Some(1.2);
-        pv.inverter_priority = InverterPriority::Cpf;
-        pv.power_factor = 0.85;
+        pv.apply_control(&ControlSignal::PowerFactorSetpoint { power_factor: 0.85 })
+            .unwrap();
+        pv.apply_control(&ControlSignal::ReactiveSetpoint { var: 1.2 })
+            .unwrap();
+        pv.inverter_priority_override = Some(InverterPriority::Cpf);
 
         let state = pv.save_state().unwrap();
         let mut restored = PV::new(config_single());
@@ -4666,7 +5253,7 @@ mod tests {
         assert_eq!(restored.power_limit_w, Some(3.5));
         approx_eq(restored.curtailment_fraction, 0.25);
         assert_eq!(restored.q_setpoint_var, Some(1.2));
-        assert_eq!(restored.inverter_priority, InverterPriority::Cpf);
+        assert_eq!(restored.resolved_inverter_priority(), InverterPriority::Cpf);
         approx_eq(restored.power_factor, 0.85);
 
         // Double round-trip: serialized bytes must be identical.
@@ -4689,9 +5276,10 @@ mod tests {
     #[test]
     fn var_priority_respects_absolute_kvar_ceiling() {
         let (mut pv, env) = make_inverter_pv(4000.0);
-        pv.inverter_priority = InverterPriority::Var;
+        pv.inverter_priority_override = Some(InverterPriority::Var);
         pv.inverter_min_pf = Some(0.8);
-        pv.q_setpoint_var = Some(3000.0);
+        pv.apply_control(&ControlSignal::ReactiveSetpoint { var: 3000.0 })
+            .unwrap();
         let mut ports = PortSlots::default();
         pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
         let q = pv.telemetry().get(tk::REACTIVE_POWER_KVAR).unwrap();
@@ -4716,11 +5304,11 @@ mod tests {
     #[test]
     fn inverter_min_pf_cache_invalidates_when_the_factor_changes() {
         let (mut pv, _env) = make_inverter_pv(4000.0);
-        pv.inverter_priority = InverterPriority::Var;
+        pv.inverter_priority_override = Some(InverterPriority::Var);
 
         let expected_for = |min_pf: Option<f64>| {
             let (mut fresh, _env) = make_inverter_pv(4000.0);
-            fresh.inverter_priority = InverterPriority::Var;
+            fresh.inverter_priority_override = Some(InverterPriority::Var);
             fresh.inverter_min_pf = min_pf;
             fresh.min_pf_trig_cache = super::InverterMinPfCache::new(min_pf);
             fresh.apply_inverter_limits(3500.0, 3000.0)
@@ -4905,15 +5493,15 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_version_is_six_and_v5_blobs_are_refused() {
-        assert_eq!(PV::checkpoint_version(), 6);
+    fn checkpoint_version_is_eight_and_v7_blobs_are_refused() {
+        assert_eq!(PV::checkpoint_version(), 8);
         let mut pv = PV::new(config_single());
         let mut blob = pv.save_state().expect("the state saves");
-        blob[..4].copy_from_slice(&5u32.to_le_bytes());
-        let err = pv.load_state(&blob).expect_err("a v5 blob is refused");
+        blob[..4].copy_from_slice(&7u32.to_le_bytes());
+        let err = pv.load_state(&blob).expect_err("a v7 blob is refused");
         let msg = err.to_string();
-        assert!(msg.contains("blob=5"), "{msg}");
-        assert!(msg.contains("expected=6"), "{msg}");
+        assert!(msg.contains("blob=7"), "{msg}");
+        assert!(msg.contains("expected=8"), "{msg}");
     }
 
     /// Verify that shading_factor telemetry is present and reflects the model.
@@ -7042,4 +7630,5 @@ mod tests {
     mod fixtures;
     mod harvest;
     mod optics_bifacial;
+    mod voltage_response;
 }

@@ -7,7 +7,7 @@ from abc import abstractmethod
 from collections.abc import Buffer, Callable, Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Literal, Never
+from typing import Any, Literal, Never, overload
 
 import polars as pl
 
@@ -100,7 +100,13 @@ from ._hares_types import (
     NaturalVentilationScheduleKindName as NaturalVentilationScheduleKindName,
 )
 from ._hares_types import (
+    ResolvedDer1547Dict as ResolvedDer1547Dict,
+)
+from ._hares_types import (
     ResolvedElectricalServiceDict as ResolvedElectricalServiceDict,
+)
+from ._hares_types import (
+    ResolvedEquipmentDict as ResolvedEquipmentDict,
 )
 from ._hares_types import (
     ResolvedLutDict as ResolvedLutDict,
@@ -113,6 +119,9 @@ from ._hares_types import (
 )
 from ._hares_types import (
     ResolvedOverhangDict as ResolvedOverhangDict,
+)
+from ._hares_types import (
+    ResolvedParameterDict as ResolvedParameterDict,
 )
 from ._hares_types import (
     ResolvedZoneDict as ResolvedZoneDict,
@@ -131,6 +140,18 @@ from ._hares_types import (
 )
 from ._hares_types import (
     TelemetryZoneDict as TelemetryZoneDict,
+)
+from ._hares_types import (
+    VoltVarCurveDict as VoltVarCurveDict,
+)
+from ._hares_types import (
+    VoltVarSettings as VoltVarSettings,
+)
+from ._hares_types import (
+    VoltWattCurveDict as VoltWattCurveDict,
+)
+from ._hares_types import (
+    VoltWattSettings as VoltWattSettings,
 )
 from ._hares_types import (
     ZipOverride as ZipOverride,
@@ -915,6 +936,8 @@ class ControlSignal:
     @staticmethod
     def reactive_setpoint(*, var: float) -> ControlSignal: ...
     @staticmethod
+    def reactive_mode_release() -> ControlSignal: ...
+    @staticmethod
     def power_factor_setpoint(power_factor: float) -> ControlSignal: ...
     @staticmethod
     def inverter_priority_mode(priority: InverterPriority) -> ControlSignal: ...
@@ -1108,6 +1131,8 @@ class Signal:
         __match_args__: tuple[Literal["var"]]
         var: float
 
+    class ReactiveModeRelease(Signal): ...
+
     class PowerFactorSetpoint(Signal):
         __match_args__: tuple[Literal["power_factor"]]
         power_factor: float
@@ -1210,6 +1235,8 @@ class Signal:
     def curtailment_percent(percent: float) -> Signal: ...
     @staticmethod
     def reactive_setpoint(*, var: float) -> Signal: ...
+    @staticmethod
+    def reactive_mode_release() -> Signal: ...
     @staticmethod
     def power_factor_setpoint(power_factor: float) -> Signal: ...
     @staticmethod
@@ -1359,6 +1386,10 @@ class DispatchRequest:
     @staticmethod
     def reactive_setpoint(
         target: str, *, var: float, priority: Priority | None = ...
+    ) -> DispatchRequest: ...
+    @staticmethod
+    def reactive_mode_release(
+        target: str, priority: Priority | None = ...
     ) -> DispatchRequest: ...
     @staticmethod
     def power_factor_setpoint(
@@ -2272,6 +2303,8 @@ class PV:
     @property
     def inverter_capacity_w(self) -> float | None: ...
     @property
+    def inverter_capacity_va(self) -> float | None: ...
+    @property
     def shading(self) -> dict[str, Any] | None: ...
     @property
     def iam(self) -> dict[str, Any] | None: ...
@@ -2291,6 +2324,7 @@ class PV:
         sam_lut_path: str | None = ...,
         soiling: PvSoilingConfig | None = ...,
         inverter_capacity_w: float | None = None,
+        inverter_capacity_va: float | None = None,
         shading: dict[str, Any] | None = None,
         iam: dict[str, Any] | None = None,
         inverter_model: dict[str, Any] | None = None,
@@ -5021,16 +5055,12 @@ class DwellingBlueprint:
     def add_custom_equipment(self, factory: Callable[[], CustomEquipment]) -> None: ...
     def validate(self) -> dict[str, Any]:
         """Run the assembly alone and read the resolved model back as a
-        dict, with no warm-up and no step: the site with its per-field
-        sources, the clock, the boundaries' layers and each boundary's
-        ``lut`` LUT provenance (a ``ResolvedLutDict`` or ``None``), the
-        ``zones`` (one ``ResolvedZoneDict`` per thermal zone, sorted by
-        ascending zone id), ``electrical_service`` (the uniform seven-key
-        ``ResolvedElectricalServiceDict``), each equipment's typed parameters,
-        the active setpoint sources and the
-        assembly's construction-time ``warnings`` (one ``"{source}: {message}"``
-        string each, as ``Dwelling.take_warnings()`` returns them).
-        ``Dwelling.resolved_model()`` is the fuller read-back."""
+        dict, with no warm-up and no step: the same read-back
+        ``Dwelling.resolved_model()`` returns, including ``electrical_service``
+        (the uniform seven-key ``ResolvedElectricalServiceDict``), each
+        equipment's live DER metadata (``inverter_capacity_va`` and
+        ``der_1547``, one ``ResolvedEquipmentDict`` per equipment), and the
+        assembly's construction-time ``warnings``."""
     def catalogue(self) -> Catalogue: ...
     def build(self) -> Dwelling: ...
     def __repr__(self) -> str: ...
@@ -5093,10 +5123,12 @@ class Dwelling:
     def resolved_model(self) -> dict[str, Any]:
         """The resolved-parameter read-back: the parameters the physics
         actually uses, computed at assembly, after defaults, autosizing and
-        overrides and before warm-up, and never rebuilt afterwards. SI
-        floats and strings throughout: ``equipment`` (each entry's
-        ``parameters`` as ``name``/``value``/``unit`` dicts and the active
-        ``heating_setpoint``/``cooling_setpoint`` provenance labels),
+        overrides and before warm-up, and kept current for live roster and
+        DER changes. SI floats and strings throughout: ``equipment`` (each
+        entry's ``parameters`` as ``name``/``value``/``unit`` dicts, the
+        active ``heating_setpoint``/``cooling_setpoint`` provenance labels,
+        and its live DER metadata ``inverter_capacity_va`` and
+        ``der_1547`` as a ``ResolvedDer1547Dict`` or ``None``),
         ``boundaries`` (the RC network's effective R, films, C and layers,
         and each boundary's ``lut`` LUT provenance as a ``ResolvedLutDict``
         or ``None``), ``zones`` (one ``ResolvedZoneDict`` per thermal zone,
@@ -5111,10 +5143,11 @@ class Dwelling:
         has no operable windows and no explicit ``no_vent`` override), ``site``,
         ``clock`` (the run's
         first step's local wall clock, the site offset, the step and the
-        simulated step count of the configured horizon) and ``warnings``
+        simulated step count of the configured horizon), ``setpoints`` (the
+        active heating and cooling setpoint sources) and ``warnings``
         (the assembly's construction-time warnings, one
         ``"{source}: {message}"`` string each, as ``take_warnings()``
-        returns them)."""
+        returns them). Same read-back as ``DwellingBlueprint.validate()``."""
     def simulate(self) -> RunResult: ...
     def finish(self) -> RunResult: ...
     def health(self) -> RunHealth: ...
@@ -5236,6 +5269,24 @@ class Dwelling:
     def replace_equipment(
         self, name: str, equipment: Battery | PV | EV | ProtocolBridge | CustomEquipment
     ) -> None: ...
+    @overload
+    def update_der(self, name: str, *, inverter_capacity_va: float) -> bool:
+        """Update the named DER's live apparent-power rating only."""
+        ...
+    @overload
+    def update_der(self, name: str, *, der_1547: Der1547Settings | None) -> bool:
+        """Replace (or remove, with ``None``) the named DER's grid-code layer."""
+        ...
+    @overload
+    def update_der(
+        self,
+        name: str,
+        *,
+        inverter_capacity_va: float,
+        der_1547: Der1547Settings | None,
+    ) -> bool:
+        """Update the named DER's live apparent-power rating and grid-code layer."""
+        ...
     def update_equipment(
         self,
         name: str,
@@ -5410,10 +5461,12 @@ class ActionPlan:
     everything decidable without a dwelling (duplicate and case-variant
     duplicate fields, removed action keys, unknown signal types, a
     ``deadband_c`` column with no setpoint, an unknown ``ReactiveSetpoint``
-    field, a missing required discrete column, a ``duration_s_present``
-    without a ``duration_s``, malformed bounds) and raises ``ValueError`` on
-    the first fault. A compiled plan is immutable and can be reused for every
-    step of an episode."""
+    field, a ``release`` column on any signal kind other than
+    ``ReactiveSetpoint``, a ``ReactiveSetpoint`` without its ``var`` column, a missing
+    required discrete column, a ``duration_s_present`` without a
+    ``duration_s``, malformed bounds) and raises ``ValueError`` on the first
+    fault. A compiled plan is immutable and can be reused for every step of
+    an episode."""
 
     MODE_RELEASE: float
     """The action value (``-1.0``) that releases a stored mode override."""

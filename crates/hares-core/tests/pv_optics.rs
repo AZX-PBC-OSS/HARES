@@ -81,6 +81,7 @@ fn monofacial_pv_config() -> PvConfig {
         system_losses_fraction: None,
         inverter_efficiency: None,
         inverter_capacity_w: None,
+        inverter_capacity_va: None,
         power_factor: None,
         export_limit_w: None,
         surface_resolution_deg: None,

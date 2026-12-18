@@ -13,6 +13,128 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: the reactive-mode release signal.
+  `ControlSignal.reactive_mode_release()`, `Signal.reactive_mode_release()`
+  and `DispatchRequest.reactive_mode_release(target, priority=...)` name
+  the release form of the external reactive-power overrides
+  (`ReactiveSetpoint`, `PowerSetpoint(reactive_power_var=...)` or
+  `PowerFactorSetpoint`): it carries no value and requires
+  `REACTIVE_SETPOINT` (the capability shared with `ReactiveSetpoint`;
+  `PowerSetpoint(reactive_power_var=...)` requires `POWER_SETPOINT`, and
+  `PowerFactorSetpoint` requires `POWER_FACTOR_SETPOINT`). Equipment whose
+  reactive-control handler does not implement the release refuses the
+  signal at dispatch, which the dwelling records as a warning like any other
+  unsupported signal. On the RL action path a `ReactiveSetpoint` layout
+  gains the optional discrete `release` column: `0` commands the row's
+  `var`, `1` releases, and the value is validated as an exact integer and
+  never clipped.
+
+- Added: IEEE 1547-2018 autonomous Volt-VAR and Volt-Watt on the PV inverter.
+  A `der_1547` block carrying `volt_var` runs the Category B (Table 8)
+  reactive droop, absorbing vars on an over-voltage and injecting them on an
+  under-voltage through an open-loop response time, and `q_at_night` decides
+  whether a dark array still acts as a STATCOM. A `volt_watt` block runs the
+  Table 10 active-power ceiling, composed with the frequency-Watt response and
+  backing the array's DC operating point out with it, and it stays in force
+  while an external reactive command drives the inverter. The two internal
+  channels `der1547_vv_q_pu` and `der1547_vw_limit_pu` report the response,
+  and `q_source` reports `4.0` (`volt_var`) while the autonomous response
+  governs. Configured Volt-VAR/Volt-Watt inverters are limited by the
+  continuous apparent-power circle instead of a minimum power factor, so a
+  Var-priority inverter may deliver the standard's Table 7 example
+  (`PF = 0.414` at `P = 0.20`, `Q = 0.44` of the rating).
+
+- Added: the PV `inverter_capacity_va` apparent-power rating. `PV(...)` and
+  the typed PV config accept it; an omitted value resolves to the effective
+  active-power rating, and a supplied value below it is rejected at the
+  config boundary. A VA-oversized (for example 1.11x) IEEE 1547-2018
+  Category B inverter is modelled without changing the DC/AC ratio bounds or
+  the Sandia inverter resolution, both of which are active-power quantities.
+
+- Added: PV acts on the reactive-mode release, returning its reactive output
+  to the autonomous response (the Volt-VAR curve when configured, else the
+  config's displacement power factor). The transfer is bumpless: the voltage
+  response ramps from the reactive power the inverter last delivered through
+  the profile's open-loop response time. PV's inverter priority now follows
+  the profile: `Var` when a Volt-VAR curve is configured, `Watt` otherwise,
+  with an explicit `Der1547Settings.priority` or a runtime
+  `InverterPriorityMode` signal winning over that default.
+
+- Changed: the PV checkpoint format is version 8. It persists the live
+  apparent-power rating, the inverter-priority pin, the reactive authority,
+  the last step's published reactive source, and the whole grid-code
+  controller snapshot (profile, trip state and voltage-response filters), so
+  restoring over already-stepped equipment replaces the destination's previous
+  outcome as well as the configuration it was built with, and zeroes the
+  restore-instant AC/DC/reactive delivery and loss accounts.
+  Rust `Dwelling::load_checkpoint` and Python `Dwelling.restore_state` refuse
+  a PV checkpoint written by an earlier build with their version error, so a
+  run moves forward by saving with this build.
+
+- Changed: `HARESFS` fleet snapshots are envelope version 2, because the
+  runtime sidecar's dispatch queue carries the reactive-mode release
+  signal. `SteppableFleet.restore_state` refuses a frame written by an
+  earlier build with its envelope-version error, so a running fleet moves
+  forward by snapshotting with this build. The dwelling checkpoint
+  container keeps its existing `CHECKPOINT_VERSION` (35), while PV (v8),
+  Battery (v7), and EV (v12) equipment checkpoint blobs bumped and refuse
+  earlier versions, so dwelling checkpoints containing those DERs must be
+  re-saved with this build.
+
+- Added: IEEE 1547-2018 autonomous Volt-VAR and Volt-Watt on the battery and
+  DC-coupled hybrid inverter, with signed storage Volt-Watt composition,
+  pre-commit apparent-power-circle limiting across `Watt`, `Var` and `Cpf`
+  priority, `INVERTER_PRIORITY_MODE`, `ReactiveModeRelease` bumpless control,
+  and the tripped-inverter zero-reactive-output safety fix that preserves
+  live-bus 10 W auxiliary standby. The assembled battery's
+  `inverter_capacity_va` is the live apparent-power rating;
+  `Dwelling.update_der` changes it and the grid-code profile atomically, and
+  `resolved_model()` reads it back. Battery and hybrid checkpoints are version 7.
+  An AC-coupled battery's `inverter_capacity_va` must now be at least its
+  active-power rating, matching the existing hybrid rule. Battery checkpoints
+  also persist the published reactive source and whether the inverter was
+  reactive-online on the last step, so between-step authority changes and
+  reconnections refresh an online source while a genuine offline zero stays
+  zero, and disconnecting normalizes the previous active mode to `Standby`.
+  Restore rebuilds the grid-code telemetry from the checkpoint and zeroes the
+  destination's previous restore-instant active and reactive flows.
+
+- Added: IEEE 1547-2018 autonomous Volt-VAR and Volt-Watt on the EV inverter
+  with the three-way export capability split: V2G runs both responses,
+  V2L-only supports Volt-VAR while utility-connected and rejects Volt-Watt,
+  and a unidirectional EV rejects `der_1547`. The EV gains
+  `INVERTER_PRIORITY_MODE`, `ReactiveModeRelease`, the tripped zero-VAR
+  safety gate preserving island V2L, live `charger_capacity_va` / grid-code
+  mutation through `Dwelling.update_der` (using the unified
+  `inverter_capacity_va` keyword), and checkpoint version 12, which
+  persists the reactive-online state alongside the published reactive source.
+  Frequency-Watt uses only enabled export legs' ratings, and removing the
+  grid-code layer may restore the legacy active-power-priority rating regime.
+  Off-home checkpoints serialize zero residential output and `Off` mode
+  without rewriting the live last-step outcome; heater draw is kept only for
+  a supplied away session, so no unsupplied heater load is restored.
+
+- Added: `Dwelling.update_der(name, inverter_capacity_va=..., der_1547=...)`
+  on the Python API, with strict overloads for the rating-only, profile-only
+  and combined forms. It validates exact keyword presence and returns whether
+  the equipment changed; empty updates, unknown keywords, bool or non-finite
+  ratings, removing the layer while tripped, non-DER equipment and
+  `CustomEquipment` fail closed without mutating live state, while a valid
+  update preserves SOC, stored energy, thermal state, degradation and the
+  clock.
+
+- Changed: `Dwelling.resolved_model()` and `DwellingBlueprint.validate()` now
+  return the same resolved-model read-back, including each equipment entry's
+  live `inverter_capacity_va` (live apparent-power rating for PV, Battery, and
+  EV, including unidirectional EVs; `None` for all other equipment) and
+  `der_1547` (`None` when no layer is configured) fields and the unified site sources, windows,
+  infiltration, natural-ventilation, setpoint and boundary provenance blocks.
+  `resolved_model()`'s boundary `kind` labels now use the `BoundaryType`
+  PascalCase names (`Wall`, `FoundationWall`, ...) matching `validate()`, and
+  the strict `VoltVarCurveDict`, `VoltWattCurveDict`, `ResolvedDer1547Dict`,
+  `ResolvedParameterDict` and `ResolvedEquipmentDict` TypedDicts are exported
+  from `hares`.
+
 - Fixed: multi-stage DX ideal-mode staging and full-load top-stage rated
   reporting. Discrete multi-stage cooling and heating modes now bracket
   the ideal request across the curve-corrected capacity ladder instead of

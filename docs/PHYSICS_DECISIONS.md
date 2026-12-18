@@ -1349,9 +1349,8 @@ The part-load inverter models (the nominal-voltage Sandia model and the
 tabulated efficiency curve) have a self-consumption onset `P_s0` below
 which a physical inverter draws a small night-time tare. HARES does not
 model that draw: it clamps the AC output to `0.0 W`
-(`ElectricPower::Generation(0.0)`, `Q = 0.0`) whenever `P_dc <= P_s0`,
-matching NREL PVWatts (`cmod_pvwattsv7.cpp`, which zeroes AC at and below
-the tare). The clamp exists because the PV electrical summary and the
+(`ElectricPower::Generation(0.0)`) whenever `P_dc <= P_s0`, matching NREL
+PVWatts (`cmod_pvwattsv7.cpp`, which zeroes AC at and below the tare). The clamp exists because the PV electrical summary and the
 run metrics both assume a PV end-use column that is never positive. The
 step pipeline checks the observation once, where it is built: a negative
 PV observation (PV equipment drawing power) is an
@@ -1363,9 +1362,11 @@ filtering `*pv < 0.0`). A night-tare draw would be a positive PV column:
 it would trip the invariant and, if it reached the metrics, be silently
 dropped from gross generation while inflating the load behind the meter.
 Clamping at the source keeps the non-negative-generation contract true for
-every consumer. The clamp suppresses reactive delivery too, including an
-explicit reactive command, while the DC-side observation the array
-already produced is retained.
+every consumer. The clamp suppresses external and baseline-power-factor
+reactive delivery too, while the DC-side observation the array already
+produced is retained. An autonomous Volt-VAR response with
+`q_at_night = true` is the deliberate exception: it operates the dark
+inverter as a STATCOM without creating an active-power tare draw.
 
 ## The PV interconnection check applies the NEC 2023 continuous-output factor and a unity-PF three-phase current
 
@@ -2591,20 +2592,19 @@ the operator bounds only (the temperature capability and the LUT are
 invisible to them), so the caller re-clamps the layered reference with
 `clamp_power`, the same function that bounds the model's own target.
 
-The checkpoint answer: the PV, Battery and EV formats moved to v5, v4 and
-v10 with the layer's state added, so a pre-1547 save (v4, v3, v9) is
+The checkpoint answer: the PV, Battery and EV formats are now v8, v7 and
+v12. They carry the layer's run state and live DER configuration, including
+the apparent-power rating, reactive authority and controller snapshot; Battery
+and EV also carry the reactive-online state so an online unity-power-factor
+zero remains distinguishable from an offline zero. Earlier blob versions are
 refused with the typed version-mismatch error rather than migrated or
-re-derived; a save taken mid-disturbance restores the exact 1547 state,
-the accumulator's window position included, into the controller the
-configuration built before the load. PV is now v6: shading is immutable
-typed configuration resolved during initialization, not checkpointed
-state, and v5 blobs are rejected by the same version gate. Battery is
-now v5 with DC-coupled hybrid PV soiling state added, rejecting v4
-blobs under the same version gate. Only the
-layer's own state rides the checkpoint: the availability and floor inputs
-are per-step caller values (stateless), so nothing of a capability cap is
-carried, and a restored step recomposes them from its own weather,
-dispatch and limits as the live twin does.
+re-derived. A save taken mid-disturbance restores the exact 1547 state, the
+accumulator's window position included, into a controller reconstructed from
+the checkpoint's own live profile and rating rather than the configuration the
+destination was built with. The availability and floor inputs remain per-step
+caller values (stateless), so nothing of a capability cap is carried, and a
+restored step recomposes them from its own weather, dispatch and limits as the
+live twin does.
 
 The layer's scope per DER class: the PV's inverter is governed at every
 step (a de-energized bus is the extreme under-voltage: the trip it
@@ -2737,14 +2737,21 @@ identical voltage pair) while the numeric codes stay the historical
 label is remapped to the stage-1 name when the two stages are identical.
 
 The deferred dynamic-DER non-goals, stated so the boundary is explicit:
-the open-loop response timing (IEEE 5 s, EN 30 s, AS/NZS 1 s/10 s), the
-20 s hysteresis hold, the enter-service soft ramp-up (`es_ramp_s`, WGra
+the 20 s hysteresis hold, the enter-service soft ramp-up (`es_ramp_s`, WGra
 16.67 %/min), the rolling 10-minute mean over-voltage (258 V), UVRT /
-OVRT, ROCOF, phase-jump immunity, reactive-power control (volt-var,
-volt-watt) and anti-islanding are not modeled. None is observable at the
-engine's timestep resolution, and each would be untestable behaviour at
-that resolution rather than pinned physics. IEEE 1547 immediate
-reconnection remains bit-identical.
+OVRT, ROCOF, phase-jump immunity and anti-islanding are not modeled. None
+is observable at the engine's timestep resolution, and each would be
+untestable behaviour at that resolution rather than pinned physics. IEEE
+1547 immediate reconnection remains bit-identical.
+
+The open-loop response timing and the Category B Volt-VAR/Volt-Watt curves
+are modeled across PV, Battery (including DC-coupled hybrid), and EV
+inverters: a first-order lag whose response time is the standard's 90-percent
+open-loop time (an explicit zero response time is the algebraically exact
+QSTS mode), the Table 8 reactive droop with its per-technology nighttime
+policy, and the Table 10 active-power ceiling composed with frequency-Watt
+(see [equipment/pv.md](equipment/pv.md), [equipment/battery.md](equipment/battery.md),
+and [equipment/ev.md](equipment/ev.md)).
 
 ## The DR release lands ahead of the solve, and the solve reads the thermostat's call
 

@@ -659,6 +659,14 @@ impl Equipment for AirConditioner {
         self.core.save_state()
     }
 
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        self.core.save_rollback_state()
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+        self.core.rollback_state(state)
+    }
+
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
         self.core.load_state(state)
     }
@@ -808,6 +816,14 @@ impl Equipment for RoomAC {
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         self.core.save_state()
+    }
+
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        self.core.save_rollback_state()
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+        self.core.rollback_state(state)
     }
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
@@ -3328,6 +3344,34 @@ impl CoolingCore {
             },
             AC_CHECKPOINT_VERSION,
             "AirConditioner",
+        )
+    }
+
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        crate::serial::save_core_rollback(
+            self.save_state()?,
+            &self.core_output,
+            &self.telemetry,
+            self.hvac.force_ideal_capacity,
+            "AirConditioner rollback",
+        )
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+        crate::serial::rollback_core_envelope::<bool, _>(
+            state,
+            "AirConditioner rollback",
+            self.descriptor.id,
+            |env| {
+                self.load_state(&env.checkpoint)?;
+                self.hvac.force_ideal_capacity = env.extra;
+                crate::serial::restore_telemetry_values(
+                    &mut self.telemetry,
+                    &env.telemetry_entries,
+                );
+                self.core_output = env.core_output;
+                Ok(())
+            },
         )
     }
 

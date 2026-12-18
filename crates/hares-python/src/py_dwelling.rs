@@ -10,9 +10,9 @@ use hares_core::{
     DwellingBlueprintBuilder, DwellingCheckpoint, DwellingConfig, PremiseZip,
 };
 use hares_equipment::{
-    BatteryConfig, BatteryLutType, EV_AC_MAX_CHARGING_POWER_W, EV_L1_DEFAULT_CHARGING_POWER_W,
-    EquipmentConfig, EquipmentRegistry, EvConfig, ProtocolBridgeConfig, PvConfig, PvMountLocation,
-    config::ConfigValue,
+    BatteryConfig, BatteryLutType, DerUpdate, EV_AC_MAX_CHARGING_POWER_W,
+    EV_L1_DEFAULT_CHARGING_POWER_W, EquipmentConfig, EquipmentRegistry, EvConfig,
+    ProtocolBridgeConfig, PvConfig, PvMountLocation, config::ConfigValue,
 };
 use hares_types::panic_hook::{self, PanicHookGuard};
 use hares_types::{
@@ -100,6 +100,7 @@ use crate::py_equipment::{
     PyBattery, PyEquipment, PyEquipmentDescriptor, PyEv, PyProtocolBridge, PyPv,
     extract_charging_lut, extract_ocv_table, extract_u_neg_table,
 };
+use crate::py_resolved::resolved_model_to_py;
 use crate::py_result::{PyRunHealth, PyRunResult};
 use crate::py_telemetry::PyTelemetry;
 use crate::utils::price_signal_from_dict;
@@ -537,6 +538,7 @@ fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
         system_losses_fraction: None,
         inverter_efficiency: None,
         inverter_capacity_w: pv.inverter_capacity_w,
+        inverter_capacity_va: pv.inverter_capacity_va,
         power_factor: None,
         surface_resolution_deg: None,
         sam_lut_path: pv.sam_lut_path.clone(),
@@ -1738,16 +1740,18 @@ impl PyDwelling {
     /// The resolved-parameter read-back: the parameters the physics
     /// actually uses, computed at assembly, after defaults, autosizing and
     /// overrides and before warm-up. A dict of SI floats and strings: per
-    /// equipment its resolved parameters and the active setpoint sources
-    /// (their provenance labels), the boundaries' effective R, C and
-    /// layers, the assembled zones' identity, classification, volume and floor
-    /// area, the resolved windows, the infiltration inputs, the resolved AFN
-    /// natural-ventilation openings and their geometry provenance, the site,
-    /// the clock, the live ``electrical_service`` (the uniform seven-key
+    /// equipment its resolved parameters, active setpoint sources (their
+    /// provenance labels) and live DER metadata (`inverter_capacity_va` and
+    /// `der_1547`), the boundaries' effective R, C and layers, the assembled
+    /// zones' identity, classification, volume and floor area, the resolved
+    /// windows, the infiltration inputs, the resolved AFN natural-ventilation
+    /// openings and their geometry provenance, the site, the clock, the live
+    /// ``electrical_service`` (the uniform seven-key
     /// ``ResolvedElectricalServiceDict``, refreshed by ``upgrade_panel`` and
     /// ``set_electrical_service``) and the assembly's construction-time
     /// warnings (one `"{source}: {message}"` string each, as
-    /// `take_warnings()` returns them).
+    /// `take_warnings()` returns them). This is the same read-back
+    /// `DwellingBlueprint.validate()` returns.
     pub fn resolved_model(&self) -> PyResult<Py<PyAny>> {
         let dwelling = self.acquire()?;
         Python::attach(|py| resolved_model_to_py(py, dwelling.resolved_model()))
@@ -2168,6 +2172,81 @@ impl PyDwelling {
             .replace_equipment(&name, prepared)
             .map_err(to_py_err)?;
         Ok(())
+    }
+
+    /// Update a DER's live inverter rating and/or grid-code configuration by name.
+    ///
+    /// Supported keyword arguments (at least one, and no others):
+    /// - `inverter_capacity_va`: the new apparent-power rating in VA, a finite
+    ///   number at least the active-power rating for PV/Battery and for EV while
+    ///   a grid-code layer remains, and not a bool. Removing an EV's layer may
+    ///   restore its legacy lower rating.
+    /// - `der_1547`: the new grid-code settings dict, or `None` to remove the
+    ///   configured grid-code layer. Omit the keyword to leave the layer as it is.
+    ///
+    /// Returns whether the update changed the equipment's configuration. A
+    /// rejected update (empty, unknown keyword, invalid value, tripped disable,
+    /// non-DER or custom equipment) fails without mutating the dwelling.
+    #[pyo3(signature = (name, **kwargs))]
+    pub fn update_der(
+        &mut self,
+        name: String,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<bool> {
+        let kwargs = kwargs.ok_or_else(|| {
+            PyValueError::new_err("update_der requires at least one keyword argument")
+        })?;
+        if kwargs.is_empty() {
+            return Err(PyValueError::new_err(
+                "update_der requires at least one keyword argument",
+            ));
+        }
+        for key in kwargs.keys() {
+            let key_str: String = key.extract()?;
+            if key_str != "inverter_capacity_va" && key_str != "der_1547" {
+                return Err(crate::utils::unexpected_keyword_error(
+                    "Dwelling.update_der",
+                    &key_str,
+                ));
+            }
+        }
+        let inverter_capacity_va = match kwargs.get_item("inverter_capacity_va")? {
+            Some(value) => {
+                if value.is_instance_of::<PyBool>() {
+                    return Err(PyTypeError::new_err(
+                        "Dwelling.update_der() inverter_capacity_va must be a number, got bool",
+                    ));
+                }
+                let capacity = value.extract::<f64>().map_err(|_| {
+                    let type_name = value
+                        .get_type()
+                        .name()
+                        .map(|name| name.to_string())
+                        .unwrap_or_else(|_| "?".to_string());
+                    PyTypeError::new_err(format!(
+                        "Dwelling.update_der() inverter_capacity_va must be a number, got {type_name}"
+                    ))
+                })?;
+                Some(capacity)
+            }
+            None => None,
+        };
+        let der_1547 = match kwargs.get_item("der_1547")? {
+            Some(value) if value.is_none() => Some(None),
+            Some(value) => {
+                let json = crate::utils::python_to_json_value(&value)?;
+                let settings = serde_json::from_value::<hares_equipment::Der1547Settings>(json)
+                    .map_err(to_py_err_display)?;
+                Some(Some(settings))
+            }
+            None => None,
+        };
+        let update = DerUpdate {
+            inverter_capacity_va,
+            der_1547,
+        };
+        let mut dwelling = self.acquire()?;
+        self.map_nonterminal(|| dwelling.update_der(&name, &update))
     }
 
     /// Update LUT parameters on existing equipment by name.
@@ -3458,324 +3537,6 @@ fn reentry_refusal() -> PyErr {
     to_py_err(reentry_hares_error())
 }
 
-/// The shielding class's provenance label, in the form the read-back
-/// records (the class's own spelling).
-fn shielding_label(shielding: hares_physics::infiltration::ShieldingClass) -> String {
-    match shielding {
-        hares_physics::infiltration::ShieldingClass::Normal => "normal".to_string(),
-        hares_physics::infiltration::ShieldingClass::Exposed => "exposed".to_string(),
-        hares_physics::infiltration::ShieldingClass::WellShielded => "well-shielded".to_string(),
-    }
-}
-
-/// The terrain class's provenance label the natural-ventilation read-back
-/// records.
-fn terrain_label(terrain: hares_physics::infiltration::TerrainClass) -> &'static str {
-    match terrain {
-        hares_physics::infiltration::TerrainClass::Rural => "rural",
-        hares_physics::infiltration::TerrainClass::Suburban => "suburban",
-        hares_physics::infiltration::TerrainClass::Urban => "urban",
-    }
-}
-
-/// The boundary kind's spelling in the read-back dict: the plan's kind
-/// names, lowercased, the parser's `Other` kind carrying its own text.
-fn boundary_kind_label(kind: &hares_input::hpxml::BoundaryType) -> String {
-    match kind {
-        hares_input::hpxml::BoundaryType::Wall => "wall".to_string(),
-        hares_input::hpxml::BoundaryType::Roof => "roof".to_string(),
-        hares_input::hpxml::BoundaryType::Floor => "floor".to_string(),
-        hares_input::hpxml::BoundaryType::Window => "window".to_string(),
-        hares_input::hpxml::BoundaryType::Skylight => "skylight".to_string(),
-        hares_input::hpxml::BoundaryType::Door => "door".to_string(),
-        hares_input::hpxml::BoundaryType::FoundationWall => "foundation wall".to_string(),
-        hares_input::hpxml::BoundaryType::RimJoist => "rim joist".to_string(),
-        hares_input::hpxml::BoundaryType::Slab => "slab".to_string(),
-        hares_input::hpxml::BoundaryType::Other(text) => text.clone(),
-    }
-}
-
-/// The assembly warnings as the Python read-back reports them: one
-/// `"{source}: {message}"` string per warning, the shape
-/// `Dwelling.take_warnings()` returns.
-pub(crate) fn warnings_to_py<'py>(
-    py: Python<'py>,
-    warnings: &[hares_types::Warning],
-) -> PyResult<Bound<'py, PyList>> {
-    let list = PyList::empty(py);
-    for warning in warnings {
-        list.append(warning.to_string())?;
-    }
-    Ok(list)
-}
-
-/// One LUT filter column's snake_case spelling, the Python `Literal` set.
-fn filter_column_label(column: hares_input::LutFilterColumn) -> &'static str {
-    match column {
-        hares_input::LutFilterColumn::ConstructionType => "construction_type",
-        hares_input::LutFilterColumn::FinishType => "finish_type",
-        hares_input::LutFilterColumn::InsulationDetails => "insulation_details",
-    }
-}
-
-/// One LUT row selection's snake_case spelling, the Python `Literal` set.
-/// `RowSelection` is `#[non_exhaustive]` upstream: a variant this read-back
-/// does not yet spell fails loudly rather than emitting a label outside the
-/// documented set.
-fn row_selection_label(selection: &hares_input::RowSelection) -> PyResult<&'static str> {
-    Ok(match selection {
-        hares_input::RowSelection::ExactSingleRow => "exact_single_row",
-        hares_input::RowSelection::OverlayLastRow { .. } => "overlay_last_row",
-        hares_input::RowSelection::NearestR { .. } => "nearest_r",
-        hares_input::RowSelection::AmbiguousLastRow { .. } => "ambiguous_last_row",
-        hares_input::RowSelection::AmbiguousRTie { .. } => "ambiguous_r_tie",
-        hares_input::RowSelection::HighRMinimalFallback { .. } => "high_r_minimal_fallback",
-        other => {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "unhandled envelope LUT row selection: {other:?}"
-            )));
-        }
-    })
-}
-
-/// One boundary's envelope LUT provenance as the Python read-back dict, or
-/// `None` when the boundary selected no LUT row (fenestration, slab,
-/// explicit material layers, an absent LUT, or a relaxed unknown/unresolved
-/// boundary-name fallback; relaxed filter misses, ambiguity, and high-R
-/// minimal fallbacks still select a row and carry populated provenance):
-/// the winning row's identity, how it was selected, and what each supplied
-/// filter did. Shared by `Dwelling.resolved_model()` and
-/// `DwellingBlueprint.validate()` so both surfaces expose the one shape.
-pub(crate) fn lut_provenance_to_py(
-    py: Python<'_>,
-    lut: Option<&hares_core::resolved::EnvelopeLutProvenance>,
-) -> PyResult<Py<PyAny>> {
-    let Some(lut) = lut else {
-        return Ok(py.None());
-    };
-    let row = PyDict::new(py);
-    row.set_item("csv_line", lut.row.csv_line)?;
-    row.set_item("boundary_name", &lut.row.boundary_name)?;
-    row.set_item("boundary_type", &lut.row.boundary_type)?;
-    row.set_item("assembly_r_value_m2_k_w", lut.row.assembly_r_value_m2_k_w)?;
-
-    let filter_outcomes = PyList::empty(py);
-    for outcome in &lut.filter_outcomes {
-        let (column, status, value) = match outcome {
-            hares_input::FilterOutcome::Matched { column, value, .. } => {
-                (*column, "matched", value.as_str())
-            }
-            hares_input::FilterOutcome::ColumnUnused { column, provided } => {
-                (*column, "column_unused", provided.as_str())
-            }
-            hares_input::FilterOutcome::NoMatch {
-                column, requested, ..
-            } => (*column, "no_match", requested.as_str()),
-        };
-        let entry = PyDict::new(py);
-        entry.set_item("column", filter_column_label(column))?;
-        entry.set_item("status", status)?;
-        entry.set_item("value", value)?;
-        filter_outcomes.append(entry)?;
-    }
-
-    let dict = PyDict::new(py);
-    dict.set_item("row", row)?;
-    dict.set_item("selection", row_selection_label(&lut.selection)?)?;
-    dict.set_item("filter_outcomes", filter_outcomes)?;
-    Ok(dict.into_any().unbind())
-}
-
-/// The resolved zone read-back as the `"zones"` list both
-/// `Dwelling.resolved_model()` and `DwellingBlueprint.validate()` carry: one
-/// dict per zone, ascending zone id, with the canonical name and zone-type
-/// label, the conditioned flag, the assembled volume and the resolved floor
-/// area.
-pub(crate) fn resolved_zones_to_py<'py>(
-    py: Python<'py>,
-    zones: &[hares_core::resolved::ResolvedZone],
-) -> PyResult<Bound<'py, PyList>> {
-    let list = PyList::empty(py);
-    for zone in zones {
-        let entry = PyDict::new(py);
-        entry.set_item("id", zone.id.0)?;
-        entry.set_item("name", &zone.name)?;
-        entry.set_item("zone_type", zone.zone_type.label())?;
-        entry.set_item("is_conditioned", zone.is_conditioned)?;
-        entry.set_item("volume_m3", zone.volume_m3)?;
-        entry.set_item("floor_area_m2", zone.floor_area_m2)?;
-        list.append(entry)?;
-    }
-    Ok(list)
-}
-
-/// The resolved-parameter read-back as a dict of SI floats and strings,
-/// the same values the Rust `resolved_model()` returns.
-fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> PyResult<Py<PyAny>> {
-    let dict = PyDict::new(py);
-
-    let equipment = PyList::empty(py);
-    for eq in &model.equipment {
-        let entry = PyDict::new(py);
-        entry.set_item("name", &eq.name)?;
-        entry.set_item("id", eq.id.0)?;
-        entry.set_item("end_use", eq.end_use.as_str())?;
-        let parameters = PyList::empty(py);
-        for parameter in &eq.parameters {
-            let item = PyDict::new(py);
-            item.set_item("name", parameter.name)?;
-            item.set_item("value", parameter.value)?;
-            item.set_item("unit", parameter.unit.symbol())?;
-            parameters.append(item)?;
-        }
-        entry.set_item("parameters", parameters)?;
-        entry.set_item(
-            "heating_setpoint",
-            eq.heating_setpoint
-                .as_ref()
-                .map(hares_input::SetpointSource::label),
-        )?;
-        entry.set_item(
-            "cooling_setpoint",
-            eq.cooling_setpoint
-                .as_ref()
-                .map(hares_input::SetpointSource::label),
-        )?;
-        equipment.append(entry)?;
-    }
-    dict.set_item("equipment", equipment)?;
-
-    dict.set_item("zones", resolved_zones_to_py(py, &model.zones)?)?;
-    dict.set_item(
-        "electrical_service",
-        crate::utils::resolved_electrical_service_to_py(py, &model.electrical_service)?,
-    )?;
-
-    let boundaries = PyList::empty(py);
-    for boundary in &model.boundaries {
-        let entry = PyDict::new(py);
-        entry.set_item("id", &boundary.id)?;
-        entry.set_item("kind", boundary_kind_label(&boundary.kind))?;
-        entry.set_item("area_m2", boundary.area_m2)?;
-        entry.set_item("r_effective_m2k_w", boundary.r_effective_m2k_w)?;
-        entry.set_item("films_m2k_w", boundary.films_m2k_w)?;
-        entry.set_item("c_j_k", boundary.c_j_k)?;
-        entry.set_item("same_zone", boundary.same_zone)?;
-        entry.set_item("r_source", boundary.r_source.label())?;
-        let layers = PyList::empty(py);
-        for layer in &boundary.layers {
-            let item = PyDict::new(py);
-            item.set_item("r_m2k_w", layer.r_m2k_w)?;
-            item.set_item("c_j_m2k", layer.c_j_m2k)?;
-            layers.append(item)?;
-        }
-        entry.set_item("layers", layers)?;
-        entry.set_item("lut", lut_provenance_to_py(py, boundary.lut.as_ref())?)?;
-        boundaries.append(entry)?;
-    }
-    dict.set_item("boundaries", boundaries)?;
-
-    let windows = PyList::empty(py);
-    for window in &model.windows {
-        let entry = PyDict::new(py);
-        entry.set_item("id", &window.id)?;
-        entry.set_item("area_m2", window.area_m2)?;
-        entry.set_item("u_w_m2k", window.u_w_m2k)?;
-        entry.set_item("shgc", window.shgc)?;
-        entry.set_item(
-            "overhang",
-            match window.overhang {
-                Some(overhang) => {
-                    let block = PyDict::new(py);
-                    block.set_item("depth_m", overhang.depth_m)?;
-                    block.set_item("top_offset_m", overhang.top_offset_m)?;
-                    block.set_item("height_m", overhang.height_m)?;
-                    block.set_item("sky_dome_factor", overhang.sky_dome_factor)?;
-                    block.into_any()
-                }
-                None => py.None().into_bound(py),
-            },
-        )?;
-        windows.append(entry)?;
-    }
-    dict.set_item("windows", windows)?;
-
-    let infiltration = PyDict::new(py);
-    infiltration.set_item("ach50", model.infiltration.ach50)?;
-    infiltration.set_item("ela_m2", model.infiltration.ela_m2)?;
-    infiltration.set_item("constant_ach", model.infiltration.constant_ach)?;
-    infiltration.set_item("height_m", model.infiltration.height_m)?;
-    infiltration.set_item("has_flue", model.infiltration.has_flue)?;
-    infiltration.set_item(
-        "shielding",
-        model.infiltration.shielding.map(shielding_label),
-    )?;
-    dict.set_item("infiltration", infiltration)?;
-
-    // The resolved AFN natural-ventilation read-back: the scalar configuration
-    // the physics received and, per aperture, its geometry and provenance.
-    // `None` only with no operable windows and no explicit `no_vent` override.
-    match &model.natural_ventilation {
-        Some(natural_ventilation) => {
-            let block = PyDict::new(py);
-            block.set_item("mode", natural_ventilation.mode.label())?;
-            block.set_item("terrain", terrain_label(natural_ventilation.terrain))?;
-            block.set_item("open_fraction", natural_ventilation.open_fraction)?;
-            block.set_item("close_on_hvac", natural_ventilation.close_on_hvac)?;
-            block.set_item("t_base_c", natural_ventilation.t_base_c)?;
-            block.set_item("min_outdoor_temp_c", natural_ventilation.min_outdoor_temp_c)?;
-            block.set_item("max_outdoor_temp_c", natural_ventilation.max_outdoor_temp_c)?;
-            block.set_item(
-                "max_outdoor_humidity_ratio",
-                natural_ventilation.max_outdoor_humidity_ratio,
-            )?;
-            block.set_item("max_ach", natural_ventilation.max_ach)?;
-            block.set_item("schedule_kind", natural_ventilation.schedule_kind)?;
-            let openings = PyList::empty(py);
-            for opening in &natural_ventilation.openings {
-                let entry = PyDict::new(py);
-                entry.set_item("azimuth_deg", opening.azimuth_deg)?;
-                entry.set_item("openable_area_m2", opening.openable_area_m2)?;
-                entry.set_item("height_m", opening.height_m)?;
-                entry.set_item("height_source", opening.height_source.label())?;
-                entry.set_item("z_bot_m", opening.z_bot_m)?;
-                entry.set_item("side_ratio", opening.side_ratio)?;
-                entry.set_item("side_ratio_source", opening.side_ratio_source.label())?;
-                entry.set_item("discharge_coefficient", opening.discharge_coefficient)?;
-                openings.append(entry)?;
-            }
-            block.set_item("openings", openings)?;
-            dict.set_item("natural_ventilation", block)?;
-        }
-        None => dict.set_item("natural_ventilation", py.None())?,
-    }
-
-    let site = PyDict::new(py);
-    site.set_item("latitude_deg", model.site.latitude_deg)?;
-    site.set_item("longitude_deg", model.site.longitude_deg)?;
-    site.set_item("elevation_m", model.site.elevation_m)?;
-    site.set_item("utc_offset_h", model.site.utc_offset_h)?;
-    dict.set_item("site", site)?;
-
-    // The run's clock: the first step's local wall clock, the site offset,
-    // the step and the simulated step count of the configured horizon - the
-    // number a caller checks a report's row count against. The same
-    // read-back `DwellingBlueprint.validate()` carries.
-    let clock = PyDict::new(py);
-    clock.set_item(
-        "start",
-        model.clock.start.format("%Y-%m-%dT%H:%M:%S").to_string(),
-    )?;
-    clock.set_item("utc_offset_s", model.clock.utc_offset_s)?;
-    clock.set_item("time_res_s", model.clock.time_res_s)?;
-    clock.set_item("steps", model.clock.steps)?;
-    dict.set_item("clock", clock)?;
-
-    dict.set_item("warnings", warnings_to_py(py, &model.warnings)?)?;
-
-    Ok(dict.into_any().unbind())
-}
-
 impl PyDwelling {
     fn set_last_step_error_msg(&self, msg: Option<String>) {
         *self
@@ -4720,6 +4481,7 @@ mod tests {
             sam_lut_path: Some("/tmp/example.parquet".to_string()),
             soiling: None,
             inverter_capacity_w: None,
+            inverter_capacity_va: None,
             shading: None,
             iam: None,
             inverter_model: None,
@@ -4751,6 +4513,7 @@ mod tests {
             sam_lut_path: None,
             soiling: None,
             inverter_capacity_w: Some(800.0),
+            inverter_capacity_va: None,
             shading: Some(shading.clone()),
             iam: None,
             inverter_model: None,
@@ -4788,6 +4551,7 @@ mod tests {
             sam_lut_path: None,
             soiling: None,
             inverter_capacity_w: Some(4000.0),
+            inverter_capacity_va: None,
             shading: None,
             iam: Some(iam.clone()),
             inverter_model: Some(inverter_model.clone()),
@@ -4817,6 +4581,7 @@ mod tests {
             sam_lut_path: None,
             soiling: None,
             inverter_capacity_w: None,
+            inverter_capacity_va: None,
             shading: None,
             iam: None,
             inverter_model: None,
@@ -4853,6 +4618,7 @@ mod tests {
                 sam_lut_path: Some(bad_lut_path.display().to_string()),
                 soiling: None,
                 inverter_capacity_w: None,
+                inverter_capacity_va: None,
                 shading: None,
                 iam: None,
                 inverter_model: None,

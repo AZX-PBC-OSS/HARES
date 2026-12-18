@@ -177,6 +177,7 @@ fn ev_default_config_emits_zero_reactive_power() {
             | ControlCapabilities::DEMAND_RESPONSE
             | ControlCapabilities::REACTIVE_SETPOINT
             | ControlCapabilities::POWER_FACTOR_SETPOINT
+            | ControlCapabilities::INVERTER_PRIORITY_MODE
     );
     assert!(
         ev.descriptor()
@@ -593,8 +594,10 @@ fn ev_checkpoint_preserves_reactive_state() {
     let env = sample_env();
     ev.init(&config, &env).unwrap();
 
-    ev.q_setpoint_var = Some(1.5);
-    ev.power_factor = 0.85;
+    ev.apply_control(&ControlSignal::PowerFactorSetpoint { power_factor: 0.85 })
+        .unwrap();
+    ev.apply_control(&ControlSignal::ReactiveSetpoint { var: 1.5 })
+        .unwrap();
 
     let state = ev.save_state().unwrap();
     let mut restored = Ev::new(config.clone());

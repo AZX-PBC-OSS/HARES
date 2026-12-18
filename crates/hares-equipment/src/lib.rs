@@ -19,12 +19,14 @@ pub mod battery;
 pub mod combustion;
 pub mod config;
 pub mod der1547;
+pub mod der1547_voltage;
 pub mod describe_fields;
 pub mod ev;
 pub mod event_load;
 pub(crate) mod gain_fractions;
 pub mod generator;
 pub mod hvac;
+pub mod inverter_limit;
 pub(crate) mod load_zone;
 pub mod ndinterp;
 pub(crate) mod pack_electrical;
@@ -112,9 +114,14 @@ pub use config::{
     typed_payload_reads, validate_typed_payload, validate_typed_payload_detailed,
 };
 pub use der1547::{
-    Der1547Category, Der1547Controller, Der1547Overrides, Der1547Settings, Der1547State,
-    Der1547Tables, Der1547Technology, DroopPowerReference, FrequencyResponseKind, GridCode,
+    Der1547Category, Der1547Controller, Der1547ControllerSnapshot, Der1547Overrides,
+    Der1547Settings, Der1547SettingsSnapshot, Der1547State, Der1547Tables, Der1547Technology,
+    DerRating, DerUpdate, DroopPowerReference, FrequencyResponseKind, GridCode, ResolvedDer1547,
     trip_reason,
+};
+pub use der1547_voltage::{
+    PowerWindow, ReactiveControlMode, VoltVarCurve, VoltVarSettings, VoltWattCurve,
+    VoltWattSettings, VoltageResponseState, compose_power_reference_w, open_loop_alpha,
 };
 pub use ev::ChargingCurveLut;
 pub use ev::EV_AC_MAX_CHARGING_POWER_W;
@@ -412,8 +419,21 @@ pub trait Equipment: Send + Sync {
     fn save_state(&self) -> crate::Result<Vec<u8>>;
     fn load_state(&mut self, state: &[u8]) -> Result<()>;
 
-    /// Rolls the equipment back to a pre-restore state blob after a checkpoint
-    /// or snapshot restore fails.
+    /// Captures a lossless pre-restore backup that [`Self::rollback_state`]
+    /// reloads if a checkpoint or snapshot restore fails.
+    ///
+    /// The default delegates to [`Self::save_state`]. Equipment whose
+    /// checkpoint format normalizes or zeroes step-published outputs on save
+    /// or load overrides both this method and [`Self::rollback_state`] so a
+    /// rolled-back restore leaves live telemetry, core output, and operating
+    /// mode bit-for-bit identical to before the restore attempt.
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        self.save_state()
+    }
+
+    /// Rolls the equipment back to a pre-restore backup captured by
+    /// [`Self::save_rollback_state`] after a checkpoint or snapshot restore
+    /// fails.
     ///
     /// The default delegates to [`Self::load_state`], classifying any failure
     /// as [`ComponentRollback::Corrupted`]. Host-backed adapters that restore
@@ -677,6 +697,45 @@ pub trait Equipment: Send + Sync {
     /// by. No default: every implementor states its own, so a class the
     /// registry knows cannot skip the read-back.
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter>;
+
+    /// Applies a live DER reconfiguration atomically: the inverter's
+    /// apparent-power rating and its grid-code block are validated in full
+    /// before anything mutates, and a rejected request leaves the
+    /// equipment's live state, energy accounts and controller untouched.
+    /// Returns whether the request changed the configuration.
+    ///
+    /// The default fails closed: equipment that does not model a DER cannot
+    /// accept a DER update, and silently ignoring one would report a
+    /// reconfiguration that never happened.
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Equipment` when the equipment does not expose live DER
+    /// reconfiguration, and whatever the equipment's own validation rejects.
+    fn update_der(&mut self, _update: &DerUpdate) -> crate::Result<bool> {
+        Err(hares_types::HaresError::Equipment(format!(
+            "{}: this equipment has no live DER configuration to update",
+            self.descriptor().name
+        )))
+    }
+
+    /// The DER's live grid-code configuration, read back for the resolved
+    /// model. `None` for equipment that models no DER, and for a DER whose
+    /// grid-code layer is not configured.
+    fn resolved_der(&self) -> Option<ResolvedDer1547> {
+        None
+    }
+
+    /// The inverter or EVSE's live apparent-power rating, in VA, read back
+    /// for the resolved model. Returns `Some(va)` for PV, battery, and EV
+    /// equipment (including unidirectional EVs, whose EVSE apparent-power
+    /// rating is `charger_capacity_va` and may be updated via
+    /// [`Self::update_der`]) and `None` for all other equipment. This field
+    /// reports the apparent-power rating rather than DER export capability;
+    /// check [`Self::resolved_der`] for whether a grid-code layer is active.
+    fn inverter_capacity_va(&self) -> Option<f64> {
+        None
+    }
 
     /// Whether this equipment can currently hold a bus energized during a
     /// utility outage.
@@ -1322,6 +1381,8 @@ mod tests {
         prepare_control_calls: usize,
         rollback_state_calls: usize,
         rollback_hook_error: bool,
+        resolved_der: Option<crate::ResolvedDer1547>,
+        der_updates: Vec<crate::DerUpdate>,
     }
 
     impl MockEquipment {
@@ -1352,6 +1413,8 @@ mod tests {
                 prepare_control_calls: 0,
                 rollback_state_calls: 0,
                 rollback_hook_error: false,
+                resolved_der: None,
+                der_updates: Vec::new(),
             }
         }
     }
@@ -1359,6 +1422,15 @@ mod tests {
     impl Equipment for MockEquipment {
         fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
             Vec::new()
+        }
+
+        fn update_der(&mut self, update: &crate::DerUpdate) -> crate::Result<bool> {
+            self.der_updates.push(update.clone());
+            Ok(true)
+        }
+
+        fn resolved_der(&self) -> Option<crate::ResolvedDer1547> {
+            self.resolved_der
         }
 
         fn descriptor(&self) -> &EquipmentDescriptor {
@@ -1555,6 +1627,158 @@ mod tests {
     }
     delegate_equipment!(WrappedMock, inner);
 
+    /// The live DER seam forwards through `delegate_equipment!` too: a
+    /// wrapper that fell back to the trait defaults would reject every
+    /// update and report no DER at all.
+    #[test]
+    fn delegate_equipment_forwards_the_live_der_seam_to_inner() {
+        let resolved = crate::ResolvedDer1547 {
+            grid_code: crate::GridCode::Ieee1547CatII,
+            technology: crate::Der1547Technology::NonSynchronous,
+            inverter_priority: hares_types::InverterPriority::Var,
+            volt_var: None,
+            volt_watt: None,
+        };
+        let mut inner = MockEquipment::new(ControlCapabilities::POWER_SETPOINT);
+        inner.resolved_der = Some(resolved);
+        let mut wrapper = WrappedMock { inner };
+        let update = crate::DerUpdate {
+            inverter_capacity_va: Some(7000.0),
+            der_1547: None,
+        };
+        assert!(
+            wrapper
+                .update_der(&update)
+                .expect("the inner accepts the update"),
+            "the wrapper reports the inner's own outcome"
+        );
+        assert_eq!(
+            wrapper.inner.der_updates,
+            vec![update],
+            "the update reaches the inner equipment"
+        );
+        assert_eq!(
+            wrapper.resolved_der(),
+            Some(resolved),
+            "the read-back reaches the wrapper"
+        );
+    }
+
+    /// An equipment that models no DER takes the trait defaults: a DER
+    /// update is refused rather than silently ignored, and the read-back
+    /// reports nothing.
+    #[test]
+    fn equipment_without_a_der_refuses_an_update_and_reports_none() {
+        let mut equipment = NonDerEquipment::new();
+        let update = crate::DerUpdate {
+            inverter_capacity_va: Some(5000.0),
+            der_1547: None,
+        };
+        let err = equipment
+            .update_der(&update)
+            .expect_err("equipment without a DER cannot accept a DER update");
+        assert!(
+            err.to_string().contains("no live DER configuration"),
+            "the refusal names the missing capability: {err}"
+        );
+        assert!(equipment.resolved_der().is_none());
+        assert!(
+            equipment.inverter_capacity_va().is_none(),
+            "equipment without a DER reports no apparent-power rating"
+        );
+    }
+
+    /// The narrowest equipment that takes every DER default: a non-DER
+    /// class in production (a water heater, a custom adapter).
+    struct NonDerEquipment {
+        descriptor: EquipmentDescriptor,
+        ports: Vec<PortDeclaration>,
+        telemetry: Telemetry,
+        core_output: CoreOutput,
+    }
+
+    impl NonDerEquipment {
+        fn new() -> Self {
+            Self {
+                descriptor: EquipmentDescriptor {
+                    id: EquipmentId(77),
+                    name: "NonDer".to_string(),
+                    end_use: EndUse::OTHER,
+                    equipment_type: Cow::Borrowed("NonDer"),
+                    zone: Some(ZoneId(1)),
+                    fuel: FuelType::Electric,
+                    stage: ExecutionStage::Independent,
+                    control_capabilities: ControlCapabilities::empty(),
+                    core_capabilities: CoreCapabilities::empty(),
+                    telemetry_fields: Vec::new(),
+                    zone_type: None,
+                },
+                ports: Vec::new(),
+                telemetry: Telemetry::with_capacity(0),
+                core_output: CoreOutput::default(),
+            }
+        }
+    }
+
+    impl Equipment for NonDerEquipment {
+        fn descriptor(&self) -> &EquipmentDescriptor {
+            &self.descriptor
+        }
+
+        fn ports(&self) -> &[PortDeclaration] {
+            &self.ports
+        }
+
+        fn init(&mut self, _: &EquipmentConfig, _: &EnvironmentState) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn update_control(&mut self, _: &EnvironmentState) -> OperatingMode {
+            OperatingMode::Off
+        }
+
+        fn step(
+            &mut self,
+            _: &EnvironmentState,
+            _: Duration,
+            _: &mut PortSlots,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn telemetry(&self) -> &Telemetry {
+            &self.telemetry
+        }
+
+        fn core_output(&self) -> &CoreOutput {
+            &self.core_output
+        }
+
+        fn save_state(&self) -> crate::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn load_state(&mut self, _: &[u8]) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn rename(&mut self, name: String) {
+            self.descriptor.name = name;
+        }
+
+        fn set_equipment_id(&mut self, id: EquipmentId) -> crate::Result<()> {
+            crate::apply_identity_write(self.is_initialized(), &mut self.descriptor, id)
+        }
+
+        fn apply_signal(&mut self, _: &ControlSignal) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+            Vec::new()
+        }
+    }
+
     #[test]
     fn delegate_equipment_forwards_guard_methods_and_identity_to_inner() {
         let expected_orientations = vec![crate::pv::PvOrientation {
@@ -1603,8 +1827,14 @@ mod tests {
             expected_attachments,
             "pv_roof_attachments through the wrapper must reach the inner equipment"
         );
-        // rollback_state forwards directly to the inner equipment rather than
-        // falling back to Equipment's default load_state delegation.
+        // save_rollback_state and rollback_state forward directly to the inner
+        // equipment rather than falling back to Equipment's defaults.
+        assert_eq!(
+            wrapper
+                .save_rollback_state()
+                .expect("save_rollback_state forwards"),
+            wrapper.inner.save_state().expect("inner save_state"),
+        );
         wrapper.inner.rollback_hook_error = true;
         assert!(
             matches!(

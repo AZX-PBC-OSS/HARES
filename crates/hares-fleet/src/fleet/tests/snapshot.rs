@@ -5,7 +5,9 @@
 use super::*;
 use crate::FleetSnapshot;
 use hares_core::ActorInterest;
+use hares_equipment::DerUpdate;
 use hares_types::AcrossHomes;
+use serde_json::json;
 
 fn build_fleet(dir: &Path, count: usize, n_threads: usize) -> SteppableFleet {
     let mut configs = build_valid_configs(dir, count);
@@ -1144,13 +1146,18 @@ fn from_bytes_rejects_malformed_frames() {
         Err(FleetError::MalformedSnapshot { .. })
     ));
 
-    let mut bad_envelope = valid.clone();
-    set_u16(&mut bad_envelope, 8, 2);
-    recompute_crc(&mut bad_envelope);
-    assert!(matches!(
-        FleetSnapshot::from_bytes(&bad_envelope),
-        Err(FleetError::MalformedSnapshot { .. })
-    ));
+    for unsupported_version in [
+        crate::fleet::snapshot::ENVELOPE_VERSION - 1,
+        crate::fleet::snapshot::ENVELOPE_VERSION + 1,
+    ] {
+        let mut bad_envelope = valid.clone();
+        set_u16(&mut bad_envelope, 8, unsupported_version);
+        recompute_crc(&mut bad_envelope);
+        assert!(matches!(
+            FleetSnapshot::from_bytes(&bad_envelope),
+            Err(FleetError::MalformedSnapshot { .. })
+        ));
+    }
 
     let mut bad_flags = valid.clone();
     set_u16(&mut bad_flags, 10, 1);
@@ -1694,9 +1701,9 @@ fn fleet_envelope_and_sidecar_schema() -> String {
     .expect("serialize envelope and sidecar schema")
 }
 
-const PINNED_ENVELOPE_VERSION: u16 = 1;
+const PINNED_ENVELOPE_VERSION: u16 = 2;
 const PINNED_ENVELOPE_SCHEMA_SHA256: &str =
-    "ccb219ca8973c18484c42c2b6039a9efcb3b52bde892f565348c2bd1b94f601b";
+    "3ef43cd31b4441cd37a2f8e84d2664ac4bbdcadf4f9f93f8a19e1c6e332924d7";
 
 /// Pins the `HARESFS\0` envelope layout, `FleetDwellingPayload` field shape,
 /// and `FleetDwellingRuntimeState` recursive serde schema to
@@ -1847,5 +1854,340 @@ fn envelope_schema_tripwire_changes_when_traced_shape_changes() {
             "the envelope schema fingerprint must change on {label}"
         );
     }
-    assert_eq!(crate::fleet::snapshot::ENVELOPE_VERSION, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Post-update DER state across the fleet snapshot envelope.
+// ---------------------------------------------------------------------------
+
+/// A fleet whose homes are the `cz6b_pv_battery_ev` fixture with PV, battery
+/// and EV all configured for Category B voltage response and manual storage
+/// dispatch, so live DER mutations and their resolved read-back are real.
+pub(super) fn build_der_fleet(count: usize) -> SteppableFleet {
+    let root = repo_root();
+    let home = root.join("tests/fixtures/parity/cz6b_pv_battery_ev");
+    let profile = json!({
+        "category": "II",
+        "volt_var": {"open_loop_response_time_s": 0.0},
+        "volt_watt": {"open_loop_response_time_s": 0.0},
+    });
+    let overrides = json!({
+        "PV": {"inverter_capacity_va": 5000.0, "der_1547": profile},
+        "Battery": {
+            "bms_mode": "\"Manual\"",
+            "inverter_capacity_va": 7000.0,
+            "der_1547": profile,
+        },
+        "Electric Vehicle": {
+            "driver_mode": "Manual",
+            "v2g_enabled": true,
+            "v2g_max_discharge_w": 5000.0,
+            "charger_capacity_va": 6500.0,
+            "der_1547": profile,
+        },
+    });
+    let sim_config = hares_input::SimulationConfig::from_toml(
+        r#"
+start_time = "2023-06-01T12:00:00-07:00"
+duration = 3600
+time_res = 900
+
+[[reports]]
+name = "frame"
+selection = { verbosity = 0 }
+destination = "memory"
+"#,
+    )
+    .expect("the DER fleet simulation config parses");
+    let configs = (0..count)
+        .map(|idx| DwellingConfig {
+            hpxml: InputSource::Path(home.join("building.xml")),
+            schedule: Some(InputSource::Path(home.join("schedule.csv"))),
+            weather: WeatherInput::Path(home.join("weather.epw")),
+            defaults: DefaultsSource::directory(repo_defaults_path()),
+            settings: DwellingSettings::new(
+                sim_config.clone(),
+                Some(overrides.clone()),
+                idx as i64 + 1,
+                None,
+            ),
+        })
+        .collect();
+    let (fleet, errors) = SteppableFleet::from_configs(configs, 1).expect("the DER fleet builds");
+    assert!(errors.is_empty(), "every DER fixture home builds");
+    fleet
+}
+
+fn der_names(dwelling: &Dwelling) -> (String, String, String) {
+    let find = |needle: &str| {
+        dwelling
+            .equipment()
+            .iter()
+            .map(|eq| eq.descriptor().name.clone())
+            .find(|name| name.contains(needle))
+            .unwrap_or_else(|| panic!("the fixture carries equipment named like '{needle}'"))
+    };
+    (find("PV"), find("Battery"), find("Vehicle"))
+}
+
+fn updated_der_profile(category: &str, priority: &str) -> hares_equipment::Der1547Settings {
+    serde_json::from_value(json!({
+        "category": category,
+        "volt_watt": {"open_loop_response_time_s": 0.0},
+        "priority": priority,
+    }))
+    .expect("the replacement DER profile parses")
+}
+
+fn update_der_bundle(
+    dwelling: &mut Dwelling,
+    capacities: (f64, f64, f64),
+    settings: &hares_equipment::Der1547Settings,
+) {
+    let names = der_names(dwelling);
+    for (name, capacity_va) in [
+        (&names.0, capacities.0),
+        (&names.1, capacities.1),
+        (&names.2, capacities.2),
+    ] {
+        assert!(
+            dwelling
+                .update_der(
+                    name,
+                    &DerUpdate {
+                        inverter_capacity_va: Some(capacity_va),
+                        der_1547: Some(Some(settings.clone())),
+                    },
+                )
+                .expect("the DER update succeeds"),
+            "{name}: the update changes state"
+        );
+    }
+}
+
+fn resolved_der_metadata(
+    dwelling: &Dwelling,
+) -> Vec<(
+    String,
+    Option<f64>,
+    Option<hares_core::resolved::ResolvedDer1547>,
+)> {
+    dwelling
+        .resolved_model()
+        .equipment
+        .iter()
+        .map(|entry| {
+            (
+                entry.name.clone(),
+                entry.inverter_capacity_va,
+                entry.der_1547,
+            )
+        })
+        .collect()
+}
+
+fn live_der_metadata(
+    dwelling: &Dwelling,
+) -> Vec<(
+    String,
+    Option<f64>,
+    Option<hares_core::resolved::ResolvedDer1547>,
+)> {
+    dwelling
+        .equipment()
+        .iter()
+        .map(|eq| {
+            (
+                eq.descriptor().name.clone(),
+                eq.inverter_capacity_va(),
+                eq.resolved_der(),
+            )
+        })
+        .collect()
+}
+
+/// A fleet snapshot restore installs post-`update_der` live ratings and
+/// controllers and refreshes each home's resolved DER metadata; a failed
+/// restore rolls the whole fleet back with the resolved read-back intact.
+#[test]
+fn snapshot_restore_refreshes_post_update_der_metadata_and_rolls_back() {
+    let _exclusive = exclusive();
+    let mut fleet = build_der_fleet(2);
+    fleet.step().expect("the fleet steps");
+
+    let updated = updated_der_profile("III", "Watt");
+    update_der_bundle(&mut fleet.dwellings[0], (5200.0, 7200.0, 6600.0), &updated);
+    let expected_resolved: Vec<_> = fleet.dwellings.iter().map(resolved_der_metadata).collect();
+    let expected_live: Vec<_> = fleet.dwellings.iter().map(live_der_metadata).collect();
+    let expected_checkpoints = checkpoints(&fleet);
+    let bytes = fleet.snapshot_state(None).expect("the snapshot encodes");
+
+    // Diverge both homes from the captured DER state, then restore.
+    let other = updated_der_profile("II", "Var");
+    update_der_bundle(&mut fleet.dwellings[0], (5300.0, 7300.0, 6700.0), &other);
+    update_der_bundle(&mut fleet.dwellings[1], (5400.0, 7400.0, 6800.0), &other);
+    assert_ne!(
+        resolved_der_metadata(&fleet.dwellings[0]),
+        expected_resolved[0]
+    );
+    fleet
+        .restore_state(&bytes, None)
+        .expect("the snapshot restores");
+    assert_eq!(checkpoints(&fleet), expected_checkpoints);
+    for (idx, dwelling) in fleet.dwellings.iter().enumerate() {
+        assert_eq!(
+            resolved_der_metadata(dwelling),
+            expected_resolved[idx],
+            "dwelling {idx}: the resolved read-back follows the restored DER state"
+        );
+        assert_eq!(
+            live_der_metadata(dwelling),
+            expected_live[idx],
+            "dwelling {idx}: the live equipment matches the restored DER state"
+        );
+        for (eq, entry) in dwelling
+            .equipment()
+            .iter()
+            .zip(&dwelling.resolved_model().equipment)
+        {
+            assert_eq!(entry.inverter_capacity_va, eq.inverter_capacity_va());
+            assert_eq!(entry.der_1547, eq.resolved_der());
+        }
+    }
+
+    // A failed restore's Phase-1 component rollback leaves the mutated fleet,
+    // including its DER state, resolved read-back, AND live published telemetry
+    // / core output (even for an off-home EV and a non-idle disconnected
+    // Battery whose persisted checkpoints normalize those fields), untouched.
+    let mut corrupt = fleet.snapshot(None).expect("the snapshot captures");
+    corrupt.entries[1].checkpoint.equipment_states[0].blob = vec![0xFF; 6];
+    let corrupt_frame = corrupt.to_bytes().expect("the corrupt frame encodes");
+
+    // Drive active power on dwelling 0's Battery and EV, then disconnect both
+    // between steps so dwelling 0 succeeds Phase 1 and rolls back when
+    // dwelling 1's corrupt blob fails.
+    let bat_name_0 = fleet.dwellings[0]
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type == "Battery")
+        .expect("battery on roster")
+        .descriptor()
+        .name
+        .clone();
+    let ev_name_0 = fleet.dwellings[0]
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type == "EV")
+        .expect("EV on roster")
+        .descriptor()
+        .name
+        .clone();
+    fleet.dwellings[0]
+        .apply_control_validated(
+            &bat_name_0,
+            ControlSignal::PowerSetpoint {
+                active_power_w: -2000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            },
+            None,
+        )
+        .expect("battery discharge setpoint");
+    fleet.dwellings[0]
+        .apply_control_validated(
+            &ev_name_0,
+            ControlSignal::PowerSetpoint {
+                active_power_w: -3000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            },
+            None,
+        )
+        .expect("EV export setpoint");
+    fleet.step().expect("active fleet step");
+    fleet.dwellings[0]
+        .apply_control_validated(
+            &ev_name_0,
+            ControlSignal::EvPlugIn {
+                state: hares_types::EvConnectionState::Disconnected,
+            },
+            None,
+        )
+        .expect("EV disconnect");
+    fleet.dwellings[0]
+        .apply_control_validated(
+            &bat_name_0,
+            ControlSignal::GridConnect { connected: false },
+            None,
+        )
+        .expect("battery disconnect");
+
+    update_der_bundle(&mut fleet.dwellings[0], (5500.0, 7500.0, 6900.0), &other);
+    let live_all_published = |dwelling: &Dwelling| {
+        dwelling
+            .equipment()
+            .iter()
+            .map(|eq| {
+                (
+                    eq.descriptor().name.clone(),
+                    eq.telemetry().clone(),
+                    eq.core_output().clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before_checkpoints = checkpoints(&fleet);
+    let before_resolved: Vec<_> = fleet.dwellings.iter().map(resolved_der_metadata).collect();
+    let before_live: Vec<_> = fleet.dwellings.iter().map(live_der_metadata).collect();
+    let before_published: Vec<_> = fleet.dwellings.iter().map(live_all_published).collect();
+    // Precondition: dwelling 0's Battery is in Discharging mode and EV is in
+    // Discharging mode with active flows even after their between-step
+    // disconnect controls, and non-DER equipment is covered alongside DERs.
+    assert!(
+        before_published[0].len() > 3,
+        "precondition: full roster includes non-DER equipment"
+    );
+    let bat0 = before_published[0]
+        .iter()
+        .find(|(name, _, _)| name == &bat_name_0)
+        .unwrap();
+    assert_eq!(
+        bat0.2.state.operating_mode,
+        Some(hares_types::OperatingMode::Discharging)
+    );
+    let ev0 = before_published[0]
+        .iter()
+        .find(|(name, _, _)| name == &ev_name_0)
+        .unwrap();
+    assert_eq!(
+        ev0.2.state.operating_mode,
+        Some(hares_types::OperatingMode::Discharging)
+    );
+    let err = fleet
+        .restore_state(&corrupt_frame, None)
+        .expect_err("the corrupt snapshot refuses the restore");
+    let FleetError::RestoreFailed { index, .. } = err else {
+        panic!("expected a typed restore failure, got: {err:?}");
+    };
+    assert_eq!(index, 1, "the corrupted home is named");
+    assert_eq!(checkpoints(&fleet), before_checkpoints);
+    for (idx, dwelling) in fleet.dwellings.iter().enumerate() {
+        assert_eq!(
+            resolved_der_metadata(dwelling),
+            before_resolved[idx],
+            "dwelling {idx}: Phase 1's staged metadata never leaks into a rolled-back restore"
+        );
+        assert_eq!(
+            live_der_metadata(dwelling),
+            before_live[idx],
+            "dwelling {idx}: equipment state rolls back with the failed restore"
+        );
+        assert_eq!(
+            live_all_published(dwelling),
+            before_published[idx],
+            "dwelling {idx}: every equipment's live telemetry and core output roll back losslessly"
+        );
+    }
 }

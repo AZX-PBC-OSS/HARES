@@ -74,6 +74,10 @@ macro_rules! delegate_equipment {
                 self.$inner.load_state(state)
             }
 
+            fn save_rollback_state(&self) -> $crate::Result<Vec<u8>> {
+                self.$inner.save_rollback_state()
+            }
+
             fn rollback_state(&mut self, state: &[u8]) -> $crate::ComponentRollback {
                 self.$inner.rollback_state(state)
             }
@@ -158,6 +162,18 @@ macro_rules! delegate_equipment {
 
             fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
                 self.$inner.resolved_parameters()
+            }
+
+            fn update_der(&mut self, update: &$crate::DerUpdate) -> $crate::Result<bool> {
+                self.$inner.update_der(update)
+            }
+
+            fn resolved_der(&self) -> Option<$crate::ResolvedDer1547> {
+                self.$inner.resolved_der()
+            }
+
+            fn inverter_capacity_va(&self) -> Option<f64> {
+                self.$inner.inverter_capacity_va()
             }
 
             fn island_source_available(&self) -> bool {

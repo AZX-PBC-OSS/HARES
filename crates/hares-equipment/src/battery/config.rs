@@ -103,7 +103,8 @@ pub struct BatteryConfig {
     // Reactive power / smart-inverter control (VPP / RL use cases).
     // power_factor defaults to 1.0 (no reactive); inverter_capacity_va
     // defaults to inverter_ac_limit_w for a hybrid, otherwise to
-    // max(max_charge_w, max_discharge_w) at init time.
+    // max(max_charge_w, max_discharge_w) at init time, and may not be
+    // smaller than that active-power rating.
     pub power_factor: Option<f64>,
     pub inverter_capacity_va: Option<f64>,
 
@@ -435,6 +436,17 @@ impl BatteryConfig {
                      dc_pv; an AC-coupled battery has no shared DC/AC inverter to size"
                         .to_string(),
                 ));
+            }
+        }
+        if self.dc_pv.is_none()
+            && let Some(kva) = self.inverter_capacity_va
+        {
+            let active_rating_w = self.max_charge_w.max(self.max_discharge_w);
+            if kva < active_rating_w {
+                return Err(HaresError::Equipment(format!(
+                    "battery inverter_capacity_va ({kva} VA) must be >= \
+                     the active-power rating ({active_rating_w} W)"
+                )));
             }
         }
         let bms_mode = self.bms_mode.as_deref().map(parse_bms_mode).transpose()?;
@@ -1084,6 +1096,16 @@ mod tests {
         let mut cfg = minimal_battery_config();
         cfg.power_factor = Some(0.95);
         cfg.inverter_capacity_va = Some(7000.0);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn battery_config_validate_rejects_an_apparent_rating_below_the_active_rating() {
+        let mut cfg = minimal_battery_config();
+        cfg.inverter_capacity_va = Some(4_999.0);
+        let err = cfg.validate().expect_err("below the 5 kW active rating");
+        assert!(err.to_string().contains("inverter_capacity_va"), "{err}");
+        cfg.inverter_capacity_va = Some(5_000.0);
         assert!(cfg.validate().is_ok());
     }
 

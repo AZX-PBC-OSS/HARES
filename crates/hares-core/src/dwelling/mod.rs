@@ -65,9 +65,9 @@ use hares_envelope::{
     ElectricalSolver, FluidSolver, FluidSolverConfig, HumiditySolver, ThermalSolver,
 };
 use hares_equipment::{
-    ActorSeed, BatteryLutType, BypassDownstreamLoad, ConfigPayload, Equipment, EquipmentConfig,
-    EquipmentRegistry, EquipmentSiteExportAllowances, OcvTable, RegularGridInterpolator,
-    SetpointReconciliation, UNegTable,
+    ActorSeed, BatteryLutType, BypassDownstreamLoad, ConfigPayload, DerUpdate, Equipment,
+    EquipmentConfig, EquipmentRegistry, EquipmentSiteExportAllowances, OcvTable,
+    RegularGridInterpolator, SetpointReconciliation, UNegTable,
 };
 use hares_input::{
     Building, DefaultsSource, Destination, InputSource, PvPanelDefaults, SetpointSource,
@@ -1849,11 +1849,15 @@ pub struct Dwelling {
     /// The blueprint the dwelling was built from: the shared parsed-input
     /// handles and the frozen state every build of the blueprint clones.
     blueprint: Arc<DwellingBlueprint>,
-    /// The resolved-parameter read-back: the parameters the physics uses,
-    /// computed at assembly after defaults, autosizing and overrides and
-    /// before warm-up. Only its live electrical service changes afterwards.
-    /// Read through [`Dwelling::resolved_model`] and returned by
-    /// `DwellingBlueprint::validate`.
+    /// The resolved-parameter read-back: the parameters the physics
+    /// actually uses, computed at assembly after defaults, autosizing and
+    /// overrides and before warm-up. Read through
+    /// [`Dwelling::resolved_model`] and returned by
+    /// `DwellingBlueprint::validate`. Its live electrical service stays
+    /// aligned with service updates and restores, and its equipment entries
+    /// stay aligned with the live roster: replacement rebuilds the affected
+    /// entry, while live DER updates and checkpoint/fleet restores refresh
+    /// only its DER metadata and leave `resolved_parameters()` untouched.
     resolved: crate::resolved::ResolvedModel,
     /// The live electrical service for core runtime consumers: resolved once
     /// from the blueprint, refreshed atomically with the resolved model and
@@ -3841,14 +3845,11 @@ fn assemble_from_blueprint_with_seed(
                 let (heating, cooling) = spec_setpoints
                     .get(desc.name.as_str())
                     .unwrap_or(&(None, None));
-                crate::resolved::ResolvedEquipment {
-                    name: desc.name.clone(),
-                    id: desc.id,
-                    end_use: desc.end_use.clone(),
-                    parameters: eq.resolved_parameters(),
-                    heating_setpoint: heating.clone(),
-                    cooling_setpoint: cooling.clone(),
-                }
+                crate::resolved::ResolvedEquipment::from_equipment(
+                    eq.as_ref(),
+                    heating.clone(),
+                    cooling.clone(),
+                )
             })
             .collect();
         let crate::resolved::ResolvedEnvelope {
@@ -4821,10 +4822,15 @@ impl Dwelling {
     /// infiltration inputs, the resolved AFN natural-ventilation openings
     /// and their geometry provenance, the resolved site, and the assembly's
     /// construction-time warnings as caller-readable values (the same
-    /// read-back `DwellingBlueprint::validate` returns). The live
-    /// `electrical_service` field is refreshed by electrical-service mutations;
-    /// every other field is immutable from build on: the value before the
-    /// first step is the value after a full run, warnings included.
+    /// read-back `DwellingBlueprint::validate` returns).
+    ///
+    /// Stepping leaves the assembly-time fields and warnings unchanged. The
+    /// live `electrical_service` field is refreshed by electrical-service
+    /// mutations and restores. Live roster changes update the equipment list.
+    /// A live DER update, runtime priority dispatch, or checkpoint/fleet
+    /// restore refreshes the affected equipment's DER metadata
+    /// (`inverter_capacity_va` and `der_1547`) without altering its
+    /// assembly-time `parameters`; replacement rebuilds that whole entry.
     #[must_use]
     pub fn resolved_model(&self) -> &crate::resolved::ResolvedModel {
         &self.resolved
@@ -4850,6 +4856,62 @@ impl Dwelling {
         let equipment = actor_equipment(&equipment_refs);
         for actor in &mut self.actors {
             actor.resolve_equipment(&equipment);
+        }
+    }
+
+    /// Applies a live DER reconfiguration to the equipment named `name`:
+    /// the inverter's apparent-power rating and its grid-code block are
+    /// validated in full before anything mutates, and a rejected request
+    /// leaves the equipment's live state, energy accounts, controller, the
+    /// resolved model and the replay blockers untouched.
+    ///
+    /// On a successful change the equipment's entry in
+    /// [`Self::resolved_model`] refreshes its DER metadata
+    /// (`inverter_capacity_va` and `der_1547`), and the run records
+    /// [`hares_types::ReplayBlocker::EquipmentChanged`]. A valid request
+    /// that changes nothing records no blocker and returns `false`.
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Equipment` when the update is empty, when no equipment
+    /// has the name, when the equipment does not expose live DER
+    /// reconfiguration (non-DER, custom or host equipment), and whatever the
+    /// equipment's own validation rejects (including removing the
+    /// grid-code layer while the inverter is tripped).
+    pub fn update_der(&mut self, name: &str, update: &DerUpdate) -> Result<bool> {
+        if update.is_empty() {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{name}': a DER update must change the inverter rating or \
+                 the der_1547 layer; both were left unset"
+            )));
+        }
+        let pos = self
+            .equipment
+            .iter()
+            .position(|eq| eq.descriptor().name == name)
+            .ok_or_else(|| HaresError::Equipment(format!("equipment '{name}' not found")))?;
+        let changed = self.equipment[pos].update_der(update)?;
+        if !changed {
+            return Ok(false);
+        }
+        let der = crate::resolved::ResolvedEquipmentDer::capture(self.equipment[pos].as_ref());
+        der.apply(&mut self.resolved.equipment[pos]);
+        self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
+        Ok(true)
+    }
+
+    /// Synchronizes priorities changed by control dispatch after a successful
+    /// step. Ratings and curves change only through `update_der`, replacement,
+    /// or restore, which already refresh their own resolved entries.
+    fn refresh_resolved_der_priorities(&mut self) {
+        for (equipment, resolved) in self
+            .equipment
+            .iter()
+            .zip(self.resolved.equipment.iter_mut())
+        {
+            if resolved.der_1547.is_some() {
+                resolved.der_1547 = equipment.resolved_der();
+            }
         }
     }
 
@@ -7240,7 +7302,11 @@ impl Dwelling {
         // One phase clock per step: started with the pipeline, closed at
         // each phase boundary inside the legs, finished at return. The
         // phases partition the step exactly.
-        StepPipeline::default().run(self, record_output, out)
+        let result = StepPipeline::default().run(self, record_output, out);
+        if result.is_ok() {
+            self.refresh_resolved_der_priorities();
+        }
+        result
     }
 
     /// Fingerprints the frozen output state for the rejected-roster-change
@@ -9064,6 +9130,16 @@ destination = "memory"
             .equipment
             .iter()
             .map(|eq| (eq.descriptor().name.clone(), eq.descriptor().id))
+            .collect();
+        let previous_entries = std::mem::take(&mut dwelling.resolved.equipment);
+        dwelling.resolved.equipment = dwelling
+            .equipment
+            .iter()
+            .map(|eq| {
+                let name = eq.descriptor().name.as_str();
+                let previous = previous_entries.iter().find(|entry| entry.name == name);
+                crate::resolved::ResolvedEquipment::from_replacement(eq.as_ref(), previous)
+            })
             .collect();
         let declarations: Vec<PortDeclaration> = dwelling
             .equipment
@@ -17132,6 +17208,7 @@ occupancy = 0.0
             system_losses_fraction: None,
             inverter_efficiency: None,
             inverter_capacity_w: None,
+            inverter_capacity_va: None,
             power_factor: None,
             surface_resolution_deg: resolution_deg,
             sam_lut_path: None,

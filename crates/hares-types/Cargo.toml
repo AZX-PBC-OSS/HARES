@@ -33,6 +33,7 @@ hashbrown = { workspace = true }
 rustc-hash = { workspace = true }
 
 [dev-dependencies]
+postcard = { workspace = true }
 serde_json = { workspace = true }
 strum = { workspace = true }
 # This crate's own test targets compile `alloc_count` and its tests,

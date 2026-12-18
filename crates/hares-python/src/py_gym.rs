@@ -207,6 +207,7 @@ fn field_bounds_entries() -> &'static [(&'static str, (f64, f64))] {
         ("min_soc", (0.0, 1.0)),
         ("mode", (-1.0, 12.0)),
         ("on_fraction", (0.0, 1.0)),
+        ("release", (0.0, 1.0)),
         ("setpoint_c", (-50.0, 80.0)),
         ("soc", (0.0, 1.0)),
         ("solar_only_charging", (0.0, 1.0)),

@@ -1,5 +1,7 @@
 """Tests for equipment mutation API -- add, remove, replace, update equipment at runtime."""
 
+from typing import assert_type
+
 import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, make_dwelling, make_hybrid_battery
 
@@ -1719,3 +1721,244 @@ class TestHybridBatteryLifecycle:
         dw.step()
         hybrid = next(eq for eq in dw.equipment() if eq.name == "Hybrid")
         assert "rear_irradiance_w_m2" not in hybrid.telemetry()
+
+
+def _der_dwelling():
+    """An initialized dwelling with a configured PV and Battery, on a sunny
+    July midday so both operate in their nominal temperature band."""
+    from hares import PV, Battery
+
+    dw = make_dwelling(
+        duration_s=7200, time_res_s=900, start_time="2019-07-15T12:00:00"
+    )
+    dw.add_pv(
+        PV(
+            "TestPV",
+            capacity_w=5000,
+            tilt=30.0,
+            azimuth=180.0,
+            inverter_capacity_va=5550,
+            der_1547={"category": "III", "volt_var": {}},
+        )
+    )
+    dw.add_battery(
+        Battery(
+            "TestBattery",
+            capacity_j=36_000_000,
+            max_charge_w=5000,
+            max_discharge_w=5000,
+            inverter_capacity_va=7000,
+            bms_mode="Manual",
+            der_1547={
+                "category": "III",
+                "volt_var": {},
+                "volt_watt": {"open_loop_response_time_s": 0.0},
+            },
+        )
+    )
+    return dw
+
+
+def _equipment_entry(dw, name: str) -> dict:
+    return next(
+        entry for entry in dw.resolved_model()["equipment"] if entry["name"] == name
+    )
+
+
+def _equipment_telemetry(dw, name: str) -> dict:
+    return next(eq.telemetry() for eq in dw.equipment() if eq.name == name)
+
+
+class TestUpdateDer:
+    def test_single_combined_and_disable_updates_refresh_the_readback(self):
+        dw = _der_dwelling()
+        pv_before = _equipment_entry(dw, "TestPV")
+        assert pv_before["inverter_capacity_va"] == 5550.0
+        der_before = pv_before["der_1547"]
+        assert der_before is not None
+        assert der_before["grid_code"] == "ieee_1547_cat_iii"
+
+        changed = dw.update_der("TestPV", inverter_capacity_va=6000.0)
+        assert_type(changed, bool)
+        assert changed is True
+        pv_after = _equipment_entry(dw, "TestPV")
+        assert pv_after["inverter_capacity_va"] == 6000.0
+        assert pv_after["der_1547"] == der_before
+        assert dw.update_der("TestPV", inverter_capacity_va=6000.0) is False
+
+        changed = dw.update_der(
+            "TestPV",
+            der_1547={
+                "category": "III",
+                "volt_watt": {"open_loop_response_time_s": 0.0},
+            },
+        )
+        assert_type(changed, bool)
+        assert changed is True
+        pv_after = _equipment_entry(dw, "TestPV")
+        assert pv_after["inverter_capacity_va"] == 6000.0
+        der_after = pv_after["der_1547"]
+        assert der_after is not None
+        assert der_after["grid_code"] == "ieee_1547_cat_iii"
+        assert der_after["inverter_priority"] == "Watt"
+        assert der_after["volt_var"] is None
+        assert der_after["volt_watt"] is not None
+
+        changed = dw.update_der("TestPV", inverter_capacity_va=6400.0, der_1547=None)
+        assert_type(changed, bool)
+        assert changed is True
+        pv_after = _equipment_entry(dw, "TestPV")
+        assert pv_after["inverter_capacity_va"] == 6400.0
+        assert pv_after["der_1547"] is None
+        assert dw.update_der("TestPV", der_1547=None) is False
+
+    def test_invalid_updates_fail_closed_without_mutating_state(self):
+        dw = _der_dwelling()
+        before = dw.resolved_model()
+
+        with pytest.raises(ValueError, match="at least one keyword"):
+            dw.update_der("TestPV")  # pyright: ignore[reportCallIssue]  # rejects an empty keyword set at runtime
+        with pytest.raises(TypeError, match="unexpected keyword argument 'unknown'"):
+            dw.update_der("TestPV", unknown=1.0)  # pyright: ignore[reportCallIssue]  # rejects an unknown keyword at runtime
+        with pytest.raises(TypeError, match="bool"):
+            dw.update_der("TestPV", inverter_capacity_va=True)
+        with pytest.raises(TypeError, match="must be a number"):
+            dw.update_der("TestPV", inverter_capacity_va=None)  # pyright: ignore[reportArgumentType]  # rejects an explicit None rating at runtime
+        with pytest.raises(ValueError, match="inverter_capacity_va"):
+            dw.update_der("TestPV", inverter_capacity_va=1.0)
+        with pytest.raises(ValueError, match="inverter_capacity_va"):
+            dw.update_der("TestPV", inverter_capacity_va=float("nan"))
+        with pytest.raises(ValueError, match="not found"):
+            dw.update_der("NoSuch", inverter_capacity_va=6000.0)
+        with pytest.raises(ValueError, match="no live DER"):
+            dw.update_der("Gas Furnace", inverter_capacity_va=6000.0)
+        with pytest.raises(ValueError, match="en_50549_1"):
+            dw.update_der(
+                "TestPV",
+                inverter_capacity_va=6000.0,
+                der_1547={
+                    "grid_code": "en_50549_1",
+                    "volt_var": {"open_loop_response_time_s": 0.0},
+                },
+            )
+
+        assert dw.resolved_model() == before
+
+    def test_disabling_a_tripped_der_is_rejected_atomically(self):
+        dw = _der_dwelling()
+        dw.step()
+        dw.set_grid_voltage(0.6)
+        dw.step()
+        tel = _equipment_telemetry(dw, "TestPV")
+        assert tel["der1547_tripped"] == 1.0, "the sag trips the configured PV"
+        before = dw.resolved_model()
+
+        with pytest.raises(ValueError, match="tripped"):
+            dw.update_der("TestPV", der_1547=None)
+
+        assert dw.resolved_model() == before
+
+    def test_update_der_preserves_live_state_and_clock(self):
+        dw = make_dwelling(
+            duration_s=3600, time_res_s=60, start_time="2019-07-15T12:00:00"
+        )
+        from hares import Battery
+
+        dw.add_battery(
+            Battery(
+                "TestBattery",
+                capacity_j=36_000_000,
+                max_charge_w=5000,
+                max_discharge_w=5000,
+                inverter_capacity_va=7000,
+                bms_mode="Manual",
+                der_1547={
+                    "category": "III",
+                    "volt_var": {"open_loop_response_time_s": 0.0},
+                },
+            )
+        )
+        dw.step()
+        before_tel = _equipment_telemetry(dw, "TestBattery")
+        before_params = _equipment_entry(dw, "TestBattery")["parameters"]
+        before_step = dw.telemetry().timestep_index
+
+        changed = dw.update_der(
+            "TestBattery",
+            inverter_capacity_va=6500.0,
+            der_1547={
+                "category": "III",
+                "volt_watt": {"open_loop_response_time_s": 0.0},
+            },
+        )
+        assert changed is True
+
+        after_tel = _equipment_telemetry(dw, "TestBattery")
+        for key in (
+            "soc",
+            "active_power_kw",
+            "cell_temp_c",
+            "cycle_count",
+            "capacity_fade_pct",
+            "der1547_tripped",
+        ):
+            assert after_tel[key] == before_tel[key], (
+                f"a live DER update must not perturb {key}"
+            )
+        entry = _equipment_entry(dw, "TestBattery")
+        assert entry["inverter_capacity_va"] == 6500.0
+        assert entry["der_1547"] is not None
+        assert entry["der_1547"]["volt_var"] is None
+        assert entry["der_1547"]["volt_watt"] is not None
+        assert entry["parameters"] == before_params
+        assert dw.telemetry().timestep_index == before_step
+
+
+class TestUpdateDerCheckpointRoundTrip:
+    def _updated_dwelling(self):
+        dw = _der_dwelling()
+        dw.step()
+        assert dw.update_der(
+            "TestPV",
+            inverter_capacity_va=6000.0,
+            der_1547={
+                "category": "III",
+                "volt_watt": {"open_loop_response_time_s": 0.0},
+            },
+        )
+        assert dw.update_der(
+            "TestBattery",
+            inverter_capacity_va=6200.0,
+            der_1547={
+                "category": "III",
+                "volt_var": {"open_loop_response_time_s": 0.0},
+                "volt_watt": {"open_loop_response_time_s": 0.0},
+                "priority": "Var",
+            },
+        )
+        return dw
+
+    def test_checkpoint_restore_reproduces_the_post_update_readback_and_trajectory(self):
+        source = self._updated_dwelling()
+        state = source.save_state()
+        before_readback = source.resolved_model()
+
+        source.set_grid_voltage(1.08)
+        source.step()
+        source_tel = {
+            name: _equipment_telemetry(source, name)
+            for name in ("TestPV", "TestBattery")
+        }
+
+        twin = _der_dwelling()
+        twin.load_state(state)
+        assert twin.resolved_model() == before_readback
+        twin.set_grid_voltage(1.08)
+        twin.step()
+        twin_tel = {
+            name: _equipment_telemetry(twin, name)
+            for name in ("TestPV", "TestBattery")
+        }
+        assert twin_tel == source_tel, (
+            "the restored dwelling resumes the post-update DER state bitwise"
+        )

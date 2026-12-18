@@ -225,8 +225,8 @@ pub struct PyBattery {
     pub power_factor: Option<f64>,
     /// Inverter apparent-power rating [VA]. When `None`, defaults to
     /// `inverter_ac_limit_w` for a hybrid and to
-    /// `max(max_charge_w, max_discharge_w)` otherwise. Caps
-    /// `|Q| ≤ sqrt(S² − P²)` (active-power priority).
+    /// `max(max_charge_w, max_discharge_w)` otherwise. Bounds apparent power
+    /// under the resolved inverter priority.
     #[pyo3(get)]
     pub inverter_capacity_va: Option<f64>,
     #[pyo3(get)]
@@ -1156,6 +1156,11 @@ pub struct PyPv {
     /// array's DC capacity (1:1 DC/AC ratio).
     #[pyo3(get)]
     pub inverter_capacity_w: Option<f64>,
+    /// The inverter's apparent-power rating [VA]; `None` (the default)
+    /// resolves to the effective active-power rating, and a supplied value
+    /// below it is rejected.
+    #[pyo3(get)]
+    pub inverter_capacity_va: Option<f64>,
     /// The typed shading configuration, validated at construction so an
     /// unknown key or out-of-range value fails at `PV(...)`.
     pub shading: Option<hares_equipment::pv::PvShadingConfig>,
@@ -1190,7 +1195,7 @@ pub struct PyPv {
 #[pymethods]
 impl PyPv {
     #[new]
-    #[pyo3(signature = (name, *, capacity_w, tilt, azimuth, sam_lut_path=None, soiling=None, inverter_capacity_w=None, shading=None, iam=None, inverter_model=None, export_limit_w=None, bifacial=None, der_1547=None, electrical_bus_id=None, **unexpected))]
+    #[pyo3(signature = (name, *, capacity_w, tilt, azimuth, sam_lut_path=None, soiling=None, inverter_capacity_w=None, inverter_capacity_va=None, shading=None, iam=None, inverter_model=None, export_limit_w=None, bifacial=None, der_1547=None, electrical_bus_id=None, **unexpected))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -1200,6 +1205,7 @@ impl PyPv {
         sam_lut_path: Option<String>,
         soiling: Option<PyPvSoilingConfig>,
         inverter_capacity_w: Option<f64>,
+        inverter_capacity_va: Option<f64>,
         shading: Option<&Bound<'_, PyAny>>,
         iam: Option<&Bound<'_, PyAny>>,
         inverter_model: Option<&Bound<'_, PyAny>>,
@@ -1310,6 +1316,7 @@ impl PyPv {
             sam_lut_path,
             soiling,
             inverter_capacity_w,
+            inverter_capacity_va,
             shading,
             iam,
             inverter_model,

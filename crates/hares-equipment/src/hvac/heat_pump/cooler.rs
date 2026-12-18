@@ -343,6 +343,14 @@ impl Equipment for HpCooler {
         self.inner.save_state()
     }
 
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        self.inner.save_rollback_state()
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+        self.inner.rollback_state(state)
+    }
+
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
         self.inner.load_state(state)
     }
@@ -847,6 +855,29 @@ impl Equipment for GshpCooler {
         self.inner.save_state()
     }
 
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        let payload = (
+            self.inner.save_rollback_state()?,
+            self.core_output.clone(),
+            self.last_nominal_draw_w,
+        );
+        crate::try_save_versioned(&payload, 1, "GshpCooler rollback")
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+        let (inner_state, core_output, last_nominal_draw_w): (Vec<u8>, CoreOutput, Option<f64>) =
+            match crate::load_versioned(state, 1, "GshpCooler rollback", self.descriptor.id) {
+                Ok(decoded) => decoded,
+                Err(err) => return crate::ComponentRollback::Corrupted(err),
+            };
+        let status = self.inner.rollback_state(&inner_state);
+        if matches!(status, crate::ComponentRollback::Restored) {
+            self.core_output = core_output;
+            self.last_nominal_draw_w = last_nominal_draw_w;
+        }
+        status
+    }
+
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
         self.inner.load_state(state)?;
         // The outer unit publishes its own `core_output` (folded with the
@@ -1325,6 +1356,29 @@ impl Equipment for WshpCooler {
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         self.inner.save_state()
+    }
+
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        let payload = (
+            self.inner.save_rollback_state()?,
+            self.core_output.clone(),
+            self.last_nominal_draw_w,
+        );
+        crate::try_save_versioned(&payload, 1, "WshpCooler rollback")
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+        let (inner_state, core_output, last_nominal_draw_w): (Vec<u8>, CoreOutput, Option<f64>) =
+            match crate::load_versioned(state, 1, "WshpCooler rollback", self.descriptor.id) {
+                Ok(decoded) => decoded,
+                Err(err) => return crate::ComponentRollback::Corrupted(err),
+            };
+        let status = self.inner.rollback_state(&inner_state);
+        if matches!(status, crate::ComponentRollback::Restored) {
+            self.core_output = core_output;
+            self.last_nominal_draw_w = last_nominal_draw_w;
+        }
+        status
     }
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {

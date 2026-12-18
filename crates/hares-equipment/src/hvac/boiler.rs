@@ -829,6 +829,34 @@ impl Equipment for ElectricBoiler {
         )
     }
 
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        crate::serial::save_core_rollback(
+            self.save_state()?,
+            &self.core_output,
+            &self.telemetry,
+            self.hvac.force_ideal_capacity,
+            "ElectricBoiler rollback",
+        )
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+        crate::serial::rollback_core_envelope::<bool, _>(
+            state,
+            "ElectricBoiler rollback",
+            self.descriptor().id,
+            |env| {
+                self.load_state(&env.checkpoint)?;
+                self.hvac.force_ideal_capacity = env.extra;
+                crate::serial::restore_telemetry_values(
+                    &mut self.telemetry,
+                    &env.telemetry_entries,
+                );
+                self.core_output = env.core_output;
+                Ok(())
+            },
+        )
+    }
+
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
         let decoded: BoilerState = load_versioned(
             state,
@@ -1594,6 +1622,34 @@ impl Equipment for GasBoiler {
             },
             Self::checkpoint_version(),
             "GasBoiler",
+        )
+    }
+
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        crate::serial::save_core_rollback(
+            self.save_state()?,
+            &self.core_output,
+            &self.telemetry,
+            self.hvac.force_ideal_capacity,
+            "GasBoiler rollback",
+        )
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+        crate::serial::rollback_core_envelope::<bool, _>(
+            state,
+            "GasBoiler rollback",
+            self.descriptor().id,
+            |env| {
+                self.load_state(&env.checkpoint)?;
+                self.hvac.force_ideal_capacity = env.extra;
+                crate::serial::restore_telemetry_values(
+                    &mut self.telemetry,
+                    &env.telemetry_entries,
+                );
+                self.core_output = env.core_output;
+                Ok(())
+            },
         )
     }
 

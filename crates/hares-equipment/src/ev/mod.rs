@@ -10,16 +10,27 @@ use hares_types::{
     BatteryChemistry, BusAvailability, ChargingLevel, ChargingPriority, ChargingStrategy,
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
     CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-    EvConnectionState, EvDriverMode, ExecutionStage, FuelType, HaresError, OperatingMode,
-    PlugInPolicy, PortContribution, PortDeclaration, PortSlots, Soc, Telemetry, TelemetrySlotCache,
-    Warning, demand_response_command,
+    EvConnectionState, EvDriverMode, ExecutionStage, FuelType, HaresError, InverterPriority,
+    OperatingMode, PlugInPolicy, PortContribution, PortDeclaration, PortSlots, Soc, Telemetry,
+    TelemetrySlotCache, Warning, demand_response_command,
 };
 
 use crate::battery::ocv::{OcvTable, UNegTable};
 use crate::config::constructor_equipment_id;
+use crate::der1547::{
+    Der1547Controller, Der1547Outcome, Der1547Technology, DerRating, DerUpdate, ResolvedDer1547,
+};
+use crate::der1547_voltage::{
+    PowerWindow, Q_SOURCE_POWER_SETPOINT, Q_SOURCE_REACTIVE_SETPOINT, ReactiveControlMode,
+    compose_power_reference_w, reactive_q_source_code,
+};
+use crate::inverter_limit::{
+    enforce_apparent_power_circle, pre_commit_active_ceiling_w, reactive_headroom_var,
+};
+use crate::serial::restore_telemetry_values;
 use crate::{
-    Equipment, EquipmentConfig, EquipmentRegistry, EquipmentSiteExportAllowances, load_versioned,
-    try_save_versioned,
+    ComponentRollback, Equipment, EquipmentConfig, EquipmentRegistry,
+    EquipmentSiteExportAllowances, load_versioned, try_save_versioned,
 };
 
 pub mod catalog;
@@ -117,14 +128,34 @@ pub struct Ev {
     /// carries a `der_1547` block. Its state rides the checkpoint. The
     /// layer's trip tables govern the grid-connected export function only;
     /// a storage profile's frequency response also governs home charging.
-    der1547: Option<crate::der1547::Der1547Controller>,
+    der1547: Option<Der1547Controller>,
     /// The layer's outcome for the step in flight, `Some` on the steps
     /// the layer stepped: the step's outcome is authoritative for the
     /// channels it sets (a fail-safe trip latches like the standard
     /// trips, and the firing step's window is spent in the run state),
     /// so the publication reads it there and the run state on the steps
     /// the layer does not step.
-    der1547_step_outcome: Option<crate::der1547::Der1547Outcome>,
+    der1547_step_outcome: Option<Der1547Outcome>,
+    /// The internal voltage-response channels published on the last step.
+    der1547_vv_q_pu: f64,
+    der1547_vw_limit_pu: f64,
+    q_source: f64,
+    /// The active-power base the grid-code response ramps against.
+    der_active_rating_w: f64,
+    /// The nominal frequency of the service the dwelling is connected to.
+    service_nominal_freq_hz: f64,
+    /// The live inverter priority a runtime `InverterPriorityMode` pinned,
+    /// if any. `None` keeps the priority the live `der_1547` profile
+    /// resolves.
+    inverter_priority_override: Option<InverterPriority>,
+    /// Which reactive authority drives the inverter: an external setpoint
+    /// outranks an explicit power factor, which outranks the autonomous
+    /// response.
+    reactive_mode: ReactiveControlMode,
+    /// Whether the inverter was reactive-online on its last step (or since a
+    /// home plug-in), so a zero published source distinguishes a genuine
+    /// offline state from an online unity-power-factor step.
+    reactive_online: bool,
     /// Grid excursions seen while the layer is unconfigured (the counted
     /// event behind the run's first warning). Always 0 when configured.
     der1547_unconfigured_excursions: u32,
@@ -248,7 +279,12 @@ pub struct Ev {
     /// Reactive-power override [kVAR]. `None` = no override (baseline
     /// power-factor path); `Some(0.0)` is a commanded zero and forces Q = 0.
     q_setpoint_var: Option<f64>,
+    q_setpoint_source: u8,
     power_factor: f64,
+    /// The config's displacement power factor: the Automatic mode baseline a
+    /// `ReactiveModeRelease` restores. `power_factor` carries the live value
+    /// a `PowerFactorSetpoint` commanded.
+    baseline_power_factor: f64,
     /// Memo of `power_factor`'s tangent, refreshed when the factor is set.
     power_factor_cache: PowerFactorCache,
     charger_capacity_va: f64,
@@ -285,6 +321,9 @@ struct EvTelemetryCaches {
     der1547_enter_service_s: TelemetrySlotCache,
     der1547_fw_adj_pu: TelemetrySlotCache,
     der1547_unconfigured_excursions: TelemetrySlotCache,
+    der1547_vv_q_pu: TelemetrySlotCache,
+    der1547_vw_limit_pu: TelemetrySlotCache,
+    q_source: TelemetrySlotCache,
     discharge_ceiling_w: TelemetrySlotCache,
     dr_level: TelemetrySlotCache,
     dr_power_fraction: TelemetrySlotCache,
@@ -306,6 +345,45 @@ enum DischargeLeg {
     V2L,
 }
 
+/// The active-power base of the enabled export function. A disabled leg's
+/// configured rating is not inverter capability and cannot dilute the
+/// enabled leg's per-unit grid-code response.
+fn enabled_export_rating_w(
+    v2g_enabled: bool,
+    v2g_max_discharge_w: f64,
+    v2l_enabled: bool,
+    v2l_max_discharge_w: f64,
+) -> f64 {
+    let v2g_rating_w = if v2g_enabled {
+        v2g_max_discharge_w
+    } else {
+        0.0
+    };
+    let v2l_rating_w = if v2l_enabled {
+        v2l_max_discharge_w
+    } else {
+        0.0
+    };
+    v2g_rating_w.max(v2l_rating_w)
+}
+
+/// The reactive-control state resolved before the active-power commit and
+/// shared with the final reactive calculation, so the VA circle limits
+/// active power once before the pack energy commits and the final reactive
+/// headroom follows the delivered active power.
+#[derive(Clone, Copy, Debug, Default)]
+struct ReactiveStep {
+    /// Whether the inverter may exchange autonomous/commanded reactive power
+    /// with the utility-connected bus.
+    online: bool,
+    /// The autonomous Volt-VAR request in bus var when the live profile
+    /// configures a curve and the inverter is online.
+    volt_var_request_var: Option<f64>,
+    /// The reactive component resolved by the pre-commit VA circle when it
+    /// must survive a later active-delivery clamp.
+    held_q_var: Option<f64>,
+}
+
 /// Resolved power for one charging-physics step, as seen by the port,
 /// the pack, and the thermal model. Three named quantities, kept
 /// distinct because they diverge exactly when the heater runs:
@@ -325,6 +403,9 @@ struct ChargeStepPower {
     heater_draw_w: f64,
     /// Exported AC power [kW] (negative); zero unless discharging.
     export_ac_w: f64,
+    /// Active power on the inverter leg before grid-support (Frequency-Watt /
+    /// Volt-Watt) shaping, in IEEE injection-positive W.
+    pre_grid_support_injection_w: f64,
     /// True while resolving a V2L/V2G discharge.
     is_discharge: bool,
 }
@@ -335,6 +416,149 @@ impl Ev {
     fn set_power_factor(&mut self, power_factor: f64) {
         self.power_factor = power_factor;
         self.power_factor_cache = PowerFactorCache::new(power_factor);
+    }
+
+    /// The inverter ratings the grid-code response scales by: the active
+    /// rating its frequency- and Volt-Watt responses ramp against, and the
+    /// apparent rating its Volt-VAR request converts to bus var and its VA
+    /// circle limits.
+    fn der_rating(&self, charger_capacity_va: f64) -> DerRating {
+        DerRating {
+            p_max_w: self.der_active_rating_w,
+            s_rated_va: charger_capacity_va,
+        }
+    }
+
+    /// The active-power ceiling a negative Volt-Watt `p2_pu` scales its
+    /// charging request against.
+    fn der_charge_rating_w(&self) -> f64 {
+        self.home_evse_rating_w()
+    }
+
+    /// The inverter priority the VA circle runs: the runtime
+    /// `InverterPriorityMode` pin when one is set, else the live profile's own
+    /// resolution (`Var` with a Volt-VAR curve, `Watt` otherwise), else
+    /// `Watt` for an inverter with no grid-code layer.
+    fn resolved_inverter_priority(&self) -> InverterPriority {
+        self.inverter_priority_override
+            .or_else(|| self.der1547.as_ref().map(|c| c.tables().inverter_priority))
+            .unwrap_or(InverterPriority::Watt)
+    }
+
+    /// True when the live profile configures a Volt-VAR curve.
+    fn volt_var_configured(&self) -> bool {
+        self.der1547
+            .as_ref()
+            .is_some_and(|c| c.tables().volt_var.is_some())
+    }
+
+    /// True when the live profile configures an autonomous voltage response:
+    /// the condition under which the inverter delivers its reactive power
+    /// through the continuous VA circle rather than the legacy clamp.
+    fn voltage_response_configured(&self) -> bool {
+        self.der1547.as_ref().is_some_and(|c| {
+            let tables = c.tables();
+            tables.volt_var.is_some() || tables.volt_watt.is_some()
+        })
+    }
+
+    /// True when the continuous pre-commit VA circle governs the inverter.
+    /// A default profile with no voltage response keeps the legacy arithmetic
+    /// bit for bit; an explicit priority pin or profile priority also selects
+    /// the circle.
+    fn va_circle_active(&self) -> bool {
+        self.voltage_response_configured()
+            || self.inverter_priority_override.is_some()
+            || self
+                .der1547
+                .as_ref()
+                .is_some_and(|c| c.settings().priority.is_some())
+    }
+
+    /// The `q_source` code the live reactive authority publishes while the
+    /// inverter is reactive-online.
+    fn live_reactive_q_source(&self) -> f64 {
+        reactive_q_source_code(
+            self.reactive_mode,
+            self.q_setpoint_source,
+            self.power_factor,
+            self.volt_var_configured(),
+        )
+    }
+
+    /// Refreshes the persisted reactive source after an authority change.
+    /// An offline inverter published zero and stays zero; a reactive-online
+    /// inverter follows the new authority even when the old source was an
+    /// online unity-power-factor zero, keeping an immediate checkpoint
+    /// consistent with the restored controller. Step telemetry itself
+    /// updates on the next step.
+    fn refresh_reactive_source(&mut self) {
+        if !self.reactive_online {
+            return;
+        }
+        self.q_source = self.live_reactive_q_source();
+    }
+
+    /// True when reactive output follows the displacement power factor rather
+    /// than a fixed reactive request.
+    fn uses_power_factor_baseline(&self) -> bool {
+        match self.reactive_mode {
+            ReactiveControlMode::ExternalQ => false,
+            ReactiveControlMode::PowerFactor => true,
+            ReactiveControlMode::Automatic => !self.volt_var_configured(),
+        }
+    }
+
+    /// Hands reactive control to an external command: an absolute reactive
+    /// setpoint outranks the explicit power factor and the autonomous
+    /// response until a release returns the inverter to Automatic.
+    fn command_external_q(&mut self, q_var: f64, source: u8) {
+        self.reactive_mode = ReactiveControlMode::ExternalQ;
+        self.q_setpoint_var = Some(q_var);
+        self.q_setpoint_source = source;
+        self.refresh_reactive_source();
+    }
+
+    /// Returns reactive control to the autonomous response with a bumpless
+    /// transfer: the Volt-VAR filter already tracks the reactive power the
+    /// inverter delivered, so the next request ramps from it through the
+    /// profile's open-loop response time. Without a Volt-VAR curve the
+    /// automatic authority is the config's displacement power factor restored
+    /// here.
+    fn release_reactive_mode(&mut self) {
+        self.reactive_mode = ReactiveControlMode::Automatic;
+        self.q_setpoint_var = None;
+        self.q_setpoint_source = 0;
+        self.set_power_factor(self.baseline_power_factor);
+        self.refresh_reactive_source();
+    }
+
+    /// The reactive power the current authority requests before the VA circle
+    /// headroom applies, in bus var, from the desired active injection.
+    fn reactive_request_var(
+        &self,
+        p_injection_w: f64,
+        volt_var_request_var: Option<f64>,
+    ) -> crate::Result<f64> {
+        let ac_throughput_w = -p_injection_w;
+        let power_factor_var = if self.power_factor < 1.0 {
+            ac_throughput_w * self.power_factor_cache.tan_phi(self.power_factor)
+        } else {
+            0.0
+        };
+        Ok(match self.reactive_mode {
+            ReactiveControlMode::ExternalQ => self.q_setpoint_var.ok_or_else(|| {
+                HaresError::Equipment(format!(
+                    "EV '{}': the external reactive mode has no commanded setpoint",
+                    self.descriptor.name
+                ))
+            })?,
+            ReactiveControlMode::PowerFactor => power_factor_var,
+            ReactiveControlMode::Automatic => match volt_var_request_var {
+                Some(q_var) => q_var,
+                None => power_factor_var,
+            },
+        })
     }
 
     #[must_use]
@@ -356,7 +580,8 @@ impl Ev {
                 | ControlCapabilities::EV_SET_READY_BY
                 | ControlCapabilities::DEMAND_RESPONSE
                 | ControlCapabilities::REACTIVE_SETPOINT
-                | ControlCapabilities::POWER_FACTOR_SETPOINT,
+                | ControlCapabilities::POWER_FACTOR_SETPOINT
+                | ControlCapabilities::INVERTER_PRIORITY_MODE,
             core_capabilities: CoreCapabilities::ELECTRIC
                 | CoreCapabilities::REACTIVE
                 | CoreCapabilities::HAS_SOC
@@ -417,6 +642,14 @@ impl Ev {
             discharge_respects_deadline: true,
             der1547: None,
             der1547_step_outcome: None,
+            der1547_vv_q_pu: 0.0,
+            der1547_vw_limit_pu: 0.0,
+            q_source: 0.0,
+            der_active_rating_w: DEFAULT_V2G_MAX_DISCHARGE_W.max(DEFAULT_V2L_MAX_DISCHARGE_W),
+            service_nominal_freq_hz: 60.0,
+            inverter_priority_override: None,
+            reactive_mode: ReactiveControlMode::Automatic,
+            reactive_online: false,
             der1547_unconfigured_excursions: 0,
             der1547_unconfigured_warned: false,
             der1547_unconfigured_in_excursion: false,
@@ -462,7 +695,9 @@ impl Ev {
             cc_cv_transition_soc: DEFAULT_CC_CV_TRANSITION_SOC,
             cc_cv_derating: 1.0,
             q_setpoint_var: None,
+            q_setpoint_source: 0,
             power_factor: 1.0,
+            baseline_power_factor: 1.0,
             power_factor_cache: PowerFactorCache::new(1.0),
             charger_capacity_va: rated_power_w
                 .max(DEFAULT_V2G_MAX_DISCHARGE_W)
@@ -557,25 +792,33 @@ impl Ev {
         self.discharge_respects_deadline = c.discharge_respects_deadline;
         // The export inverter's grid-code layer: built from the config's
         // `der_1547` block. The droop's per-unit base is the export
-        // rating: the larger of the two legs' discharge ceilings. An EV
+        // rating: the larger of the enabled legs' discharge ceilings. An EV
         // with no enabled export leg has no DER function for the layer to
-        // govern, so a `der_1547` block there is a configuration error.
+        // govern, and a V2L-only inverter cannot deliver an export
+        // Volt-Watt ceiling, so either is a configuration error.
+        self.der_active_rating_w = enabled_export_rating_w(
+            self.v2g_enabled,
+            self.v2g_max_discharge_w,
+            self.v2l_enabled,
+            self.v2l_max_discharge_w,
+        );
+        self.service_nominal_freq_hz = env.grid.nominal_frequency_hz;
+        // An apparent power, dimensionally W: the held value is VA (SI).
+        self.charger_capacity_va = c.charger_capacity_va.unwrap_or_else(|| {
+            self.rated_power_w
+                .max(self.v2g_max_discharge_w)
+                .max(self.v2l_max_discharge_w)
+        });
         self.der1547 = match &c.der_1547 {
             Some(settings) => {
-                let p_max_w = self.v2g_max_discharge_w.max(self.v2l_max_discharge_w);
-                if !self.v2g_enabled && !self.v2l_enabled {
-                    return Err(HaresError::Equipment(format!(
-                        "{}: der_1547 is configured but the EV has no export \
-                         function (v2g_enabled and v2l_enabled are both false)",
-                        self.descriptor.name
-                    )));
-                }
-                Some(crate::der1547::Der1547Controller::new(
+                // `EvConfig::validate` already enforced the capability split;
+                // the controller validates the profile and rating.
+                Some(Der1547Controller::new(
                     settings,
-                    crate::der1547::Der1547Technology::EnergyStorage,
-                    p_max_w,
+                    Der1547Technology::EnergyStorage,
+                    self.der_rating(self.charger_capacity_va),
                     &self.descriptor.name,
-                    env.grid.nominal_frequency_hz,
+                    self.service_nominal_freq_hz,
                 )?)
             }
             None => None,
@@ -606,13 +849,8 @@ impl Ev {
         self.driver_mode = c.driver_mode.unwrap_or_default();
         self.charging_priority = c.charging_priority.unwrap_or_default();
 
-        self.set_power_factor(c.power_factor.unwrap_or(1.0));
-        // An apparent power, dimensionally W: the held value is VA (SI).
-        self.charger_capacity_va = c.charger_capacity_va.unwrap_or_else(|| {
-            self.rated_power_w
-                .max(self.v2g_max_discharge_w)
-                .max(self.v2l_max_discharge_w)
-        });
+        self.baseline_power_factor = c.power_factor.unwrap_or(1.0);
+        self.set_power_factor(self.baseline_power_factor);
         // The discharge ceiling's rated value for publication before the
         // first step (recomputed live each step).
         self.discharge_ceiling_w = self.rated_discharge_ceiling_w();
@@ -621,6 +859,9 @@ impl Ev {
         self.site_export_allowance_w = f64::INFINITY;
         self.local_net_w = None;
         self.q_setpoint_var = None;
+        self.q_setpoint_source = 0;
+        self.reactive_mode = ReactiveControlMode::Automatic;
+        self.inverter_priority_override = None;
 
         self.connection_state = match c.initial_connection_state.as_deref() {
             Some(s) => s.parse::<EvConnectionState>().map_err(|e| {
@@ -733,6 +974,10 @@ impl Ev {
         self.soc_target_max = None;
         self.cc_cv_derating = 1.0;
         self.reactive_power_var = 0.0;
+        self.der1547_vv_q_pu = 0.0;
+        self.der1547_vw_limit_pu = 0.0;
+        self.q_source = 0.0;
+        self.reactive_online = false;
         // The usable capacity is temperature-dependent (the reversible
         // derate) and the pack temperature was just resolved by the
         // cascade above — refresh before the first telemetry so the
@@ -1463,7 +1708,8 @@ impl Ev {
         }
     }
 
-    /// Compute reactive power [kVAR] for the given grid-side active power.
+    /// Compute reactive power [VAR] for the legacy no-voltage-response path
+    /// under active-power priority, given the inverter-leg active power.
     ///
     /// Precedence (mirrors battery/mod.rs exactly):
     /// 1. `q_setpoint_var` (from `ReactiveSetpoint` or
@@ -1706,6 +1952,21 @@ impl Ev {
             tk::REACTIVE_POWER_KVAR,
             self.reactive_power_var,
         );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_vv_q_pu,
+            tk::DER1547_VV_Q_PU,
+            self.der1547_vv_q_pu,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_vw_limit_pu,
+            tk::DER1547_VW_LIMIT_PU,
+            self.der1547_vw_limit_pu,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.q_source,
+            tk::Q_SOURCE,
+            self.q_source,
+        );
 
         #[cfg(feature = "observe")]
         tracing::debug!(
@@ -1891,6 +2152,7 @@ impl Ev {
                 charge_leg_ac_w: 0.0,
                 heater_draw_w: 0.0,
                 export_ac_w: 0.0,
+                pre_grid_support_injection_w: 0.0,
                 is_discharge: false,
             });
         }
@@ -1960,8 +2222,12 @@ impl Ev {
             // or the temperature ramp) capped by SOC headroom, the charger's
             // input ceiling, and demand response. Profiles without a
             // charge-leg response floor at zero injection, so their export
-            // function never becomes a load.
-            let droop_floor_w = if self.der1547.as_ref().is_some_and(|c| c.governs_charge()) {
+            // function never becomes a load; a signed Volt-Watt charging
+            // request needs the same floor.
+            let needs_charge_floor = self.der1547.as_ref().is_some_and(|c| {
+                c.governs_charge() || c.tables().volt_watt.is_some_and(|curve| curve.p2_pu < 0.0)
+            });
+            let charge_floor_w = if needs_charge_floor {
                 let evse_rating_w = self.effective_charge_ceiling_w();
                 let capability_w = self.derated_charge_ceiling_w(evse_rating_w, charge_derate)?;
                 -(capability_w
@@ -1971,31 +2237,62 @@ impl Ev {
             } else {
                 0.0
             };
+            let droop_floor_w = if self.der1547.as_ref().is_some_and(|c| c.governs_charge()) {
+                charge_floor_w
+            } else {
+                0.0
+            };
             let bus_id = self.electrical_bus_id();
+            let utility_up = !env.grid.grid_outage();
+            let v_pu = env.grid.bus_voltage_pu(bus_id);
+            let der_charge_rating_w = self.der_charge_rating_w();
+            let der_active_rating_w = self.der_active_rating_w;
+            let pre_grid_support_injection_w = -export_ac_w;
+            let mut vw_limit_pu = 0.0;
             match &mut self.der1547 {
                 Some(controller) => {
                     // `compute_discharge` returns the port's sign
                     // (negative = export); the controller's contract is
                     // injection space (positive = export), negated here.
                     let outcome = controller.step(
-                        env.grid.bus_voltage_pu(bus_id),
+                        v_pu,
                         env.grid.frequency_hz,
                         dt.as_secs_f64(),
-                        !env.grid.grid_outage(),
+                        utility_up,
                         -export_ac_w,
                         droop_availability_w,
                         droop_floor_w,
                     )?;
+                    let volt_watt_ceiling_w = if utility_up {
+                        controller.volt_watt_ceiling_w(v_pu, dt.as_secs_f64(), der_charge_rating_w)
+                    } else {
+                        None
+                    };
+                    vw_limit_pu = volt_watt_ceiling_w
+                        .map_or(0.0, |ceiling_w| ceiling_w / der_active_rating_w);
                     if outcome.tripped {
                         export_ac_w = 0.0;
-                    } else if outcome.p_ref_w != -export_ac_w {
-                        // The reference governs whenever it differs from
-                        // the model's own output, even when the droop's net
-                        // adjustment is zero (a zero pre-disturbance anchor
-                        // holds injection at zero). When the droop is
-                        // inactive the layer returns the model's output
-                        // bitwise, so the nominal path is untouched.
-                        export_ac_w = -outcome.p_ref_w;
+                    } else {
+                        let p_ref_w = match volt_watt_ceiling_w {
+                            Some(ceiling_w) => compose_power_reference_w(
+                                outcome.p_ref_w,
+                                ceiling_w,
+                                PowerWindow {
+                                    available_w: droop_availability_w,
+                                    floor_w: charge_floor_w,
+                                },
+                            ),
+                            None => outcome.p_ref_w,
+                        };
+                        if p_ref_w != -export_ac_w {
+                            // The reference governs whenever it differs from
+                            // the model's own output, even when the droop's net
+                            // adjustment is zero (a zero pre-disturbance anchor
+                            // holds injection at zero). When the droop is
+                            // inactive the layer returns the model's output
+                            // bitwise, so the nominal path is untouched.
+                            export_ac_w = -p_ref_w;
+                        }
                     }
                     self.der1547_step_outcome = Some(outcome);
                 }
@@ -2027,6 +2324,7 @@ impl Ev {
                     self.der1547_unconfigured_in_excursion = excursion;
                 }
             }
+            self.der1547_vw_limit_pu = vw_limit_pu;
 
             if export_ac_w > 0.0 {
                 // The droop drove the export leg into absorption (the
@@ -2045,6 +2343,7 @@ impl Ev {
                     charge_leg_ac_w: export_ac_w,
                     heater_draw_w: heater_ac_w * eta,
                     export_ac_w: 0.0,
+                    pre_grid_support_injection_w,
                     is_discharge: false,
                 });
             }
@@ -2053,6 +2352,7 @@ impl Ev {
                 charge_leg_ac_w: 0.0,
                 heater_draw_w: (heater_dc_w),
                 export_ac_w,
+                pre_grid_support_injection_w,
                 is_discharge: true,
             });
         }
@@ -2121,6 +2421,14 @@ impl Ev {
         let mut charge_ac_w = charge_ac_w * dr;
         let mut heater_ac_w = heater_ac_w * dr;
         let charge_headroom_w = self.charge_headroom_w(dt);
+        let home = self.connection_state == EvConnectionState::HomePluggedIn;
+        let utility_up = home && !env.grid.grid_outage();
+        let bus_id = self.electrical_bus_id();
+        let v_pu = env.grid.bus_voltage_pu(bus_id);
+        let der_charge_rating_w = self.der_charge_rating_w();
+        let der_active_rating_w = self.der_active_rating_w;
+        let pre_grid_support_injection_w = -charge_ac_w;
+        let mut vw_limit_pu = 0.0;
         if let Some(controller) = &mut self.der1547 {
             // The charge floor composes pack capability, SOC headroom, the
             // charger input bound, and demand response. Under a binding
@@ -2136,22 +2444,91 @@ impl Ev {
                 charge_floor_w = charge_floor_w.min((total_limit_w - heater_ac_w).max(0.0));
             }
             let model_charge_ac_w = charge_ac_w;
-            let p_ref_w = controller.droop_charge_reference_w(
-                env.grid.frequency_hz,
-                self.connection_state == EvConnectionState::HomePluggedIn
-                    && !env.grid.grid_outage(),
-                -charge_ac_w,
-                -charge_floor_w,
-            );
+            let p_normal_w = -charge_ac_w;
+            let p_ref_w = if home
+                && (controller.tables().volt_var.is_some()
+                    || controller.tables().volt_watt.is_some())
+            {
+                // Reactive export conducts on idle and charging steps too,
+                // so its protection cannot wait for an active discharge
+                // command. The charge leg itself remains load-side: an
+                // export trip does not curtail it, and an export-only
+                // profile's frequency response does not govern it. Home
+                // outage steps also run the controller's reset/return-to-
+                // service contract instead of preserving a stale disturbance.
+                let mut outcome = controller.step(
+                    v_pu,
+                    env.grid.frequency_hz,
+                    dt.as_secs_f64(),
+                    utility_up,
+                    p_normal_w,
+                    0.0,
+                    -charge_floor_w,
+                )?;
+                let governs_charge = controller.governs_charge();
+                let p_ref_w = if outcome.tripped {
+                    if governs_charge {
+                        // The export trip does not disable the independent
+                        // charge leg's frequency response.
+                        let p_ref_w = controller.droop_charge_reference_w(
+                            env.grid.frequency_hz,
+                            utility_up,
+                            p_normal_w,
+                            -charge_floor_w,
+                        );
+                        outcome.fw_adj_pu = controller.state().last_fw_adj_pu;
+                        p_ref_w
+                    } else {
+                        p_normal_w
+                    }
+                } else if governs_charge {
+                    outcome.p_ref_w
+                } else {
+                    p_normal_w
+                };
+                if !governs_charge {
+                    controller.note_inactive_step();
+                    outcome.fw_adj_pu = 0.0;
+                }
+                self.der1547_step_outcome = Some(outcome);
+                p_ref_w
+            } else {
+                controller.droop_charge_reference_w(
+                    env.grid.frequency_hz,
+                    utility_up,
+                    p_normal_w,
+                    -charge_floor_w,
+                )
+            };
+            let p_ref_w = if utility_up {
+                match controller.volt_watt_ceiling_w(v_pu, dt.as_secs_f64(), der_charge_rating_w) {
+                    Some(ceiling_w) => {
+                        vw_limit_pu = ceiling_w / der_active_rating_w;
+                        compose_power_reference_w(
+                            p_ref_w,
+                            ceiling_w,
+                            PowerWindow {
+                                available_w: 0.0,
+                                floor_w: -charge_floor_w,
+                            },
+                        )
+                    }
+                    None => p_ref_w,
+                }
+            } else {
+                p_ref_w
+            };
             charge_ac_w = (-p_ref_w).clamp(0.0, charge_floor_w);
             if !setpoint_binding && charge_ac_w != model_charge_ac_w {
                 heater_ac_w = (heater_ac_eq_w * dr).min((total_limit_w - charge_ac_w).max(0.0));
             }
         }
+        self.der1547_vw_limit_pu = vw_limit_pu;
         Ok(ChargeStepPower {
             charge_leg_ac_w: charge_ac_w,
             heater_draw_w: heater_ac_w * self.charging_efficiency.max(0.01),
             export_ac_w: 0.0,
+            pre_grid_support_injection_w,
             is_discharge: false,
         })
     }
@@ -2319,6 +2696,82 @@ impl Equipment for Ev {
         ]
     }
 
+    /// Applies a live DER reconfiguration atomically: the apparent-power
+    /// rating and the grid-code profile are validated in full before anything
+    /// mutates, so a rejected request leaves the pack state, the controller
+    /// and every live field as they were.
+    fn update_der(&mut self, update: &DerUpdate) -> crate::Result<bool> {
+        let owner = self.descriptor.name.as_str();
+        update.validate(self.der1547.as_ref(), owner)?;
+        let capacity_va = update
+            .inverter_capacity_va
+            .unwrap_or(self.charger_capacity_va);
+        // Only a surviving grid-code controller needs the apparent rating
+        // to cover the export rating. The legacy clamp also runs below it.
+        let retains_der = match &update.der_1547 {
+            None => self.der1547.is_some(),
+            Some(None) => false,
+            Some(Some(_)) => true,
+        };
+        if retains_der && capacity_va < self.der_active_rating_w {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: a DER update requires an inverter_capacity_va that is \
+                 finite and at least the active-power rating ({} W), got {capacity_va} VA",
+                self.der_active_rating_w
+            )));
+        }
+        if let Some(Some(settings)) = &update.der_1547 {
+            config::validate_der_capability(self.v2g_enabled, self.v2l_enabled, settings, owner)?;
+        }
+        let rating = self.der_rating(capacity_va);
+        let mut controller = self.der1547.clone();
+        match &update.der_1547 {
+            None => {
+                if let Some(live) = controller.as_mut() {
+                    live.set_rating(rating, owner)?;
+                }
+            }
+            Some(None) => controller = None,
+            Some(Some(settings)) => {
+                let installed = match controller.as_mut() {
+                    Some(live) => {
+                        live.reconfigure(settings, rating, owner)?;
+                        None
+                    }
+                    None => Some(Der1547Controller::new(
+                        settings,
+                        Der1547Technology::EnergyStorage,
+                        rating,
+                        owner,
+                        self.service_nominal_freq_hz,
+                    )?),
+                };
+                if let Some(installed) = installed {
+                    controller = Some(installed);
+                }
+            }
+        }
+        let changed = self.charger_capacity_va != capacity_va || self.der1547 != controller;
+        self.charger_capacity_va = capacity_va;
+        self.der1547 = controller;
+        if changed {
+            self.refresh_reactive_source();
+        }
+        Ok(changed)
+    }
+
+    fn resolved_der(&self) -> Option<ResolvedDer1547> {
+        self.der1547.as_ref().map(|controller| {
+            let mut resolved = controller.resolved();
+            resolved.inverter_priority = self.resolved_inverter_priority();
+            resolved
+        })
+    }
+
+    fn inverter_capacity_va(&self) -> Option<f64> {
+        Some(self.charger_capacity_va)
+    }
+
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }
@@ -2431,6 +2884,10 @@ impl Equipment for Ev {
         // The usable capacity moves with the pack temperature every step
         // (the reversible derate) and with SOH at day boundaries.
         self.refresh_usable_capacity();
+        self.der1547_vv_q_pu = 0.0;
+        self.der1547_vw_limit_pu = 0.0;
+        self.q_source = 0.0;
+        self.reactive_online = false;
         let local_net_w = self
             .local_net_w
             .unwrap_or_else(|| ports.electrical.net_active_w());
@@ -2491,14 +2948,107 @@ impl Equipment for Ev {
 
         match self.connection_state {
             EvConnectionState::HomePluggedIn => {
-                let full_export_ac_w = power.export_ac_w;
+                let bus_id = self.electrical_bus_id();
+                let bus_energized = env.grid.bus_energized(bus_id);
+                let eta = self.charging_efficiency.max(0.01);
+                let mut full_export_ac_w = power.export_ac_w;
+                let der_tripped = match (&self.der1547, self.der1547_step_outcome) {
+                    (Some(_), Some(outcome)) => outcome.tripped,
+                    (Some(controller), None) => controller.state().tripped,
+                    (None, _) => false,
+                };
+                // Utility-connected reactive response requires the grid (not
+                // an outage island), an energized bus, and an online inverter.
+                // A tripped inverter never leaks VARs; the legacy path keeps
+                // its outage island V2L reactive behaviour, gated on the
+                // trip latch as well.
+                let utility_connected = !env.grid.grid_outage() && bus_energized;
+                let response_online = utility_connected
+                    && !der_tripped
+                    && !env.unavailable_periods.zeroes_electric_vehicle();
+                let legacy_online = (power.is_discharge || bus_energized) && !der_tripped;
+
+                let voltage_response = self.voltage_response_configured();
+                let resolved_priority = self.resolved_inverter_priority();
+                let va_circle_active = self.va_circle_active();
+                let mut volt_var_request_var = None;
+                if self.reactive_mode == ReactiveControlMode::Automatic && response_online {
+                    let p_injection_desired_w = if power.is_discharge {
+                        -full_export_ac_w
+                    } else {
+                        -full_charge_leg_ac_w
+                    };
+                    // Active-power curtailment to zero must not trip the
+                    // nighttime gate when the inverter had pre-response active
+                    // throughput; a negative-p2 charge request from idle is
+                    // active too.
+                    let volt_var_active_p_w = if p_injection_desired_w != 0.0 {
+                        p_injection_desired_w
+                    } else {
+                        power.pre_grid_support_injection_w
+                    };
+                    volt_var_request_var = self.der1547.as_mut().and_then(|controller| {
+                        controller.volt_var_request_var(
+                            env.grid.bus_voltage_pu(bus_id),
+                            dt.as_secs_f64(),
+                            volt_var_active_p_w,
+                        )
+                    });
+                }
+                let mut reactive = ReactiveStep {
+                    online: response_online,
+                    volt_var_request_var,
+                    held_q_var: None,
+                };
+                if va_circle_active && reactive.online {
+                    let s_rated_va = self.charger_capacity_va;
+                    if s_rated_va > 0.0 {
+                        let p_desired_bus_w = if power.is_discharge {
+                            full_export_ac_w
+                        } else {
+                            full_charge_leg_ac_w
+                        };
+                        let p_desired_injection_w = -p_desired_bus_w;
+                        let q_request_var =
+                            self.reactive_request_var(p_desired_injection_w, volt_var_request_var)?;
+                        let p_ceiling_w = pre_commit_active_ceiling_w(
+                            p_desired_injection_w,
+                            q_request_var,
+                            s_rated_va,
+                            resolved_priority,
+                        );
+                        if p_ceiling_w != p_desired_injection_w {
+                            if resolved_priority == InverterPriority::Cpf {
+                                reactive.held_q_var = Some(
+                                    enforce_apparent_power_circle(
+                                        p_desired_injection_w,
+                                        q_request_var,
+                                        s_rated_va,
+                                        resolved_priority,
+                                    )
+                                    .1,
+                                );
+                            } else if self.uses_power_factor_baseline() {
+                                reactive.held_q_var = Some(q_request_var);
+                            }
+                            let p_ceiling_bus_w = -p_ceiling_w;
+                            if power.is_discharge {
+                                full_export_ac_w = p_ceiling_bus_w;
+                                power.export_ac_w = p_ceiling_bus_w;
+                            } else {
+                                full_charge_leg_ac_w = p_ceiling_bus_w;
+                                power.charge_leg_ac_w = p_ceiling_bus_w;
+                            }
+                        }
+                    }
+                }
                 let full_active_power_w = if power.is_discharge {
                     full_export_ac_w
                 } else {
-                    full_charge_leg_ac_w + power.heater_draw_w / self.charging_efficiency.max(0.01)
+                    full_charge_leg_ac_w + power.heater_draw_w / eta
                 };
                 let switchover_unserved_w = availability.unserved(full_active_power_w.max(0.0));
-                if env.grid.bus_energized(self.electrical_bus_id()) {
+                if bus_energized {
                     // The pack, heater, and port all consume or deliver the
                     // same step-average energy. The charge leg's islanded
                     // clamp already capped and scaled it; scale the other legs here.
@@ -2522,7 +3072,7 @@ impl Equipment for Ev {
                 } else {
                     full_charge_leg_ac_w
                 };
-                self.active_power_w = if env.grid.bus_energized(self.electrical_bus_id()) {
+                self.active_power_w = if bus_energized {
                     availability.served(full_active_power_w)
                 } else {
                     full_active_power_w
@@ -2541,15 +3091,58 @@ impl Equipment for Ev {
                 // standby and cell-heater loads on top). A de-energized bus
                 // produces no vars either — a commanded q-setpoint cannot
                 // be served by a dead EVSE.
-                let mut q_var =
-                    if power.is_discharge || env.grid.bus_energized(self.electrical_bus_id()) {
-                        self.compute_reactive_var(full_inverter_leg_w)
+                let legacy_reactive = !voltage_response
+                    && resolved_priority == InverterPriority::Watt
+                    && reactive.held_q_var.is_none()
+                    && reactive.volt_var_request_var.is_none();
+                let mode_online = if legacy_reactive {
+                    legacy_online
+                } else {
+                    reactive.online
+                };
+                let q_var = if !mode_online {
+                    0.0
+                } else if legacy_reactive {
+                    let q = self.compute_reactive_var(full_inverter_leg_w);
+                    if bus_energized {
+                        availability.served(q)
                     } else {
-                        0.0
+                        q
+                    }
+                } else {
+                    let requested_q_var = if let Some(q_var) = reactive.held_q_var {
+                        q_var
+                    } else {
+                        self.reactive_request_var(
+                            -full_inverter_leg_w,
+                            reactive.volt_var_request_var,
+                        )?
                     };
-                if env.grid.bus_energized(self.electrical_bus_id()) {
-                    q_var = availability.served(q_var);
-                }
+                    let s_va = self.charger_capacity_va;
+                    let q_max = reactive_headroom_var(s_va, full_inverter_leg_w);
+                    let q = requested_q_var.clamp(-q_max, q_max);
+                    if bus_energized {
+                        availability.served(q)
+                    } else {
+                        q
+                    }
+                };
+                self.reactive_online = mode_online;
+                self.q_source = if mode_online {
+                    self.live_reactive_q_source()
+                } else {
+                    0.0
+                };
+                self.der1547_vv_q_pu = if reactive.online
+                    && self.reactive_mode == ReactiveControlMode::Automatic
+                {
+                    match reactive.volt_var_request_var {
+                        Some(q) if self.charger_capacity_va > 0.0 => -q / self.charger_capacity_va,
+                        _ => 0.0,
+                    }
+                } else {
+                    0.0
+                };
                 // A V2G discharge export is a source, never switchover-
                 // unserved load. A dead bus keeps the legacy source command.
                 self.reactive_power_var = q_var;
@@ -2557,7 +3150,7 @@ impl Equipment for Ev {
                 ports.accumulate(&PortContribution::Electrical {
                     active_power_w: (self.active_power_w),
                     reactive_power_var: q_var,
-                    bus_id: self.electrical_bus_id(),
+                    bus_id,
                     switchover_unserved_w,
                 })?;
             }
@@ -2587,6 +3180,9 @@ impl Equipment for Ev {
                 self.v2l_power_w = 0.0;
                 self.reactive_power_var = 0.0;
             }
+        }
+        if let Some(controller) = &mut self.der1547 {
+            controller.volt_var_track_delivered(self.reactive_power_var);
         }
 
         // The heater ran exactly when it drew power — "active but drawing
@@ -2745,12 +3341,18 @@ impl Equipment for Ev {
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
+        let home = self.connection_state == EvConnectionState::HomePluggedIn;
+        let heater_supplied = home
+            || (self.connection_state == EvConnectionState::AwayPluggedIn
+                && self.away_charger_power_w > 0.0);
         try_save_versioned(
             &EvCheckpoint {
                 soc: self.soc,
                 connection_state: self.connection_state,
                 away_charger_power_w: self.away_charger_power_w,
-                active_power_w: self.active_power_w,
+                // A checkpoint normalizes outputs its restored connection
+                // cannot supply without rewriting the live last-step outcome.
+                active_power_w: if home { self.active_power_w } else { 0.0 },
                 power_limit_w: self.power_limit_w,
                 power_setpoint_w: self.power_setpoint_w,
                 power_setpoint_min_soc: self.power_setpoint_min_soc,
@@ -2774,26 +3376,84 @@ impl Equipment for Ev {
                 rainflow: self.rainflow.clone(),
                 last_daily_update_day: self.last_daily_update_day,
                 q_setpoint_var: self.q_setpoint_var,
+                q_setpoint_source: self.q_setpoint_source,
                 power_factor: self.power_factor,
+                reactive_mode: self.reactive_mode,
+                charger_capacity_va: self.charger_capacity_va,
+                inverter_priority_override: self.inverter_priority_override,
                 drive_shortfall_j: self.drive_shortfall_j,
                 pending_drive_j: self.pending_drive_j,
-                reactive_power_var: self.reactive_power_var,
-                heater_draw_w: self.heater_draw_w,
-                v2l_active: self.v2l_active,
-                v2l_power_w: self.v2l_power_w,
+                reactive_power_var: if home { self.reactive_power_var } else { 0.0 },
+                heater_draw_w: if heater_supplied {
+                    self.heater_draw_w
+                } else {
+                    0.0
+                },
+                reactive_online: self.reactive_online,
+                q_source: self.q_source,
+                v2l_active: home && self.v2l_active,
+                v2l_power_w: if home { self.v2l_power_w } else { 0.0 },
                 away_charge_actual_w: self.away_charge_actual_w,
-                last_mode: self.last_mode,
-                der1547_state: self
-                    .der1547
-                    .as_ref()
-                    .map(|c| c.state().clone())
-                    .unwrap_or_default(),
+                last_mode: if home {
+                    self.last_mode
+                } else {
+                    OperatingMode::Off
+                },
+                der1547: self.der1547.as_ref().map(Der1547Controller::snapshot),
                 der1547_unconfigured_excursions: self.der1547_unconfigured_excursions,
                 der1547_unconfigured_warned: self.der1547_unconfigured_warned,
                 der1547_unconfigured_in_excursion: self.der1547_unconfigured_in_excursion,
             },
             Self::checkpoint_version(),
             "Ev",
+        )
+    }
+
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        let extra = checkpoint::EvRollbackExtra {
+            active_power_w: self.active_power_w,
+            reactive_power_var: self.reactive_power_var,
+            heater_draw_w: self.heater_draw_w,
+            heater_active: self.heater_active,
+            v2l_active: self.v2l_active,
+            v2l_power_w: self.v2l_power_w,
+            last_mode: self.last_mode,
+            ohmic_loss_w: self.ohmic_loss_w,
+            pack_net_charge_w: self.pack_net_charge_w,
+            der1547_vv_q_pu: self.der1547_vv_q_pu,
+            der1547_vw_limit_pu: self.der1547_vw_limit_pu,
+        };
+        crate::serial::save_core_rollback(
+            self.save_state()?,
+            &self.core_output,
+            &self.telemetry,
+            extra,
+            "Ev rollback",
+        )
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> ComponentRollback {
+        crate::serial::rollback_core_envelope::<checkpoint::EvRollbackExtra, _>(
+            state,
+            "Ev rollback",
+            self.descriptor().id,
+            |env| {
+                self.load_state(&env.checkpoint)?;
+                self.active_power_w = env.extra.active_power_w;
+                self.reactive_power_var = env.extra.reactive_power_var;
+                self.heater_draw_w = env.extra.heater_draw_w;
+                self.heater_active = env.extra.heater_active;
+                self.v2l_active = env.extra.v2l_active;
+                self.v2l_power_w = env.extra.v2l_power_w;
+                self.last_mode = env.extra.last_mode;
+                self.ohmic_loss_w = env.extra.ohmic_loss_w;
+                self.pack_net_charge_w = env.extra.pack_net_charge_w;
+                self.der1547_vv_q_pu = env.extra.der1547_vv_q_pu;
+                self.der1547_vw_limit_pu = env.extra.der1547_vw_limit_pu;
+                restore_telemetry_values(&mut self.telemetry, &env.telemetry_entries);
+                self.core_output = env.core_output;
+                Ok(())
+            },
         )
     }
 
@@ -2804,6 +3464,110 @@ impl Equipment for Ev {
             "Ev",
             self.descriptor().id,
         )?;
+        // Validate the live DER payload before anything mutates: a rejected
+        // checkpoint leaves the live inverter, pack state and controller
+        // exactly as they were.
+        let owner = self.descriptor.name.as_str();
+        if !(cp.power_factor.is_finite() && cp.power_factor > 0.0 && cp.power_factor <= 1.0) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint power_factor {} is not a displacement power \
+                 factor in (0, 1]",
+                cp.power_factor
+            )));
+        }
+        if cp.q_setpoint_var.is_some_and(|q_var| !q_var.is_finite()) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint q_setpoint_var {:?} is not a finite \
+                 reactive-power setpoint",
+                cp.q_setpoint_var
+            )));
+        }
+        let reactive_authority_valid = match cp.reactive_mode {
+            ReactiveControlMode::ExternalQ => {
+                cp.q_setpoint_var.is_some()
+                    && matches!(
+                        cp.q_setpoint_source,
+                        Q_SOURCE_REACTIVE_SETPOINT | Q_SOURCE_POWER_SETPOINT
+                    )
+            }
+            ReactiveControlMode::Automatic | ReactiveControlMode::PowerFactor => {
+                cp.q_setpoint_var.is_none() && cp.q_setpoint_source == 0
+            }
+        };
+        if !reactive_authority_valid {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint reactive authority is inconsistent: mode \
+                 {:?}, q_setpoint_var {:?}, q_setpoint_source {}",
+                cp.reactive_mode, cp.q_setpoint_var, cp.q_setpoint_source
+            )));
+        }
+        if !(cp.charger_capacity_va.is_finite() && cp.charger_capacity_va > 0.0) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint charger_capacity_va {} VA is not a finite \
+                 positive apparent-power rating",
+                cp.charger_capacity_va
+            )));
+        }
+        let checkpoint_active_rating_w = enabled_export_rating_w(
+            cp.v2g_enabled,
+            cp.v2g_max_discharge_w,
+            cp.v2l_enabled,
+            cp.v2l_max_discharge_w,
+        );
+        if !(checkpoint_active_rating_w.is_finite() && checkpoint_active_rating_w >= 0.0) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint active-power rating ({checkpoint_active_rating_w} W) \
+                 is not a finite non-negative export rating"
+            )));
+        }
+        if cp.der1547.is_some() && cp.charger_capacity_va < checkpoint_active_rating_w {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint charger_capacity_va {} VA is below the \
+                 active-power rating ({checkpoint_active_rating_w} W) required by the \
+                 grid-code layer",
+                cp.charger_capacity_va
+            )));
+        }
+        let der1547 = match cp.der1547 {
+            Some(snapshot) => {
+                let settings = snapshot.settings.to_settings();
+                config::validate_der_capability(cp.v2g_enabled, cp.v2l_enabled, &settings, owner)?;
+                let mut controller = Der1547Controller::new(
+                    &settings,
+                    Der1547Technology::EnergyStorage,
+                    DerRating {
+                        p_max_w: checkpoint_active_rating_w,
+                        s_rated_va: cp.charger_capacity_va,
+                    },
+                    owner,
+                    self.service_nominal_freq_hz,
+                )?;
+                controller.restore_snapshot(snapshot, owner)?;
+                Some(controller)
+            }
+            None => None,
+        };
+        let volt_var_configured = der1547
+            .as_ref()
+            .is_some_and(|controller| controller.tables().volt_var.is_some());
+        let q_source_valid = if cp.reactive_online {
+            cp.q_source
+                == reactive_q_source_code(
+                    cp.reactive_mode,
+                    cp.q_setpoint_source,
+                    cp.power_factor,
+                    volt_var_configured,
+                )
+        } else {
+            cp.q_source == 0.0
+        };
+        if !q_source_valid {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint reactive source {} is inconsistent with mode {:?} \
+                 and reactive-online state {}",
+                cp.q_source, cp.reactive_mode, cp.reactive_online
+            )));
+        }
         self.soc = cp.soc;
         self.connection_state = cp.connection_state;
         self.away_charger_power_w = cp.away_charger_power_w;
@@ -2840,23 +3604,30 @@ impl Equipment for Ev {
         self.v2g_enabled = cp.v2g_enabled;
         self.v2g_soc_reserve = cp.v2g_soc_reserve;
         self.v2g_max_discharge_w = cp.v2g_max_discharge_w;
+        self.der_active_rating_w = checkpoint_active_rating_w;
         self.degradation = cp.degradation;
         self.rainflow = cp.rainflow;
         self.last_daily_update_day = cp.last_daily_update_day;
         self.q_setpoint_var = cp.q_setpoint_var;
+        self.q_setpoint_source = cp.q_setpoint_source;
         self.set_power_factor(cp.power_factor);
+        self.reactive_mode = cp.reactive_mode;
+        self.reactive_online = cp.reactive_online;
+        self.charger_capacity_va = cp.charger_capacity_va;
+        self.inverter_priority_override = cp.inverter_priority_override;
         self.drive_shortfall_j = cp.drive_shortfall_j;
         self.pending_drive_j = cp.pending_drive_j;
         self.last_mode = cp.last_mode;
-        // The grid-code layer's run state: restored into the live
-        // controller when the layer is configured (init_typed built it
-        // from the config before load_state ran).
+        // The grid-code layer restores the live configuration the
+        // checkpoint was taken under (profile, run state and voltage-response
+        // filters), or removes the layer when the checkpoint carries none.
+        self.der1547 = der1547;
+        // The previous target's transient outcome belongs to its own step,
+        // not to the checkpoint being restored.
+        self.der1547_step_outcome = None;
         self.der1547_unconfigured_excursions = cp.der1547_unconfigured_excursions;
         self.der1547_unconfigured_warned = cp.der1547_unconfigured_warned;
         self.der1547_unconfigured_in_excursion = cp.der1547_unconfigured_in_excursion;
-        if let Some(controller) = &mut self.der1547 {
-            controller.restore_state(cp.der1547_state);
-        }
 
         // `battery_capacity_j` is static config set by `init`, not
         // stored in the checkpoint (the caller must call `init` before
@@ -2914,6 +3685,9 @@ impl Equipment for Ev {
         self.reactive_power_var = cp.reactive_power_var;
         self.ohmic_loss_w = 0.0;
         self.pack_net_charge_w = 0.0;
+        self.q_source = cp.q_source;
+        self.der1547_vv_q_pu = 0.0;
+        self.der1547_vw_limit_pu = 0.0;
 
         self.write_telemetry();
         self.core_output = {
@@ -2976,7 +3750,16 @@ impl Equipment for Ev {
         //     timers, trip latch, enter-service accumulation,
         //     frequency-droop latch) and the unconfigured layer's
         //     excursion counter and warn latch.
-        10
+        // v11: the full live DER state: the apparent-power rating, the
+        //     inverter-priority pin, the reactive control mode and published
+        //     source, and the whole grid-code controller snapshot (profile, run state and
+        //     voltage-response filters) in place of the run state alone, so
+        //     a checkpoint taken after a live reconfiguration restores the
+        //     inverter it was taken from.
+        // v12: the reactive-online state alongside the published source, so an
+        //     online unity-power-factor zero is distinguishable from a genuine
+        //     offline zero when refreshing or validating the reactive authority.
+        12
     }
 
     /// The pack's stored charge (J), on the Battery reporter's exact
@@ -3072,7 +3855,7 @@ impl Equipment for Ev {
                     ));
                 }
                 if let Some(q) = reactive_power_var {
-                    self.q_setpoint_var = Some(*q);
+                    self.command_external_q(*q, Q_SOURCE_POWER_SETPOINT);
                 }
                 self.power_setpoint_w = Some(*active_power_w);
                 self.power_setpoint_min_soc = *min_soc;
@@ -3129,7 +3912,10 @@ impl Equipment for Ev {
                         "EV ReactiveSetpoint var must be finite".to_string(),
                     ));
                 }
-                self.q_setpoint_var = Some(*var);
+                self.command_external_q(*var, Q_SOURCE_REACTIVE_SETPOINT);
+            }
+            ControlSignal::ReactiveModeRelease => {
+                self.release_reactive_mode();
             }
             ControlSignal::PowerFactorSetpoint { power_factor } => {
                 if !power_factor.is_finite() || *power_factor <= 0.0 || *power_factor > 1.0 {
@@ -3138,7 +3924,13 @@ impl Equipment for Ev {
                     ));
                 }
                 self.set_power_factor(*power_factor);
+                self.reactive_mode = ReactiveControlMode::PowerFactor;
                 self.q_setpoint_var = None;
+                self.q_setpoint_source = 0;
+                self.refresh_reactive_source();
+            }
+            ControlSignal::InverterPriorityMode { priority } => {
+                self.inverter_priority_override = Some(*priority);
             }
             ControlSignal::EvPlugIn { state } => {
                 // Validate transitions: no direct home<->away
@@ -3158,6 +3950,23 @@ impl Equipment for Ev {
                 self.connection_state = *state;
                 self.away_charger_power_w = 0.0;
                 self.away_charge_actual_w = 0.0;
+                if *state != EvConnectionState::HomePluggedIn {
+                    // Leaving home takes reactive authority offline immediately.
+                    // save_state derives the other outputs the restored
+                    // connection cannot supply without rewriting this step's
+                    // published outcome.
+                    self.reactive_online = false;
+                    self.q_source = 0.0;
+                } else {
+                    // A home plug-in restores reactive authority between
+                    // steps unless the grid-code trip latch keeps it off.
+                    let tripped = self
+                        .der1547
+                        .as_ref()
+                        .is_some_and(|controller| controller.state().tripped);
+                    self.reactive_online = !tripped;
+                    self.refresh_reactive_source();
+                }
                 if *state == EvConnectionState::Disconnected {
                     self.ready_by_hour = None;
                     self.ready_by_soc = None;

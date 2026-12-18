@@ -1168,6 +1168,40 @@ impl Equipment for Dehumidifier {
         )
     }
 
+    fn save_rollback_state(&self) -> crate::Result<Vec<u8>> {
+        crate::serial::save_core_rollback(
+            self.save_state()?,
+            &self.core_output,
+            &self.telemetry,
+            (
+                self.operating_mode,
+                self.last_nominal_draw_w,
+                self.nonpositive_curve_warned,
+            ),
+            "Dehumidifier rollback",
+        )
+    }
+
+    fn rollback_state(&mut self, state: &[u8]) -> crate::ComponentRollback {
+        crate::serial::rollback_core_envelope::<(OperatingMode, Option<f64>, bool), _>(
+            state,
+            "Dehumidifier rollback",
+            self.descriptor().id,
+            |env| {
+                self.load_state(&env.checkpoint)?;
+                self.operating_mode = env.extra.0;
+                self.last_nominal_draw_w = env.extra.1;
+                self.nonpositive_curve_warned = env.extra.2;
+                crate::serial::restore_telemetry_values(
+                    &mut self.telemetry,
+                    &env.telemetry_entries,
+                );
+                self.core_output = env.core_output;
+                Ok(())
+            },
+        )
+    }
+
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
         let decoded: DehumidifierState = load_versioned(
             state,

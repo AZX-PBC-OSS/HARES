@@ -257,12 +257,67 @@ the scalar constant. `dc_from_ac` is the exact analytical inverse used when a
 ### Night tare
 
 The model's self-consumption onset `P_s0` is where the AC output first rises
-above zero. HARES clamps AC to `0.0 W` (and reactive power to `0.0 var`) for
-`P_dc <= P_s0`, matching NREL PVWatts (`cmod_pvwattsv7.cpp`), rather than
-modelling the inverter's night-time tare draw. The PV electrical summary
-requires non-negative generation, so a tare draw would be an unsupported
-negative generation; the rationale is recorded in
+above zero. HARES clamps AC to `0.0 W` for `P_dc <= P_s0`, matching NREL
+PVWatts (`cmod_pvwattsv7.cpp`), rather than modelling the inverter's
+night-time tare draw. External reactive commands and the baseline power
+factor are clamped to `0.0 var` too. The sole exception is the autonomous
+Volt-VAR response with `q_at_night = true`, which deliberately operates the
+inverter as a STATCOM; the default `false` keeps it dark. The PV electrical
+summary requires non-negative generation, so a tare draw would be an
+unsupported negative generation; the rationale is recorded in
 [PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md).
+
+## Apparent-Power Rating
+
+**Source**: `crates/hares-equipment/src/pv/config.rs`,
+`crates/hares-equipment/src/inverter_limit.rs`
+
+`inverter_capacity_va` is the inverter's apparent-power rating: the base an
+IEEE 1547-2018 Volt-VAR request converts to vars, and the VA circle its active
+and reactive output is limited to while the profile carries a voltage
+response. An omitted value resolves to the effective
+active-power rating (the explicit `inverter_capacity_w`, else the array's DC
+capacity at the model's 1:1 DC/AC default); a supplied value below it is
+rejected at the config boundary, because it cannot describe an inverter. A
+VA-oversized inverter (for example 1.11x, the common Category B case) is
+modelled by this rating alone: the DC/AC ratio bounds and the Sandia inverter
+resolution stay active-power quantities.
+
+## Autonomous Voltage Response
+
+**Source**: `crates/hares-equipment/src/der1547_voltage.rs`,
+`crates/hares-physics/src/constants.rs`
+
+A `der_1547` block may carry `volt_var` and/or `volt_watt`. On IEEE 1547
+categories and named IEEE profiles, unset fields take the Category B defaults
+with per-field overrides. On `"custom"`, every curve coordinate and
+`open_loop_response_time_s` must be specified explicitly (there are no
+implicit Category B defaults). `"en_50549_1"`,
+`"as_nzs_4777_2_2020_a2_region_a"` and `"iec_61727"` define no autonomous
+voltage response and reject `volt_var` and `volt_watt` at initialization.
+When configured, both curves drive the inverter autonomously:
+
+- `volt_var` is the IEEE 1547-2018 Table 8 droop (`V1..V4 = 0.92, 0.98, 1.02,
+  1.08 pu`, `Q1..Q4 = +0.44, 0, 0, -0.44` of `inverter_capacity_va`, 5 s
+  open-loop response). Positive reactive power is absorbing: the inverter
+  absorbs vars on an over-voltage and injects them on an under-voltage. The
+  request ramps from the reactive power the inverter last delivered by the
+  open-loop response time, so a voltage step produces the standard's response
+  curve, and `open_loop_response_time_s = 0.0` is the algebraically exact QSTS
+  mode. `q_at_night = false` (the generation default) idles the inverter at
+  zero active power; `true` keeps the array acting as a STATCOM.
+- `volt_watt` is the Table 10 ceiling (`V1 = 1.06`, `V2 = 1.10 pu`,
+  `P1 = 1.0`, `P2 = 0.0` of the active-power rating, 10 s open-loop response).
+  The ceiling is composed with the frequency-Watt response (the tighter of the
+  two governs) and caps the array's injection whatever drives the inverter's
+  reactive output; the array's DC operating point is backed out through
+  `dc_from_ac`, so no energy the inverter curtailed is counted as produced.
+
+A configured voltage response replaces the legacy minimum-power-factor limit
+with the continuous apparent-power circle: the request passes through when
+`P^2 + Q^2 <= S^2`, and beyond it the inverter priority alone decides what is
+curtailed. A Var-priority inverter therefore delivers the standard's Table 7
+example (`PF = 0.414` at `P = 0.20`, `Q = 0.44` of the rating).
 
 ## Device Export Cap
 
@@ -281,13 +336,18 @@ site-level export limit. The active electrical pipeline (taken when
    rating `inverter_capacity_w` as `p_max_w` even when
    `export_limit_w == 0.0`, and backing the DC operating point out through the
    active model's exact `dc_from_ac` on droop.
-6. Compute reactive power, then apply the inverter priority limits.
+6. Compute the autonomous voltage response (Volt-Watt caps the injection and
+   backs the DC operating point out; Volt-VAR requests reactive power), then
+   apply the inverter priority limit and its VA circle.
 
-When the inverter is online, the curtailment fraction is zero and no droop is
-active, energy is conserved exactly:
-`pre_clip_ac_w == final_p_w + inverter_clipping_w + curtailment_w`. The legacy
-path (neither `inverter_model` nor `export_limit_w`) is unchanged, preserving
-bitwise parity.
+When the inverter is online, the curtailment fraction is zero, and neither
+grid-support droop nor a VA-circle reactive trade-off backs off the array's DC
+operating point, energy is conserved exactly:
+`pre_clip_ac_w == final_p_w + inverter_clipping_w + curtailment_w`. When droop
+or a Var/CPF VA-circle trade-off lowers delivered active power below the active
+rating, DC extraction backs off via `dc_from_ac(final_p_w)` and hardware
+`inverter_clipping_w` clears to zero. The legacy path (neither `inverter_model`
+nor `export_limit_w`) is unchanged, preserving bitwise parity.
 
 The **site-level** export limit is a separate, whole-premise ceiling
 (`SimulationConfig.grid.site_export_limit_w`, or
@@ -340,10 +400,9 @@ directs a non-standard service frequency to `custom`.
   50 Hz.
 
 Deferred (documented in [PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md)):
-the dynamic-DER pieces not modeled are open-loop response timing, the
-20 s hysteresis hold, enter-service soft ramp-up, rolling-mean
-over-voltage, UVRT/OVRT, ROCOF, phase-jump immunity, reactive-power
-control and anti-islanding.
+the dynamic-DER pieces not modeled are the 20 s hysteresis hold, enter-service
+soft ramp-up, rolling-mean over-voltage, UVRT/OVRT, ROCOF, phase-jump immunity
+and anti-islanding.
 
 ## Bifacial Rear Irradiance
 
@@ -397,29 +456,39 @@ closed at config validation and again at init.
 
 ## Inverter Priority Modes
 
-The constructed default is **Watt** priority: real power is never curtailed
-to hold vars. Battery and EV kVA clamps are active-power-priority by the
-same contract, so a PV defaulting to Var priority would silently differ
-from the rest of the DER fleet at the first apparent-power overload.
+The priority follows the configured response: a profile with a Volt-VAR curve
+defaults to **Var** (the autonomous reactive response is the point of
+configuring one), and a profile without one keeps the **Watt** default. An
+explicit `Der1547Settings.priority` overrides the default, and a runtime
+`InverterPriorityMode` signal overrides both for as long as it is in force. A
+PV without a `der_1547` block stays Watt priority: real power is never
+curtailed to hold vars, matching the battery and EV kVA clamps.
+
+With a configured voltage response the limit is the continuous
+apparent-power circle at `inverter_capacity_va`; without one the legacy
+minimum-power-factor limit below applies unchanged.
 
 ```mermaid
 graph TD
     subgraph "Watt Priority"
-        WP["Preserve P up to S_cap<br/>Reduce Q: q_max = sqrt(S² - P²)<br/>Enforce min PF"]
+        WP["Preserve P up to S_cap<br/>Reduce Q: q_max = sqrt(S² - P²)<br/>Legacy limit only: enforce min PF"]
     end
     subgraph "Var Priority"
-        VP["Preserve |Q|<br/>Reduce P: p_out = sqrt(S² - Q²)<br/>Enforce min PF ceiling"]
+        VP["Preserve |Q|<br/>Reduce P: p_out = sqrt(S² - Q²)<br/>Legacy limit only: enforce min PF ceiling"]
     end
     subgraph "Constant PF"
         CPF["Scale P and Q equally<br/>scale = S_cap / S_in<br/>Preserves power factor"]
     end
 ```
 
-Min power factor enforcement (default 0.8) in Watt and Var modes: `|Q| <= |P| * tan(acos(min_pf))`
+The minimum power factor (default 0.8) belongs to the legacy limit: in Watt
+and Var modes it bounds `|Q| <= |P| * tan(acos(min_pf))`, but only for a
+profile with no configured voltage response. A configured response uses the
+continuous circle, so the priority alone decides what is curtailed.
 
-**Behavior at zero real power (P = 0)** - with the reactive request
-overloading the inverter (within the rating every mode passes the
-request unchanged), the modes disagree:
+**Behavior at zero real power (P = 0)**, under the legacy limit: with the
+reactive request overloading the inverter (within the rating every mode passes
+the request unchanged), the modes disagree:
 
 | Mode | Q at P = 0 |
 |------|------------|
@@ -436,11 +505,14 @@ request unchanged), the modes disagree:
 | `CurtailmentPercent` | Fractional curtailment: `p *= (1 - fraction)` |
 | `ReactiveSetpoint` | Sets Q directly (bypasses PF calculation) |
 | `PowerFactorSetpoint` | Computes Q from P: `Q = P * tan(acos(pf))` |
+| `ReactiveModeRelease` | Returns reactive control to the autonomous response |
 | `InverterPriorityMode` | Switches between Watt/Var/Cpf |
 
 Order of application: sum arrays -> AC conversion -> curtailment % ->
-absolute/device export limit -> dead-bus and IEEE 1547 -> reactive power ->
-inverter limits (including any remaining hardware clipping)
+absolute/device export limit -> dead-bus and IEEE 1547 trip -> frequency-Watt
+and Volt-Watt composition -> reactive authority (external Q, power factor or
+Volt-VAR) -> inverter limits and the VA circle (including any remaining
+hardware clipping)
 
 ## Reactive Power
 
@@ -448,13 +520,23 @@ PV supports full reactive control with unified sign convention per [power-factor
 
 **Control precedence** (highest first):
 
-1. `q_setpoint_var` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_var`) - absolute override
-2. PowerFactorSetpoint-updated `power_factor`: clears the `q_setpoint` override (`None`), future steps use updated pf
-3. Baseline `PvConfig.power_factor` (default 1.0): `Q = -|P_gen| · tan(acos(pf))` (generating PV at pf < 1 supplies vars to the bus, making bus Q negative)
+1. An external reactive command: `ReactiveSetpoint` or `PowerSetpoint.reactive_power_var`, passed through as-commanded (positive = absorbing). A commanded zero is an override like any other.
+2. An explicit `PowerFactorSetpoint`, held on the live active power: `Q = -|P_gen| · tan(acos(pf))`.
+3. The autonomous response: the Volt-VAR curve when the profile configures one, else the baseline `PvConfig.power_factor` (default 1.0), which gives `Q = -|P_gen| · tan(acos(pf))` (a generating PV at pf < 1 supplies vars to the bus, making bus Q negative).
+
+`ReactiveModeRelease` returns the inverter to the autonomous response,
+restoring the config's displacement power factor and handing reactive control
+back to the Volt-VAR curve. The transfer is bumpless: the request ramps from
+the reactive power the inverter last delivered through the profile's
+open-loop response time, whichever authority produced it.
 
 **Sign convention**: The default pf=1.0 path produces Q=0 (unchanged from pre-PF behaviour). At pf < 1, the baseline produces negative bus Q because a generating inverter supplies vars. The `ReactiveSetpoint` passes through as-commanded with no sign flip.
 
-**Inverter limits**: Apparent-power rating caps |Q| via inverter priority modes (Watt/Var/Constant PF). Min power factor enforcement (default 0.8).
+**Inverter limits**: With a configured voltage response, the apparent-power
+rating `inverter_capacity_va` caps |S| through the inverter priority modes
+(Watt/Var/Constant PF) using the continuous circle. Without one, the effective
+active-power rating caps the legacy limit, which also enforces the legacy
+minimum power factor (default 0.8).
 
 ### Control Signals (Reactive)
 
@@ -463,6 +545,7 @@ PV supports full reactive control with unified sign convention per [power-factor
 | `ReactiveSetpoint { var }` | Sets Q directly, bypasses PF calculation. Positive = absorbing |
 | `PowerFactorSetpoint { power_factor }` | Updates `self.power_factor`, clears `q_setpoint_var` (`None`). Produces `Q = -\|P_gen\| · tan(acos(pf))` |
 | `PowerSetpoint.reactive_power_var` | Sets `q_setpoint_var` as absolute override |
+| `ReactiveModeRelease` | Returns reactive control to the autonomous response, restoring the config's displacement power factor |
 | `InverterPriorityMode` | Switches Watt/Var/Constant PF priority |
 
 ## Port Interactions
@@ -486,6 +569,9 @@ PV supports full reactive control with unified sign convention per [power-factor
 | `inverter_efficiency` | The realised AC/DC ratio (`final_p_w / total_dc_power_w`) when a part-load model is active; otherwise the scalar `inverter_efficiency` |
 | `iam_factor` | Internal, declared only when an array has an active IAM model: capacity-weighted post-IAM front POA over pre-IAM shaded front POA (1.0 when the denominator is zero) |
 | `rear_irradiance_w_m2` | Internal, declared only when an array has an active bifacial model: capacity-weighted effective rear POA after rear shading, IAM and `rear_obstruction_factor`, before the bifaciality factor |
+| `der1547_vv_q_pu` | Internal: the autonomous Volt-VAR request this step, per unit of `inverter_capacity_va`, IEEE injection-positive (0.0 while an external reactive command or power factor replaces the request, and with no curve) |
+| `der1547_vw_limit_pu` | Internal: the Volt-Watt active-power ceiling this step, per unit of the active-power rating, IEEE injection-positive (0.0 with no curve) |
+| `q_source` | Internal: which reactive authority produced the step's Q (0 = none, including a unity displacement power factor; 1 = reactive setpoint, 2 = power factor, 3 = power setpoint, 4 = volt_var) |
 
 ## Python Sizing
 

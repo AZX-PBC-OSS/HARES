@@ -33,6 +33,7 @@ use hares_types::{
 use crate::Actor;
 #[cfg(feature = "profiling")]
 use crate::health::ActorTimings;
+use crate::resolved::ResolvedEquipment;
 use crate::scheduler::{ActorSlot, ExecutionPhase};
 
 use hares_output::recording::{
@@ -1036,7 +1037,9 @@ impl Dwelling {
         for warning in joined_warnings {
             self.warnings.push_warning(warning);
         }
+        let resolved_entry = ResolvedEquipment::from_equipment(eq.as_ref(), None, None);
         self.equipment.push(eq);
+        self.resolved.equipment.push(resolved_entry);
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
         // The caller's supplied actors register with the equipment: the
@@ -1246,6 +1249,7 @@ impl Dwelling {
         let change = self.equipment_change_actors(&[], |_| true);
         let plan = self.plan_roster_caches(&[], &change.prospective(&self.actors))?;
         self.equipment.clear();
+        self.resolved.equipment.clear();
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
         self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
@@ -1282,6 +1286,7 @@ impl Dwelling {
             (change, plan)
         };
         let removed = self.equipment.remove(pos);
+        self.resolved.equipment.remove(pos);
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
         self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
@@ -1317,6 +1322,14 @@ impl Dwelling {
             let plan = self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
             (change, plan)
         };
+        let previous_entries = std::mem::take(&mut self.resolved.equipment);
+        let mut remaining_entries = Vec::with_capacity(previous_entries.len() - removed_count);
+        for (entry, is_removed) in previous_entries.into_iter().zip(removed) {
+            if !is_removed {
+                remaining_entries.push(entry);
+            }
+        }
+        self.resolved.equipment = remaining_entries;
         self.equipment
             .retain(|e| !end_uses.contains(&e.descriptor().end_use));
         self.commit_actor_change(change);
@@ -1472,6 +1485,13 @@ impl Dwelling {
         // refresh inspection metadata. Never serve the evicted DX unit's
         // stage table under the replacement's reused name.
         self.hvac_stage_tables.remove(name);
+        // The replacement's read-back may describe a different equipment
+        // (name, identity, end use, resolved parameters and live DER
+        // metadata), so rebuild its whole entry.
+        self.resolved.equipment[pos] = ResolvedEquipment::from_replacement(
+            self.equipment[pos].as_ref(),
+            self.resolved.equipment.get(pos),
+        );
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
         // Name-based filtering cannot distinguish replacement-in-kind from

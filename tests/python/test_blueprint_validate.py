@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import get_type_hints
 
 import pytest
-from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
+from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER
 
 from hares import (
     DwellingBlueprint,
@@ -299,3 +299,55 @@ def test_validate_reports_hpxml_panel_and_explicit_service_precedence():
         "main_breaker_a": None,
         "busbar_rating_a": None,
     }
+
+
+def test_validate_matches_resolved_model_on_der_metadata_and_full_readback():
+    """A blueprint carrying configured DERs validates to the same read-back
+    the built dwelling reports, including every equipment's live DER
+    metadata, so the blueprint preflight sees the assemblies' DER surface."""
+    blueprint = DwellingBlueprint.from_hpxml(
+        str(ROOT / "tests/fixtures/hpxml/ochre_samples/base-pv-battery.xml"),
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time="2019-07-15T12:00:00", duration=300, time_res=60
+        ),
+        overrides={
+            "PV": {
+                "inverter_capacity_va": 7000.0,
+                "der_1547": {
+                    "category": "III",
+                    "volt_var": {"open_loop_response_time_s": 0.0},
+                },
+            },
+            "Battery": {
+                "bms_mode": "Manual",
+                "inverter_capacity_va": 7000.0,
+                "der_1547": {
+                    "category": "III",
+                    "volt_var": {},
+                    "volt_watt": {},
+                },
+            },
+        },
+    )
+
+    validated = blueprint.validate()
+    built = blueprint.build().resolved_model()
+    assert validated == built, (
+        "validate() and resolved_model() serialize the same resolved model"
+    )
+
+    entries = {entry["name"]: entry for entry in validated["equipment"]}
+    for name in ("PV #1", "PV #2", "Battery"):
+        assert entries[name]["inverter_capacity_va"] == 7000.0, name
+        der = entries[name]["der_1547"]
+        assert der is not None, name
+        assert der["grid_code"] == "ieee_1547_cat_iii", name
+        assert der["volt_var"] is not None, name
+    assert entries["Battery"]["der_1547"]["technology"] == "energy_storage"
+    assert entries["Battery"]["der_1547"]["volt_watt"] is not None
+    assert entries["Gas Furnace"]["inverter_capacity_va"] is None
+    assert entries["Gas Furnace"]["der_1547"] is None

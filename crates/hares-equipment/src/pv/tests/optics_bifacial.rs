@@ -484,8 +484,8 @@ fn bifacial_soiling_attenuates_only_the_front_in_both_modes() {
 fn reinitializing_toggles_the_conditional_channels_cleanly() {
     assert_eq!(
         PV::checkpoint_version(),
-        6,
-        "the checkpoint version is unchanged"
+        8,
+        "reinitialization does not change the checkpoint version"
     );
 
     let front_sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();

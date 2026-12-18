@@ -10,8 +10,96 @@
 //! enum-variant changes in checkpoint structs are caught with a descriptive
 //! error rather than a generic postcard failure.
 
-use hares_types::{EquipmentId, HaresError};
-use serde::{Serialize, de::DeserializeOwned};
+use hares_types::{CoreOutput, EquipmentId, HaresError, Telemetry};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+/// Version token for the in-process [`CoreRollbackEnvelope`] wrapper.
+///
+/// This envelope is never written to persistent checkpoints; it lives only
+/// inside a single `prepare_checkpoint_restore` rollback sequence.
+const CORE_ROLLBACK_ENVELOPE_VERSION: u32 = 1;
+
+/// Lossless in-process rollback envelope pairing an equipment's persisted
+/// checkpoint blob with its live step-published [`CoreOutput`], full telemetry
+/// slot map, and any extra non-checkpointed fields that `load_state` resets or
+/// normalizes.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CoreRollbackEnvelope<Extra = ()> {
+    pub(crate) checkpoint: Vec<u8>,
+    pub(crate) core_output: CoreOutput,
+    pub(crate) telemetry_entries: Vec<(String, Option<f64>)>,
+    pub(crate) extra: Extra,
+}
+
+/// Captures a lossless pre-restore backup using [`CoreRollbackEnvelope`].
+#[must_use = "serialization errors should be handled, not silently discarded"]
+pub(crate) fn save_core_rollback<Extra: Serialize>(
+    checkpoint: Vec<u8>,
+    core_output: &CoreOutput,
+    telemetry: &Telemetry,
+    extra: Extra,
+    equipment_type: &str,
+) -> crate::Result<Vec<u8>> {
+    let envelope = CoreRollbackEnvelope {
+        checkpoint,
+        core_output: core_output.clone(),
+        telemetry_entries: capture_telemetry_values(telemetry),
+        extra,
+    };
+    try_save_versioned(&envelope, CORE_ROLLBACK_ENVELOPE_VERSION, equipment_type)
+}
+
+/// Decodes a [`CoreRollbackEnvelope`] and runs `apply` to reload the checkpoint
+/// and restore live `core_output`, telemetry, and any extra fields.
+pub(crate) fn rollback_core_envelope<Extra, F>(
+    state: &[u8],
+    equipment_type: &str,
+    equipment_id: EquipmentId,
+    apply: F,
+) -> crate::ComponentRollback
+where
+    Extra: DeserializeOwned,
+    F: FnOnce(CoreRollbackEnvelope<Extra>) -> crate::Result<()>,
+{
+    let envelope: CoreRollbackEnvelope<Extra> = match load_versioned(
+        state,
+        CORE_ROLLBACK_ENVELOPE_VERSION,
+        equipment_type,
+        equipment_id,
+    ) {
+        Ok(envelope) => envelope,
+        Err(err) => return crate::ComponentRollback::Corrupted(err),
+    };
+    match apply(envelope) {
+        Ok(()) => crate::ComponentRollback::Restored,
+        Err(err) => crate::ComponentRollback::Corrupted(err),
+    }
+}
+
+/// Captures every registered telemetry slot (including withdrawn slots as
+/// `None`) for lossless in-process rollback without altering schema sealing or
+/// slot caches.
+pub(crate) fn capture_telemetry_values(telemetry: &Telemetry) -> Vec<(String, Option<f64>)> {
+    telemetry
+        .iter_all()
+        .map(|(key, value)| (key.to_string(), value.is_finite().then_some(value)))
+        .collect()
+}
+
+/// Restores telemetry slot values captured by [`capture_telemetry_values`] in
+/// place, keeping the existing schema generation, sealed key set, and slot
+/// caches intact.
+pub(crate) fn restore_telemetry_values(
+    telemetry: &mut Telemetry,
+    entries: &[(String, Option<f64>)],
+) {
+    for (key, value) in entries {
+        match value {
+            Some(v) => telemetry.set(key, *v),
+            None => telemetry.remove(key),
+        }
+    }
+}
 
 /// Non-panicking variant for callers that need graceful error handling
 /// (e.g., checkpoint paths where a serialization failure should not

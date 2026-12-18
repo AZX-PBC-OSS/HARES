@@ -1217,6 +1217,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 system_losses_fraction: None,
                 inverter_efficiency: Some(0.96),
                 inverter_capacity_w: Some(5000.0),
+                inverter_capacity_va: None,
                 power_factor: Some(1.0),
                 surface_resolution_deg: Some(360.0),
                 sam_lut_path: None,

@@ -91,6 +91,10 @@ pub struct PreparedDwellingRestore {
     saved_equipment: Vec<Vec<u8>>,
     saved_actors: Vec<Vec<u8>>,
     saved_rng: ChaCha8Rng,
+    /// The live DER metadata captured from the loaded equipment after Phase 1
+    /// succeeded, applied to `resolved.equipment` by the Phase-2 commit with
+    /// no allocation or equipment call.
+    resolved_equipment_der: Vec<crate::resolved::ResolvedEquipmentDer>,
 }
 
 type Result<T> = std::result::Result<T, HaresError>;
@@ -606,11 +610,13 @@ impl Dwelling {
         let prepared_runtime = self.prepare_runtime_state(runtime);
         let saved_rng = self.rng.clone();
         // The component blobs are the one live mutation Phase 1 makes; the
-        // pre-call blobs are captured for rollback.
+        // pre-call backups are captured via `save_rollback_state` so rollback
+        // restores live published outputs verbatim even when a component's
+        // persisted checkpoint normalizes or zeroes restore-instant flows.
         let saved_equipment = self
             .equipment
             .iter()
-            .map(|eq| eq.save_state())
+            .map(|eq| eq.save_rollback_state())
             .collect::<Result<Vec<_>>>()?;
         let saved_actors = self
             .actors
@@ -654,6 +660,19 @@ impl Dwelling {
         } else {
             restored_rng
         };
+        // The loaded equipment blobs carry their live DER ratings and
+        // grid-code controllers; capture that metadata once here so Phase 2
+        // only assigns it into the resolved model.
+        debug_assert_eq!(
+            self.resolved.equipment.len(),
+            self.equipment.len(),
+            "resolved equipment list is aligned with the live roster"
+        );
+        let resolved_equipment_der = self
+            .equipment
+            .iter()
+            .map(|eq| crate::resolved::ResolvedEquipmentDer::capture(eq.as_ref()))
+            .collect();
         Ok(PreparedDwellingRestore {
             env,
             thermal_solver,
@@ -681,6 +700,7 @@ impl Dwelling {
             saved_equipment,
             saved_actors,
             saved_rng,
+            resolved_equipment_der,
         })
     }
 
@@ -718,6 +738,7 @@ impl Dwelling {
             saved_equipment: _,
             saved_actors: _,
             saved_rng: _,
+            resolved_equipment_der,
         } = prepared;
         self.consecutive_step_failures = consecutive_step_failures;
         self.latest_env = env;
@@ -777,6 +798,17 @@ impl Dwelling {
         // as a replay blocker (composed in Phase 1): the snapshot's blockers
         // plus this one, the same set a single-dwelling restore carries.
         self.install_prepared_runtime(runtime);
+        // Assign the DER metadata the loaded equipment reported in Phase 1;
+        // the resolved model's parameters and the rest of its equipment
+        // entries stay untouched, and the loop moves and assigns only.
+        for (entry, der) in self
+            .resolved
+            .equipment
+            .iter_mut()
+            .zip(resolved_equipment_der)
+        {
+            der.apply(entry);
+        }
     }
 
     /// Rolls a prepared restore back: reloads the pre-call equipment and

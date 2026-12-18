@@ -12,9 +12,10 @@
 //! Clamping is on the fly into a caller-owned [`PreparedActionRow`], so the
 //! plan never copies the action matrix. Continuous fields are clamped to
 //! their declared bounds; discrete fields (`mode`, `level`,
-//! `duration_s_present`) are validated as exact integers and never clamped.
-//! Only [`ActionPlan::prepare_row`] produces a `PreparedActionRow`, so the
-//! signal builder can trust the discrete values it reads.
+//! `duration_s_present`, `release`) are validated as exact integers and
+//! never clamped. Only [`ActionPlan::prepare_row`] produces a
+//! `PreparedActionRow`, so the signal builder can trust the discrete values
+//! it reads.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -114,6 +115,7 @@ enum FieldSlot {
     Enabled,
     SolarOnlyCharging,
     ReactiveVar,
+    Release,
     Mode,
     Level,
     Duration,
@@ -127,6 +129,7 @@ enum DiscreteKind {
     Mode,
     Level,
     DurationPresent,
+    Release,
 }
 
 impl DiscreteKind {
@@ -135,6 +138,7 @@ impl DiscreteKind {
             FieldSlot::Mode => Some(Self::Mode),
             FieldSlot::Level => Some(Self::Level),
             FieldSlot::DurationPresent => Some(Self::DurationPresent),
+            FieldSlot::Release => Some(Self::Release),
             _ => None,
         }
     }
@@ -148,7 +152,7 @@ impl DiscreteKind {
                         && OperatingMode::try_from(value as u8).is_ok())
             }
             Self::Level => (0.0..=4.0).contains(&value) && DRLevel::try_from(value as u8).is_ok(),
-            Self::DurationPresent => value == 0.0 || value == 1.0,
+            Self::DurationPresent | Self::Release => value == 0.0 || value == 1.0,
         }
     }
 
@@ -157,7 +161,7 @@ impl DiscreteKind {
         match self {
             Self::Mode => "[-1, 12]",
             Self::Level => "[0, 4]",
-            Self::DurationPresent => "{0, 1}",
+            Self::DurationPresent | Self::Release => "{0, 1}",
         }
     }
 }
@@ -228,6 +232,7 @@ fn slot_for(kind: SignalKind, field: &str) -> Option<(FieldSlot, u8)> {
         SignalKind::ReactiveSetpoint => match field {
             "var" => (FieldSlot::ReactiveVar, 0),
             "reactive_power_var" => (FieldSlot::ReactiveVar, 1),
+            "release" => (FieldSlot::Release, 0),
             _ => return None,
         },
         SignalKind::ModeOverride => match field {
@@ -327,11 +332,21 @@ impl ActionSignal {
                 solar_only_charging: self.value(row, FieldSlot::SolarOnlyCharging).unwrap_or(0.0)
                     >= 0.5,
             },
-            SignalKind::ReactiveSetpoint => ControlSignal::ReactiveSetpoint {
-                var: self
-                    .value(row, FieldSlot::ReactiveVar)
-                    .expect("ReactiveSetpoint carries a required var column"),
-            },
+            SignalKind::ReactiveSetpoint => {
+                // `release == 1` drops a latched external Q override instead
+                // of commanding one. The row's `var` column is validated for
+                // finiteness on every row, release or not, so a release row
+                // cannot smuggle a non-finite value past the boundary.
+                if self.value(row, FieldSlot::Release) == Some(1.0) {
+                    ControlSignal::ReactiveModeRelease
+                } else {
+                    ControlSignal::ReactiveSetpoint {
+                        var: self
+                            .value(row, FieldSlot::ReactiveVar)
+                            .expect("compile requires the var column"),
+                    }
+                }
+            }
             SignalKind::ModeOverride => {
                 let raw = self
                     .value(row, FieldSlot::Mode)
@@ -408,10 +423,11 @@ impl ActionPlan {
     /// length and shape, duplicate and case-variant duplicate fields,
     /// removed action keys, unknown signal types, a `ThermalSetpoint`
     /// deadband that names no setpoint, an unknown `ReactiveSetpoint`
-    /// field, a required discrete column that is absent, and a
-    /// `duration_s_present` without a `duration_s`. Per-dwelling checks
-    /// (the deadband band range, the equipment's queue-time acceptance)
-    /// stay in the batch's Phase 1 because only a dwelling can decide them.
+    /// field, a `ReactiveSetpoint` without its `var` column, a required
+    /// discrete column that is absent, and a `duration_s_present` without a
+    /// `duration_s`. Per-dwelling checks (the deadband band range, the
+    /// equipment's queue-time acceptance) stay in the batch's Phase 1
+    /// because only a dwelling can decide them.
     ///
     /// # Errors
     ///
@@ -486,8 +502,10 @@ impl ActionPlan {
 
             // Resolve each column to its field slot, keeping the lowest alias
             // rank (the legacy `.or_else` precedence) for the slot. A
-            // `ReactiveSetpoint` accepts only its `var` column, so an
-            // unrecognized field is refused rather than silently ignored.
+            // `ReactiveSetpoint` accepts only its var/alias and release
+            // columns, and the reserved `release` column is refused on every
+            // other signal kind so a release request can never be silently
+            // discarded.
             let mut slots: BTreeMap<FieldSlot, (u8, usize)> = BTreeMap::new();
             for &idx in column_indices {
                 let field = action_layout[idx].1.to_lowercase();
@@ -502,7 +520,7 @@ impl ActionPlan {
                             })
                             .or_insert((rank, idx));
                     }
-                    None if kind == SignalKind::ReactiveSetpoint => {
+                    None if kind == SignalKind::ReactiveSetpoint || field == "release" => {
                         return Err(ActionPlanError::UnknownField {
                             equipment: (*equipment).to_string(),
                             field,
@@ -524,9 +542,13 @@ impl ActionPlan {
                 return Err(ActionPlanError::DeadbandWithoutSetpoint);
             }
 
+            // A required column the signal cannot be built without, refused
+            // here rather than at the first row: a `ReactiveSetpoint` reads
+            // its `var` on every non-release row.
             for (slot, required) in [
                 (FieldSlot::Mode, SignalKind::ModeOverride),
                 (FieldSlot::Level, SignalKind::DemandResponse),
+                (FieldSlot::ReactiveVar, SignalKind::ReactiveSetpoint),
             ] {
                 if kind == required && !slots.contains_key(&slot) {
                     return Err(ActionPlanError::MissingField {
@@ -812,6 +834,7 @@ fn slot_name(slot: FieldSlot) -> &'static str {
     match slot {
         FieldSlot::Mode => "mode",
         FieldSlot::Level => "level",
+        FieldSlot::ReactiveVar => "var",
         other => unreachable!("no required-field error names {other:?}"),
     }
 }
@@ -1494,6 +1517,85 @@ mod tests {
         );
     }
 
+    /// The optional `release` column switches one compiled signal between a
+    /// commanded var setpoint and the release form: `0` commands the row's
+    /// `var`, `1` drops a latched override and carries no value.
+    #[test]
+    fn a_release_column_switches_between_the_setpoint_and_the_release() {
+        let bounds = vec![(-1.0e6, 1.0e6), (0.0, 1.0)];
+        let plan = compile_one("ReactiveSetpoint", &["var", "release"], &bounds).unwrap();
+        let mut prepared = PreparedActionRow::new();
+
+        plan.prepare_row(&[250.0, 0.0], &mut prepared).unwrap();
+        plan.try_for_each_signal(&prepared, |_, signal| -> Result<(), String> {
+            assert_eq!(signal, ControlSignal::ReactiveSetpoint { var: 250.0 });
+            Ok(())
+        })
+        .unwrap();
+
+        plan.prepare_row(&[-250.0, 1.0], &mut prepared).unwrap();
+        plan.try_for_each_signal(&prepared, |_, signal| -> Result<(), String> {
+            assert_eq!(signal, ControlSignal::ReactiveModeRelease);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A release row is still a full row: the `var` column is validated
+    /// even when the release flag is set, so a non-finite value cannot ride
+    /// a release past the boundary.
+    #[test]
+    fn a_release_row_still_validates_its_var_column() {
+        let bounds = vec![(-1.0e6, 1.0e6), (0.0, 1.0)];
+        let plan = compile_one("ReactiveSetpoint", &["var", "release"], &bounds).unwrap();
+        let mut prepared = PreparedActionRow::new();
+        let err = plan
+            .prepare_row(&[f64::NAN, 1.0], &mut prepared)
+            .unwrap_err();
+        assert!(err.to_string().contains("is not finite"), "{err}");
+        assert!(err.to_string().contains("EQ.var"), "{err}");
+    }
+
+    /// The `release` column is discrete: a fractional or out-of-vocabulary
+    /// value is refused rather than clamped, and a non-finite one is refused
+    /// like any other non-finite action value.
+    #[test]
+    fn a_release_column_is_never_clamped() {
+        let plan = compile_one(
+            "ReactiveSetpoint",
+            &["var", "release"],
+            &[(-1.0e6, 1.0e6), (0.0, 1.0)],
+        )
+        .unwrap();
+        let mut prepared = PreparedActionRow::new();
+        let err = plan.prepare_row(&[250.0, 0.5], &mut prepared).unwrap_err();
+        assert!(
+            err.to_string().contains("must be an exact integer"),
+            "{err}"
+        );
+        let err = plan.prepare_row(&[250.0, 2.0], &mut prepared).unwrap_err();
+        assert!(
+            err.to_string().contains("outside its declared bounds"),
+            "{err}"
+        );
+        let err = plan
+            .prepare_row(&[250.0, f64::NAN], &mut prepared)
+            .unwrap_err();
+        assert!(err.to_string().contains("is not finite"), "{err}");
+    }
+
+    /// A `ReactiveSetpoint` layout cannot express a row without a `var`
+    /// column, so the requirement is refused at compile rather than at the
+    /// first row that is not a release.
+    #[test]
+    fn a_reactive_setpoint_requires_its_var_column() {
+        let err = compile_one("ReactiveSetpoint", &["release"], &[(0.0, 1.0)]).unwrap_err();
+        assert!(
+            err.to_string().contains("requires a \"var\" field"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn a_reactive_setpoint_rejects_an_unknown_field() {
         let err = compile_one(
@@ -1607,6 +1709,39 @@ mod tests {
             err.to_string().contains("outside its declared bounds"),
             "{err}"
         );
+
+        let release = compile_one(
+            "ReactiveSetpoint",
+            &["var", "release"],
+            &[(-1.0e6, 1.0e6), (0.0, 1.0)],
+        )
+        .unwrap();
+        let err = release
+            .prepare_row(&[250.0, 0.5], &mut prepared)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("must be an exact integer"),
+            "{err}"
+        );
+        let err = release
+            .prepare_row(&[250.0, 2.0], &mut prepared)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("outside its declared bounds"),
+            "{err}"
+        );
+
+        // Caller-declared bounds cannot widen the `{0, 1}` vocabulary.
+        let wide = compile_one(
+            "ReactiveSetpoint",
+            &["var", "release"],
+            &[(-1.0e6, 1.0e6), (-10.0, 20.0)],
+        )
+        .unwrap();
+        for raw in [-1.0, 2.0] {
+            let err = wide.prepare_row(&[250.0, raw], &mut prepared).unwrap_err();
+            assert!(err.to_string().contains("valid {0, 1} code"), "{err}");
+        }
     }
 
     /// The prepared row clamps continuous columns and copies discrete ones
@@ -1624,6 +1759,41 @@ mod tests {
         assert_eq!(prepared.values(), [12.0], "a discrete value is not clamped");
         assert_eq!(discrete.prepare_row(&[-1.0], &mut prepared).unwrap(), 0);
         assert_eq!(prepared.values(), [-1.0]);
+    }
+
+    /// The reserved `release` column is only valid on `ReactiveSetpoint` and
+    /// is rejected fail-closed on every other signal type.
+    #[test]
+    fn reserved_release_column_is_rejected_outside_reactive_setpoint() {
+        for (signal_type, fields, bounds) in [
+            (
+                "PowerSetpoint",
+                &["active_power_w", "release"][..],
+                &[(-5000.0, 5000.0), (0.0, 1.0)][..],
+            ),
+            (
+                "PowerSetpoint",
+                &["active_power_w", "reactive_power_var", "release"][..],
+                &[(-5000.0, 5000.0), (-5000.0, 5000.0), (0.0, 1.0)][..],
+            ),
+            (
+                "ThermalSetpoint",
+                &["heat_c", "release"][..],
+                &[(15.0, 25.0), (0.0, 1.0)][..],
+            ),
+            (
+                "ModeOverride",
+                &["mode", "release"][..],
+                &[(-1.0, 12.0), (0.0, 1.0)][..],
+            ),
+        ] {
+            let err = compile_one(signal_type, fields, bounds)
+                .expect_err("reserved release column outside ReactiveSetpoint must fail closed");
+            assert!(
+                matches!(err, ActionPlanError::UnknownField { ref field, .. } if field == "release"),
+                "{signal_type}: expected UnknownField for release, got {err:?}"
+            );
+        }
     }
 
     #[test]

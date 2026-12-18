@@ -331,6 +331,9 @@ fn cat2_settings() -> crate::der1547::Der1547Settings {
         category: Some(crate::der1547::Der1547Category::CatII),
         grid_code: None,
         overrides: None,
+        volt_var: None,
+        volt_watt: None,
+        priority: None,
     }
 }
 
@@ -431,3 +434,4 @@ mod lut_degradation;
 mod pack_thermal;
 mod telemetry_lifecycle;
 mod v2l_v2g;
+mod voltage_response;
