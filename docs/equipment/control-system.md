@@ -64,7 +64,7 @@ dwelling.set_price_signal(signal)                  // stored for controller acce
 
 ## Capability Gating
 
-26 capabilities as `u32` bitflags:
+27 capabilities as `u32` bitflags:
 
 | Capability | Signal |
 |-----------|--------|
@@ -94,6 +94,7 @@ dwelling.set_price_signal(signal)                  // stored for controller acce
 | `EVENT_DELAY` | `EventDelay` |
 | `MAX_CAPACITY_FRACTION` | `MaxCapacityFraction` |
 | `NON_HVAC_ZONE_INPUT` | `NonHvacZoneInput` |
+| `USAGE_MULTIPLIER` | `UsageMultiplier` |
 
 Equipment declares capabilities at initialization. `apply_control()` validates the signal's required capability before dispatching to `apply_control_unchecked()`. Rejection is binary: supported (continues) or unsupported (returns Err).
 
@@ -148,9 +149,9 @@ Each equipment type implements DR behavior independently:
 |-------|----------------|---------------|--------|
 | Normal | 0C | 1.0 | Yes |
 | Moderate | -3C | 1.0 | Yes |
-| High | -6C | 0.75 | Yes |
+| High | -6C | 0.8 | Yes |
 | Critical | -10C | 0.5 | Yes |
-| GridEmergency | -15C | 0.25 | Locked out |
+| GridEmergency | 0C | 0.0 (full shed) | Locked out |
 
 **Duration auto-revert**: the timer advances once per timestep, in the step's `step()` and never in `update_control` (which the thermal pipeline invokes in both Step 1c and Step 2a for non-HVAC and custom thermal equipment inheriting the default `prepare_control`, while HVAC cores override `prepare_control` to be non-committing and commit once in Step 2a): at the step's end for the units with no early return, and at the ventilation's on/off decision, ahead of its early returns. The duration is the wall-clock window the event covers, and the steps it sheds are the ones whose intervals overlap it: each of them dispatches under the event's level, and the release lands on the next step's control pass. `duration_s = None` means indefinite. The classes that keep this clock are the water heaters (tank and tankless), the indirect tank, the ventilation, the HVAC cores and the battery and EV. The simple heating equipment (baseboard, furnace, boiler) keeps no step clock: it discards `duration_s` and the event holds until an explicit `Normal` arrives. A duration of zero names no step: the signal is legal, arrives as an event already over, and sheds nothing. A duration that is not a whole number of timesteps covers every step whose interval overlaps the window, and a partial final overlap sheds the step in full: a 90 s event at 60 s steps sheds the step it lands in and the step after, and the release lands on the step after the last one overlapped. A later `DemandResponse` supersedes a running command outright: its level applies and the countdown restarts from its own duration, so a resend extends the event, a shorter command ends it early, and `None` makes it indefinite.
 

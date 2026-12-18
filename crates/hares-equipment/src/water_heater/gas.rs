@@ -12,7 +12,8 @@ use hares_types::{
     EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId, FluidType, FuelPower, FuelType,
     HaresError, HeatTransferDirection, LoopId, OperatingMode, PortContribution, PortDeclaration,
     PortSlots, ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField, TelemetrySlotCache,
-    ThermalCategory, demand_response_command, telemetry_keys as tk,
+    ThermalCategory, UsageGroup, demand_response_command, telemetry_keys as tk,
+    validate_usage_multiplier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +63,7 @@ const DEFAULT_DEADBAND_C: f64 = 5.555_555_556; // 10°F (OCHRE storage WH defaul
 const DEFAULT_BURNER_INPUT_W: f64 = 11_000.0;
 const DEFAULT_BURNER_EFFICIENCY: f64 = 0.78;
 const DEFAULT_FLUE_LOSS_FRACTION: f64 = 0.10;
-const GAS_WH_CHECKPOINT_VERSION: u32 = 3;
+const GAS_WH_CHECKPOINT_VERSION: u32 = 4;
 /// Standing-pilot default thermal power [W]: 450 Btu/h, the typical
 /// residential gas storage pilot in Maguire & Burch (2013) p. 4 (citing the
 /// US DOE 2001 Water Heater Final Rule TSD). Expressed through the shared
@@ -145,6 +146,7 @@ struct GasWhState {
     draw_source_state: Option<ScheduleSourceState>,
     mains_source_state: Option<ScheduleSourceState>,
     appliance_draw_source_state: Option<ScheduleSourceState>,
+    runtime_usage_multiplier: f64,
 }
 
 pub struct GasWH {
@@ -205,6 +207,8 @@ pub struct GasWH {
     dr_level: DRLevel,
     // Transient load fraction from LoadFraction control signal; reset each step.
     ctrl_load_fraction: f64,
+    /// Latched runtime DHW usage multiplier (default 1.0).
+    runtime_usage_multiplier: f64,
     // --- ZIP voltage model ---
     /// The class ZIP row (resolved via `crate::config::resolve_reactive_zip`)
     /// for the draft-inducer fan motor: its real polynomial scales the
@@ -287,7 +291,8 @@ impl GasWH {
                     | ControlCapabilities::MODE_OVERRIDE
                     | ControlCapabilities::LOAD_FRACTION
                     | ControlCapabilities::POWER_LIMIT
-                    | ControlCapabilities::DEMAND_RESPONSE,
+                    | ControlCapabilities::DEMAND_RESPONSE
+                    | ControlCapabilities::USAGE_MULTIPLIER,
                 core_capabilities: CoreCapabilities::ELECTRIC
                     | CoreCapabilities::REACTIVE
                     | CoreCapabilities::FUEL
@@ -334,6 +339,7 @@ impl GasWH {
             dr_duration_remaining_s: None,
             dr_level: DRLevel::Normal,
             ctrl_load_fraction: 1.0,
+            runtime_usage_multiplier: 1.0,
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
@@ -601,6 +607,7 @@ impl GasWH {
         self.dr_duration_remaining_s = None;
         self.dr_level = DRLevel::Normal;
         self.ctrl_load_fraction = 1.0;
+        self.runtime_usage_multiplier = 1.0;
         self.descriptor.telemetry_fields = telemetry_fields(n_nodes);
         self.telemetry = default_telemetry();
         self.tank.register_node_telemetry(&mut self.telemetry);
@@ -616,6 +623,10 @@ impl GasWH {
 impl Equipment for GasWH {
     fn checkpoint_version() -> u32 {
         GAS_WH_CHECKPOINT_VERSION
+    }
+
+    fn usage_group(&self) -> Option<UsageGroup> {
+        Some(UsageGroup::WaterHeaters)
     }
 
     fn reset_stochastic_state(&mut self) {
@@ -707,6 +718,48 @@ impl Equipment for GasWH {
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
         let ambient_c = self.siting.dry_bulb_c(env, &self.descriptor.name)?;
+        let draw_l_per_min_source = self.draw_l_per_min_source.as_mut();
+        let mains_temp_c_source = self.mains_temp_c_source.as_mut();
+        let (mains_temp_c, draw_flow_rate_kg_s) = resolve_storage_step_inputs(
+            env,
+            &self.descriptor.name,
+            self.mains_temp_c,
+            self.draw_flow_rate_kg_s,
+            draw_l_per_min_source,
+            mains_temp_c_source,
+        )?;
+        // The wet appliances' untempered draw rides its own schedule column
+        // beside the tempered fixture draw: the full hot withdrawal, at the
+        // hot supply temperature, never mixed with cold mains.
+        let appliance_draw_kg_s = self
+            .appliance_draw_source
+            .as_mut()
+            .map(|source| {
+                source
+                    .value_at(env)
+                    .map_err(|err| {
+                        HaresError::Equipment(format!("{}: {err}", self.descriptor.name))
+                    })
+                    .map(|v| v.max(0.0))
+            })
+            .transpose()?
+            .unwrap_or(0.0);
+        let draws = super::scale_dhw_draws(
+            &self.descriptor.name,
+            draw_flow_rate_kg_s,
+            appliance_draw_kg_s,
+            self.runtime_usage_multiplier,
+        )?;
+        let total_draw_kg_s = draws.total_kg_s;
+        let rho_top = water_density_kg_m3(self.tank.node_temps()[0]);
+        let tempered_flow_m3_s =
+            super::dhw_flow_m3_s(&self.descriptor.name, draws.fixture_kg_s, rho_top)?;
+        let hot_flow_m3_s =
+            super::dhw_flow_m3_s(&self.descriptor.name, draws.appliance_kg_s, rho_top)?;
+        // Validate the tracker value before control or tank state mutates.
+        let draw_volume_l =
+            super::dhw_draw_volume_l(&self.descriptor.name, total_draw_kg_s, rho_top, dt)?;
+
         // The cutout state is read before the tank is stepped and is
         // independent of the burner dispatch, so the pilot and the ideal-
         // capacity make-up see the same tripped state `update_control` used.
@@ -809,42 +862,12 @@ impl Equipment for GasWH {
             );
         }
 
-        let draw_l_per_min_source = self.draw_l_per_min_source.as_mut();
-        let mains_temp_c_source = self.mains_temp_c_source.as_mut();
-        let (mains_temp_c, draw_flow_rate_kg_s) = resolve_storage_step_inputs(
-            env,
-            &self.descriptor.name,
-            self.mains_temp_c,
-            self.draw_flow_rate_kg_s,
-            draw_l_per_min_source,
-            mains_temp_c_source,
-        )?;
-        // The wet appliances' untempered draw rides its own schedule column
-        // beside the tempered fixture draw: the full hot withdrawal, at the
-        // hot supply temperature, never mixed with cold mains.
-        let appliance_draw_kg_s = self
-            .appliance_draw_source
-            .as_mut()
-            .map(|source| {
-                source
-                    .value_at(env)
-                    .map_err(|err| {
-                        HaresError::Equipment(format!("{}: {err}", self.descriptor.name))
-                    })
-                    .map(|v| v.max(0.0))
-            })
-            .transpose()?;
-        let total_draw_kg_s = draw_flow_rate_kg_s + appliance_draw_kg_s.unwrap_or(0.0);
         let hot_draw_temp_c = self.hot_draw_temp_c.unwrap_or(self.setpoint_c);
         let tmv = TemperedDrawConfig {
             tempered_draw_temp_c: self.fixture_delivery_temp_c,
             hot_draw_temp_c,
             setpoint_temp_c: self.setpoint_c,
         };
-        let tempered_flow_m3_s =
-            draw_flow_rate_kg_s / water_density_kg_m3(self.tank.node_temps()[0]);
-        let hot_flow_m3_s =
-            appliance_draw_kg_s.unwrap_or(0.0) / water_density_kg_m3(self.tank.node_temps()[0]);
         let draw = self.tank.step_tempered(
             TemperedDrawInputs {
                 ambient_temp_c: ambient_c,
@@ -857,9 +880,6 @@ impl Equipment for GasWH {
             dt,
         )?;
 
-        let draw_volume_l = total_draw_kg_s * dt.as_secs_f64()
-            / water_density_kg_m3(self.tank.node_temps()[0])
-            * 1000.0;
         self.draw_tracker
             .accumulate(draw_volume_l, env.civil_time().hour());
 
@@ -1138,6 +1158,7 @@ impl Equipment for GasWH {
                     .appliance_draw_source
                     .as_ref()
                     .map(capture_schedule_source_state),
+                runtime_usage_multiplier: self.runtime_usage_multiplier,
             },
             Self::checkpoint_version(),
             "GasWH",
@@ -1170,6 +1191,8 @@ impl Equipment for GasWH {
             "GasWH",
             self.descriptor().id,
         )?;
+        let runtime_usage_multiplier =
+            super::restore_runtime_usage_multiplier("GasWH", decoded.runtime_usage_multiplier)?;
         self.setpoint_c = decoded.setpoint_c;
         self.deadband_c = restored_tank_deadband_c(decoded.deadband_c)?;
         self.burner_on = decoded.burner_on;
@@ -1187,6 +1210,8 @@ impl Equipment for GasWH {
             &mut self.appliance_draw_source,
             decoded.appliance_draw_source_state,
         )?;
+        self.runtime_usage_multiplier = runtime_usage_multiplier;
+        self.ctrl_load_fraction = 1.0;
 
         self.telemetry
             .insert(tk::TANK_AVG_TEMP_C, decoded.tank_avg_temp_c);
@@ -1289,6 +1314,9 @@ impl Equipment for GasWH {
             }
             ControlSignal::LoadFraction { fraction } => {
                 self.ctrl_load_fraction = fraction.clamp(0.0, 1.0);
+            }
+            ControlSignal::UsageMultiplier { multiplier } => {
+                self.runtime_usage_multiplier = validate_usage_multiplier(*multiplier)?;
             }
             ControlSignal::PowerLimit { max_power_w, .. } if self.burner_input_w > 0.0 => {
                 let max_fraction = (max_power_w / self.burner_input_w).clamp(0.0, 1.0);

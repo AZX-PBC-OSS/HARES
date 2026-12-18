@@ -73,10 +73,17 @@ graph LR
   `draw_flow_rate_source` and `mains_temp_c_source` schedule columns, so the
   mains temperature tracks the weather (or the schedule) across the year
   instead of freezing at initialization
+- All five water heaters apply the latched `UsageMultiplier` control signal
+  to the fixture draw and the untempered appliance draw together once per
+  step, before TMV mixing, the tank or tankless solve, the draw tracker, any
+  fluid or thermal port contribution, and telemetry. A multiplier of `1.0`
+  passes both streams through bitwise unchanged; non-finite draws, conversions,
+  draw volumes, or tankless hot-side demand fail closed before tank state
+  mutates or a port is written
 
 ## Reactive Power
 
-All water heater types carry `CoreCapabilities::REACTIVE` and report signed reactive power on port, CoreOutput, and telemetry. Per-family power factors are defined in the class-defaults table in [power-factor.md](./power-factor.md). The pre-existing port-vs-CoreOutput inconsistency (port had Q from ZIP but CoreOutput was `None`) is fixed; all three channels agree. Reactive power follows Rule R1: `Q = P · tan(acos(pf)) · reactive_base(V)` computed from the already-computed real power.
+Water heaters with an electrical port carry `CoreCapabilities::REACTIVE` and report signed reactive power on port, CoreOutput, and telemetry. The indirect tank has no electrical port or reactive output. Per-family power factors are defined in the class-defaults table in [power-factor.md](./power-factor.md). The pre-existing port-vs-CoreOutput inconsistency (port had Q from ZIP but CoreOutput was `None`) is fixed; all three channels agree. Reactive power follows Rule R1: `Q = P · tan(acos(pf)) · reactive_base(V)` computed from the already-computed real power.
 
 | WH Type | PF | Notes |
 |---------|----|-------|
@@ -85,8 +92,8 @@ All water heater types carry `CoreCapabilities::REACTIVE` and report signed reac
 | Gas WH | 0.87 | Draft-inducer fan motor |
 | Tankless / Gas Tankless | 1.0 | Control electronics only, Q=Some(0.0) |
 
-Each water heater type carries its own checkpoint version, and
-`REACTIVE_POWER_KVAR` telemetry persists across save/load round-trips.
+Each water heater type carries its own checkpoint version. On models with
+reactive output, `REACTIVE_POWER_KVAR` telemetry persists across save/load round-trips.
 
 ---
 
@@ -440,6 +447,7 @@ Duration auto-revert: timer decrements each step, reverts to Normal on expiratio
 | `DutyCycle` | On fraction override |
 | `ModeOverride` | Force Off/Heating/BackupElement |
 | `LoadFraction` | Transient power multiplier (resets each step) |
+| `UsageMultiplier { multiplier }` | Persistent runtime multiplier on the fixture and appliance DHW draw streams; finite and `>= 0.0`, orthogonal to `LoadFraction` heating duty, and persisted in each model's checkpoint |
 | `PowerLimit` | Cap electrical/thermal input |
 | `DemandResponse` | Level + optional duration (auto-revert) |
 

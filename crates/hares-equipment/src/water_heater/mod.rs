@@ -1,5 +1,7 @@
 //! Water heater equipment models.
 
+use std::time::Duration;
+
 pub mod gas;
 pub mod heat_pump_wh;
 pub(crate) mod hpwh_compressor;
@@ -125,7 +127,7 @@ pub(crate) fn step_setpoint_c(env: &EnvironmentState, effective_setpoint_c: f64)
 use hares_types::BoundaryPolicy;
 use hares_types::{
     EnvironmentState, HaresError, LoopId, ScheduleSource, ThermostatBandClass,
-    thermal_setpoint_band_c, validate_thermostat_band_c,
+    thermal_setpoint_band_c, validate_thermostat_band_c, validate_usage_multiplier,
 };
 
 use crate::EquipmentRegistry;
@@ -190,6 +192,107 @@ pub(super) fn resolve_storage_step_inputs(
     };
 
     Ok((mains_temp_c, draw_rate_kg_s))
+}
+
+/// Fixture and untempered appliance DHW draws after applying the latched
+/// runtime usage multiplier.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScaledDhwDraws {
+    pub(crate) fixture_kg_s: f64,
+    pub(crate) appliance_kg_s: f64,
+    pub(crate) total_kg_s: f64,
+}
+
+/// Scale both DHW draw streams by the latched runtime usage multiplier.
+///
+/// A multiplier of `1.0` passes both streams through verbatim so the default
+/// path stays bitwise identical to the unscaled draw. Non-finite operands,
+/// non-finite scaled draws, and a non-finite summed flow fail closed before
+/// the caller mutates tank state or writes a port contribution.
+pub(crate) fn scale_dhw_draws(
+    equipment_name: &str,
+    fixture_kg_s: f64,
+    appliance_kg_s: f64,
+    multiplier: f64,
+) -> crate::Result<ScaledDhwDraws> {
+    if !fixture_kg_s.is_finite() || !appliance_kg_s.is_finite() {
+        return Err(HaresError::Equipment(format!(
+            "{equipment_name}: DHW draw streams must be finite, got fixture {fixture_kg_s} kg/s \
+             and appliance {appliance_kg_s} kg/s"
+        )));
+    }
+    if !multiplier.is_finite() || multiplier < 0.0 {
+        return Err(HaresError::Equipment(format!(
+            "{equipment_name}: runtime usage multiplier must be finite and >= 0, got \
+             {multiplier}"
+        )));
+    }
+    let (fixture_scaled, appliance_scaled) = if multiplier == 1.0 {
+        (fixture_kg_s, appliance_kg_s)
+    } else {
+        (fixture_kg_s * multiplier, appliance_kg_s * multiplier)
+    };
+    let total_kg_s = fixture_scaled + appliance_scaled;
+    if !fixture_scaled.is_finite() || !appliance_scaled.is_finite() || !total_kg_s.is_finite() {
+        return Err(HaresError::Equipment(format!(
+            "{equipment_name}: scaled DHW draw is non-finite: fixture {fixture_scaled} kg/s, \
+             appliance {appliance_scaled} kg/s, total {total_kg_s} kg/s (multiplier \
+             {multiplier})"
+        )));
+    }
+    Ok(ScaledDhwDraws {
+        fixture_kg_s: fixture_scaled,
+        appliance_kg_s: appliance_scaled,
+        total_kg_s,
+    })
+}
+
+/// Convert a DHW mass flow [kg/s] to volume flow [m^3/s], failing closed on a
+/// non-finite density or conversion.
+pub(crate) fn dhw_flow_m3_s(
+    equipment_name: &str,
+    flow_kg_s: f64,
+    density_kg_m3: f64,
+) -> crate::Result<f64> {
+    let flow_m3_s = flow_kg_s / density_kg_m3;
+    if !density_kg_m3.is_finite() || !flow_m3_s.is_finite() {
+        return Err(HaresError::Equipment(format!(
+            "{equipment_name}: DHW mass-to-volume conversion is non-finite: {flow_kg_s} kg/s \
+             at density {density_kg_m3} kg/m3"
+        )));
+    }
+    Ok(flow_m3_s)
+}
+
+/// Volumetric DHW draw [L] over `dt`, failing closed on a non-finite volume.
+pub(crate) fn dhw_draw_volume_l(
+    equipment_name: &str,
+    total_kg_s: f64,
+    density_kg_m3: f64,
+    dt: Duration,
+) -> crate::Result<f64> {
+    let dt_s = dt.as_secs_f64();
+    let volume_l = total_kg_s * dt_s / density_kg_m3 * 1000.0;
+    if !density_kg_m3.is_finite() || !volume_l.is_finite() {
+        return Err(HaresError::Equipment(format!(
+            "{equipment_name}: DHW draw volume is non-finite: {total_kg_s} kg/s over {dt_s} s \
+             at density {density_kg_m3} kg/m3"
+        )));
+    }
+    Ok(volume_l)
+}
+
+/// Validate a checkpointed runtime usage multiplier and return its canonical
+/// value, naming the equipment when a corrupt value is restored.
+pub(crate) fn restore_runtime_usage_multiplier(
+    equipment_name: &str,
+    stored: f64,
+) -> crate::Result<f64> {
+    validate_usage_multiplier(stored).map_err(|err| {
+        HaresError::Equipment(format!(
+            "{equipment_name} checkpoint has invalid runtime_usage_multiplier: {err}"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -1396,6 +1499,7 @@ mod dhw_integration_tests {
         ScheduleSourceConfig, WeatherState, ZoneId, ZoneState,
     };
 
+    use super::{dhw_draw_volume_l, dhw_flow_m3_s, scale_dhw_draws};
     use crate::water_heater::resistance::ResistanceWH;
     use crate::{Equipment, EquipmentConfig};
 
@@ -1641,5 +1745,55 @@ mod dhw_integration_tests {
             (wh_draw - 1.0).abs() < 1e-12,
             "column draw read 1.0, got {wh_draw}"
         );
+    }
+
+    #[test]
+    fn scale_dhw_draws_passes_through_at_one_and_scales_both_streams_once() {
+        let passthrough = scale_dhw_draws("WH", 0.03, 0.01, 1.0).expect("1.0 is valid");
+        assert_eq!(passthrough.fixture_kg_s.to_bits(), 0.03_f64.to_bits());
+        assert_eq!(passthrough.appliance_kg_s.to_bits(), 0.01_f64.to_bits());
+        assert_eq!(
+            passthrough.total_kg_s.to_bits(),
+            (0.03_f64 + 0.01_f64).to_bits()
+        );
+
+        let doubled = scale_dhw_draws("WH", 0.03, 0.01, 2.0).expect("2.0 is valid");
+        assert_eq!(doubled.fixture_kg_s, 0.06);
+        assert_eq!(doubled.appliance_kg_s, 0.02);
+        assert_eq!(doubled.total_kg_s, 0.08);
+
+        let zero = scale_dhw_draws("WH", 0.03, 0.01, 0.0).expect("0.0 is valid");
+        assert_eq!(zero.fixture_kg_s, 0.0);
+        assert_eq!(zero.appliance_kg_s, 0.0);
+        assert_eq!(zero.total_kg_s, 0.0);
+    }
+
+    #[test]
+    fn scale_dhw_draws_rejects_non_finite_operands_scaled_draws_and_sums() {
+        for (fixture, appliance, multiplier) in [
+            (f64::NAN, 0.0, 1.0),
+            (0.0, f64::INFINITY, 1.0),
+            (0.0, 0.0, f64::NAN),
+            (0.0, 0.0, -1.0),
+            (f64::MAX, 0.0, 2.0),
+            (f64::MAX, f64::MAX, 1.0),
+        ] {
+            let err = scale_dhw_draws("WH", fixture, appliance, multiplier)
+                .expect_err("non-finite or overflowing draw must fail closed");
+            assert!(
+                err.to_string().contains("WH"),
+                "error must name the equipment: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn dhw_conversions_fail_closed_on_non_finite_density_or_overflow() {
+        assert!(dhw_flow_m3_s("WH", 0.01, f64::NAN).is_err());
+        assert!(dhw_flow_m3_s("WH", 0.01, 0.0).is_err());
+        assert!(dhw_flow_m3_s("WH", 0.01, 1000.0).is_ok());
+        assert!(dhw_draw_volume_l("WH", 0.01, f64::NAN, Duration::from_secs(60)).is_err());
+        assert!(dhw_draw_volume_l("WH", f64::MAX, 1000.0, Duration::from_secs(60)).is_err());
+        assert!(dhw_draw_volume_l("WH", 0.01, 1000.0, Duration::from_secs(60)).is_ok());
     }
 }

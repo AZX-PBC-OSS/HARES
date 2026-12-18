@@ -19,8 +19,8 @@ use hares_types::{
     CoreState, DRLevel, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage,
     FluidNodeId, FluidType, FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode,
     PortContribution, PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, Telemetry,
-    TelemetryField, TelemetrySlotCache, ThermalCategory, demand_response_command,
-    telemetry_keys as tk,
+    TelemetryField, TelemetrySlotCache, ThermalCategory, UsageGroup, demand_response_command,
+    telemetry_keys as tk, validate_usage_multiplier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,8 +43,9 @@ use super::{
 
 /// Version of the indirect tank's postcard checkpoint format. v1 was the
 /// implicit trait default (no override); v2 carries the draw, mains and
-/// appliance schedule sources' positions.
-const INDIRECT_TANK_CHECKPOINT_VERSION: u32 = 2;
+/// appliance schedule sources' positions; v3 carries the latched runtime
+/// usage multiplier.
+const INDIRECT_TANK_CHECKPOINT_VERSION: u32 = 3;
 /// Default HX UA coefficient [W/K] for a copper-coil heat exchanger
 /// in a 50-gal indirect tank.
 const DEFAULT_HX_UA_W_PER_K: f64 = 150.0;
@@ -80,6 +81,7 @@ struct IndirectTankState {
     draw_source_state: Option<ScheduleSourceState>,
     mains_source_state: Option<ScheduleSourceState>,
     appliance_draw_source_state: Option<ScheduleSourceState>,
+    runtime_usage_multiplier: f64,
 }
 
 pub struct IndirectTank {
@@ -115,6 +117,8 @@ pub struct IndirectTank {
     dr_level: DRLevel,
     boiler_loop_flow_rate_kg_s: f64,
     ctrl_load_fraction: f64,
+    /// Latched runtime DHW usage multiplier (default 1.0).
+    runtime_usage_multiplier: f64,
     /// The zone or no-zone location the tank sits in, resolved at init.
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
@@ -179,7 +183,8 @@ impl IndirectTank {
                     | ControlCapabilities::DUTY_CYCLE
                     | ControlCapabilities::MODE_OVERRIDE
                     | ControlCapabilities::LOAD_FRACTION
-                    | ControlCapabilities::DEMAND_RESPONSE,
+                    | ControlCapabilities::DEMAND_RESPONSE
+                    | ControlCapabilities::USAGE_MULTIPLIER,
                 core_capabilities: CoreCapabilities::HAS_MODE | CoreCapabilities::THERMAL,
                 telemetry_fields: fields,
                 zone_type: None,
@@ -213,6 +218,7 @@ impl IndirectTank {
             dr_level: DRLevel::Normal,
             boiler_loop_flow_rate_kg_s: DEFAULT_BOILER_LOOP_FLOW_RATE_KG_S,
             ctrl_load_fraction: 1.0,
+            runtime_usage_multiplier: 1.0,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
             telemetry_caches: IndirectTankTelemetryCaches::default(),
@@ -344,6 +350,7 @@ impl IndirectTank {
         self.dr_duration_remaining_s = None;
         self.dr_level = DRLevel::Normal;
         self.ctrl_load_fraction = 1.0;
+        self.runtime_usage_multiplier = 1.0;
 
         let fields = telemetry_fields(n_nodes);
         self.descriptor.telemetry_fields = fields;
@@ -385,11 +392,16 @@ impl IndirectTank {
 }
 
 impl Equipment for IndirectTank {
-    /// v2: the state carries the draw, mains and appliance schedule
-    /// sources' positions; a v1 blob decoded against the new shape would
-    /// read a field that is not there, so the version gate rejects it.
+    /// v3 carries the latched runtime usage multiplier beside v2's
+    /// draw, mains and appliance schedule sources' positions; a v2 blob
+    /// decoded against the new shape would read a field that is not there,
+    /// so the version gate rejects it.
     fn checkpoint_version() -> u32 {
         INDIRECT_TANK_CHECKPOINT_VERSION
+    }
+
+    fn usage_group(&self) -> Option<UsageGroup> {
+        Some(UsageGroup::WaterHeaters)
     }
 
     fn reset_stochastic_state(&mut self) {
@@ -497,30 +509,6 @@ impl Equipment for IndirectTank {
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
         let ambient_c = self.siting.dry_bulb_c(env, &self.descriptor.name)?;
-        let mode = self.update_control(env);
-        let dt_s = dt.as_secs_f64();
-
-        let boiler_supply_c = self.read_boiler_supply_temp_c(ports);
-        let bottom_tank_temp = self.bottom_temp_c();
-        let delta_t_hx = (boiler_supply_c - bottom_tank_temp).max(0.0);
-
-        let hx_power_w = if self.heating_on && delta_t_hx > 0.5 {
-            let max_hx_power = self.hx_ua_w_per_k * delta_t_hx;
-            max_hx_power * self.duty_cycle * self.dr_load_fraction * self.ctrl_load_fraction
-        } else {
-            0.0
-        };
-
-        let hx_energy_j = hx_power_w * dt_s;
-        let mut heat_buf = [(0usize, 0.0f64); 1];
-        let mut n_heat = 0;
-        if hx_power_w > 0.0 {
-            let bottom_node = self.tank.node_temps().len().saturating_sub(1);
-            heat_buf[0] = (bottom_node, hx_power_w);
-            n_heat = 1;
-        }
-        let heat_injections = &heat_buf[..n_heat];
-
         let draw_l_per_min_source = self.draw_l_per_min_source.as_mut();
         let mains_temp_c_source = self.mains_temp_c_source.as_mut();
         let (mains_temp_c, draw_flow_rate_kg_s) = resolve_storage_step_inputs(
@@ -545,8 +533,47 @@ impl Equipment for IndirectTank {
                     })
                     .map(|v| v.max(0.0))
             })
-            .transpose()?;
-        let total_draw_kg_s = draw_flow_rate_kg_s + appliance_draw_kg_s.unwrap_or(0.0);
+            .transpose()?
+            .unwrap_or(0.0);
+        let draws = super::scale_dhw_draws(
+            &self.descriptor.name,
+            draw_flow_rate_kg_s,
+            appliance_draw_kg_s,
+            self.runtime_usage_multiplier,
+        )?;
+        let total_draw_kg_s = draws.total_kg_s;
+        let rho_top = water_density_kg_m3(self.tank.node_temps()[0]);
+        let tempered_flow_m3_s =
+            super::dhw_flow_m3_s(&self.descriptor.name, draws.fixture_kg_s, rho_top)?;
+        let hot_flow_m3_s =
+            super::dhw_flow_m3_s(&self.descriptor.name, draws.appliance_kg_s, rho_top)?;
+        // Validate the tracker value before control or tank state mutates.
+        let draw_volume_l =
+            super::dhw_draw_volume_l(&self.descriptor.name, total_draw_kg_s, rho_top, dt)?;
+
+        let mode = self.update_control(env);
+        let dt_s = dt.as_secs_f64();
+
+        let boiler_supply_c = self.read_boiler_supply_temp_c(ports);
+        let bottom_tank_temp = self.bottom_temp_c();
+        let delta_t_hx = (boiler_supply_c - bottom_tank_temp).max(0.0);
+
+        let hx_power_w = if self.heating_on && delta_t_hx > 0.5 {
+            let max_hx_power = self.hx_ua_w_per_k * delta_t_hx;
+            max_hx_power * self.duty_cycle * self.dr_load_fraction * self.ctrl_load_fraction
+        } else {
+            0.0
+        };
+
+        let hx_energy_j = hx_power_w * dt_s;
+        let mut heat_buf = [(0usize, 0.0f64); 1];
+        let mut n_heat = 0;
+        if hx_power_w > 0.0 {
+            let bottom_node = self.tank.node_temps().len().saturating_sub(1);
+            heat_buf[0] = (bottom_node, hx_power_w);
+            n_heat = 1;
+        }
+        let heat_injections = &heat_buf[..n_heat];
 
         let hot_draw_temp_c = self.hot_draw_temp_c.unwrap_or(self.setpoint_c);
         let tmv = TemperedDrawConfig {
@@ -554,10 +581,6 @@ impl Equipment for IndirectTank {
             hot_draw_temp_c,
             setpoint_temp_c: self.setpoint_c,
         };
-        let tempered_flow_m3_s =
-            draw_flow_rate_kg_s / water_density_kg_m3(self.tank.node_temps()[0]);
-        let hot_flow_m3_s =
-            appliance_draw_kg_s.unwrap_or(0.0) / water_density_kg_m3(self.tank.node_temps()[0]);
         let draw = self.tank.step_tempered(
             TemperedDrawInputs {
                 ambient_temp_c: ambient_c,
@@ -570,9 +593,6 @@ impl Equipment for IndirectTank {
             dt,
         )?;
 
-        let draw_volume_l = total_draw_kg_s * dt.as_secs_f64()
-            / water_density_kg_m3(self.tank.node_temps()[0])
-            * 1000.0;
         self.draw_tracker
             .accumulate(draw_volume_l, env.civil_time().hour());
 
@@ -764,6 +784,7 @@ impl Equipment for IndirectTank {
                     .appliance_draw_source
                     .as_ref()
                     .map(capture_schedule_source_state),
+                runtime_usage_multiplier: self.runtime_usage_multiplier,
             },
             Self::checkpoint_version(),
             "IndirectTank",
@@ -796,6 +817,10 @@ impl Equipment for IndirectTank {
             "IndirectTank",
             self.descriptor().id,
         )?;
+        let runtime_usage_multiplier = super::restore_runtime_usage_multiplier(
+            "IndirectTank",
+            decoded.runtime_usage_multiplier,
+        )?;
         self.setpoint_c = decoded.setpoint_c;
         self.target_setpoint_c = decoded.target_setpoint_c;
         self.deadband_c = restored_tank_deadband_c(decoded.deadband_c)?;
@@ -820,6 +845,8 @@ impl Equipment for IndirectTank {
             &mut self.appliance_draw_source,
             decoded.appliance_draw_source_state,
         )?;
+        self.runtime_usage_multiplier = runtime_usage_multiplier;
+        self.ctrl_load_fraction = 1.0;
         // Rebuild the restore-instant output from the persisted step
         // values — mirroring the step's own literal: the thermal flow from
         // the checkpointed `hx_power_w`, the mode re-derived by the step's
@@ -888,6 +915,9 @@ impl Equipment for IndirectTank {
             }
             ControlSignal::LoadFraction { fraction } => {
                 self.ctrl_load_fraction = fraction.clamp(0.0, 1.0);
+            }
+            ControlSignal::UsageMultiplier { multiplier } => {
+                self.runtime_usage_multiplier = validate_usage_multiplier(*multiplier)?;
             }
             ControlSignal::DemandResponse { level, duration_s } => {
                 let (level, duration_s) = demand_response_command(*level, *duration_s);

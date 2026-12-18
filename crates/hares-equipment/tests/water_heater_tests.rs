@@ -9,16 +9,21 @@ use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
 use hares_equipment::water_heater::gas::GasWH;
+use hares_equipment::water_heater::heat_pump_wh::HeatPumpWH;
+use hares_equipment::water_heater::indirect_tank::IndirectTank;
 use hares_equipment::water_heater::resistance::ResistanceWH;
 use hares_equipment::water_heater::tankless::TanklessWH;
+use hares_equipment::water_heater::{StratifiedTank, StratifiedTankConfig};
 use hares_equipment::{
-    ElectricResistanceWaterHeaterConfig, Equipment, EquipmentConfig, GasWaterHeaterConfig,
-    TanklessWaterHeaterConfig,
+    DHW_DEMAND_LOOP, ElectricResistanceWaterHeaterConfig, Equipment, EquipmentConfig,
+    GasWaterHeaterConfig, HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
 };
+use hares_physics::constants::CP_LIQUID_WATER_J_KG_K;
+use hares_physics::water_density_kg_m3;
 use hares_types::{
-    BoundaryPolicy, ControlSignal, DomainUpdate, EnvironmentState, FuelType, GridState,
-    OperatingMode, PortSlots, SCHEDULE_DOMAIN_ID, ScheduleSourceConfig, WeatherState, ZoneId,
-    ZoneState,
+    BoundaryPolicy, ControlCapabilities, ControlSignal, DomainUpdate, EnvironmentState, FuelType,
+    GridState, OperatingMode, PortSlots, SCHEDULE_DOMAIN_ID, ScheduleSourceConfig, UsageGroup,
+    WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
 };
 
 // ── Shared test helpers ──────────────────────────────────────────────────────
@@ -1211,7 +1216,7 @@ fn ramp_rate_checkpoint_round_trip() {
     let cfg = resistance_config_with_ramp(50.0, 5.0, 50.0, 6.0);
     let mut wh = ResistanceWH::new(cfg.clone());
     wh.init(&cfg, &env).unwrap();
-    assert_eq!(ResistanceWH::checkpoint_version(), 3);
+    assert_eq!(ResistanceWH::checkpoint_version(), 4);
 
     wh.apply_control_unchecked(&ControlSignal::ThermalSetpoint {
         heating_setpoint_c: Some(70.0),
@@ -1405,5 +1410,1050 @@ fn tmv_unmet_load_when_tank_cold() {
     assert!(
         unmet > 0.0,
         "cold tank should report unmet load, got {unmet:.2}"
+    );
+}
+
+// ── Runtime UsageMultiplier across all 5 water heater models ─────────────────
+
+/// A constant [kg/s] appliance draw source expressed as a shape the typed
+/// config's JSON payload serializes cleanly (a daily profile with every
+/// hour at the value and unit month/max scaling).
+fn constant_draw_source(value: f64) -> ScheduleSourceConfig {
+    ScheduleSourceConfig::DailyProfile {
+        weekday: [value; 24],
+        weekend: [value; 24],
+        month_multipliers: [1.0; 12],
+        max_value: 1.0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WhKind {
+    HeatPump,
+    Resistance,
+    Gas,
+    Tankless,
+    Indirect,
+}
+
+const ALL_WH_KINDS: [WhKind; 5] = [
+    WhKind::HeatPump,
+    WhKind::Resistance,
+    WhKind::Gas,
+    WhKind::Tankless,
+    WhKind::Indirect,
+];
+
+impl WhKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::HeatPump => "HeatPumpWH",
+            Self::Resistance => "ResistanceWH",
+            Self::Gas => "GasWH",
+            Self::Tankless => "TanklessWH",
+            Self::Indirect => "IndirectTank",
+        }
+    }
+
+    fn default_temperature_c(self) -> f64 {
+        if self == Self::Tankless { 15.0 } else { 40.0 }
+    }
+
+    fn default_setpoint_c(self) -> f64 {
+        if self == Self::Tankless { 60.0 } else { 80.0 }
+    }
+
+    /// Build a typed config for this model. `temperature_c` is the tank's
+    /// initial temperature for storage models and the inlet temperature for
+    /// the tankless model.
+    fn config(
+        self,
+        fixture_kg_s: f64,
+        appliance_kg_s: f64,
+        temperature_c: f64,
+        setpoint_c: f64,
+    ) -> EquipmentConfig {
+        match self {
+            Self::Resistance => {
+                let base = resistance_config(setpoint_c, 2.0, temperature_c, fixture_kg_s)
+                    .typed::<ElectricResistanceWaterHeaterConfig>()
+                    .expect("resistance typed config");
+                EquipmentConfig::from_typed(
+                    "RWH".to_string(),
+                    "Resistance Water Heater".to_string(),
+                    ElectricResistanceWaterHeaterConfig {
+                        ua_w_per_k: Some(1e-6),
+                        tank_nodes: Some(1),
+                        appliance_draw_flow_rate_source: Some(constant_draw_source(appliance_kg_s)),
+                        fixture_delivery_temp_c: Some(90.0),
+                        hot_draw_temp_c: Some(90.0),
+                        ..base
+                    },
+                )
+                .expect("resistance config")
+            }
+            Self::Gas => {
+                let base = gas_config(setpoint_c, 2.0, temperature_c, fixture_kg_s)
+                    .typed::<GasWaterHeaterConfig>()
+                    .expect("gas typed config");
+                EquipmentConfig::from_typed(
+                    "GWH".to_string(),
+                    "Gas Water Heater".to_string(),
+                    GasWaterHeaterConfig {
+                        ua_w_per_k: Some(1e-6),
+                        tank_nodes: Some(1),
+                        appliance_draw_flow_rate_source: Some(constant_draw_source(appliance_kg_s)),
+                        fixture_delivery_temp_c: Some(90.0),
+                        hot_draw_temp_c: Some(90.0),
+                        ..base
+                    },
+                )
+                .expect("gas config")
+            }
+            Self::Tankless => EquipmentConfig::from_typed(
+                "TWH".to_string(),
+                "Tankless Water Heater".to_string(),
+                TanklessWaterHeaterConfig {
+                    equipment_id: None,
+                    zone_id: Some(1),
+                    loop_id: Some(1),
+                    fuel_type: FuelType::Electric,
+                    energy_factor: Some(1.0),
+                    uniform_energy_factor: None,
+                    heating_capacity_w: Some(20_000.0),
+                    setpoint_c: Some(setpoint_c),
+                    fixture_delivery_temp_c: Some(90.0),
+                    parasitic_power_w: Some(0.0),
+                    performance_adjustment: Some(1.0),
+                    inlet_temp_c: Some(temperature_c),
+                    draw_flow_rate_kg_s: Some(fixture_kg_s),
+                    draw_flow_rate_source: None,
+                    mains_temp_c_source: None,
+                    appliance_draw_flow_rate_source: Some(constant_draw_source(appliance_kg_s)),
+                    avg_water_draw_l_per_day: None,
+                    zone_type: None,
+                    min_flow_kg_s: None,
+                    min_flow_gpm: None,
+                },
+            )
+            .expect("tankless config"),
+            Self::HeatPump => EquipmentConfig::from_typed(
+                "HPWH".to_string(),
+                "Heat Pump Water Heater".to_string(),
+                HeatPumpWaterHeaterConfig {
+                    equipment_id: None,
+                    zone_id: Some(1),
+                    loop_id: Some(1),
+                    tank_volume_m3: None,
+                    tank_height_m: None,
+                    cop: Some(2.5),
+                    backup_element_power_w: Some(4_500.0),
+                    ua_w_per_k: Some(1e-6),
+                    setpoint_c: Some(setpoint_c),
+                    deadband_c: Some(2.0),
+                    max_tank_temp_c: Some(300.0),
+                    initial_tank_temp_c: Some(temperature_c),
+                    tank_nodes: Some(1),
+                    tempering_valve_setpoint_c: Some(90.0),
+                    avg_water_draw_l_per_day: None,
+                    draw_flow_rate_kg_s: Some(fixture_kg_s),
+                    draw_flow_rate_source: None,
+                    mains_temp_c_source: None,
+                    appliance_draw_flow_rate_source: Some(constant_draw_source(appliance_kg_s)),
+                    compressor_power_w: Some(1_200.0),
+                    backup_enable_offset_c: Some(13.0),
+                    min_ambient_temp_c: None,
+                    max_ambient_temp_c: None,
+                    min_on_time_s: Some(0.0),
+                    min_off_time_s: Some(0.0),
+                    hp_only_mode: Some(false),
+                    element_hp_control_mode: None,
+                    fan_power_w: Some(35.0),
+                    parasitic_power_w: Some(1.0),
+                    backup_efficiency: Some(1.0),
+                    shr: Some(0.88),
+                    lost_heat_fraction: Some(0.0),
+                    wall_heat_fraction: Some(0.0),
+                    capacity_biquadratic_coeffs: None,
+                    cop_biquadratic_coeffs: None,
+                    cop_curve_is_normalized: None,
+                    performance_adjustment: Some(1.0),
+                    zone_type: Some("conditioned".to_string()),
+                    first_hour_rating_m3: None,
+                    jacket_r_value_m2_k_w: None,
+                    fixture_delivery_temp_c: Some(90.0),
+                    low_power_hpwh: None,
+                    uniform_energy_factor: None,
+                },
+            )
+            .expect("hpwh config"),
+            Self::Indirect => EquipmentConfig::from_typed(
+                "IHWH".to_string(),
+                "Indirect Tank".to_string(),
+                IndirectTankConfig {
+                    equipment_id: None,
+                    zone_id: Some(1),
+                    boiler_loop_id: Some(3),
+                    tank_volume_m3: None,
+                    tank_height_m: None,
+                    ua_w_per_k: Some(1e-6),
+                    hx_ua_w_per_k: Some(150.0),
+                    setpoint_c: Some(setpoint_c),
+                    deadband_c: Some(2.0),
+                    max_tank_temp_c: Some(300.0),
+                    initial_tank_temp_c: Some(temperature_c),
+                    tank_nodes: Some(1),
+                    draw_flow_rate_kg_s: Some(fixture_kg_s),
+                    avg_water_draw_l_per_day: None,
+                    draw_flow_rate_source: None,
+                    mains_temp_c_source: None,
+                    appliance_draw_flow_rate_source: Some(constant_draw_source(appliance_kg_s)),
+                    performance_adjustment: Some(0.92),
+                    zone_type: Some("conditioned".to_string()),
+                    first_hour_rating_m3: Some(0.2),
+                    jacket_r_value_m2_k_w: None,
+                    fixture_delivery_temp_c: Some(90.0),
+                    hot_draw_temp_c: Some(90.0),
+                    boiler_loop_flow_rate_kg_s: Some(0.3),
+                },
+            )
+            .expect("indirect config"),
+        }
+    }
+
+    fn build(self, cfg: &EquipmentConfig, env: &EnvironmentState) -> Box<dyn Equipment> {
+        let mut wh: Box<dyn Equipment> = match self {
+            Self::HeatPump => Box::new(HeatPumpWH::new(cfg.clone())),
+            Self::Resistance => Box::new(ResistanceWH::new(cfg.clone())),
+            Self::Gas => Box::new(GasWH::new(cfg.clone())),
+            Self::Tankless => Box::new(TanklessWH::new(cfg.clone())),
+            Self::Indirect => Box::new(IndirectTank::new(cfg.clone())),
+        };
+        wh.init(cfg, env).expect("water heater init");
+        wh
+    }
+
+    fn heating_component_w(self, wh: &dyn Equipment) -> f64 {
+        match self {
+            Self::HeatPump => {
+                wh.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap_or(0.0)
+                    + wh.telemetry()
+                        .get(tk::BACKUP_ELEMENT_POWER_W)
+                        .unwrap_or(0.0)
+            }
+            Self::Resistance | Self::Indirect => {
+                wh.telemetry().get(tk::ELECTRIC_POWER_W).unwrap_or(0.0)
+            }
+            Self::Gas => wh.telemetry().get(tk::FUEL_INPUT_W).unwrap_or(0.0),
+            Self::Tankless => wh.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0),
+        }
+    }
+}
+
+fn fresh_ports(kind: WhKind, wh: &dyn Equipment) -> PortSlots {
+    let mut ports = PortSlots::from_declarations(wh.ports());
+    prime_ports(kind, &mut ports, None);
+    ports
+}
+
+fn prime_ports(kind: WhKind, ports: &mut PortSlots, boiler_supply_c: Option<f64>) {
+    ports.zero();
+    if kind == WhKind::Indirect
+        && let Some(supply_c) = boiler_supply_c
+    {
+        for acc in &mut ports.fluid {
+            if acc.loop_id == hares_types::LoopId(3) {
+                acc.mean_supply_temp_c = supply_c;
+            }
+        }
+    }
+}
+
+fn step_wh_kind(
+    kind: WhKind,
+    wh: &mut dyn Equipment,
+    env: &EnvironmentState,
+    ports: &mut PortSlots,
+    dt_s: u64,
+    boiler_supply_c: Option<f64>,
+) {
+    prime_ports(kind, ports, boiler_supply_c);
+    wh.step(env, Duration::from_secs(dt_s), ports)
+        .unwrap_or_else(|err| panic!("{} step failed: {err}", kind.label()));
+}
+
+fn dhw_fluid_flow(kind: WhKind, ports: &PortSlots) -> Option<f64> {
+    match kind {
+        // The tankless model declares the DHW port but emits no fluid
+        // contribution, so its draw flow is observed through telemetry.
+        WhKind::Tankless => None,
+        WhKind::Indirect => ports
+            .fluid
+            .iter()
+            .find(|f| f.loop_id == DHW_DEMAND_LOOP)
+            .map(|f| f.total_flow_kg_s),
+        WhKind::HeatPump | WhKind::Resistance | WhKind::Gas => ports
+            .fluid
+            .iter()
+            .find(|f| f.loop_id == hares_types::LoopId(1))
+            .map(|f| f.total_flow_kg_s),
+    }
+}
+
+fn assert_ports_bitwise_equal(kind: WhKind, a: &PortSlots, b: &PortSlots) {
+    assert_eq!(
+        a.electrical.load_power_w.to_bits(),
+        b.electrical.load_power_w.to_bits(),
+        "{}: electrical load power must be bitwise identical",
+        kind.label()
+    );
+    assert_eq!(
+        a.electrical.reactive_power_var.to_bits(),
+        b.electrical.reactive_power_var.to_bits(),
+        "{}: reactive power must be bitwise identical",
+        kind.label()
+    );
+    assert_eq!(a.fluid.len(), b.fluid.len());
+    for (fa, fb) in a.fluid.iter().zip(&b.fluid) {
+        assert_eq!(
+            fa.total_flow_kg_s.to_bits(),
+            fb.total_flow_kg_s.to_bits(),
+            "{}: fluid flow must be bitwise identical",
+            kind.label()
+        );
+        assert_eq!(
+            fa.mean_supply_temp_c.to_bits(),
+            fb.mean_supply_temp_c.to_bits(),
+            "{}: fluid supply temperature must be bitwise identical",
+            kind.label()
+        );
+        assert_eq!(
+            fa.mean_return_temp_c.to_bits(),
+            fb.mean_return_temp_c.to_bits(),
+            "{}: fluid return temperature must be bitwise identical",
+            kind.label()
+        );
+        assert_eq!(
+            fa.total_thermal_power_w.to_bits(),
+            fb.total_thermal_power_w.to_bits(),
+            "{}: fluid thermal power must be bitwise identical",
+            kind.label()
+        );
+    }
+    for (ta, tb) in a.thermal.iter().zip(&b.thermal) {
+        for (label, x, y) in [
+            ("sensible", ta.sensible_gain_w, tb.sensible_gain_w),
+            ("radiant", ta.radiant_gain_w, tb.radiant_gain_w),
+            ("latent", ta.latent_gain_w, tb.latent_gain_w),
+            ("shortwave", ta.shortwave_gain_w, tb.shortwave_gain_w),
+        ] {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{}: {label} thermal gain must be bitwise identical",
+                kind.label()
+            );
+        }
+    }
+    for fuel in [
+        FuelType::Electric,
+        FuelType::Gas,
+        FuelType::Propane,
+        FuelType::Oil,
+        FuelType::Wood,
+        FuelType::Coal,
+        FuelType::WoodPellet,
+    ] {
+        assert_eq!(
+            a.fuel.get(fuel).to_bits(),
+            b.fuel.get(fuel).to_bits(),
+            "{}: {fuel:?} fuel consumption must be bitwise identical",
+            kind.label()
+        );
+    }
+}
+
+fn assert_ports_have_no_contributions(kind: WhKind, ports: &PortSlots) {
+    assert_eq!(
+        ports.electrical.load_power_w.to_bits(),
+        0.0_f64.to_bits(),
+        "{}: failed step wrote electrical power",
+        kind.label()
+    );
+    assert_eq!(
+        ports.electrical.reactive_power_var.to_bits(),
+        0.0_f64.to_bits(),
+        "{}: failed step wrote reactive power",
+        kind.label()
+    );
+    for fuel in [
+        FuelType::Electric,
+        FuelType::Gas,
+        FuelType::Propane,
+        FuelType::Oil,
+        FuelType::Wood,
+        FuelType::Coal,
+        FuelType::WoodPellet,
+    ] {
+        assert_eq!(
+            ports.fuel.get(fuel).to_bits(),
+            0.0_f64.to_bits(),
+            "{}: failed step wrote {fuel:?} fuel",
+            kind.label()
+        );
+    }
+    for fluid in &ports.fluid {
+        assert_eq!(
+            fluid.total_flow_kg_s.to_bits(),
+            0.0_f64.to_bits(),
+            "{}: failed step wrote fluid flow",
+            kind.label()
+        );
+        assert_eq!(
+            fluid.total_thermal_power_w.to_bits(),
+            0.0_f64.to_bits(),
+            "{}: failed step wrote fluid thermal power",
+            kind.label()
+        );
+    }
+    for thermal in &ports.thermal {
+        assert_eq!(
+            thermal.sensible_gain_w.to_bits(),
+            0.0_f64.to_bits(),
+            "{}: failed step wrote sensible thermal gain",
+            kind.label()
+        );
+        assert_eq!(
+            thermal.latent_gain_w.to_bits(),
+            0.0_f64.to_bits(),
+            "{}: failed step wrote latent thermal gain",
+            kind.label()
+        );
+    }
+}
+
+fn assert_step_fails_closed_before_state_or_ports(
+    kind: WhKind,
+    cfg: &EquipmentConfig,
+    expected_error_fragment: &str,
+    mode_override_off: bool,
+    mains_temp_c: f64,
+) {
+    let mut env = make_env(21.0);
+    env.weather.mains_temp_c = mains_temp_c;
+    let mut wh = kind.build(cfg, &env);
+    if mode_override_off {
+        wh.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        })
+        .expect("ModeOverride Off");
+    }
+    let mut ports = fresh_ports(kind, wh.as_ref());
+    prime_ports(kind, &mut ports, None);
+    let before = wh
+        .save_state()
+        .unwrap_or_else(|err| panic!("{}: save_state failed: {err}", kind.label()));
+
+    let err = match wh.step(&env, Duration::from_secs(60), &mut ports) {
+        Ok(()) => panic!(
+            "{}: non-finite draw-derived quantity must fail closed",
+            kind.label()
+        ),
+        Err(err) => err,
+    };
+    let message = err.to_string().to_lowercase();
+    assert!(
+        message.contains(expected_error_fragment),
+        "{}: expected error containing '{expected_error_fragment}', got: {message}",
+        kind.label()
+    );
+    let after = wh
+        .save_state()
+        .unwrap_or_else(|err| panic!("{}: save_state failed: {err}", kind.label()));
+    assert_eq!(
+        before,
+        after,
+        "{}: a failed step must not mutate checkpointed state",
+        kind.label()
+    );
+    assert_ports_have_no_contributions(kind, &ports);
+}
+
+#[test]
+fn water_heaters_advertise_usage_multiplier_and_water_heater_group() {
+    for kind in ALL_WH_KINDS {
+        let cfg = kind.config(
+            0.02,
+            0.0,
+            kind.default_temperature_c(),
+            kind.default_setpoint_c(),
+        );
+        let env = make_env(21.0);
+        let mut wh = kind.build(&cfg, &env);
+        assert!(
+            wh.descriptor()
+                .control_capabilities
+                .contains(ControlCapabilities::USAGE_MULTIPLIER),
+            "{}: must advertise USAGE_MULTIPLIER",
+            kind.label()
+        );
+        assert_eq!(
+            wh.usage_group(),
+            Some(UsageGroup::WaterHeaters),
+            "{}: must return UsageGroup::WaterHeaters",
+            kind.label()
+        );
+        wh.apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .expect("UsageMultiplier(2.0) is valid");
+        for bad in [-0.5, f64::NAN, f64::INFINITY] {
+            assert!(
+                wh.apply_control(&ControlSignal::UsageMultiplier { multiplier: bad })
+                    .is_err(),
+                "{}: UsageMultiplier({bad}) must be rejected",
+                kind.label()
+            );
+            assert!(
+                wh.apply_control_unchecked(&ControlSignal::UsageMultiplier { multiplier: bad })
+                    .is_err(),
+                "{}: UsageMultiplier({bad}) must be rejected on the unchecked path too",
+                kind.label()
+            );
+        }
+    }
+}
+
+#[test]
+fn water_heater_usage_multiplier_passes_through_at_one_bitwise() {
+    let env = make_env(21.0);
+    for kind in ALL_WH_KINDS {
+        let cfg = kind.config(
+            0.02,
+            0.01,
+            kind.default_temperature_c(),
+            kind.default_setpoint_c(),
+        );
+        let mut baseline = kind.build(&cfg, &env);
+        let mut explicit = kind.build(&cfg, &env);
+        explicit
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 1.0 })
+            .expect("UsageMultiplier(1.0) is valid");
+        let mut base_ports = fresh_ports(kind, baseline.as_ref());
+        let mut explicit_ports = fresh_ports(kind, explicit.as_ref());
+        step_wh_kind(
+            kind,
+            baseline.as_mut(),
+            &env,
+            &mut base_ports,
+            60,
+            Some(70.0),
+        );
+        step_wh_kind(
+            kind,
+            explicit.as_mut(),
+            &env,
+            &mut explicit_ports,
+            60,
+            Some(70.0),
+        );
+        assert_eq!(
+            baseline.save_state().expect("baseline state"),
+            explicit.save_state().expect("explicit state"),
+            "{}: UsageMultiplier(1.0) must leave the checkpointed state bitwise identical",
+            kind.label()
+        );
+        assert_ports_bitwise_equal(kind, &base_ports, &explicit_ports);
+    }
+}
+
+#[test]
+fn water_heater_usage_multiplier_scales_fixture_and_appliance_draws() {
+    let env = make_env(21.0);
+    for kind in ALL_WH_KINDS {
+        let fixture = 0.02_f64;
+        let appliance = 0.01_f64;
+        let total = fixture + appliance;
+        for multiplier in [0.0_f64, 0.5, 2.0] {
+            let cfg = kind.config(
+                fixture,
+                appliance,
+                kind.default_temperature_c(),
+                kind.default_setpoint_c(),
+            );
+            let mut wh = kind.build(&cfg, &env);
+            wh.apply_control(&ControlSignal::UsageMultiplier { multiplier })
+                .expect("usage multiplier applies");
+            let mut ports = fresh_ports(kind, wh.as_ref());
+            step_wh_kind(kind, wh.as_mut(), &env, &mut ports, 60, Some(70.0));
+            let expected_draw = total * multiplier;
+            let draw = wh
+                .telemetry()
+                .get(tk::DRAW_FLOW_RATE_KG_S)
+                .expect("draw telemetry");
+            assert!(
+                (draw - expected_draw).abs() <= 1e-12,
+                "{}: multiplier {multiplier} must scale the draw to {expected_draw} kg/s, got {draw}",
+                kind.label()
+            );
+            if let Some(flow) = dhw_fluid_flow(kind, &ports) {
+                if multiplier == 0.0 {
+                    assert_eq!(
+                        flow.to_bits(),
+                        0.0_f64.to_bits(),
+                        "{}: zero multiplier must write no fluid flow",
+                        kind.label()
+                    );
+                } else {
+                    assert!(
+                        (flow - expected_draw).abs() <= 1e-12,
+                        "{}: multiplier {multiplier} must put {expected_draw} kg/s on the DHW fluid port, got {flow}",
+                        kind.label()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn water_heater_usage_multiplier_and_load_fraction_scale_orthogonally() {
+    let env = make_env(21.0);
+    for kind in ALL_WH_KINDS {
+        // The tankless unit is capacity-limited at baseline so its heating
+        // duty (capacity x load fraction) is observable independently of the
+        // scaled hot-side demand.
+        let (fixture, appliance) = if kind == WhKind::Tankless {
+            (1.0, 0.01)
+        } else {
+            (0.02, 0.01)
+        };
+        let cfg = kind.config(
+            fixture,
+            appliance,
+            kind.default_temperature_c(),
+            kind.default_setpoint_c(),
+        );
+
+        let mut baseline = kind.build(&cfg, &env);
+        let mut base_ports = fresh_ports(kind, baseline.as_ref());
+        step_wh_kind(
+            kind,
+            baseline.as_mut(),
+            &env,
+            &mut base_ports,
+            60,
+            Some(70.0),
+        );
+        let base_draw = baseline
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw telemetry");
+        let base_heat = kind.heating_component_w(baseline.as_ref());
+        assert!(
+            base_heat > 0.0,
+            "{}: baseline must be heating for the orthogonality check; got {base_heat}",
+            kind.label()
+        );
+
+        let mut combined = kind.build(&cfg, &env);
+        combined
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .expect("UsageMultiplier applies");
+        combined
+            .apply_control(&ControlSignal::LoadFraction { fraction: 0.5 })
+            .expect("LoadFraction applies");
+        let mut combined_ports = fresh_ports(kind, combined.as_ref());
+        step_wh_kind(
+            kind,
+            combined.as_mut(),
+            &env,
+            &mut combined_ports,
+            60,
+            Some(70.0),
+        );
+        let combined_draw = combined
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw telemetry");
+        assert!(
+            (combined_draw - 2.0 * base_draw).abs() <= 1e-12,
+            "{}: UsageMultiplier(2.0) must double the draw even with LoadFraction(0.5); got {combined_draw} from {base_draw}",
+            kind.label()
+        );
+        let combined_heat = kind.heating_component_w(combined.as_ref());
+        assert!(
+            (combined_heat - 0.5 * base_heat).abs() <= 1e-9 * base_heat.abs().max(1.0),
+            "{}: LoadFraction(0.5) must halve heating duty even with UsageMultiplier(2.0); got {combined_heat} from {base_heat}",
+            kind.label()
+        );
+    }
+}
+
+#[test]
+fn water_heater_scaled_draws_close_thermal_and_fluid_energy_balance() {
+    let env = make_env(21.0);
+    let dt_s = 60.0_f64;
+    for kind in ALL_WH_KINDS {
+        for multiplier in [0.0_f64, 0.5, 2.0] {
+            let (fixture, appliance, temperature, setpoint) = if kind == WhKind::Tankless {
+                (0.02, 0.01, 15.0, 60.0)
+            } else {
+                (0.02, 0.01, 45.0, 45.0)
+            };
+            let cfg = kind.config(fixture, appliance, temperature, setpoint);
+            let mut wh = kind.build(&cfg, &env);
+            if kind != WhKind::Tankless {
+                wh.apply_control(&ControlSignal::ModeOverride {
+                    mode: OperatingMode::Off,
+                })
+                .expect("ModeOverride Off");
+            }
+            wh.apply_control(&ControlSignal::UsageMultiplier { multiplier })
+                .expect("usage multiplier applies");
+            let mut ports = fresh_ports(kind, wh.as_ref());
+            let stored_before = wh.stored_energy_j();
+            step_wh_kind(kind, wh.as_mut(), &env, &mut ports, 60, None);
+            let draw = wh
+                .telemetry()
+                .get(tk::DRAW_FLOW_RATE_KG_S)
+                .expect("draw telemetry");
+            let expected_flow = (fixture + appliance) * multiplier;
+            assert!(
+                (draw - expected_flow).abs() <= 1e-12,
+                "{}: multiplier {multiplier} draw {draw} must equal {expected_flow}",
+                kind.label()
+            );
+            if let Some(flow) = dhw_fluid_flow(kind, &ports) {
+                assert!(
+                    (flow - expected_flow).abs() <= 1e-12,
+                    "{}: multiplier {multiplier} fluid flow {flow} must equal the drawn mass flow {expected_flow}",
+                    kind.label()
+                );
+            }
+
+            if kind == WhKind::Tankless {
+                let demand_w = expected_flow * CP_LIQUID_WATER_J_KG_K * (setpoint - temperature);
+                let thermal_w = wh.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0);
+                assert!(
+                    (thermal_w - demand_w).abs() <= 1e-6 * demand_w.abs().max(1.0),
+                    "{}: multiplier {multiplier} thermal output {thermal_w} W must close on the hot-side demand {demand_w} W",
+                    kind.label()
+                );
+                let delivered_j = thermal_w * dt_s;
+                let electric_j = ports.electrical.load_power_w * dt_s;
+                assert!(
+                    (electric_j - delivered_j).abs() <= 1e-6 * delivered_j.abs().max(1.0),
+                    "{}: multiplier {multiplier} electric input {electric_j} J must equal delivered thermal energy {delivered_j} J",
+                    kind.label()
+                );
+                continue;
+            }
+
+            let stored_after = wh
+                .stored_energy_j()
+                .expect("storage model exposes stored energy");
+            let delta_stored_j = stored_after - stored_before.unwrap();
+            if multiplier == 0.0 {
+                assert!(
+                    delta_stored_j.abs() <= 0.05,
+                    "{}: zero multiplier must leave stored energy unchanged apart from standby loss, delta {delta_stored_j} J",
+                    kind.label()
+                );
+            } else {
+                let mains_c = env.weather.mains_temp_c;
+                let rho_initial = water_density_kg_m3(temperature);
+                let draw_volume_m3 = expected_flow * dt_s / rho_initial;
+                let expected_delta_j = draw_volume_m3
+                    * CP_LIQUID_WATER_J_KG_K
+                    * (water_density_kg_m3(mains_c) * mains_c - rho_initial * temperature);
+                assert!(
+                    (delta_stored_j - expected_delta_j).abs()
+                        <= 0.03 * expected_delta_j.abs().max(1.0),
+                    "{}: multiplier {multiplier} tank energy change {delta_stored_j} J must equal the fluid draw balance {expected_delta_j} J",
+                    kind.label()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn water_heater_checkpoint_round_trip_at_bumped_versions_restores_multiplier_and_clears_transients()
+{
+    assert_eq!(HeatPumpWH::checkpoint_version(), 7);
+    assert_eq!(ResistanceWH::checkpoint_version(), 4);
+    assert_eq!(GasWH::checkpoint_version(), 4);
+    assert_eq!(TanklessWH::checkpoint_version(), 4);
+    assert_eq!(IndirectTank::checkpoint_version(), 3);
+    let tank = StratifiedTank::new(StratifiedTankConfig {
+        n_nodes: 2,
+        height_m: 1.2,
+        diameter_m: 0.5,
+        ua_w_per_k: 2.0,
+        conductivity_w_m_k: 0.6,
+        initial_temp_c: 50.0,
+        element_nodes: [None, None],
+        node_volumes_m3: None,
+        ua_end_cap_w_per_k: None,
+    })
+    .expect("stratified tank");
+    let tank_state = tank.save_state().expect("tank checkpoint");
+    assert_eq!(
+        u32::from_le_bytes(tank_state[..4].try_into().expect("version prefix")),
+        1,
+        "StratifiedTank checkpoint version must stay 1"
+    );
+
+    let env = make_env(21.0);
+    for kind in ALL_WH_KINDS {
+        let cfg = kind.config(
+            0.02,
+            0.01,
+            kind.default_temperature_c(),
+            kind.default_setpoint_c(),
+        );
+        let mut original = kind.build(&cfg, &env);
+        original
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .expect("usage multiplier applies");
+        let saved = original.save_state().expect("saved checkpoint");
+
+        let mut clean = kind.build(&cfg, &env);
+        clean.load_state(&saved).expect("clean restore");
+        let mut dirty = kind.build(&cfg, &env);
+        dirty
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 0.0 })
+            .expect("usage multiplier applies");
+        dirty
+            .apply_control(&ControlSignal::LoadFraction { fraction: 0.5 })
+            .expect("LoadFraction applies");
+        if kind == WhKind::Tankless {
+            dirty
+                .apply_control(&ControlSignal::PowerLimit {
+                    max_power_w: 1_000.0,
+                    ramp_rate_w_per_s: None,
+                })
+                .expect("PowerLimit applies");
+        }
+        dirty.load_state(&saved).expect("dirty restore");
+
+        let mut clean_ports = fresh_ports(kind, clean.as_ref());
+        let mut dirty_ports = fresh_ports(kind, dirty.as_ref());
+        step_wh_kind(kind, clean.as_mut(), &env, &mut clean_ports, 60, Some(70.0));
+        step_wh_kind(kind, dirty.as_mut(), &env, &mut dirty_ports, 60, Some(70.0));
+        assert_eq!(
+            clean.save_state().expect("clean state"),
+            dirty.save_state().expect("dirty state"),
+            "{}: restored step must match and clear pre-existing transient controls",
+            kind.label()
+        );
+        assert_ports_bitwise_equal(kind, &clean_ports, &dirty_ports);
+        let expected_draw = (0.02 + 0.01) * 2.0;
+        let restored_draw = dirty
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw telemetry");
+        assert!(
+            (restored_draw - expected_draw).abs() <= 1e-12,
+            "{}: checkpoint must restore the latched multiplier 2.0, got draw {restored_draw}",
+            kind.label()
+        );
+    }
+}
+
+#[test]
+fn water_heater_runtime_usage_multiplier_lifecycle_matches_init_and_reset_rules() {
+    let env = make_env(21.0);
+    for kind in ALL_WH_KINDS {
+        let cfg = kind.config(
+            0.02,
+            0.01,
+            kind.default_temperature_c(),
+            kind.default_setpoint_c(),
+        );
+        let mut wh = kind.build(&cfg, &env);
+        let mut ports = fresh_ports(kind, wh.as_ref());
+        step_wh_kind(kind, wh.as_mut(), &env, &mut ports, 60, Some(70.0));
+        let baseline_draw = wh
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw telemetry");
+
+        wh.apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .expect("usage multiplier applies");
+        let mut ports = fresh_ports(kind, wh.as_ref());
+        step_wh_kind(kind, wh.as_mut(), &env, &mut ports, 60, Some(70.0));
+        let doubled_draw = wh
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw telemetry");
+        assert!(
+            (doubled_draw - 2.0 * baseline_draw).abs() <= 1e-12,
+            "{}: latched multiplier must survive the previous step",
+            kind.label()
+        );
+
+        let mut ports = fresh_ports(kind, wh.as_ref());
+        step_wh_kind(kind, wh.as_mut(), &env, &mut ports, 60, Some(70.0));
+        let held_draw = wh
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw telemetry");
+        assert_eq!(
+            held_draw.to_bits(),
+            doubled_draw.to_bits(),
+            "{}: a no-action step must preserve the latched multiplier",
+            kind.label()
+        );
+
+        wh.reset_stochastic_state();
+        let mut ports = fresh_ports(kind, wh.as_ref());
+        step_wh_kind(kind, wh.as_mut(), &env, &mut ports, 60, Some(70.0));
+        let after_reset_draw = wh
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw telemetry");
+        assert!(
+            (after_reset_draw - 2.0 * baseline_draw).abs() <= 1e-12,
+            "{}: reset_stochastic_state must preserve the latched multiplier",
+            kind.label()
+        );
+
+        wh.init(&cfg, &env).expect("re-init");
+        let mut ports = fresh_ports(kind, wh.as_ref());
+        step_wh_kind(kind, wh.as_mut(), &env, &mut ports, 60, Some(70.0));
+        let after_init_draw = wh
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw telemetry");
+        assert!(
+            (after_init_draw - baseline_draw).abs() <= 1e-12,
+            "{}: full init must reset the runtime usage multiplier to 1.0",
+            kind.label()
+        );
+    }
+}
+
+#[test]
+fn water_heater_overflowing_scaled_or_summed_draw_fails_closed() {
+    for kind in ALL_WH_KINDS {
+        let sum_cfg = kind.config(f64::MAX, f64::MAX, 60.0, 60.0);
+        assert_step_fails_closed_before_state_or_ports(kind, &sum_cfg, "non-finite", true, 15.0);
+    }
+}
+
+#[test]
+fn water_heater_non_finite_draw_conversion_fails_closed() {
+    for kind in ALL_WH_KINDS {
+        let cfg = kind.config(1e-10, 0.0, 1e308, 60.0);
+        let mains_temp_c = if kind == WhKind::Tankless {
+            1e308
+        } else {
+            15.0
+        };
+        assert_step_fails_closed_before_state_or_ports(
+            kind,
+            &cfg,
+            "non-finite",
+            true,
+            mains_temp_c,
+        );
+    }
+}
+
+#[test]
+fn water_heater_overflowing_draw_volume_fails_closed() {
+    for kind in ALL_WH_KINDS {
+        // The tankless fixture draw is fully cold-diluted when the inlet sits
+        // at the fixture delivery temperature, keeping its hot-side demand
+        // finite while the volumetric draw overflows; storage models hold the
+        // tank at the setpoint with no hot-side demand term.
+        let (temperature, setpoint) = if kind == WhKind::Tankless {
+            (90.0, 60.0)
+        } else {
+            (60.0, 60.0)
+        };
+        let cfg = kind.config(1e307, 0.0, temperature, setpoint);
+        let mains_temp_c = if kind == WhKind::Tankless { 90.0 } else { 15.0 };
+        assert_step_fails_closed_before_state_or_ports(
+            kind,
+            &cfg,
+            "draw volume",
+            true,
+            mains_temp_c,
+        );
+    }
+}
+
+#[test]
+fn storage_overflowing_draw_fails_before_control_state_mutation() {
+    for kind in [WhKind::Resistance, WhKind::Gas, WhKind::Indirect] {
+        let cfg = kind.config(f64::MAX, f64::MAX, 40.0, 80.0);
+        assert_step_fails_closed_before_state_or_ports(kind, &cfg, "non-finite", false, 15.0);
+    }
+}
+
+#[test]
+fn storage_draw_volume_validation_is_atomic_at_density_boundary() {
+    let rho_pre = water_density_kg_m3(60.0);
+    let rho_post = water_density_kg_m3(90.0);
+    let fixture_kg_s = f64::MAX / 60_000.0 * rho_pre / 1.005;
+    let pre_step_volume_l = fixture_kg_s * 60.0 / rho_pre * 1000.0;
+    let post_step_volume_l = fixture_kg_s * 60.0 / rho_post * 1000.0;
+    assert!(pre_step_volume_l.is_finite());
+    assert!(!post_step_volume_l.is_finite());
+
+    for kind in [
+        WhKind::HeatPump,
+        WhKind::Resistance,
+        WhKind::Gas,
+        WhKind::Indirect,
+    ] {
+        let cfg = kind.config(fixture_kg_s, 0.0, 60.0, 60.0);
+        let mut env = make_env(21.0);
+        env.weather.mains_temp_c = 90.0;
+        let mut wh = kind.build(&cfg, &env);
+        wh.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        })
+        .expect("ModeOverride Off");
+        let mut ports = fresh_ports(kind, wh.as_ref());
+        let before = wh.save_state().expect("pre-step checkpoint");
+        match wh.step(&env, Duration::from_secs(60), &mut ports) {
+            Ok(()) => {
+                assert_eq!(
+                    wh.telemetry().get(tk::DRAW_FLOW_RATE_KG_S),
+                    Some(fixture_kg_s),
+                    "{}: a completed step must publish the validated draw",
+                    kind.label()
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.to_string().to_lowercase().contains("draw volume"),
+                    "{}: rejection must identify the draw-volume boundary: {err}",
+                    kind.label()
+                );
+                let after = wh.save_state().expect("post-error checkpoint");
+                assert_eq!(
+                    before,
+                    after,
+                    "{}: a rejected step must not mutate checkpointed state",
+                    kind.label()
+                );
+                assert_ports_have_no_contributions(kind, &ports);
+            }
+        }
+    }
+}
+
+#[test]
+fn tankless_hot_side_demand_overflow_fails_closed() {
+    let cfg = WhKind::Tankless.config(1e305, 0.0, 15.0, 60.0);
+    assert_step_fails_closed_before_state_or_ports(
+        WhKind::Tankless,
+        &cfg,
+        "hot-side demand",
+        true,
+        15.0,
     );
 }
