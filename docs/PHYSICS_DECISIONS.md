@@ -4642,3 +4642,25 @@ with the inverted-hour count and worst inversion, while no
 fleet-degrading warning is emitted. The pure arithmetic is IEEE-754
 adds, subtracts, multiplies and compares only, so `CHECKPOINT_VERSION`
 (`34`) and every per-equipment checkpoint version are unchanged.
+
+## Instantaneous panel capacity references 100% of the main breaker
+
+`ElectricalService::nominal_capacity_va(voltage_pu)` returns the
+instantaneous nominal apparent-power capacity
+`I_main * power_voltage_factor_v() * voltage_pu` in volt-amperes,
+referenced to 100% of the declared `main_breaker_a` with no hidden
+derate. NEC 2023 (Articles 100, 210.20(A), 215.2(A)(1), 215.3 and
+230.42(A)(1)) and UL 489 apply an 80% factor only to sustained loads of
+3 hours or longer; instantaneous whole-panel peaks are evaluated against
+the full breaker rating. Consumers that plan sustained loads apply the
+80% continuous planning margin explicitly at their own seam: the helper
+never bakes one into instantaneous capacity, so a hidden derate cannot
+double-apply downstream.
+
+The voltage factor is the service's own unity-power-factor voltage
+(line-to-line for split phase, line-to-neutral for single phase, and
+`sqrt(3) * V_LL` for a balanced three-phase wye), so a 100 A main
+breaker is 24 kVA instantaneous on a 120/240 V split-phase service and
+`100 * sqrt(3) * 400` VA on a 230/400 V three-phase wye. A service that
+declares no `main_breaker_a` has no capacity (`None`), not a default;
+zero per-unit voltage (a dead bus) is zero capacity, not a failure.

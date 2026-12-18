@@ -9,6 +9,7 @@ use thiserror::Error;
 pub mod building;
 pub mod climate_zone;
 pub mod data_patches;
+mod electric_panels;
 pub mod elements;
 pub mod equipment;
 mod foundation_wall_thermal;
@@ -46,6 +47,7 @@ pub use building::{
     ZoneType, read_site,
 };
 pub use data_patches::HpxmlDataPatches;
+pub use electric_panels::ElectricPanel;
 pub(crate) use equipment::build_spec;
 pub use equipment::{
     EquipmentSpec, NamedOverride, OverrideLayers, WILDCARD_OVERRIDE_KEYS, build_typed_spec,

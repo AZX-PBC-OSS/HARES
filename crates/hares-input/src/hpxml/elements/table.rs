@@ -1097,6 +1097,22 @@ pub static ELECTRIC_AUXILIARY_ENERGY: HpxmlElement = HpxmlElement {
     description: "the <ElectricAuxiliaryEnergy> element the parser reads under its parent",
 };
 
+/// the `<ElectricPanel>` element the parser reads under its parent
+pub static ELECTRIC_PANEL: HpxmlElement = HpxmlElement {
+    name: "ElectricPanel",
+    context: "BuildingDetails/Systems/ElectricPanels (one service panel)",
+    unit: None,
+    description: "one electric service panel declaration",
+};
+
+/// the `<ElectricPanels>` element the parser reads under its parent
+pub static ELECTRIC_PANELS: HpxmlElement = HpxmlElement {
+    name: "ElectricPanels",
+    context: "BuildingDetails/Systems (the electric service panels container)",
+    unit: None,
+    description: "the electric service panels container",
+};
+
 /// the `<ElectricVehicleCharger>` element the parser reads under its parent
 pub static ELECTRIC_VEHICLE_CHARGER: HpxmlElement = HpxmlElement {
     name: "ElectricVehicleCharger",
@@ -2164,6 +2180,14 @@ pub static MAX_CAPACITY: HpxmlElement = HpxmlElement {
     context: "an AutosizingLimits element's maximum capacity (Btu/h)",
     unit: None,
     description: "the <MaxCapacity> element the parser reads under its parent",
+};
+
+/// the panel's maximum current rating, amperes
+pub static MAX_CURRENT_RATING: HpxmlElement = HpxmlElement {
+    name: "MaxCurrentRating",
+    context: "BuildingDetails/Systems/ElectricPanels/ElectricPanel",
+    unit: None,
+    description: "the electric service panel's maximum current rating, amperes",
 };
 
 /// the PV system's or inverter's maximum power output, watts
@@ -3254,6 +3278,14 @@ pub static VERSION: HpxmlElement = HpxmlElement {
     description: "the <Version> element the parser reads under its parent",
 };
 
+/// the service panel's nominal voltage, volts
+pub static VOLTAGE: HpxmlElement = HpxmlElement {
+    name: "Voltage",
+    context: "BuildingDetails/Systems/ElectricPanels/ElectricPanel",
+    unit: None,
+    description: "the electric service panel's nominal voltage, volts",
+};
+
 /// the `<Wall>` element the parser reads under its parent
 pub static WALL: HpxmlElement = HpxmlElement {
     name: "Wall",
@@ -3568,6 +3600,8 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &EFFICIENCY,
     &ELECTRICAL_POWER_OUTPUT,
     &ELECTRIC_AUXILIARY_ENERGY,
+    &ELECTRIC_PANEL,
+    &ELECTRIC_PANELS,
     &ELECTRIC_VEHICLE_CHARGER,
     &ELECTRIC_VEHICLE_CHARGERS,
     &ELEVATION,
@@ -3701,6 +3735,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &LONGITUDE,
     &LOW_FLOW,
     &MAX_CAPACITY,
+    &MAX_CURRENT_RATING,
     &MAX_POWER_OUTPUT,
     &MECHANICAL_VENTILATION,
     &MICROWAVE,
@@ -3837,6 +3872,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &VENTILATION_FANS,
     &VENTILATION_RATE,
     &VERSION,
+    &VOLTAGE,
     &WALL,
     &WALL_HEIGHT,
     &WALLS,

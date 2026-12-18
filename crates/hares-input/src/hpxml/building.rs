@@ -20,6 +20,7 @@ use hares_physics::units as conv;
 use super::HpxmlError;
 use super::ParseError;
 use super::SlabThermalSpec;
+use super::electric_panels::ElectricPanel;
 use super::elements::*;
 use super::foundation_wall_thermal::{FoundationWallStrip, FoundationWallThermalSpec};
 use super::partition_wall_mass::{PartitionWallFinish, parse_partition_wall_mass};
@@ -445,6 +446,12 @@ pub struct Building {
     pub cooling_weekend_setpoints_c: Option<Vec<f64>>,
     pub battery_round_trip_efficiency: Option<f64>,
     pub pv_tilt_deg: Option<f64>,
+    /// The electric service panels declared under
+    /// `BuildingDetails/Systems/ElectricPanels`, in document order. Empty
+    /// when the document declares none; a panel's missing
+    /// `<MaxCurrentRating>` stays `None` here (never defaulted). The
+    /// downstream dwelling electrical service resolution consumes these.
+    pub electric_panels: Vec<ElectricPanel>,
     /// `ConditionedBuildingVolume`, or OS-HPXML's default for it.
     pub conditioned_volume_m3: f64,
     /// Average ceiling height in metres: the conditioned volume over the
@@ -1182,6 +1189,12 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     // efficiency units fail the parse here, and the `Building` projections
     // below derive from the same extraction the domain validation uses.
     let hvac_systems = super::hvac_values::extract_hvac_systems(details)?;
+
+    // The strictly scoped `Systems/ElectricPanels` read: a malformed
+    // `<MaxCurrentRating>` or a `<Voltage>` outside the {120, 240} nominal
+    // set fails the parse here, and the dwelling's electrical service
+    // resolution consumes the same extraction.
+    let electric_panels = super::electric_panels::extract_electric_panels(details)?;
 
     let conditioned_floor_area_m2 = parse_value_with_units(
         summary.path(&[&BUILDING_CONSTRUCTION, &CONDITIONED_FLOOR_AREA]),
@@ -1931,6 +1944,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
             ValueKind::Raw,
         )?,
         pv_tilt_deg: find_descendant_f64(details, &TILT, ValueKind::Raw)?,
+        electric_panels,
         conditioned_volume_m3,
         ceiling_height_m,
         infiltration_height_m,
