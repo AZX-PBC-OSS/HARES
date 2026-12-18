@@ -2,18 +2,49 @@
 //! timestep at a time, in parallel.
 
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use hares_core::{Dwelling, DwellingConfig, DwellingTelemetry, StepResult};
+use hares_core::{Dwelling, DwellingConfig, DwellingSettings, DwellingTelemetry, StepResult};
+use hares_input::ParsedInputs;
 use hares_types::panic_hook::{self, PanicHookGuard, record_double_panic_prevented};
-use hares_types::{ControlSignal, PriceSignal};
+use hares_types::{ControlSignal, HaresError, PriceSignal};
 use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 
-use super::batch::build_dwelling_isolated;
+use super::batch::{
+    build_dwelling_isolated, build_from_inputs, build_isolated, build_prepared_dwelling_isolated,
+};
 use super::{DwellingBuildError, FleetError, Result, SimError};
+
+/// The source of [`SteppableFleet`]'s process-unique identity: every
+/// construction takes the next value, so a plan compiled over one fleet is
+/// recognizable when it is offered to another.
+static NEXT_FLEET_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The process-unique identity for a newly built fleet.
+fn next_fleet_id() -> u64 {
+    // Relaxed ordering: identity only needs each `fetch_add` to hand out a
+    // distinct value, and the atomicity of the operation guarantees that
+    // without ordering this counter against any other memory.
+    NEXT_FLEET_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One home ready to build: its four parsed-input handles and the run's
+/// settings, the input of [`SteppableFleet::from_parsed_inputs`]. A batch
+/// constructor that parsed each input once owns these handles and hands
+/// them over, so construction never re-reads the files they came from.
+pub struct PreparedDwelling {
+    /// The parsed-input handles the home's blueprint builds from.
+    pub inputs: ParsedInputs,
+    /// The run's settings: the span, the overrides, the building id.
+    pub settings: DwellingSettings,
+}
 
 /// Fleet runner that owns initialized dwellings and advances one timestep at a time.
 pub struct SteppableFleet {
+    /// The fleet's process-unique identity, stamped on every observation
+    /// plan compiled over it and unchanged by snapshot and restore.
+    pub(super) fleet_id: u64,
     pub(super) dwellings: Vec<Dwelling>,
     pub(super) step_pool: Option<rayon::ThreadPool>,
     pub(super) time_res_s: f64,
@@ -29,6 +60,7 @@ pub struct SteppableFleet {
 impl std::fmt::Debug for SteppableFleet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SteppableFleet")
+            .field("fleet_id", &self.fleet_id)
             .field("dwellings", &self.dwellings.len())
             .field("step_pool", &self.step_pool.as_ref().map(|_| "..."))
             .field("time_res_s", &self.time_res_s)
@@ -71,20 +103,84 @@ impl SteppableFleet {
             return Err(FleetError::EmptySteppableFleetConfig);
         }
 
-        let step_pool = if n_threads > 0 {
-            Some(
-                ThreadPoolBuilder::new()
-                    .num_threads(n_threads)
-                    .build()
-                    .map_err(|err| FleetError::ThreadPoolBuild(err.to_string()))?,
-            )
-        } else {
-            None
-        };
+        let step_pool = build_step_pool(n_threads)?;
 
-        let mut dwellings = Vec::with_capacity(configs.len());
-        let mut build_errors = Vec::new();
+        // The construction's shared parses: one parse per unique input
+        // across the whole steppable fleet.
+        let shared_parses = hares_input::ParsedInputsCache::new();
 
+        Self::assemble_fleet(step_pool, |pool| {
+            build_homes(&configs, pool, |config| {
+                build_dwelling_isolated(config, &shared_parses)
+            })
+        })
+    }
+
+    /// Builds and initializes a steppable fleet from homes whose inputs are
+    /// already parsed.
+    ///
+    /// The seam for a batch constructor that owns parsed handles (a document
+    /// parsed once and shared across the batch) rather than re-readable
+    /// sources: construction reads the handles, never the files they were
+    /// parsed from, so a home whose source has been moved or deleted still
+    /// builds and steps. Everything after the parse is the [`Self::from_configs`]
+    /// path: the same blueprint build, panic isolation, input-order partition
+    /// and timing filter.
+    ///
+    /// Returns partial success as `(fleet, errors)`. If every dwelling fails,
+    /// returns `Err`.
+    pub fn from_parsed_inputs(
+        homes: Vec<PreparedDwelling>,
+        n_threads: usize,
+    ) -> Result<(Self, Vec<DwellingBuildError>)> {
+        if homes.is_empty() {
+            return Err(FleetError::EmptySteppableFleetConfig);
+        }
+
+        let step_pool = build_step_pool(n_threads)?;
+        Self::assemble_fleet(step_pool, |pool| {
+            build_homes(&homes, pool, build_prepared_dwelling_isolated)
+        })
+    }
+
+    /// Builds and initializes a steppable fleet by preparing and constructing
+    /// each entry in `items` on the step pool (when multi-home and
+    /// multi-worker), isolating preparation errors, blueprint errors, and
+    /// panics per home in deterministic `0..N` input order.
+    ///
+    /// Returns partial success as `(fleet, errors)`. If every dwelling fails,
+    /// returns `Err`.
+    pub fn try_from_prepared<T, F>(
+        items: &[T],
+        n_threads: usize,
+        bldg_id_of: impl Fn(&T) -> i64 + Send + Sync,
+        prepare: F,
+    ) -> Result<(Self, Vec<DwellingBuildError>)>
+    where
+        T: Sync,
+        F: Fn(&T) -> std::result::Result<PreparedDwelling, HaresError> + Send + Sync,
+    {
+        if items.is_empty() {
+            return Err(FleetError::EmptySteppableFleetConfig);
+        }
+
+        let step_pool = build_step_pool(n_threads)?;
+        Self::assemble_fleet(step_pool, |pool| {
+            build_homes(items, pool, |item| {
+                build_isolated(bldg_id_of(item), || {
+                    prepare(item).and_then(|home| build_from_inputs(&home))
+                })
+            })
+        })
+    }
+
+    /// The construction the two constructors share: the panic-hook guard
+    /// while the homes build, the builds partitioned in input order, and the
+    /// timing filter that drops homes off the first home's grid.
+    fn assemble_fleet(
+        step_pool: Option<rayon::ThreadPool>,
+        build: impl FnOnce(Option<&rayon::ThreadPool>) -> Vec<BuildOutcome>,
+    ) -> Result<(Self, Vec<DwellingBuildError>)> {
         let _guard = PanicHookGuard::new();
         #[cfg(debug_assertions)]
         #[cfg(feature = "profiling")]
@@ -95,31 +191,9 @@ impl SteppableFleet {
             );
         }
 
-        // The construction's shared parses: one parse per unique input
-        // across the whole steppable fleet.
-        let shared_parses = hares_input::ParsedInputsCache::new();
-
-        // Multi-home construction runs on the step pool; a single home or a
-        // single worker stays serial. `par_iter`'s indexed collect preserves
-        // input order, so the partition below rebuilds `dwellings` and
-        // `build_errors` in exactly the order the serial loop did.
-        let built: Vec<std::result::Result<Dwelling, DwellingBuildError>> =
-            if configs.len() > 1 && n_threads > 1 {
-                let pool = step_pool
-                    .as_ref()
-                    .expect("a step pool is built whenever n_threads > 1");
-                pool.install(|| {
-                    configs
-                        .par_iter()
-                        .map(|config| build_dwelling_isolated(config, &shared_parses))
-                        .collect()
-                })
-            } else {
-                configs
-                    .iter()
-                    .map(|config| build_dwelling_isolated(config, &shared_parses))
-                    .collect()
-            };
+        let built = build(step_pool.as_ref());
+        let mut dwellings = Vec::with_capacity(built.len());
+        let mut build_errors = Vec::new();
 
         for build in built {
             match build {
@@ -183,6 +257,7 @@ impl SteppableFleet {
 
         Ok((
             Self {
+                fleet_id: next_fleet_id(),
                 dwellings,
                 step_pool,
                 time_res_s,
@@ -328,6 +403,42 @@ impl SteppableFleet {
     pub fn set_grid_voltage_all(&mut self, voltage_pu: f64) -> Result<()> {
         self.check_not_poisoned()?;
         for index in 0..self.dwellings.len() {
+            self.set_grid_voltage(index, voltage_pu)?;
+        }
+        Ok(())
+    }
+
+    /// Applies one grid voltage override per dwelling, in entry order.
+    ///
+    /// Every value is validated before any dwelling is mutated, so a refused
+    /// value leaves the whole fleet's grid state as it was: a partially
+    /// applied per-home voltage vector would silently mis-energize the homes
+    /// before it. Once each home has recorded its first external-input
+    /// override, the apply allocates nothing, so a caller may offer a fresh
+    /// vector every step.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::BatchVoltageLength`] when the vector holds anything but
+    /// one value per dwelling, [`FleetError::InvalidGridVoltage`] naming the
+    /// first value that is not an accepted override, and
+    /// [`FleetError::CorruptedFleet`] when a prior restore poisoned the
+    /// fleet.
+    pub fn set_grid_voltages(&mut self, voltages_pu: &[f64]) -> Result<()> {
+        self.check_not_poisoned()?;
+        let len = self.dwellings.len();
+        if voltages_pu.len() != len {
+            return Err(FleetError::BatchVoltageLength {
+                expected: len,
+                got: voltages_pu.len(),
+            });
+        }
+        for (index, &voltage_pu) in voltages_pu.iter().enumerate() {
+            if !hares_core::validate_grid_voltage_pu(voltage_pu) {
+                return Err(invalid_grid_voltage(index, voltage_pu));
+            }
+        }
+        for (index, &voltage_pu) in voltages_pu.iter().enumerate() {
             self.set_grid_voltage(index, voltage_pu)?;
         }
         Ok(())
@@ -486,6 +597,13 @@ impl SteppableFleet {
         })
     }
 
+    /// The fleet's process-unique identity, stable across snapshot and
+    /// restore: the stamp an observation plan carries.
+    #[must_use]
+    pub fn fleet_id(&self) -> u64 {
+        self.fleet_id
+    }
+
     /// Returns the building ids of every home, in entry order.
     #[must_use]
     pub fn bldg_ids(&self) -> Vec<i64> {
@@ -532,6 +650,55 @@ impl SteppableFleet {
     #[must_use]
     pub fn current_step(&self) -> u64 {
         self.current_step
+    }
+}
+
+/// One home's build outcome, the fleet constructors' shared partition unit.
+type BuildOutcome = std::result::Result<Dwelling, DwellingBuildError>;
+
+/// The construction's worker pool: `None` for a serial construction.
+fn build_step_pool(n_threads: usize) -> Result<Option<rayon::ThreadPool>> {
+    if n_threads == 0 {
+        return Ok(None);
+    }
+    ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .map(Some)
+        .map_err(|err| FleetError::ThreadPoolBuild(err.to_string()))
+}
+
+/// The construction's per-home builds in input order: on the step pool when
+/// the batch is multi-home and the pool carries more than one worker,
+/// serially otherwise. `par_iter`'s indexed collect preserves input order,
+/// so the partition rebuilds the fleet in exactly the serial loop's order.
+fn build_homes<T, F>(
+    homes: &[T],
+    step_pool: Option<&rayon::ThreadPool>,
+    build: F,
+) -> Vec<BuildOutcome>
+where
+    T: Sync,
+    F: Fn(&T) -> BuildOutcome + Send + Sync,
+{
+    match step_pool {
+        Some(pool) if homes.len() > 1 && pool.current_num_threads() > 1 => {
+            pool.install(|| homes.par_iter().map(build).collect())
+        }
+        _ => homes.iter().map(build).collect(),
+    }
+}
+
+/// The refusal a per-home voltage vector's value outside the engine's
+/// override band produces, shared by every batch entry point that validates
+/// one.
+pub(super) fn invalid_grid_voltage(index: usize, voltage_pu: f64) -> FleetError {
+    FleetError::InvalidGridVoltage {
+        index,
+        message: format!(
+            "{voltage_pu} pu is not an accepted grid voltage override: pass exactly 0.0 for an \
+             outage or a finite per-unit value in the band the engine accepts"
+        ),
     }
 }
 

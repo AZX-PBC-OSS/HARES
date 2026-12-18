@@ -998,3 +998,58 @@ fn streaming_simulate_parses_each_unique_input_once() {
         "the three homes share one HPXML file: one parse, not one per home"
     );
 }
+
+/// A fleet built from prepared inputs owns those parses: after the files the
+/// handles were parsed from are gone it still builds and steps, bitwise the
+/// same as the fleet its configs build.
+#[test]
+fn steppable_fleet_from_parsed_inputs_reuses_handles_after_source_removal() {
+    let (_step_exclusive, _parse_exclusive) = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let configs = build_valid_configs(dir.path(), 2);
+    let cache = hares_input::ParsedInputsCache::new();
+    let prepared: Vec<PreparedDwelling> = configs
+        .iter()
+        .map(|config| PreparedDwelling {
+            inputs: cache
+                .parsed_inputs(
+                    &config.hpxml,
+                    config.schedule.as_ref(),
+                    &config.weather,
+                    &config.defaults,
+                    Some(
+                        config
+                            .settings
+                            .schedule_generation()
+                            .expect("the fixture's timestep is positive"),
+                    ),
+                )
+                .expect("the fixture inputs parse"),
+            settings: config.settings.clone(),
+        })
+        .collect();
+
+    let (mut reference, errors) =
+        SteppableFleet::from_configs(configs, 0).expect("the source-built fleet constructs");
+    assert!(errors.is_empty(), "every fixture home builds: {errors:?}");
+
+    fs::remove_file(dir.path().join("schedule.csv")).expect("the schedule source is removed");
+    fs::remove_file(dir.path().join("weather.epw")).expect("the weather source is removed");
+    let (mut fleet, errors) = SteppableFleet::from_parsed_inputs(prepared, 0)
+        .expect("the parsed handles build without their sources");
+
+    assert!(errors.is_empty(), "every prepared home builds: {errors:?}");
+    let built = fleet.step().expect("the parsed fleet steps");
+    let expected = reference.step().expect("the reference fleet steps");
+    assert_eq!(built.len(), expected.len());
+    for (built, expected) in built.into_iter().zip(expected) {
+        let built = built.expect("the prepared home steps");
+        let expected = expected.expect("the reference home steps");
+        assert_eq!(built.timestamp, expected.timestamp);
+        assert_eq!(
+            built.net_electric_power_w.to_bits(),
+            expected.net_electric_power_w.to_bits(),
+            "a prepared home steps exactly like its config's home"
+        );
+    }
+}

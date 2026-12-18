@@ -1,15 +1,18 @@
 //! Fleet-level parallel dwelling simulation: the report and error types
 //! shared by the fleet's runners, the cached worker pool, and the submodules
-//! for batch simulation, stepping, time-grid alignment and ResStock discovery.
+//! for batch simulation, stepping, observation planning, time-grid alignment
+//! and ResStock discovery.
 
-use hares_core::RunResult;
+use hares_core::{ActionRowError, RunResult};
 use hares_types::HaresError;
 use rayon::ThreadPoolBuilder;
 use thiserror::Error;
 
 mod batch;
+mod observation;
 mod resstock;
 mod snapshot;
+mod step_batch;
 mod steppable;
 mod time_grid;
 
@@ -17,8 +20,10 @@ mod time_grid;
 mod tests;
 
 pub use batch::Fleet;
+pub use observation::{BatchObservationPlan, FleetObservationPlan};
 pub use snapshot::FleetSnapshot;
-pub use steppable::SteppableFleet;
+pub use step_batch::{BatchOutput, BatchStepScratch, FleetBatchFailure};
+pub use steppable::{PreparedDwelling, SteppableFleet};
 
 /// The report name the fleet appends to every home's config; a home
 /// whose own config already carries it is a construction error.
@@ -105,7 +110,7 @@ pub struct DwellingBuildError {
 pub enum FleetError {
     #[error("resstock metadata parse failed: {0}")]
     ResStock(String),
-    #[error("from_configs requires at least one dwelling config")]
+    #[error("a steppable fleet requires at least one dwelling config")]
     EmptySteppableFleetConfig,
     #[error(
         "all dwellings failed to initialize ({} failure(s)): {}",
@@ -227,6 +232,65 @@ pub enum FleetError {
         index: usize,
         bldg_id: i64,
         message: String,
+    },
+    #[error(
+        "cannot compile a fleet observation plan over zero dwellings: the plan resolves its \
+         fields against the fleet's homes"
+    )]
+    EmptyObservationPlanDwellings,
+    #[error(
+        "observation field `{field}` resolves on no dwelling of the fleet: at least one home must \
+         carry the field, or the plan would fill it with a placeholder on every row"
+    )]
+    UnresolvedObservationField { field: String },
+    #[error("dwelling {bldg_id} at index {index} refused the observation field list: {source}")]
+    ObservationPlanRejected {
+        index: usize,
+        bldg_id: i64,
+        #[source]
+        source: HaresError,
+    },
+    #[error(
+        "the observation plan belongs to fleet {plan}, not fleet {fleet}: a plan fills only the \
+         roster it was compiled over"
+    )]
+    PlanFleetMismatch { plan: u64, fleet: u64 },
+    #[error(
+        "batch grid voltages hold {got} values for {expected} dwellings: one per-unit voltage \
+         per dwelling"
+    )]
+    BatchVoltageLength { expected: usize, got: usize },
+    #[error(
+        "batch action rows hold {got} values for {dwellings} dwellings of {width} columns: one \
+         row per dwelling"
+    )]
+    BatchActionLength {
+        dwellings: usize,
+        width: usize,
+        got: usize,
+    },
+    #[error(
+        "observation output {observation_index} holds {got} slots for {dwellings} dwellings of \
+         {width} fields: the output holds one row per dwelling"
+    )]
+    BatchOutputLength {
+        observation_index: usize,
+        dwellings: usize,
+        width: usize,
+        got: usize,
+    },
+    #[error(
+        "dwelling {bldg_id} at index {index} configures health_policy.max_clamped_actions: a \
+         batch action row's clamp count lands through that policy, which can end the run \
+         part-way through the batch, so the fleet refuses a batch action row"
+    )]
+    BatchClampedActionLimit { index: usize, bldg_id: i64 },
+    #[error("dwelling {bldg_id} at index {index} refused the action row: {source}")]
+    ActionRowRejected {
+        index: usize,
+        bldg_id: i64,
+        #[source]
+        source: ActionRowError,
     },
     #[error("restoring dwelling {bldg_id} at index {index} failed: {source}")]
     RestoreFailed {

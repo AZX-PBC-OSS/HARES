@@ -909,8 +909,9 @@ the same validity guard.
 The extension's `batch_step` takes the actions as a C-contiguous
 `(n_envs, n_actions)` float64 buffer (read in place, one row per dwelling;
 a read-only buffer is accepted; `None` steps every dwelling with no
-actions). The action and observation output buffers must not share bytes.
-The entrypoint builds no step dicts unless asked:
+actions). The action and observation output buffers must not share bytes,
+and no other thread may access the observation buffer or an alias until the
+call returns. The entrypoint builds no step dicts unless asked:
 `include_step_dict=True` adds each row's `"step"`, the same
 dict `Dwelling.step()` returns, for the reward functions that read it.
 Its `info` carries `"warning_count"` as an int on every step (the warnings
@@ -934,11 +935,13 @@ wall-clock latency remains governed by Rayon step execution on small
 single-column layouts. This precompiled action-plan path applies only to a
 batch whose dwelling handles are unique, none of which configures
 `health_policy.max_clamped_actions`, and where no other thread mutates a
-dwelling or the action buffer while the batch reads it for the duration of
-the call; both `batch_step` and `batch_step_with_plan` accept read-only
-action buffers without copying and reject an action buffer whose bytes
-overlap `obs_out` with `ValueError`. Legacy `batch_step` remains the
-compatibility path outside those preconditions. Legacy `batch_step` also
+dwelling or accesses the action buffer or an alias for the duration of the
+call; both `batch_step` and `batch_step_with_plan` accept read-only action
+buffers without copying and reject an action buffer whose bytes overlap
+`obs_out` with `ValueError`.
+Legacy `batch_step` remains the compatibility path outside the unique-handle,
+health-policy, and dwelling-mutation preconditions; both paths require the
+buffer exclusivity documented above. Legacy `batch_step` also
 compiles its action layout through `ActionPlan` for deterministic sorted
 target dispatch, so it rejects case-variant duplicate fields (for example
 `heat_c` and `HEAT_C` on the same equipment) and validates malformed layouts
@@ -1160,6 +1163,121 @@ fleet.restore_state(state)            # back to the captured step
 fleet.step()                          # resumes the captured trajectory bitwise
 ```
 
+`SteppableFleet.from_hpxml_batch(hpxml_paths, weather_paths, *,
+start_time=None, duration=None, dt_seconds=None, config=None,
+enable_zip_voltage=True, n_threads=0, schedule_paths=None, defaults=None,
+bldg_ids=None, overrides=None)` builds one fleet from a batch of HPXML
+documents instead of hand-built `DwellingConfig`s. `hpxml_paths` holds one
+path or `ParsedHpxml` handle per home; `weather_paths` is one path or
+`ParsedWeather` broadcast over every home, or one entry per home;
+`schedule_paths` is absent (a generated schedule), one path or
+`ParsedSchedule` broadcast over every home, or one entry per home (where an
+entry may be `None` for a generated schedule on that home);
+`bldg_ids` defaults to each document's zero-based position and `overrides`
+supplies each home's override dict (or `None` per home); `defaults` supplies
+the defaults tree (the packaged tree when omitted) and `n_threads` sets the
+dedicated worker pool's thread count (0 builds serially and steps on the
+global Rayon pool). An already-parsed handle is used as parsed,
+so the file it came from is not read again. Without `config`, both
+`start_time` and `duration` are required and `dt_seconds` (default
+`900.0`) sets the timestep as a finite, positive whole number of seconds;
+a `config` supplies the whole span
+verbatim and is mutually exclusive with those three keywords.
+`enable_zip_voltage=True` (the default) runs the defaults tree's
+voltage-dependent ZIP table, the conservation voltage reduction response;
+`False` rewrites every defaults-carried primary equipment row to constant
+active and reactive power (including custom rows, gas-furnace blower rows,
+and gas-boiler pump rows), while hard-coded secondary motor rows
+(`FAN_MOTOR_ZIP`/`LOOP_PUMP_ZIP` on electric HVAC, AC, and heat pumps) and
+direct resistive deep-sag physics remain outside the defaults table. An
+empty batch, a per-home
+sequence length mismatch, an invalid simulation span, and a negative
+`n_threads` raise `ValueError`; a home that fails to build stays in
+`build_errors` while the other homes run.
+
+`observation_plan(fields)` compiles a frozen `FleetObservationPlan` for the
+fleet's roster: `n_dwellings`, `n_fields`, `fields` and `field_units`
+describe the shared row layout, and every home writes the same row into a
+caller-owned buffer. Each field must resolve on at least one home; a name
+no home carries (a typo, unknown end use or heat-flow pathway) raises
+`ValueError` naming it, and an actor telemetry channel must resolve on
+every home. A mixed roster reads `0.0` for an absent power, flow or
+end-use channel and `NaN` for an absent state channel (battery SoC, zone
+temperature, EV connection, auxiliary strip) on the homes that lack it.
+Plans carry the fleet's identity, so a plan offered to another fleet is
+refused with `ValueError`, and a plan stays valid across `snapshot_state`
+and `restore_state`.
+
+`set_grid_voltages(voltages_pu)` applies one grid voltage per home from a
+C-contiguous float64 buffer of shape `[n_dwellings]` (a read-only buffer
+is accepted); every value is validated before any dwelling changes, so a
+refused vector leaves the fleet untouched. `step_into_buffers(outputs, *,
+actions=None, action_plan=None, voltages_pu=None)` steps the fleet once
+and fills every `(FleetObservationPlan, buffer)` output pair from the same
+post-step state: each output buffer is a writable C-contiguous aligned
+float64 buffer of shape `[n_dwellings, plan.n_fields]` or flat
+`[n_dwellings * plan.n_fields]`. `actions` and `action_plan` are supplied
+together (an `ActionPlan` with the `[n_dwellings,
+action_plan.n_actions]` or flat `[n_dwellings * action_plan.n_actions]` row
+matrix; passing either alone raises `ValueError`), and `voltages_pu` is
+the per-home voltage vector when the caller does not set it separately.
+Read-only input buffers are accepted without copying. All supplied
+buffers are validated before the
+GIL is released or anything mutates: dtype, alignment when non-empty,
+C-contiguity, shapes with checked multiplication, writable outputs,
+`actions`/`action_plan` pairing, and pairwise byte-range non-overlap
+across every input and output buffer (output-output and output-input
+aliases are refused with `ValueError`). Action rows targeting missing
+equipment, deadband-band violations, and fleets whose health policy sets
+`max_clamped_actions` are likewise rejected atomically with `ValueError`.
+The caller contract: no other
+Python thread may access any supplied buffer or an alias until the call
+returns. A healthy step returns `[]` with no per-home Python allocations;
+a home whose step or observation fails has its row filled with `NaN` and
+is reported as a `FleetStepError` dict (`dwelling_index`, `bldg_id`,
+`error`, `skipped`, `observation_index`), while its siblings step
+normally. A finished fleet raises `HaresSimulationError`; a poisoned
+internal lock raises `RuntimeError`.
+
+```python
+import numpy as np
+
+from hares import ActionPlan, FleetStepError, SteppableFleet
+
+fleet = SteppableFleet.from_hpxml_batch(
+    ["path/to/home_a.xml", "path/to/home_b.xml"],
+    "path/to/weather.epw",
+    schedule_paths="path/to/schedules.csv",
+    start_time="2019-01-01T00:00:00",
+    duration=3600,
+    dt_seconds=900,
+    enable_zip_voltage=True,
+)
+meter = fleet.observation_plan(
+    ["total_power_w", "reactive_power_var", "gas_power_w", "clock_step"]
+)
+diagnostic = fleet.observation_plan(
+    ["battery_soc", "zone_temp[Indoor]", "equipment_power[Gas Furnace]"]
+)
+meter_out = np.zeros((len(fleet), meter.n_fields), dtype=np.float64)
+diagnostic_out = np.zeros((len(fleet), diagnostic.n_fields), dtype=np.float64)
+voltages = np.array([0.97, 1.03], dtype=np.float64)
+actions = np.array([[21.0], [20.0]], dtype=np.float64)
+plan = ActionPlan(
+    [("Gas Furnace", "heating_setpoint_c")],
+    {"Gas Furnace": "ThermalSetpoint"},
+    [(-50.0, 80.0)],
+)
+fleet.set_grid_voltages(voltages)
+errors: list[FleetStepError] = fleet.step_into_buffers(
+    [(meter, meter_out), (diagnostic, diagnostic_out)],
+    actions=actions,
+    action_plan=plan,
+)
+for error in errors:
+    print(error["dwelling_index"], error["bldg_id"], error["error"])
+```
+
 The frame is the engine's own binary form: a `HARESFS` header, a
 per-dwelling directory, each dwelling's checkpoint beside its runtime
 sidecar (grid voltage and frequency overrides, price signal, queued
@@ -1167,7 +1285,11 @@ controls, actor-interest history), and a trailing CRC-32/ISCSI. The
 snapshot is a counterfactual twin: restore it and the fleet resumes the
 captured trajectory bitwise, including a control queued just before the
 capture and any override in effect, so a caller can branch from a state
-and return to it exactly.
+and return to it exactly. An observation plan compiled before a capture
+needs no recompilation after `restore_state`: the fleet's identity is
+unchanged by restore, the existing `FleetObservationPlan` keeps filling
+its buffers, and replaying the same inputs from the restored state
+reproduces the subsequent buffer outputs bitwise.
 
 `seed` re-derives every restored dwelling's random streams for the seed
 given, so restoring the same frame with the same seed resumes identical
@@ -1181,10 +1303,14 @@ file-backed and callback reports cannot be restored.
 
 The exception contract, on every mutating method: a negative or
 out-of-range index raises `IndexError`; an empty or duplicate selection, a
-malformed frame, or a frame that does not match this fleet raises
-`ValueError`; a failed or corrupted dwelling, a fleet poisoned by a failed
-restore, and a step past the configured end raise `HaresSimulationError`;
-and a poisoned internal lock raises `RuntimeError`.
+malformed frame, a frame that does not match this fleet, an invalid buffer,
+voltage or action row, an unknown observation field, or a plan from another
+fleet raises `ValueError`; a failed or corrupted dwelling, a fleet poisoned
+by a failed restore, and a step past the configured end raise
+`HaresSimulationError`; and a poisoned internal lock raises `RuntimeError`.
+Per-home step and observation failures are returned in the step result
+(`FleetStepEntry` for `step()`, `FleetStepError` for `step_into_buffers()`)
+rather than raised.
 
 ## Calibration
 

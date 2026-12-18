@@ -52,6 +52,7 @@ from ._hares_types import (
 )
 from ._hares_types import (
     FleetStepEntry,
+    FleetStepError,
     ProfilingSummary,
     SteppableBuildError,
     StepResult,
@@ -4138,6 +4139,14 @@ class NaturalVentilationConfig:
     def __repr__(self) -> str: ...
 
 class DwellingConfig:
+    """Record-based dwelling construction inputs.
+
+    A ``ParsedSchedule`` must carry a source the record can retain. A generated
+    handle has no source and raises ``ValueError``; pass ``schedule=None`` to
+    generate for this config, or use the handle-based ``Dwelling`` or
+    ``DwellingBlueprint`` constructor to reuse the generated series.
+    """
+
     def __init__(
         self,
         hpxml: str | ParsedHpxml,
@@ -4654,6 +4663,24 @@ class FleetReport:
     def health_policy(self) -> HealthPolicy: ...
     def __repr__(self) -> str: ...
 
+class FleetObservationPlan:
+    """The frozen fleet observation layout: one ordered field list resolved
+    against every dwelling of the fleet at plan build, failing on an unknown
+    field or a channel no home carries. Every dwelling writes the same row
+    shape; a channel only some homes carry reads ``0.0`` for an absent power
+    or flow channel and ``NaN`` for an absent state channel on the homes that
+    lack it."""
+
+    @property
+    def n_dwellings(self) -> int: ...
+    @property
+    def n_fields(self) -> int: ...
+    @property
+    def fields(self) -> list[str]: ...
+    @property
+    def field_units(self) -> list[str]: ...
+    def __repr__(self) -> str: ...
+
 class SteppableFleet:
     @classmethod
     def from_configs(
@@ -4661,10 +4688,102 @@ class SteppableFleet:
         configs: list[DwellingConfig],
         n_threads: int = ...,
     ) -> SteppableFleet: ...
+    @classmethod
+    def from_hpxml_batch(
+        cls,
+        hpxml_paths: Sequence[str | ParsedHpxml],
+        weather_paths: str | ParsedWeather | Sequence[str | ParsedWeather],
+        *,
+        start_time: str | None = None,
+        duration: int | timedelta | None = None,
+        dt_seconds: float | None = None,
+        config: SimulationConfig | None = None,
+        enable_zip_voltage: bool = True,
+        n_threads: int = 0,
+        schedule_paths: (
+            str | ParsedSchedule | Sequence[str | ParsedSchedule | None] | None
+        ) = None,
+        defaults: str | ParsedDefaults | None = None,
+        bldg_ids: Sequence[int] | None = None,
+        overrides: Sequence[dict[str, object] | None] | None = None,
+    ) -> SteppableFleet:
+        """Build one steppable fleet from a batch of HPXML documents.
+
+        ``hpxml_paths`` holds one path or ``ParsedHpxml`` handle per home.
+        ``weather_paths`` is one path or ``ParsedWeather`` broadcast over
+        every home, or one entry per home. ``schedule_paths`` is absent (a
+        schedule generated from the default profiles), one path or
+        ``ParsedSchedule`` broadcast over every home, or one entry per home
+        where an entry may be ``None`` for a generated schedule on that
+        home. ``defaults`` supplies the shared defaults directory path or
+        ``ParsedDefaults`` handle (the packaged defaults tree when omitted).
+        ``bldg_ids`` defaults to each document's zero-based position;
+        ``overrides`` is one dict (or ``None``) per home. An already-parsed
+        handle is used as parsed: the file it came from is never read again,
+        so a handle whose source has moved or been removed still builds.
+
+        Without ``config``, both ``start_time`` and ``duration`` are
+        required and ``dt_seconds`` (default ``900.0``) sets the timestep,
+        which must be a finite, positive whole number of seconds. A
+        ``config`` supplies the whole span verbatim and is mutually
+        exclusive with ``start_time``, ``duration`` and ``dt_seconds``.
+
+        ``enable_zip_voltage=True`` runs the defaults tree's voltage-
+        dependent ZIP table (conservation voltage reduction response);
+        ``False`` rewrites every defaults-carried primary equipment row to
+        constant active and reactive power (including custom rows,
+        gas-furnace blower rows, and gas-boiler pump rows), while hard-coded
+        secondary motor rows (``FAN_MOTOR_ZIP``/``LOOP_PUMP_ZIP`` on
+        electric HVAC, AC, and heat pumps) and direct resistive
+        ``P = V^2/R`` deep-sag physics remain outside the defaults table.
+
+        An empty ``hpxml_paths``, a per-home sequence whose length differs
+        from the batch, an invalid simulation span and a negative
+        ``n_threads`` raise ``ValueError``.
+        """
+    def observation_plan(self, fields: Sequence[str]) -> FleetObservationPlan:
+        """Compile the fleet's shared observation layout for ``fields``: one
+        plan per dwelling filling the same ordered row. A field no dwelling
+        carries, or a field the resolver rejects, raises ``ValueError``
+        naming it; an actor telemetry channel must resolve on every dwelling.
+        """
     def step(self) -> list[FleetStepEntry]: ...
     @property
     def build_errors(self) -> list[SteppableBuildError]: ...
     def set_grid_voltage(self, dwelling_index: int, voltage_pu: float) -> None: ...
+    def set_grid_voltages(self, voltages_pu: Buffer) -> None:
+        """Set one grid voltage per dwelling from a C-contiguous float64
+        buffer of shape ``[n_dwellings]``. Every value is validated before
+        any dwelling changes, so a refused vector leaves the fleet untouched.
+        The buffer is read with the GIL released; no other Python thread may
+        access it or an alias until the call returns.
+        """
+    def step_into_buffers(
+        self,
+        outputs: Sequence[tuple[FleetObservationPlan, Buffer]],
+        *,
+        actions: Buffer | None = None,
+        action_plan: ActionPlan | None = None,
+        voltages_pu: Buffer | None = None,
+    ) -> list[FleetStepError]:
+        """Step the fleet once and write each dwelling's observation row into
+        every ``(FleetObservationPlan, buffer)`` output, reading the optional
+        ``actions`` and ``voltages_pu`` buffers in place with the GIL
+        released.
+
+        Every supplied buffer is validated before anything changes: native
+        float64, C-contiguity, alignment when non-empty, writable outputs,
+        exact 1-D/2-D shapes, matching ``actions``/``action_plan`` pairing,
+        and pairwise non-overlap across all input and output buffers. Action
+        rows targeting missing equipment, deadband-band violations, and
+        fleets whose health policy sets ``max_clamped_actions`` are also
+        rejected atomically with ``ValueError`` before any dwelling mutates.
+        The caller contract: no other Python thread may access any supplied
+        buffer or an alias until the call returns.
+
+        Returns one ``FleetStepError`` per failed dwelling or observation
+        (failed rows are filled with NaN) and ``[]`` on a healthy step.
+        """
     def set_grid_voltage_all(self, voltage_pu: float) -> None: ...
     def set_frequency(self, dwelling_index: int, frequency_hz: float) -> None: ...
     def set_frequency_all(self, frequency_hz: float) -> None: ...
@@ -5273,7 +5392,8 @@ class ActionPlan:
 # expected and the received shape, no coercion: the buffer is read in flat
 # row-major order, so a transposed or reshaped view would land its floats
 # on the wrong dwellings. A 1-D buffer of the exact item count is the flat
-# form. action_bounds: one finite (low, high), low <= high, per
+# form. No other thread may access obs_out or an alias until the call returns.
+# action_bounds: one finite (low, high), low <= high, per
 # action_layout column, shared by every dwelling of the call. batch_step
 # compiles its layout via ActionPlan for deterministic sorted target order,
 # so case-variant duplicate fields (for example heat_c and HEAT_C on the
@@ -5320,10 +5440,11 @@ def batch_step(
 # repeated handle would be stepped twice); no dwelling configures
 # health_policy.max_clamped_actions (the parallel execution cannot report the
 # health-policy violation atomically); and the caller guarantees no other
-# thread mutates a dwelling, or the action buffer while the batch reads it,
+# thread mutates a dwelling, and no other thread accesses actions or an alias,
 # for the duration of the call. The first two are
 # checked under the GIL and refused with ValueError. Legacy batch_step is the
-# compatibility path outside these preconditions.
+# compatibility path outside the unique-handle, health-policy, and
+# dwelling-mutation preconditions; both paths require buffer exclusivity.
 #
 # actions, plans and obs_out follow batch_step exactly; plan must be an
 # ActionPlan compiled from the same layout the caller steps.

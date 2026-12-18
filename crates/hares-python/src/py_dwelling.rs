@@ -22,7 +22,6 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyType};
 use rand::SeedableRng;
-use std::slice;
 use std::sync::MutexGuard;
 
 // The exceptions register under the extension module's importable path, so
@@ -1026,11 +1025,12 @@ pub(crate) mod construction_probe {
 /// The one detached construction the Python-facing dwelling constructors
 /// share: the expensive parse+resolve runs with the GIL released, so
 /// parallel callers construct concurrently. Argument extraction stays
-/// attached, before the call, and the closure returns plain Rust values
-/// (`HaresError` crosses as data; the `PyErr` conversion needs the GIL and
-/// happens after). The audited construction path touches no Python-owned
-/// state while released: hares-core, hares-input and hares-output carry no
-/// pyo3 dependency,
+/// attached, before the call, and the closure returns owned `Send` data.
+/// Most constructors return plain Rust values (`HaresError` crosses as data
+/// and converts to `PyErr` after); an owned `PyErr` can cross back too, with
+/// PyO3 reacquiring the GIL if its formatting needs it. The detached section
+/// captures no Python arguments or borrowed Python state: hares-core,
+/// hares-input and hares-output carry no pyo3 dependency,
 /// and the batch callback attaches only to a built dwelling and
 /// re-acquires the GIL itself at delivery.
 pub(crate) fn construct_detached<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
@@ -2327,17 +2327,12 @@ impl PyDwelling {
         plan: &crate::py_gym::PyObservationPlan,
         out: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let buffer = crate::buffer::F64Buffer::get(
+        let mut buffer = crate::buffer::F64Buffer::get(
             out,
             "the observation row must expose a writable float64 buffer protocol view",
             "the observation row must be aligned for float64",
             "the observation row must be C-contiguous",
         )?;
-        if buffer.readonly() {
-            return Err(PyValueError::new_err(
-                "the observation row must be writable",
-            ));
-        }
         if buffer.item_count() != plan.plan.len() {
             return Err(PyValueError::new_err(format!(
                 "the observation row holds {} slots for {} planned fields",
@@ -2353,19 +2348,7 @@ impl PyDwelling {
                 ));
             }
         }
-        // SAFETY: the buffer is writable, C-contiguous, holds the plan's
-        // field count (non-empty in the else branch, so F64Buffer verified
-        // non-null and f64-aligned), and the F64Buffer keeps the export alive
-        // for the synchronous write below.
-        #[expect(
-            unsafe_code,
-            reason = "the buffer is writable, C-contiguous, non-null and f64-aligned when non-empty, and holds the plan's field count; the F64Buffer keeps the export alive for the synchronous write"
-        )]
-        let out_slice = if plan.plan.is_empty() {
-            &mut []
-        } else {
-            unsafe { slice::from_raw_parts_mut(buffer.buf_ptr().cast::<f64>(), plan.plan.len()) }
-        };
+        let out_slice = buffer.as_mut_slice("the observation row must be writable")?;
         let dwelling = self.acquire()?;
         dwelling
             .observe_into(&plan.plan, out_slice)
@@ -3094,9 +3077,7 @@ impl PyDwelling {
     /// generated-schedule dwelling's schedule source set to `None`: the
     /// generated schedule is a function of the inputs and the seed, not
     /// of a document, and the rebuild regenerates it under the same key.
-    /// (The wrapper's own schedule source for such a dwelling is the
-    /// empty-text placeholder the parsed-handle path stores, which parses
-    /// as nothing.)
+    /// A parsed generated-schedule handle already records no file here.
     fn pickle_config(&self) -> DwellingConfig {
         let mut config = self.config.clone();
         if self.blueprint.inputs().schedule.was_generated() {

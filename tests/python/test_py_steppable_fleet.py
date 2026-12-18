@@ -1,21 +1,30 @@
-"""Tests for SteppableFleet Python bindings."""
+"""Tests for SteppableFleet scalar stepping, snapshot/restore, and concurrency."""
 
 from __future__ import annotations
 
-import struct
 import sys
 import threading
-from pathlib import Path
 
 import pytest
+from steppable_fleet_helpers import (
+    BASE_HPXML,
+    BEOPT_HPXML,
+    BEOPT_SCHEDULE,
+    DENVER_EPW,
+    EXAMPLES,
+    PACKAGED_DEFAULTS,
+    step_keys,
+)
 
-from hares import ControlSignal, DwellingConfig, ParsedHpxml, SimulationConfig, SteppableFleet
+from hares import (
+    ControlSignal,
+    DwellingConfig,
+    ParsedHpxml,
+    SimulationConfig,
+    SteppableFleet,
+)
 from hares._hares import HaresSimulationError
 from hares._hares_types import FleetStepEntry
-
-ROOT = Path(__file__).resolve().parents[2]
-EXAMPLES = ROOT / "data" / "examples"
-BASE_HPXML = ROOT / "tests" / "fixtures" / "hpxml" / "ochre_samples" / "base.xml"
 
 # A probability-driven event load, injected into the base home's appliance
 # section so a restored dwelling's reseeded stream reaches observable
@@ -35,7 +44,7 @@ _MICROWAVE_EVENT = (
 
 
 def _build_valid_config(bldg_id: int = 1) -> DwellingConfig:
-    return _home_config(str(EXAMPLES / "BEopt_example.xml"), bldg_id)
+    return _home_config(str(BEOPT_HPXML), bldg_id)
 
 
 def _build_thermostat_config(bldg_id: int = 1) -> DwellingConfig:
@@ -62,31 +71,11 @@ def _build_missing_config(bldg_id: int = 2) -> DwellingConfig:
 def _home_config(hpxml: str | ParsedHpxml, bldg_id: int) -> DwellingConfig:
     return DwellingConfig(
         hpxml=hpxml,
-        schedule=str(EXAMPLES / "BEopt_example_schedule.csv"),
-        weather=str(EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        schedule=str(BEOPT_SCHEDULE),
+        weather=str(DENVER_EPW),
         config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60),
         bldg_id=bldg_id,
     )
-
-
-def _entry_key(entry: FleetStepEntry) -> tuple:
-    """One step entry in a bitwise-comparable form: every float as its
-    IEEE-754 bytes, so signed zero and every ULP are distinguished, not
-    just ``==``-equal."""
-    result = entry.get("result")
-    assert result is not None, "every step of these fixtures succeeds"
-    floats = tuple(
-        sorted(
-            (key, struct.pack("<d", value))
-            for key, value in result.items()
-            if isinstance(value, float)
-        )
-    )
-    return (entry["bldg_id"], result["timestamp"], floats)
-
-
-def _step_keys(fleet: SteppableFleet) -> list[tuple]:
-    return [_entry_key(entry) for entry in fleet.step()]
 
 
 def test_steppable_fleet_exposes_build_errors() -> None:
@@ -237,11 +226,11 @@ def test_full_snapshot_restore_reproduces_the_captured_trajectory_bitwise() -> N
 
     state = fleet.snapshot_state()
     assert isinstance(state, bytes)
-    forward = [_step_keys(fleet) for _ in range(3)]
+    forward = [step_keys(fleet) for _ in range(3)]
 
     fleet.restore_state(state)
     assert fleet.current_step() == 2, "a full restore rewinds the fleet clock"
-    replayed = [_step_keys(fleet) for _ in range(3)]
+    replayed = [step_keys(fleet) for _ in range(3)]
     assert replayed == forward, "the restored trajectory is bitwise the captured one"
 
 
@@ -273,12 +262,12 @@ def test_subset_snapshot_restore_leaves_unselected_dwellings_untouched() -> None
         reference.apply_control(0, "Gas Furnace", control)
         if both:
             reference.apply_control(1, "Gas Furnace", control)
-        return _step_keys(reference)
+        return step_keys(reference)
 
     clean = stepped_then_control(both=False)
     dirty = stepped_then_control(both=True)
     assert dirty != clean, "the queued control changes the selected home's step"
-    assert _step_keys(fleet) == clean, (
+    assert step_keys(fleet) == clean, (
         "the subset restore wiped the selected home's control and left the "
         "unselected home's queued control in place"
     )
@@ -299,9 +288,9 @@ def test_snapshot_indices_accept_sequence_forms_and_unsorted_order() -> None:
         fleet.restore_state(state)
 
     full = fleet.snapshot_state()
-    forward = [_step_keys(fleet) for _ in range(2)]
+    forward = [step_keys(fleet) for _ in range(2)]
     fleet.restore_state(full)
-    assert [_step_keys(fleet) for _ in range(2)] == forward
+    assert [step_keys(fleet) for _ in range(2)] == forward
 
 
 def test_build_errors_survive_snapshot_and_restore() -> None:
@@ -345,7 +334,7 @@ def test_counterfactual_branching_matches_the_continuous_reference_bitwise() -> 
     twin.set_grid_voltage_all(1.05)
     twin.set_frequency_all(61.0)
     twin.set_price_signal_all(0.9)
-    divergent = [_step_keys(twin) for _ in range(3)]
+    divergent = [step_keys(twin) for _ in range(3)]
     assert twin.telemetry(0).grid_frequency_hz == pytest.approx(61.0)
 
     # Branch B: restore and step in lockstep with the continuous reference.
@@ -354,8 +343,8 @@ def test_counterfactual_branching_matches_the_continuous_reference_bitwise() -> 
     assert twin.telemetry(0).grid_frequency_hz == pytest.approx(59.8), (
         "the restore puts the captured frequency override back"
     )
-    restored = [_step_keys(twin) for _ in range(3)]
-    continuous = [_step_keys(reference) for _ in range(3)]
+    restored = [step_keys(twin) for _ in range(3)]
+    continuous = [step_keys(reference) for _ in range(3)]
 
     assert divergent != restored, "the divergent branch left the captured trajectory"
     assert restored == continuous, "the restored branch matches the continuous reference"
@@ -372,12 +361,12 @@ def test_restore_seed_reproduces_equal_seeds_and_diverges_distinct_seeds() -> No
     state = fleet.snapshot_state()
 
     fleet.restore_state(state, seed=7)
-    seven_a = [_step_keys(fleet) for _ in range(5)]
+    seven_a = [step_keys(fleet) for _ in range(5)]
     fleet.restore_state(state, seed=7)
-    assert [_step_keys(fleet) for _ in range(5)] == seven_a, "equal seeds resume alike"
+    assert [step_keys(fleet) for _ in range(5)] == seven_a, "equal seeds resume alike"
 
     fleet.restore_state(state, seed=8)
-    assert [_step_keys(fleet) for _ in range(5)] != seven_a, "distinct seeds diverge"
+    assert [step_keys(fleet) for _ in range(5)] != seven_a, "distinct seeds diverge"
 
 
 @pytest.mark.parametrize(
@@ -467,8 +456,8 @@ def test_incompatible_dwelling_restore_rolls_back_without_changing_the_trajector
         target.restore_state(source.snapshot_state())
 
     assert target.current_step() == 2
-    assert [_step_keys(target) for _ in range(3)] == [
-        _step_keys(reference) for _ in range(3)
+    assert [step_keys(target) for _ in range(3)] == [
+        step_keys(reference) for _ in range(3)
     ]
 
 
@@ -506,9 +495,9 @@ def test_concurrent_step_snapshot_restore_do_not_corrupt() -> None:
     assert len(fleet) == 2
     assert fleet.current_step() <= fleet.total_steps()
     fleet.restore_state(state)
-    forward = [_step_keys(fleet) for _ in range(2)]
+    forward = [step_keys(fleet) for _ in range(2)]
     fleet.restore_state(state)
-    assert [_step_keys(fleet) for _ in range(2)] == forward
+    assert [step_keys(fleet) for _ in range(2)] == forward
 
 
 def _pv_battery_config(bldg_id: int) -> DwellingConfig:
@@ -519,12 +508,12 @@ def _pv_battery_config(bldg_id: int) -> DwellingConfig:
     narrowed SOC window is observable in its telemetry."""
     return DwellingConfig(
         hpxml=str(EXAMPLES / "pv_battery_example.xml"),
-        schedule=str(EXAMPLES / "BEopt_example_schedule.csv"),
-        weather=str(EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        schedule=str(BEOPT_SCHEDULE),
+        weather=str(DENVER_EPW),
         config=SimulationConfig(
             start_time="2019-07-01T12:00:00", duration=7200, time_res=900
         ),
-        defaults=str(ROOT / "python" / "hares" / "defaults"),
+        defaults=str(PACKAGED_DEFAULTS),
         bldg_id=bldg_id,
         overrides={"Battery": {"bms_mode": "Manual"}},
     )

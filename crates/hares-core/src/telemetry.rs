@@ -326,7 +326,7 @@ impl DwellingTelemetry {
 mod tests {
     use super::DwellingTelemetry;
     use super::ObservationWarnOnce;
-    use crate::observation::{HEAT_FLOW_CHANNEL_COUNT, MissingFieldPolicy};
+    use crate::observation::{FieldBinding, HEAT_FLOW_CHANNEL_COUNT, MissingFieldPolicy};
     use chrono::{FixedOffset, TimeZone};
     use std::collections::BTreeMap;
 
@@ -567,6 +567,11 @@ mod tests {
             MissingFieldPolicy::Error,
         )
         .expect("the equipment field resolves");
+        assert!(
+            plan.field_bindings()
+                .all(|binding| binding == FieldBinding::Bound),
+            "a strict plan refuses an absent binding, so every field it holds is bound"
+        );
         let mut out = vec![0.0_f64; 1];
         crate::observation::telemetry_observe_into(&t, &plan, &mut out).expect("the read succeeds");
         assert_eq!(
@@ -591,6 +596,11 @@ mod tests {
             MissingFieldPolicy::NaN,
         )
         .expect("the lenient policy resolves the absent bindings");
+        assert_eq!(
+            plan.field_bindings().collect::<Vec<_>>(),
+            vec![FieldBinding::Missing, FieldBinding::Missing],
+            "the lenient plan reports each absent binding"
+        );
         assert_eq!(
             plan.field_units(),
             vec![hares_types::Unit::Boolean, hares_types::Unit::Watt]

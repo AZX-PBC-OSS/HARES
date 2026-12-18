@@ -3,21 +3,26 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow::record_batch::RecordBatch;
-use hares_fleet::{Coverage, Fleet, FleetReport, FleetResult};
+use hares_fleet::{
+    BatchOutput, BatchStepScratch, Coverage, Fleet, FleetBatchFailure, FleetReport, FleetResult,
+};
 use hares_input::ResStockVersion as IoResStockVersion;
 use pyo3::Python;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError, PyValueError};
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyType};
 use pyo3_arrow::PyTable;
 use tracing::warn;
 
+use crate::buffer::{F64Buffer, buffers_overlap};
 use crate::conversions::naive_chrono_to_py_datetime;
+use crate::py_action_plan::PyActionPlan;
 use crate::py_config::{MAX_CHRONO_SECONDS, PyDwellingConfig, PyHealthPolicy};
 use crate::py_control::PyControlSignal;
 use crate::py_dwelling::HaresSimulationError;
@@ -565,6 +570,15 @@ fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
         | FleetError::RestoreFailed { .. }
         | FleetError::InvalidGridVoltage { .. }
         | FleetError::InvalidGridFrequency { .. }
+        | FleetError::EmptyObservationPlanDwellings
+        | FleetError::UnresolvedObservationField { .. }
+        | FleetError::ObservationPlanRejected { .. }
+        | FleetError::PlanFleetMismatch { .. }
+        | FleetError::BatchVoltageLength { .. }
+        | FleetError::BatchActionLength { .. }
+        | FleetError::BatchOutputLength { .. }
+        | FleetError::BatchClampedActionLimit { .. }
+        | FleetError::ActionRowRejected { .. }
         // Batch/construction-only variants: not returned by SteppableFleet
         // runtime methods, listed explicitly so any new FleetError variant
         // forces a deliberate Python classification at compile time.
@@ -626,6 +640,54 @@ impl PyAlignment {
     }
 }
 
+/// The frozen fleet-wide observation layout: one ordered field list
+/// resolved against every home, the handle a batch step fills its output
+/// buffers from.
+#[pyclass(name = "FleetObservationPlan", frozen)]
+pub struct PyFleetObservationPlan {
+    pub(crate) plan: Arc<hares_fleet::FleetObservationPlan>,
+}
+
+#[pymethods]
+impl PyFleetObservationPlan {
+    /// The number of dwellings the plan resolves against.
+    #[getter]
+    pub fn n_dwellings(&self) -> usize {
+        self.plan.batch().n_dwellings()
+    }
+
+    /// The number of fields each observed row fills.
+    #[getter]
+    pub fn n_fields(&self) -> usize {
+        self.plan.batch().n_fields()
+    }
+
+    /// The plan's field names, in plan order.
+    #[getter]
+    pub fn fields(&self) -> Vec<String> {
+        self.plan.batch().fields().to_vec()
+    }
+
+    /// The fields' unit symbols, in plan order.
+    #[getter]
+    pub fn field_units(&self) -> Vec<String> {
+        self.plan
+            .batch()
+            .field_units()
+            .iter()
+            .map(|unit| unit.symbol().to_string())
+            .collect()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FleetObservationPlan(n_dwellings={}, n_fields={})",
+            self.n_dwellings(),
+            self.n_fields()
+        )
+    }
+}
+
 /// The owned copy of one dwelling's successful step: the scalars the
 /// result dict carries and the per-zone temperature pairs. Built while
 /// the fleet's locks are held, read while the GIL is held.
@@ -648,21 +710,54 @@ struct PyFleetStepEntry {
     result: Result<PyFleetStepData, String>,
 }
 
+/// The failure of a detached steppable call: either a poisoned internal
+/// lock (which poisons the binding for later calls) or a fleet error.
+enum SteppableCallError {
+    Mutex(String),
+    Fleet(hares_fleet::FleetError),
+}
+
 #[pyclass(name = "SteppableFleet")]
 pub struct PySteppableFleet {
     fleet: Mutex<hares_fleet::SteppableFleet>,
-    /// The per-dwelling results the fleet's step loop writes in place:
-    /// the buffer the loop reuses across steps, so the binding's
-    /// steady state pays no zone-temperature allocation per
-    /// dwelling-step. The fleet's roster is fixed at construction and
-    /// every slot is fully overwritten before any read on the success
-    /// path, so no mutation point can leak a stale result.
-    step_results: Mutex<Vec<std::result::Result<hares_core::StepResult, hares_fleet::SimError>>>,
+    /// The fleet's reusable stepping scratch: the per-dwelling results both
+    /// `step` and `step_into_buffers` write in place, the per-home prepared
+    /// action rows, and the last step's failures. The fleet's roster is fixed
+    /// at construction and every slot is fully overwritten before any read on
+    /// the success path, so no mutation point can leak a stale result.
+    scratch: Mutex<BatchStepScratch>,
     poisoned: AtomicBool,
     build_errors: Vec<hares_fleet::DwellingBuildError>,
 }
 
 impl PySteppableFleet {
+    /// The binding's one fleet hand-off: warn about every home that failed
+    /// to build and keep the errors for `build_errors`.
+    fn from_constructed(
+        fleet: hares_fleet::SteppableFleet,
+        build_errors: Vec<hares_fleet::DwellingBuildError>,
+    ) -> Self {
+        if !build_errors.is_empty() {
+            warn!(
+                "SteppableFleet initialized with {} build failure(s)",
+                build_errors.len()
+            );
+            for err in &build_errors {
+                warn!(
+                    bldg_id = err.bldg_id,
+                    error = err.message,
+                    "dwelling failed during SteppableFleet init"
+                );
+            }
+        }
+        Self {
+            fleet: Mutex::new(fleet),
+            scratch: Mutex::new(hares_fleet::BatchStepScratch::default()),
+            poisoned: AtomicBool::new(false),
+            build_errors,
+        }
+    }
+
     fn acquire(&self) -> PyResult<std::sync::MutexGuard<'_, hares_fleet::SteppableFleet>> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(PyRuntimeError::new_err(
@@ -679,6 +774,164 @@ impl PySteppableFleet {
             ))
         })
     }
+
+    /// Locks the fleet and then its scratch under the binding's fixed lock
+    /// order `fleet -> scratch`, so concurrent steppers cannot wedge.
+    fn lock_step_state(
+        &self,
+    ) -> std::result::Result<
+        (
+            std::sync::MutexGuard<'_, hares_fleet::SteppableFleet>,
+            std::sync::MutexGuard<'_, BatchStepScratch>,
+        ),
+        String,
+    > {
+        let fleet = self.fleet.lock().map_err(|e| {
+            format!(
+                "steppable fleet state is corrupted (internal panic: {e}); \
+                 create a new SteppableFleet instance"
+            )
+        })?;
+        let scratch = self.scratch.lock().map_err(|e| {
+            format!(
+                "steppable fleet scratch is corrupted (internal panic: {e}); \
+                 create a new SteppableFleet instance"
+            )
+        })?;
+        Ok((fleet, scratch))
+    }
+
+    /// Maps a detached stepping outcome to Python: a poisoned lock marks the
+    /// binding dead so later calls fail fast, while a fleet error keeps its
+    /// documented Python classification.
+    fn finish_step_call<T>(
+        &self,
+        result: std::result::Result<T, SteppableCallError>,
+    ) -> PyResult<T> {
+        result.map_err(|error| match error {
+            SteppableCallError::Mutex(message) => {
+                self.poisoned.store(true, Ordering::SeqCst);
+                PyRuntimeError::new_err(message)
+            }
+            SteppableCallError::Fleet(err) => steppable_error_to_py_err(err),
+        })
+    }
+
+    /// The engine-only dual-output batch step for the release benchmark: the
+    /// same `SteppableFleet::step_batch_into` call `step_into_buffers` drives
+    /// after its Python buffer-protocol validation, over precompiled fleet
+    /// plans and caller-owned slices, with the GIL left held and no Python
+    /// list handoff. Registered nowhere on the Python class; exposed through
+    /// `bench_api` so the benchmark can compare the engine's own cost with
+    /// the Python buffer path's.
+    #[doc(hidden)]
+    pub fn bench_step_dual_outputs(
+        &self,
+        meter: (&PyFleetObservationPlan, &mut [f64]),
+        diagnostic: (&PyFleetObservationPlan, &mut [f64]),
+        voltages_pu: Option<&[f64]>,
+        actions: Option<(&PyActionPlan, &[f64])>,
+    ) -> PyResult<()> {
+        let (mut fleet, mut scratch) =
+            self.finish_step_call(self.lock_step_state().map_err(SteppableCallError::Mutex))?;
+        let mut outputs = [
+            BatchOutput {
+                plan: meter.0.plan.as_ref(),
+                out: meter.1,
+            },
+            BatchOutput {
+                plan: diagnostic.0.plan.as_ref(),
+                out: diagnostic.1,
+            },
+        ];
+        let action_rows = actions.map(|(plan, rows)| (plan.plan.as_ref(), rows));
+        fleet
+            .step_batch_into(&mut outputs, voltages_pu, action_rows, &mut scratch)
+            .map_err(steppable_error_to_py_err)?;
+        if let Some(failure) = scratch.failures().first() {
+            return Err(PyRuntimeError::new_err(format!(
+                "the benchmark batch step failed at dwelling {}: {}",
+                failure.dwelling_index, failure.error
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Validates that `buffer` holds `n_dwellings` rows of `width` columns in
+/// either the flat 1-D form `[n_dwellings * width]` or the declared 2-D form
+/// `[n_dwellings, width]`.
+fn validate_rows_shape(
+    buffer: &F64Buffer,
+    role: &'static str,
+    index: Option<usize>,
+    n_dwellings: usize,
+    width: usize,
+) -> PyResult<()> {
+    let expected = n_dwellings.checked_mul(width).ok_or_else(|| {
+        let label = match index {
+            Some(index) => format!("the {role} buffer at index {index}"),
+            None => format!("the {role} buffer"),
+        };
+        PyValueError::new_err(format!(
+            "{label} cannot hold {n_dwellings} dwellings of {width} columns: the size overflows"
+        ))
+    })?;
+    let shape_matches = match buffer.dimensions() {
+        1 => buffer.shape() == [expected],
+        2 => buffer.shape() == [n_dwellings, width],
+        _ => false,
+    };
+    if buffer.item_count() != expected || !shape_matches {
+        let label = match index {
+            Some(index) => format!("the {role} buffer at index {index}"),
+            None => format!("the {role} buffer"),
+        };
+        return Err(PyValueError::new_err(format!(
+            "{label} has shape {:?} and {} values for {n_dwellings} dwellings of {width} \
+             columns: expected shape [{n_dwellings}, {width}] or flat [{expected}]",
+            buffer.shape(),
+            buffer.item_count(),
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that `buffer` holds one value per dwelling in the exact 1-D
+/// shape `[n_dwellings]`.
+fn validate_voltages_shape(buffer: &F64Buffer, n_dwellings: usize) -> PyResult<()> {
+    if buffer.dimensions() != 1
+        || buffer.shape() != [n_dwellings]
+        || buffer.item_count() != n_dwellings
+    {
+        return Err(PyValueError::new_err(format!(
+            "the voltages_pu buffer has shape {:?} and {} values for {n_dwellings} dwellings: \
+             expected shape [{n_dwellings}]",
+            buffer.shape(),
+            buffer.item_count(),
+        )));
+    }
+    Ok(())
+}
+
+/// Converts the batch step's per-home failures into the Python list of
+/// `FleetStepError` dicts. A healthy step passes an empty slice, so the one
+/// empty list object is the binding's only Python allocation.
+fn batch_failures_to_py(py: Python<'_>, failures: &[FleetBatchFailure]) -> PyResult<Py<PyList>> {
+    let list = PyList::empty(py);
+    for failure in failures {
+        let item = PyDict::new(py);
+        item.set_item(intern!(py, "dwelling_index"), failure.dwelling_index)?;
+        item.set_item(intern!(py, "bldg_id"), failure.bldg_id)?;
+        item.set_item(intern!(py, "error"), failure.error.as_str())?;
+        item.set_item(intern!(py, "skipped"), failure.skipped)?;
+        match failure.observation_index {
+            Some(index) => item.set_item(intern!(py, "observation_index"), index)?,
+            None => item.set_item(intern!(py, "observation_index"), py.None())?,
+        }
+        list.append(item)?;
+    }
+    Ok(list.unbind())
 }
 
 #[pymethods]
@@ -699,25 +952,87 @@ impl PySteppableFleet {
         let (fleet, build_errors) =
             hares_fleet::SteppableFleet::from_configs(dwelling_configs, thread_count)
                 .map_err(to_py_err)?;
-        if !build_errors.is_empty() {
-            warn!(
-                "SteppableFleet initialized with {} build failure(s)",
-                build_errors.len()
-            );
-            for err in &build_errors {
-                warn!(
-                    bldg_id = err.bldg_id,
-                    error = err.message,
-                    "dwelling failed during SteppableFleet init"
-                );
-            }
-        }
-        Ok(Self {
-            fleet: Mutex::new(fleet),
-            step_results: Mutex::new(Vec::new()),
-            poisoned: AtomicBool::new(false),
-            build_errors,
-        })
+        Ok(Self::from_constructed(fleet, build_errors))
+    }
+
+    /// Build one steppable fleet from a batch of HPXML documents.
+    ///
+    /// `hpxml_paths` holds one path (or `ParsedHpxml` handle) per home.
+    /// `weather_paths` is one path or `ParsedWeather` broadcast over every
+    /// home, or one entry per home. `schedule_paths` is absent (a schedule
+    /// generated from the default profiles), one path or `ParsedSchedule`
+    /// broadcast over every home, or one entry per home; a sequence entry
+    /// may be `None` for a generated schedule on that home. `defaults`
+    /// supplies the shared defaults directory path or `ParsedDefaults` handle
+    /// (the packaged defaults tree when omitted). `bldg_ids` defaults to each
+    /// document's zero-based position. `overrides` is one dict (or `None`)
+    /// per home. An already-parsed handle is used as parsed: the file it came
+    /// from is never read again, so a handle whose source has moved or been
+    /// removed still builds.
+    ///
+    /// Without a `config`, both `start_time` and `duration` are required and
+    /// `dt_seconds` (default 900) sets the timestep; a `config` supplies the
+    /// whole span verbatim and is mutually exclusive with those three
+    /// keywords. `enable_zip_voltage` selects the defaults tree's
+    /// voltage-dependent ZIP table (`True`) or rewrites every defaults-carried
+    /// primary equipment row to constant active and reactive power, including
+    /// custom rows, gas-furnace blower rows, and gas-boiler pump rows
+    /// (`False`). Hard-coded secondary motor rows (`FAN_MOTOR_ZIP` and
+    /// `LOOP_PUMP_ZIP` on electric HVAC, AC, and heat pumps) and direct
+    /// resistive `P = V^2/R` deep-sag physics remain outside the defaults
+    /// table either way.
+    #[classmethod]
+    #[pyo3(signature = (
+        hpxml_paths,
+        weather_paths,
+        *,
+        start_time = None,
+        duration = None,
+        dt_seconds = None,
+        config = None,
+        enable_zip_voltage = true,
+        n_threads = 0,
+        schedule_paths = None,
+        defaults = None,
+        bldg_ids = None,
+        overrides = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hpxml_batch(
+        _cls: &Bound<'_, PyType>,
+        hpxml_paths: &Bound<'_, PyAny>,
+        weather_paths: &Bound<'_, PyAny>,
+        start_time: Option<&str>,
+        duration: Option<crate::py_config::WholeSeconds>,
+        dt_seconds: Option<f64>,
+        config: Option<crate::py_config::PySimulationConfig>,
+        enable_zip_voltage: bool,
+        n_threads: isize,
+        schedule_paths: Option<&Bound<'_, PyAny>>,
+        defaults: Option<&Bound<'_, PyAny>>,
+        bldg_ids: Option<&Bound<'_, PyAny>>,
+        overrides: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let thread_count = normalize_thread_count(Some(n_threads))?;
+        let inputs = crate::py_fleet_batch::resolve_batch_inputs(
+            hpxml_paths,
+            weather_paths,
+            start_time,
+            duration,
+            dt_seconds,
+            config,
+            schedule_paths,
+            defaults,
+            bldg_ids,
+            overrides,
+        )?;
+        let (fleet, build_errors) = crate::py_fleet_batch::build_fleet(
+            _cls.py(),
+            inputs,
+            enable_zip_voltage,
+            thread_count,
+        )?;
+        Ok(Self::from_constructed(fleet, build_errors))
     }
 
     pub fn step(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
@@ -727,29 +1042,16 @@ impl PySteppableFleet {
                  create a new SteppableFleet instance",
             ));
         }
-        enum StepOutcome {
-            Mutex(String),
-            Fleet(hares_fleet::FleetError),
-        }
-        let entries = py
-            .detach(|| -> Result<Vec<PyFleetStepEntry>, StepOutcome> {
-                let mut fleet = self.fleet.lock().map_err(|e| {
-                    StepOutcome::Mutex(format!(
-                        "steppable fleet state is corrupted (internal panic: {e}); \
-                         create a new SteppableFleet instance"
-                    ))
-                })?;
-                // The fleet's lock guards the step and the reads beside
-                // it; the results' lock guards the reused buffer the
-                // loop writes in place. This is the only site that takes
-                // both, always in this order.
-                let mut results = self.step_results.lock().map_err(|e| {
-                    StepOutcome::Mutex(format!(
-                        "steppable fleet results are corrupted (internal panic: {e}); \
-                         create a new SteppableFleet instance"
-                    ))
-                })?;
-                fleet.step_into(&mut results).map_err(StepOutcome::Fleet)?;
+        let entries = self.finish_step_call(py.detach(
+            || -> std::result::Result<Vec<PyFleetStepEntry>, SteppableCallError> {
+                let (mut fleet, mut scratch) =
+                    self.lock_step_state().map_err(SteppableCallError::Mutex)?;
+                // One stepping path serves both Python entry points: the
+                // shared scratch carries the reused step results.
+                fleet
+                    .step_batch_into(&mut [], None, None, &mut scratch)
+                    .map_err(SteppableCallError::Fleet)?;
+                let results = scratch.step_results();
                 // The building ids come from an infallible iterator over
                 // the homes; every home in the fleet has one.
                 let bldg_ids = fleet.bldg_ids();
@@ -794,18 +1096,9 @@ impl PySteppableFleet {
                         },
                     })
                     .collect();
-                drop(results);
                 Ok(entries)
-            })
-            .map_err(|outcome| match outcome {
-                StepOutcome::Mutex(message) => {
-                    // The fleet mutex is poisoned: mark the fleet as dead
-                    // so subsequent calls fail fast.
-                    self.poisoned.store(true, Ordering::SeqCst);
-                    PyRuntimeError::new_err(message)
-                }
-                StepOutcome::Fleet(err) => steppable_error_to_py_err(err),
-            })?;
+            },
+        ))?;
 
         // The dicts are built from the owned copies the detached step
         // took under the fleet's locks: one step's data, whatever other
@@ -859,6 +1152,247 @@ impl PySteppableFleet {
             list.append(item)?;
         }
         Ok(list.unbind())
+    }
+
+    /// Compiles the fleet's shared observation layout for `fields`: one plan
+    /// per dwelling filling the same ordered row, with channels only some
+    /// homes carry writing their declared placeholder.
+    pub fn observation_plan(&self, fields: &Bound<'_, PyAny>) -> PyResult<PyFleetObservationPlan> {
+        if fields.is_instance_of::<pyo3::types::PyString>() {
+            return Err(PyValueError::new_err(
+                "fields must be a sequence of field names, not a single string",
+            ));
+        }
+        let fields = fields.extract::<Vec<String>>().map_err(|_| {
+            PyValueError::new_err("fields must be a sequence of field-name strings")
+        })?;
+        let fleet = self.acquire()?;
+        let plan = fleet
+            .observation_plan(&fields)
+            .map_err(steppable_error_to_py_err)?;
+        Ok(PyFleetObservationPlan {
+            plan: Arc::new(plan),
+        })
+    }
+
+    /// Sets one grid voltage per dwelling from a C-contiguous `float64`
+    /// buffer of shape `[n_dwellings]`. Every value is validated before any
+    /// dwelling changes, so a refused vector leaves the fleet untouched. The
+    /// buffer is read with the GIL released; no other Python thread may access
+    /// it or an alias until this call returns.
+    pub fn set_grid_voltages(
+        &self,
+        py: Python<'_>,
+        voltages_pu: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let n_dwellings = {
+            let fleet = self.acquire()?;
+            fleet.len()
+        };
+        let buffer = F64Buffer::get(
+            voltages_pu,
+            "the voltages_pu buffer must expose a float64 buffer protocol view",
+            "the voltages_pu buffer must be aligned for float64",
+            "the voltages_pu buffer must be C-contiguous",
+        )?;
+        validate_voltages_shape(&buffer, n_dwellings)?;
+        let voltages = buffer.as_slice();
+        let result = py.detach(|| {
+            let mut fleet = self.acquire()?;
+            fleet
+                .set_grid_voltages(voltages)
+                .map_err(steppable_error_to_py_err)
+        });
+        drop(buffer);
+        result
+    }
+
+    /// Steps the fleet once and writes every dwelling's observation row into
+    /// each `(FleetObservationPlan, buffer)` output, reading the optional
+    /// `actions` and `voltages_pu` buffers in place.
+    ///
+    /// Every supplied buffer is validated before the GIL is released: native
+    /// `float64`, C-contiguity, alignment when non-empty, writable outputs,
+    /// exact 1-D/2-D shapes, consistent `actions`/`action_plan` pairing, and
+    /// pairwise non-overlap across all input and output buffers. The caller
+    /// contract: no other Python thread may access any supplied buffer or an
+    /// alias of it until this call returns.
+    ///
+    /// The returned list carries one `FleetStepError` dict per failed
+    /// dwelling or failed observation and is empty on a healthy step, with no
+    /// per-home Python allocations on the healthy path.
+    #[pyo3(signature = (outputs, *, actions=None, action_plan=None, voltages_pu=None))]
+    pub fn step_into_buffers(
+        &self,
+        py: Python<'_>,
+        outputs: &Bound<'_, PyAny>,
+        actions: Option<&Bound<'_, PyAny>>,
+        action_plan: Option<PyRef<'_, PyActionPlan>>,
+        voltages_pu: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyList>> {
+        let action_plan: Option<Arc<hares_core::ActionPlan>> = match (actions, &action_plan) {
+            (Some(_), None) => {
+                return Err(PyValueError::new_err(
+                    "actions requires action_plan: supply both or neither",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "action_plan requires actions: supply both or neither",
+                ));
+            }
+            (Some(_), Some(plan)) => Some(Arc::clone(&plan.plan)),
+            (None, None) => None,
+        };
+
+        let (n_dwellings, fleet_id) = {
+            let fleet = self.acquire()?;
+            (fleet.len(), fleet.fleet_id())
+        };
+
+        let items = outputs.extract::<Vec<Bound<'_, PyAny>>>().map_err(|_| {
+            PyValueError::new_err(
+                "outputs must be a sequence of (FleetObservationPlan, buffer) pairs",
+            )
+        })?;
+        let mut plan_handles: Vec<Arc<hares_fleet::FleetObservationPlan>> =
+            Vec::with_capacity(items.len());
+        let mut output_buffers: Vec<F64Buffer> = Vec::with_capacity(items.len());
+        for (index, item) in items.into_iter().enumerate() {
+            let (plan, buffer_obj) = item
+                .extract::<(Py<PyFleetObservationPlan>, Bound<'_, PyAny>)>()
+                .map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "outputs[{index}] must be a (FleetObservationPlan, buffer) pair"
+                    ))
+                })?;
+            let plan = Arc::clone(&plan.bind(py).borrow().plan);
+            if plan.fleet_id() != fleet_id {
+                return Err(steppable_error_to_py_err(
+                    hares_fleet::FleetError::PlanFleetMismatch {
+                        plan: plan.fleet_id(),
+                        fleet: fleet_id,
+                    },
+                ));
+            }
+            let buffer = F64Buffer::get(
+                &buffer_obj,
+                "the output buffer must expose a writable float64 buffer protocol view",
+                "the output buffer must be aligned for float64",
+                "the output buffer must be C-contiguous",
+            )?;
+            if buffer.readonly() {
+                return Err(PyValueError::new_err(format!(
+                    "the output buffer at index {index} must be writable"
+                )));
+            }
+            validate_rows_shape(
+                &buffer,
+                "output",
+                Some(index),
+                n_dwellings,
+                plan.batch().n_fields(),
+            )?;
+            plan_handles.push(plan);
+            output_buffers.push(buffer);
+        }
+
+        let voltage_buffer = match voltages_pu {
+            None => None,
+            Some(obj) => {
+                let buffer = F64Buffer::get(
+                    obj,
+                    "the voltages_pu buffer must expose a float64 buffer protocol view",
+                    "the voltages_pu buffer must be aligned for float64",
+                    "the voltages_pu buffer must be C-contiguous",
+                )?;
+                validate_voltages_shape(&buffer, n_dwellings)?;
+                Some(buffer)
+            }
+        };
+
+        let action_buffer = match (actions, &action_plan) {
+            (Some(obj), Some(plan)) => {
+                let buffer = F64Buffer::get(
+                    obj,
+                    "the actions buffer must expose a float64 buffer protocol view",
+                    "the actions buffer must be aligned for float64",
+                    "the actions buffer must be C-contiguous",
+                )?;
+                validate_rows_shape(&buffer, "actions", None, n_dwellings, plan.n_columns())?;
+                Some(buffer)
+            }
+            _ => None,
+        };
+
+        for i in 0..output_buffers.len() {
+            for j in (i + 1)..output_buffers.len() {
+                if buffers_overlap(&output_buffers[i], &output_buffers[j]) {
+                    return Err(PyValueError::new_err(format!(
+                        "the output buffers at indices {i} and {j} must not overlap: one step \
+                         fills every output from the same state"
+                    )));
+                }
+            }
+            if let Some(voltages) = &voltage_buffer
+                && buffers_overlap(&output_buffers[i], voltages)
+            {
+                return Err(PyValueError::new_err(format!(
+                    "the output buffer at index {i} must not overlap the voltages_pu buffer: \
+                     the batch reads the voltages while writing the observations"
+                )));
+            }
+            if let Some(actions) = &action_buffer
+                && buffers_overlap(&output_buffers[i], actions)
+            {
+                return Err(PyValueError::new_err(format!(
+                    "the output buffer at index {i} must not overlap the actions buffer: the \
+                     batch reads the actions while writing the observations"
+                )));
+            }
+        }
+        if let (Some(voltages), Some(actions)) = (&voltage_buffer, &action_buffer)
+            && buffers_overlap(voltages, actions)
+        {
+            return Err(PyValueError::new_err(
+                "the voltages_pu buffer and the actions buffer must not overlap",
+            ));
+        }
+
+        let mut output_slices: Vec<&mut [f64]> = Vec::with_capacity(output_buffers.len());
+        for buffer in &mut output_buffers {
+            output_slices.push(buffer.as_mut_slice("an output buffer must be writable")?);
+        }
+        let voltage_slice = voltage_buffer.as_ref().map(F64Buffer::as_slice);
+        let action_slice = action_buffer.as_ref().map(F64Buffer::as_slice);
+
+        let result = py.detach(
+            move || -> std::result::Result<Vec<FleetBatchFailure>, SteppableCallError> {
+                let (mut fleet, mut scratch) =
+                    self.lock_step_state().map_err(SteppableCallError::Mutex)?;
+                let mut batch_outputs: Vec<BatchOutput<'_>> = plan_handles
+                    .iter()
+                    .zip(output_slices)
+                    .map(|(plan, out)| BatchOutput {
+                        plan: plan.as_ref(),
+                        out,
+                    })
+                    .collect();
+                let action_rows = match (&action_plan, action_slice) {
+                    (Some(plan), Some(rows)) => Some((plan.as_ref(), rows)),
+                    _ => None,
+                };
+                fleet
+                    .step_batch_into(&mut batch_outputs, voltage_slice, action_rows, &mut scratch)
+                    .map_err(SteppableCallError::Fleet)?;
+                Ok(scratch.failures().to_vec())
+            },
+        );
+        drop(output_buffers);
+        drop(voltage_buffer);
+        drop(action_buffer);
+        let failures = self.finish_step_call(result)?;
+        batch_failures_to_py(py, &failures)
     }
 
     pub fn set_grid_voltage(
@@ -1083,9 +1617,10 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::path::PathBuf;
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use hares_core::{DwellingConfig, DwellingSettings};
+    use hares_fleet::FleetBatchFailure;
     use hares_input::{DefaultsSource, Frequency, InputSource, Selection, WeatherInput};
     use hares_types::HaresError;
     use hares_types::panic_hook::PanicHookGuard;
@@ -1093,9 +1628,10 @@ mod tests {
     use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
     use pyo3::pybacked::PyBackedBytes;
     use pyo3::types::PyTypeMethods;
-    use pyo3::types::{PyAnyMethods, PyBytes, PyCapsule};
+    use pyo3::types::{PyAnyMethods, PyBytes, PyCapsule, PyDict, PyList, PyTuple};
     use pyo3_arrow::PyTable;
 
+    use super::batch_failures_to_py;
     use super::normalize_thread_count;
     use super::steppable_error_to_py_err;
     use super::{PyFleetResult, PySteppableFleet};
@@ -1187,6 +1723,73 @@ mod tests {
                         message: "out of band".to_string(),
                     },
                     "InvalidGridFrequency",
+                ),
+                (
+                    hares_fleet::FleetError::EmptyObservationPlanDwellings,
+                    "EmptyObservationPlanDwellings",
+                ),
+                (
+                    hares_fleet::FleetError::UnresolvedObservationField {
+                        field: "battery_soc".to_string(),
+                    },
+                    "UnresolvedObservationField",
+                ),
+                (
+                    hares_fleet::FleetError::ObservationPlanRejected {
+                        index: 1,
+                        bldg_id: 7,
+                        source: HaresError::Control(
+                            "unknown telemetry field key `battery_socc`".to_string(),
+                        ),
+                    },
+                    "ObservationPlanRejected",
+                ),
+                (
+                    hares_fleet::FleetError::PlanFleetMismatch { plan: 2, fleet: 3 },
+                    "PlanFleetMismatch",
+                ),
+                (
+                    hares_fleet::FleetError::BatchVoltageLength {
+                        expected: 2,
+                        got: 3,
+                    },
+                    "BatchVoltageLength",
+                ),
+                (
+                    hares_fleet::FleetError::BatchActionLength {
+                        dwellings: 2,
+                        width: 1,
+                        got: 3,
+                    },
+                    "BatchActionLength",
+                ),
+                (
+                    hares_fleet::FleetError::BatchOutputLength {
+                        observation_index: 0,
+                        dwellings: 2,
+                        width: 1,
+                        got: 3,
+                    },
+                    "BatchOutputLength",
+                ),
+                (
+                    hares_fleet::FleetError::BatchClampedActionLimit {
+                        index: 1,
+                        bldg_id: 7,
+                    },
+                    "BatchClampedActionLimit",
+                ),
+                (
+                    hares_fleet::FleetError::ActionRowRejected {
+                        index: 1,
+                        bldg_id: 7,
+                        source: hares_core::ActionRowError::Dwelling {
+                            source: HaresError::Equipment(
+                                "equipment 'Thermostat' not found".to_string(),
+                            ),
+                        },
+                    },
+                    "ActionRowRejected",
                 ),
             ] {
                 assert_maps_to::<PyValueError>(py, err, label);
@@ -1318,7 +1921,7 @@ mod tests {
         assert!(errors.is_empty(), "every manifest home builds");
         PySteppableFleet {
             fleet: Mutex::new(fleet),
-            step_results: Mutex::new(Vec::new()),
+            scratch: Mutex::new(hares_fleet::BatchStepScratch::default()),
             poisoned: AtomicBool::new(false),
             build_errors: Vec::new(),
         }
@@ -1367,6 +1970,168 @@ mod tests {
                     .expect("subclass check"),
                 "restore_state on a poisoned lock is a RuntimeError, got: {restore:?}"
             );
+        });
+    }
+
+    /// A poisoned scratch lock is the documented `RuntimeError` on both the
+    /// `step` and `step_into_buffers` paths; locking the fleet first and then
+    /// the scratch keeps the binding's fixed lock order on every call.
+    #[test]
+    fn poisoned_scratch_lock_raises_runtime_error() {
+        let _guard = PanicHookGuard::new();
+
+        fn poison_scratch(fleet: &PySteppableFleet) {
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = fleet.scratch.lock().expect("the scratch lock is fresh");
+                panic!("poison the scratch lock");
+            }));
+            assert!(poisoned.is_err(), "the poisoning panic unwinds and poisons");
+        }
+
+        fn assert_runtime_error(py: Python<'_>, err: &pyo3::PyErr, label: &str) {
+            assert!(
+                err.get_type(py)
+                    .is_subclass_of::<PyRuntimeError>()
+                    .expect("subclass check"),
+                "{label} on a poisoned scratch is a RuntimeError, got: {err:?}"
+            );
+        }
+
+        Python::attach(|py| {
+            let step_fleet = steppable_same_offset_fleet();
+            poison_scratch(&step_fleet);
+            let step = step_fleet
+                .step(py)
+                .expect_err("a poisoned scratch refuses to step");
+            assert_runtime_error(py, &step, "step");
+            assert!(step_fleet.poisoned.load(Ordering::SeqCst));
+
+            let batch_fleet = steppable_same_offset_fleet();
+            let n_dwellings = batch_fleet
+                .acquire()
+                .expect("the fleet lock is fresh")
+                .len();
+            let fields = PyList::new(py, ["total_power_w"]).expect("field list");
+            let plan = batch_fleet
+                .observation_plan(fields.as_any())
+                .expect("the observation plan compiles");
+            let plan = pyo3::Py::new(py, plan).expect("the plan wraps");
+            let buffer = numpy::PyArray2::<f64>::zeros(py, (n_dwellings, 1), false);
+            let pair = PyTuple::new(py, [plan.into_any(), buffer.clone().into_any().unbind()])
+                .expect("the output pair");
+            let outputs = PyList::new(py, [pair]).expect("output list");
+            poison_scratch(&batch_fleet);
+            let err = batch_fleet
+                .step_into_buffers(py, outputs.as_any(), None, None, None)
+                .expect_err("a poisoned scratch refuses to step into buffers");
+            assert_runtime_error(py, &err, "step_into_buffers");
+            assert!(batch_fleet.poisoned.load(Ordering::SeqCst));
+            let written: Vec<u8> = buffer
+                .as_any()
+                .call_method0("tobytes")
+                .expect("tobytes")
+                .extract()
+                .expect("bytes");
+            assert_eq!(
+                written,
+                vec![0_u8; 8 * n_dwellings],
+                "a refused call writes nothing"
+            );
+        });
+    }
+
+    /// The batch failures cross to Python as `FleetStepError` dicts carrying
+    /// every field, with a healthy empty failure set yielding an empty list.
+    #[test]
+    fn batch_failures_become_python_step_error_dicts() {
+        Python::attach(|py| {
+            let failures = [
+                FleetBatchFailure {
+                    dwelling_index: 1,
+                    bldg_id: 7,
+                    error: "step failed".to_string(),
+                    skipped: false,
+                    observation_index: None,
+                },
+                FleetBatchFailure {
+                    dwelling_index: 0,
+                    bldg_id: 6,
+                    error: "observation failed".to_string(),
+                    skipped: true,
+                    observation_index: Some(2),
+                },
+            ];
+            let list = batch_failures_to_py(py, &failures).expect("the list builds");
+            let list = list.bind(py);
+            assert_eq!(list.len().expect("list length"), 2);
+
+            let first = list
+                .get_item(0)
+                .expect("first entry")
+                .cast_into::<PyDict>()
+                .expect("the first entry is a dict");
+            assert_eq!(
+                first
+                    .get_item("dwelling_index")
+                    .expect("key present")
+                    .extract::<usize>()
+                    .expect("usize"),
+                1
+            );
+            assert_eq!(
+                first
+                    .get_item("bldg_id")
+                    .expect("key present")
+                    .extract::<i64>()
+                    .expect("i64"),
+                7
+            );
+            assert_eq!(
+                first
+                    .get_item("error")
+                    .expect("key present")
+                    .extract::<String>()
+                    .expect("string"),
+                "step failed"
+            );
+            assert!(
+                !first
+                    .get_item("skipped")
+                    .expect("key present")
+                    .extract::<bool>()
+                    .expect("bool")
+            );
+            assert!(
+                first
+                    .get_item("observation_index")
+                    .expect("key present")
+                    .is_none(),
+                "a step failure carries observation_index None"
+            );
+
+            let second = list
+                .get_item(1)
+                .expect("second entry")
+                .cast_into::<PyDict>()
+                .expect("the second entry is a dict");
+            assert!(
+                second
+                    .get_item("skipped")
+                    .expect("key present")
+                    .extract::<bool>()
+                    .expect("bool")
+            );
+            assert_eq!(
+                second
+                    .get_item("observation_index")
+                    .expect("key present")
+                    .extract::<usize>()
+                    .expect("usize"),
+                2
+            );
+
+            let empty = batch_failures_to_py(py, &[]).expect("empty list builds");
+            assert_eq!(empty.bind(py).len().expect("empty list length"), 0);
         });
     }
 

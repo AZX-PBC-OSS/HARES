@@ -4,7 +4,10 @@
 use super::batch::*;
 use super::resstock::*;
 use super::steppable::*;
-use super::{FleetError, HomeStatus, SimError, cached_fleet_pool, home_status};
+use super::{
+    BatchOutput, BatchStepScratch, FleetError, FleetObservationPlan, HomeStatus, SimError,
+    cached_fleet_pool, home_status,
+};
 
 use crate::fold::{
     Alignment, FleetReport, FleetResult, HomeFoldAlignment, HomeFoldState, ReducerFeed,
@@ -12,20 +15,20 @@ use crate::fold::{
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::dwelling::SiteOffsetResolution;
 use hares_core::{
-    Actor, Dwelling, DwellingConfig, DwellingSettings, Provenance, RunHealth, RunResult,
-    SimulationEngine, StepResult, WarmupOutcome,
+    ActionPlan, Actor, Dwelling, DwellingConfig, DwellingSettings, Provenance, RunHealth,
+    RunResult, SimulationEngine, StepResult, WarmupOutcome,
 };
 use hares_input::{
     DefaultsSource, InputSource, ResStockBuilding, ResStockVersion, SimulationConfig, WeatherInput,
 };
 use hares_output::reduce::PeriodCalendar;
 use hares_types::panic_hook::{self, PanicHookGuard, record_double_panic_prevented};
-use hares_types::{ControlSignal, HaresError, PriceSignal};
+use hares_types::{ControlCapabilities, ControlSignal, HaresError, PriceSignal};
 
 use hares_control::DispatchRequest;
 use hares_types::{
-    Aggregation, EnumLabels, EnvironmentState, Sampling, Telemetry, TelemetryField, Unit,
-    VariableKind,
+    AcrossHomes, Aggregation, EnumLabels, EnvironmentState, Sampling, Telemetry, TelemetryField,
+    Unit, VariableKind,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -52,8 +55,10 @@ mod fixture_start;
 mod lut_gap_defaults;
 
 mod alignment;
+mod batch_stepping;
 mod construction;
 mod folding;
+mod observation;
 mod resstock;
 mod snapshot;
 mod stepping;
@@ -66,6 +71,25 @@ mod stepping;
 /// test) execute the tests on shared threads, so every test here holds
 /// the lock for its whole body and the samples read the counters alone.
 static PARSE_COUNT_EXCLUSIVITY: Mutex<()> = Mutex::new(());
+
+/// The exclusivity locks every test that builds or steps a fleet holds: the
+/// coverage build runs the suite in one process on shared threads, the
+/// step-handoff allocation witness's accumulator is process-global, and the
+/// parse-count measurements assert exact deltas of the process-global parse
+/// counters, so a sibling construction or step between samples would corrupt
+/// them.
+fn exclusive() -> (
+    std::sync::MutexGuard<'static, ()>,
+    std::sync::MutexGuard<'static, ()>,
+) {
+    let step = FLEET_STEP_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let parse = PARSE_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    (step, parse)
+}
 
 /// A root no test creates and a non-root user cannot: every path under it
 /// is missing, and nothing can be written there.
@@ -256,6 +280,122 @@ fn build_missing_configs(count: usize) -> Vec<DwellingConfig> {
         .collect()
 }
 
+/// The unit tests' shared schedule and weather files in `dir`.
+fn write_fleet_inputs(dir: &Path) {
+    write_temp_file(&dir.join("schedule.csv"), &build_schedule_csv());
+    write_temp_file(&dir.join("weather.epw"), &build_epw_8760());
+}
+
+/// One home of a roster: the sample HPXML at `hpxml`, on the shared
+/// schedule, weather, defaults and time grid.
+fn roster_home(
+    dir: &Path,
+    hpxml: PathBuf,
+    bldg_id: i64,
+    overrides: Option<serde_json::Value>,
+) -> DwellingConfig {
+    let mut settings = DwellingSettings::new(
+        simulation_config(dir.join(format!("output-{bldg_id}.csv"))),
+        overrides,
+        bldg_id,
+        None,
+    );
+    // The roster's reports stay in memory: no home writes a file, so a
+    // stepped fleet leaves nothing behind and its homes restore from
+    // checkpoints.
+    for report in &mut settings.sim_config.reports {
+        report.destination = hares_input::Destination::Memory;
+    }
+    DwellingConfig {
+        hpxml: InputSource::Path(hpxml),
+        schedule: Some(InputSource::Path(dir.join("schedule.csv"))),
+        weather: WeatherInput::Path(dir.join("weather.epw")),
+        defaults: DefaultsSource::directory(repo_defaults_path()),
+        settings,
+    }
+}
+
+/// The sample HPXML fixtures' directory.
+fn sample_fixtures() -> PathBuf {
+    repo_root().join("tests/fixtures/hpxml/ochre_samples")
+}
+
+/// Builds a fleet from `homes`, asserting every home built.
+fn steppable_roster(dir: &Path, homes: Vec<DwellingConfig>) -> SteppableFleet {
+    write_fleet_inputs(dir);
+    let (fleet, build_errors) =
+        SteppableFleet::from_configs(homes, 0).expect("every sample home builds");
+    assert!(
+        build_errors.is_empty(),
+        "every sample home builds: {build_errors:?}"
+    );
+    fleet
+}
+
+/// The battery home's declared management policy: an automatic
+/// self-consumption BMS, which seeds the battery management actor the
+/// actor-channel tests read.
+fn battery_bms_overrides() -> Option<serde_json::Value> {
+    Some(serde_json::json!({
+        "Battery": {
+            "bms_mode": {"SelfConsumption": {
+                "min_soc": 0.1,
+                "max_soc": 1.0,
+                "solar_only_charging": false,
+                "surplus_deadband_w": 0.0
+            }}
+        }
+    }))
+}
+
+/// A mixed roster: dwelling 0 the plain sample, dwelling 1 the PV+battery
+/// sample, which publishes a battery management actor and carries the
+/// battery and PV equipment the plain home does not.
+fn mixed_roster_fleet(dir: &Path) -> SteppableFleet {
+    steppable_roster(
+        dir,
+        vec![
+            roster_home(dir, fixture_hpxml_path(), 1, None),
+            roster_home(
+                dir,
+                sample_fixtures().join("base-pv-battery.xml"),
+                2,
+                battery_bms_overrides(),
+            ),
+        ],
+    )
+}
+
+/// Every dwelling's checkpoint as JSON text: the fleet-wide witness that a
+/// refused call mutated no dwelling at all.
+fn checkpoints(fleet: &SteppableFleet) -> Vec<String> {
+    fleet
+        .dwellings
+        .iter()
+        .map(|dwelling| {
+            let checkpoint = dwelling.save_checkpoint().expect("the checkpoint saves");
+            let value = serde_json::to_value(&checkpoint).expect("the checkpoint is JSON-safe");
+            serde_json::to_string(&value).expect("the value serializes")
+        })
+        .collect()
+}
+
+/// The first equipment that accepts a thermostat setpoint, so a queued
+/// control reaches real physics.
+fn thermostat_name(fleet: &SteppableFleet, index: usize) -> String {
+    fleet
+        .equipment_descriptors(index)
+        .expect("the dwelling exists")
+        .into_iter()
+        .find(|descriptor| {
+            descriptor
+                .control_capabilities
+                .contains(ControlCapabilities::THERMAL_SETPOINT)
+        })
+        .expect("the fixture home has a thermostat")
+        .name
+}
+
 /// The default fleet report for the unit tests: every variable the
 /// homes' tier 0 declares, folded to quarter hours.
 fn test_report() -> crate::fold::FleetReport {
@@ -434,4 +574,49 @@ fn label_text(ms: i64) -> String {
         .naive_utc()
         .format("%Y-%m-%dT%H:%M:%S")
         .to_string()
+}
+
+/// A tracing writer capturing formatted events into a shared buffer, so
+/// unit tests can assert on tracing emissions on the calling thread.
+#[derive(Clone)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CapturedLogWriter(Arc::clone(&self.0))
+    }
+}
+
+struct CapturedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flush()
+    }
+}
+
+/// Run `f` under a capturing tracing subscriber at `max_level` and return
+/// the formatted log output emitted on the calling thread.
+fn captured_logs(max_level: tracing::Level, f: impl FnOnce()) -> String {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(max_level)
+        .with_ansi(false)
+        .with_writer(CapturedLog(Arc::clone(&buf)))
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    let captured = buf.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    String::from_utf8(captured).expect("the log buffer is utf-8")
 }

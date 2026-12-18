@@ -45,7 +45,9 @@ pub mod telemetry;
 #[path = "../../../tests/support/temp_file.rs"]
 mod temp_file;
 
-pub use action_plan::{ActionColumn, ActionPlan, ActionPlanError, PreparedActionRow};
+pub use action_plan::{
+    ActionColumn, ActionPlan, ActionPlanError, ActionRowError, PreparedActionRow,
+};
 pub use actor::{Actor, ActorEquipment, ActorInterest, ActorTarget};
 pub use actor_registry::{ActorConfig, ActorFactory, ActorRegistry};
 pub use checkpoint::CHECKPOINT_VERSION;
@@ -72,7 +74,7 @@ pub use health::{
     ClosureRow, EnergyClosureReport, RunHealth, WarmupOutcome, WarmupResiduals, ZoneClosureRow,
 };
 pub use input_schema::input_schema;
-pub use observation::ObservationPlan;
+pub use observation::{FieldBinding, MissingFieldPolicy, ObservationPlan};
 pub use rand_chacha::ChaCha8Rng;
 pub use replay::{RecordedBuild, Replay};
 pub use resolved::{

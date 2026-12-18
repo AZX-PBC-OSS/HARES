@@ -187,33 +187,37 @@ pub(crate) enum SetpointSide {
 
 /// What a plan build does when a field's binding target is absent from the
 /// observation surface. The strict single-dwelling plan refuses the field
-/// ([`Self::Error`]); a fleet batch plan resolves it to a
-/// [`ObservationKind::Missing`] source so one dwelling's absent channel
-/// does not fail the whole batch.
+/// ([`Self::Error`]); a fleet batch plan compiles every dwelling under
+/// [`Self::NaN`] so one home's absent channel does not fail the whole batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MissingFieldPolicy {
+pub enum MissingFieldPolicy {
     /// Refuse the field at plan build, naming it.
     Error,
-    /// Resolve the field to [`ObservationKind::Missing`] with its fill.
-    ///
-    /// No production plan selects it yet: the planned fleet batch plan is
-    /// its first caller, so the production build expects it dead and the
-    /// expectation retires the moment one selects it. The plan tests build
-    /// it directly, which is why the expectation is scoped to non-test
-    /// builds.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "planned seam: the fleet batch plan is the first caller to select the lenient policy"
-        )
-    )]
+    /// Resolve the field to its channel's placeholder instead of refusing
+    /// the plan: an absent power channel writes `0.0` (it carries no
+    /// flow), and every other absent channel's state is unknown, so it
+    /// writes `NaN`. The compiled plan reports which fields took the
+    /// placeholder through [`ObservationPlan::field_bindings`].
     NaN,
 }
 
-/// The placeholder a [`ObservationKind::Missing`] source writes: a missing
-/// power or energy channel carries no flow ([`Self::Zero`]); every other
-/// missing channel's value is unknown ([`Self::Nan`]).
+/// How one planned field bound against the dwelling the plan was built
+/// from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldBinding {
+    /// The field resolved to a concrete source this dwelling carries.
+    Bound,
+    /// The dwelling does not carry the field's target: a
+    /// [`MissingFieldPolicy::NaN`] plan fills the channel's placeholder,
+    /// and the strict [`MissingFieldPolicy::Error`] plan refuses the field
+    /// instead.
+    Missing,
+}
+
+/// The placeholder an absent field writes under
+/// [`MissingFieldPolicy::NaN`]: a missing power or flow channel carries no
+/// flow ([`Self::Zero`]); every other missing channel's value is unknown
+/// ([`Self::Nan`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MissingObservation {
     Zero,
@@ -730,6 +734,19 @@ impl ObservationPlan {
     #[must_use]
     pub fn field_units(&self) -> Vec<hares_types::Unit> {
         self.sources.iter().map(ObservationSource::unit).collect()
+    }
+
+    /// One binding per planned field, in plan order: whether the field
+    /// bound to a concrete source on the dwelling this plan was built
+    /// from, or resolved to the lenient placeholder because the dwelling
+    /// does not carry its target. Every binding is
+    /// [`FieldBinding::Bound`] unless the plan was built under
+    /// [`MissingFieldPolicy::NaN`].
+    pub fn field_bindings(&self) -> impl Iterator<Item = FieldBinding> + '_ {
+        self.sources.iter().map(|source| match source.kind {
+            ObservationKind::Missing { .. } => FieldBinding::Missing,
+            _ => FieldBinding::Bound,
+        })
     }
 
     /// The number of fields the plan fills.

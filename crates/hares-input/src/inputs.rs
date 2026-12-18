@@ -4,7 +4,7 @@
 //! unique input: a handle parsed once is reused by reference, and the
 //! blueprint build reads the shared handles, never the files again.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -1268,6 +1268,20 @@ impl ParsedDefaults {
                 sorted.join(", ")
             )));
         }
+        self.replace_file(relative_path, source)
+    }
+
+    /// The tree with one file replaced, the caller having established that
+    /// the file is one the handle carries. The replacement re-parses that
+    /// file's own group over the shared tables: a single-table file (the ZIP
+    /// table) needs nothing from the base tree, so a handle whose tree has
+    /// been moved or deleted still takes it, while a directory-grouped file
+    /// re-reads its siblings from the base.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the replacement's content fails to parse.
+    fn replace_file(&self, relative_path: &str, source: InputSource) -> Result<Self, HaresError> {
         let mut files = self.source.files.clone();
         files.insert(relative_path.to_string(), source.clone());
         let base = self.source.base.clone();
@@ -1310,12 +1324,49 @@ impl ParsedDefaults {
         })
     }
 
+    /// Every ZIP equipment class this tree resolves: the canonical
+    /// [`hares_physics::zip::ZIP_CLASS_NAMES`] plus every row the loaded
+    /// store carries, including a custom row an earlier
+    /// `zip_parameters.toml` replacement added. The keys are normalized the
+    /// way [`Self::with_zip_overrides`] looks a class up.
+    ///
+    /// A caller that wants one row applied to every class (for example
+    /// constant-power coefficients across the board) starts here and passes
+    /// the resulting map to [`Self::with_zip_overrides`]; enumerating only
+    /// the canonical names would leave a custom row voltage-dependent.
+    #[must_use]
+    pub fn effective_zip_classes(&self) -> BTreeSet<String> {
+        self.effective_zip_rows().into_keys().collect()
+    }
+
+    /// The tree's effective ZIP table before any override: every canonical
+    /// class plus every row the loaded store carries, the domain
+    /// [`Self::with_zip_overrides`] merges onto.
+    fn effective_zip_rows(&self) -> BTreeMap<String, ZipLoad> {
+        let mut rows: BTreeMap<String, ZipLoad> = hares_physics::zip::ZIP_CLASS_NAMES
+            .iter()
+            .map(|&name| {
+                let row = hares_physics::zip::zip_defaults_for_class(name)
+                    .expect("ZIP_CLASS_NAMES contains only classes with canonical rows");
+                (normalize_equipment_key(name), row)
+            })
+            .collect();
+        rows.extend(
+            self.store
+                .zip_rows()
+                .iter()
+                .map(|(key, row)| (key.clone(), *row)),
+        );
+        rows
+    }
+
     /// The tree with class-level ZIP rows overridden: each named class's
     /// effective row (the packaged row, or an earlier `zip_parameters.toml`
     /// replacement's) has the override's present fields merged onto it, the
     /// merged table is validated, serialized deterministically to TOML, and
-    /// applied through [`Self::with_file`], so the override travels the same
-    /// provenance and replay path as any other defaults replacement.
+    /// applied as the tree's `zip_parameters.toml` replacement, so the
+    /// override travels the same provenance and replay path as any other
+    /// defaults replacement.
     ///
     /// # Errors
     ///
@@ -1330,26 +1381,7 @@ impl ParsedDefaults {
         if overrides.is_empty() {
             return Ok(self.clone());
         }
-        let store = self.store();
-        // A ZIP replacement is a partial effective overlay at equipment
-        // resolution: an omitted class still has its canonical row. Seed
-        // from that complete domain table, then overlay every effective row
-        // from the store (including any custom row an earlier replacement
-        // added) before merging the requested fields.
-        let mut merged: BTreeMap<String, ZipLoad> = hares_physics::zip::ZIP_CLASS_NAMES
-            .iter()
-            .map(|&name| {
-                let row = hares_physics::zip::zip_defaults_for_class(name)
-                    .expect("ZIP_CLASS_NAMES contains only classes with canonical rows");
-                (normalize_equipment_key(name), row)
-            })
-            .collect();
-        merged.extend(
-            store
-                .zip_rows()
-                .iter()
-                .map(|(key, row)| (key.clone(), *row)),
-        );
+        let mut merged = self.effective_zip_rows();
         for (class_name, override_zip) in overrides {
             let key = normalize_equipment_key(class_name);
             let Some(base) = merged.get(&key).copied() else {
@@ -1378,7 +1410,11 @@ impl ParsedDefaults {
                 "the ZIP override table could not be serialized: {err}"
             ))
         })?;
-        self.with_file("zip_parameters.toml", InputSource::Text(toml_text.into()))
+        // The generated replacement is the ZIP table itself: the handle
+        // knows it carries that file, so the replacement does not enumerate
+        // the base tree and a handle whose tree is gone still takes the
+        // override.
+        self.replace_file("zip_parameters.toml", InputSource::Text(toml_text.into()))
     }
 
     /// [`Self::with_zip_overrides`] for one class: the thin wrapper over the
@@ -1550,6 +1586,60 @@ impl ParsedInputsCache {
         self.schedules.evict_ready();
     }
 
+    /// The weather handle for `weather`, parsed once per unique input.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the weather file fails to parse.
+    pub fn parsed_weather(&self, weather: &WeatherInput) -> Result<Arc<ParsedWeather>, HaresError> {
+        self.weather
+            .get_or_try_init(weather.identity(), || ParsedWeather::parse(weather))
+    }
+
+    /// The defaults handle for `defaults`, loaded once per unique tree.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the defaults tree fails to load.
+    pub fn parsed_defaults(
+        &self,
+        defaults: &DefaultsSource,
+    ) -> Result<Arc<ParsedDefaults>, HaresError> {
+        self.defaults
+            .get_or_try_init(defaults.identity(), || ParsedDefaults::parse(defaults))
+    }
+
+    /// The HPXML handle for `hpxml`, parsed once per unique document.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the document fails to parse.
+    pub fn parsed_hpxml(&self, hpxml: &InputSource) -> Result<Arc<ParsedHpxml>, HaresError> {
+        self.hpxml
+            .get_or_try_init(hpxml.identity(), || ParsedHpxml::parse(hpxml))
+    }
+
+    /// The schedule handle for the `schedule` source, parsed once per
+    /// unique source and weather offset (a schedule's offset-less
+    /// timestamps resolve against the weather's).
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the schedule fails to parse.
+    pub fn parsed_schedule(
+        &self,
+        schedule: &InputSource,
+        weather: &ParsedWeather,
+    ) -> Result<Arc<ParsedSchedule>, HaresError> {
+        let key = (
+            schedule.identity(),
+            weather.meta().timezone_offset_h.to_bits(),
+        );
+        self.schedules.get_or_try_init(key, || {
+            ParsedSchedule::parse(schedule, Some(weather.meta()))
+        })
+    }
+
     /// The inputs one config's blueprint is built from: every unique
     /// input parsed once across the cache's lifetime, the rest shared by
     /// reference.
@@ -1565,25 +1655,11 @@ impl ParsedInputsCache {
         defaults: &DefaultsSource,
         generation: Option<ScheduleGeneration>,
     ) -> Result<ParsedInputs, HaresError> {
-        let weather_handle = self
-            .weather
-            .get_or_try_init(weather.identity(), || ParsedWeather::parse(weather))?;
-        let defaults_handle = self
-            .defaults
-            .get_or_try_init(defaults.identity(), || ParsedDefaults::parse(defaults))?;
-        let hpxml_handle = self
-            .hpxml
-            .get_or_try_init(hpxml.identity(), || ParsedHpxml::parse(hpxml))?;
+        let weather_handle = self.parsed_weather(weather)?;
+        let defaults_handle = self.parsed_defaults(defaults)?;
+        let hpxml_handle = self.parsed_hpxml(hpxml)?;
         let schedule_handle = match schedule {
-            Some(source) => {
-                let key = (
-                    source.identity(),
-                    weather_handle.meta().timezone_offset_h.to_bits(),
-                );
-                Some(self.schedules.get_or_try_init(key, || {
-                    ParsedSchedule::parse(source, Some(weather_handle.meta()))
-                })?)
-            }
+            Some(source) => Some(self.parsed_schedule(source, &weather_handle)?),
             None => None,
         };
         ParsedInputs::from_handles(
@@ -3467,6 +3543,88 @@ mod tests {
         );
     }
 
+    /// A handle owns its tree: once the tree it was loaded from is gone, the
+    /// generated ZIP replacement still applies, and applies what the same
+    /// override produces over the packaged tree.
+    #[test]
+    fn with_zip_overrides_applies_to_a_handle_whose_tree_is_gone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tree = dir.path().join("defaults");
+        copy_tree(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
+            &tree,
+        );
+        let handle = ParsedDefaults::parse(&DefaultsSource::directory(tree.clone()))
+            .expect("the copied tree loads");
+        std::fs::remove_dir_all(&tree).expect("the source tree is removed");
+
+        let overrides = BTreeMap::from([("Indoor Lighting".to_string(), override_zip(0.9))]);
+        let replaced = handle
+            .with_zip_overrides(&overrides)
+            .expect("the generated replacement needs no base tree");
+        let expected = repo_defaults()
+            .with_zip_overrides(&overrides)
+            .expect("the packaged tree takes the same override");
+
+        for class in ["Indoor Lighting", "Refrigerator", "Air Conditioner"] {
+            assert_eq!(
+                replaced.store().zip_params(class),
+                expected.store().zip_params(class),
+                "class {class} resolves to the same row either way"
+            );
+        }
+        let replacement = replaced
+            .record()
+            .files
+            .get("zip_parameters.toml")
+            .expect("the override is recorded as a replacement");
+        assert_eq!(
+            replacement.read_text().expect("the replacement reads"),
+            expected
+                .record()
+                .files
+                .get("zip_parameters.toml")
+                .expect("the packaged tree records the same replacement")
+                .read_text()
+                .expect("the replacement reads"),
+            "the generated replacement's provenance is byte-identical"
+        );
+    }
+
+    /// Every file of `source` into `target`, recursively.
+    fn copy_tree(source: &Path, target: &Path) {
+        std::fs::create_dir_all(target).expect("create the copy's directory");
+        for entry in std::fs::read_dir(source).expect("read the source directory") {
+            let entry = entry.expect("read the directory entry");
+            let path = entry.path();
+            let destination = target.join(entry.file_name());
+            if path.is_dir() {
+                copy_tree(&path, &destination);
+            } else {
+                std::fs::copy(&path, &destination).expect("copy the file");
+            }
+        }
+    }
+
+    /// The caller-supplied replacement path is validated against the files
+    /// the tree carries, so a mistyped path fails closed naming the known
+    /// files rather than silently replacing nothing.
+    #[test]
+    fn with_file_rejects_a_path_the_tree_does_not_carry() {
+        let err = repo_defaults()
+            .with_file("not_a_defaults_file.toml", InputSource::Text("".into()))
+            .expect_err("an unknown replacement path must fail closed");
+        assert!(
+            err.to_string()
+                .contains("is not a file the defaults tree carries"),
+            "the error names the contract: {err}"
+        );
+        assert!(
+            err.to_string().contains("zip_parameters.toml"),
+            "the error lists the known files: {err}"
+        );
+    }
+
     #[test]
     fn with_zip_for_class_matches_with_zip_overrides() {
         let source = repo_defaults();
@@ -3483,5 +3641,109 @@ mod tests {
             via_class.store().zip_params("Indoor Lighting"),
             via_map.store().zip_params("Indoor Lighting")
         );
+    }
+
+    // ── effective_zip_classes ──────────────────────────────────────────────
+
+    /// The tree's ZIP class domain is every canonical class plus every row
+    /// the store carries, so a custom row a replacement added is part of the
+    /// domain an all-class override must cover.
+    #[test]
+    fn effective_zip_classes_cover_canonical_and_custom_rows() {
+        let with_custom = defaults_with_custom_microwave_row();
+        let classes = with_custom.effective_zip_classes();
+        for name in hares_physics::zip::ZIP_CLASS_NAMES {
+            let key = normalize_equipment_key(name);
+            assert!(
+                classes.contains(&key),
+                "the canonical class {name:?} ({key}) must be in the domain"
+            );
+        }
+        assert!(
+            classes.contains("microwave"),
+            "the custom row the replacement added must be in the domain"
+        );
+        assert_eq!(
+            classes.len(),
+            hares_physics::zip::ZIP_CLASS_NAMES.len() + 1,
+            "the domain is the canonical classes plus the one custom row"
+        );
+    }
+
+    /// One constant-power row applied across the whole domain covers the
+    /// custom row too, travels the standard generated-replacement provenance
+    /// path, and re-loads as the same voltage-independent table.
+    #[test]
+    fn with_zip_overrides_across_effective_classes_covers_custom_rows() {
+        let with_custom = defaults_with_custom_microwave_row();
+        let overrides: BTreeMap<String, ZipOverride> = with_custom
+            .effective_zip_classes()
+            .into_iter()
+            .map(|class| (class, constant_power_override()))
+            .collect();
+        let replaced = with_custom
+            .with_zip_overrides(&overrides)
+            .expect("the domain-wide override applies");
+
+        let assert_constant = |defaults: &ParsedDefaults, class: &str| {
+            let row = defaults
+                .store()
+                .zip_params(class)
+                .copied()
+                .unwrap_or_else(|| panic!("class {class} resolves"));
+            assert_eq!(
+                (row.zp, row.ip, row.pp, row.zq, row.iq, row.pq),
+                (0.0, 0.0, 1.0, 0.0, 0.0, 1.0),
+                "class {class} must be constant power after the override"
+            );
+        };
+        assert_constant(&replaced, "microwave");
+        assert_constant(&replaced, "refrigerator");
+
+        let replacement = replaced
+            .record()
+            .files
+            .get("zip_parameters.toml")
+            .expect("the override is recorded as a generated replacement");
+        assert!(
+            replacement
+                .read_text()
+                .expect("the replacement reads")
+                .contains("microwave"),
+            "the generated replacement carries the custom row"
+        );
+        let reparsed =
+            ParsedDefaults::parse(replaced.record()).expect("the generated replacement re-loads");
+        assert_constant(&reparsed, "microwave");
+        assert_constant(&reparsed, "indoor_lighting");
+    }
+
+    /// The packaged table plus one row for a class outside
+    /// [`hares_physics::zip::ZIP_CLASS_NAMES`]: the custom equipment row an
+    /// all-class override must reach.
+    fn defaults_with_custom_microwave_row() -> ParsedDefaults {
+        let packaged =
+            std::fs::read_to_string(repo_root().join("python/hares/defaults/zip_parameters.toml"))
+                .expect("the packaged zip table reads");
+        let custom = format!(
+            "{packaged}\n[microwave]\nzp = 0.5\nip = 0.5\npp = 0.0\n\
+             zq = 0.5\niq = 0.5\npq = 0.0\npf = 0.9\n"
+        );
+        repo_defaults()
+            .with_file("zip_parameters.toml", InputSource::Text(custom.into()))
+            .expect("the replacement with the custom row loads")
+    }
+
+    fn constant_power_override() -> ZipOverride {
+        ZipOverride {
+            zp: Some(0.0),
+            ip: Some(0.0),
+            pp: Some(1.0),
+            zq: Some(0.0),
+            iq: Some(0.0),
+            pq: Some(1.0),
+            pf: None,
+            v0: None,
+        }
     }
 }

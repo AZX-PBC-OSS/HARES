@@ -2084,6 +2084,11 @@ pub struct Dwelling {
     test_panic_on_step: bool,
     #[cfg(debug_assertions)]
     test_assert_panic_on_step: bool,
+    /// Test-only: once armed, causes every [`Dwelling::observe_into`] call to
+    /// panic so the caller's per-home isolation of a panicking observation can
+    /// be exercised.
+    #[cfg(any(test, debug_assertions))]
+    test_observe_panic: bool,
     /// Test-only: causes the next thermal invariant check in
     /// [`check_step_invariants`](Self::check_step_invariants) to receive deliberately
     /// broken balance terms, forcing `InvariantViolation { check_name: "thermal_balance" }`.
@@ -3937,6 +3942,8 @@ fn assemble_from_blueprint_with_seed(
         #[cfg(debug_assertions)]
         test_assert_panic_on_step: false,
         #[cfg(any(test, debug_assertions))]
+        test_observe_panic: false,
+        #[cfg(any(test, debug_assertions))]
         test_thermal_invariant_failure: false,
         #[cfg(any(test, debug_assertions))]
         test_hvac_negative_energy_failure: false,
@@ -4390,6 +4397,14 @@ impl Dwelling {
     #[cfg(debug_assertions)]
     pub fn set_test_assert_panic(&mut self) {
         self.test_assert_panic_on_step = true;
+    }
+
+    /// Test-only hook: arms a persistent flag that causes every
+    /// [`Dwelling::observe_into`] call to panic, the fault a batch observation
+    /// pass isolates per home.
+    #[cfg(any(test, debug_assertions))]
+    pub fn set_test_observe_panic(&mut self) {
+        self.test_observe_panic = true;
     }
 
     /// Test-only hook: causes the thermal invariant check in the next
@@ -5655,6 +5670,46 @@ impl Dwelling {
     /// `HaresError::Control` naming the first field that resolves to
     /// nothing this dwelling carries.
     pub fn observation_plan(&self, fields: &[String]) -> Result<ObservationPlan> {
+        self.observation_plan_with_policy(fields, MissingFieldPolicy::Error)
+    }
+
+    /// [`Self::observation_plan`] under an explicit missing-field policy:
+    /// the strict [`MissingFieldPolicy::Error`] refuses a field whose
+    /// target this dwelling does not carry, while
+    /// [`MissingFieldPolicy::NaN`] plans it as that channel's placeholder
+    /// (one home's absent channel does not fail a fleet's shared layout).
+    /// The result reports each field's binding through
+    /// [`ObservationPlan::field_bindings`].
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Control` naming the first field whose name resolves to
+    /// nothing under `policy` (a typo, an unknown end use or heat-flow
+    /// pathway, or an ambiguous bare EV alias).
+    pub fn observation_plan_with_policy(
+        &self,
+        fields: &[String],
+        policy: MissingFieldPolicy,
+    ) -> Result<ObservationPlan> {
+        let mut warned = ObservationWarnOnce::default();
+        self.observation_plan_with_policy_and_warn(fields, policy, &mut warned)
+    }
+
+    /// [`Self::observation_plan_with_policy`] sharing a caller-owned
+    /// [`ObservationWarnOnce`] gate, so compiling one field list across every
+    /// dwelling in a fleet emits each throttled actor-telemetry warning once
+    /// per batch instead of once per dwelling.
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Control` naming the first field whose name resolves to
+    /// nothing under `policy`.
+    pub fn observation_plan_with_policy_and_warn(
+        &self,
+        fields: &[String],
+        policy: MissingFieldPolicy,
+        warned: &mut ObservationWarnOnce,
+    ) -> Result<ObservationPlan> {
         // The plan's zone names and ids come from the assembly-time
         // read-back, the same zones the telemetry snapshot reports, so the
         // live and snapshot executors resolve a field to the same zone.
@@ -5703,8 +5758,7 @@ impl Dwelling {
             actors: actor_channels.into_iter().collect(),
         };
         let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
-        let mut warned = ObservationWarnOnce::default();
-        ObservationPlan::from_surface(&surface, &refs, &mut warned, MissingFieldPolicy::Error)
+        ObservationPlan::from_surface(&surface, &refs, warned, policy)
     }
 
     /// Writes the planned observation into `out`, allocation-free: the
@@ -5720,6 +5774,11 @@ impl Dwelling {
     /// count, or when a planned actor channel no longer resolves (the
     /// plan froze a field the dwelling's actors no longer publish).
     pub fn observe_into(&self, plan: &ObservationPlan, out: &mut [f64]) -> Result<()> {
+        #[cfg(any(test, debug_assertions))]
+        assert!(
+            !self.test_observe_panic,
+            "test-induced panic in Dwelling::observe_into()"
+        );
         if out.len() != plan.len() {
             return Err(HaresError::Control(format!(
                 "the observation buffer holds {} slots for {} planned fields",

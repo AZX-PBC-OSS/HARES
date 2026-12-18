@@ -28,6 +28,7 @@ mod py_dwelling;
 mod py_enums;
 mod py_equipment;
 mod py_fleet;
+mod py_fleet_batch;
 mod py_gym;
 mod py_hvac;
 mod py_inputs;
@@ -63,6 +64,7 @@ pub mod bench_api {
     pub use crate::py_action_plan::PyActionPlan;
     pub use crate::py_config::{PySimulationConfig, PyWarmupArg, WholeSeconds};
     pub use crate::py_dwelling::PyDwelling;
+    pub use crate::py_fleet::{PyFleetObservationPlan, PySteppableFleet};
     pub use crate::py_gym::{PyObservationPlan, batch_step_py, batch_step_with_plan_py};
     pub use crate::py_inputs::PyParsedWeather;
 }
@@ -93,7 +95,10 @@ use py_equipment::{
     PyBattery, PyCoreOutput, PyEquipment, PyEquipmentDescriptor, PyEv, PyPortDeclaration,
     PyProtocolBridge, PyPv, PyPvSoilingConfig, PyTelemetryField,
 };
-use py_fleet::{PyAlignment, PyCoverage, PyFleet, PyFleetReport, PyFleetResult, PySteppableFleet};
+use py_fleet::{
+    PyAlignment, PyCoverage, PyFleet, PyFleetObservationPlan, PyFleetReport, PyFleetResult,
+    PySteppableFleet,
+};
 use py_metrics::{
     PyEfficiencyMetrics, PyEnvelopeComponentLoadsKwh, PyGasEnergyMetrics, PyGridInteractionMetrics,
     PyPeakPowerKw, PyRollingPeakKw, PyRunMetrics, PyTotalEnergyKwh,
@@ -179,6 +184,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStepPorts>()?;
     m.add_class::<PyFleet>()?;
     m.add_class::<PySteppableFleet>()?;
+    m.add_class::<PyFleetObservationPlan>()?;
     m.add_class::<PyFleetReport>()?;
     m.add_class::<PyFleetResult>()?;
     m.add_class::<py_fleet::PyFleetTable>()?;
