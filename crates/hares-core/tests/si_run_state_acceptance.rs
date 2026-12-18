@@ -340,23 +340,35 @@ fn the_removed_gas_constant_key_names_its_replacement() {
 }
 
 /// `observation_name_kw_names_its_replacement`:
-/// `to_observation_vec(&["total_power_kw"])` fails naming `total_power_w`.
+/// `to_observation_vec(&["total_power_kw"])` fails naming `total_power_w`,
+/// and the SI-hint rejections name each replacement's own unit.
 #[test]
 fn observation_name_kw_names_its_replacement() {
     let mut dwelling = der_pv_battery_900s();
     dwelling.step().expect("a step");
     let telemetry = dwelling.telemetry().expect("telemetry after a step");
-    let err = telemetry
-        .observation_vec(
-            &["total_power_kw"],
-            &mut hares_core::ObservationWarnOnce::default(),
-        )
-        .expect_err("the pre-rename key is rejected");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("total_power_w"),
-        "the error names the replacement key total_power_w: {msg}"
-    );
+    for (field, expected_key, expected_unit) in [
+        ("total_power_kw", "total_power_w", "watts (SI)"),
+        ("panel_headroom_kw", "panel_headroom_w", "watts (SI)"),
+        (
+            "panel_headroom_kva",
+            "panel_headroom_va",
+            "volt-amperes (SI)",
+        ),
+    ] {
+        let err = telemetry
+            .observation_vec(&[field], &mut hares_core::ObservationWarnOnce::default())
+            .expect_err("the pre-rename key is rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(expected_key),
+            "the error names the replacement key {expected_key}: {msg}"
+        );
+        assert!(
+            msg.contains(expected_unit),
+            "the error names the replacement unit {expected_unit}: {msg}"
+        );
+    }
 }
 
 /// `observer_fields_hold_their_named_unit` (`observe` feature): on

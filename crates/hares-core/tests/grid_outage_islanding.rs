@@ -439,6 +439,58 @@ fn outage_without_backup_deenergizes_bus_and_drops_loads() {
     );
 }
 
+/// Panel headroom reads the raw utility voltage, so both the dead-bus outage
+/// step and the islanded step report an exactly zeroed pair even though the
+/// island holds the bus at nominal voltage.
+#[test]
+fn panel_headroom_zeroes_during_dead_bus_and_islanded_outages() {
+    let mut dwelling = build_dwelling_with_base_load("headroom-outage");
+    add_battery(&mut dwelling, 0.6);
+    dwelling
+        .upgrade_panel(100, None)
+        .expect("the panel rating applies");
+    dwelling.step().expect("nominal step");
+    let nominal = dwelling.telemetry().expect("telemetry");
+    assert!(
+        nominal.panel_headroom_w.is_finite() && nominal.panel_headroom_va.is_finite(),
+        "the rated nominal step reports finite headroom"
+    );
+
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    dwelling.step().expect("the outage's dead-bus step");
+    assert!(dwelling.latest_env().grid.grid_outage());
+    assert!(!dwelling.latest_env().grid.islanded());
+    let dead_bus = dwelling.telemetry().expect("telemetry");
+    assert_eq!(dead_bus.panel_headroom_w.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(dead_bus.panel_headroom_va.to_bits(), 0.0_f64.to_bits());
+
+    dwelling.step().expect("islanded step");
+    assert!(dwelling.latest_env().grid.islanded());
+    assert_eq!(dwelling.latest_env().grid.voltage_pu, 0.0);
+    let islanded = dwelling.telemetry().expect("telemetry");
+    assert_eq!(islanded.panel_headroom_w.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(islanded.panel_headroom_va.to_bits(), 0.0_f64.to_bits());
+
+    let fields = vec![
+        "panel_headroom_w".to_string(),
+        "panel_headroom_va".to_string(),
+    ];
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("headroom fields resolve");
+    let mut live = vec![1.0_f64; 2];
+    dwelling.observe_into(&plan, &mut live).expect("obs read");
+    assert_eq!(live[0].to_bits(), 0.0_f64.to_bits());
+    assert_eq!(live[1].to_bits(), 0.0_f64.to_bits());
+    let snapshot = islanded
+        .to_observation_vec(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+        .expect("snapshot read");
+    assert_eq!(snapshot[0].to_bits(), 0.0_f64.to_bits());
+    assert_eq!(snapshot[1].to_bits(), 0.0_f64.to_bits());
+}
+
 /// Utility outage with a charged battery: the dwelling islands one step
 /// after the outage (the formation condition is end-of-previous-step
 /// state, the documented lag), loads keep running from then on, and the

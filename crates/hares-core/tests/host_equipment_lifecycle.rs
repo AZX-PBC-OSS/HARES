@@ -43,6 +43,7 @@ mod tracing_capture;
 struct InitObservation {
     id: u32,
     service_at_init: Option<ElectricalService>,
+    current_service: Option<ElectricalService>,
     rng_seed_at_init: Option<[u8; 32]>,
 }
 
@@ -220,6 +221,8 @@ impl Equipment for HostEquipment {
 
     fn set_electrical_service(&mut self, service: ElectricalService) {
         self.electrical_service = Some(service);
+        let mut observed = self.observation.lock().expect("observation lock");
+        observed.current_service = Some(service);
     }
 
     fn init(&mut self, config: &EquipmentConfig, _: &EnvironmentState) -> Result<(), HaresError> {
@@ -384,6 +387,21 @@ fn fixture_builder_with_options(
     reports: Vec<hares_input::ReportSpec>,
     warmup: hares_input::Warmup,
 ) -> DwellingBlueprintBuilder {
+    let home = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("tests/fixtures/parity/cz4a_ashp_hpwh");
+    fixture_builder_from_hpxml(
+        InputSource::Path(home.join("building.xml")),
+        reports,
+        warmup,
+    )
+}
+
+fn fixture_builder_from_hpxml(
+    hpxml: InputSource,
+    reports: Vec<hares_input::ReportSpec>,
+    warmup: hares_input::Warmup,
+) -> DwellingBlueprintBuilder {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let home = root.join("tests/fixtures/parity/cz4a_ashp_hpwh");
     let mut sim_config = SimulationConfig::from_toml(
@@ -393,7 +411,7 @@ fn fixture_builder_with_options(
     sim_config.reports = reports;
     sim_config.warmup = warmup;
     DwellingBlueprintBuilder::from_config(DwellingConfig {
-        hpxml: InputSource::Path(home.join("building.xml")),
+        hpxml,
         schedule: Some(InputSource::Path(home.join("schedule.csv"))),
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
@@ -475,6 +493,52 @@ fn custom_equipment_factory_joins_each_assembly_with_an_assigned_identity() {
     assert!(
         observed.service_at_init.is_some(),
         "the factory equipment received the resolved electrical service before init"
+    );
+}
+
+/// The HPXML panel's resolved service reaches a factory equipment before its
+/// own initialization, through the same assembly path as an explicit service.
+#[test]
+fn hpxml_panel_service_reaches_factory_equipment_before_init() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let home = root.join("tests/fixtures/parity/cz4a_ashp_hpwh");
+    let base = std::fs::read_to_string(home.join("building.xml")).expect("building.xml reads");
+    let panels = "<ElectricPanels><ElectricPanel>\
+        <SystemIdentifier id='ServicePanel'/><Voltage>240</Voltage>\
+        <MaxCurrentRating>175.0</MaxCurrentRating>\
+        </ElectricPanel></ElectricPanels>";
+    let edited = base.replacen("</Systems>", &format!("{panels}</Systems>"), 1);
+    assert_ne!(edited, base, "the fixture carries the Systems anchor");
+    let mut builder = fixture_builder_from_hpxml(
+        InputSource::Text(edited.into()),
+        Vec::new(),
+        hares_input::Warmup::Disabled,
+    );
+    let observation = Arc::new(Mutex::new(InitObservation::default()));
+    {
+        let observation = Arc::clone(&observation);
+        builder.add_custom_equipment_factory(Arc::new(move || {
+            Ok(
+                Box::new(HostEquipment::new("Host Boiler").observing(Arc::clone(&observation)))
+                    as Box<dyn Equipment>,
+            )
+        }));
+    }
+
+    let dwelling = builder.build().expect("the panel-rated dwelling builds");
+    let expected = ElectricalService {
+        main_breaker_a: Some(175),
+        busbar_rating_a: None,
+        ..ElectricalService::north_america_split_phase()
+    };
+    assert_eq!(dwelling.electrical_service(), expected);
+    assert_eq!(
+        observation
+            .lock()
+            .expect("observation lock")
+            .service_at_init,
+        Some(expected),
+        "the equipment's init observes the HPXML-derived service, not the unrated preset"
     );
 }
 
@@ -587,6 +651,138 @@ fn replace_uninitialized_equipment_assigns_identity_and_service_before_init() {
     assert!(
         observed.service_at_init.is_some(),
         "the replacement received the electrical service before init"
+    );
+}
+
+/// A whole-service replacement, not only a breaker upgrade, reaches the live
+/// dwelling, its resolved read-back and installed equipment without rewriting
+/// launch provenance.
+#[test]
+fn set_electrical_service_propagates_the_whole_candidate() {
+    let mut dwelling = synthetic_dwelling(4104, 600);
+    let observation = Arc::new(Mutex::new(InitObservation::default()));
+    dwelling
+        .add_uninitialized_equipment(Box::new(
+            HostEquipment::new("Host Load").observing(Arc::clone(&observation)),
+        ))
+        .expect("the host equipment joins");
+    let candidate = ElectricalService {
+        main_breaker_a: Some(63),
+        busbar_rating_a: Some(80),
+        ..ElectricalService::iec_single_phase_230v()
+    };
+
+    dwelling
+        .set_electrical_service(candidate)
+        .expect("the valid whole-service replacement applies");
+
+    assert_eq!(dwelling.electrical_service(), candidate);
+    assert_eq!(dwelling.resolved_model().electrical_service, candidate);
+    assert_eq!(
+        observation
+            .lock()
+            .expect("observation lock")
+            .current_service,
+        Some(candidate)
+    );
+    assert_eq!(
+        dwelling.sim_config().grid.service,
+        None,
+        "the launch config remains untouched"
+    );
+}
+
+/// An electrical-service mutation reaches every installed host equipment and
+/// the service later added or replaced host equipment observes at init.
+#[test]
+fn electrical_service_updates_reach_installed_and_later_host_equipment() {
+    let mut dwelling = synthetic_dwelling(4103, 600);
+    let first_observation = Arc::new(Mutex::new(InitObservation::default()));
+    dwelling
+        .add_uninitialized_equipment(Box::new(
+            HostEquipment::new("Host One").observing(Arc::clone(&first_observation)),
+        ))
+        .expect("the first host equipment joins");
+    let initial = dwelling.electrical_service();
+    assert_eq!(
+        first_observation
+            .lock()
+            .expect("observation lock")
+            .current_service,
+        Some(initial)
+    );
+
+    let err = dwelling
+        .upgrade_panel(0, None)
+        .expect_err("an invalid panel upgrade must fail closed");
+    assert!(err.to_string().contains("main_breaker_a"), "{err}");
+    assert_eq!(dwelling.electrical_service(), initial);
+    assert_eq!(
+        first_observation
+            .lock()
+            .expect("observation lock")
+            .current_service,
+        Some(initial),
+        "an invalid upgrade must not touch installed equipment state"
+    );
+
+    dwelling
+        .upgrade_panel(200, None)
+        .expect("the panel upgrades");
+    let upgraded = dwelling.electrical_service();
+    assert_eq!(upgraded.main_breaker_a, Some(200));
+    assert_eq!(
+        first_observation
+            .lock()
+            .expect("observation lock")
+            .current_service,
+        Some(upgraded),
+        "the installed equipment receives the upgraded service atomically"
+    );
+
+    let added_observation = Arc::new(Mutex::new(InitObservation::default()));
+    dwelling
+        .add_uninitialized_equipment(Box::new(
+            HostEquipment::new("Host Two").observing(Arc::clone(&added_observation)),
+        ))
+        .expect("a host equipment added after the upgrade joins");
+    assert_eq!(
+        added_observation
+            .lock()
+            .expect("observation lock")
+            .service_at_init,
+        Some(upgraded),
+        "a dynamically added host equipment initializes with the live service"
+    );
+
+    dwelling
+        .upgrade_panel(150, None)
+        .expect("the second panel upgrade applies");
+    let latest = dwelling.electrical_service();
+    let replacement_observation = Arc::new(Mutex::new(InitObservation::default()));
+    dwelling
+        .replace_uninitialized_equipment(
+            "Host One",
+            Box::new(
+                HostEquipment::new("Host One").observing(Arc::clone(&replacement_observation)),
+            ),
+        )
+        .expect("a host equipment replaced after the upgrade joins");
+    assert_eq!(
+        replacement_observation
+            .lock()
+            .expect("observation lock")
+            .service_at_init,
+        Some(latest),
+        "a dynamically replaced host equipment initializes with the live service"
+    );
+    assert_eq!(
+        added_observation
+            .lock()
+            .expect("observation lock")
+            .current_service,
+        Some(latest),
+        "every surviving installed equipment tracks the latest upgrade"
     );
 }
 

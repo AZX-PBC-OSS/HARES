@@ -3449,3 +3449,35 @@ fn an_unconditioned_foundation_reports_an_unconditioned_zone() {
         "the unconditioned attic is flagged unconditioned, got {zones:?}"
     );
 }
+
+/// The resolved model carries the dwelling's live electrical service and
+/// stays in lockstep with the dwelling accessor through a mid-run upgrade.
+#[test]
+fn resolved_model_electrical_service_tracks_live_service_updates() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let panels = "<ElectricPanels><ElectricPanel>\
+        <SystemIdentifier id='ElectricPanel1'/>\
+        <Voltage>240</Voltage>\
+        <MaxCurrentRating>150.0</MaxCurrentRating>\
+        </ElectricPanel></ElectricPanels>";
+    let edited = base.replacen("</Systems>", &format!("{panels}\n      </Systems>"), 1);
+    assert_ne!(base, edited, "base.xml carries the </Systems> anchor");
+    let (_dir, hpxml_path) = write_hpxml(&edited);
+
+    let mut dwelling =
+        Dwelling::from_config(config(&hpxml_path)).expect("the panel-rated dwelling builds");
+    let initial = hares_types::ElectricalService {
+        main_breaker_a: Some(150),
+        ..hares_types::ElectricalService::north_america_split_phase()
+    };
+    assert_eq!(dwelling.electrical_service(), initial);
+    assert_eq!(dwelling.resolved_model().electrical_service, initial);
+
+    dwelling
+        .upgrade_panel(200, Some(225))
+        .expect("the upgrade applies");
+    let upgraded = dwelling.electrical_service();
+    assert_eq!(upgraded.main_breaker_a, Some(200));
+    assert_eq!(upgraded.busbar_rating_a, Some(225));
+    assert_eq!(dwelling.resolved_model().electrical_service, upgraded);
+}

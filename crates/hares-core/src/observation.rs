@@ -152,6 +152,8 @@ impl ObservationSource {
             | ObservationKind::EndUseElectric { .. }
             | ObservationKind::EndUseFuel { .. }
             | ObservationKind::HeatFlow { .. } => hares_types::Unit::Watt,
+            ObservationKind::PanelHeadroomW => hares_types::Unit::Watt,
+            ObservationKind::PanelHeadroomVa => hares_types::Unit::VoltAmpere,
             ObservationKind::ReactivePowerVar => hares_types::Unit::VoltAmpereReactive,
             ObservationKind::Islanded | ObservationKind::EvConnected { .. } => {
                 hares_types::Unit::Boolean
@@ -243,6 +245,12 @@ pub(crate) enum ObservationKind<S = String> {
     OutdoorHumidityRatio,
     TotalPowerW,
     ReactivePowerVar,
+    /// The instantaneous unity-power-factor active import headroom (W) below
+    /// the declared panel capacity at the current reactive power.
+    PanelHeadroomW,
+    /// The instantaneous apparent-power headroom (VA) below the declared panel
+    /// capacity.
+    PanelHeadroomVa,
     GridInterchangeW,
     Islanded,
     BusVoltagePu,
@@ -399,6 +407,8 @@ impl ObservationKind<&str> {
             Self::OutdoorHumidityRatio => ObservationKind::OutdoorHumidityRatio,
             Self::TotalPowerW => ObservationKind::TotalPowerW,
             Self::ReactivePowerVar => ObservationKind::ReactivePowerVar,
+            Self::PanelHeadroomW => ObservationKind::PanelHeadroomW,
+            Self::PanelHeadroomVa => ObservationKind::PanelHeadroomVa,
             Self::GridInterchangeW => ObservationKind::GridInterchangeW,
             Self::Islanded => ObservationKind::Islanded,
             Self::BusVoltagePu => ObservationKind::BusVoltagePu,
@@ -782,6 +792,8 @@ fn resolve_field<'a>(
         "outdoor_humidity_ratio" => return Ok(ObservationKind::OutdoorHumidityRatio),
         "total_power_w" => return Ok(ObservationKind::TotalPowerW),
         "reactive_power_var" => return Ok(ObservationKind::ReactivePowerVar),
+        "panel_headroom_w" => return Ok(ObservationKind::PanelHeadroomW),
+        "panel_headroom_va" => return Ok(ObservationKind::PanelHeadroomVa),
         "grid_interchange_w" => return Ok(ObservationKind::GridInterchangeW),
         "islanded" => return Ok(ObservationKind::Islanded),
         "bus_voltage_pu" => return Ok(ObservationKind::BusVoltagePu),
@@ -977,15 +989,19 @@ fn resolve_field<'a>(
         return Ok(ObservationKind::ActorBare { channel: field });
     }
 
-    // A renamed observation key's error names its replacement.
+    // A renamed observation key's error names its replacement and unit.
     let renamed = match field {
-        "total_power_kw" | "total_electric_kw" | "total_electric_w" => Some("total_power_w"),
+        "total_power_kw" | "total_electric_kw" | "total_electric_w" => {
+            Some(("total_power_w", "watts (SI)"))
+        }
+        "panel_headroom_kw" => Some(("panel_headroom_w", "watts (SI)")),
+        "panel_headroom_kva" => Some(("panel_headroom_va", "volt-amperes (SI)")),
         _ => None,
     };
-    if let Some(renamed) = renamed {
+    if let Some((renamed, unit_label)) = renamed {
         return Err(HaresError::Control(format!(
             "unknown telemetry field key `{field}`: the key is `{renamed}` now, \
-             and its value is watts (SI)"
+             and its value is {unit_label}"
         )));
     }
     Err(HaresError::Control(format!(
@@ -1200,6 +1216,8 @@ fn telemetry_read_kind<S: AsRef<str>>(
         ObservationKind::OutdoorHumidityRatio => telemetry.outdoor_humidity_ratio,
         ObservationKind::TotalPowerW => telemetry.total_power_w,
         ObservationKind::ReactivePowerVar => telemetry.reactive_power_var,
+        ObservationKind::PanelHeadroomW => telemetry.panel_headroom_w,
+        ObservationKind::PanelHeadroomVa => telemetry.panel_headroom_va,
         ObservationKind::GridInterchangeW => telemetry.grid_interchange_w,
         ObservationKind::Islanded => telemetry.islanded as u8 as f64,
         ObservationKind::BusVoltagePu => telemetry.bus_voltage_pu,

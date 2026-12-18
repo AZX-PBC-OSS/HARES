@@ -12,8 +12,10 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use hares_core::Dwelling;
-use hares_types::GridState;
+use hares_core::{Dwelling, DwellingBlueprint, DwellingConfig, DwellingSettings};
+use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
+use hares_types::{BusbarRule, ElectricalService, ElectricalStandard, GridState, ServicePhase};
+use rand::Rng;
 
 /// A minimal synthetic-TOML dwelling whose declared grid service is the
 /// given frequency and baseline voltage. The synthetic path is the
@@ -143,10 +145,9 @@ fn declared_grid_service_is_published_before_and_after_stepping() {
     );
 }
 
-/// A declared electrical service survives the build: the dwelling's
-/// simulation config resolves the configured preset, so every consumer
-/// (the equipment initialisation seam and service-aware sizing) reads the
-/// service the input declared.
+/// A declared electrical service survives the build: the dwelling's launch
+/// config still resolves the configured preset for launch-config readers,
+/// while the dwelling and its equipment own the corresponding live service.
 #[test]
 fn declared_electrical_service_resolves_from_the_built_dwelling() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -160,7 +161,7 @@ fn declared_electrical_service_resolves_from_the_built_dwelling() {
 }
 
 /// An undeclared service resolves to the split-phase default on the built
-/// dwelling, matching the config-level resolution every consumer reads.
+/// dwelling's launch config, preserving the existing config-level contract.
 #[test]
 fn undeclared_electrical_service_resolves_to_split_phase() {
     let dwelling = build_dwelling("grid-default-service", 60.0, 1.0);
@@ -2476,5 +2477,370 @@ fn backup_reserve_charge_cap_limits_hybrid_pack_without_curtailing_pv() {
     assert!(
         (limited_pack_dc - expected_pack_dc_w).abs() < 15.0,
         "pack charge cap ({expected_pack_dc_w} W DC) must remain orthogonal to operator AC PowerLimit, got {limited_pack_dc} W DC"
+    );
+}
+
+fn project_root() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// A base.xml copy with the given `<ElectricPanel>` markup injected into its
+/// `<Systems>` block, built through the production config path.
+fn hpxml_panel_config(
+    dir: &Path,
+    panels: &str,
+    service: Option<ElectricalService>,
+) -> DwellingConfig {
+    let base =
+        fs::read_to_string(project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"))
+            .expect("base.xml reads");
+    let xml = if panels.is_empty() {
+        base
+    } else {
+        let block = format!("<ElectricPanels>{panels}</ElectricPanels>");
+        let edited = base.replacen("</Systems>", &format!("{block}\n      </Systems>"), 1);
+        assert_ne!(edited, base, "base.xml carries the </Systems> anchor");
+        edited
+    };
+    let hpxml_path = dir.join("home.xml");
+    fs::write(&hpxml_path, xml).expect("the edited HPXML writes");
+    let mut sim = SimulationConfig::from_toml(
+        "start_time = \"2024-06-15T12:00:00Z\"\nduration = 600\ntime_res = 60\nwarmup = \"disabled\"\n",
+    )
+    .expect("the sim config parses");
+    sim.grid.service = service;
+    DwellingConfig {
+        hpxml: InputSource::Path(hpxml_path),
+        schedule: Some(InputSource::Path(
+            project_root().join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            project_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim, None, 1, None),
+    }
+}
+
+fn panel_xml(id: &str, voltage_v: u32, rating: &str) -> String {
+    format!(
+        "<ElectricPanel><SystemIdentifier id='{id}'/>\
+         <Voltage>{voltage_v}</Voltage>\
+         <MaxCurrentRating>{rating}</MaxCurrentRating></ElectricPanel>"
+    )
+}
+
+#[test]
+fn hpxml_panel_rating_resolves_the_dwelling_service_and_resolved_model() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = hpxml_panel_config(dir.path(), &panel_xml("ElectricPanel1", 240, "200.0"), None);
+    let dwelling = Dwelling::from_config(config).expect("dwelling builds");
+
+    let expected = ElectricalService {
+        main_breaker_a: Some(200),
+        busbar_rating_a: None,
+        ..ElectricalService::north_america_split_phase()
+    };
+    assert_eq!(dwelling.electrical_service(), expected);
+    assert_eq!(dwelling.resolved_model().electrical_service, expected);
+    assert_eq!(
+        dwelling.sim_config().grid.service,
+        None,
+        "the launch config's declared service stays untouched"
+    );
+    // An unconfigured config-level read still reports the preset, proving the
+    // HPXML panel never rewrites launch provenance.
+    assert_eq!(
+        dwelling.sim_config().grid.resolved_service(),
+        ElectricalService::north_america_split_phase()
+    );
+}
+
+#[test]
+fn hpxml_120v_panel_resolves_a_single_phase_nec_service_without_a_busbar() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = hpxml_panel_config(dir.path(), &panel_xml("Panel120", 120, "125.0"), None);
+    let dwelling = Dwelling::from_config(config).expect("dwelling builds");
+
+    assert_eq!(
+        dwelling.electrical_service(),
+        ElectricalService {
+            phase: ServicePhase::SinglePhase,
+            line_to_neutral_v: 120.0,
+            line_to_line_v: None,
+            standard: ElectricalStandard::Nec,
+            busbar_rule: BusbarRule::Nec120PercentOppositeEnds,
+            main_breaker_a: Some(125),
+            busbar_rating_a: None,
+        }
+    );
+}
+
+#[test]
+fn absent_or_unrated_hpxml_panels_leave_the_main_breaker_unset() {
+    let dir_absent = tempfile::tempdir().expect("temp dir");
+    let absent = Dwelling::from_config(hpxml_panel_config(dir_absent.path(), "", None))
+        .expect("dwelling builds");
+    assert_eq!(
+        absent.electrical_service(),
+        ElectricalService::north_america_split_phase()
+    );
+
+    let dir_unrated = tempfile::tempdir().expect("temp dir");
+    let unrated = Dwelling::from_config(hpxml_panel_config(
+        dir_unrated.path(),
+        "<ElectricPanel><SystemIdentifier id='PanelNoRating'/>\
+         <Voltage>240</Voltage></ElectricPanel>",
+        None,
+    ))
+    .expect("dwelling builds");
+    assert_eq!(
+        unrated.electrical_service(),
+        ElectricalService::north_america_split_phase(),
+        "a panel with no declared ampacity never fabricates one"
+    );
+    assert_eq!(unrated.electrical_service().main_breaker_a, None);
+    assert_eq!(unrated.electrical_service().busbar_rating_a, None);
+}
+
+#[test]
+fn multiple_hpxml_panels_warn_structured_and_leave_the_main_breaker_unset() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let panels = format!(
+        "{}{}",
+        panel_xml("PanelOne", 240, "100.0"),
+        panel_xml("PanelTwo", 240, "125.0")
+    );
+    let config = hpxml_panel_config(dir.path(), &panels, None);
+    let blueprint = DwellingBlueprint::from_config(config.clone()).expect("blueprint builds");
+    let model = blueprint.validate().expect("blueprint validates");
+    assert_eq!(
+        model.electrical_service,
+        ElectricalService::north_america_split_phase()
+    );
+    let warnings: Vec<&hares_types::Warning> = model
+        .warnings
+        .iter()
+        .filter(|warning| {
+            warning.source.as_ref() == "hpxml"
+                && warning.message.contains("electric service panels")
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "one structured ambiguity warning");
+    for needle in [
+        "2 electric service panels",
+        "PanelOne",
+        "PanelTwo",
+        "main_breaker_a",
+    ] {
+        assert!(
+            warnings[0].message.contains(needle),
+            "the warning names {needle}: {}",
+            warnings[0].message
+        );
+    }
+    let mut dwelling = blueprint.build().expect("dwelling builds");
+    assert_eq!(
+        dwelling.electrical_service(),
+        ElectricalService::north_america_split_phase()
+    );
+    assert!(
+        dwelling
+            .take_warnings()
+            .iter()
+            .any(|warning| warning.message.contains("electric service panels")),
+        "the ambiguity warning reaches the dwelling warning log"
+    );
+}
+
+#[test]
+fn explicit_config_service_overrides_hpxml_wholesale_without_merging() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let explicit = ElectricalService {
+        main_breaker_a: Some(80),
+        ..ElectricalService::iec_three_phase_400v()
+    };
+    let config = hpxml_panel_config(
+        dir.path(),
+        &panel_xml("ElectricPanel1", 240, "200.0"),
+        Some(explicit),
+    );
+    let dwelling = Dwelling::from_config(config).expect("dwelling builds");
+
+    assert_eq!(dwelling.electrical_service(), explicit);
+    assert_eq!(dwelling.resolved_model().electrical_service, explicit);
+    assert_eq!(dwelling.sim_config().grid.service, Some(explicit));
+    assert_eq!(
+        dwelling.electrical_service().main_breaker_a,
+        Some(80),
+        "the declared 200 A HPXML panel never merges into the explicit service"
+    );
+    assert_eq!(
+        dwelling.electrical_service().phase,
+        ServicePhase::ThreePhaseWye
+    );
+}
+
+#[test]
+fn upgrade_panel_preserves_busbar_rules_and_fails_closed_on_a_smaller_busbar() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = hpxml_panel_config(dir.path(), &panel_xml("ElectricPanel1", 240, "100.0"), None);
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+
+    dwelling
+        .upgrade_panel(200, Some(225))
+        .expect("an upgrade with a matching busbar applies");
+    assert_eq!(dwelling.electrical_service().main_breaker_a, Some(200));
+    assert_eq!(dwelling.electrical_service().busbar_rating_a, Some(225));
+    assert_eq!(
+        dwelling.resolved_model().electrical_service,
+        dwelling.electrical_service()
+    );
+
+    dwelling
+        .upgrade_panel(150, None)
+        .expect("None leaves the existing busbar untouched");
+    assert_eq!(dwelling.electrical_service().main_breaker_a, Some(150));
+    assert_eq!(dwelling.electrical_service().busbar_rating_a, Some(225));
+
+    let before = dwelling.electrical_service();
+    let err = dwelling
+        .upgrade_panel(300, None)
+        .expect_err("a 300 A breaker on the 225 A busbar must fail closed");
+    assert!(
+        err.to_string().contains("busbar_rating_a"),
+        "the error names the busbar rule: {err}"
+    );
+    assert_eq!(dwelling.electrical_service(), before);
+    assert_eq!(dwelling.resolved_model().electrical_service, before);
+
+    let err = dwelling
+        .upgrade_panel(0, Some(200))
+        .expect_err("a zero breaker rating must fail closed");
+    assert!(err.to_string().contains("main_breaker_a"), "{err}");
+    assert_eq!(dwelling.electrical_service(), before);
+}
+
+#[test]
+fn upgrade_panel_none_busbar_fails_closed_when_existing_busbar_is_smaller() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let toml_path = dir.path().join("small-busbar.toml");
+    write_grid_toml_with_service(
+        &toml_path,
+        60.0,
+        1.0,
+        Some(
+            "{ line_to_neutral_v = 120.0, line_to_line_v = 240.0, standard = \"nec\", \
+             busbar_rule = \"nec120_percent_opposite_ends\", main_breaker_a = 100, \
+             busbar_rating_a = 150 }",
+        ),
+    );
+    let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("dwelling builds");
+    let before = dwelling.electrical_service();
+    assert_eq!(before.main_breaker_a, Some(100));
+    assert_eq!(before.busbar_rating_a, Some(150));
+
+    let err = dwelling
+        .upgrade_panel(200, None)
+        .expect_err("200 A on the preserved 150 A busbar must fail closed");
+    assert!(err.to_string().contains("busbar_rating_a"), "{err}");
+    assert_eq!(dwelling.electrical_service(), before);
+    assert_eq!(dwelling.resolved_model().electrical_service, before);
+
+    dwelling
+        .upgrade_panel(200, Some(200))
+        .expect("raising the busbar explicitly succeeds");
+    assert_eq!(dwelling.electrical_service().main_breaker_a, Some(200));
+    assert_eq!(dwelling.electrical_service().busbar_rating_a, Some(200));
+}
+
+#[test]
+fn invalid_set_electrical_service_leaves_live_state_untouched() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = hpxml_panel_config(dir.path(), &panel_xml("ElectricPanel1", 240, "100.0"), None);
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    add_constant_load(&mut dwelling, 5_000.0);
+    dwelling.step().expect("a step");
+    let before_service = dwelling.electrical_service();
+    let before_telem = dwelling.telemetry().expect("telemetry");
+    let mut invalid = before_service;
+    invalid.line_to_neutral_v = 0.0;
+    let err = dwelling
+        .set_electrical_service(invalid)
+        .expect_err("an invalid service must fail closed");
+    assert!(err.to_string().contains("line_to_neutral_v"), "{err}");
+    assert_eq!(dwelling.electrical_service(), before_service);
+    assert_eq!(dwelling.resolved_model().electrical_service, before_service);
+    assert_eq!(dwelling.telemetry().expect("telemetry"), before_telem);
+}
+
+#[test]
+fn valid_service_mutations_do_not_perturb_runtime_or_equipment_state() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = hpxml_panel_config(dir.path(), &panel_xml("ElectricPanel1", 240, "100.0"), None);
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    add_constant_load(&mut dwelling, 5_000.0);
+    for _ in 0..2 {
+        dwelling.step().expect("step");
+    }
+
+    let before_service = dwelling.electrical_service();
+    let before_model = dwelling.resolved_model().clone();
+    let before_env = dwelling.latest_env().clone();
+    let before_telem = dwelling.telemetry().expect("telemetry");
+    let before_active_w = dwelling.electrical_solver.net_active_w();
+    let before_reactive_var = dwelling.electrical_solver.net_reactive_var();
+    let before_clock_step = dwelling.clock.current_step();
+    let before_clock_time = dwelling.clock.current_time();
+    let before_rng_pos = dwelling.rng.get_word_pos();
+    let mut rng_snapshot = dwelling.rng.clone();
+    let expected_next_draw = rng_snapshot.next_u64();
+    let before_equipment_states: Vec<Vec<u8>> = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| eq.save_state().expect("equipment state saves"))
+        .collect();
+
+    dwelling
+        .upgrade_panel(200, Some(225))
+        .expect("the upgrade applies");
+    let after_service = dwelling.electrical_service();
+    assert_ne!(after_service, before_service);
+
+    let mut expected_model = before_model;
+    expected_model.electrical_service = after_service;
+    assert_eq!(
+        dwelling.resolved_model(),
+        &expected_model,
+        "only the resolved model's electrical_service changes"
+    );
+    assert_eq!(dwelling.latest_env(), &before_env);
+    assert_eq!(dwelling.electrical_solver.net_active_w(), before_active_w);
+    assert_eq!(
+        dwelling.electrical_solver.net_reactive_var(),
+        before_reactive_var
+    );
+    assert_eq!(dwelling.clock.current_step(), before_clock_step);
+    assert_eq!(dwelling.clock.current_time(), before_clock_time);
+    assert_eq!(dwelling.rng.get_word_pos(), before_rng_pos);
+    let mut rng_after_snapshot = dwelling.rng.clone();
+    assert_eq!(rng_after_snapshot.next_u64(), expected_next_draw);
+    let after_equipment_states: Vec<Vec<u8>> = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| eq.save_state().expect("equipment state saves"))
+        .collect();
+    assert_eq!(
+        after_equipment_states, before_equipment_states,
+        "equipment dynamic state is unchanged"
+    );
+
+    let after_telem = dwelling.telemetry().expect("telemetry");
+    let mut expected_telem = before_telem;
+    expected_telem.panel_headroom_w = after_telem.panel_headroom_w;
+    expected_telem.panel_headroom_va = after_telem.panel_headroom_va;
+    assert_eq!(
+        after_telem, expected_telem,
+        "only the panel headroom telemetry changes"
     );
 }

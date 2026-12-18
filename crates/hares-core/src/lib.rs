@@ -33,6 +33,7 @@ pub mod observation;
 pub mod observer;
 #[cfg(feature = "observe")]
 mod observer_capture;
+mod panel_headroom;
 pub mod replay;
 pub mod resolved;
 pub mod result;

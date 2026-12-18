@@ -361,12 +361,14 @@ pub trait Equipment: Send + Sync {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> Result<()>;
 
-    /// Receives the dwelling's resolved electrical service immediately
-    /// before [`Equipment::init`], so an equipment whose initialization
-    /// depends on the service (a water heater checking its branch circuit
-    /// against the panel) reads it without the service ever touching the
-    /// shared grid state. The default is a no-op: equipment that does not
-    /// model the service ignores it.
+    /// Receives the dwelling's electrical service immediately before
+    /// [`Equipment::init`] and again after each live service mutation, so an
+    /// equipment whose initialization or runtime behaviour depends on the
+    /// service (a water heater checking its branch circuit against the panel)
+    /// reads the current value without the service ever touching shared grid
+    /// state. Implementations update their service-dependent state without
+    /// resetting dynamic simulation state. The default is a no-op for
+    /// equipment that does not model the service.
     fn set_electrical_service(&mut self, _service: ElectricalService) {}
 
     /// Pre-solver preparation for the current timestep.

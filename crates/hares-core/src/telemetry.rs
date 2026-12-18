@@ -90,7 +90,11 @@ pub struct BusTelemetry {
 }
 
 /// Dense telemetry snapshot for one dwelling timestep.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Matching `NaN` panel-headroom channels compare equal, so an initialized
+/// dwelling without a breaker rating remains comparable in state-equality
+/// checks. Every other field keeps its ordinary `PartialEq` semantics.
+#[derive(Debug, Clone)]
 pub struct DwellingTelemetry {
     pub timestep_index: u64,
     pub current_time: DateTime<FixedOffset>,
@@ -121,6 +125,17 @@ pub struct DwellingTelemetry {
     pub energy_balance_residuals: Vec<f64>,
     pub total_power_w: f64,
     pub reactive_power_var: f64,
+    /// The instantaneous unity-power-factor active import headroom (W) below
+    /// the declared panel capacity at the current reactive power, from
+    /// `((S_cap - |Q|) * (S_cap + |Q|)).sqrt() - P`. `NaN` before the first
+    /// step, without a declared main breaker, or when `|Q| > S_cap`; exactly
+    /// `0.0` during a raw utility outage.
+    pub panel_headroom_w: f64,
+    /// The instantaneous apparent-power headroom (VA) below the declared panel
+    /// capacity, `S_cap - libm::hypot(P, Q)`. `NaN` before the first step or
+    /// without a declared main breaker; exactly `0.0` during a raw utility
+    /// outage.
+    pub panel_headroom_va: f64,
     /// The grid interchange (W): the net active power crossing the
     /// service connection. Exactly 0.0 whenever the utility is out (the
     /// breaker is open: during an island the imbalance surfaces as the
@@ -247,6 +262,58 @@ pub struct DwellingTelemetry {
     pub initialized: bool,
 }
 
+impl PartialEq for DwellingTelemetry {
+    fn eq(&self, other: &Self) -> bool {
+        self.timestep_index == other.timestep_index
+            && self.current_time == other.current_time
+            && self.zone_names == other.zone_names
+            && self.zone_ids == other.zone_ids
+            && self.zone_types == other.zone_types
+            && self.zone_is_conditioned == other.zone_is_conditioned
+            && self.zone_temperatures_c == other.zone_temperatures_c
+            && self.equipment_names == other.equipment_names
+            && self.equipment_modes == other.equipment_modes
+            && self.equipment_soc == other.equipment_soc
+            && self.equipment_power_w == other.equipment_power_w
+            && self.equipment_der1547_tripped == other.equipment_der1547_tripped
+            && self.setpoint_heat_c == other.setpoint_heat_c
+            && self.setpoint_cool_c == other.setpoint_cool_c
+            && self.energy_balance_residuals == other.energy_balance_residuals
+            && self.total_power_w == other.total_power_w
+            && self.reactive_power_var == other.reactive_power_var
+            && (self.panel_headroom_w == other.panel_headroom_w
+                || self.panel_headroom_w.is_nan() && other.panel_headroom_w.is_nan())
+            && (self.panel_headroom_va == other.panel_headroom_va
+                || self.panel_headroom_va.is_nan() && other.panel_headroom_va.is_nan())
+            && self.grid_interchange_w == other.grid_interchange_w
+            && self.islanded == other.islanded
+            && self.bus_voltage_pu == other.bus_voltage_pu
+            && self.grid_frequency_hz == other.grid_frequency_hz
+            && self.bus_telemetry == other.bus_telemetry
+            && self.switchover_unserved_energy_j == other.switchover_unserved_energy_j
+            && self.nominal_frequency_hz == other.nominal_frequency_hz
+            && self.island_unserved_w == other.island_unserved_w
+            && self.island_excess_w == other.island_excess_w
+            && self.outdoor_temp_c == other.outdoor_temp_c
+            && self.outdoor_humidity_ratio == other.outdoor_humidity_ratio
+            && self.schedule_row == other.schedule_row
+            && self.occupants_present == other.occupants_present
+            && self.gas_power_w == other.gas_power_w
+            && self.conditioned_living_air_temp_c == other.conditioned_living_air_temp_c
+            && self.mass_node_temperatures == other.mass_node_temperatures
+            && self.aux_strip_frac == other.aux_strip_frac
+            && self.equipment_ev_connected == other.equipment_ev_connected
+            && self.equipment_ev_connected_soc == other.equipment_ev_connected_soc
+            && self.end_use_electric_w == other.end_use_electric_w
+            && self.end_use_fuel_w == other.end_use_fuel_w
+            && self.heat_flow_w == other.heat_flow_w
+            && self.diagnostics_valid == other.diagnostics_valid
+            && self.actor_telemetry == other.actor_telemetry
+            && self.dwelling_failed == other.dwelling_failed
+            && self.initialized == other.initialized
+    }
+}
+
 /// Per-run warn-once gates for the observation dispatch's actor-telemetry
 /// fallbacks. The run's dwelling owns the state and the caller that owns
 /// the run's observation field list threads it through the dispatch, so
@@ -353,6 +420,8 @@ mod tests {
             energy_balance_residuals: vec![0.0],
             total_power_w: 1.2,
             reactive_power_var: 0.0,
+            panel_headroom_w: 14_000.0,
+            panel_headroom_va: 14_000.0,
             grid_interchange_w: 1.2,
             islanded: false,
             bus_voltage_pu: 1.0,
@@ -444,6 +513,14 @@ mod tests {
         let (connected, soc) = super::ev_connected_and_soc(EvConnectionState::HomePluggedIn, None);
         assert_eq!(connected, 1.0);
         assert_eq!(soc, None);
+    }
+
+    #[test]
+    fn unrated_headroom_preserves_snapshot_equality() {
+        let mut telemetry = sample();
+        telemetry.panel_headroom_w = f64::NAN;
+        telemetry.panel_headroom_va = f64::NAN;
+        assert_eq!(telemetry, telemetry.clone());
     }
 
     #[test]
@@ -910,6 +987,8 @@ mod tests {
         "outdoor_humidity_ratio",
         "total_power_w",
         "reactive_power_var",
+        "panel_headroom_w",
+        "panel_headroom_va",
         "grid_interchange_w",
         "islanded",
         "bus_voltage_pu",

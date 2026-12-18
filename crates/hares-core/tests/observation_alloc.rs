@@ -26,7 +26,7 @@ use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_fleet::SteppableFleet;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
-use hares_types::{ControlSignal, EvConnectionState};
+use hares_types::{BusId, ControlSignal, EvConnectionState};
 
 mod common;
 
@@ -96,6 +96,8 @@ fn base_observation_fields(dwelling: &Dwelling) -> Vec<String> {
         "outdoor_humidity_ratio",
         "total_power_w",
         "reactive_power_var",
+        "panel_headroom_w",
+        "panel_headroom_va",
         "grid_frequency_hz",
         "nominal_frequency_hz",
         "gas_power_w",
@@ -1048,4 +1050,201 @@ fn expanded_channels_carry_their_declared_si_units() {
         .observation_plan(&[format!("mass_node_temp[{}]", id.0)])
         .expect("the mass node field resolves");
     assert_eq!(plan.field_units()[0].symbol(), "C");
+}
+
+/// A base.xml config with an explicit 100 A split-phase service, so headroom
+/// channels have a declared breaker capacity.
+fn rated_base_xml_config() -> DwellingConfig {
+    let mut config = base_xml_config();
+    config.settings.sim_config.grid.service = Some(hares_types::ElectricalService {
+        main_breaker_a: Some(100),
+        ..hares_types::ElectricalService::north_america_split_phase()
+    });
+    config
+}
+
+/// A synthetic dwelling with a declared split-phase breaker and a fixed
+/// 10 kW unity-power-factor load: enough to assert exact headroom deltas.
+fn rated_synthetic_dwelling(tag: &str, main_breaker_a: u32) -> Dwelling {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let toml_path = dir.path().join(format!("{tag}.toml"));
+    let service_section = format!(
+        "[simulation.grid]\nservice = {{ line_to_neutral_v = 120.0, \
+         line_to_line_v = 240.0, standard = \"nec\", \
+         busbar_rule = \"nec120_percent_opposite_ends\", \
+         main_breaker_a = {main_breaker_a} }}\n\n"
+    );
+    let toml = common::synthetic_dwelling_toml(9402, 600, None)
+        .replace("[geometry]", &format!("{service_section}[geometry]"));
+    std::fs::write(&toml_path, toml).expect("the synthetic TOML writes");
+    let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("the dwelling builds");
+    common::add_scheduled_load(
+        &mut dwelling,
+        "Fixed Load",
+        10_000.0,
+        BusId::MAIN,
+        "Lighting",
+    );
+    dwelling
+}
+
+/// The panel headroom channels report their declared SI units, agree bitwise
+/// across the live plan, telemetry snapshot and `to_observation_vec`, and
+/// reflect a live 100 A -> 200 A upgrade at fixed Q = 0 as +24 000 W / +24 000 VA
+/// without rebuilding the plan. Rated steady-state reads allocate nothing.
+#[test]
+fn panel_headroom_channels_report_units_and_live_upgrade_delta() {
+    let mut dwelling = rated_synthetic_dwelling("panel-headroom-delta", 100);
+    dwelling.step().expect("the first step completes");
+    let fields = vec![
+        "panel_headroom_w".to_string(),
+        "panel_headroom_va".to_string(),
+    ];
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("both headroom channels resolve");
+    assert_eq!(
+        plan.field_units(),
+        vec![hares_types::Unit::Watt, hares_types::Unit::VoltAmpere]
+    );
+    assert_eq!(plan.field_units()[0].symbol(), "W");
+    assert_eq!(plan.field_units()[1].symbol(), "VA");
+
+    let mut live = vec![0.0_f64; 2];
+    dwelling
+        .observe_into(&plan, &mut live)
+        .expect("the live read succeeds");
+    let telemetry = dwelling.telemetry().expect("telemetry builds");
+    assert_eq!(
+        telemetry.reactive_power_var, 0.0,
+        "the load is unity power factor"
+    );
+    assert_eq!(live[0], 14_000.0, "24 000 VA capacity minus 10 000 W");
+    assert_eq!(live[1], 14_000.0);
+    assert_eq!(live[0].to_bits(), telemetry.panel_headroom_w.to_bits());
+    assert_eq!(live[1].to_bits(), telemetry.panel_headroom_va.to_bits());
+    let snapshot = telemetry
+        .to_observation_vec(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+        .expect("the snapshot read succeeds");
+    assert_eq!(live[0].to_bits(), snapshot[0].to_bits());
+    assert_eq!(live[1].to_bits(), snapshot[1].to_bits());
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    for _ in 0..96 {
+        dwelling
+            .observe_into(&plan, &mut live)
+            .expect("every rated observation read succeeds");
+    }
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after, before,
+        "rated headroom arithmetic must not allocate in steady state"
+    );
+
+    dwelling
+        .upgrade_panel(200, None)
+        .expect("the live upgrade applies");
+    dwelling
+        .observe_into(&plan, &mut live)
+        .expect("the upgraded live read succeeds");
+    let telemetry = dwelling.telemetry().expect("telemetry builds");
+    assert_eq!(live[0], 38_000.0, "48 000 VA capacity minus 10 000 W");
+    assert_eq!(live[1], 38_000.0);
+    assert_eq!(
+        live[0] - 14_000.0,
+        24_000.0,
+        "the upgrade adds +24 000 W at fixed Q = 0"
+    );
+    assert_eq!(live[1] - 14_000.0, 24_000.0, "+24 000 VA at fixed Q = 0");
+    assert_eq!(live[0].to_bits(), telemetry.panel_headroom_w.to_bits());
+    assert_eq!(live[1].to_bits(), telemetry.panel_headroom_va.to_bits());
+    let snapshot = telemetry
+        .to_observation_vec(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+        .expect("the upgraded snapshot read succeeds");
+    assert_eq!(live[0].to_bits(), snapshot[0].to_bits());
+    assert_eq!(live[1].to_bits(), snapshot[1].to_bits());
+}
+
+/// Headroom channels derive from restored state rather than completed-step
+/// diagnostics, so they stay readable immediately after a checkpoint load and
+/// a fleet snapshot restore while the step-derived channels remain NaN.
+#[test]
+fn panel_headroom_remains_readable_after_checkpoint_and_fleet_restore() {
+    let fields = vec![
+        "panel_headroom_w".to_string(),
+        "panel_headroom_va".to_string(),
+    ];
+    let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+
+    let mut source = Dwelling::from_config(rated_base_xml_config()).expect("source loads");
+    for _ in 0..2 {
+        source.step().expect("source steps");
+    }
+    let checkpoint = source.save_checkpoint().expect("checkpoint saves");
+    let source_values = source
+        .telemetry()
+        .expect("source telemetry")
+        .to_observation_vec(&field_refs)
+        .expect("source snapshot");
+    assert!(
+        source_values.iter().all(|value| value.is_finite()),
+        "the rated source reports finite headroom"
+    );
+
+    let mut restored = Dwelling::from_config(rated_base_xml_config()).expect("restored loads");
+    restored.step().expect("restored warms a step");
+    let plan = restored
+        .observation_plan(&fields)
+        .expect("headroom fields resolve before restore");
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("checkpoint restores");
+    let mut live = vec![0.0_f64; 2];
+    restored
+        .observe_into(&plan, &mut live)
+        .expect("the restored live read succeeds");
+    let snapshot = restored
+        .telemetry()
+        .expect("restored telemetry")
+        .to_observation_vec(&field_refs)
+        .expect("restored snapshot");
+    for (index, (live_value, snapshot_value)) in live.iter().zip(&snapshot).enumerate() {
+        assert!(
+            live_value.is_finite(),
+            "restored channel {index} must not be gated to NaN"
+        );
+        assert_eq!(
+            live_value.to_bits(),
+            snapshot_value.to_bits(),
+            "restored channel {index} matches across executors"
+        );
+        assert_eq!(
+            live_value.to_bits(),
+            source_values[index].to_bits(),
+            "restored channel {index} equals the written run's value"
+        );
+    }
+
+    let (mut fleet, build_errors) =
+        SteppableFleet::from_configs(vec![rated_base_xml_config()], 1).expect("the fleet builds");
+    assert!(
+        build_errors.is_empty(),
+        "every fleet config builds: {build_errors:?}"
+    );
+    for _ in 0..2 {
+        fleet.step().expect("fleet step");
+    }
+    let fleet_snapshot = fleet.snapshot_state(None).expect("fleet snapshot");
+    fleet
+        .restore_state(&fleet_snapshot, None)
+        .expect("fleet restore");
+    let restored_fleet = fleet
+        .telemetry(0)
+        .expect("fleet telemetry")
+        .to_observation_vec(&field_refs)
+        .expect("fleet snapshot read");
+    assert!(
+        restored_fleet.iter().all(|value| value.is_finite()),
+        "fleet-restored headroom stays readable immediately: {restored_fleet:?}"
+    );
 }
