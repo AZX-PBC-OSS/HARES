@@ -21,7 +21,8 @@ use crate::{
 };
 
 use super::super::{
-    HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, SpeedControlMode, ThermostatMode,
+    HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, SpeedControlMode, SpeedSelection,
+    ThermostatMode,
     ac_config::HeatPumpHeaterConfig,
     helpers::{
         HvacHelperTelemetryCaches, cycling_load_fraction, lookup_zone, netted_cycling_duty,
@@ -352,6 +353,7 @@ struct HeaterState {
     defrost_cycle_tracker: DefrostCycleTracker,
     pan_heater_on: bool,
     last_er_off_at: Option<DateTime<FixedOffset>>,
+    plf_state: f64,
     last_speed_index: usize,
     last_speed_frac: f64,
     electric_w: f64,
@@ -401,13 +403,17 @@ struct HeaterState {
 // Version 7: the declared load fraction no longer scales the served surfaces
 // (the sequential allocator sets the served share), so a v6 blob's magnitudes
 // are not the values this build writes and are refused.
-const HEATER_CHECKPOINT_VERSION: u32 = 7;
+// Version 8: added `plf_state` so restore-instant PLF telemetry matches the
+// committed step across both ideal full-on discrete brackets and non-ideal or
+// forced full-duty runs; a v7 blob omits it and is refused.
+const HEATER_CHECKPOINT_VERSION: u32 = 8;
 
 #[derive(Clone, Copy)]
 struct HeaterControl {
     hp_on: bool,
     er_on: bool,
     speed_index: usize,
+    speed_frac: f64,
     duty_cycle: f64,
 }
 
@@ -417,6 +423,7 @@ impl HeaterControl {
             hp_on: false,
             er_on: false,
             speed_index: 0,
+            speed_frac: 0.0,
             duty_cycle: 0.0,
         }
     }
@@ -670,7 +677,7 @@ impl Equipment for HeatPumpHeaterCore {
                 self.hvac
                     .config
                     .heating_capacities_w
-                    .first()
+                    .last()
                     .copied()
                     .unwrap_or_default(),
                 hares_types::Unit::Watt,
@@ -680,7 +687,7 @@ impl Equipment for HeatPumpHeaterCore {
                 self.hvac
                     .config
                     .eir_by_stage
-                    .first()
+                    .last()
                     .copied()
                     .unwrap_or_default(),
                 hares_types::Unit::Dimensionless,
@@ -1088,16 +1095,7 @@ impl HeatPumpHeaterCore {
             }
         }
 
-        let default_eir = cfg
-            .common
-            .heating_eir
-            .or_else(|| {
-                cfg.common
-                    .stage_heating_eirs
-                    .as_ref()
-                    .and_then(|eirs| eirs.first().copied())
-            })
-            .unwrap_or(DEFAULT_HEATING_EIR);
+        let default_eir = cfg.common.heating_eir.unwrap_or(DEFAULT_HEATING_EIR);
         self.hvac.config.eir_by_stage = if let Some(stages) = &cfg.common.stage_heating_eirs {
             if stages.is_empty() {
                 // An empty table is not a valid stage table: on a
@@ -1193,11 +1191,14 @@ impl HeatPumpHeaterCore {
             // so the conversion lands once, where the unit changes.
             self.pan_heater_w = MSHP_PAN_HEATER_DEFAULT_KW * KW_TO_W;
         } else {
-            self.hvac.config.speed_control_mode = match cfg.common.number_of_speeds {
-                0 | 1 => SpeedControlMode::SingleSpeed,
-                2 => SpeedControlMode::TwoSpeedTime,
-                _ => SpeedControlMode::MultiSpeedInterpolated,
-            };
+            self.hvac.config.speed_control_mode =
+                cfg.common
+                    .speed_control_mode
+                    .unwrap_or(match cfg.common.number_of_speeds {
+                        0 | 1 => SpeedControlMode::SingleSpeed,
+                        2 => SpeedControlMode::TwoSpeedTime,
+                        _ => SpeedControlMode::MultiSpeedInterpolated,
+                    });
             let rated_cap = self
                 .hvac
                 .config
@@ -1231,18 +1232,18 @@ impl HeatPumpHeaterCore {
         self.hvac.config.duct_zone_id = cfg.common.duct.duct_zone_id.map(hares_types::ZoneId);
 
         // Shared init resolves Cd before this equipment selects its final
-        // speed mode. Re-resolve the mini-split's declared mode now so the
-        // no-curve PLF fallback uses the matching coefficient; explicit Cd
-        // overrides still win.
-        if is_mini_split {
-            self.hvac.runtime.plf_cooling_degradation_coeff = super::super::core_config::resolve_cd(
+        // speed mode. Re-resolve for the final speed mode now so the no-curve
+        // PLF fallback uses the matching coefficient; explicit Cd overrides
+        // still win.
+        self.hvac.runtime.plf_cooling_degradation_coeff = cfg.common.plf_cd.unwrap_or_else(|| {
+            super::super::core_config::resolve_cd(
                 config,
                 self.hvac.config.speed_control_mode,
                 super::super::core_config::extract_numeric(config, "rated_seer"),
                 super::super::core_config::extract_numeric(config, "rated_hspf"),
                 super::super::staging::DEFAULT_PLF_DEGRADATION_COEFF,
-            );
-        }
+            )
+        });
 
         // The furnace's stage-count contract: the EIR table and the
         // capacity table describe the same stages. A user EIR table
@@ -1637,6 +1638,8 @@ impl HeatPumpHeaterCore {
         if self.hvac.has_control_error() {
             self.hvac.clear_control_preparation();
             self.hvac.runtime.duty_cycle = 0.0;
+            self.hvac.runtime.last_speed_index = 0;
+            self.hvac.runtime.last_speed_frac = 0.0;
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
         }
@@ -1663,6 +1666,7 @@ impl HeatPumpHeaterCore {
         {
             self.hvac.clear_control_preparation();
             self.hvac.runtime.last_speed_index = 0;
+            self.hvac.runtime.last_speed_frac = 0.0;
             if self.er_was_on {
                 self.last_er_off_at = Some(env.current_time);
             }
@@ -1678,6 +1682,7 @@ impl HeatPumpHeaterCore {
         if self.hvac.config.space_fraction <= 0.0 {
             resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.hvac.runtime.last_speed_index = 0;
+            self.hvac.runtime.last_speed_frac = 0.0;
             self.hvac.runtime.duty_cycle = 0.0;
             if self.er_was_on {
                 self.last_er_off_at = Some(env.current_time);
@@ -1693,6 +1698,7 @@ impl HeatPumpHeaterCore {
         {
             resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.hvac.runtime.last_speed_index = 0;
+            self.hvac.runtime.last_speed_frac = 0.0;
             self.hvac.runtime.duty_cycle = 0.0;
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
@@ -1703,6 +1709,7 @@ impl HeatPumpHeaterCore {
             resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             let control = self.forced_control(forced_mode);
             self.hvac.runtime.last_speed_index = control.speed_index;
+            self.hvac.runtime.last_speed_frac = control.speed_frac;
             self.hvac.runtime.duty_cycle = control.duty_cycle;
             if self.er_was_on && !control.er_on {
                 self.last_er_off_at = Some(env.current_time);
@@ -1734,6 +1741,7 @@ impl HeatPumpHeaterCore {
         };
 
         self.hvac.runtime.last_speed_index = control.speed_index;
+        self.hvac.runtime.last_speed_frac = control.speed_frac;
         self.hvac.runtime.duty_cycle = control.duty_cycle;
         if self.er_was_on && !control.er_on {
             self.last_er_off_at = Some(env.current_time);
@@ -2390,6 +2398,11 @@ impl HeatPumpHeaterCore {
         // `n_speed_stages()` reports one for `VariableSpeedIdeal`, which would
         // collapse every fractional blend onto the low stage.
         let num_speeds = self.hvac.config.heating_capacities_w.len().max(1);
+        let is_discrete_speed_mode = self
+            .hvac
+            .config
+            .speed_control_mode
+            .is_discrete_multi_stage();
         self.telemetry.set_existing_cached(
             &mut self
                 .telemetry_caches
@@ -2420,12 +2433,27 @@ impl HeatPumpHeaterCore {
             )
         };
 
+        let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
+        // Forced modes own their stage selection; only solver-driven staging
+        // reselects a discrete ideal bracket.
+        let ideal_discrete_call = self.use_ideal
+            && self.ctrl_mode_override.is_none()
+            && is_discrete_speed_mode
+            && num_speeds > 1
+            && self.ideal_capacity_w > f64::EPSILON
+            && gross_ideal_capacity_w > f64::EPSILON;
         // Capacity and EIR biquadratic curves, blended across the speed bracket
         // by the selection's `speed_frac` (OCHRE HVAC.py:1044-1050). Only the
         // continuous-speed modes carry a bracket weight; the two-speed modes
-        // read one curve. The capacity pair is evaluated first because PLR is
+        // read one curve, except the ideal discrete multi-stage path which
+        // passes its bracket weight directly so the high stage curve is
+        // evaluated. The capacity pair is evaluated first because PLR is
         // derived from the biquadratic-corrected capacity.
-        let curve_speed_frac = self.hvac.curve_interpolation_frac(speed_frac);
+        let curve_speed_frac = if ideal_discrete_call {
+            speed_frac
+        } else {
+            self.hvac.curve_interpolation_frac(speed_frac)
+        };
         let source_temp_c = self.source_temp.compute(env);
         let cap_eval = self.hvac.interpolated_biquadratic(
             speed_index * 2,
@@ -2465,12 +2493,12 @@ impl HeatPumpHeaterCore {
         // equipment callers need not run the sequential staging refresh, so
         // the loop pump and supplemental heat cannot key off the committed
         // thermostat mode alone.
-        let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
         let ideal_request_holds_off = self.use_ideal
             && ((self.ideal_capacity_signal_arrived && self.ideal_capacity_w <= f64::EPSILON)
                 || (self.ideal_capacity_w > f64::EPSILON
                     && gross_ideal_capacity_w <= f64::EPSILON));
         let hp_on_control = !ideal_request_holds_off
+            && self.hvac.control.max_capacity_fraction > 0.0
             && matches!(
                 self.operating_mode,
                 OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
@@ -2484,6 +2512,24 @@ impl HeatPumpHeaterCore {
             == SpeedControlMode::VariableSpeedIdeal
             && self.use_ideal
             && gross_ideal_capacity_w > f64::EPSILON;
+        let discrete_operating_point = if ideal_discrete_call && hp_on_control {
+            Some(self.hp_available_operating_point_at_step(
+                env,
+                HpCurveSelection {
+                    curve_capacity_w: 0.0,
+                    stage_capacity_w: 0.0,
+                    speed_index,
+                    speed_frac,
+                    zone_temp_c: zone.temperature_c,
+                    selected_plr: None,
+                    discrete_ideal_bracket: true,
+                },
+                Some(gross_ideal_capacity_w),
+                step_defrost,
+            ))
+        } else {
+            None
+        };
         // The ideal path folds the defrost capacity derate into the available
         // capacity before the PLR and the ER demand, so frost loss bounds the
         // compressor output and drives the backup whenever it drops the
@@ -2509,6 +2555,12 @@ impl HeatPumpHeaterCore {
         let plr = if ideal_request_holds_off {
             self.hvac.runtime.duty_cycle = 0.0;
             0.0
+        } else if let Some(point) = discrete_operating_point {
+            let p = point.part_load_ratio;
+            self.hvac.runtime.last_speed_index = point.speed_index;
+            self.hvac.runtime.last_speed_frac = point.speed_frac;
+            self.hvac.runtime.duty_cycle = p;
+            p
         } else if ideal_variable_speed_call && hp_on_control {
             if ideal_element_capacity_w > 0.0 {
                 // The gross-request bracket supplies the curves, but its duty
@@ -2557,7 +2609,14 @@ impl HeatPumpHeaterCore {
         // With the compressor off (ER-only or idle) the neutral PLF = 1.0 keeps
         // the cycling factor out of the step's telemetry instead of degrading a
         // machine that is not running.
-        let plf = if hp_on_control {
+        let plf = if let Some(point) = discrete_operating_point {
+            if point.discrete.is_some_and(|bracket| bracket.full_on) {
+                self.hvac.runtime.plf_state = 1.0;
+                1.0
+            } else {
+                self.hvac.part_load_factor(plr)
+            }
+        } else if hp_on_control {
             self.hvac.part_load_factor(plr)
         } else {
             self.hvac.runtime.plf_state = 1.0;
@@ -2565,20 +2624,59 @@ impl HeatPumpHeaterCore {
         };
 
         // EIR curve: divide by PLF -- cycling reduces efficiency.
-        let eir_ratio_base = eir_eval.flow_adjusted;
-        let eir_ratio = if plf > 0.0 {
-            eir_ratio_base / plf
+        let (stage_eir, eir_ratio) = if let Some(point) = discrete_operating_point {
+            (point.stage_eir, point.eir_ratio)
         } else {
-            eir_ratio_base
+            let eir_ratio_base = eir_eval.flow_adjusted;
+            let eir_ratio = if plf > 0.0 {
+                eir_ratio_base / plf
+            } else {
+                eir_ratio_base
+            };
+            (stage_eir, eir_ratio)
         };
 
         let hp_on = hp_on_control;
 
-        let staged_capacity_w = self.hvac.apply_startup_capacity_degradation(
-            ideal_post_defrost_steady_w,
-            dt_min,
-            hp_on_control,
-        );
+        let ideal_defrost_active = self.use_ideal
+            && step_defrost.is_some_and(|step| step.weather.active || step.discrete_defrosting);
+        let (staged_capacity_w, startup_multiplier) = if let Some(point) = discrete_operating_point
+        {
+            let steady_capacity_w = point
+                .discrete
+                .map_or(ideal_post_defrost_steady_w, |bracket| {
+                    bracket.steady_post_capacity_w
+                });
+            let staged_capacity_w = self.hvac.apply_startup_capacity_degradation(
+                steady_capacity_w,
+                dt_min,
+                hp_on_control,
+            );
+            let startup_multiplier = if steady_capacity_w > 0.0 {
+                staged_capacity_w / steady_capacity_w
+            } else if ideal_defrost_active {
+                let mut startup = self.hvac.runtime.startup;
+                startup.capacity_multiplier(hp_on_control, dt_min)
+            } else {
+                1.0
+            };
+            (staged_capacity_w, startup_multiplier)
+        } else {
+            let staged_capacity_w = self.hvac.apply_startup_capacity_degradation(
+                ideal_post_defrost_steady_w,
+                dt_min,
+                hp_on_control,
+            );
+            let startup_multiplier = if ideal_post_defrost_steady_w > 0.0 {
+                staged_capacity_w / ideal_post_defrost_steady_w
+            } else if ideal_defrost_active {
+                let mut startup = self.hvac.runtime.startup;
+                startup.capacity_multiplier(hp_on_control, dt_min)
+            } else {
+                1.0
+            };
+            (staged_capacity_w, startup_multiplier)
+        };
         #[cfg(debug_assertions)]
         {
             if self.operating_mode == OperatingMode::HeatingER {
@@ -2592,18 +2690,6 @@ impl HeatPumpHeaterCore {
         // OCHRE HVAC.py:1156 -- clip to capacity_max * ext_capacity_frac.
         let capacity_ceiling =
             ideal_post_defrost_steady_w * self.hvac.control.max_capacity_fraction;
-        let ideal_defrost_active = self.use_ideal
-            && step_defrost.is_some_and(|step| step.weather.active || step.discrete_defrosting);
-        let startup_multiplier = if ideal_post_defrost_steady_w > 0.0 {
-            staged_capacity_w / ideal_post_defrost_steady_w
-        } else if ideal_defrost_active {
-            // A zero post-defrost ceiling cannot reveal the ramp multiplier by
-            // division. Preview the same stack state the committing ramp uses.
-            let mut startup = self.hvac.runtime.startup;
-            startup.capacity_multiplier(hp_on_control, dt_min)
-        } else {
-            1.0
-        };
         let ideal_variable_speed_delivery = hp_on && ideal_variable_speed_call;
         // The continuous resistive-defrost element's zone heat at the
         // operating point's runtime fraction. Both ideal arms derive duty
@@ -2620,7 +2706,12 @@ impl HeatPumpHeaterCore {
             0.0
         };
         let mut defrost_power_capacity_w = None;
-        let mut hp_capacity_w = if ideal_variable_speed_delivery {
+        let mut hp_capacity_w = if let Some(point) = discrete_operating_point {
+            if ideal_defrost_active {
+                defrost_power_capacity_w = Some(point.power_capacity_w);
+            }
+            point.capacity_w
+        } else if ideal_variable_speed_delivery {
             // The bracket supplies the EIR/PLF operating point; ideal control
             // delivers the request itself. Interpolating nominal capacity and
             // its ratio separately can make their product differ from that
@@ -2686,7 +2777,11 @@ impl HeatPumpHeaterCore {
             0.0
         };
         let airflow_m3_s = self.hvac.airflow_m3_s_for_capacity_w(stage_capacity_w);
-        let mut fan_power_w = self.hvac.fan_power_w(airflow_m3_s) * plr;
+        let mut fan_power_w = if let Some(point) = discrete_operating_point {
+            point.discrete.map_or(0.0, |bracket| bracket.fan_power_w)
+        } else {
+            self.hvac.fan_power_w(airflow_m3_s) * plr
+        };
 
         let mut defrost_active = false;
         let mut defrost_time_fraction = 0.0;
@@ -2711,8 +2806,10 @@ impl HeatPumpHeaterCore {
         // compressor is off, but the multipliers only apply during actual
         // compressor operation, otherwise the equipment reports phantom
         // draw while commanded off.
-        let is_discrete_defrosting =
-            discrete_cycle && self.defrost_cycle_tracker.is_defrosting() && hp_on;
+        let is_discrete_defrosting = discrete_cycle
+            && self.defrost_cycle_tracker.is_defrosting()
+            && hp_on
+            && power_capacity_w > 0.0;
 
         // The weather evaluation was computed once in `step_inner`; here it is
         // composed with the step's compressor capacity and runtime fraction.
@@ -3417,8 +3514,8 @@ impl HeatPumpHeaterCore {
         Ok(control)
     }
 
-    /// The ideal-mode variable-speed bracket and supplemental-resistance
-    /// demand resolved from the current `ideal_capacity_w` and the step's
+    /// The ideal-mode speed bracket and supplemental-resistance demand
+    /// resolved from the current `ideal_capacity_w` and the step's
     /// already-evaluated availability and lockout state.
     ///
     /// Advances no ER lockout clock and does not touch `prev_base_setpoint`,
@@ -3440,49 +3537,80 @@ impl HeatPumpHeaterCore {
         let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
         let deadband = self.hvac.thermostat_fsm.thermostat.hysteresis_c.max(0.1);
 
+        let is_discrete_speed_mode = self
+            .hvac
+            .config
+            .speed_control_mode
+            .is_discrete_multi_stage();
         let ideal_variable_speed_call = ideal_heating_call
             && gross_ideal_capacity_w > f64::EPSILON
             && self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
-        let (speed, variable_speed_max_capacity_w) = if ideal_variable_speed_call {
-            // The solver's request chooses the variable-speed bracket against
-            // current-condition capacities, making fractional curves and Stage
-            // 0 PLF reachable (OCHRE DynamicHVAC.update_capacity). The maximum
-            // also determines whether supplemental heat is needed.
-            let source_temp_c = self.source_temp.compute(env);
-            let (selection, max_capacity_w) = self.hvac.select_curve_corrected_bracket(
-                true,
-                gross_ideal_capacity_w,
-                zone_temp_c,
-                source_temp_c,
-                1.0,
-            );
-            (selection, Some(max_capacity_w))
-        } else {
-            let load_ratio = if self.use_ideal {
-                // Ideal mode without a solver request: keep the pre-request
-                // placeholder, which selects the top stage.
-                1.0
+        let discrete_ideal_call = ideal_heating_call
+            && gross_ideal_capacity_w > f64::EPSILON
+            && is_discrete_speed_mode
+            && self.hvac.config.heating_capacities_w.len() > 1;
+        let (speed, variable_speed_max_capacity_w, discrete_operating_point) =
+            if ideal_variable_speed_call {
+                // The solver's request chooses the variable-speed bracket against
+                // current-condition capacities, making fractional curves and Stage
+                // 0 PLF reachable (OCHRE DynamicHVAC.update_capacity). The maximum
+                // also determines whether supplemental heat is needed.
+                let source_temp_c = self.source_temp.compute(env);
+                let (selection, max_capacity_w) = self.hvac.select_curve_corrected_bracket(
+                    true,
+                    gross_ideal_capacity_w,
+                    zone_temp_c,
+                    source_temp_c,
+                    1.0,
+                );
+                (selection, Some(max_capacity_w), None)
+            } else if discrete_ideal_call {
+                let point = self.hp_available_operating_point(
+                    env,
+                    HpCurveSelection {
+                        curve_capacity_w: 0.0,
+                        stage_capacity_w: 0.0,
+                        speed_index: 0,
+                        speed_frac: 0.0,
+                        zone_temp_c,
+                        selected_plr: None,
+                        discrete_ideal_bracket: true,
+                    },
+                    Some(gross_ideal_capacity_w),
+                );
+                let selection = SpeedSelection {
+                    speed_index: point.speed_index,
+                    speed_frac: point.speed_frac,
+                    part_load_ratio: point.part_load_ratio,
+                };
+                (selection, None, Some(point))
             } else {
-                // One runtime-fraction path for every cycling unit, single-speed
-                // included: deliver the fraction of capacity the zone needs; the
-                // compressor's electric draw follows the runtime fraction with
-                // the part-load degradation (EnergyPlus DXCoils.cc:9859).
-                let ((heat_zero, heat_full), _) = self.hvac.thermostat_fsm.duty_bands();
-                let band_fraction = cycling_load_fraction(zone_temp_c, heat_zero, heat_full);
-                netted_cycling_duty(
-                    band_fraction,
-                    self.hvac.runtime.non_hvac_input_w,
-                    self.hvac.rated_capacity_w(ThermostatMode::Heating),
+                let load_ratio = if self.use_ideal {
+                    // Ideal mode without a solver request: keep the pre-request
+                    // placeholder, which selects the top stage.
+                    1.0
+                } else {
+                    // One runtime-fraction path for every cycling unit, single-speed
+                    // included: deliver the fraction of capacity the zone needs; the
+                    // compressor's electric draw follows the runtime fraction with
+                    // the part-load degradation (EnergyPlus DXCoils.cc:9859).
+                    let ((heat_zero, heat_full), _) = self.hvac.thermostat_fsm.duty_bands();
+                    let band_fraction = cycling_load_fraction(zone_temp_c, heat_zero, heat_full);
+                    netted_cycling_duty(
+                        band_fraction,
+                        self.hvac.runtime.non_hvac_input_w,
+                        self.hvac.rated_capacity_w(ThermostatMode::Heating),
+                    )
+                };
+                (
+                    self.hvac
+                        .select_speed_with_zone_temp(load_ratio, Some(zone_temp_c), true),
+                    None,
+                    None,
                 )
             };
-            (
-                self.hvac
-                    .select_speed_with_zone_temp(load_ratio, Some(zone_temp_c), true),
-                None,
-            )
-        };
 
-        // OCHRE HVAC.py aggressive lockout: ER off above er_lockout_temp_c (default 4.44°C).
+        // OCHRE HVAC.py aggressive lockout: ER off at or above er_lockout_temp_c (default 4.44°C).
         // EnergyPlus hard cap: ER off above max_oat_supplemental_c (default 21°C).
         // Both conditions must pass; in practice the OCHRE threshold is more restrictive
         // at default settings, but max_oat_supplemental_c is the hard safety ceiling.
@@ -3496,12 +3624,13 @@ impl HeatPumpHeaterCore {
         let er_turn_off_c = self.er_turn_off_c(setpoint);
         let er_thermostat_call = self.er_thermostat_call(zone_temp_c, setpoint);
 
-        let hp_on = hp_available && speed.part_load_ratio > 0.0;
-        // The branch entry stays on the raw request so a zero-DSE request does
-        // not fall through to the thermostat ER call; the capacity comparisons
-        // use the inverted demand so the backup engages on the pre-DSE load.
-        let er_demand = if ideal_heating_call {
-            if hp_available {
+        let ideal_operating_point = if ideal_heating_call
+            && hp_available
+            && gross_ideal_capacity_w > f64::EPSILON
+        {
+            if let Some(point) = discrete_operating_point {
+                Some(point)
+            } else {
                 let curve_capacity_w = if let Some(max_capacity_w) = variable_speed_max_capacity_w {
                     max_capacity_w
                 } else {
@@ -3512,22 +3641,43 @@ impl HeatPumpHeaterCore {
                         speed.speed_frac,
                     )
                 };
-                let operating_point = self.hp_available_operating_point(
+                Some(self.hp_available_operating_point(
                     env,
                     HpCurveSelection {
                         curve_capacity_w,
-                        stage_capacity_w: self
-                            .stage_nominal_capacity_w(speed.speed_index, speed.speed_frac),
+                        stage_capacity_w:
+                            self.stage_nominal_capacity_w(speed.speed_index, speed.speed_frac),
                         speed_index: speed.speed_index,
                         speed_frac: speed.speed_frac,
                         zone_temp_c,
                         selected_plr: variable_speed_max_capacity_w.map(|_| speed.part_load_ratio),
+                        discrete_ideal_bracket: false,
                     },
                     Some(gross_ideal_capacity_w),
-                );
-                let available_heat_w = operating_point.capacity_w
-                    + self.step_defrost_delivery(&operating_point).zone_heat_w;
-                gross_ideal_capacity_w > available_heat_w
+                ))
+            }
+        } else {
+            None
+        };
+        let hp_on = hp_available
+            && speed.part_load_ratio > 0.0
+            && ideal_operating_point
+                .as_ref()
+                .is_none_or(|point| point.part_load_ratio > 0.0);
+        // The branch entry stays on the raw request so a zero-DSE request does
+        // not fall through to the thermostat ER call; the capacity comparisons
+        // use the inverted demand so the backup engages on the pre-DSE load.
+        let er_demand = if ideal_heating_call {
+            if hp_available {
+                if let Some(point) = ideal_operating_point.as_ref() {
+                    let fan_heat_w = point.discrete.map_or(0.0, |bracket| bracket.fan_power_w);
+                    let available_heat_w = point.capacity_w
+                        + fan_heat_w
+                        + self.step_defrost_delivery(point).zone_heat_w;
+                    gross_ideal_capacity_w > available_heat_w
+                } else {
+                    gross_ideal_capacity_w > f64::EPSILON
+                }
             } else {
                 gross_ideal_capacity_w > f64::EPSILON
             }
@@ -3569,6 +3719,7 @@ impl HeatPumpHeaterCore {
             hp_on,
             er_on,
             speed_index: speed.speed_index,
+            speed_frac: speed.speed_frac,
             duty_cycle: speed.part_load_ratio,
         }
     }
@@ -3835,9 +3986,18 @@ impl HeatPumpHeaterCore {
             )
         };
         let compressor_has_duty = self.use_ideal || cycling_duty > 0.0;
+        let is_discrete_speed_mode = self
+            .hvac
+            .config
+            .speed_control_mode
+            .is_discrete_multi_stage();
         let ideal_variable_speed_call = self.use_ideal
             && gross_requested_w > f64::EPSILON
             && self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
+        let discrete_ideal_call = self.use_ideal
+            && requested_w > f64::EPSILON
+            && is_discrete_speed_mode
+            && self.hvac.config.heating_capacities_w.len() > 1;
         let selection = if ideal_variable_speed_call {
             let source_temp_c = self.source_temp.compute(env);
             let (selection, ceiling) = self.hvac.curve_corrected_selection(
@@ -3855,6 +4015,17 @@ impl HeatPumpHeaterCore {
                 speed_frac: selection.speed_frac,
                 zone_temp_c,
                 selected_plr: Some(selection.part_load_ratio),
+                discrete_ideal_bracket: false,
+            }
+        } else if discrete_ideal_call {
+            HpCurveSelection {
+                curve_capacity_w: 0.0,
+                stage_capacity_w: 0.0,
+                speed_index: 0,
+                speed_frac: 0.0,
+                zone_temp_c,
+                selected_plr: None,
+                discrete_ideal_bracket: true,
             }
         } else {
             let load_ratio = if self.use_ideal { 1.0 } else { cycling_duty };
@@ -3874,6 +4045,7 @@ impl HeatPumpHeaterCore {
                 speed_frac: selection.speed_frac,
                 zone_temp_c,
                 selected_plr: (!self.use_ideal).then_some(selection.part_load_ratio),
+                discrete_ideal_bracket: false,
             }
         };
         // Non-variable ideal staging keeps the compressor call latched even
@@ -3890,9 +4062,21 @@ impl HeatPumpHeaterCore {
         } else {
             StepDefrostDelivery::default()
         };
-        let fan_delivers = self.full_indoor_fan_power_w() > 0.0
-            && (selection.curve_capacity_w > 0.0
-                || self.hvac.config.speed_control_mode != SpeedControlMode::VariableSpeedIdeal);
+        let discrete_fan_power_w = operating_point
+            .discrete
+            .map_or(0.0, |bracket| bracket.fan_power_w);
+        let selected_stage_capacity_w = if discrete_ideal_call {
+            self.stage_nominal_capacity_w(operating_point.speed_index, operating_point.speed_frac)
+        } else {
+            selection.stage_capacity_w
+        };
+        let fan_delivers = if discrete_ideal_call {
+            discrete_fan_power_w > 0.0
+        } else {
+            self.full_indoor_fan_power_w() > 0.0
+                && (selection.curve_capacity_w > 0.0
+                    || self.hvac.config.speed_control_mode != SpeedControlMode::VariableSpeedIdeal)
+        };
         let reverse_cycle_defrost = self.defrost_config.strategy == DefrostStrategy::ReverseCycle
             && operating_point
                 .defrost
@@ -3943,15 +4127,17 @@ impl HeatPumpHeaterCore {
             // and follows the delivered backup load when the compressor is
             // unavailable.
             let (compressor_delivered_w, fan_heat_w) = if hp_available {
-                (
-                    compressor_capacity_w,
+                let fan_heat_w = if discrete_ideal_call {
+                    discrete_fan_power_w
+                } else {
                     self.staged_indoor_fan_power_w(selection.stage_capacity_w)
-                        * operating_point.part_load_ratio,
-                )
+                        * operating_point.part_load_ratio
+                };
+                (compressor_capacity_w, fan_heat_w)
             } else {
                 (
                     0.0,
-                    self.er_only_fan_draw_w(gross_requested_w, selection.stage_capacity_w),
+                    self.er_only_fan_draw_w(gross_requested_w, selected_stage_capacity_w),
                 )
             };
             let backup_request_w =
@@ -4004,6 +4190,7 @@ impl HeatPumpHeaterCore {
                         selected_plr: (self.hvac.config.speed_control_mode
                             == SpeedControlMode::VariableSpeedIdeal)
                             .then_some(control.duty_cycle),
+                        discrete_ideal_bracket: false,
                     },
                     self.use_ideal.then_some(gross_requested_w),
                 ),
@@ -4087,18 +4274,21 @@ impl HeatPumpHeaterCore {
                 hp_on: true,
                 er_on: false,
                 speed_index: self.max_heating_speed_index(),
+                speed_frac: 0.0,
                 duty_cycle: 1.0,
             },
             OperatingMode::HeatingER => HeaterControl {
                 hp_on: false,
                 er_on: self.backup_capacity_w > 0.0,
                 speed_index: 0,
+                speed_frac: 0.0,
                 duty_cycle: 1.0,
             },
             OperatingMode::HeatingHPAndER => HeaterControl {
                 hp_on: true,
                 er_on: self.backup_capacity_w > 0.0,
                 speed_index: self.max_heating_speed_index(),
+                speed_frac: 0.0,
                 duty_cycle: 1.0,
             },
             _ => HeaterControl::off(),
@@ -4170,6 +4360,7 @@ impl HeatPumpHeaterCore {
                 defrost_cycle_tracker: self.defrost_cycle_tracker.clone(),
                 pan_heater_on: self.pan_heater_on,
                 last_er_off_at: self.last_er_off_at,
+                plf_state: self.hvac.runtime.plf_state,
                 last_speed_index: self.hvac.runtime.last_speed_index,
                 last_speed_frac: self.hvac.runtime.last_speed_frac,
                 electric_w: self.telemetry.get(tk::ELECTRIC_KW).unwrap_or(0.0),
@@ -4216,6 +4407,12 @@ impl HeatPumpHeaterCore {
             "Heater",
             self.descriptor.id,
         )?;
+        if !decoded.plf_state.is_finite() || decoded.plf_state <= 0.0 {
+            return Err(HaresError::Equipment(format!(
+                "Heater {:?} checkpoint has invalid plf_state {}; expected finite value > 0",
+                self.descriptor.id, decoded.plf_state
+            )));
+        }
         // Sequential-allocation mode is re-applied by the dwelling at roster
         // freeze; a restored unit must not carry the replaced run's mode.
         self.hvac.force_ideal_capacity = false;
@@ -4253,6 +4450,7 @@ impl HeatPumpHeaterCore {
         self.hvac.runtime.startup.c_d = decoded.startup_c_d;
         self.hvac.runtime.startup.time_since_start_min = decoded.startup_time_since_start_min;
         self.hvac.runtime.startup.was_on = decoded.startup_was_on;
+        self.hvac.runtime.plf_state = decoded.plf_state;
         self.hvac.runtime.last_speed_index = decoded.last_speed_index;
         self.hvac.runtime.last_speed_frac = decoded.last_speed_frac;
         // The moment's assembled base restores with the draw it un-scales;
@@ -4282,22 +4480,16 @@ impl HeatPumpHeaterCore {
             .insert(tk::THERMAL_OUTPUT_W, decoded.thermal_output_w);
         self.telemetry.insert(tk::SPEED_INDEX, decoded.speed_index);
         self.telemetry
+            .insert(tk::SPEED_FRAC, decoded.last_speed_frac);
+        self.telemetry
             .insert(tk::OPERATING_MODE, decoded.operating_mode.as_code());
-        let compressor_mode = matches!(
-            decoded.operating_mode,
-            OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
-        );
-        // PLF is derived from the checkpointed duty and speed; a mode with no
-        // compressor call restores the neutral value. Runtime stays zero at the
-        // restore instant because compressor draw is not checkpointed. The next
-        // step recomputes both from actual operation.
-        let plf = if compressor_mode {
-            self.hvac.part_load_factor(decoded.duty_cycle)
-        } else {
-            1.0
-        };
-        self.hvac.runtime.plf_state = plf;
-        self.telemetry.insert(tk::PART_LOAD_FACTOR, plf);
+        // PLF restores directly from the persisted `plf_state`, matching the
+        // committed step across both ideal full-on discrete brackets and
+        // non-ideal or forced full-duty runs. Runtime stays zero at the
+        // restore instant because compressor draw is not checkpointed; the
+        // next step recomputes both from actual operation.
+        self.telemetry
+            .insert(tk::PART_LOAD_FACTOR, decoded.plf_state);
         self.telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
         self.telemetry.insert(
             tk::DEFROST_ACTIVE,
@@ -4425,7 +4617,6 @@ impl HeatPumpHeaterCore {
             || self.dr_load_fraction <= 0.0
             || self.hvac.config.space_fraction <= 0.0
             || !self.hvac.has_served_zone_delivery()
-            || self.hvac.control.max_capacity_fraction <= 0.0
         {
             return false;
         }
@@ -4465,7 +4656,6 @@ impl HeatPumpHeaterCore {
             || solved_capacity_w <= 1.0
             || self.hvac.config.space_fraction <= 0.0
             || !self.hvac.has_served_zone_delivery()
-            || self.hvac.control.max_capacity_fraction <= 0.0
             || self.hvac.control_forced_off
         {
             return false;
@@ -4554,6 +4744,7 @@ impl HeatPumpHeaterCore {
             self.hp_available,
         );
         self.hvac.runtime.last_speed_index = control.speed_index;
+        self.hvac.runtime.last_speed_frac = control.speed_frac;
         self.hvac.runtime.duty_cycle = control.duty_cycle;
         self.operating_mode = match (control.hp_on, control.er_on) {
             (true, true) => OperatingMode::HeatingHPAndER,
@@ -4568,6 +4759,7 @@ impl HeatPumpHeaterCore {
     /// speed and duty, and release the ER latch. The caller sets the mode.
     fn reset_staging(&mut self) {
         self.hvac.runtime.last_speed_index = 0;
+        self.hvac.runtime.last_speed_frac = 0.0;
         self.hvac.runtime.duty_cycle = 0.0;
         self.er_was_on = false;
     }
@@ -12504,8 +12696,8 @@ mod tests {
         }
     }
 
-    /// A compressor-mode checkpoint reconstructs PLF from the persisted duty
-    /// and speed instead of leaving the fresh telemetry placeholder.
+    /// A compressor-mode checkpoint restores the persisted PLF instead of
+    /// leaving the fresh telemetry placeholder.
     #[test]
     fn checkpoint_restores_compressor_plf_from_duty_and_speed() {
         let mut cfg = heater_config();
@@ -12541,6 +12733,135 @@ mod tests {
         restored.load_state(&state).unwrap();
 
         assert_eq!(restored.telemetry().get(tk::PART_LOAD_FACTOR), Some(plf));
+        assert_eq!(restored.core.hvac.runtime.plf_state, plf);
+    }
+
+    /// Persisted `plf_state` restores exact restore-instant PLF parity for a
+    /// two-speed heater with a non-unity custom PLF curve (`0.9` at PLR 1.0)
+    /// across both non-ideal full-duty operation (where the curve applies and
+    /// commits `0.9`) and ideal full-on discrete staging (where full-on
+    /// operation commits `1.0`).
+    #[test]
+    fn checkpoint_restores_persisted_plf_for_non_ideal_full_duty_and_ideal_full_on() {
+        let two_stage_cfg = |ideal: bool| {
+            let mut cfg = heater_config_with(|typed| {
+                typed.common.heating_eir = Some(0.28);
+                typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
+                typed.common.stage_heating_eirs = Some(vec![0.33, 0.28]);
+                typed.common.backup_capacity_w = Some(5_000.0);
+                typed.common.backup_eir = Some(1.0);
+                typed.common.number_of_speeds = 2;
+                typed.common.is_mini_split = false;
+                typed.common.speed_control_mode = Some(SpeedControlMode::TwoSpeedSetpoint);
+                typed.common.fan_power_w = Some(200.0);
+                typed.common.airflow_m3_s_per_w = Some(4.0e-5);
+                typed.common.hysteresis_c = Some(1.0);
+                typed.common.duct.dse_heat = Some(1.0);
+                typed.common.eir_plr_coefficients =
+                    Some("[[0.6,0.3,0.0],[0.6,0.3,0.0]]".to_string());
+            });
+            cfg.test_extras_mut()
+                .insert("use_ideal_capacity".to_string(), ideal.into());
+            cfg
+        };
+
+        let mut non_ideal_env = env(15.0, 8.0, 0.005);
+        non_ideal_env.time_res = ChronoDuration::minutes(15);
+        let non_ideal_cfg = two_stage_cfg(false);
+        let mut non_ideal = ASHPHeater::new(non_ideal_cfg.clone());
+        non_ideal.init(&non_ideal_cfg, &non_ideal_env).unwrap();
+        assert_eq!(
+            non_ideal.update_control(&non_ideal_env),
+            OperatingMode::HeatingHP
+        );
+        non_ideal
+            .step(
+                &non_ideal_env,
+                Duration::from_secs(900),
+                &mut PortSlots::from_declarations(non_ideal.ports()),
+            )
+            .unwrap();
+        let non_ideal_pre_plf = non_ideal.telemetry().get(tk::PART_LOAD_FACTOR).unwrap();
+        assert!(
+            (non_ideal_pre_plf - 0.9).abs() < 1e-12,
+            "non-ideal full-duty step must commit curve PLF 0.9, got {non_ideal_pre_plf}"
+        );
+        let non_ideal_blob = non_ideal.save_state().unwrap();
+        let mut non_ideal_restored = ASHPHeater::new(non_ideal_cfg.clone());
+        non_ideal_restored
+            .init(&non_ideal_cfg, &non_ideal_env)
+            .unwrap();
+        non_ideal_restored.load_state(&non_ideal_blob).unwrap();
+        assert_eq!(
+            non_ideal_restored.telemetry().get(tk::PART_LOAD_FACTOR),
+            Some(non_ideal_pre_plf),
+            "restore-instant PLF must match non-ideal full-duty stepped PLF"
+        );
+        assert_eq!(
+            non_ideal_restored.core.hvac.runtime.plf_state,
+            non_ideal_pre_plf
+        );
+
+        let mut ideal_env = env(18.0, 8.0, 0.005);
+        ideal_env.time_res = ChronoDuration::minutes(15);
+        let ideal_cfg = two_stage_cfg(true);
+        let mut ideal = ASHPHeater::new(ideal_cfg.clone());
+        ideal.init(&ideal_cfg, &ideal_env).unwrap();
+        ideal
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 6_000.0,
+                degraded: false,
+            })
+            .unwrap();
+        assert_eq!(ideal.update_control(&ideal_env), OperatingMode::HeatingHP);
+        ideal
+            .step(
+                &ideal_env,
+                Duration::from_secs(900),
+                &mut PortSlots::from_declarations(ideal.ports()),
+            )
+            .unwrap();
+        assert_eq!(ideal.telemetry().get(tk::PART_LOAD_FACTOR), Some(1.0));
+        let ideal_blob = ideal.save_state().unwrap();
+        let mut ideal_restored = ASHPHeater::new(ideal_cfg.clone());
+        ideal_restored.init(&ideal_cfg, &ideal_env).unwrap();
+        ideal_restored.load_state(&ideal_blob).unwrap();
+        assert_eq!(
+            ideal_restored.telemetry().get(tk::PART_LOAD_FACTOR),
+            Some(1.0),
+            "restore-instant PLF must preserve full-on ideal discrete PLF 1.0"
+        );
+        assert_eq!(ideal_restored.core.hvac.runtime.plf_state, 1.0);
+    }
+
+    /// `load_state` validates `plf_state` as finite and strictly positive
+    /// before mutating any heater runtime or telemetry state.
+    #[test]
+    fn checkpoint_load_rejects_invalid_plf_state_without_mutating_heater() {
+        let cfg = ashp_heater_at(0.4);
+        let environment = env(18.0, -5.0, 0.005);
+        let mut source = ASHPHeater::new(cfg.clone());
+        source.init(&cfg, &environment).unwrap();
+
+        for bad_plf in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.25] {
+            source.core.hvac.runtime.plf_state = bad_plf;
+            let blob = source.save_state().unwrap();
+            let mut restored = ASHPHeater::new(cfg.clone());
+            restored.init(&cfg, &environment).unwrap();
+            restored.core.hvac.runtime.plf_state = 0.875;
+
+            let err = restored
+                .load_state(&blob)
+                .expect_err("non-finite or non-positive plf_state must be refused");
+            assert!(
+                err.to_string().contains("plf_state"),
+                "rejection must name plf_state, got: {err}"
+            );
+            assert_eq!(
+                restored.core.hvac.runtime.plf_state, 0.875,
+                "failed load_state must leave existing plf_state untouched"
+            );
+        }
     }
 
     /// An ER-only checkpoint restores the same compressor-off telemetry the
@@ -12884,6 +13205,8 @@ mod tests {
     }
 
     mod capacity_retention_tests;
+
+    mod resolved_parameter_tests;
 
     // -----------------------------------------------------------------------
     // Charge defect ratio — physics-level regression test for HP heater
@@ -14646,6 +14969,7 @@ mod ideal_capacity_tests {
     }
 
     mod defrost_tests;
+    mod discrete_heating_staging_tests;
 
     /// A blended bracket below the request does not imply that backup heat is
     /// needed: the highest stage can cover 7.5 kW, so ideal control delivers it

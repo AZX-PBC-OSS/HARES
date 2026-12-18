@@ -1480,6 +1480,34 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-18: discrete multi-stage DX ideal-mode staging and top-stage
+  rated reporting. Cooling and heating units with `TwoSpeedSetpoint`,
+  `TwoSpeedTime`, `TwoSpeedAlternating`, or `MultiSpeedInterpolated` now
+  stage across the curve-corrected capacity ladder in ideal mode instead
+  of locking at Stage 0: mid-bracket steps blend adjacent stage capacity,
+  capacity-weighted EIR and SHR, and full-on fan power extensively with
+  `PLR = PLF = RTF = 1.0`; heating brackets against the post-defrost
+  ladder with pre-defrost fallback, nets a continuous resistive defrost
+  element before sizing the coil, and, when the compressor is available,
+  sizes emergency resistance against available heat at the selected
+  operating point. Startup degradation, external curtailment, or compressor
+  unavailability can require backup below the nameplate top-stage ceiling.
+  Non-mini-split heater initialization now honors an explicit
+  `speed_control_mode`. `Dwelling.resolved_model()["equipment"]` and
+  `DwellingBlueprint.validate()` now report the stage ladder's full-load
+  top stage for `rated_capacity_w` and `rated_eir` instead of Stage 0;
+  single-speed units are unchanged. For a heat-pump cooler with no scalar
+  cooling EIR, the top-stage fallback also supplies the SEER-derived PLF
+  cycling coefficient used by `MultiSpeedInterpolated` fine-cycling
+  operation. Global `CHECKPOINT_VERSION` stays at `35` and
+  `AC_CHECKPOINT_VERSION` stays at `7`, while `HEATER_CHECKPOINT_VERSION`
+  bumps from `7` to `8` to persist `plf_state` on `HeaterState`. No
+  golden manifest re-captures and no
+  OCHRE parity record moves: no committed golden or parity fixture carries
+  multi-stage DX. See `docs/PHYSICS_DECISIONS.md`, "Discrete multi-stage
+  DX staging in ideal mode and full-load top-stage reporting", and
+  `docs/alignment/DIVERGENCES.md` D-054.
+
 - 2026-12-18: Electrical service panel ampacity, instantaneous panel
   headroom and live panel upgrades. HPXML `<ElectricPanels><ElectricPanel>`
   ampacity resolves onto the dwelling's live service, and

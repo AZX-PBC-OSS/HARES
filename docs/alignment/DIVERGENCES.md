@@ -2941,3 +2941,73 @@ the references' differing scopes.
   (the assembled proof), `tests/python/test_ochre_parity.py` and
   `tests/python/test_thermal_trace.py` (the measured records), and
   `frame_golden compare-all` (default and `-F dst`).
+
+---
+
+## D-054: Ideal-mode discrete multi-stage DX blends stages extensively; OCHRE forbids discrete selectors in ideal mode
+
+- **Quantity:** how a discrete multi-stage DX unit (`TwoSpeedSetpoint`,
+  `TwoSpeedTime`, `TwoSpeedAlternating`, or `MultiSpeedInterpolated`)
+  stages on the ideal-capacity path, and which stage the resolved
+  `rated_capacity_w` and `rated_eir` report.
+- **Reference behavior:** EnergyPlus (`DXCoils.cc:13300-13364`
+  `CalcMultiSpeedDXCoilCooling` and `DXCoils.cc:14153-14175`
+  `CalcMultiSpeedDXCoilHeating`) blends discrete multi-stage total,
+  sensible, and latent thermal rates and full-on compressor powers
+  extensively by `SpeedRatio` between adjacent stages,
+  `(1 - f) X_k + f X_{k+1}`, with `PLF = 1.0` under the default
+  `PLRImpact = false` (`Energy+.idd.in:54700-54709, 57646-57650`).
+  OCHRE (`Equipment/HVAC.py:859-928, 990-1054`) forbids discrete
+  thermostat selectors in ideal mode, so its ideal path does not expose
+  extensive stage blending for multi-stage unitary equipment.
+- **HARES behavior (since this change):** all discrete multi-stage modes
+  on the ideal path bracket the current-condition curve-corrected ladder,
+  blend capacity, capacity-weighted EIR and SHR, and full-on stage fan
+  power extensively, hold PLR, PLF, and RTF at 1.0 at the exact Stage-0
+  ceiling (`Q == C_0`) and mid-bracket, and cap at the top stage. Heating
+  brackets against the post-defrost ladder with a pre-defrost fallback
+  for discrete defrost events, nets a continuous resistive defrost
+  element before sizing the coil, evaluates emergency resistance against
+  available heat at the selected operating point (post-defrost,
+  startup-degraded, externally capped compressor delivery plus defrost
+  zone heat, and for discrete multi-stage ideal heating also delivering
+  fan heat) with strict `>` when the compressor is available, allows
+  backup for a positive request when it is unavailable, and preserves the
+  residual backup equation. Non-mini-split heater initialization honors
+  an explicit `speed_control_mode` and re-resolves no-curve PLF `Cd` for
+  the final mode (preserving explicit `plf_cd` overrides), and the
+  resolved rated parameters report the full-load top stage of the ladder.
+  For a heat-pump cooler with no scalar cooling EIR and no explicit PLF
+  curve, the top-stage fallback also supplies the SEER-derived PLF
+  cycling coefficient used by `MultiSpeedInterpolated` fine-cycling and
+  below-Stage-0 ideal-discrete cycling.
+- **Justification:** class (a). EnergyPlus is the authoritative
+  multi-speed DX reference and its default `PLRImpact = false` produces
+  exactly the extensive stage sums; OCHRE keeps discrete selectors out
+  of its controls-first ideal path. HARES follows the deeper reference
+  while otherwise preserving single-speed, `VariableSpeedIdeal`, and
+  fine-cycling arithmetic outside that omitted-scalar coefficient
+  derivation. The shared zero-capacity correction releases the compressor
+  and suppresses discrete defrost delivery when no positive pre-defrost
+  power basis remains.
+- **Measured impact:** no committed golden manifest or OCHRE parity
+  fixture carries multi-stage DX, so all 12 golden manifests and 13 OCHRE
+  parity fixtures remain bitwise identical with zero recaptures.
+  `CHECKPOINT_VERSION` stays at `35` and `AC_CHECKPOINT_VERSION` stays
+  at `7`, while `HEATER_CHECKPOINT_VERSION` bumps from `7` to `8` to
+  persist `plf_state` on `HeaterState`. No committed golden or parity fixture
+  exercises the omitted-scalar multi-stage fallback, so existing single-stage,
+  `VariableSpeedIdeal`, and fine-cycling snapshots are 0-ULP unchanged.
+- **Pinning tests:** `crates/hares-equipment/src/hvac/staging.rs` (the
+  blending helpers),
+  `crates/hares-equipment/src/hvac/air_conditioner/ideal_capacity_tests/discrete_cooling_staging_tests.rs`,
+  `crates/hares-equipment/src/hvac/heat_pump/heater/ideal_capacity_tests/discrete_heating_staging_tests.rs`,
+  `crates/hares-core/tests/hvac_mini_split_staging.rs`
+  (`two_stage_heat_pump_heating_stages_without_premature_backup_across_resolutions`,
+  `two_stage_heat_pump_cooling_blends_the_top_stage_across_resolutions`),
+  `crates/hares-core/tests/hot_loop_checkpoint_equivalence.rs`
+  (`mid_bracket_two_stage_ideal_checkpoint_restores_bit_identically`),
+  `crates/hares-core/tests/whole_step_allocation.rs` (the discrete
+  ideal heating and cooling allocation witnesses),
+  `tests/python/test_py_hvac_curves.py`, and
+  `tests/python/test_checkpoint_resume.py`.

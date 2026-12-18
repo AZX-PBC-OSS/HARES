@@ -13,6 +13,36 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: multi-stage DX ideal-mode staging and full-load top-stage rated
+  reporting. Discrete multi-stage cooling and heating modes now bracket
+  the ideal request across the curve-corrected capacity ladder instead of
+  locking cooling and time-staged heating at Stage 0, blending adjacent
+  stage capacity, compressor power, SHR, and fan power extensively with
+  unity PLR, PLF, and RTF from the Stage-0 ceiling upward; heating
+  brackets against the post-defrost ladder, nets a continuous resistive
+  defrost element before sizing the coil, and, when the compressor is
+  available, engages electric-resistance backup when the gross request
+  exceeds available heat at the selected operating point (including
+  delivering fan heat for discrete multi-stage ideal heating). Startup
+  degradation, external curtailment, or compressor unavailability can
+  require backup below the nameplate top-stage ceiling. Non-mini-split
+  heat-pump heaters now honor an explicit `speed_control_mode` with its
+  matching no-curve PLF degradation coefficient `Cd` (preserving explicit
+  `plf_cd` overrides), and `resolved_model()["equipment"]` reports the
+  full-load top stage for `rated_capacity_w` and `rated_eir`. For a
+  heat-pump cooler with no scalar cooling EIR and no explicit PLF curve,
+  the top-stage fallback also supplies the SEER-derived PLF cycling
+  coefficient used by `MultiSpeedInterpolated` fine-cycling and
+  below-Stage-0 ideal-discrete cycling. `HEATER_CHECKPOINT_VERSION` bumps
+  from `7` to `8` to persist `plf_state` on `HeaterState` (matching
+  `AirConditionerState` for exact restore-instant PLF parity across ideal
+  and non-ideal runs), while global `CHECKPOINT_VERSION` stays `35`,
+  `AC_CHECKPOINT_VERSION` stays `7`, and no golden manifests re-capture;
+  the ideal-mode discrete divergence from OCHRE is documented as D-054 in
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md), and the
+  physics rationale in
+  [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
+
 - Added: electrical service panel ampacity, instantaneous panel headroom
   channels, and live mid-run panel upgrades. HPXML
   `<ElectricPanels><ElectricPanel>` `<MaxCurrentRating>` (decimal strings

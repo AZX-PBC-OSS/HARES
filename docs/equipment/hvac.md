@@ -198,7 +198,11 @@ Speed control modes:
 - **SingleSpeed**: On/off cycling at rated capacity
 - **TwoSpeed**: Setpoint/time/alternating switching between two stages
 - **MultiSpeedInterpolated**: Linear interpolation between bracketing stages
-- **VariableSpeed**: Ideal modulation to match load
+- **VariableSpeedIdeal**: Ideal modulation to match load
+
+On the ideal-capacity path, discrete multi-stage modes bracket the request against the current-condition curve-corrected capacity ladder. Strictly below Stage 0 (`0 < Q < C_0`) they cycle Stage 0 with its PLF curve and fan draw. At the exact Stage-0 ceiling (`Q == C_0`) and between adjacent stages (`C_k <= Q < C_{k+1}`), delivered capacity and compressor power are extensive stage sums, cooling sensible ratio is capacity-weighted, fan power blends each stage's full-on draw, and continuous full-on operation applies with PLR, PLF, and RTF equal to 1.0 (without cycling degradation). Power is continuous across `Q = C_0` for standard normalized PLF curves (`PLF(1.0) = 1.0`), and even for non-normalized synthetic curves (`PLF(1.0) != 1.0`) there is no downward power step across `[C_0, C_max]`. At or above the top stage, the top stage runs full-on with the same unity factors. Heating brackets against the post-defrost ladder, falling back to the pre-defrost ladder when a discrete defrost event or melt term leaves no post-defrost capacity, and nets any continuous resistive defrost element before sizing the coil (treating `PLR = 1.0` at the Stage-0 continuous-element ceiling `C_0_post + E_elem` as full-on with `PLF = 1.0`, keeping power continuous across that boundary for normalized PLF curves). When the compressor is available, emergency resistance in ideal mode compares the gross pre-duct-loss request against available heat at the selected operating point: post-defrost, startup-degraded, externally capped compressor delivery plus defrost zone heat, and for discrete multi-stage ideal heating also delivering fan heat (single-speed and `VariableSpeedIdeal` staging thresholds omit fan heat, though the residual backup equation subtracts fan heat generally). At full startup without external curtailment, an above-top request therefore tests against the top-stage ceiling; startup degradation, a compressor lockout, a zero-capacity ladder, or an external capacity limit can make backup necessary below the nameplate top stage. Single-speed units and non-ideal fine-cycling paths keep their existing single-stage and thermostat cycling control. The ideal-mode discrete behavior and its divergence from OCHRE are recorded as D-054 in [DIVERGENCES.md](../alignment/DIVERGENCES.md).
+
+Full-load rated reporting reads the top stage of the ladder, not Stage 0. `CoolingCore::resolved_cooling_parameters` and `HeatPumpHeaterCore::resolved_parameters` publish the stage table's last capacity and EIR as `rated_capacity_w` and `rated_eir`, the same values surfaced by `Dwelling.resolved_model()["equipment"]` and `DwellingBlueprint.validate()`. The omitted-scalar stage-EIR fallbacks on the heat-pump cooler wrappers resolve from the same final stage. For a heat-pump cooler with no scalar cooling EIR and no explicit PLF curve, that fallback also supplies the SEER-derived PLF cycling coefficient used across both `MultiSpeedInterpolated` fine-cycling and below-Stage-0 ideal-discrete cycling. Single-speed units are unchanged because their first and last stage coincide.
 
 How HPXML declarations select these modes and the stage tables and curve families behind them is documented in [Efficiency Ratings and Multi-Speed Resolution](#efficiency-ratings-and-multi-speed-resolution).
 
@@ -254,7 +258,7 @@ Separate capacity + EIR stages with lockout logic:
   configured soft duration (`er_soft_lockout_time_s`, defaulting to the hard
   lockout's own value per OCHRE, where the stage is inert and the ER engages at
   the hard expiry; a soft time below the hard one clamps up to it)
-- **Temperature lockout**: HP locked out below -17.78C; ER locked out below 4.44C
+- **Temperature lockout**: HP locked out below -17.78C; ER locked out at or above 4.44C
 - **Supplemental threshold**: ER disabled when OAT > 21C
 
 Dispatch depends on the control mode. In ideal mode (`use_ideal`, the
@@ -424,13 +428,21 @@ and latent split afterwards:
   capacity and airflow.
 - Fractional multi-speed bracket (`speed_frac > 0` between two distinct
   stages): the low and high stages are solved independently at their own
-  full-on capacity, airflow, and `Ao`, and the SHRs blend linearly,
-  `SHR = (1 - f) * SHR_lo + f * SHR_hi` (EnergyPlus `DXCoils.cc:13286`,
-  OCHRE `HVAC.py:485-510`). The diagnostic supply temperature, apparatus
-  dew point, and bypass factor blend the same way, preserving endpoint
-  continuity while delivered cooling depends solely on the blended SHR.
-  The already-evaluated per-stage curve multipliers are reused, so the
-  blend makes no extra curve calls and allocates nothing.
+  full-on capacity, airflow, and `Ao`:
+  - **Ideal discrete multi-stage cooling** (`blend_discrete_stage_capacity_weighted`):
+    the delivered sensible capacity is the extensive stage blend, so the
+    effective SHR is capacity-weighted,
+    `SHR = ((1 - f) * C_lo * SHR_lo + f * C_hi * SHR_hi) / ((1 - f) * C_lo + f * C_hi)`
+    (EnergyPlus `DXCoils.cc:13300-13364`).
+  - **Non-ideal and `VariableSpeedIdeal` fractional brackets**: the SHRs
+    blend linearly, `SHR = (1 - f) * SHR_lo + f * SHR_hi` (EnergyPlus
+    `DXCoils.cc:13286`, OCHRE `HVAC.py:485-510`).
+  In both cases, the diagnostic supply temperature, apparatus dew point,
+  and bypass factor blend linearly as `(1 - f) * X_lo + f * X_hi`,
+  preserving endpoint continuity while delivered cooling depends solely
+  on the blended SHR. The already-evaluated per-stage curve multipliers
+  are reused, so the blend makes no extra curve calls and allocates
+  nothing.
 - Zero delivered capacity (a latched hold or a full economizer
   free-cooling credit): the coil solver is skipped, `SHR = 1.0`, the
   supply temperature, apparatus dew point, and entering dry-bulb coincide,

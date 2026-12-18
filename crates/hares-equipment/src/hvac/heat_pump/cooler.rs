@@ -107,7 +107,7 @@ impl HpCooler {
                     .common
                     .stage_cooling_eirs
                     .as_ref()
-                    .and_then(|eirs| eirs.first().copied())
+                    .and_then(|eirs| eirs.last().copied())
             })
             .ok_or_else(|| {
                 HaresError::Equipment(
@@ -493,7 +493,7 @@ impl GshpCooler {
                     .common
                     .stage_cooling_eirs
                     .as_ref()
-                    .and_then(|eirs| eirs.first().copied())
+                    .and_then(|eirs| eirs.last().copied())
             })
             .ok_or_else(|| {
                 HaresError::Equipment(
@@ -1006,7 +1006,7 @@ impl WshpCooler {
                     .common
                     .stage_cooling_eirs
                     .as_ref()
-                    .and_then(|eirs| eirs.first().copied())
+                    .and_then(|eirs| eirs.last().copied())
             })
             .ok_or_else(|| {
                 HaresError::Equipment(
@@ -1622,6 +1622,56 @@ mod tests {
         check!("WSHP Cooler", WshpCooler::new);
     }
 
+    /// Every heat-pump cooler wrapper reports the top stage of a two-stage
+    /// ladder: `rated_capacity_w` is the ladder's maximum delivery point and
+    /// `rated_eir` its top-stage EIR, with the scalar `cooling_eir` omitted
+    /// so the value resolves from `stage_cooling_eirs`.
+    #[test]
+    fn coolers_report_the_top_stage_rated_capacity_and_eir() {
+        for class in ["ASHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+            let mut typed = base_config()
+                .typed::<crate::HeatPumpCoolerConfig>()
+                .expect("HeatPumpCoolerConfig");
+            typed.common.cooling_capacity_w = None;
+            typed.common.cooling_eir = None;
+            typed.common.stage_cooling_capacities_w = Some(vec![6_000.0, 9_000.0]);
+            typed.common.stage_cooling_eirs = Some(vec![0.30, 0.25]);
+            typed.common.number_of_speeds = 2;
+            typed.common.enter_water_temp_c = Some(20.0);
+            let cfg =
+                EquipmentConfig::from_typed("HP Cooler".to_string(), class.to_string(), typed)
+                    .unwrap_or_else(|error| panic!("{class} two-stage config builds: {error}"));
+
+            let mut eq: Box<dyn Equipment> = match class {
+                "ASHP Cooler" => Box::new(HpCooler::ashp_cooler(cfg.clone())),
+                "GSHP Cooler" => Box::new(GshpCooler::new(cfg.clone())),
+                "WSHP Cooler" => Box::new(WshpCooler::new(cfg.clone())),
+                _ => unreachable!("the case list names every cooler wrapper"),
+            };
+            let environment = cooling_env(26.0, 30.0);
+            eq.init(&cfg, &environment)
+                .unwrap_or_else(|error| panic!("{class} two-stage init succeeds: {error}"));
+
+            let value = |name: &str| {
+                eq.resolved_parameters()
+                    .iter()
+                    .find(|parameter| parameter.name == name)
+                    .unwrap_or_else(|| panic!("{class} must report {name}"))
+                    .value
+            };
+            assert_eq!(
+                value("rated_capacity_w"),
+                9_000.0,
+                "{class} must report the top stage's capacity, not Stage 0's 6_000 W"
+            );
+            assert_eq!(
+                value("rated_eir"),
+                0.25,
+                "{class} must report the top stage's EIR, not Stage 0's 0.30"
+            );
+        }
+    }
+
     /// Zone above cooling setpoint -- cooler must remove heat (negative thermal
     /// contribution) and draw positive electrical power.
     #[test]
@@ -2113,6 +2163,54 @@ mod tests {
             assert!(
                 (cd - 0.25).abs() < 1e-9,
                 "{class} must propagate plf_cd to the runtime, got {cd}"
+            );
+        }
+    }
+
+    /// With no scalar EIR, a multi-speed cooler's cycling degradation derives
+    /// from the top stage's rating rather than Stage 0's. The resolved stage
+    /// table alone cannot distinguish these fallbacks: both report the same
+    /// top-stage EIR, while the mapped scalar also selects the PLF coefficient.
+    #[test]
+    fn omitted_scalar_eir_derives_cycling_degradation_from_the_top_stage() {
+        for class in ["ASHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+            let mut typed = base_config()
+                .typed::<crate::HeatPumpCoolerConfig>()
+                .expect("HeatPumpCoolerConfig");
+            typed.common.cooling_capacity_w = None;
+            typed.common.cooling_eir = None;
+            typed.common.stage_cooling_capacities_w =
+                Some(vec![6_000.0, 7_000.0, 8_000.0, 9_000.0]);
+            typed.common.stage_cooling_eirs = Some(vec![0.30, 0.28, 0.26, 0.20]);
+            typed.common.number_of_speeds = 4;
+            typed.common.speed_control_mode = Some(SpeedControlMode::MultiSpeedInterpolated);
+            typed.common.enter_water_temp_c = Some(20.0);
+            let cfg =
+                EquipmentConfig::from_typed("HP Cooler".to_string(), class.to_string(), typed)
+                    .unwrap_or_else(|error| panic!("{class} four-stage config builds: {error}"));
+            let env = cooling_env(26.0, 30.0);
+            let cd = match class {
+                "ASHP Cooler" => {
+                    let mut eq = HpCooler::ashp_cooler(cfg.clone());
+                    eq.init(&cfg, &env).unwrap();
+                    eq.inner.core.hvac.runtime.plf_cooling_degradation_coeff
+                }
+                "GSHP Cooler" => {
+                    let mut eq = GshpCooler::new(cfg.clone());
+                    eq.init(&cfg, &env).unwrap();
+                    eq.inner.core.hvac.runtime.plf_cooling_degradation_coeff
+                }
+                "WSHP Cooler" => {
+                    let mut eq = WshpCooler::new(cfg.clone());
+                    eq.init(&cfg, &env).unwrap();
+                    eq.inner.core.hvac.runtime.plf_cooling_degradation_coeff
+                }
+                _ => unreachable!("the case list names every cooler wrapper"),
+            };
+            assert!(
+                (cd - 0.07).abs() < 1e-12,
+                "{class} must derive PLF Cd 0.07 from the top stage's SEER 17.06, \
+                 not Stage 0's SEER 11.37 and Cd 0.20; got {cd}"
             );
         }
     }

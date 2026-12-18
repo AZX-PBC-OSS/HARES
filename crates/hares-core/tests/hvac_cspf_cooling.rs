@@ -127,8 +127,8 @@ fn fixed_speed_cspf_room_ac_resolves_analytically_and_cycles_at_iso_cd() {
 }
 
 /// A custom defaults CSV carrying a native `MSHP Cooler` `CSPF` row
-/// resolves through the real store with no warning, and its first-stage EIR
-/// is the native row's own COP.
+/// resolves through the real store with no warning, and its top-stage EIR
+/// is the native row's own top-stage COP.
 #[test]
 fn native_cspf_multispeed_row_resolves_without_warning() {
     let hpxml = cspf_cooling("mini-split", None, 5.0, 12000.0);
@@ -144,8 +144,8 @@ fn native_cspf_multispeed_row_resolves_without_warning() {
     );
     let eir = parameter(dwelling.resolved_model(), "MSHP Cooler", "rated_eir").value;
     assert!(
-        (eir - 1.0 / 4.5).abs() < 1e-12,
-        "the native CSPF row's first-stage EIR must be 1/4.5, got {eir}"
+        (eir - 1.0 / 3.9).abs() < 1e-12,
+        "the native CSPF row's top-stage EIR must be 1/3.9, got {eir}"
     );
 
     for _ in 0..dwelling.clock.total_steps() {
@@ -179,14 +179,14 @@ fn ductless_variable_speed_cspf_bridges_through_park_with_one_warning() {
     );
 
     // The bridged SEER (17.43 Btu/Wh) interpolates the `MSHP Cooler`
-    // 17.0 and 20.0 SEER rows' first-stage COPs (5.13687 and 4.892687266).
+    // 17.0 and 20.0 SEER rows' top-stage COPs (2.76069 and 4.303436567).
     let seer_ip = (1.039 * 5.0 - 0.088) * 3.412_141_633;
     let fraction = (seer_ip - 17.0) / (20.0 - 17.0);
-    let expected_cop = 5.13687 + fraction * (4.892687266 - 5.13687);
+    let expected_cop = 2.76069 + fraction * (4.303436567 - 2.76069);
     let eir = parameter(dwelling.resolved_model(), "MSHP Cooler", "rated_eir").value;
     assert!(
         (eir - 1.0 / expected_cop).abs() < 1e-12,
-        "the bridged first-stage EIR must be {}, got {eir}",
+        "the bridged top-stage EIR must be {}, got {eir}",
         1.0 / expected_cop
     );
 

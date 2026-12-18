@@ -351,6 +351,37 @@ impl HvacEquipment {
         (selection, max_capacity_w)
     }
 
+    /// Bracket a request against an already curve-corrected capacity ladder.
+    /// The external capacity limit clips the request before interpolation,
+    /// matching the ideal-capacity selection contract. Pure and stack-only.
+    pub(crate) fn bracket_against_capacity_ladder(
+        &self,
+        ladder: &[f64; super::hvac_core::MAX_SPEEDS],
+        num_speeds: usize,
+        request_w: f64,
+    ) -> SpeedSelection {
+        let max_capacity_w = num_speeds
+            .checked_sub(1)
+            .map(|top| ladder[top])
+            .unwrap_or(0.0);
+        if num_speeds == 0 || max_capacity_w <= 0.0 {
+            return SpeedSelection {
+                speed_index: 0,
+                speed_frac: 0.0,
+                part_load_ratio: 0.0,
+            };
+        }
+        let mut fractions = [0.0_f64; super::hvac_core::MAX_SPEEDS];
+        for stage in 0..num_speeds {
+            fractions[stage] = ladder[stage] / max_capacity_w;
+        }
+        let requested_capacity_w = request_w
+            .abs()
+            .min(max_capacity_w * self.control.max_capacity_fraction);
+        let requested_fraction = (requested_capacity_w / max_capacity_w).clamp(0.0, 1.0);
+        interpolate_speed_stages(requested_fraction, &fractions[..num_speeds], true)
+    }
+
     /// [`Self::select_curve_corrected_bracket`] without the runtime write: the
     /// bracket selection is a pure function of the ladder and the request, so
     /// a `&self` caller (the ideal delivery predicate) can resolve the same
@@ -363,8 +394,6 @@ impl HvacEquipment {
         source_temp_c: f64,
         flow_fraction_correction: f64,
     ) -> (SpeedSelection, f64) {
-        use super::hvac_core::MAX_SPEEDS;
-
         let (corrected, num_speeds) = self.curve_corrected_ladder(
             heating,
             entering_temp_c,
@@ -377,26 +406,8 @@ impl HvacEquipment {
             .checked_sub(1)
             .map(|top| corrected[top])
             .unwrap_or(0.0);
-        let selection = if num_speeds == 0 || max_capacity_w <= 0.0 {
-            SpeedSelection {
-                speed_index: 0,
-                speed_frac: 0.0,
-                part_load_ratio: 0.0,
-            }
-        } else {
-            let mut fractions = [0.0_f64; MAX_SPEEDS];
-            for stage in 0..num_speeds {
-                fractions[stage] = corrected[stage] / max_capacity_w;
-            }
-            // Match the base ideal-capacity clamp ordering: the external
-            // capacity limit clips the request before the dynamic unit chooses
-            // its speed.
-            let requested_capacity_w = requested_capacity_w
-                .abs()
-                .min(max_capacity_w * self.control.max_capacity_fraction);
-            let requested_fraction = (requested_capacity_w / max_capacity_w).clamp(0.0, 1.0);
-            interpolate_speed_stages(requested_fraction, &fractions[..num_speeds], true)
-        };
+        let selection =
+            self.bracket_against_capacity_ladder(&corrected, num_speeds, requested_capacity_w);
         (selection, max_capacity_w)
     }
 
@@ -568,6 +579,12 @@ impl HvacEquipment {
         steady_capacity_w * mult
     }
 
+    /// Stage-0 rated capacity (W) used by operational EBM and cycling-netting
+    /// helpers.
+    ///
+    /// Operational helpers intentionally reference Stage 0; full-load top-stage
+    /// reporting lives in `resolved_cooling_parameters()` and
+    /// `resolved_parameters()`.
     pub fn rated_capacity_w(&self, mode: ThermostatMode) -> f64 {
         match mode {
             ThermostatMode::Heating => self
@@ -656,12 +673,72 @@ impl HvacEquipment {
         airflow_m3_s.max(0.0) * self.config.fan_power_w_per_m3_s
     }
 
+    /// Blended full-on indoor fan power across a discrete multi-stage bracket
+    /// (W).
+    ///
+    /// Each stage contributes its full-on fan power at its own nominal
+    /// capacity, blended linearly by the bracket weight. Blending the stage
+    /// fan powers directly, rather than reading the fan curve at a blended
+    /// airflow, keeps the blend forward-compatible with a cubic blower
+    /// affinity law without Jensen bias. Pure and allocation-free.
+    #[must_use]
+    pub(crate) fn blend_discrete_stage_fan_power_w(
+        &self,
+        cap_nom_lo_w: f64,
+        cap_nom_hi_w: f64,
+        speed_frac: f64,
+    ) -> f64 {
+        let fan_lo_w = self.fan_power_w(self.airflow_m3_s_for_capacity_w(cap_nom_lo_w));
+        let fan_hi_w = self.fan_power_w(self.airflow_m3_s_for_capacity_w(cap_nom_hi_w));
+        blend_discrete_stage_rate(fan_lo_w, fan_hi_w, speed_frac)
+    }
+
     pub fn sensible_latent_from_shr(&self, total_cooling_w: f64) -> (f64, f64) {
         let shr = self.config.shr.clamp(0.0, 1.0);
         let sensible = total_cooling_w * shr;
         let latent = total_cooling_w - sensible;
         (sensible, latent)
     }
+}
+
+/// Linear blend between two adjacent discrete stages by the bracket weight
+/// `speed_frac`.
+///
+/// `speed_frac` is the interpolation weight the curve-corrected bracket
+/// selection produces on the capacity ladder: zero at the bracket's low
+/// endpoint, one at its high endpoint, and between them inside an interior
+/// bracket. Pure basic arithmetic with no heap allocation.
+#[must_use]
+pub(crate) fn blend_discrete_stage_rate(lo: f64, hi: f64, speed_frac: f64) -> f64 {
+    (1.0 - speed_frac) * lo + speed_frac * hi
+}
+
+/// Capacity-weighted blend of an intensive stage ratio over a discrete
+/// multi-stage bracket.
+///
+/// The extensive quantity `cap * ratio` blends linearly between the adjacent
+/// stages, so the effective ratio over the blended capacity
+/// `q_blend = blend(cap_lo_w, cap_hi_w, speed_frac)` is the extensive blend
+/// divided by `q_blend`. The ratio is returned unchanged at a zero bracket
+/// weight, and a non-positive blended capacity carries no stage output to
+/// weight against so the low stage's ratio is the safe fallback. Pure basic
+/// arithmetic with no heap allocation.
+#[must_use]
+pub(crate) fn blend_discrete_stage_capacity_weighted(
+    cap_lo_w: f64,
+    ratio_lo: f64,
+    cap_hi_w: f64,
+    ratio_hi: f64,
+    speed_frac: f64,
+) -> f64 {
+    if speed_frac <= 0.0 {
+        return ratio_lo;
+    }
+    let q_blend = blend_discrete_stage_rate(cap_lo_w, cap_hi_w, speed_frac);
+    if q_blend <= 0.0 {
+        return ratio_lo;
+    }
+    blend_discrete_stage_rate(cap_lo_w * ratio_lo, cap_hi_w * ratio_hi, speed_frac) / q_blend
 }
 
 #[cfg(test)]
@@ -671,6 +748,7 @@ mod tests {
     use super::super::hvac_core::{HvacEquipment, HvacEquipmentType, MAX_SPEEDS};
     use super::super::speed_control::SpeedControlMode;
     use super::super::thermostat::ThermostatMode;
+    use super::{blend_discrete_stage_capacity_weighted, blend_discrete_stage_rate};
 
     fn make_single_speed() -> HvacEquipment {
         let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
@@ -1529,6 +1607,131 @@ mod tests {
             std::mem::size_of_val(&hvac.control.disabled_speeds),
             MAX_SPEEDS,
             "disabled_speeds must be [bool; MAX_SPEEDS]"
+        );
+    }
+
+    fn two_stage_fan_bracket() -> HvacEquipment {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        hvac.config.airflow_m3_s_per_w = 0.0001;
+        hvac.config.fan_power_w_per_m3_s = 2_000.0;
+        hvac
+    }
+
+    /// The extensive blends on a `[4000, 8000] W` bracket equal the weighted
+    /// sum of the stage quantities at every bracket weight: the capacity
+    /// weighted ratios compose back to the stage EIR and SHR sums, and the
+    /// fan power is the linear blend of the stage full-on draws.
+    #[test]
+    fn discrete_stage_extensive_blends_on_4000_8000_w_bracket() {
+        let hvac = two_stage_fan_bracket();
+        let cap_lo_w = 4_000.0;
+        let cap_hi_w = 8_000.0;
+        let eir_lo = 0.25;
+        let eir_hi = 0.40;
+        let shr_lo = 0.80;
+        let shr_hi = 0.60;
+        let fan_lo_w = 800.0;
+        let fan_hi_w = 1_600.0;
+
+        for speed_frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let blended_cap_w = blend_discrete_stage_rate(cap_lo_w, cap_hi_w, speed_frac);
+            assert!(
+                (blended_cap_w - (cap_lo_w + speed_frac * (cap_hi_w - cap_lo_w))).abs() < 1e-12,
+                "f={speed_frac}: blended capacity {blended_cap_w} must be the linear blend"
+            );
+
+            let effective_eir = blend_discrete_stage_capacity_weighted(
+                cap_lo_w, eir_lo, cap_hi_w, eir_hi, speed_frac,
+            );
+            let expected_compressor_w =
+                (1.0 - speed_frac) * cap_lo_w * eir_lo + speed_frac * cap_hi_w * eir_hi;
+            assert!(
+                (blended_cap_w * effective_eir - expected_compressor_w).abs()
+                    < 1e-9 * expected_compressor_w.max(1.0),
+                "f={speed_frac}: {blended_cap_w} W at EIR {effective_eir} must equal the \
+                 extensive compressor power {expected_compressor_w} W"
+            );
+
+            let effective_shr = blend_discrete_stage_capacity_weighted(
+                cap_lo_w, shr_lo, cap_hi_w, shr_hi, speed_frac,
+            );
+            let expected_sensible_w =
+                (1.0 - speed_frac) * cap_lo_w * shr_lo + speed_frac * cap_hi_w * shr_hi;
+            assert!(
+                (blended_cap_w * effective_shr - expected_sensible_w).abs()
+                    < 1e-9 * expected_sensible_w.max(1.0),
+                "f={speed_frac}: {blended_cap_w} W at SHR {effective_shr} must equal the \
+                 extensive sensible delivery {expected_sensible_w} W"
+            );
+
+            let fan_w = hvac.blend_discrete_stage_fan_power_w(cap_lo_w, cap_hi_w, speed_frac);
+            let expected_fan_w = (1.0 - speed_frac) * fan_lo_w + speed_frac * fan_hi_w;
+            assert!(
+                (fan_w - expected_fan_w).abs() < 1e-9,
+                "f={speed_frac}: fan power {fan_w} W must be the stage full-on blend \
+                 {expected_fan_w} W"
+            );
+        }
+
+        assert_eq!(
+            blend_discrete_stage_capacity_weighted(cap_lo_w, eir_lo, cap_hi_w, eir_hi, 0.0),
+            eir_lo,
+            "a zero bracket weight keeps the low stage's ratio unchanged"
+        );
+        let midpoint_shr =
+            blend_discrete_stage_capacity_weighted(cap_lo_w, shr_lo, cap_hi_w, shr_hi, 0.5);
+        assert!(
+            (midpoint_shr * 6_000.0 - 4_000.0).abs() < 1e-9,
+            "the midpoint capacity-weighted SHR is the stage sensible sum, not the mean SHR; \
+             got {midpoint_shr}"
+        );
+    }
+
+    /// A non-positive blended capacity returns the low stage's ratio rather
+    /// than dividing by zero, for both zero and negative stage capacities.
+    #[test]
+    fn discrete_stage_capacity_weighted_falls_back_on_zero_blended_capacity() {
+        for (cap_lo_w, cap_hi_w, speed_frac) in [
+            (0.0, 0.0, 0.5),
+            (0.0, 0.0, 1.0),
+            (-1.0, 0.0, 0.5),
+            (4_000.0, 0.0, 1.0),
+        ] {
+            let ratio =
+                blend_discrete_stage_capacity_weighted(cap_lo_w, 0.25, cap_hi_w, 0.40, speed_frac);
+            assert_eq!(
+                ratio, 0.25,
+                "caps ({cap_lo_w}, {cap_hi_w}) at f={speed_frac} must fall back to the low ratio"
+            );
+        }
+    }
+
+    /// The three blending helpers allocate nothing on the steady-state path.
+    #[test]
+    fn discrete_stage_blends_allocate_nothing() {
+        let hvac = two_stage_fan_bracket();
+        let run_once = || {
+            let mut sum = 0.0;
+            for speed_frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                sum += blend_discrete_stage_rate(4_000.0, 8_000.0, speed_frac);
+                sum += blend_discrete_stage_capacity_weighted(
+                    4_000.0, 0.25, 8_000.0, 0.40, speed_frac,
+                );
+                sum += hvac.blend_discrete_stage_fan_power_w(4_000.0, 8_000.0, speed_frac);
+            }
+            sum
+        };
+        let _ = run_once();
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("this crate's test build installs the counting allocator");
+        let sum = run_once();
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("this crate's test build installs the counting allocator");
+        assert!(sum.is_finite() && sum > 0.0);
+        assert_eq!(
+            after - before,
+            0,
+            "the discrete-stage blend helpers must allocate nothing on the steady-state path"
         );
     }
 }
