@@ -64,6 +64,7 @@ pub mod bench_api {
     pub use crate::py_action_plan::PyActionPlan;
     pub use crate::py_config::{PySimulationConfig, PyWarmupArg, WholeSeconds};
     pub use crate::py_dwelling::PyDwelling;
+    pub use crate::py_fleet::{PyFleetObservationPlan, PySteppableFleet};
     pub use crate::py_gym::{PyObservationPlan, batch_step_py, batch_step_with_plan_py};
     pub use crate::py_inputs::PyParsedWeather;
 }

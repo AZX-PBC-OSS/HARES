@@ -1007,6 +1007,67 @@ def test_from_hpxml_batch_forwards_bldg_ids_schedules_and_overrides() -> None:
     assert _step_keys(batch) == _step_keys(reference)
 
 
+def test_from_hpxml_batch_forwards_distinct_per_home_schedules(
+    tmp_path: Path,
+) -> None:
+    """A schedule sequence keeps each path or handle on its own home,
+    rather than broadcasting one entry or letting parsed handles change the
+    positional mapping."""
+    rows = BEOPT_SCHEDULE.read_text().splitlines()
+    for index, row in enumerate(rows[1:], start=1):
+        fields = row.split(",")
+        fields[1] = "1.0"
+        rows[index] = ",".join(fields)
+    high_schedule = tmp_path / "high_cooking_schedule.csv"
+    high_schedule.write_text("\n".join(rows) + "\n")
+    weather = ParsedWeather.from_path(str(DENVER_EPW))
+    high_handle = ParsedSchedule.from_path(str(high_schedule), weather_meta=weather)
+    config = SimulationConfig(
+        start_time=_BATCH_START,
+        duration=3600,
+        time_res=60,
+        schedule_diversity="off",
+    )
+
+    batch = SteppableFleet.from_hpxml_batch(
+        _TWO_HOMES,
+        weather,
+        schedule_paths=[str(BEOPT_SCHEDULE), high_handle],
+        config=config,
+        bldg_ids=[7, 8],
+    )
+    low_reference = SteppableFleet.from_configs(
+        [
+            DwellingConfig(
+                hpxml=str(BEOPT_HPXML),
+                schedule=str(BEOPT_SCHEDULE),
+                weather=str(DENVER_EPW),
+                config=config,
+                bldg_id=7,
+            )
+        ]
+    )
+    high_reference = SteppableFleet.from_configs(
+        [
+            DwellingConfig(
+                hpxml=str(BEOPT_HPXML),
+                schedule=str(high_schedule),
+                weather=str(DENVER_EPW),
+                config=config,
+                bldg_id=8,
+            )
+        ]
+    )
+
+    entries = batch.step()
+    assert _entry_key(entries[0]) == _entry_key(low_reference.step()[0])
+    assert _entry_key(entries[1]) == _entry_key(high_reference.step()[0])
+    low_result = entries[0].get("result")
+    high_result = entries[1].get("result")
+    assert low_result is not None and high_result is not None
+    assert high_result["net_electric_power_w"] > low_result["net_electric_power_w"]
+
+
 def test_from_hpxml_batch_defaults_the_timestep_to_900_seconds() -> None:
     assert _batch_fleet().time_res_s() == 900.0
 
@@ -1998,3 +2059,138 @@ def test_concurrent_step_into_buffers_preserves_step_ownership() -> None:
             f"step {step} does not match the serialized fleet's step"
         )
     assert shared.current_step() == shared.total_steps()
+
+
+# ---------------------------------------------------------------------------
+# Assembled batch buffer workflow
+# ---------------------------------------------------------------------------
+
+_ASSEMBLED_METER_FIELDS = [
+    "total_power_w",
+    "reactive_power_var",
+    "gas_power_w",
+    "clock_step",
+]
+_ASSEMBLED_DIAGNOSTIC_FIELDS = [
+    "battery_soc",
+    "equipment_power[Battery]",
+    "end_use_electric_w[pv]",
+    "zone_temp[Indoor]",
+    "equipment_power[Gas Furnace]",
+]
+
+
+def _assembled_mixed_batch_fleet(*, enable_zip_voltage: bool) -> SteppableFleet:
+    overrides: list[dict[str, object] | None] = [
+        None,
+        {"Battery": {"bms_mode": "Manual"}},
+    ]
+    return SteppableFleet.from_hpxml_batch(
+        [str(BASE_HPXML), str(EXAMPLES / "pv_battery_example.xml")],
+        str(DENVER_EPW),
+        schedule_paths=str(BEOPT_SCHEDULE),
+        start_time="2019-07-01T12:00:00",
+        duration=3600,
+        dt_seconds=900,
+        defaults=str(PACKAGED_DEFAULTS),
+        overrides=overrides,
+        enable_zip_voltage=enable_zip_voltage,
+        n_threads=2,
+    )
+
+
+@pytest.mark.parametrize("enable_zip_voltage", [True, False])
+def test_assembled_batch_buffer_pipeline_round_trips_snapshot_with_plan(
+    enable_zip_voltage: bool,
+) -> None:
+    """The complete public batch workflow over a mixed roster: HPXML batch
+    construction, dual meter and diagnostic observation plans, an ActionPlan,
+    per-home voltage setting, buffer stepping, and a HARESFS snapshot whose
+    restore keeps the existing plans valid and reproduces the buffer outputs
+    bitwise."""
+    fleet = _assembled_mixed_batch_fleet(enable_zip_voltage=enable_zip_voltage)
+    assert fleet.build_errors == []
+    meter = fleet.observation_plan(_ASSEMBLED_METER_FIELDS)
+    diagnostic = fleet.observation_plan(_ASSEMBLED_DIAGNOSTIC_FIELDS)
+    assert meter.n_dwellings == diagnostic.n_dwellings == len(fleet) == 2
+    assert meter.fields == _ASSEMBLED_METER_FIELDS
+    assert diagnostic.fields == _ASSEMBLED_DIAGNOSTIC_FIELDS
+    assert meter.field_units == ["W", "var", "W", "count"]
+
+    actions = np.array([[21.0], [20.0]], dtype=np.float64)
+    voltages = np.array([0.97, 1.03], dtype=np.float64)
+    meter_out = np.zeros((2, meter.n_fields), dtype=np.float64)
+    diagnostic_out = np.zeros((2, diagnostic.n_fields), dtype=np.float64)
+
+    def step_once() -> None:
+        fleet.set_grid_voltages(voltages)
+        failures = fleet.step_into_buffers(
+            [(meter, meter_out), (diagnostic, diagnostic_out)],
+            actions=actions,
+            action_plan=_SETPOINT_PLAN,
+        )
+        assert failures == []
+
+    step_once()
+    meter_rows = _rows(meter_out, 2, meter.n_fields)
+    diagnostic_rows = _rows(diagnostic_out, 2, diagnostic.n_fields)
+    assert [row[3] for row in meter_rows] == [1.0, 1.0]
+    assert all(math.isfinite(value) for row in meter_rows for value in row[:3])
+    plain, battery_home = diagnostic_rows
+    assert math.isnan(plain[0]), "the plain home lacks a battery SoC"
+    assert plain[1] == 0.0, "an absent battery carries no power flow"
+    assert plain[2] == 0.0, "an absent PV end use carries no power"
+    assert 0.0 <= battery_home[0] <= 1.0
+    assert all(math.isfinite(value) for value in (*plain[3:], *battery_home[1:]))
+
+    state = fleet.snapshot_state()
+    assert state.startswith(b"HARESFS\0")
+    forward: list[tuple[bytes, bytes]] = []
+    for _ in range(2):
+        step_once()
+        forward.append((_snapshot(meter_out), _snapshot(diagnostic_out)))
+    assert fleet.current_step() == 3
+
+    fleet.restore_state(state)
+    assert fleet.current_step() == 1
+    # Poison the output slots so the replay proves the existing plans write
+    # every value rather than leaving the captured step's stale bytes.
+    meter_out.fill(123.0)
+    diagnostic_out.fill(-45.0)
+    replayed: list[tuple[bytes, bytes]] = []
+    for _ in range(2):
+        step_once()
+        replayed.append((_snapshot(meter_out), _snapshot(diagnostic_out)))
+    assert fleet.current_step() == 3
+    assert replayed == forward
+
+
+def test_batch_buffer_step_observation_follows_zip_voltage_toggle() -> None:
+    """The CVR versus constant-power toggle reaches the buffer outputs: with
+    voltage dependence enabled the meter buffer's active power rises and its
+    reactive power moves across the voltage sweep; disabled, both stay
+    constant."""
+    readings: dict[bool, list[tuple[float, float]]] = {}
+    for enable_zip_voltage in (True, False):
+        fleet = _batch_fleet(enable_zip_voltage=enable_zip_voltage)
+        plan = fleet.observation_plan(["total_power_w", "reactive_power_var"])
+        state = fleet.snapshot_state()
+        sweep: list[tuple[float, float]] = []
+        for voltage in _BATCH_VOLTAGES:
+            fleet.restore_state(state)
+            fleet.set_grid_voltages(np.array([voltage], dtype=np.float64))
+            output = np.zeros((1, plan.n_fields), dtype=np.float64)
+            failures = fleet.step_into_buffers([(plan, output)])
+            assert failures == []
+            sweep.append((float(output[0, 0]), float(output[0, 1])))
+        readings[enable_zip_voltage] = sweep
+
+    cvr = readings[True]
+    flat = readings[False]
+    active = [reading[0] for reading in cvr]
+    reactive = [reading[1] for reading in cvr]
+    assert active[0] < active[1] < active[2], f"active CVR response: {active}"
+    assert len(set(reactive)) == 3, f"reactive CVR response: {reactive}"
+    assert len({reading[0] for reading in flat}) == 1, f"constant active power: {flat}"
+    assert len({reading[1] for reading in flat}) == 1, f"constant reactive power: {flat}"
+    assert flat != cvr, "the toggle changed the buffer-observed voltage response"

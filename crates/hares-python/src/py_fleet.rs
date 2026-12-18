@@ -816,6 +816,46 @@ impl PySteppableFleet {
             SteppableCallError::Fleet(err) => steppable_error_to_py_err(err),
         })
     }
+
+    /// The engine-only dual-output batch step for the release benchmark: the
+    /// same `SteppableFleet::step_batch_into` call `step_into_buffers` drives
+    /// after its Python buffer-protocol validation, over precompiled fleet
+    /// plans and caller-owned slices, with the GIL left held and no Python
+    /// list handoff. Registered nowhere on the Python class; exposed through
+    /// `bench_api` so the benchmark can compare the engine's own cost with
+    /// the Python buffer path's.
+    #[doc(hidden)]
+    pub fn bench_step_dual_outputs(
+        &self,
+        meter: (&PyFleetObservationPlan, &mut [f64]),
+        diagnostic: (&PyFleetObservationPlan, &mut [f64]),
+        voltages_pu: Option<&[f64]>,
+        actions: Option<(&PyActionPlan, &[f64])>,
+    ) -> PyResult<()> {
+        let (mut fleet, mut scratch) =
+            self.finish_step_call(self.lock_step_state().map_err(SteppableCallError::Mutex))?;
+        let mut outputs = [
+            BatchOutput {
+                plan: meter.0.plan.as_ref(),
+                out: meter.1,
+            },
+            BatchOutput {
+                plan: diagnostic.0.plan.as_ref(),
+                out: diagnostic.1,
+            },
+        ];
+        let action_rows = actions.map(|(plan, rows)| (plan.plan.as_ref(), rows));
+        fleet
+            .step_batch_into(&mut outputs, voltages_pu, action_rows, &mut scratch)
+            .map_err(steppable_error_to_py_err)?;
+        if let Some(failure) = scratch.failures().first() {
+            return Err(PyRuntimeError::new_err(format!(
+                "the benchmark batch step failed at dwelling {}: {}",
+                failure.dwelling_index, failure.error
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Validates that `buffer` holds `n_dwellings` rows of `width` columns in

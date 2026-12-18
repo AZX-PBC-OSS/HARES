@@ -13,6 +13,33 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: `SteppableFleet` batch construction and zero-copy buffer stepping.
+  `SteppableFleet.from_hpxml_batch(hpxml_paths, weather_paths, *,
+  start_time=None, duration=None, dt_seconds=None, config=None,
+  enable_zip_voltage=True, n_threads=0, schedule_paths=None, defaults=None,
+  bldg_ids=None, overrides=None)` builds one fleet from HPXML documents
+  (scalar or per-home weather, optional schedules, defaults, building ids
+  and overrides), using parsed handles as parsed. `enable_zip_voltage=True`
+  keeps the voltage-dependent ZIP table and `False` forces constant active
+  and reactive power across every class the defaults tree resolves,
+  including custom rows. `SteppableFleet.observation_plan(fields)` returns a
+  `FleetObservationPlan` (`n_dwellings`, `n_fields`, `fields`,
+  `field_units`) resolved over the whole roster, with `0.0` for absent
+  power, flow and end-use channels and `NaN` for absent state channels,
+  and a per-fleet identity that keeps plans valid across snapshot and
+  restore. `SteppableFleet.set_grid_voltages(voltages_pu)` applies a
+  validated per-home voltage vector, and `SteppableFleet.step_into_buffers(
+  outputs, *, actions=None, action_plan=None, voltages_pu=None)` fills one
+  or more `(FleetObservationPlan, buffer)` float64 output pairs from one
+  step, validates all input and output buffers (shape, dtype, alignment,
+  contiguity, and pairwise non-overlap) before mutating anything, releases
+  the GIL, returns `[]` on healthy steps, and reports failed homes or
+  observations as `FleetStepError` dicts (`dwelling_index`, `bldg_id`,
+  `error`, `skipped`, `observation_index`) with their rows set to `NaN`.
+  `FleetObservationPlan` and `FleetStepError` are exported from `hares`;
+  callers must not access a supplied buffer or alias from another Python
+  thread until the call returns.
+
 - Fixed: air-source heat pump ideal-mode defrost and HPXML
   `<HeatingCapacityRetention>`. The ideal-mode compressor now bounds its
   delivered heat by the post-defrost available capacity before it clamps
