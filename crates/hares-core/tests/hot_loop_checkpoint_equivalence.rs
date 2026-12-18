@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use hares_core::telemetry::DwellingTelemetry;
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, SimulationConfig, StepResult};
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
-use hares_types::{EndUse, telemetry_keys as tk};
+use hares_types::{ControlSignal, EndUse, telemetry_keys as tk};
 use serde_json::json;
 
 #[path = "../../../tests/support/hvac_assembled.rs"]
@@ -456,4 +456,111 @@ fn mid_bracket_two_stage_ideal_checkpoint_restores_bit_identically() {
         .expect("the checkpoint restores into a freshly assembled dwelling");
     let restored_tail = record(&mut restored, TAIL_STEPS);
     assert_tails_match(&continuous_tail, &restored_tail, checkpoint_step);
+}
+
+/// A cold-outdoor overlapping ASHP pair: the cooler is allowed to run below
+/// the heater's 10 C crankcase threshold, so the companion interlock is
+/// active on every forced-cooling step.
+fn overlapping_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
+    let hpxml = hvac_assembled::two_stage_air_source_heat_pump(24000.0);
+    let overrides = json!({"ASHP Cooler": {"min_oat_cooling_c": 0.0}});
+    hvac_assembled::build_with_overrides(&hpxml, 5.0, overrides)
+}
+
+/// Forcibly calls for cooling while keeping the paired heater's compressor
+/// off, so the heater's standby crankcase draw reads the cooler's delivered
+/// runtime fraction.
+fn force_overlap_cooling(dwelling: &mut Dwelling) {
+    dwelling
+        .apply_control_validated(
+            "ASHP Cooler",
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: None,
+                cooling_setpoint_c: Some(10.0),
+                deadband_c: None,
+            },
+            None,
+        )
+        .expect("the cooler accepts the cooling override");
+    dwelling
+        .apply_control_validated(
+            "ASHP Heater",
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(5.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            None,
+        )
+        .expect("the heater accepts the off heating override");
+}
+
+fn record_overlapping_steps(dwelling: &mut Dwelling, count: usize) -> Vec<(String, String)> {
+    (0..count)
+        .map(|_| {
+            force_overlap_cooling(dwelling);
+            let result = dwelling.step().expect("the overlapping step completes");
+            let telemetry = dwelling.telemetry().expect("telemetry is observable");
+            (step_digest(&result), telemetry_digest(dwelling, &telemetry))
+        })
+        .collect()
+}
+
+/// Mid-run checkpoint resume on an overlapping companion-interlock roster is
+/// bit-identical, and the restored transient crankcase draw, companion input,
+/// and delivered cooler runtime fraction are reset rather than replayed.
+#[test]
+fn overlapping_interlock_checkpoint_resume_is_bit_identical_and_resets_transients() {
+    const CHECKPOINT_STEP: usize = 2;
+    const TAIL_STEPS: usize = 3;
+
+    let (_continuous_dir, mut continuous) = overlapping_checkpoint_dwelling();
+    let _warm: Vec<_> = record_overlapping_steps(&mut continuous, CHECKPOINT_STEP);
+    let cooler_rtf = continuous
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "ASHP Cooler")
+        .expect("the cooler is live")
+        .last_compressor_rtf();
+    let crankcase_w = continuous
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "ASHP Heater")
+        .expect("the heater is live")
+        .telemetry()
+        .get(tk::CRANKCASE_KW)
+        .unwrap_or(f64::NAN);
+    assert!(
+        cooler_rtf > 0.0 && crankcase_w < 50.0,
+        "the checkpoint must sit on an active interlock step: rtf={cooler_rtf}, crankcase={crankcase_w}"
+    );
+    let checkpoint = continuous.save_checkpoint().expect("the checkpoint saves");
+    let continuous_tail = record_overlapping_steps(&mut continuous, TAIL_STEPS);
+
+    let (_restored_dir, mut restored) = overlapping_checkpoint_dwelling();
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("the overlapping checkpoint restores");
+    let heater = restored
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "ASHP Heater")
+        .expect("the raised heater is live");
+    let cooler = restored
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "ASHP Cooler")
+        .expect("the raised cooler is live");
+    assert_eq!(
+        heater.telemetry().get(tk::CRANKCASE_KW),
+        Some(0.0),
+        "restore resets the transient crankcase draw"
+    );
+    assert_eq!(
+        cooler.last_compressor_rtf(),
+        0.0,
+        "restore resets the transient delivered cooler runtime fraction"
+    );
+    let restored_tail = record_overlapping_steps(&mut restored, TAIL_STEPS);
+    assert_tails_match(&restored_tail, &continuous_tail, CHECKPOINT_STEP);
 }

@@ -1578,6 +1578,10 @@ fn asph_only_overrides(asph_fraction: f64) -> Option<serde_json::Value> {
         serde_json::json!({
             "fraction_heating_load_served": asph_fraction,
             "backup_capacity_w": 0.0,
+            // The standby crankcase draw is outside the load-fraction
+            // scaling this fixture isolates; the dedicated crankcase
+            // interlock tests exercise the default-enabled path.
+            "crankcase_heater_w": 0.0,
         }),
     );
     for name in SIMPLE_HEATERS {

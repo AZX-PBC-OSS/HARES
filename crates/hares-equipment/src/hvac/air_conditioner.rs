@@ -3367,9 +3367,10 @@ impl CoolingCore {
         self.cycle_on_steps = decoded.cycle_on_steps;
         self.cycle_off_steps = decoded.cycle_off_steps;
         self.crankcase_heater_on = decoded.crankcase_heater_on;
-        // Crankcase draw is recomputed by the next step; never restore a
-        // transient pre-checkpoint draw.
+        // Crankcase draw and the delivered compressor runtime fraction are
+        // recomputed by the next step; never restore transient values.
         self.crankcase_heater_w = 0.0;
+        self.last_cooling_rtf = 0.0;
         self.hvac.runtime.startup.c_d = decoded.startup_c_d;
         self.hvac.runtime.startup.time_since_start_min = decoded.startup_time_since_start_min;
         self.hvac.runtime.startup.was_on = decoded.startup_was_on;
@@ -11565,7 +11566,7 @@ mod crankcase_tests {
     }
 
     #[test]
-    fn load_state_clears_transient_crankcase_draw() {
+    fn load_state_clears_transient_crankcase_draw_and_delivered_rtf() {
         let cfg = base_config();
         let warm = cold_env(20.0, 20.0);
         let mut source = AirConditioner::new(cfg.clone());
@@ -11595,12 +11596,27 @@ mod crankcase_tests {
             .unwrap();
         assert_eq!(restored.telemetry().get(tk::CRANKCASE_KW), Some(100.0));
 
+        let cooling = env(28.0, 0.010, 20.0, 5.0);
+        restored.update_control(&cooling);
+        restored
+            .step(&cooling, Duration::from_secs(60), &mut restored_ports)
+            .unwrap();
+        assert!(
+            restored.last_cooling_rtf() > 0.0,
+            "the reused unit must carry delivered runtime before restore"
+        );
+
         restored.load_state(&checkpoint).unwrap();
 
         assert_eq!(
             restored.telemetry().get(tk::CRANKCASE_KW),
             Some(0.0),
             "restore must not retain the replaced run's transient crankcase draw"
+        );
+        assert_eq!(
+            restored.last_cooling_rtf(),
+            0.0,
+            "restore must not retain the replaced run's delivered compressor runtime"
         );
     }
 

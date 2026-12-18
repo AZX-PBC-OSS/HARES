@@ -97,7 +97,7 @@ use hares_input::{
     WeatherInput,
 };
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
-use hares_types::{EndUse, IslandTransfer, telemetry_keys as tk};
+use hares_types::{ControlSignal, EndUse, IslandTransfer, telemetry_keys as tk};
 use std::path::PathBuf;
 
 mod common;
@@ -1256,6 +1256,80 @@ fn the_active_der_voltage_response_step_allocates_nothing_in_steady_state() {
         0,
         "the active DER Volt-VAR / Volt-Watt step allocated {} times over 96 \
          steady-state steps",
+        after - before,
+    );
+}
+
+/// The overlap-only companion interlock path: with an explicit overlapping
+/// ASHP pair active (cooler running below the heater's crankcase threshold),
+/// a steady-state step pays zero allocations while forwarding the cooler's
+/// delivered runtime fraction to the paired heater.
+#[test]
+fn the_overlapping_companion_interlock_step_allocates_nothing_in_steady_state() {
+    let hpxml = hvac_assembled::two_stage_air_source_heat_pump(24000.0);
+    let overrides = serde_json::json!({"ASHP Cooler": {"min_oat_cooling_c": 0.0}});
+    let (_dir, mut dwelling) = hvac_assembled::build_with_overrides_at(
+        &hpxml,
+        5.0,
+        overrides,
+        chrono::Duration::seconds(900),
+    );
+    dwelling
+        .apply_control_validated(
+            "ASHP Cooler",
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: None,
+                cooling_setpoint_c: Some(10.0),
+                deadband_c: None,
+            },
+            None,
+        )
+        .expect("the cooler accepts the cooling override");
+    dwelling
+        .apply_control_validated(
+            "ASHP Heater",
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(5.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            None,
+        )
+        .expect("the heater accepts the off heating override");
+
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 2, "interlock warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    dwelling
+        .step_into(&mut step_result)
+        .expect("the overlapping interlock step succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    let cooler_rtf = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "ASHP Cooler")
+        .expect("the cooler is live")
+        .telemetry()
+        .get(tk::RUNTIME_FRACTION)
+        .unwrap_or(0.0);
+    let crankcase_w = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "ASHP Heater")
+        .expect("the heater is live")
+        .telemetry()
+        .get(tk::CRANKCASE_KW)
+        .unwrap_or(f64::NAN);
+    assert!(
+        cooler_rtf > 0.0 && (crankcase_w - 50.0 * (1.0 - cooler_rtf)).abs() < 1e-6,
+        "the asserted step must exercise the active interlock: rtf={cooler_rtf}, crankcase={crankcase_w}"
+    );
+    assert_eq!(
+        after - before,
+        0,
+        "the overlapping companion interlock step allocated {} times: the pair \
+         map is roster-frozen and forwarding must not allocate",
         after - before,
     );
 }

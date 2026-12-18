@@ -46,8 +46,7 @@ use super::dispatcher::{describe_target, target_lost};
 use super::recording::{RecordingLayer, actor_telemetry_views, build_envelope_columns};
 use super::{
     ActorPricing, ActorSeedState, Dwelling, Result, actor_equipment, build_actors_from_seeds,
-    compute_equipment_dispatch_targets, compute_equipment_execution_order,
-    validate_equipment_stage, validate_equipment_zones,
+    compute_equipment_dispatch_targets, validate_equipment_stage, validate_equipment_zones,
 };
 /// Whether `name` is an allowed `latest_env.equipment_telemetry` key for the
 /// live roster: either a live equipment's name or the synthetic
@@ -202,6 +201,15 @@ pub(super) struct RosterCaches {
     /// target caches key on it so a mid-run roster change invalidates any
     /// expanded equipment-group membership.
     pub(super) roster_epoch: u64,
+    /// Per equipment index: for a crankcase-active heater with an explicit
+    /// overlapping paired cooler, that cooler's index; `None` otherwise.
+    /// Rebuilt on every roster freeze and read on the step path to forward a
+    /// cooler's delivered compressor runtime fraction to its paired heater.
+    pub(super) paired_hp_cooler_for_heater: Vec<Option<usize>>,
+    /// Reverse of `paired_hp_cooler_for_heater`: per equipment index, the
+    /// heater consuming this paired overlapping cooler's compressor runtime
+    /// fraction, when the cooler has one.
+    pub(super) paired_hp_heater_for_cooler: Vec<Option<usize>>,
 }
 
 impl Default for RosterCaches {
@@ -224,6 +232,8 @@ impl Default for RosterCaches {
             has_sub_buses: false,
             sequential_hvac: super::sequential_hvac::SequentialHvacPlan::default(),
             roster_epoch: 0,
+            paired_hp_cooler_for_heater: Vec::new(),
+            paired_hp_heater_for_cooler: Vec::new(),
         }
     }
 }
@@ -313,6 +323,10 @@ struct RosterPlan {
     bus_topology: BusTopology,
     /// The prospective roster's sequential-allocation plan.
     sequential_hvac: super::sequential_hvac::SequentialHvacPlan,
+    /// Per heater index, its paired overlapping cooling compressor, when any.
+    paired_hp_cooler_for_heater: Vec<Option<usize>>,
+    /// Per cooler index, the heater consuming its compressor runtime fraction.
+    paired_hp_heater_for_cooler: Vec<Option<usize>>,
     /// The structured warnings an empty backed sub-bus raises this change.
     empty_backed_bus_warnings: Vec<Warning>,
     /// The full set of backed buses those warnings cover, installed on the
@@ -1873,12 +1887,22 @@ impl Dwelling {
                 })?;
         }
 
+        // The overlap-only crankcase companion interlock is planned together
+        // with the sequential-allocation plan it orders: cooling groups on an
+        // overlapping pair's zone must run ahead of heating groups so the
+        // cooler's delivered compressor RTF is available to its paired heater.
+        let companion = super::companion_interlock::build(equipment)?;
+        let sequential_hvac =
+            super::sequential_hvac::build(equipment, &companion.cooling_first_zones)?;
+        let equipment_execution_order =
+            super::companion_interlock::order_equipment(equipment, &companion, &sequential_hvac);
+
         Ok(RosterPlan {
             equipment_id_by_name,
             dispatch_targets: compute_equipment_dispatch_targets(equipment),
             ambient_locations,
             pre_step,
-            equipment_execution_order: compute_equipment_execution_order(equipment),
+            equipment_execution_order,
             is_indoor_hvac: equipment
                 .iter()
                 .map(|eq| {
@@ -1900,7 +1924,9 @@ impl Dwelling {
                 .iter()
                 .any(|eq| eq.island_transfer().is_immediate()),
             bus_topology: topology.topology,
-            sequential_hvac: super::sequential_hvac::build(equipment)?,
+            sequential_hvac,
+            paired_hp_cooler_for_heater: companion.cooler_for_heater,
+            paired_hp_heater_for_cooler: companion.heater_for_cooler,
             empty_backed_bus_warnings: topology.empty_backed_bus_warnings,
             warned_empty_backed_buses: topology.warned_empty_backed_buses,
         })
@@ -2237,6 +2263,17 @@ impl Dwelling {
         self.roster.equipment_execution_order = plan.equipment_execution_order;
         self.roster.is_indoor_hvac = plan.is_indoor_hvac;
         self.roster.sequential_hvac = plan.sequential_hvac;
+        self.roster.paired_hp_cooler_for_heater = plan.paired_hp_cooler_for_heater;
+        self.roster.paired_hp_heater_for_cooler = plan.paired_hp_heater_for_cooler;
+        // A heater left without a paired cooler has no producer that can
+        // refresh an input armed by an aborted step. Clear it at this
+        // between-steps boundary; surviving pairs refresh before the heater's
+        // next step.
+        for (idx, eq) in self.equipment.iter_mut().enumerate() {
+            if self.roster.paired_hp_cooler_for_heater[idx].is_none() {
+                eq.set_companion_compressor_rtf(0.0);
+            }
+        }
         let delivery_scales = self
             .roster
             .sequential_hvac

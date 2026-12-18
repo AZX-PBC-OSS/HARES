@@ -81,6 +81,38 @@ fn request_targets_indoor_hvac(d: &Dwelling, request: &DispatchRequest) -> bool 
     })
 }
 
+/// The heater paired with a cooling compressor that delivered its step, if
+/// any. A non-paired equipment is a dense-index miss, so the non-overlapping
+/// fast path leaves the heater without any companion suppression.
+fn paired_heater_for_cooler(d: &Dwelling, cooler_idx: usize) -> Option<usize> {
+    d.roster
+        .paired_hp_heater_for_cooler
+        .get(cooler_idx)
+        .copied()
+        .flatten()
+}
+
+/// Forwards a paired cooling compressor's delivered runtime fraction to its
+/// heater's transient companion interlock input. Unpaired equipment returns
+/// before reading the cooler's runtime fraction.
+fn forward_companion_compressor_rtf(d: &mut Dwelling, cooler_idx: usize) {
+    let Some(heater_idx) = paired_heater_for_cooler(d, cooler_idx) else {
+        return;
+    };
+    let delivered_rtf = d.equipment[cooler_idx].last_compressor_rtf();
+    d.equipment[heater_idx].set_companion_compressor_rtf(delivered_rtf);
+}
+
+/// Clears a paired heater's transient companion input after its cooler's step
+/// failed or rolled back, so a rolled-back cooler never suppresses crankcase
+/// heating.
+fn clear_companion_compressor_rtf(d: &mut Dwelling, cooler_idx: usize) {
+    let Some(heater_idx) = paired_heater_for_cooler(d, cooler_idx) else {
+        return;
+    };
+    d.equipment[heater_idx].set_companion_compressor_rtf(0.0);
+}
+
 /// The phases of `run_timestep`, named only by the step's phase clock.
 /// Declaration order is the spans' code order in `run_timestep`.
 #[cfg(feature = "profiling")]
@@ -1434,6 +1466,9 @@ impl StepPipeline {
         let pre_electrical = d.ports.electrical_totals();
         let pre_state_energy_j = d.equipment[idx].stored_energy_j();
         if let Err(err) = d.equipment[idx].step(&d.latest_env, self.dt, &mut d.ports) {
+            // A failed or rolled-back cooler must never suppress its paired
+            // heater's crankcase draw on the next step.
+            clear_companion_compressor_rtf(d, idx);
             // A bypass rating breach or prohibited discharge command is a
             // fail-closed UPS contract violation, not a recoverable equipment
             // failure. Preserve its typed cause instead of tolerating it or
@@ -1460,6 +1495,7 @@ impl StepPipeline {
         } else {
             if d.step_validation_enabled {
                 if let Err(err) = d.validate_equipment_contract(idx) {
+                    clear_companion_compressor_rtf(d, idx);
                     return Err(d.classify_step_validation_error(idx, err, pre_state_energy_j));
                 }
                 if let Err(err) = validate_port_core_electrical_consistency(
@@ -1468,12 +1504,15 @@ impl StepPipeline {
                     pre_electrical,
                     &d.ports.electrical_totals(),
                 ) {
+                    clear_companion_compressor_rtf(d, idx);
                     return Err(d.classify_step_validation_error(idx, err, pre_state_energy_j));
                 }
                 if let Err(err) = d.verify_equipment_thermal_consistency(idx) {
+                    clear_companion_compressor_rtf(d, idx);
                     return Err(d.classify_step_validation_error(idx, err, pre_state_energy_j));
                 }
             }
+            forward_companion_compressor_rtf(d, idx);
             d.record_equipment_step_success(idx);
             let stage = d.equipment[idx].descriptor().stage;
             d.stepped_stage_ranks.push(stage_rank(stage));

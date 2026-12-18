@@ -4,6 +4,7 @@ mod autosize;
 pub mod blueprint;
 mod bus_topology;
 mod checkpointing;
+mod companion_interlock;
 pub use checkpointing::PreparedDwellingRestore;
 pub(crate) mod conversions;
 mod dispatcher;
