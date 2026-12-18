@@ -1362,17 +1362,28 @@ impl PyDwellingConfig {
         overrides: Option<&Bound<'_, PyDict>>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        let schedule = crate::py_blueprint::schedule_arg_maybe(schedule)?;
+        // The record-based config can carry a schedule file, not a parsed
+        // series: a generated handle would otherwise be recorded as "generate
+        // the default schedule", silently stepping a different schedule than
+        // the one the caller passed. The dwelling and blueprint constructors
+        // keep the handle itself and accept it.
+        if let Some(crate::py_inputs::ScheduleArg::Parsed(handle)) = &schedule
+            && handle.record().is_none()
+        {
+            return Err(PyValueError::new_err(
+                "a generated ParsedSchedule has no schedule file a DwellingConfig can carry: \
+                 pass schedule=None to generate the default schedule for this config, or a \
+                 schedule CSV path",
+            ));
+        }
         Self::from_args(DwellingConfigArgs {
             hpxml: crate::py_inputs::hpxml_arg(hpxml)?,
-            schedule: crate::py_blueprint::schedule_arg_maybe(schedule)?,
+            schedule,
             weather: crate::py_inputs::weather_arg(weather)?,
             defaults: match defaults {
                 Some(path) => crate::py_inputs::defaults_arg(path)?,
-                None => {
-                    crate::py_inputs::DefaultsArg::Source(hares_input::DefaultsSource::directory(
-                        crate::py_inputs::packaged_defaults_dir(hpxml.py())?,
-                    ))
-                }
+                None => crate::py_inputs::defaults_arg_or_packaged(hpxml.py(), None)?,
             },
             config,
             bldg_id,
@@ -1474,27 +1485,15 @@ impl PyDwellingConfig {
         }
 
         let parsed_overrides = parse_overrides(args.overrides)?;
+        let schedule = args
+            .schedule
+            .and_then(crate::py_inputs::ScheduleArg::into_record);
 
         Ok(Self(DwellingConfig {
-            hpxml: match args.hpxml {
-                crate::py_inputs::HpxmlArg::Source(source) => source,
-                crate::py_inputs::HpxmlArg::Parsed(ref handle) => handle.record().clone(),
-            },
-            schedule: args.schedule.map(|arg| match arg {
-                crate::py_inputs::ScheduleArg::Source(source) => source,
-                crate::py_inputs::ScheduleArg::Parsed(ref handle) => handle
-                    .record()
-                    .cloned()
-                    .unwrap_or_else(|| hares_input::InputSource::Text(std::sync::Arc::from(""))),
-            }),
-            weather: match args.weather {
-                crate::py_inputs::WeatherArg::Source(source) => source,
-                crate::py_inputs::WeatherArg::Parsed(ref handle) => handle.record().clone(),
-            },
-            defaults: match args.defaults {
-                crate::py_inputs::DefaultsArg::Source(source) => source,
-                crate::py_inputs::DefaultsArg::Parsed(ref handle) => handle.record().clone(),
-            },
+            hpxml: args.hpxml.into_record(),
+            schedule,
+            weather: args.weather.into_record(),
+            defaults: args.defaults.into_record(),
             settings: hares_core::DwellingSettings::new(
                 args.config.0,
                 parsed_overrides,

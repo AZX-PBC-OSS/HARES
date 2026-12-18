@@ -1026,11 +1026,12 @@ pub(crate) mod construction_probe {
 /// The one detached construction the Python-facing dwelling constructors
 /// share: the expensive parse+resolve runs with the GIL released, so
 /// parallel callers construct concurrently. Argument extraction stays
-/// attached, before the call, and the closure returns plain Rust values
-/// (`HaresError` crosses as data; the `PyErr` conversion needs the GIL and
-/// happens after). The audited construction path touches no Python-owned
-/// state while released: hares-core, hares-input and hares-output carry no
-/// pyo3 dependency,
+/// attached, before the call, and the closure returns owned `Send` data.
+/// Most constructors return plain Rust values (`HaresError` crosses as data
+/// and converts to `PyErr` after); an owned `PyErr` can cross back too, with
+/// PyO3 reacquiring the GIL if its formatting needs it. The detached section
+/// captures no Python arguments or borrowed Python state: hares-core,
+/// hares-input and hares-output carry no pyo3 dependency,
 /// and the batch callback attaches only to a built dwelling and
 /// re-acquires the GIL itself at delivery.
 pub(crate) fn construct_detached<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
@@ -3094,9 +3095,7 @@ impl PyDwelling {
     /// generated-schedule dwelling's schedule source set to `None`: the
     /// generated schedule is a function of the inputs and the seed, not
     /// of a document, and the rebuild regenerates it under the same key.
-    /// (The wrapper's own schedule source for such a dwelling is the
-    /// empty-text placeholder the parsed-handle path stores, which parses
-    /// as nothing.)
+    /// A parsed generated-schedule handle already records no file here.
     fn pickle_config(&self) -> DwellingConfig {
         let mut config = self.config.clone();
         if self.blueprint.inputs().schedule.was_generated() {

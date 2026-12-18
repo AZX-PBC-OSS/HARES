@@ -4,13 +4,14 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hares_core::{Dwelling, DwellingConfig, DwellingTelemetry, StepResult};
+use hares_core::{Dwelling, DwellingConfig, DwellingSettings, DwellingTelemetry, StepResult};
+use hares_input::ParsedInputs;
 use hares_types::panic_hook::{self, PanicHookGuard, record_double_panic_prevented};
 use hares_types::{ControlSignal, PriceSignal};
 use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 
-use super::batch::build_dwelling_isolated;
+use super::batch::{build_dwelling_isolated, build_prepared_dwelling_isolated};
 use super::{DwellingBuildError, FleetError, Result, SimError};
 
 /// The source of [`SteppableFleet`]'s process-unique identity: every
@@ -24,6 +25,17 @@ fn next_fleet_id() -> u64 {
     // distinct value, and the atomicity of the operation guarantees that
     // without ordering this counter against any other memory.
     NEXT_FLEET_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One home ready to build: its four parsed-input handles and the run's
+/// settings, the input of [`SteppableFleet::from_parsed_inputs`]. A batch
+/// constructor that parsed each input once owns these handles and hands
+/// them over, so construction never re-reads the files they came from.
+pub struct PreparedDwelling {
+    /// The parsed-input handles the home's blueprint builds from.
+    pub inputs: ParsedInputs,
+    /// The run's settings: the span, the overrides, the building id.
+    pub settings: DwellingSettings,
 }
 
 /// Fleet runner that owns initialized dwellings and advances one timestep at a time.
@@ -89,20 +101,53 @@ impl SteppableFleet {
             return Err(FleetError::EmptySteppableFleetConfig);
         }
 
-        let step_pool = if n_threads > 0 {
-            Some(
-                ThreadPoolBuilder::new()
-                    .num_threads(n_threads)
-                    .build()
-                    .map_err(|err| FleetError::ThreadPoolBuild(err.to_string()))?,
-            )
-        } else {
-            None
-        };
+        let step_pool = build_step_pool(n_threads)?;
 
-        let mut dwellings = Vec::with_capacity(configs.len());
-        let mut build_errors = Vec::new();
+        // The construction's shared parses: one parse per unique input
+        // across the whole steppable fleet.
+        let shared_parses = hares_input::ParsedInputsCache::new();
 
+        Self::assemble_fleet(step_pool, |pool| {
+            build_homes(&configs, pool, |config| {
+                build_dwelling_isolated(config, &shared_parses)
+            })
+        })
+    }
+
+    /// Builds and initializes a steppable fleet from homes whose inputs are
+    /// already parsed.
+    ///
+    /// The seam for a batch constructor that owns parsed handles (a document
+    /// parsed once and shared across the batch) rather than re-readable
+    /// sources: construction reads the handles, never the files they were
+    /// parsed from, so a home whose source has been moved or deleted still
+    /// builds and steps. Everything after the parse is the [`Self::from_configs`]
+    /// path: the same blueprint build, panic isolation, input-order partition
+    /// and timing filter.
+    ///
+    /// Returns partial success as `(fleet, errors)`. If every dwelling fails,
+    /// returns `Err`.
+    pub fn from_parsed_inputs(
+        homes: Vec<PreparedDwelling>,
+        n_threads: usize,
+    ) -> Result<(Self, Vec<DwellingBuildError>)> {
+        if homes.is_empty() {
+            return Err(FleetError::EmptySteppableFleetConfig);
+        }
+
+        let step_pool = build_step_pool(n_threads)?;
+        Self::assemble_fleet(step_pool, |pool| {
+            build_homes(&homes, pool, build_prepared_dwelling_isolated)
+        })
+    }
+
+    /// The construction the two constructors share: the panic-hook guard
+    /// while the homes build, the builds partitioned in input order, and the
+    /// timing filter that drops homes off the first home's grid.
+    fn assemble_fleet(
+        step_pool: Option<rayon::ThreadPool>,
+        build: impl FnOnce(Option<&rayon::ThreadPool>) -> Vec<BuildOutcome>,
+    ) -> Result<(Self, Vec<DwellingBuildError>)> {
         let _guard = PanicHookGuard::new();
         #[cfg(debug_assertions)]
         #[cfg(feature = "profiling")]
@@ -113,31 +158,9 @@ impl SteppableFleet {
             );
         }
 
-        // The construction's shared parses: one parse per unique input
-        // across the whole steppable fleet.
-        let shared_parses = hares_input::ParsedInputsCache::new();
-
-        // Multi-home construction runs on the step pool; a single home or a
-        // single worker stays serial. `par_iter`'s indexed collect preserves
-        // input order, so the partition below rebuilds `dwellings` and
-        // `build_errors` in exactly the order the serial loop did.
-        let built: Vec<std::result::Result<Dwelling, DwellingBuildError>> =
-            if configs.len() > 1 && n_threads > 1 {
-                let pool = step_pool
-                    .as_ref()
-                    .expect("a step pool is built whenever n_threads > 1");
-                pool.install(|| {
-                    configs
-                        .par_iter()
-                        .map(|config| build_dwelling_isolated(config, &shared_parses))
-                        .collect()
-                })
-            } else {
-                configs
-                    .iter()
-                    .map(|config| build_dwelling_isolated(config, &shared_parses))
-                    .collect()
-            };
+        let built = build(step_pool.as_ref());
+        let mut dwellings = Vec::with_capacity(built.len());
+        let mut build_errors = Vec::new();
 
         for build in built {
             match build {
@@ -594,6 +617,42 @@ impl SteppableFleet {
     #[must_use]
     pub fn current_step(&self) -> u64 {
         self.current_step
+    }
+}
+
+/// One home's build outcome, the fleet constructors' shared partition unit.
+type BuildOutcome = std::result::Result<Dwelling, DwellingBuildError>;
+
+/// The construction's worker pool: `None` for a serial construction.
+fn build_step_pool(n_threads: usize) -> Result<Option<rayon::ThreadPool>> {
+    if n_threads == 0 {
+        return Ok(None);
+    }
+    ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .map(Some)
+        .map_err(|err| FleetError::ThreadPoolBuild(err.to_string()))
+}
+
+/// The construction's per-home builds in input order: on the step pool when
+/// the batch is multi-home and the pool carries more than one worker,
+/// serially otherwise. `par_iter`'s indexed collect preserves input order,
+/// so the partition rebuilds the fleet in exactly the serial loop's order.
+fn build_homes<T, F>(
+    homes: &[T],
+    step_pool: Option<&rayon::ThreadPool>,
+    build: F,
+) -> Vec<BuildOutcome>
+where
+    T: Sync,
+    F: Fn(&T) -> BuildOutcome + Send + Sync,
+{
+    match step_pool {
+        Some(pool) if homes.len() > 1 && pool.current_num_threads() > 1 => {
+            pool.install(|| homes.par_iter().map(build).collect())
+        }
+        _ => homes.iter().map(build).collect(),
     }
 }
 

@@ -23,7 +23,7 @@ pub use batch::Fleet;
 pub use observation::{BatchObservationPlan, FleetObservationPlan};
 pub use snapshot::FleetSnapshot;
 pub use step_batch::{BatchOutput, BatchStepScratch, FleetBatchFailure};
-pub use steppable::SteppableFleet;
+pub use steppable::{PreparedDwelling, SteppableFleet};
 
 /// The report name the fleet appends to every home's config; a home
 /// whose own config already carries it is a construction error.
@@ -110,7 +110,7 @@ pub struct DwellingBuildError {
 pub enum FleetError {
     #[error("resstock metadata parse failed: {0}")]
     ResStock(String),
-    #[error("from_configs requires at least one dwelling config")]
+    #[error("a steppable fleet requires at least one dwelling config")]
     EmptySteppableFleetConfig,
     #[error(
         "all dwellings failed to initialize ({} failure(s)): {}",

@@ -4661,6 +4661,57 @@ class SteppableFleet:
         configs: list[DwellingConfig],
         n_threads: int = ...,
     ) -> SteppableFleet: ...
+    @classmethod
+    def from_hpxml_batch(
+        cls,
+        hpxml_paths: Sequence[str | ParsedHpxml],
+        weather_paths: str | ParsedWeather | Sequence[str | ParsedWeather],
+        *,
+        start_time: str | None = None,
+        duration: int | timedelta | None = None,
+        dt_seconds: float | None = None,
+        config: SimulationConfig | None = None,
+        enable_zip_voltage: bool = True,
+        n_threads: int = 0,
+        schedule_paths: (
+            str | ParsedSchedule | Sequence[str | ParsedSchedule | None] | None
+        ) = None,
+        defaults: str | ParsedDefaults | None = None,
+        bldg_ids: Sequence[int] | None = None,
+        overrides: Sequence[dict[str, object] | None] | None = None,
+    ) -> SteppableFleet:
+        """Build one steppable fleet from a batch of HPXML documents.
+
+        ``hpxml_paths`` holds one path or ``ParsedHpxml`` handle per home.
+        ``weather_paths`` is one path or ``ParsedWeather`` broadcast over
+        every home, or one entry per home. ``schedule_paths`` is absent (a
+        schedule generated from the default profiles), one path or
+        ``ParsedSchedule`` broadcast over every home, or one entry per home
+        where an entry may be ``None`` for a generated schedule on that
+        home. ``bldg_ids`` defaults to each document's zero-based position;
+        ``overrides`` is one dict (or ``None``) per home. An already-parsed
+        handle is used as parsed: the file it came from is never read again,
+        so a handle whose source has moved or been removed still builds.
+
+        Without ``config``, both ``start_time`` and ``duration`` are
+        required and ``dt_seconds`` (default ``900.0``) sets the timestep,
+        which must be a finite, positive whole number of seconds. A
+        ``config`` supplies the whole span verbatim and is mutually
+        exclusive with ``start_time``, ``duration`` and ``dt_seconds``.
+
+        ``enable_zip_voltage=True`` runs the defaults tree's voltage-
+        dependent ZIP table (conservation voltage reduction response);
+        ``False`` runs constant active and reactive power across every
+        class the tree resolves, including custom rows. Typed HVAC
+        carries further documented physical voltage terms outside the
+        defaults ZIP table (fan and pump motor rows and the resistive
+        ``P = V^2/R`` deep-sag share); those are model physics and keep
+        their voltage response either way.
+
+        An empty ``hpxml_paths``, a per-home sequence whose length differs
+        from the batch, an invalid simulation span and a negative
+        ``n_threads`` raise ``ValueError``.
+        """
     def step(self) -> list[FleetStepEntry]: ...
     @property
     def build_errors(self) -> list[SteppableBuildError]: ...

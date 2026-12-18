@@ -857,6 +857,26 @@ class TestDwellingConfig:
             "the defaults getter records the packaged tree the dwelling reads"
         )
 
+    def test_generated_schedule_handle_has_no_config_record(self):
+        """A `ParsedSchedule` over a generated schedule carries no file: the
+        record-based `DwellingConfig` refuses it rather than silently stepping a
+        schedule regenerated for the config's own span, while the handle-based
+        dwelling constructor keeps the handle and builds."""
+        config = SimulationConfig(start_time=START, duration=3600)
+        generated = (
+            DwellingBlueprint.from_hpxml(HPXML, None, WEATHER, config)
+            .build()
+            .blueprint()
+            .parsed_inputs()
+            .schedule
+        )
+        with pytest.raises(ValueError, match="generated ParsedSchedule"):
+            DwellingConfig(HPXML, generated, WEATHER, config=config)
+
+        dwelling = Dwelling.from_hpxml(HPXML, generated, WEATHER, config=config)
+        dwelling.initialize()
+        assert dwelling.config().duration == config.duration
+
     def test_initialization_duration_names_the_warmup_field(self):
         """The removed `initialization_duration` keyword errors with the
         removed-keys table's message, which names `SimulationConfig.warmup`

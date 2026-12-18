@@ -1104,18 +1104,33 @@ fn run_home_inner(
 }
 
 /// One config's build for [`SteppableFleet::from_configs`]: the dwelling
-/// through the shared parses, isolated so a panic in one home's construction
-/// becomes that home's [`DwellingBuildError`] rather than unwinding the
-/// build. The double-panic mapping names the home and logs when the error
-/// handler itself panics, so a construction failure never masquerades as a
-/// fleet-wide abort.
+/// through the shared parses, isolated by [`build_isolated`].
 pub(super) fn build_dwelling_isolated(
     config: &DwellingConfig,
     shared_parses: &hares_input::ParsedInputsCache,
 ) -> std::result::Result<Dwelling, DwellingBuildError> {
-    let bldg_id = config.settings.bldg_id;
-    let build_result =
-        panic::catch_unwind(AssertUnwindSafe(|| build_dwelling(config, shared_parses)));
+    build_isolated(config.settings.bldg_id, || {
+        build_dwelling(config, shared_parses)
+    })
+}
+
+/// One prepared home's build for [`SteppableFleet::from_parsed_inputs`]: the
+/// handles the caller already parsed, isolated by [`build_isolated`].
+pub(super) fn build_prepared_dwelling_isolated(
+    home: &super::steppable::PreparedDwelling,
+) -> std::result::Result<Dwelling, DwellingBuildError> {
+    build_isolated(home.settings.bldg_id, || build_from_inputs(home))
+}
+
+/// One home's construction, isolated so a panic in it becomes that home's
+/// [`DwellingBuildError`] rather than unwinding the build. The double-panic
+/// mapping names the home and logs when the error handler itself panics, so a
+/// construction failure never masquerades as a fleet-wide abort.
+fn build_isolated<F>(bldg_id: i64, build: F) -> std::result::Result<Dwelling, DwellingBuildError>
+where
+    F: FnOnce() -> std::result::Result<Dwelling, HaresError>,
+{
+    let build_result = panic::catch_unwind(AssertUnwindSafe(build));
     match build_result {
         Ok(Ok(dwelling)) => Ok(dwelling),
         Ok(Err(err)) => Err(DwellingBuildError {
@@ -1134,7 +1149,7 @@ pub(super) fn build_dwelling_isolated(
                     tracing::error!(
                         bldg_id,
                         "CRITICAL: error handling panicked \
-                         (double-panic prevented) in fleet::build_dwelling_isolated"
+                         (double-panic prevented) in fleet::build_isolated"
                     );
                     Err(DwellingBuildError {
                         bldg_id,
@@ -1153,18 +1168,7 @@ fn build_dwelling(
     config: &DwellingConfig,
     shared_parses: &hares_input::ParsedInputsCache,
 ) -> std::result::Result<Dwelling, HaresError> {
-    let generation = hares_input::ScheduleGeneration {
-        start: config.settings.sim_config.start_time,
-        duration: config.settings.sim_config.duration,
-        interval: std::time::Duration::from_secs(
-            config
-                .settings
-                .sim_config
-                .time_res
-                .num_seconds()
-                .clamp(1, i64::from(u32::MAX)) as u64,
-        ),
-    };
+    let generation = config.settings.schedule_generation()?;
     let inputs = shared_parses.parsed_inputs(
         &config.hpxml,
         config.schedule.as_ref(),
@@ -1172,7 +1176,22 @@ fn build_dwelling(
         &config.defaults,
         Some(generation),
     )?;
-    let builder = DwellingBlueprintBuilder::new(inputs, config.settings.clone())?;
+    build_blueprint(inputs, &config.settings)
+}
+
+/// The dwelling one parsed home builds: the frozen blueprint from the shared
+/// handles, then the dwelling built from it.
+fn build_from_inputs(
+    home: &super::steppable::PreparedDwelling,
+) -> std::result::Result<Dwelling, HaresError> {
+    build_blueprint(home.inputs.clone(), &home.settings)
+}
+
+fn build_blueprint(
+    inputs: hares_input::ParsedInputs,
+    settings: &DwellingSettings,
+) -> std::result::Result<Dwelling, HaresError> {
+    let builder = DwellingBlueprintBuilder::new(inputs, settings.clone())?;
     builder.freeze()?.build()
 }
 

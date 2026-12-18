@@ -28,6 +28,7 @@ mod py_dwelling;
 mod py_enums;
 mod py_equipment;
 mod py_fleet;
+mod py_fleet_batch;
 mod py_gym;
 mod py_hvac;
 mod py_inputs;

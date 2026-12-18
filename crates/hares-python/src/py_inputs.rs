@@ -377,6 +377,51 @@ pub(crate) enum DefaultsArg {
     Parsed(Arc<ParsedDefaults>),
 }
 
+impl HpxmlArg {
+    /// The record the dwelling config stores: an already-parsed handle
+    /// contributes its own record, so construction parses the document
+    /// through the same source path a fresh config does.
+    pub(crate) fn into_record(self) -> InputSource {
+        match self {
+            Self::Source(source) => source,
+            Self::Parsed(handle) => handle.record().clone(),
+        }
+    }
+}
+
+impl ScheduleArg {
+    /// The record a `DwellingConfig` stores. A handle over a *generated*
+    /// schedule carries no file, so it records no source: a record-based
+    /// surface refuses such a handle up front, while the dwelling and
+    /// blueprint constructors keep the handle itself and use its series.
+    pub(crate) fn into_record(self) -> Option<InputSource> {
+        match self {
+            Self::Source(source) => Some(source),
+            Self::Parsed(handle) => handle.record().cloned(),
+        }
+    }
+}
+
+impl WeatherArg {
+    /// The weather record the dwelling config stores.
+    pub(crate) fn into_record(self) -> WeatherInput {
+        match self {
+            Self::Source(source) => source,
+            Self::Parsed(handle) => handle.record().clone(),
+        }
+    }
+}
+
+impl DefaultsArg {
+    /// The defaults record the dwelling config stores.
+    pub(crate) fn into_record(self) -> DefaultsSource {
+        match self {
+            Self::Source(source) => source,
+            Self::Parsed(handle) => handle.record().clone(),
+        }
+    }
+}
+
 /// The `hpxml` argument: a path string or a `ParsedHpxml`.
 pub(crate) fn hpxml_arg(obj: &Bound<'_, PyAny>) -> PyResult<HpxmlArg> {
     if let Ok(handle) = obj.extract::<PyRef<'_, PyParsedHpxml>>() {
@@ -430,6 +475,22 @@ pub(crate) fn defaults_arg(obj: &Bound<'_, PyAny>) -> PyResult<DefaultsArg> {
         .extract()
         .map_err(|_| PyValueError::new_err("defaults must be a path or a ParsedDefaults"))?;
     Ok(DefaultsArg::Source(DefaultsSource::directory(path)))
+}
+
+/// The `defaults` argument: a path string or a `ParsedDefaults`. An absent
+/// argument is the packaged tree, resolved from the extension module's own
+/// location, never a working-directory guess and never a silent empty
+/// store.
+pub(crate) fn defaults_arg_or_packaged(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<DefaultsArg> {
+    match obj {
+        Some(obj) => defaults_arg(obj),
+        None => Ok(DefaultsArg::Source(DefaultsSource::directory(
+            packaged_defaults_dir(py)?,
+        ))),
+    }
 }
 
 /// The packaged defaults directory: the `defaults` tree the installed

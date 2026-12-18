@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use hares_core::{DwellingBlueprint, DwellingBlueprintBuilder, DwellingConfig};
-use hares_input::{DefaultsSource, ParsedDefaults, ParsedHpxml, ParsedSchedule, ParsedWeather};
+use hares_input::{ParsedDefaults, ParsedHpxml, ParsedSchedule, ParsedWeather};
 use hares_types::EndUse;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -28,7 +28,7 @@ use crate::py_hvac::{
 };
 use crate::py_inputs::{
     DefaultsArg, HpxmlArg, PyParsedDefaults, PyParsedHpxml, PyParsedSchedule, PyParsedWeather,
-    ScheduleArg, WeatherArg, defaults_arg, hpxml_arg, schedule_arg, weather_arg,
+    ScheduleArg, WeatherArg, hpxml_arg, schedule_arg, weather_arg,
 };
 use crate::py_water_heater::{
     PyElectricResistanceWH, PyGasWaterHeater, PyHeatPumpWH, PyIndirectTank, PyTanklessWaterHeater,
@@ -78,12 +78,7 @@ impl PyDwellingBlueprint {
                 hpxml: hpxml_arg(hpxml)?,
                 schedule: schedule_arg_maybe(schedule)?,
                 weather: weather_arg(weather)?,
-                defaults: match defaults {
-                    Some(path) => defaults_arg(path)?,
-                    None => DefaultsArg::Source(DefaultsSource::directory(
-                        crate::py_inputs::packaged_defaults_dir(_cls.py())?,
-                    )),
-                },
+                defaults: crate::py_inputs::defaults_arg_or_packaged(_cls.py(), defaults)?,
                 config,
                 bldg_id,
                 overrides,

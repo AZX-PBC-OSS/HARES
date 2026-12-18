@@ -672,6 +672,33 @@ pub struct PySteppableFleet {
 }
 
 impl PySteppableFleet {
+    /// The binding's one fleet hand-off: warn about every home that failed
+    /// to build and keep the errors for `build_errors`.
+    fn from_constructed(
+        fleet: hares_fleet::SteppableFleet,
+        build_errors: Vec<hares_fleet::DwellingBuildError>,
+    ) -> Self {
+        if !build_errors.is_empty() {
+            warn!(
+                "SteppableFleet initialized with {} build failure(s)",
+                build_errors.len()
+            );
+            for err in &build_errors {
+                warn!(
+                    bldg_id = err.bldg_id,
+                    error = err.message,
+                    "dwelling failed during SteppableFleet init"
+                );
+            }
+        }
+        Self {
+            fleet: Mutex::new(fleet),
+            step_results: Mutex::new(Vec::new()),
+            poisoned: AtomicBool::new(false),
+            build_errors,
+        }
+    }
+
     fn acquire(&self) -> PyResult<std::sync::MutexGuard<'_, hares_fleet::SteppableFleet>> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(PyRuntimeError::new_err(
@@ -708,25 +735,84 @@ impl PySteppableFleet {
         let (fleet, build_errors) =
             hares_fleet::SteppableFleet::from_configs(dwelling_configs, thread_count)
                 .map_err(to_py_err)?;
-        if !build_errors.is_empty() {
-            warn!(
-                "SteppableFleet initialized with {} build failure(s)",
-                build_errors.len()
-            );
-            for err in &build_errors {
-                warn!(
-                    bldg_id = err.bldg_id,
-                    error = err.message,
-                    "dwelling failed during SteppableFleet init"
-                );
-            }
-        }
-        Ok(Self {
-            fleet: Mutex::new(fleet),
-            step_results: Mutex::new(Vec::new()),
-            poisoned: AtomicBool::new(false),
-            build_errors,
-        })
+        Ok(Self::from_constructed(fleet, build_errors))
+    }
+
+    /// Build one steppable fleet from a batch of HPXML documents.
+    ///
+    /// `hpxml_paths` holds one path (or `ParsedHpxml` handle) per home.
+    /// `weather_paths` is one path or `ParsedWeather` broadcast over every
+    /// home, or one entry per home. `schedule_paths` is absent (a schedule
+    /// generated from the default profiles), one path or `ParsedSchedule`
+    /// broadcast over every home, or one entry per home; a sequence entry
+    /// may be `None` for a generated schedule on that home. `bldg_ids`
+    /// defaults to each document's zero-based position. `overrides` is one
+    /// dict (or `None`) per home. An already-parsed handle is used as
+    /// parsed: the file it came from is never read again, so a handle whose
+    /// source has moved or been removed still builds.
+    ///
+    /// Without a `config`, both `start_time` and `duration` are required and
+    /// `dt_seconds` (default 900) sets the timestep; a `config` supplies the
+    /// whole span verbatim and is mutually exclusive with those three
+    /// keywords. `enable_zip_voltage` selects the defaults tree's
+    /// voltage-dependent ZIP table (`True`) or constant active/reactive
+    /// power across every class the tree resolves, custom rows included
+    /// (`False`). Typed HVAC keeps its documented physical voltage terms
+    /// outside the defaults table (fan/pump motor rows and the resistive
+    /// `P = V^2/R` deep-sag share) either way: those are model physics, not
+    /// defaults rows.
+    #[classmethod]
+    #[pyo3(signature = (
+        hpxml_paths,
+        weather_paths,
+        *,
+        start_time = None,
+        duration = None,
+        dt_seconds = None,
+        config = None,
+        enable_zip_voltage = true,
+        n_threads = 0,
+        schedule_paths = None,
+        defaults = None,
+        bldg_ids = None,
+        overrides = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hpxml_batch(
+        _cls: &Bound<'_, PyType>,
+        hpxml_paths: &Bound<'_, PyAny>,
+        weather_paths: &Bound<'_, PyAny>,
+        start_time: Option<&str>,
+        duration: Option<crate::py_config::WholeSeconds>,
+        dt_seconds: Option<f64>,
+        config: Option<crate::py_config::PySimulationConfig>,
+        enable_zip_voltage: bool,
+        n_threads: isize,
+        schedule_paths: Option<&Bound<'_, PyAny>>,
+        defaults: Option<&Bound<'_, PyAny>>,
+        bldg_ids: Option<&Bound<'_, PyAny>>,
+        overrides: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let thread_count = normalize_thread_count(Some(n_threads))?;
+        let inputs = crate::py_fleet_batch::resolve_batch_inputs(
+            hpxml_paths,
+            weather_paths,
+            start_time,
+            duration,
+            dt_seconds,
+            config,
+            schedule_paths,
+            defaults,
+            bldg_ids,
+            overrides,
+        )?;
+        let (fleet, build_errors) = crate::py_fleet_batch::build_fleet(
+            _cls.py(),
+            inputs,
+            enable_zip_voltage,
+            thread_count,
+        )?;
+        Ok(Self::from_constructed(fleet, build_errors))
     }
 
     pub fn step(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
