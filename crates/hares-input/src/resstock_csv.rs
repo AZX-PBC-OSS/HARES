@@ -433,7 +433,7 @@ pub fn parse_resstock_csv_str(
             month: month as u8,
             day: day as u8,
             hour: hour as u8,
-            minute: 0,
+            minute: dt.minute() as u8,
         });
     }
 
@@ -1217,6 +1217,8 @@ Diffuse Horizontal Radiation [W/m2]
             "30-min sub-hourly leap-year file should infer 1800 s step, got {} s",
             result.meta.source_step_secs
         );
+        assert_eq!(result.stamps[0].minute, 30);
+        assert_eq!(result.monthly_avg_dry_bulb_c(), Some([10.0; 12]));
     }
 
     // Hourly leap-year file (8784 rows) infers 3600 s with leap-year-aware math.

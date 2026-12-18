@@ -149,15 +149,19 @@ impl RecordStamp {
         self.month == 2 && self.day == 29
     }
 
-    /// The stamp as a naive datetime: the date at midnight plus the
-    /// hour's end (an hour field of 24 is the day's last hour, ending at
-    /// the next midnight) and the minute field.
+    /// The stamp fields as an absolute naive datetime: the date at midnight
+    /// plus the hour (24 ends the day at the next midnight) and minute.
+    /// EPW's minute 60 names the end of the stamped hour; it does not add
+    /// another hour. EPW's other sub-hourly closing minutes are relative to
+    /// the start of the stamped hour and need the series-aware conversion
+    /// used by [`WeatherTimeSeries::find_stamp`].
     #[must_use]
     pub fn stamp_datetime(&self) -> Option<chrono::NaiveDateTime> {
+        let minute = if self.minute == 60 { 0 } else { self.minute };
         self.date()
             .and_hms_opt(0, 0, 0)?
             .checked_add_signed(chrono::Duration::hours(i64::from(self.hour)))?
-            .checked_add_signed(chrono::Duration::minutes(i64::from(self.minute)))
+            .checked_add_signed(chrono::Duration::minutes(i64::from(minute)))
     }
 }
 
@@ -920,6 +924,20 @@ pub struct WeatherTimeSeries {
     pub surface_albedo: Option<Vec<f64>>,
 }
 
+/// The unweighted cooling-month mask a climate cooling fan runs on:
+/// `1.0` for a month whose mean dry-bulb is strictly above `63.0 °F`, else
+/// `0.0`. The annual duty factor is the mask's mean (`sum(months) / 12.0`).
+#[must_use]
+pub fn ceiling_fan_months_from_monthly_dry_bulb(monthly_avg_c: &[f64; 12]) -> [f64; 12] {
+    let mut months = [0.0_f64; 12];
+    for (slot, &t_c) in months.iter_mut().zip(monthly_avg_c) {
+        if hares_physics::units::temperature_c_to_f(t_c) > 63.0 {
+            *slot = 1.0;
+        }
+    }
+    months
+}
+
 impl WeatherTimeSeries {
     /// Number of timesteps in this series.
     #[must_use]
@@ -940,15 +958,33 @@ impl WeatherTimeSeries {
         self.stamps.iter().any(RecordStamp::is_feb29)
     }
 
-    /// The position of the record stamped at `t` (the stamp's own date,
-    /// hour and minute fields as a time of day: an hour field of 24 is
-    /// the day's last hour, ending at the next midnight). `None` when no
-    /// record carries that stamp.
+    /// A record stamp's absolute datetime under this series' format.
+    ///
+    /// EPW's sub-hourly hour h, minute 1..59 stamp closes a sub-interval
+    /// inside hour h - 1. ResStock's stamps are already absolute clock times,
+    /// and PSM3 is interval-start, so neither takes that adjustment.
+    fn record_stamp_datetime(&self, stamp: &RecordStamp) -> Option<chrono::NaiveDateTime> {
+        let stamp_time = stamp.stamp_datetime()?;
+        if self.meta.has_embedded_location
+            && self.meta.record_label == RecordLabel::IntervalEnd
+            && self.meta.source_step_secs < 3600
+            && stamp.minute != 0
+            && stamp.minute != 60
+        {
+            stamp_time.checked_sub_signed(chrono::Duration::hours(1))
+        } else {
+            Some(stamp_time)
+        }
+    }
+
+    /// The position of the record stamped at absolute time `t` (an hour
+    /// field of 24 is the day's last hour, ending at the next midnight).
+    /// `None` when no record carries that stamp.
     #[must_use]
     pub fn find_stamp(&self, t: chrono::NaiveDateTime) -> Option<usize> {
         self.stamps
             .iter()
-            .position(|stamp| stamp.stamp_datetime() == Some(t))
+            .position(|stamp| self.record_stamp_datetime(stamp) == Some(t))
     }
 
     /// The file's own year: the calendar year whose hours the file's
@@ -966,8 +1002,8 @@ impl WeatherTimeSeries {
     pub fn file_year(&self) -> Option<i32> {
         use chrono::Datelike;
 
-        let covered_start = self.stamps.first()?.stamp_datetime()?;
-        let covered_end = self.stamps.last()?.stamp_datetime()?;
+        let covered_start = self.record_stamp_datetime(self.stamps.first()?)?;
+        let covered_end = self.record_stamp_datetime(self.stamps.last()?)?;
         let interval = i64::from(self.meta.source_step_secs.max(1));
         let (covered_start, covered_end) = match self.meta.record_label {
             RecordLabel::IntervalEnd => (
@@ -1004,6 +1040,76 @@ impl WeatherTimeSeries {
             year += 1;
         }
         Some(best_year)
+    }
+
+    /// Full-year monthly mean dry-bulb temperatures [°C], indexed January
+    /// to December, or `None` when the series does not populate all twelve
+    /// calendar months.
+    ///
+    /// An unstamped series at a native hourly step (or a sub-hourly divisor
+    /// of an hour) is a regular full-year array and resolves through the
+    /// month-boundary arithmetic the weather parsers share. A stamped series
+    /// groups each record by the calendar month of the interval it covers,
+    /// reading its [`RecordLabel`] so an interval-end record on the first
+    /// moment of a month belongs to the month it closed, and handles leap
+    /// years and sub-hourly records. A partial series never substitutes an
+    /// annual mean: it returns `None` so climate-dependent callers fail
+    /// closed.
+    #[must_use]
+    pub fn monthly_avg_dry_bulb_c(&self) -> Option<[f64; 12]> {
+        if self.dry_bulb_c.is_empty() {
+            return None;
+        }
+        let step = self.meta.source_step_secs;
+        if step == 0 || 3600 % step != 0 {
+            return None;
+        }
+        let records_per_hour = (3600 / step) as usize;
+        if !self.stamps.is_empty() {
+            if self.stamps.len() != self.dry_bulb_c.len() {
+                return None;
+            }
+            let standard_len = 365 * 24 * records_per_hour;
+            let leap_len = 366 * 24 * records_per_hour;
+            let is_leap = if self.dry_bulb_c.len() == standard_len {
+                false
+            } else if self.dry_bulb_c.len() == leap_len {
+                true
+            } else {
+                return None;
+            };
+            let day_counts = crate::epw::monthly_day_counts(is_leap);
+            let interval_secs = i64::from(step);
+            let mut sums = [0.0_f64; 12];
+            let mut counts = [0_usize; 12];
+            for (value, stamp) in self.dry_bulb_c.iter().zip(&self.stamps) {
+                let end = self.record_stamp_datetime(stamp)?;
+                let covered_start = match self.meta.record_label {
+                    RecordLabel::IntervalEnd => {
+                        end.checked_sub_signed(chrono::Duration::seconds(interval_secs))?
+                    }
+                    RecordLabel::IntervalStart => end,
+                };
+                let month = covered_start.month0() as usize;
+                if month >= 12 {
+                    return None;
+                }
+                sums[month] += *value;
+                counts[month] += 1;
+            }
+            let mut monthly = [0.0_f64; 12];
+            for (month, slot) in monthly.iter_mut().enumerate() {
+                let expected = day_counts[month] * 24 * records_per_hour;
+                if counts[month] != expected {
+                    return None;
+                }
+                *slot = sums[month] / counts[month] as f64;
+            }
+            return Some(monthly);
+        }
+        crate::epw::monthly_average_dry_bulb(&self.dry_bulb_c, false, records_per_hour).or_else(
+            || crate::epw::monthly_average_dry_bulb(&self.dry_bulb_c, true, records_per_hour),
+        )
     }
 
     /// Indexed access into a specific weather column.
@@ -1547,8 +1653,9 @@ impl WeatherAddressing {
                 }
                 let interval = i64::from(file_interval_secs);
                 let stamp_time = |stamp: &RecordStamp| {
-                    stamp.date().and_hms_opt(0, 0, 0).expect("midnight")
-                        + chrono::Duration::hours(i64::from(stamp.hour))
+                    series
+                        .record_stamp_datetime(stamp)
+                        .expect("weather parsers produce valid record stamps")
                 };
                 let range = match series.meta.record_label {
                     RecordLabel::IntervalEnd => (
@@ -1770,7 +1877,8 @@ fn sum_downsample(values: &[f64], ratio: usize) -> Vec<f64> {
 mod tests {
     use super::{
         DataPeriod, FirstHour, PressureSource, RecordLabel, WeatherDstDates, WeatherError,
-        WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear, solar_interpolation_weight,
+        WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
+        ceiling_fan_months_from_monthly_dry_bulb, solar_interpolation_weight,
     };
     use chrono::NaiveDate;
 
@@ -2955,5 +3063,250 @@ Year,Month,Day,Hour,Minute,DHI,DNI,GHI,Temperature,Pressure,Dew Point,Relative H
     fn file_year_of_a_series_without_stamps_is_none() {
         let series = hourly_series(&[0.0; 24]);
         assert_eq!(series.file_year(), None);
+    }
+
+    fn set_series_len(series: &mut WeatherTimeSeries, len: usize) {
+        for column in [
+            &mut series.dry_bulb_c,
+            &mut series.dew_point_c,
+            &mut series.rel_humidity_pct,
+            &mut series.pressure_kpa,
+            &mut series.ghi_w_m2,
+            &mut series.dni_w_m2,
+            &mut series.dhi_w_m2,
+            &mut series.wind_speed_m_s,
+            &mut series.wind_dir_deg,
+            &mut series.opaque_sky_cover,
+            &mut series.horizontal_infrared_w_m2,
+            &mut series.sky_temp_c,
+            &mut series.ground_temp_c,
+            &mut series.liquid_precip_m,
+        ] {
+            column.resize(len, 0.0);
+        }
+        if let Some(albedo) = series.surface_albedo.as_mut() {
+            albedo.resize(len, 0.0);
+        }
+    }
+
+    fn unstamped_full_year(
+        step_secs: u32,
+        is_leap: bool,
+        value: impl Fn(usize) -> f64,
+    ) -> WeatherTimeSeries {
+        use crate::epw::monthly_day_counts;
+        let day_counts = monthly_day_counts(is_leap);
+        let records_per_hour = (3600 / step_secs) as usize;
+        let mut series = hourly_series(&[0.0; 24]);
+        series.meta.source_step_secs = step_secs;
+        series.stamps.clear();
+        let mut dry_bulb = Vec::new();
+        for (month, &days) in day_counts.iter().enumerate() {
+            let records = days * 24 * records_per_hour;
+            dry_bulb.extend(std::iter::repeat_n(value(month), records));
+        }
+        let len = dry_bulb.len();
+        set_series_len(&mut series, len);
+        series.dry_bulb_c = dry_bulb;
+        series
+    }
+
+    fn stamped_full_year(
+        year: i32,
+        is_leap: bool,
+        label: RecordLabel,
+        step_secs: u32,
+        value: impl Fn(usize) -> f64,
+    ) -> WeatherTimeSeries {
+        use crate::epw::monthly_day_counts;
+        use chrono::{Datelike, Timelike};
+        let days: usize = monthly_day_counts(is_leap).iter().sum();
+        let interval = chrono::Duration::seconds(i64::from(step_secs));
+        let records_per_day = (86_400 / i64::from(step_secs)) as usize;
+        let n = days * records_per_day;
+        let start = NaiveDate::from_ymd_opt(year, 1, 1)
+            .expect("valid year start")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight");
+        let mut stamps = Vec::with_capacity(n);
+        let mut dry_bulb = Vec::with_capacity(n);
+        for i in 0..n {
+            let covered_start = start + interval * (i as i32);
+            let stamp = match label {
+                RecordLabel::IntervalEnd => covered_start + interval,
+                RecordLabel::IntervalStart => covered_start,
+            };
+            stamps.push(super::RecordStamp {
+                year: stamp.year(),
+                month: stamp.month() as u8,
+                day: stamp.day() as u8,
+                hour: stamp.hour() as u8,
+                minute: stamp.minute() as u8,
+            });
+            dry_bulb.push(value(covered_start.month0() as usize));
+        }
+        let mut series = hourly_series(&[0.0; 24]);
+        series.meta.source_step_secs = step_secs;
+        series.meta.record_label = label;
+        // The generator's interval-end stamps are absolute clock times, the
+        // ResStock convention. The EPW convention test rewrites the raw
+        // fields and restores the embedded-location metadata.
+        if label == RecordLabel::IntervalEnd && step_secs < 3600 {
+            series.meta.has_embedded_location = false;
+        }
+        set_series_len(&mut series, n);
+        series.stamps = stamps;
+        series.dry_bulb_c = dry_bulb;
+        series
+    }
+
+    fn assert_monthly(series: &WeatherTimeSeries, expected: impl Fn(usize) -> f64) {
+        let got = series
+            .monthly_avg_dry_bulb_c()
+            .expect("all twelve months are populated");
+        for (month, value) in got.iter().enumerate() {
+            let want = expected(month);
+            assert!(
+                (value - want).abs() <= 1e-12,
+                "month {month}: expected {want}, got {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn monthly_average_dry_bulb_unstamped_native_steps_cover_standard_and_leap_years() {
+        let standard = unstamped_full_year(3600, false, |m| 10.0 + m as f64);
+        assert_monthly(&standard, |m| 10.0 + m as f64);
+
+        let leap = unstamped_full_year(3600, true, |m| 10.0 + m as f64);
+        assert_monthly(&leap, |m| 10.0 + m as f64);
+
+        let sub_hourly = unstamped_full_year(900, false, |m| 20.0 + m as f64);
+        assert_monthly(&sub_hourly, |m| 20.0 + m as f64);
+    }
+
+    #[test]
+    fn monthly_average_dry_bulb_stamped_series_reads_the_covered_interval_month() {
+        let interval_end = stamped_full_year(2020, true, RecordLabel::IntervalEnd, 3600, |m| {
+            10.0 + m as f64
+        });
+        assert_monthly(&interval_end, |m| 10.0 + m as f64);
+
+        let interval_start = stamped_full_year(2019, false, RecordLabel::IntervalStart, 900, |m| {
+            20.0 + m as f64
+        });
+        assert_monthly(&interval_start, |m| 20.0 + m as f64);
+
+        let sub_hourly_end = stamped_full_year(2004, true, RecordLabel::IntervalEnd, 1800, |m| {
+            30.0 + m as f64
+        });
+        assert_monthly(&sub_hourly_end, |m| 30.0 + m as f64);
+    }
+
+    #[test]
+    fn monthly_average_dry_bulb_incomplete_or_non_native_series_is_none() {
+        let mut partial = stamped_full_year(2019, false, RecordLabel::IntervalEnd, 3600, |_| 10.0);
+        set_series_len(&mut partial, 4000);
+        partial.stamps.truncate(4000);
+        assert!(partial.monthly_avg_dry_bulb_c().is_none());
+
+        let mut short_unstamped = unstamped_full_year(3600, false, |_| 10.0);
+        set_series_len(&mut short_unstamped, 4000);
+        assert!(short_unstamped.monthly_avg_dry_bulb_c().is_none());
+
+        let mut mismatched =
+            stamped_full_year(2019, false, RecordLabel::IntervalEnd, 3600, |_| 10.0);
+        mismatched.dry_bulb_c.pop();
+        assert!(mismatched.monthly_avg_dry_bulb_c().is_none());
+
+        let mut non_native = unstamped_full_year(3600, false, |_| 10.0);
+        non_native.meta.source_step_secs = 7200;
+        assert!(non_native.monthly_avg_dry_bulb_c().is_none());
+
+        let empty = WeatherTimeSeries {
+            dry_bulb_c: Vec::new(),
+            ..hourly_series(&[0.0; 24])
+        };
+        assert!(empty.monthly_avg_dry_bulb_c().is_none());
+    }
+
+    #[test]
+    fn monthly_average_dry_bulb_rejects_a_truncated_final_month() {
+        let mut partial = stamped_full_year(2019, false, RecordLabel::IntervalEnd, 3600, |m| {
+            10.0 + m as f64
+        });
+        // January through November plus one December record still populate
+        // every month, but do not provide a full-year December average.
+        let keep = 334 * 24 + 1;
+        set_series_len(&mut partial, keep);
+        partial.stamps.truncate(keep);
+        assert!(partial.monthly_avg_dry_bulb_c().is_none());
+    }
+
+    #[test]
+    fn monthly_average_dry_bulb_reads_epw_minute_sixty_as_the_hour_end() {
+        use chrono::Datelike;
+
+        let mut epw = stamped_full_year(2020, true, RecordLabel::IntervalEnd, 3600, |m| {
+            10.0 + m as f64
+        });
+        for stamp in &mut epw.stamps {
+            if stamp.hour == 0 {
+                let previous = stamp.date().pred_opt().expect("a preceding day");
+                stamp.year = previous.year();
+                stamp.month = previous.month() as u8;
+                stamp.day = previous.day() as u8;
+                stamp.hour = 24;
+            }
+            stamp.minute = 60;
+        }
+        assert_monthly(&epw, |m| 10.0 + m as f64);
+    }
+
+    #[test]
+    fn monthly_average_dry_bulb_reads_epw_subhourly_closing_minutes() {
+        use chrono::{Datelike, Timelike};
+
+        let mut epw = stamped_full_year(2020, true, RecordLabel::IntervalEnd, 900, |m| {
+            10.0 + m as f64
+        });
+        epw.meta.has_embedded_location = true;
+        for stamp in &mut epw.stamps {
+            let end = stamp.stamp_datetime().expect("a valid synthetic stamp");
+            let covered_start = end - chrono::Duration::seconds(900);
+            stamp.year = covered_start.year();
+            stamp.month = covered_start.month() as u8;
+            stamp.day = covered_start.day() as u8;
+            stamp.hour = covered_start.hour() as u8 + 1;
+            stamp.minute = if end.minute() == 0 {
+                60
+            } else {
+                end.minute() as u8
+            };
+        }
+        let first_stamp = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .expect("valid date")
+            .and_hms_opt(0, 15, 0)
+            .expect("valid time");
+        assert_eq!(epw.find_stamp(first_stamp), Some(0));
+        assert_eq!(epw.file_year(), Some(2020));
+        assert_monthly(&epw, |m| 10.0 + m as f64);
+    }
+
+    #[test]
+    fn ceiling_fan_months_use_the_strict_63f_threshold() {
+        use hares_physics::units::temperature_f_to_c;
+        let at_63 = temperature_f_to_c(63.0);
+        let mut monthly = [15.0; 12];
+        monthly[0] = at_63;
+        monthly[1] = at_63 - 1e-6;
+        monthly[2] = at_63 + 1e-6;
+        monthly[3] = 40.0;
+        monthly[4] = -10.0;
+        let mask = ceiling_fan_months_from_monthly_dry_bulb(&monthly);
+        assert_eq!(
+            mask,
+            [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
     }
 }

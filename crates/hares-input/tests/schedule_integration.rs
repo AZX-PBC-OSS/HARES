@@ -13,8 +13,9 @@ use hares_equipment::{event_load::WetAppliance, scheduled_load::ScheduledLoad};
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::building::parse_building;
 use hares_input::{
-    EquipmentSpec, ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin,
-    inject_schedule_into_specs, resolve_equipment,
+    EquipmentSpec, ScheduleColumn, ScheduleInjectionContext, ScheduleTimeSeries,
+    ScheduleTimestampOrigin, inject_schedule_into_specs,
+    inject_schedule_into_specs_with_pre_period, resolve_equipment,
 };
 use hares_types::rng::{RngStream, dwelling_seed};
 use hares_types::{
@@ -1328,11 +1329,16 @@ fn resolve_case(
     } else {
         make_schedule(&[("occupants", &[1.0])])
     };
-    inject_schedule_into_specs(
+    inject_schedule_into_specs_with_pre_period(
         &mut specs,
         &mut schedule,
         None,
+        1,
+        None,
         &DefaultsStore::empty(),
+        ScheduleInjectionContext {
+            ceiling_fan_months: Some([1.0; 12]),
+        },
         &mut Vec::new(),
     )
     .expect("inject schedule");

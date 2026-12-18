@@ -93,6 +93,7 @@ fn design_level_ignores_flagged_steps() {
         1,
         None,
         &DefaultsStore::empty(),
+        hares_input::ScheduleInjectionContext::default(),
         &mut Vec::new(),
     )
     .expect("injection succeeds");
@@ -125,6 +126,83 @@ fn design_level_ignores_flagged_steps() {
         zeroed_cells, 4368,
         "the flagged steps' power is zero: got {zeroed_cells}"
     );
+}
+
+/// A climate-scaled Ceiling Fan on a column zeroed by a Vacancy period
+/// keeps its design level from the pre-period column and its climate duty
+/// factor: the zeroed half neither doubles the peak nor shifts the energy.
+#[test]
+fn ceiling_fan_design_level_keeps_pre_period_mean_and_climate_duty() {
+    let vacancy = UnavailablePeriod {
+        kind: UnavailableKind::Vacancy,
+        begin_month: 1,
+        begin_day: 1,
+        begin_hour: 0,
+        end_month: 7,
+        end_day: 1,
+        end_hour: 24,
+        natural_ventilation: hares_input::NaturalVentilation::RegularSchedule,
+    };
+    let mut schedule = synthetic_annual_schedule(&[("ceiling_fan", 1.0)]);
+    let pre_period = hares_input::apply_unavailable_periods(&mut schedule, &[vacancy])
+        .expect("periods apply")
+        .expect("the period ran");
+
+    let base_kwh = 3000.0 / 70.4 * 10.5 * 365.0 / 1000.0;
+    let base_j = base_kwh * 3.6e6;
+    let mask = [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let duty = mask.iter().sum::<f64>() / 12.0;
+    let mut parameters = serde_json::Map::new();
+    parameters.insert("annual_electric_j".to_string(), base_j.into());
+    let mut specs = vec![EquipmentSpec {
+        name: "Ceiling Fan".to_string(),
+        instance_name: None,
+        fuel_type: hares_types::FuelType::Electric,
+        parameters,
+        typed_overrides: serde_json::Map::new(),
+        zip_params: None,
+        typed_config: None,
+        system_id: None,
+        related_hvac_idref: None,
+        primary_role: None,
+        heating_setpoint_source: None,
+        cooling_setpoint_source: None,
+        electrical_bus_id: None,
+        hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
+        hvac_is_backup: false,
+    }];
+    hares_input::inject_schedule_into_specs_with_pre_period(
+        &mut specs,
+        &mut schedule,
+        Some(&pre_period),
+        1,
+        None,
+        &DefaultsStore::empty(),
+        hares_input::ScheduleInjectionContext {
+            ceiling_fan_months: Some(mask),
+        },
+        &mut Vec::new(),
+    )
+    .expect("injection succeeds");
+
+    let design_w = base_j * duty / (8760.0 * 3600.0);
+    let col_idx = schedule
+        .column_names
+        .iter()
+        .position(|name| name.starts_with("power_schedule_w_"))
+        .expect("the derived power column exists");
+    let max_w = schedule.columns[col_idx].iter().fold(f64::MIN, f64::max);
+    assert!(
+        (max_w - design_w).abs() < 1e-7,
+        "design level must use the pre-period mean and climate duty: got {max_w} W, \
+         wanted {design_w} W"
+    );
+    let zeroed_cells = schedule.columns[col_idx]
+        .iter()
+        .filter(|v| *v == 0.0)
+        .count();
+    assert_eq!(zeroed_cells, 4368, "the flagged steps' power is zero");
 }
 
 /// Every canonical equipment class's declared unavailable-period rows

@@ -397,6 +397,65 @@ fn power_outage_keeps_pv_and_holds_the_water_heater_at_2c() {
     }
 }
 
+/// A built `base-pv.xml` dwelling with a made ceiling fan and a one-day
+/// `Power Outage` period in a cooling month: the fan runs before the period
+/// and draws nothing on every flagged step.
+#[test]
+fn power_outage_stops_the_ceiling_fan() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = repo_root();
+    let xml = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
+        .expect("base-pv.xml reads");
+    let fan = "<CeilingFan>\
+                 <SystemIdentifier id='CeilingFan1'/>\
+                 <Count>1</Count>\
+                 <Airflow><Efficiency>70.4</Efficiency></Airflow>\
+               </CeilingFan>\
+      </Lighting>";
+    let xml = xml.replacen("</Lighting>", fan, 1);
+    let outaged = xml.replacen(
+        "  <SoftwareInfo>\n    <extension>\n",
+        power_outage_period_snippet(),
+        1,
+    );
+    assert!(outaged.contains("CeilingFan1"), "the fan is inserted");
+    assert!(outaged.contains("Power Outage"), "the made period is in");
+
+    let config = dwelling_config(
+        dir.path(),
+        "outage-fan",
+        &outaged,
+        Some(root.join("data/examples/BEopt_example_schedule.csv")),
+        root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        "2023-06-01T00:00:00-07:00",
+        3 * 86400,
+        900,
+    );
+    let mut dwelling = Dwelling::from_config(config).expect("builds");
+    let mut power = Vec::with_capacity(288);
+    for _ in 0..288 {
+        dwelling.step().expect("steps");
+        let fan = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name.as_str() == "Ceiling Fan")
+            .expect("the dwelling has a ceiling fan");
+        power.push(
+            fan.core_output()
+                .flows
+                .electric_w
+                .map_or(0.0, |e| e.net_consumption_w()),
+        );
+    }
+    assert!(
+        power[..96].iter().any(|p| *p > 0.0),
+        "the fan runs on the June day before the period"
+    );
+    for (step, p) in power.iter().enumerate().skip(96) {
+        assert_eq!(*p, 0.0, "step {step}: the outage stops the ceiling fan");
+    }
+}
+
 /// A built `base-appliances-dehumidifier.xml` dwelling with a test-made
 /// two-day `Power Outage` period, over a live June window (Texas weather:
 /// the unit runs the day before the period and the humidistat calls it

@@ -80,18 +80,15 @@ impl ApplianceTag {
 /// ANSI/RESNET 301-2014 §4.2.2.5.2: microwave oven default annual electric energy (kWh).
 pub(crate) const MICROWAVE_DEFAULT_ANNUAL_KWH: f64 = 100.0;
 
-/// Resolve a bedroom count for appliance energy calculations.
+/// The raw structural `NumberofBedrooms`, without the occupant adjustment:
+/// the ceiling fan's omitted-count default reads this count directly, while
+/// the other appliances read the occupant-adjusted count.
 ///
-/// OCHRE hpxml.py:791-800 adjusts the bedroom count by occupants and house
-/// type and feeds the adjusted count to every appliance energy formula
-/// (hpxml.py:1664). HARES applies the same adjustment: when
-/// `NumberofResidents` is present the adjusted count replaces the raw
-/// `NumberofBedrooms` entirely. `NumberofBedrooms` is required input:
-/// OCHRE reads it with a direct index and fails on absence (hpxml.py:263,
-/// `construction["NumberofBedrooms"]`), so an absent field is an error
-/// naming it, never a substituted count.
-fn resolve_bedroom_count_for_appliances(details: &XmlNode) -> std::result::Result<f64, HpxmlError> {
-    let n_bedrooms_raw = details
+/// `NumberofBedrooms` is required input: OCHRE reads it with a direct index
+/// and fails on absence (hpxml.py:263, `construction["NumberofBedrooms"]`),
+/// so an absent field is an error naming it, never a substituted count.
+fn resolve_raw_bedroom_count(details: &XmlNode) -> std::result::Result<f64, HpxmlError> {
+    details
         .path(&[
             &BUILDING_SUMMARY,
             &BUILDING_CONSTRUCTION,
@@ -106,7 +103,18 @@ fn resolve_bedroom_count_for_appliances(details: &XmlNode) -> std::result::Resul
             reason: "the appliance energy formulas are sized by the bedroom count; OCHRE \
                      reads the field with a direct index and fails on absence \
                      (hpxml.py:263), so no count may be substituted for it",
-        })?;
+        })
+}
+
+/// Resolve a bedroom count for appliance energy calculations.
+///
+/// OCHRE hpxml.py:791-800 adjusts the bedroom count by occupants and house
+/// type and feeds the adjusted count to every appliance energy formula
+/// (hpxml.py:1664). HARES applies the same adjustment: when
+/// `NumberofResidents` is present the adjusted count replaces the raw
+/// `NumberofBedrooms` entirely.
+fn resolve_bedroom_count_for_appliances(details: &XmlNode) -> std::result::Result<f64, HpxmlError> {
+    let n_bedrooms_raw = resolve_raw_bedroom_count(details)?;
     let n_occupants = details
         .path(&[&BUILDING_SUMMARY, &BUILDING_OCCUPANCY, &NUMBEROF_RESIDENTS])
         .map(XmlNode::text_as_f64)
@@ -1302,14 +1310,50 @@ pub(super) fn resolve_scheduled_loads(
 
         if let Some(ceiling_fan) = lighting.child(&CEILING_FAN) {
             let mut params = Map::new();
-            let n_bedrooms = resolve_bedroom_count_for_appliances(details)?;
-            let n_fans = child_f64(ceiling_fan, &COUNT)?.unwrap_or(n_bedrooms + 1.0);
+            let n_fans = match child_f64(ceiling_fan, &COUNT)? {
+                Some(count) => count,
+                None => resolve_raw_bedroom_count(details)? + 1.0,
+            };
+            let label_energy_use_w = child_f64(ceiling_fan, &LABEL_ENERGY_USE)?;
             let efficiency_cfm_per_w = ceiling_fan
                 .path(&[&AIRFLOW, &EFFICIENCY])
                 .map(XmlNode::text_as_f64)
-                .transpose()?
-                .unwrap_or(3000.0 / 42.6);
-            let annual_kwh = n_fans * 3000.0 / efficiency_cfm_per_w * 10.5 * 365.0 / 1000.0;
+                .transpose()?;
+            let system_id = element_id(ceiling_fan).unwrap_or_else(|| "unknown".to_string());
+            if let Some(efficiency) = efficiency_cfm_per_w
+                && !(efficiency.is_finite() && efficiency > 0.0)
+            {
+                return Err(HpxmlError::InvalidField {
+                    path: "CeilingFan/Airflow/Efficiency",
+                    system_kind: "Ceiling Fan",
+                    system_id,
+                    value_received: efficiency.to_string(),
+                    reason: "the ceiling fan airflow efficiency must be positive".into(),
+                });
+            }
+            if let Some(label) = label_energy_use_w
+                && !(label.is_finite() && label >= 0.0)
+            {
+                return Err(HpxmlError::InvalidField {
+                    path: "CeilingFan/LabelEnergyUse",
+                    system_kind: "Ceiling Fan",
+                    system_id,
+                    value_received: label.to_string(),
+                    reason: "the ceiling fan label energy use must be non-negative".into(),
+                });
+            }
+            let n_residents = details
+                .path(&[&BUILDING_SUMMARY, &BUILDING_OCCUPANCY, &NUMBEROF_RESIDENTS])
+                .map(XmlNode::text_as_f64)
+                .transpose()?;
+            let annual_kwh = if n_residents == Some(0.0) {
+                0.0
+            } else if let Some(label_w) = label_energy_use_w {
+                n_fans * label_w * 10.5 * 365.0 / 1000.0
+            } else {
+                let efficiency = efficiency_cfm_per_w.unwrap_or(3000.0 / 42.6);
+                n_fans * 3000.0 / efficiency * 10.5 * 365.0 / 1000.0
+            };
             params.insert("count".to_string(), json!(n_fans));
             // One conversion at the write: the fan algebra is kWh. The
             // usage multiplier flows through the extension params and is
@@ -1320,11 +1364,14 @@ pub(super) fn resolve_scheduled_loads(
             }
             // `CeilingFan/extension` month multipliers take precedence; when
             // it omits them, the `Lighting/extension`
-            // `CeilingFanMonthlyScheduleMultipliers` fallback applies.
-            if !params.contains_key("month_multipliers") {
-                let fallback =
+            // `CeilingFanMonthlyScheduleMultipliers` fallback applies. An
+            // absent array must not be inserted as an empty one: the schedule
+            // resolver reads its absence to fall back to the climate mask.
+            if !params.contains_key("month_multipliers")
+                && let Some(fallback) =
                     read_extension_month_multipliers(lighting.child(&EXTENSION), "CeilingFan")
-                        .unwrap_or_default();
+                && !fallback.is_empty()
+            {
                 params.insert(
                     "month_multipliers".to_string(),
                     Value::Array(fallback.into_iter().map(Value::from).collect()),
@@ -5062,6 +5109,139 @@ mod tests {
         );
         // With none of its own, the Lighting extension's prefixed form applies.
         assert_eq!(resolve(&details("")), vec![0.5; 12]);
+    }
+
+    fn ceiling_fan_details(summary: &str, fan_body: &str) -> String {
+        format!(
+            "<BuildingDetails>\
+             <BuildingSummary>{summary}</BuildingSummary>\
+             <Lighting><CeilingFan><SystemIdentifier id=\"cf1\"/>{fan_body}</CeilingFan></Lighting>\
+             </BuildingDetails>"
+        )
+    }
+
+    fn ceiling_fan_annual_kwh(fan_body: &str) -> f64 {
+        let summary =
+            "<BuildingConstruction><NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction>";
+        let (specs, _) = resolve_details_with_warnings(
+            &ceiling_fan_details(summary, fan_body),
+            vec![conditioned_zone()],
+        );
+        let fan = specs
+            .iter()
+            .find(|s| s.name == "Ceiling Fan")
+            .expect("Ceiling Fan spec");
+        param(fan, "annual_electric_j").expect("annual_electric_j") / 3.6e6
+    }
+
+    #[test]
+    fn ceiling_fan_label_energy_use_precedes_efficiency_and_defaults_to_42_6_w() {
+        let label = ceiling_fan_annual_kwh(
+            "<Count>1</Count><LabelEnergyUse>50</LabelEnergyUse>\
+             <Airflow><Efficiency>70.4</Efficiency></Airflow>",
+        );
+        let expected_label = 50.0 * 10.5 * 365.0 / 1000.0;
+        assert!(
+            (label - expected_label).abs() <= 1e-12,
+            "label energy use must win over efficiency: got {label}, wanted {expected_label}"
+        );
+
+        let efficiency = ceiling_fan_annual_kwh(
+            "<Count>1</Count><Airflow><Efficiency>70.4</Efficiency></Airflow>",
+        );
+        let expected_efficiency = 3000.0 / 70.4 * 10.5 * 365.0 / 1000.0;
+        assert!(
+            (efficiency - expected_efficiency).abs() <= 1e-12,
+            "efficiency formula mismatch: got {efficiency}, wanted {expected_efficiency}"
+        );
+
+        let defaulted = ceiling_fan_annual_kwh("<Count>1</Count>");
+        let expected_default = 3000.0 / (3000.0 / 42.6) * 10.5 * 365.0 / 1000.0;
+        assert!(
+            (defaulted - expected_default).abs() <= 1e-12,
+            "omitted label and efficiency must default to 42.6 W: got {defaulted}, \
+             wanted {expected_default}"
+        );
+
+        let malformed = ceiling_fan_details(
+            "<BuildingConstruction><NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction>",
+            "<Count>1</Count><LabelEnergyUse>abc</LabelEnergyUse>",
+        );
+        let building = building_with_details(&malformed, vec![conditioned_zone()]);
+        let mut specs = Vec::new();
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err("a malformed label energy use must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("LabelEnergyUse") && message.contains("abc"),
+            "the error must name the element and raw text, got: {message}"
+        );
+    }
+
+    #[test]
+    fn ceiling_fan_omitted_count_uses_raw_bedrooms_plus_one() {
+        let summary = "<BuildingConstruction><NumberofBedrooms>4</NumberofBedrooms></BuildingConstruction>\
+                       <BuildingOccupancy><NumberofResidents>3</NumberofResidents></BuildingOccupancy>";
+        let (specs, _) = resolve_details_with_warnings(
+            &ceiling_fan_details(summary, "<Airflow><Efficiency>70.4</Efficiency></Airflow>"),
+            vec![conditioned_zone()],
+        );
+        let fan = specs
+            .iter()
+            .find(|s| s.name == "Ceiling Fan")
+            .expect("Ceiling Fan spec");
+        assert_eq!(param(fan, "count"), Some(5.0));
+        let expected_kwh = 5.0 * 3000.0 / 70.4 * 10.5 * 365.0 / 1000.0;
+        let got_kwh = param(fan, "annual_electric_j").expect("annual energy") / 3.6e6;
+        assert!(
+            (got_kwh - expected_kwh).abs() <= 1e-12,
+            "five raw bedrooms + 1 fans: got {got_kwh}, wanted {expected_kwh}"
+        );
+    }
+
+    #[test]
+    fn ceiling_fan_with_zero_residents_emits_a_zero_energy_spec() {
+        let summary = "<BuildingConstruction><NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction>\
+                       <BuildingOccupancy><NumberofResidents>0</NumberofResidents></BuildingOccupancy>";
+        let (specs, _) = resolve_details_with_warnings(
+            &ceiling_fan_details(
+                summary,
+                "<Count>2</Count><LabelEnergyUse>50</LabelEnergyUse>",
+            ),
+            vec![conditioned_zone()],
+        );
+        let fan = specs
+            .iter()
+            .find(|s| s.name == "Ceiling Fan")
+            .expect("Ceiling Fan spec");
+        assert_eq!(param(fan, "annual_electric_j"), Some(0.0));
+    }
+
+    #[test]
+    fn ceiling_fan_omits_month_multipliers_when_no_extension_array_is_declared() {
+        let summary =
+            "<BuildingConstruction><NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction>";
+        let (specs, _) = resolve_details_with_warnings(
+            &ceiling_fan_details(
+                summary,
+                "<Count>1</Count><extension><UsageMultiplier>1.5</UsageMultiplier></extension>",
+            ),
+            vec![conditioned_zone()],
+        );
+        let fan = specs
+            .iter()
+            .find(|s| s.name == "Ceiling Fan")
+            .expect("Ceiling Fan spec");
+        assert!(
+            !fan.parameters.contains_key("month_multipliers"),
+            "an absent month array must stay absent, not become an empty array: {:?}",
+            fan.parameters.get("month_multipliers")
+        );
     }
 
     /// Gas appliance formulas scale both their electric parasitic energy and

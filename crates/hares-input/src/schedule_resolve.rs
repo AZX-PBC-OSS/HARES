@@ -774,6 +774,20 @@ fn annual_mean_fraction(profile: &DefaultScheduleProfile) -> f64 {
     hourly_mean * month_mean
 }
 
+/// Climate context for schedule injection.
+///
+/// `ceiling_fan_months` is the twelve-element cooling-month mask derived from
+/// the dwelling's full-year weather; `None` when the weather series does not
+/// provide all twelve monthly dry-bulb averages. A climate-dependent
+/// `"Ceiling Fan"` load fails closed when its tier needs this mask and it is
+/// absent.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScheduleInjectionContext {
+    /// Twelve monthly cooling factors (`1.0` active, `0.0` inactive), or
+    /// `None` when full-year monthly weather averages are unavailable.
+    pub ceiling_fan_months: Option<[f64; 12]>,
+}
+
 /// Inject resolved power/event schedule metadata into equipment specs.
 ///
 /// `profiles` are the default schedule profiles, parsed once by the
@@ -788,7 +802,14 @@ pub fn inject_schedule_into_specs(
     warnings: &mut Vec<Warning>,
 ) -> Result<(), HaresError> {
     inject_schedule_into_specs_with_pre_period(
-        specs, schedule, None, 1, profiles, defaults, warnings,
+        specs,
+        schedule,
+        None,
+        1,
+        profiles,
+        defaults,
+        ScheduleInjectionContext::default(),
+        warnings,
     )
 }
 
@@ -816,6 +837,7 @@ pub fn inject_schedule_into_specs_with_pre_period(
     upsample_factor: u32,
     profiles: Option<&DefaultProfiles>,
     defaults: &DefaultsStore,
+    context: ScheduleInjectionContext,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), HaresError> {
     let mut csv_col_map: HashMap<String, usize> = schedule
@@ -926,6 +948,7 @@ pub fn inject_schedule_into_specs_with_pre_period(
                     upsample_factor,
                     profiles,
                     pre_period_columns,
+                    context.ceiling_fan_months,
                 )?;
             }
             ScheduleCategory::EventWindow => {
@@ -2002,6 +2025,10 @@ fn combine_appliance_draws(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the injection threads the schedule, pre-period and climate context beside the tier inputs"
+)]
 fn inject_power_schedule(
     spec: &mut EquipmentSpec,
     mapping: &ColumnMapping,
@@ -2010,6 +2037,7 @@ fn inject_power_schedule(
     upsample_factor: u32,
     profiles: &DefaultProfiles,
     pre_period_columns: Option<&[ScheduleColumn]>,
+    ceiling_fan_months: Option<[f64; 12]>,
 ) -> Result<(), HaresError> {
     // Skip if equipment already has any electric or gas schedule source key.
     if spec_has_power_or_gas_schedule_source(spec) {
@@ -2024,10 +2052,26 @@ fn inject_power_schedule(
         upsample_factor,
         profiles,
         pre_period_columns,
+        ceiling_fan_months,
     )?
     else {
         return Ok(());
     };
+
+    // The climate cooling-month duty factor scales the fan's annual energy
+    // once, before the peak power is derived from it. The explicit rated
+    // power remains authoritative (its tier resolution leaves the duty None).
+    if let Some(duty_factor) = resolved.ceiling_fan_duty_factor
+        && let Some(annual_j) = spec
+            .parameters
+            .get("annual_electric_j")
+            .and_then(Value::as_f64)
+    {
+        spec.parameters.insert(
+            "annual_electric_j".to_string(),
+            Value::from(annual_j * duty_factor),
+        );
+    }
 
     let has_electric = spec_declares_electric_power_field(spec);
     let has_gas = spec.parameters.contains_key("annual_gas_j");
@@ -2204,6 +2248,36 @@ struct ResolvedPowerSchedule {
     tier: PowerScheduleTier,
     mean_fraction: f64,
     source: String,
+    /// For a climate-scaled Ceiling Fan, the unweighted cooling-month duty
+    /// factor (`sum(months) / 12.0`) applied once to `annual_electric_j`.
+    ceiling_fan_duty_factor: Option<f64>,
+}
+
+fn unweighted_duty_factor(months: &[f64; 12]) -> f64 {
+    months.iter().sum::<f64>() / 12.0
+}
+
+fn twelve_month_multipliers(spec: &EquipmentSpec) -> Option<[f64; 12]> {
+    let values = spec
+        .parameters
+        .get("month_multipliers")
+        .and_then(Value::as_array)?;
+    if values.len() != 12 {
+        return None;
+    }
+    let mut months = [0.0; 12];
+    for (slot, value) in months.iter_mut().zip(values) {
+        *slot = value.as_f64()?;
+    }
+    Some(months)
+}
+
+fn missing_ceiling_fan_climate_error() -> HaresError {
+    let msg = "equipment 'Ceiling Fan' requires full-year weather monthly averages to derive \
+               its cooling-month duty factor, but the weather series does not provide all \
+               twelve monthly dry-bulb averages";
+    tracing::error!("{msg}");
+    HaresError::Equipment(msg.to_string())
 }
 
 /// Resolve a power-category load's schedule source through the three-tier
@@ -2211,6 +2285,10 @@ struct ResolvedPowerSchedule {
 /// extension fractions, then the defaults store's profile. `Ok(None)` when the
 /// schedule is empty (nothing to wire); `Err` when the schedule runs but no
 /// tier supplies a source.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the tier resolver receives the schedule, pre-period and climate context beside the spec and mapping"
+)]
 fn resolve_power_schedule_tier(
     spec: &EquipmentSpec,
     mapping: &ColumnMapping,
@@ -2219,14 +2297,27 @@ fn resolve_power_schedule_tier(
     upsample_factor: u32,
     profiles: &DefaultProfiles,
     pre_period_columns: Option<&[ScheduleColumn]>,
+    ceiling_fan_months: Option<[f64; 12]>,
 ) -> Result<Option<ResolvedPowerSchedule>, HaresError> {
     let col_name = normalize_schedule_col_name(mapping.csv_column);
+    // The climate duty rule belongs to the Ceiling Fan alone, and an explicit
+    // rated power is authoritative over any annual-energy scaling.
+    let climate_scaled_fan =
+        spec.name == "Ceiling Fan" && !spec.parameters.contains_key("max_electric_power_w");
+
     if let Some(&col_idx) = csv_col_map.get(col_name.as_str()) {
         // CSV column exists -- use it directly and add a derived W column.
         let fraction_series = schedule.columns[col_idx].clone();
         if fraction_series.is_empty() {
             return Ok(None);
         }
+
+        let ceiling_fan_duty_factor = if climate_scaled_fan {
+            let months = ceiling_fan_months.ok_or_else(missing_ceiling_fan_climate_error)?;
+            Some(unweighted_duty_factor(&months))
+        } else {
+            None
+        };
 
         // The design level's mean comes from the pre-period column
         // (OpenStudio-HPXML's calc_design_level_from_daily_kwh reads the
@@ -2241,6 +2332,7 @@ fn resolve_power_schedule_tier(
             tier: PowerScheduleTier::Column(fraction_series),
             mean_fraction,
             source: format!("the schedule column '{col_name}'"),
+            ceiling_fan_duty_factor,
         }));
     }
 
@@ -2248,7 +2340,7 @@ fn resolve_power_schedule_tier(
         return Ok(None);
     }
 
-    if let Some(profile) = resolve_hpxml_profile(spec) {
+    if let Some(mut profile) = resolve_hpxml_profile(spec) {
         // Routine 3-tier resolution: ResStock and BEopt schedules
         // intentionally run on HPXML profile fractions, so this is a
         // debug-level provenance note, not a warning.
@@ -2257,11 +2349,23 @@ fn resolve_power_schedule_tier(
             col_name,
             mapping.equipment_name
         );
+        let ceiling_fan_duty_factor = if climate_scaled_fan {
+            if let Some(months) = twelve_month_multipliers(spec) {
+                Some(unweighted_duty_factor(&months))
+            } else {
+                let months = ceiling_fan_months.ok_or_else(missing_ceiling_fan_climate_error)?;
+                profile.month_multipliers = months;
+                Some(unweighted_duty_factor(&months))
+            }
+        } else {
+            None
+        };
         let mean_fraction = annual_mean_fraction(&profile);
         return Ok(Some(ResolvedPowerSchedule {
             tier: PowerScheduleTier::Profile(Box::new(profile)),
             mean_fraction,
             source: "the HPXML schedule fractions on the spec".to_string(),
+            ceiling_fan_duty_factor,
         }));
     }
 
@@ -2274,14 +2378,31 @@ fn resolve_power_schedule_tier(
             col_name,
             mapping.equipment_name
         );
-        let mean_fraction = annual_mean_fraction(profile);
+        let mut profile = profile.clone();
+        let explicit_months = twelve_month_multipliers(spec);
+        if spec.name == "Ceiling Fan"
+            && let Some(months) = explicit_months
+        {
+            profile.month_multipliers = months;
+        }
+        let ceiling_fan_duty_factor = if climate_scaled_fan {
+            if explicit_months.is_none() {
+                profile.month_multipliers =
+                    ceiling_fan_months.ok_or_else(missing_ceiling_fan_climate_error)?;
+            }
+            Some(unweighted_duty_factor(&profile.month_multipliers))
+        } else {
+            None
+        };
+        let mean_fraction = annual_mean_fraction(&profile);
         return Ok(Some(ResolvedPowerSchedule {
-            tier: PowerScheduleTier::Profile(Box::new(profile.clone())),
+            tier: PowerScheduleTier::Profile(Box::new(profile)),
             mean_fraction,
             source: format!(
                 "the default schedule profile for '{}'",
                 mapping.equipment_name
             ),
+            ceiling_fan_duty_factor,
         }));
     }
 
@@ -3027,7 +3148,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        determine_max_w, inject_schedule_into_specs, inject_schedule_into_specs_with_pre_period,
+        DefaultProfiles, DefaultScheduleProfile, ScheduleInjectionContext, determine_max_w,
+        inject_schedule_into_specs, inject_schedule_into_specs_with_pre_period,
     };
     use crate::defaults::DefaultsStore;
     use crate::{EquipmentSpec, ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin};
@@ -3326,6 +3448,386 @@ mod tests {
             .and_then(Value::as_u64)
             .expect("power_schedule_col must be present") as usize;
         schedule.columns[col_idx].materialize()
+    }
+
+    fn flat_fan_hpxml_spec(months: Option<[f64; 12]>) -> EquipmentSpec {
+        let mut spec = make_spec("Ceiling Fan", 163.316_761_363_636_35);
+        spec.parameters.insert(
+            "weekday_schedule_fractions".to_string(),
+            Value::Array(vec![Value::from(1.0); 24]),
+        );
+        spec.parameters.insert(
+            "weekend_schedule_fractions".to_string(),
+            Value::Array(vec![Value::from(1.0); 24]),
+        );
+        if let Some(months) = months {
+            spec.parameters.insert(
+                "month_multipliers".to_string(),
+                Value::Array(months.iter().map(|v| Value::from(*v)).collect()),
+            );
+        }
+        spec
+    }
+
+    fn cooling_mask() -> [f64; 12] {
+        [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+    }
+
+    fn month_weighted_mean(months: &[f64; 12]) -> f64 {
+        let days = [
+            31.0, 28.0, 31.0, 30.0, 31.0, 30.0, 31.0, 31.0, 30.0, 31.0, 30.0, 31.0,
+        ];
+        months.iter().zip(days).map(|(m, d)| m * d).sum::<f64>() / 365.0
+    }
+
+    fn fan_profile_max_w(spec: &EquipmentSpec) -> f64 {
+        spec.parameters
+            .get("power_profile_max_w")
+            .and_then(Value::as_f64)
+            .expect("power_profile_max_w")
+    }
+
+    fn fan_month_multipliers(spec: &EquipmentSpec) -> Vec<f64> {
+        spec.parameters
+            .get("power_profile_month")
+            .and_then(Value::as_array)
+            .expect("profile_month array")
+            .iter()
+            .map(|v| v.as_f64().expect("numeric month multiplier"))
+            .collect()
+    }
+
+    #[test]
+    fn ceiling_fan_tier1_reproduces_the_cooling_month_design_levels() {
+        let base_kwh = 3000.0 / 70.4 * 10.5 * 365.0 / 1000.0;
+        for active_months in [2usize, 5, 9, 0] {
+            let mut mask = [0.0; 12];
+            for slot in mask.iter_mut().take(active_months) {
+                *slot = 1.0;
+            }
+            let duty = active_months as f64 / 12.0;
+            let expected_kwh = base_kwh * duty;
+            let expected_w = expected_kwh * 3.6e6 / hares_physics::constants::SECONDS_PER_YEAR;
+
+            let mut schedule = make_schedule_with_column("ceiling_fan", &[1.0, 1.0]);
+            let mut specs = vec![make_spec("Ceiling Fan", base_kwh)];
+            inject_schedule_into_specs_with_pre_period(
+                &mut specs,
+                &mut schedule,
+                None,
+                1,
+                None,
+                &DefaultsStore::empty(),
+                ScheduleInjectionContext {
+                    ceiling_fan_months: Some(mask),
+                },
+                &mut Vec::new(),
+            )
+            .expect("tier 1 fan injection succeeds");
+
+            let spec = &specs[0];
+            let annual_kwh = spec
+                .parameters
+                .get("annual_electric_j")
+                .and_then(Value::as_f64)
+                .expect("annual_electric_j")
+                / 3.6e6;
+            assert!(
+                (annual_kwh - expected_kwh).abs() <= 1e-9,
+                "{active_months}/12: effective annual energy {annual_kwh} kWh, wanted {expected_kwh}"
+            );
+            let column = extract_compact_column_schedule(spec, &schedule);
+            for value in &column {
+                assert!(
+                    (value - expected_w).abs() <= 1e-9,
+                    "{active_months}/12: design level {value} W, wanted {expected_w}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ceiling_fan_tier2_uses_explicit_months_then_the_climate_mask() {
+        let mask = cooling_mask();
+        let duty = 5.0 / 12.0;
+        let base_j = 163.316_761_363_636_35 * 3.6e6;
+        let expected_w = (base_j * duty / hares_physics::constants::SECONDS_PER_YEAR)
+            / month_weighted_mean(&mask);
+
+        // Explicit twelve HPXML multipliers need no weather mask.
+        let explicit_spec = flat_fan_hpxml_spec(Some(mask));
+        let mut schedule = make_schedule_with_column("occupants", &[1.0]);
+        let mut specs = vec![explicit_spec];
+        inject_schedule_into_specs_with_pre_period(
+            &mut specs,
+            &mut schedule,
+            None,
+            1,
+            None,
+            &DefaultsStore::empty(),
+            ScheduleInjectionContext::default(),
+            &mut Vec::new(),
+        )
+        .expect("explicit months resolve without weather");
+        assert_eq!(
+            fan_month_multipliers(&specs[0]),
+            mask.to_vec(),
+            "the explicit month multipliers shape the profile"
+        );
+        assert!(
+            (fan_profile_max_w(&specs[0]) - expected_w).abs() <= 1e-8,
+            "explicit profile design level {} W, wanted {expected_w}",
+            fan_profile_max_w(&specs[0])
+        );
+        let explicit_annual_kwh = specs[0]
+            .parameters
+            .get("annual_electric_j")
+            .and_then(Value::as_f64)
+            .expect("annual energy")
+            / 3.6e6;
+        assert!((explicit_annual_kwh - 163.316_761_363_636_35 * duty).abs() <= 1e-9);
+
+        // Missing weather months fail closed for the profile fallback.
+        let fail_spec = flat_fan_hpxml_spec(None);
+        let mut fail_schedule = make_schedule_with_column("occupants", &[1.0]);
+        let mut fail_specs = vec![fail_spec];
+        let err = inject_schedule_into_specs_with_pre_period(
+            &mut fail_specs,
+            &mut fail_schedule,
+            None,
+            1,
+            None,
+            &DefaultsStore::empty(),
+            ScheduleInjectionContext::default(),
+            &mut Vec::new(),
+        )
+        .expect_err("missing weather months must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("Ceiling Fan")
+                && message.contains("full-year weather monthly averages"),
+            "the error names the fan and the missing weather averages: {message}"
+        );
+
+        // With the weather mask supplied, the fallback fills the profile.
+        let mut fallback_spec = flat_fan_hpxml_spec(None);
+        fallback_spec.parameters.remove("month_multipliers");
+        let mut fallback_schedule = make_schedule_with_column("occupants", &[1.0]);
+        let mut fallback_specs = vec![fallback_spec];
+        inject_schedule_into_specs_with_pre_period(
+            &mut fallback_specs,
+            &mut fallback_schedule,
+            None,
+            1,
+            None,
+            &DefaultsStore::empty(),
+            ScheduleInjectionContext {
+                ceiling_fan_months: Some(mask),
+            },
+            &mut Vec::new(),
+        )
+        .expect("the climate mask fills the missing profile months");
+        assert_eq!(fan_month_multipliers(&fallback_specs[0]), mask.to_vec());
+        assert!(
+            (fan_profile_max_w(&fallback_specs[0]) - expected_w).abs() <= 1e-8,
+            "climate-fallback design level {} W, wanted {expected_w}",
+            fan_profile_max_w(&fallback_specs[0])
+        );
+    }
+
+    #[test]
+    fn ceiling_fan_tier3_default_profile_takes_the_climate_mask_without_mutating_it() {
+        let mask = cooling_mask();
+        let duty = 5.0 / 12.0;
+        let base_j = 163.316_761_363_636_35 * 3.6e6;
+        let expected_w = (base_j * duty / hares_physics::constants::SECONDS_PER_YEAR)
+            / month_weighted_mean(&mask);
+        let default_profile = DefaultScheduleProfile {
+            weekday_fractions: [1.0; 24],
+            weekend_fractions: [1.0; 24],
+            month_multipliers: [1.0; 12],
+        };
+        let mut profiles = DefaultProfiles::default();
+        profiles.insert_for_test("Ceiling Fan", default_profile);
+
+        let mut schedule = make_schedule_with_column("occupants", &[1.0]);
+        let mut specs = vec![make_spec("Ceiling Fan", 163.316_761_363_636_35)];
+        let err = inject_schedule_into_specs_with_pre_period(
+            &mut specs,
+            &mut schedule,
+            None,
+            1,
+            Some(&profiles),
+            &DefaultsStore::empty(),
+            ScheduleInjectionContext::default(),
+            &mut Vec::new(),
+        )
+        .expect_err("the default-tier fan needs the weather mask");
+        assert!(err.to_string().contains("Ceiling Fan"));
+
+        let mut schedule = make_schedule_with_column("occupants", &[1.0]);
+        let mut specs = vec![make_spec("Ceiling Fan", 163.316_761_363_636_35)];
+        inject_schedule_into_specs_with_pre_period(
+            &mut specs,
+            &mut schedule,
+            None,
+            1,
+            Some(&profiles),
+            &DefaultsStore::empty(),
+            ScheduleInjectionContext {
+                ceiling_fan_months: Some(mask),
+            },
+            &mut Vec::new(),
+        )
+        .expect("the default profile takes the climate mask");
+        assert_eq!(fan_month_multipliers(&specs[0]), mask.to_vec());
+        assert!(
+            (fan_profile_max_w(&specs[0]) - expected_w).abs() <= 1e-8,
+            "default-profile design level {} W, wanted {expected_w}",
+            fan_profile_max_w(&specs[0])
+        );
+        assert_eq!(
+            profiles
+                .get("Ceiling Fan")
+                .expect("the shared profile")
+                .month_multipliers,
+            [1.0; 12],
+            "the shared defaults profile must not be mutated"
+        );
+    }
+
+    #[test]
+    fn ceiling_fan_explicit_months_shape_the_default_profile_without_weather() {
+        let mask = cooling_mask();
+        let duty = 5.0 / 12.0;
+        let base_j = 163.316_761_363_636_35 * 3.6e6;
+        let expected_w = (base_j * duty / hares_physics::constants::SECONDS_PER_YEAR)
+            / month_weighted_mean(&mask);
+        let default_profile = DefaultScheduleProfile {
+            weekday_fractions: [1.0; 24],
+            weekend_fractions: [1.0; 24],
+            month_multipliers: [1.0; 12],
+        };
+        let mut profiles = DefaultProfiles::default();
+        profiles.insert_for_test("Ceiling Fan", default_profile);
+
+        let mut spec = flat_fan_hpxml_spec(Some(mask));
+        spec.parameters.remove("weekday_schedule_fractions");
+        spec.parameters.remove("weekend_schedule_fractions");
+        let mut rated_spec = spec.clone();
+        rated_spec
+            .parameters
+            .insert("max_electric_power_w".to_string(), Value::from(50.0));
+        let inject = |spec| {
+            let mut schedule = make_schedule_with_column("occupants", &[1.0]);
+            let mut specs = vec![spec];
+            inject_schedule_into_specs(
+                &mut specs,
+                &mut schedule,
+                Some(&profiles),
+                &DefaultsStore::empty(),
+                &mut Vec::new(),
+            )
+            .expect("explicit months need no weather with default daily fractions");
+            specs.remove(0)
+        };
+        let annual_spec = inject(spec);
+        let rated_spec = inject(rated_spec);
+
+        assert_eq!(fan_month_multipliers(&annual_spec), mask.to_vec());
+        assert!(
+            (fan_profile_max_w(&annual_spec) - expected_w).abs() <= 1e-8,
+            "month-only HPXML profile design level {} W, wanted {expected_w}",
+            fan_profile_max_w(&annual_spec)
+        );
+        assert_eq!(fan_month_multipliers(&rated_spec), mask.to_vec());
+        assert_eq!(
+            fan_profile_max_w(&rated_spec),
+            50.0,
+            "explicit rated power stays authoritative over annual-energy scaling"
+        );
+    }
+
+    #[test]
+    fn ceiling_fan_explicit_power_override_stays_authoritative_without_weather() {
+        let mut schedule = make_schedule_with_column("ceiling_fan", &[1.0, 1.0]);
+        let mut specs = vec![make_spec_with_power("Ceiling Fan", Some(163.3), Some(50.0))];
+        inject_schedule_into_specs_with_pre_period(
+            &mut specs,
+            &mut schedule,
+            None,
+            1,
+            None,
+            &DefaultsStore::empty(),
+            ScheduleInjectionContext::default(),
+            &mut Vec::new(),
+        )
+        .expect("explicit max power needs no weather");
+        let column = extract_compact_column_schedule(&specs[0], &schedule);
+        for value in column {
+            assert!((value - 50.0).abs() <= 1e-12);
+        }
+        assert_eq!(
+            specs[0]
+                .parameters
+                .get("annual_electric_j")
+                .and_then(Value::as_f64),
+            Some(163.3 * 3.6e6)
+        );
+    }
+
+    #[test]
+    fn ceiling_fan_missing_weather_fails_closed_on_the_column_tier() {
+        let mut schedule = make_schedule_with_column("ceiling_fan", &[1.0]);
+        let mut specs = vec![make_spec("Ceiling Fan", 163.3)];
+        let err = inject_schedule_into_specs_with_pre_period(
+            &mut specs,
+            &mut schedule,
+            None,
+            1,
+            None,
+            &DefaultsStore::empty(),
+            ScheduleInjectionContext::default(),
+            &mut Vec::new(),
+        )
+        .expect_err("the column tier needs the weather mask");
+        let message = err.to_string();
+        assert!(
+            message.contains("Ceiling Fan")
+                && message.contains("full-year weather monthly averages"),
+            "the error names the fan and the missing weather averages: {message}"
+        );
+    }
+
+    #[test]
+    fn non_fan_loads_ignore_the_ceiling_fan_climate_context() {
+        let inject = |context: ScheduleInjectionContext| {
+            let mut schedule = make_schedule_with_column("lighting_interior", &[1.0, 0.5]);
+            let mut specs = vec![make_spec("Indoor Lighting", 876.0)];
+            inject_schedule_into_specs_with_pre_period(
+                &mut specs,
+                &mut schedule,
+                None,
+                1,
+                None,
+                &DefaultsStore::empty(),
+                context,
+                &mut Vec::new(),
+            )
+            .expect("lighting injection succeeds");
+            let annual_j = specs[0]
+                .parameters
+                .get("annual_electric_j")
+                .and_then(Value::as_f64)
+                .expect("annual energy");
+            let column = extract_compact_column_schedule(&specs[0], &schedule);
+            (annual_j, column)
+        };
+        let baseline = inject(ScheduleInjectionContext::default());
+        let with_mask = inject(ScheduleInjectionContext {
+            ceiling_fan_months: Some(cooling_mask()),
+        });
+        assert_eq!(baseline, with_mask);
     }
 
     fn write_default_profile_csv(path: &std::path::Path) {
@@ -6882,6 +7384,7 @@ mod tests {
             factor as u32,
             None,
             &DefaultsStore::empty(),
+            super::ScheduleInjectionContext::default(),
             &mut Vec::new(),
         )
         .expect("event injection succeeds at three steps per source row");

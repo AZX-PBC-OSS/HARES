@@ -114,7 +114,8 @@ pub use schedule_resolve::check_hvac_setpoint_invariants;
 pub use schedule_resolve::parse_default_profiles_str;
 pub use schedule_resolve::{DefaultProfiles, DefaultScheduleProfile, load_default_profiles};
 pub use schedule_resolve::{
-    inject_schedule_into_specs, inject_schedule_into_specs_with_pre_period,
+    ScheduleInjectionContext, inject_schedule_into_specs,
+    inject_schedule_into_specs_with_pre_period,
 };
 pub use setpoint_source::SetpointSource;
 pub use site_location::{
@@ -132,6 +133,7 @@ pub use unavailable_periods::{
 pub use weather::{
     DataPeriod, FirstHour, PressureSource, RecordLabel, RecordStamp, WeatherAddressing,
     WeatherDstDates, WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
+    ceiling_fan_months_from_monthly_dry_bulb,
 };
 pub use weather::{
     WeatherFormat, detect_weather_format, parse_weather, parse_weather_with_elevation,
