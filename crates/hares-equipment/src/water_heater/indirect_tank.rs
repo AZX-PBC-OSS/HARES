@@ -553,6 +553,8 @@ impl Equipment for IndirectTank {
             total_draw_kg_s,
             rho_top,
             dt,
+            &self.draw_tracker,
+            env.civil_time().hour(),
         )?;
 
         let mode = self.update_control(env);
@@ -605,8 +607,11 @@ impl Equipment for IndirectTank {
             self.tank.node_temps()[0],
             dt,
         )?;
-        self.draw_tracker
-            .accumulate(draw_volume_l, env.civil_time().hour());
+        self.draw_tracker.accumulate(
+            &self.descriptor.name,
+            draw_volume_l,
+            env.civil_time().hour(),
+        )?;
 
         // Write boiler loop return: mass-conserving energy balance.
         let boiler_flow_kg_s = self.boiler_loop_flow_rate_kg_s;

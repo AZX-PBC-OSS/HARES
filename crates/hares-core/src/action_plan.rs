@@ -8,7 +8,7 @@
 //! target names. Five reserved `@`-prefixed targets address sets and dwelling
 //! state instead of one named equipment instance: `@plug_loads`,
 //! `@appliances`, and `@water_heaters` expand through
-//! [`hares_types::Equipment::usage_group`] into named
+//! [`hares_equipment::Equipment::usage_group`] into named
 //! `ControlSignal::UsageMultiplier` dispatches, while `@occupancy` and
 //! `@natural_ventilation` apply the dwelling's persistent occupancy
 //! multiplier and operable-window override. Compilation validates what can be

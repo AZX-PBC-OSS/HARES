@@ -6817,7 +6817,7 @@ impl Dwelling {
     }
 
     /// The runtime occupancy multiplier applied to the occupant count the
-    /// schedule carries and [`Self::apply_occupancy_gains`] deposits. A
+    /// schedule carries and `apply_occupancy_gains` deposits. A
     /// fresh dwelling starts at `1.0`; [`Self::load_checkpoint`] restores the
     /// checkpoint's value and [`Self::restore_building_state`] keeps the new
     /// segment's default.
@@ -6831,7 +6831,7 @@ impl Dwelling {
     ///
     /// The multiplier must be finite and non-negative; `-0.0` canonicalizes
     /// to `+0.0`. A valid value latches persistently across steps and
-    /// stochastic resets and rides [`DwellingCheckpoint`].
+    /// stochastic resets and rides [`crate::checkpoint::DwellingCheckpoint`].
     ///
     /// # Errors
     ///

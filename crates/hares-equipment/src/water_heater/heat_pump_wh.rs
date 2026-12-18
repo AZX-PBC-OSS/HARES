@@ -1381,6 +1381,8 @@ impl HeatPumpWH {
             invariants.total_draw_kg_s,
             rho_top_pre,
             dt_sub,
+            &self.draw_tracker,
+            env.civil_time().hour(),
         )?;
         let draw = self.tank.step_tempered(
             TemperedDrawInputs {
@@ -1667,8 +1669,11 @@ impl HeatPumpWH {
             (outcome.nominal_component_w > 0.0).then_some(outcome.nominal_component_w);
         self.core_output = core_output;
 
-        self.draw_tracker
-            .accumulate(outcome.draw_volume_l, env.civil_time().hour());
+        self.draw_tracker.accumulate(
+            &self.descriptor.name,
+            outcome.draw_volume_l,
+            env.civil_time().hour(),
+        )?;
 
         // Advance the DR duration once per step, at the step's end: control
         // runs after dispatch and again in this unit's `step`, so a countdown
@@ -2188,6 +2193,8 @@ impl Equipment for HeatPumpWH {
             invariants.total_draw_kg_s,
             rho_top_pre,
             dt,
+            &self.draw_tracker,
+            env.civil_time().hour(),
         )?;
 
         let total_ns = dt.as_nanos();

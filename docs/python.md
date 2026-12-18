@@ -748,14 +748,17 @@ and dishwasher loads, and `@water_heaters` to every water heater model
 including `IndirectTank`; `ProtocolBridge` belongs to no group and an empty
 group is an explicit no-op. Equipment-group expansion is the engine's typed
 `Equipment::usage_group` classification, capability-checked for every matched
-unit before any mutation, and cached per `(plan identity, roster epoch)` for
-zero steady-state batch allocations. `Dwelling.usage_group_targets(target)`
+unit before any mutation. `SteppableFleet.step_into_buffers` caches the
+resolved membership in its batch scratch per `(fleet, plan identity, roster
+epoch)` for zero steady-state engine allocations; `batch_step`,
+`batch_step_with_plan`, and both Gym environments expand the same groups per
+call. `Dwelling.usage_group_targets(target)`
 reads the sorted roster names an equipment-group target addresses on the live
 dwelling (an absent group returns an empty list; a non-group target raises
 `ValueError`). The same Phase-1 validation and Phase-2 apply semantics serve
 `batch_step`, `batch_step_with_plan`, `SteppableFleet.step_into_buffers`, and
 both Gym environments. Unknown `@` targets, mismatched signal types, and
-fields outside a target's vocabulary fail closed at compile time.
+fields outside a reserved target's vocabulary fail closed at compile time.
 
 ## Python-implemented equipment
 

@@ -2468,3 +2468,51 @@ fn tankless_hot_side_demand_overflow_fails_closed() {
         15.0,
     );
 }
+
+#[test]
+fn water_heater_draw_tracker_accumulation_overflow_fails_before_state_or_ports() {
+    // Each step's own volume is finite even at the observer density floor.
+    // Repetition in one hour overflows only the accumulated sum.
+    let fixture_kg_s = f64::MAX / 60_000.0 / 1.005;
+
+    for kind in ALL_WH_KINDS {
+        let cfg = kind.config(fixture_kg_s, 0.0, 60.0, 60.0);
+        let mut env = make_env(21.0);
+        env.weather.mains_temp_c = 60.0;
+        let mut wh = kind.build(&cfg, &env);
+        if kind != WhKind::Tankless {
+            wh.apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::Off,
+            })
+            .expect("ModeOverride Off");
+        }
+        let mut ports = fresh_ports(kind, wh.as_ref());
+        let mut rejection = None;
+        for _ in 0..2_000 {
+            let before = wh.save_state().expect("pre-step checkpoint");
+            prime_ports(kind, &mut ports, None);
+            match wh.step(&env, Duration::from_secs(60), &mut ports) {
+                Ok(()) => continue,
+                Err(err) => {
+                    rejection = Some((err, before));
+                    break;
+                }
+            }
+        }
+        let (err, before) = rejection.expect("the accumulated draw volume must fail closed");
+        assert!(
+            err.to_string()
+                .to_lowercase()
+                .contains("accumulated dhw draw volume"),
+            "{}: the error names the overflowing draw state: {err}",
+            kind.label()
+        );
+        assert_eq!(
+            wh.save_state().expect("post-error checkpoint"),
+            before,
+            "{}: tracker rejection must happen before control or tank mutation",
+            kind.label()
+        );
+        assert_ports_have_no_contributions(kind, &ports);
+    }
+}

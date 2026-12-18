@@ -37,11 +37,40 @@ impl DrawVolumeTracker {
         }
     }
 
-    /// Register `draw_volume_l` for the given simulation hour (0-23).
+    /// Validate the hour's accumulated volume before any step state mutates.
+    fn validate_accumulation(
+        &self,
+        equipment_name: &str,
+        draw_volume_l: f64,
+        hour: u32,
+    ) -> crate::Result<()> {
+        let current = if self.last_hour == Some(hour) {
+            self.current_hour_volume_l
+        } else {
+            0.0
+        };
+        let accumulated = current + draw_volume_l;
+        if !draw_volume_l.is_finite() || !accumulated.is_finite() {
+            return Err(HaresError::Equipment(format!(
+                "{equipment_name}: accumulated DHW draw volume is non-finite: \
+                 current {current} L + step {draw_volume_l} L in hour {hour}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Register `draw_volume_l` for the given simulation hour (0-23), failing
+    /// closed when the hour's accumulated volume would become non-finite.
     ///
     /// At hour boundaries the `observe` feature logs the completed hour's
     /// draw volume.
-    pub(crate) fn accumulate(&mut self, draw_volume_l: f64, hour: u32) {
+    pub(crate) fn accumulate(
+        &mut self,
+        equipment_name: &str,
+        draw_volume_l: f64,
+        hour: u32,
+    ) -> crate::Result<()> {
+        self.validate_accumulation(equipment_name, draw_volume_l, hour)?;
         if self.last_hour != Some(hour) {
             // Hour boundary: flush the completed hour.
             #[cfg(feature = "observe")]
@@ -58,6 +87,7 @@ impl DrawVolumeTracker {
         }
 
         self.current_hour_volume_l += draw_volume_l;
+        Ok(())
     }
 }
 
@@ -294,21 +324,24 @@ const STORAGE_OBSERVER_DENSITY_FLOOR_KG_M3: f64 = 1.0;
 ///
 /// `pre_step_density_kg_m3` validates the pre-step conversion arithmetic; the
 /// same mass-time load is also checked at the observer density floor so the
-/// post-step observer expression is guaranteed finite.
+/// post-step observer expression and its accumulation into `tracker` are
+/// guaranteed finite.
 pub(crate) fn validate_storage_draw_volumes_l(
     equipment_name: &str,
     total_kg_s: f64,
     pre_step_density_kg_m3: f64,
     dt: Duration,
+    tracker: &DrawVolumeTracker,
+    hour: u32,
 ) -> crate::Result<()> {
     dhw_draw_volume_l(equipment_name, total_kg_s, pre_step_density_kg_m3, dt)?;
-    dhw_draw_volume_l(
+    let observer_bound_l = dhw_draw_volume_l(
         equipment_name,
         total_kg_s,
         STORAGE_OBSERVER_DENSITY_FLOOR_KG_M3,
         dt,
     )?;
-    Ok(())
+    tracker.validate_accumulation(equipment_name, observer_bound_l, hour)
 }
 
 /// Volumetric DHW draw [L] recorded by a storage heater's observer, evaluated

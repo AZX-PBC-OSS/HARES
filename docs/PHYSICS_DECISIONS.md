@@ -1544,10 +1544,11 @@ pass through on bits; otherwise both streams scale once. Before control or
 tank state mutates, each storage model validates its scaled streams and the
 pre-step mass-to-volume and draw-volume calculations through
 `water_heater::validate_storage_draw_volumes_l`, which also checks the mass-time
-load against the observer density floor so the post-step observer volume is
-finite. After the tank solve, `water_heater::storage_observer_draw_volume_l`
-records the volume at the established post-step top-node density, preserving
-default behavior there as well. Tankless hot-side demand and fuel input are
+load against the observer density floor so the post-step observer volume and
+its hourly accumulation stay finite. After the tank solve,
+`water_heater::storage_observer_draw_volume_l` records the volume at the
+established post-step top-node density, preserving default behavior there as
+well. Tankless hot-side demand and fuel input are
 likewise validated before its tracker or ports. Because the multiplier scales
 only the draw and `LoadFraction` remains strictly on heating duty, a wet
 appliance also holding a usage multiplier scales its water-heater draw once,

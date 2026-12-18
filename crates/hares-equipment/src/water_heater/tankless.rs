@@ -529,6 +529,11 @@ impl Equipment for TanklessWH {
             water_density_kg_m3(inlet_temp_c),
             dt,
         )?;
+        self.draw_tracker.validate_accumulation(
+            &self.descriptor.name,
+            draw_volume_l,
+            env.civil_time().hour(),
+        )?;
 
         // The heat exchanger can only fire on real hot-side flow; every
         // non-firing branch adds no heat and passes water through at inlet.
@@ -571,8 +576,11 @@ impl Equipment for TanklessWH {
                 self.descriptor.name, self.efficiency_factor
             )));
         }
-        self.draw_tracker
-            .accumulate(draw_volume_l, env.civil_time().hour());
+        self.draw_tracker.accumulate(
+            &self.descriptor.name,
+            draw_volume_l,
+            env.civil_time().hour(),
+        )?;
 
         let mut fuel_w_for_core = None;
         let mut parasitic_electric_w_reported = 0.0_f64;

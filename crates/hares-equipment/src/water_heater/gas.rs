@@ -762,6 +762,8 @@ impl Equipment for GasWH {
             total_draw_kg_s,
             rho_top,
             dt,
+            &self.draw_tracker,
+            env.civil_time().hour(),
         )?;
 
         // The cutout state is read before the tank is stepped and is
@@ -892,8 +894,11 @@ impl Equipment for GasWH {
             self.tank.node_temps()[0],
             dt,
         )?;
-        self.draw_tracker
-            .accumulate(draw_volume_l, env.civil_time().hour());
+        self.draw_tracker.accumulate(
+            &self.descriptor.name,
+            draw_volume_l,
+            env.civil_time().hour(),
+        )?;
 
         let fuel_input_w = burner_input_w + active_pilot_power_w;
         if fuel_input_w > 0.0 {
