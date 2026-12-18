@@ -353,6 +353,7 @@ struct HeaterState {
     defrost_cycle_tracker: DefrostCycleTracker,
     pan_heater_on: bool,
     last_er_off_at: Option<DateTime<FixedOffset>>,
+    plf_state: f64,
     last_speed_index: usize,
     last_speed_frac: f64,
     electric_w: f64,
@@ -402,7 +403,10 @@ struct HeaterState {
 // Version 7: the declared load fraction no longer scales the served surfaces
 // (the sequential allocator sets the served share), so a v6 blob's magnitudes
 // are not the values this build writes and are refused.
-const HEATER_CHECKPOINT_VERSION: u32 = 7;
+// Version 8: added `plf_state` so restore-instant PLF telemetry matches the
+// committed step across both ideal full-on discrete brackets and non-ideal or
+// forced full-duty runs; a v7 blob omits it and is refused.
+const HEATER_CHECKPOINT_VERSION: u32 = 8;
 
 #[derive(Clone, Copy)]
 struct HeaterControl {
@@ -1634,6 +1638,7 @@ impl HeatPumpHeaterCore {
         if self.hvac.has_control_error() {
             self.hvac.clear_control_preparation();
             self.hvac.runtime.duty_cycle = 0.0;
+            self.hvac.runtime.last_speed_index = 0;
             self.hvac.runtime.last_speed_frac = 0.0;
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
@@ -2393,13 +2398,11 @@ impl HeatPumpHeaterCore {
         // `n_speed_stages()` reports one for `VariableSpeedIdeal`, which would
         // collapse every fractional blend onto the low stage.
         let num_speeds = self.hvac.config.heating_capacities_w.len().max(1);
-        let is_discrete_speed_mode = matches!(
-            self.hvac.config.speed_control_mode,
-            SpeedControlMode::TwoSpeedSetpoint
-                | SpeedControlMode::TwoSpeedTime
-                | SpeedControlMode::TwoSpeedAlternating
-                | SpeedControlMode::MultiSpeedInterpolated
-        );
+        let is_discrete_speed_mode = self
+            .hvac
+            .config
+            .speed_control_mode
+            .is_discrete_multi_stage();
         self.telemetry.set_existing_cached(
             &mut self
                 .telemetry_caches
@@ -3534,13 +3537,11 @@ impl HeatPumpHeaterCore {
         let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
         let deadband = self.hvac.thermostat_fsm.thermostat.hysteresis_c.max(0.1);
 
-        let is_discrete_speed_mode = matches!(
-            self.hvac.config.speed_control_mode,
-            SpeedControlMode::TwoSpeedSetpoint
-                | SpeedControlMode::TwoSpeedTime
-                | SpeedControlMode::TwoSpeedAlternating
-                | SpeedControlMode::MultiSpeedInterpolated
-        );
+        let is_discrete_speed_mode = self
+            .hvac
+            .config
+            .speed_control_mode
+            .is_discrete_multi_stage();
         let ideal_variable_speed_call = ideal_heating_call
             && gross_ideal_capacity_w > f64::EPSILON
             && self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
@@ -3609,7 +3610,7 @@ impl HeatPumpHeaterCore {
                 )
             };
 
-        // OCHRE HVAC.py aggressive lockout: ER off above er_lockout_temp_c (default 4.44°C).
+        // OCHRE HVAC.py aggressive lockout: ER off at or above er_lockout_temp_c (default 4.44°C).
         // EnergyPlus hard cap: ER off above max_oat_supplemental_c (default 21°C).
         // Both conditions must pass; in practice the OCHRE threshold is more restrictive
         // at default settings, but max_oat_supplemental_c is the hard safety ceiling.
@@ -3985,13 +3986,11 @@ impl HeatPumpHeaterCore {
             )
         };
         let compressor_has_duty = self.use_ideal || cycling_duty > 0.0;
-        let is_discrete_speed_mode = matches!(
-            self.hvac.config.speed_control_mode,
-            SpeedControlMode::TwoSpeedSetpoint
-                | SpeedControlMode::TwoSpeedTime
-                | SpeedControlMode::TwoSpeedAlternating
-                | SpeedControlMode::MultiSpeedInterpolated
-        );
+        let is_discrete_speed_mode = self
+            .hvac
+            .config
+            .speed_control_mode
+            .is_discrete_multi_stage();
         let ideal_variable_speed_call = self.use_ideal
             && gross_requested_w > f64::EPSILON
             && self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
@@ -4361,6 +4360,7 @@ impl HeatPumpHeaterCore {
                 defrost_cycle_tracker: self.defrost_cycle_tracker.clone(),
                 pan_heater_on: self.pan_heater_on,
                 last_er_off_at: self.last_er_off_at,
+                plf_state: self.hvac.runtime.plf_state,
                 last_speed_index: self.hvac.runtime.last_speed_index,
                 last_speed_frac: self.hvac.runtime.last_speed_frac,
                 electric_w: self.telemetry.get(tk::ELECTRIC_KW).unwrap_or(0.0),
@@ -4407,6 +4407,12 @@ impl HeatPumpHeaterCore {
             "Heater",
             self.descriptor.id,
         )?;
+        if !decoded.plf_state.is_finite() || decoded.plf_state <= 0.0 {
+            return Err(HaresError::Equipment(format!(
+                "Heater {:?} checkpoint has invalid plf_state {}; expected finite value > 0",
+                self.descriptor.id, decoded.plf_state
+            )));
+        }
         // Sequential-allocation mode is re-applied by the dwelling at roster
         // freeze; a restored unit must not carry the replaced run's mode.
         self.hvac.force_ideal_capacity = false;
@@ -4444,6 +4450,7 @@ impl HeatPumpHeaterCore {
         self.hvac.runtime.startup.c_d = decoded.startup_c_d;
         self.hvac.runtime.startup.time_since_start_min = decoded.startup_time_since_start_min;
         self.hvac.runtime.startup.was_on = decoded.startup_was_on;
+        self.hvac.runtime.plf_state = decoded.plf_state;
         self.hvac.runtime.last_speed_index = decoded.last_speed_index;
         self.hvac.runtime.last_speed_frac = decoded.last_speed_frac;
         // The moment's assembled base restores with the draw it un-scales;
@@ -4476,31 +4483,13 @@ impl HeatPumpHeaterCore {
             .insert(tk::SPEED_FRAC, decoded.last_speed_frac);
         self.telemetry
             .insert(tk::OPERATING_MODE, decoded.operating_mode.as_code());
-        let compressor_mode = matches!(
-            decoded.operating_mode,
-            OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
-        );
-        let is_discrete_multi_stage = self.hvac.config.heating_capacities_w.len() > 1
-            && matches!(
-                self.hvac.config.speed_control_mode,
-                SpeedControlMode::TwoSpeedSetpoint
-                    | SpeedControlMode::TwoSpeedTime
-                    | SpeedControlMode::TwoSpeedAlternating
-                    | SpeedControlMode::MultiSpeedInterpolated
-            );
-        let discrete_full_on = is_discrete_multi_stage && decoded.duty_cycle >= 1.0;
-        // PLF is derived from the checkpointed duty and speed; a mode with no
-        // compressor call or a full-on discrete multi-stage operating point
-        // restores the neutral value. Runtime stays zero at the restore instant
-        // because compressor draw is not checkpointed. The next step recomputes
-        // both from actual operation.
-        let plf = if compressor_mode && !discrete_full_on {
-            self.hvac.part_load_factor(decoded.duty_cycle)
-        } else {
-            1.0
-        };
-        self.hvac.runtime.plf_state = plf;
-        self.telemetry.insert(tk::PART_LOAD_FACTOR, plf);
+        // PLF restores directly from the persisted `plf_state`, matching the
+        // committed step across both ideal full-on discrete brackets and
+        // non-ideal or forced full-duty runs. Runtime stays zero at the
+        // restore instant because compressor draw is not checkpointed; the
+        // next step recomputes both from actual operation.
+        self.telemetry
+            .insert(tk::PART_LOAD_FACTOR, decoded.plf_state);
         self.telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
         self.telemetry.insert(
             tk::DEFROST_ACTIVE,
@@ -12707,8 +12696,8 @@ mod tests {
         }
     }
 
-    /// A compressor-mode checkpoint reconstructs PLF from the persisted duty
-    /// and speed instead of leaving the fresh telemetry placeholder.
+    /// A compressor-mode checkpoint restores the persisted PLF instead of
+    /// leaving the fresh telemetry placeholder.
     #[test]
     fn checkpoint_restores_compressor_plf_from_duty_and_speed() {
         let mut cfg = heater_config();
@@ -12744,6 +12733,135 @@ mod tests {
         restored.load_state(&state).unwrap();
 
         assert_eq!(restored.telemetry().get(tk::PART_LOAD_FACTOR), Some(plf));
+        assert_eq!(restored.core.hvac.runtime.plf_state, plf);
+    }
+
+    /// Persisted `plf_state` restores exact restore-instant PLF parity for a
+    /// two-speed heater with a non-unity custom PLF curve (`0.9` at PLR 1.0)
+    /// across both non-ideal full-duty operation (where the curve applies and
+    /// commits `0.9`) and ideal full-on discrete staging (where full-on
+    /// operation commits `1.0`).
+    #[test]
+    fn checkpoint_restores_persisted_plf_for_non_ideal_full_duty_and_ideal_full_on() {
+        let two_stage_cfg = |ideal: bool| {
+            let mut cfg = heater_config_with(|typed| {
+                typed.common.heating_eir = Some(0.28);
+                typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
+                typed.common.stage_heating_eirs = Some(vec![0.33, 0.28]);
+                typed.common.backup_capacity_w = Some(5_000.0);
+                typed.common.backup_eir = Some(1.0);
+                typed.common.number_of_speeds = 2;
+                typed.common.is_mini_split = false;
+                typed.common.speed_control_mode = Some(SpeedControlMode::TwoSpeedSetpoint);
+                typed.common.fan_power_w = Some(200.0);
+                typed.common.airflow_m3_s_per_w = Some(4.0e-5);
+                typed.common.hysteresis_c = Some(1.0);
+                typed.common.duct.dse_heat = Some(1.0);
+                typed.common.eir_plr_coefficients =
+                    Some("[[0.6,0.3,0.0],[0.6,0.3,0.0]]".to_string());
+            });
+            cfg.test_extras_mut()
+                .insert("use_ideal_capacity".to_string(), ideal.into());
+            cfg
+        };
+
+        let mut non_ideal_env = env(15.0, 8.0, 0.005);
+        non_ideal_env.time_res = ChronoDuration::minutes(15);
+        let non_ideal_cfg = two_stage_cfg(false);
+        let mut non_ideal = ASHPHeater::new(non_ideal_cfg.clone());
+        non_ideal.init(&non_ideal_cfg, &non_ideal_env).unwrap();
+        assert_eq!(
+            non_ideal.update_control(&non_ideal_env),
+            OperatingMode::HeatingHP
+        );
+        non_ideal
+            .step(
+                &non_ideal_env,
+                Duration::from_secs(900),
+                &mut PortSlots::from_declarations(non_ideal.ports()),
+            )
+            .unwrap();
+        let non_ideal_pre_plf = non_ideal.telemetry().get(tk::PART_LOAD_FACTOR).unwrap();
+        assert!(
+            (non_ideal_pre_plf - 0.9).abs() < 1e-12,
+            "non-ideal full-duty step must commit curve PLF 0.9, got {non_ideal_pre_plf}"
+        );
+        let non_ideal_blob = non_ideal.save_state().unwrap();
+        let mut non_ideal_restored = ASHPHeater::new(non_ideal_cfg.clone());
+        non_ideal_restored
+            .init(&non_ideal_cfg, &non_ideal_env)
+            .unwrap();
+        non_ideal_restored.load_state(&non_ideal_blob).unwrap();
+        assert_eq!(
+            non_ideal_restored.telemetry().get(tk::PART_LOAD_FACTOR),
+            Some(non_ideal_pre_plf),
+            "restore-instant PLF must match non-ideal full-duty stepped PLF"
+        );
+        assert_eq!(
+            non_ideal_restored.core.hvac.runtime.plf_state,
+            non_ideal_pre_plf
+        );
+
+        let mut ideal_env = env(18.0, 8.0, 0.005);
+        ideal_env.time_res = ChronoDuration::minutes(15);
+        let ideal_cfg = two_stage_cfg(true);
+        let mut ideal = ASHPHeater::new(ideal_cfg.clone());
+        ideal.init(&ideal_cfg, &ideal_env).unwrap();
+        ideal
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 6_000.0,
+                degraded: false,
+            })
+            .unwrap();
+        assert_eq!(ideal.update_control(&ideal_env), OperatingMode::HeatingHP);
+        ideal
+            .step(
+                &ideal_env,
+                Duration::from_secs(900),
+                &mut PortSlots::from_declarations(ideal.ports()),
+            )
+            .unwrap();
+        assert_eq!(ideal.telemetry().get(tk::PART_LOAD_FACTOR), Some(1.0));
+        let ideal_blob = ideal.save_state().unwrap();
+        let mut ideal_restored = ASHPHeater::new(ideal_cfg.clone());
+        ideal_restored.init(&ideal_cfg, &ideal_env).unwrap();
+        ideal_restored.load_state(&ideal_blob).unwrap();
+        assert_eq!(
+            ideal_restored.telemetry().get(tk::PART_LOAD_FACTOR),
+            Some(1.0),
+            "restore-instant PLF must preserve full-on ideal discrete PLF 1.0"
+        );
+        assert_eq!(ideal_restored.core.hvac.runtime.plf_state, 1.0);
+    }
+
+    /// `load_state` validates `plf_state` as finite and strictly positive
+    /// before mutating any heater runtime or telemetry state.
+    #[test]
+    fn checkpoint_load_rejects_invalid_plf_state_without_mutating_heater() {
+        let cfg = ashp_heater_at(0.4);
+        let environment = env(18.0, -5.0, 0.005);
+        let mut source = ASHPHeater::new(cfg.clone());
+        source.init(&cfg, &environment).unwrap();
+
+        for bad_plf in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.25] {
+            source.core.hvac.runtime.plf_state = bad_plf;
+            let blob = source.save_state().unwrap();
+            let mut restored = ASHPHeater::new(cfg.clone());
+            restored.init(&cfg, &environment).unwrap();
+            restored.core.hvac.runtime.plf_state = 0.875;
+
+            let err = restored
+                .load_state(&blob)
+                .expect_err("non-finite or non-positive plf_state must be refused");
+            assert!(
+                err.to_string().contains("plf_state"),
+                "rejection must name plf_state, got: {err}"
+            );
+            assert_eq!(
+                restored.core.hvac.runtime.plf_state, 0.875,
+                "failed load_state must leave existing plf_state untouched"
+            );
+        }
     }
 
     /// An ER-only checkpoint restores the same compressor-off telemetry the

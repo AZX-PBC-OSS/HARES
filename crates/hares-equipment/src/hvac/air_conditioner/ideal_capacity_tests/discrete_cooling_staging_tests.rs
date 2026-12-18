@@ -20,6 +20,10 @@ const TOP_FAN_POWER_W: f64 = 150.0;
 /// would show both a non-unity PLF and a skewed compressor draw.
 const NON_UNITY_PLF_CURVE: [f64; 3] = [0.6, 0.3, 0.0];
 
+/// A standard normalized PLF curve (`PLF(1.0) = 1.0`, `PLF(0.5) = 0.875`)
+/// representing `1 - 0.25 * (1 - PLR)`.
+const NORMALIZED_PLF_CURVE: [f64; 3] = [0.75, 0.25, 0.0];
+
 const DISCRETE_MODES: [SpeedControlMode; 4] = [
     SpeedControlMode::TwoSpeedSetpoint,
     SpeedControlMode::TwoSpeedTime,
@@ -121,25 +125,6 @@ fn run_ideal_request(
 ) -> (CoolingCore, PerformanceResult) {
     let mut core = CoolingCore::new(cfg.clone(), false);
     core.init(cfg, env).expect("the cooling core initialises");
-    let mut core = prepare_ideal_core(core, request_w);
-    let perf = core
-        .calculate_performance(env, dt_min)
-        .expect("the cooling performance solves");
-    (core, perf)
-}
-
-/// Run an ideal request against a three-stage ladder built from a valid
-/// four-stage configuration by trimming the duplicate top column after init.
-fn run_three_stage_ideal_request(
-    cfg: &EquipmentConfig,
-    env: &EnvironmentState,
-    request_w: f64,
-    dt_min: f64,
-) -> (CoolingCore, PerformanceResult) {
-    let mut core = CoolingCore::new(cfg.clone(), false);
-    core.init(cfg, env).expect("the cooling core initialises");
-    core.hvac.config.cooling_capacities_w.truncate(3);
-    core.hvac.config.eir_by_stage.truncate(3);
     let mut core = prepare_ideal_core(core, request_w);
     let perf = core
         .calculate_performance(env, dt_min)
@@ -334,8 +319,11 @@ fn discrete_modes_cycle_below_stage_zero_across_timesteps() {
 }
 
 /// The exact Stage-0 ceiling (`Q == C_0`, `PLR == 1.0`) runs Stage 0 full-on
-/// with unity PLF so crossing Stage 0 into the interstage bracket produces no
-/// downward compressor power discontinuity for custom non-unity PLF curves.
+/// with unity PLF (`PLF = 1.0`, `RTF = 1.0`) so crossing `[C_0, C_max]` has
+/// no downward power step even for a non-normalized synthetic curve
+/// (`PLF(1.0) != 1.0`), and power is two-sided continuous across
+/// `C_0 - eps`, `C_0`, and `C_0 + eps` for a normalized PLF curve
+/// (`PLF(1.0) = 1.0`).
 #[test]
 fn discrete_stage_zero_boundary_runs_full_on_without_power_step() {
     let env = make_env(26.0, 900);
@@ -358,14 +346,37 @@ fn discrete_stage_zero_boundary_runs_full_on_without_power_step() {
     assert!((perf.compressor_w - 4_000.0 * 0.25).abs() < 1e-9);
     assert!((perf.fan_w - 75.0).abs() < 1e-9);
 
-    let (_, above_perf) = run_ideal_request(&cfg, &env, 4_000.001, 15.0);
+    let (above_core, above_perf) = run_ideal_request(&cfg, &env, 4_000.001, 15.0);
+    assert_eq!(above_core.hvac.runtime.plf_state, 1.0);
     assert!(
         above_perf.compressor_w >= perf.compressor_w
             && (above_perf.compressor_w - perf.compressor_w).abs() < 1e-2,
-        "crossing Stage 0 must be continuous with no downward power step: \
+        "full-on operation across [C_0, C_max] must have no downward power step: \
          at={} W, above={} W",
         perf.compressor_w,
         above_perf.compressor_w
+    );
+
+    let norm_cfg = discrete_stage_config(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.25, 0.40],
+        &[0.80, 0.60],
+        Some(NORMALIZED_PLF_CURVE),
+    );
+    let (_, norm_below) = run_ideal_request(&norm_cfg, &env, 4_000.0 - 0.001, 15.0);
+    let (_, norm_at) = run_ideal_request(&norm_cfg, &env, 4_000.0, 15.0);
+    let (_, norm_above) = run_ideal_request(&norm_cfg, &env, 4_000.0 + 0.001, 15.0);
+    assert!(
+        norm_below.compressor_w <= norm_at.compressor_w
+            && norm_at.compressor_w <= norm_above.compressor_w
+            && (norm_at.compressor_w - norm_below.compressor_w).abs() < 1e-2
+            && (norm_above.compressor_w - norm_at.compressor_w).abs() < 1e-2,
+        "normalized PLF curve must be continuous across C_0 - eps, C_0, C_0 + eps: \
+         below={} W, at={} W, above={} W",
+        norm_below.compressor_w,
+        norm_at.compressor_w,
+        norm_above.compressor_w
     );
 }
 
@@ -472,60 +483,31 @@ fn discrete_modes_cap_at_top_stage_across_timesteps() {
     }
 }
 
-/// Three- and four-stage `MultiSpeedInterpolated` brackets blend interior
-/// adjacent stages with the same extensive rules and timestep invariance.
+/// Four-stage `MultiSpeedInterpolated` brackets blend interior adjacent stages
+/// with the same extensive rules and timestep invariance.
 #[test]
-fn multi_speed_three_and_four_stage_blend_interior_brackets_across_timesteps() {
+fn multi_speed_four_stage_blends_interior_brackets_across_timesteps() {
     let env = make_env(26.0, 900);
+    let capacities_w = [2_000.0, 4_000.0, 6_000.0, 8_000.0];
+    let eirs = [0.20, 0.25, 0.35, 0.50];
+    let shrs = [0.82, 0.76, 0.70, 0.64];
     let four_stage = discrete_stage_config(
         SpeedControlMode::MultiSpeedInterpolated,
-        &[2_000.0, 4_000.0, 6_000.0, 8_000.0],
-        &[0.20, 0.25, 0.35, 0.50],
-        &[0.82, 0.76, 0.70, 0.64],
+        &capacities_w,
+        &eirs,
+        &shrs,
         Some(NON_UNITY_PLF_CURVE),
     );
-    // A valid four-stage config whose top two columns repeat the 6000 W stage
-    // gives a three-stage ladder [2000, 4000, 6000] W after trimming, with the
-    // fan power normalization anchored at the 6000 W top stage.
-    let three_stage = discrete_stage_config(
-        SpeedControlMode::MultiSpeedInterpolated,
-        &[2_000.0, 4_000.0, 6_000.0, 6_000.0],
-        &[0.20, 0.30, 0.45, 0.45],
-        &[0.82, 0.74, 0.66, 0.66],
-        Some(NON_UNITY_PLF_CURVE),
-    );
+    let top_capacity_w = *capacities_w.last().expect("non-empty ladder");
 
-    let run_four = |request_w, dt_min| run_ideal_request(&four_stage, &env, request_w, dt_min);
-    let run_three =
-        |request_w, dt_min| run_three_stage_ideal_request(&three_stage, &env, request_w, dt_min);
-
-    for (label, capacities_w, eirs, request_w, expected_index, cap_lo_w, cap_hi_w, run) in [
-        (
-            "three stage",
-            &[2_000.0, 4_000.0, 6_000.0][..],
-            &[0.20, 0.30, 0.45][..],
-            5_000.0,
-            1usize,
-            4_000.0,
-            6_000.0,
-            &run_three as &dyn Fn(f64, f64) -> (CoolingCore, PerformanceResult),
-        ),
-        (
-            "four stage",
-            &[2_000.0, 4_000.0, 6_000.0, 8_000.0][..],
-            &[0.20, 0.25, 0.35, 0.50][..],
-            7_000.0,
-            2,
-            6_000.0,
-            8_000.0,
-            &run_four,
-        ),
+    for (label, request_w, expected_index, cap_lo_w, cap_hi_w) in [
+        ("stage 1-2", 5_000.0, 1usize, 4_000.0, 6_000.0),
+        ("stage 2-3", 7_000.0, 2usize, 6_000.0, 8_000.0),
     ] {
-        let top_capacity_w = *capacities_w.last().expect("non-empty ladder");
         // The stage SHRs at the two bracket endpoints are observable at their
         // own full-on capacities.
-        let (_, low_perf) = run(cap_lo_w, 15.0);
-        let (_, high_perf) = run(cap_hi_w, 15.0);
+        let (_, low_perf) = run_ideal_request(&four_stage, &env, cap_lo_w, 15.0);
+        let (_, high_perf) = run_ideal_request(&four_stage, &env, cap_hi_w, 15.0);
         let weighted_shr =
             (0.5 * cap_lo_w * low_perf.shr + 0.5 * cap_hi_w * high_perf.shr) / request_w;
         let eir_lo = eirs[expected_index];
@@ -536,7 +518,7 @@ fn multi_speed_three_and_four_stage_blend_interior_brackets_across_timesteps() {
                 + stage_fan_power_w(cap_hi_w, top_capacity_w));
 
         for dt_min in [5.0, 15.0, 60.0] {
-            let (core, perf) = run(request_w, dt_min);
+            let (core, perf) = run_ideal_request(&four_stage, &env, request_w, dt_min);
             assert_eq!(
                 core.hvac.runtime.last_speed_index, expected_index,
                 "{label} dt={dt_min}min: wrong bracket stage"
@@ -1025,5 +1007,88 @@ fn discrete_ideal_cooling_checkpoint_restores_instant_speed_frac_and_plf() {
         post.get(tk::PART_LOAD_FACTOR),
         Some(1.0),
         "restore-instant PART_LOAD_FACTOR must match full-on discrete PLF 1.0"
+    );
+
+    // Top-stage restore: SPEED_INDEX must be 1.0, SPEED_FRAC 0.0, PLF 1.0.
+    let mut top_eq = AirConditioner::new(cfg.clone());
+    top_eq.init(&cfg, &env).unwrap();
+    top_eq
+        .apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -10_000.0,
+            degraded: false,
+        })
+        .unwrap();
+    assert_eq!(top_eq.update_control(&env), OperatingMode::Cooling);
+    top_eq
+        .step(&env, Duration::from_secs(900), &mut make_ports())
+        .unwrap();
+    let top_pre = top_eq.telemetry();
+    assert_eq!(top_pre.get(tk::SPEED_INDEX), Some(1.0));
+    assert_eq!(top_pre.get(tk::SPEED_FRAC), Some(0.0));
+    assert_eq!(top_pre.get(tk::PART_LOAD_FACTOR), Some(1.0));
+
+    let top_blob = top_eq.save_state().unwrap();
+    let mut top_restored = AirConditioner::new(cfg.clone());
+    top_restored.init(&cfg, &env).unwrap();
+    top_restored.load_state(&top_blob).unwrap();
+    let top_post = top_restored.telemetry();
+    assert_eq!(
+        top_post.get(tk::SPEED_INDEX),
+        Some(1.0),
+        "top-stage restore-instant SPEED_INDEX must match saved stage 1"
+    );
+    assert_eq!(
+        top_post.get(tk::SPEED_FRAC),
+        Some(0.0),
+        "top-stage restore-instant SPEED_FRAC must match 0.0"
+    );
+    assert_eq!(
+        top_post.get(tk::PART_LOAD_FACTOR),
+        Some(1.0),
+        "top-stage restore-instant PART_LOAD_FACTOR must match 1.0"
+    );
+
+    // Below Stage 0 cycling restore: PLF must preserve the custom cycling
+    // value (0.75 at PLR 0.5) at the restore instant.
+    let mut low_eq = AirConditioner::new(cfg.clone());
+    low_eq.init(&cfg, &env).unwrap();
+    low_eq
+        .apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -2_000.0,
+            degraded: false,
+        })
+        .unwrap();
+    assert_eq!(low_eq.update_control(&env), OperatingMode::Cooling);
+    low_eq
+        .step(&env, Duration::from_secs(900), &mut make_ports())
+        .unwrap();
+    let low_pre = low_eq.telemetry();
+    let low_pre_plf = low_pre.get(tk::PART_LOAD_FACTOR).unwrap();
+    assert_eq!(low_pre.get(tk::SPEED_INDEX), Some(0.0));
+    assert_eq!(low_pre.get(tk::SPEED_FRAC), Some(0.0));
+    assert!(
+        (low_pre_plf - 0.75).abs() < 1e-12,
+        "below-Stage-0 cooling step must commit custom PLF 0.75 at PLR 0.5, got {low_pre_plf}"
+    );
+
+    let low_blob = low_eq.save_state().unwrap();
+    let mut low_restored = AirConditioner::new(cfg.clone());
+    low_restored.init(&cfg, &env).unwrap();
+    low_restored.load_state(&low_blob).unwrap();
+    let low_post = low_restored.telemetry();
+    assert_eq!(
+        low_post.get(tk::SPEED_INDEX),
+        Some(0.0),
+        "below-Stage-0 restore-instant SPEED_INDEX must match stage 0"
+    );
+    assert_eq!(
+        low_post.get(tk::SPEED_FRAC),
+        Some(0.0),
+        "below-Stage-0 restore-instant SPEED_FRAC must match 0.0"
+    );
+    assert!(
+        (low_post.get(tk::PART_LOAD_FACTOR).unwrap() - 0.75).abs() < 1e-12,
+        "below-Stage-0 restore-instant PART_LOAD_FACTOR must match custom cycling PLF 0.75, got {:?}",
+        low_post.get(tk::PART_LOAD_FACTOR)
     );
 }

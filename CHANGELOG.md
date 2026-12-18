@@ -33,9 +33,12 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   heat-pump cooler with no scalar cooling EIR and no explicit PLF curve,
   the top-stage fallback also supplies the SEER-derived PLF cycling
   coefficient used by `MultiSpeedInterpolated` fine-cycling and
-  below-Stage-0 ideal-discrete cycling. No checkpoint version changes and
-  no golden manifests re-capture (`CHECKPOINT_VERSION` stays `34`); the
-  ideal-mode discrete divergence from OCHRE is documented as D-054 in
+  below-Stage-0 ideal-discrete cycling. `HEATER_CHECKPOINT_VERSION` bumps
+  from `7` to `8` to persist `plf_state` on `HeaterState` (matching
+  `AirConditionerState` for exact restore-instant PLF parity across ideal
+  and non-ideal runs), while global `CHECKPOINT_VERSION` stays `34`,
+  `AC_CHECKPOINT_VERSION` stays `7`, and no golden manifests re-capture;
+  the ideal-mode discrete divergence from OCHRE is documented as D-054 in
   [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md), and the
   physics rationale in
   [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).

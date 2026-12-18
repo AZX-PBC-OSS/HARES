@@ -1499,9 +1499,10 @@ Maturin builds against the Python in the active virtualenv. Verify with
   single-speed units are unchanged. For a heat-pump cooler with no scalar
   cooling EIR, the top-stage fallback also supplies the SEER-derived PLF
   cycling coefficient used by `MultiSpeedInterpolated` fine-cycling
-  operation. No checkpoint version changes
-  (`CHECKPOINT_VERSION` stays at `34`; air-conditioner and heater
-  checkpoint versions stay at `7`). No golden manifest re-captures and no
+  operation. Global `CHECKPOINT_VERSION` stays at `34` and
+  `AC_CHECKPOINT_VERSION` stays at `7`, while `HEATER_CHECKPOINT_VERSION`
+  bumps from `7` to `8` to persist `plf_state` on `HeaterState`. No
+  golden manifest re-captures and no
   OCHRE parity record moves: no committed golden or parity fixture carries
   multi-stage DX. See `docs/PHYSICS_DECISIONS.md`, "Discrete multi-stage
   DX staging in ideal mode and full-load top-stage reporting", and

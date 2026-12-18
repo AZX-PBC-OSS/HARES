@@ -581,13 +581,11 @@ impl HeatPumpHeaterCore {
     ) -> HpOperatingPoint {
         if selection.discrete_ideal_bracket
             && self.use_ideal
-            && matches!(
-                self.hvac.config.speed_control_mode,
-                SpeedControlMode::TwoSpeedSetpoint
-                    | SpeedControlMode::TwoSpeedTime
-                    | SpeedControlMode::TwoSpeedAlternating
-                    | SpeedControlMode::MultiSpeedInterpolated
-            )
+            && self
+                .hvac
+                .config
+                .speed_control_mode
+                .is_discrete_multi_stage()
             && self.hvac.config.heating_capacities_w.len().max(1) > 1
             && let Some(request_w) = ideal_request_w
         {

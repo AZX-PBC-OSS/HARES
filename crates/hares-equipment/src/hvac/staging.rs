@@ -579,6 +579,12 @@ impl HvacEquipment {
         steady_capacity_w * mult
     }
 
+    /// Stage-0 rated capacity [W] used by operational EBM and cycling-netting
+    /// helpers.
+    ///
+    /// Operational helpers intentionally reference Stage 0; full-load top-stage
+    /// reporting lives in `resolved_cooling_parameters()` and
+    /// `resolved_parameters()`.
     pub fn rated_capacity_w(&self, mode: ThermostatMode) -> f64 {
         match mode {
             ThermostatMode::Heating => self

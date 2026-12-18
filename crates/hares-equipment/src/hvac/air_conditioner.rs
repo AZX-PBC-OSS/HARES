@@ -2684,13 +2684,7 @@ impl CoolingCore {
 
         let speed_control_mode = self.hvac.config.speed_control_mode;
         let is_variable_speed = speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
-        let is_discrete_speed_mode = matches!(
-            speed_control_mode,
-            SpeedControlMode::TwoSpeedSetpoint
-                | SpeedControlMode::TwoSpeedTime
-                | SpeedControlMode::TwoSpeedAlternating
-                | SpeedControlMode::MultiSpeedInterpolated
-        );
+        let is_discrete_speed_mode = speed_control_mode.is_discrete_multi_stage();
         // The ideal request is a post-DSE served-zone demand: invert it to the
         // pre-DSE total cooling capacity before economizer credit. A
         // non-positive DSE inverts to zero, so every branch below holds the

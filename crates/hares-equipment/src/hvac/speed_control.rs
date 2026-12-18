@@ -37,6 +37,19 @@ impl SpeedControlMode {
             Self::MultiSpeedInterpolated | Self::VariableSpeedIdeal => None,
         }
     }
+
+    /// Whether this mode represents a discrete multi-stage control family
+    /// that brackets across the capacity ladder on the ideal-capacity path.
+    #[must_use]
+    pub(crate) const fn is_discrete_multi_stage(self) -> bool {
+        match self {
+            Self::TwoSpeedSetpoint
+            | Self::TwoSpeedTime
+            | Self::TwoSpeedAlternating
+            | Self::MultiSpeedInterpolated => true,
+            Self::SingleSpeed | Self::VariableSpeedIdeal => false,
+        }
+    }
 }
 
 /// Startup capacity ramp configuration (Winkler 2011 exponential model).
@@ -790,5 +803,29 @@ mod tests {
             (mult - expected).abs() < 1e-12,
             "c_d=0.25 cold start multiplier {mult} != expected {expected}"
         );
+    }
+
+    #[test]
+    fn speed_control_mode_classifies_discrete_multi_stage_variants() {
+        for mode in [
+            SpeedControlMode::TwoSpeedSetpoint,
+            SpeedControlMode::TwoSpeedTime,
+            SpeedControlMode::TwoSpeedAlternating,
+            SpeedControlMode::MultiSpeedInterpolated,
+        ] {
+            assert!(
+                mode.is_discrete_multi_stage(),
+                "{mode:?} must be classified as discrete multi-stage"
+            );
+        }
+        for mode in [
+            SpeedControlMode::SingleSpeed,
+            SpeedControlMode::VariableSpeedIdeal,
+        ] {
+            assert!(
+                !mode.is_discrete_multi_stage(),
+                "{mode:?} must not be classified as discrete multi-stage"
+            );
+        }
     }
 }

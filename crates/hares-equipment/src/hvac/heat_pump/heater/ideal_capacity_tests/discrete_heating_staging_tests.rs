@@ -19,6 +19,10 @@ const AIRFLOW_M3_S_PER_W: f64 = 4.0e-5;
 /// PLF and a skewed compressor draw.
 const CUSTOM_PLF_CURVE: [f64; 3] = [0.6, 0.3, 0.0];
 
+/// Standard normalized PLF curve (`PLF(1.0) = 1.0`, `PLF(0.5) = 0.875`)
+/// representing `1 - 0.25 * (1 - PLR)`.
+const NORMALIZED_PLF_CURVE: [f64; 3] = [0.75, 0.25, 0.0];
+
 const DISCRETE_MODES: [SpeedControlMode; 4] = [
     SpeedControlMode::TwoSpeedSetpoint,
     SpeedControlMode::TwoSpeedTime,
@@ -319,8 +323,38 @@ fn discrete_ideal_exact_stage_zero_boundary_runs_full_on_without_power_step() {
     let above_comp_w = tel_above.get(tk::COMPRESSOR_KW).unwrap();
     assert!(
         above_comp_w >= at_comp_w && (above_comp_w - at_comp_w).abs() < 1e-2,
-        "crossing Stage 0 must be continuous with no downward power step: \
+        "full-on operation across [C_0, C_max] must have no downward power step: \
          at={at_comp_w} W, above={above_comp_w} W"
+    );
+
+    // For a standard normalized PLF curve (PLF(1.0) = 1.0), compressor power is
+    // two-sided continuous across C_0 - eps, C_0, and C_0 + eps.
+    let norm_cfg = discrete_heating_config_with(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.33, 0.25],
+        &identity_ratios(2),
+        true,
+        |typed| {
+            typed.common.eir_plr_coefficients = Some(
+                serde_json::to_string(&vec![NORMALIZED_PLF_CURVE; 2])
+                    .expect("normalized PLF curves serialize"),
+            );
+        },
+    );
+    let (norm_below, _) = run_ideal_heating(&norm_cfg, &env, 4_000.0 - 0.001, 900);
+    let (norm_at, _) = run_ideal_heating(&norm_cfg, &env, 4_000.0, 900);
+    let (norm_above, _) = run_ideal_heating(&norm_cfg, &env, 4_000.0 + 0.001, 900);
+    let p_below = norm_below.telemetry().get(tk::COMPRESSOR_KW).unwrap();
+    let p_at = norm_at.telemetry().get(tk::COMPRESSOR_KW).unwrap();
+    let p_above = norm_above.telemetry().get(tk::COMPRESSOR_KW).unwrap();
+    assert!(
+        p_below <= p_at
+            && p_at <= p_above
+            && (p_at - p_below).abs() < 1e-2
+            && (p_above - p_at).abs() < 1e-2,
+        "normalized PLF curve must be continuous across C_0 - eps, C_0, C_0 + eps: \
+         below={p_below} W, at={p_at} W, above={p_above} W"
     );
 }
 
@@ -994,6 +1028,69 @@ fn discrete_ideal_off_outage_and_reset_exits_clear_last_speed_frac() {
 }
 
 #[test]
+fn heater_control_error_after_top_stage_clears_speed_index_and_duty() {
+    let cfg = discrete_heating_config(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.33, 0.28],
+    );
+    let env = warm_env(18.0, 900);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &env).expect("heater init");
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 8_000.0,
+        degraded: false,
+    })
+    .expect("top-stage ideal request");
+    assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
+    eq.step(&env, Duration::from_secs(900), &mut make_ports())
+        .expect("top-stage step");
+    assert_eq!(eq.core.hvac.runtime.last_speed_index, 1);
+    assert_eq!(eq.telemetry().get(tk::SPEED_INDEX), Some(1.0));
+
+    // Install a schedule missing the next timestamp so prepare_control parks a
+    // control error.
+    eq.core.hvac.thermostat_fsm.cooling_setpoint_source =
+        Some(hares_types::ScheduleSource::TimeWindows {
+            windows: vec![hares_types::TimeWindow::new(
+                hares_types::DayFilter::Any,
+                0,
+                1,
+                25.0,
+            )],
+            default: None,
+            rng_state: None,
+        });
+    let mut failing_env = env.clone();
+    failing_env.current_time += chrono::Duration::minutes(15);
+    eq.prepare_control(&failing_env);
+    assert!(eq.core.hvac.has_control_error());
+
+    let mode = eq.update_control(&failing_env);
+    assert_eq!(mode, OperatingMode::Off);
+    assert_eq!(eq.core.hvac.runtime.duty_cycle, 0.0);
+    assert_eq!(eq.core.hvac.runtime.last_speed_index, 0);
+    assert_eq!(eq.core.hvac.runtime.last_speed_frac, 0.0);
+    assert!(
+        eq.step(&failing_env, Duration::from_secs(900), &mut make_ports())
+            .is_err(),
+        "step must surface the parked control error"
+    );
+
+    // Clearing the schedule fault on a subsequent idle step publishes the full
+    // off-state tuple without retaining the pre-error top-stage index.
+    eq.core.hvac.thermostat_fsm.cooling_setpoint_source = None;
+    let idle_env = warm_env(24.0, 900);
+    assert_eq!(eq.update_control(&idle_env), OperatingMode::Off);
+    eq.step(&idle_env, Duration::from_secs(900), &mut make_ports())
+        .expect("idle step after cleared fault");
+    let tel = eq.telemetry();
+    assert_eq!(tel.get(tk::DUTY_CYCLE), Some(0.0));
+    assert_eq!(tel.get(tk::SPEED_INDEX), Some(0.0));
+    assert_eq!(tel.get(tk::SPEED_FRAC), Some(0.0));
+}
+
+#[test]
 fn discrete_ideal_post_defrost_ladder_brackets_the_request() {
     let cfg = discrete_heating_config_with(
         SpeedControlMode::TwoSpeedSetpoint,
@@ -1220,6 +1317,43 @@ fn discrete_ideal_continuous_resistive_defrost_netting_and_stage_zero_continuity
         (above_hp + above_er - above_request_w).abs() < 1e-6,
         "above Stage 0 the coil target plus element must close the request, got {:.6}",
         above_hp + above_er
+    );
+
+    // With a normalized PLF curve (PLF(1.0) = 1.0), compressor power is
+    // two-sided continuous across the continuous-element Stage-0 boundary.
+    let norm_cfg = discrete_heating_config_with(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.33, 0.33],
+        &identity_ratios(2),
+        true,
+        |typed| {
+            typed.common.backup_capacity_w = Some(0.0);
+            typed.common.eir_plr_coefficients = Some(
+                serde_json::to_string(&vec![NORMALIZED_PLF_CURVE; 2])
+                    .expect("normalized PLF curves serialize"),
+            );
+            typed.defrost.control = DefrostControl::Timed;
+            typed.defrost.strategy = DefrostStrategy::Resistive;
+            typed.defrost.defrost_discrete_cycle = false;
+            typed.defrost.defrost_time_fraction = 0.1;
+            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+            typed.defrost.resistive_defrost_zone_fraction = 0.5;
+        },
+    );
+    let (norm_below, _) = run_ideal_heating(&norm_cfg, &env, boundary_request_w - 0.001, 900);
+    let (norm_at, _) = run_ideal_heating(&norm_cfg, &env, boundary_request_w, 900);
+    let (norm_above, _) = run_ideal_heating(&norm_cfg, &env, boundary_request_w + 0.001, 900);
+    let p_below = norm_below.telemetry().get(tk::COMPRESSOR_KW).unwrap();
+    let p_at = norm_at.telemetry().get(tk::COMPRESSOR_KW).unwrap();
+    let p_above = norm_above.telemetry().get(tk::COMPRESSOR_KW).unwrap();
+    assert!(
+        p_below <= p_at
+            && p_at <= p_above
+            && (p_at - p_below).abs() < 1e-2
+            && (p_above - p_at).abs() < 1e-2,
+        "normalized PLF curve must be continuous across the continuous-element Stage-0 boundary: \
+         below={p_below} W, at={p_at} W, above={p_above} W"
     );
 }
 
@@ -1635,10 +1769,42 @@ fn discrete_ideal_checkpoint_restores_instant_speed_frac_and_plf() {
         .load_state(&low_blob)
         .expect("restore below-stage0 state");
     let low_post = low_restored.telemetry();
+    assert_eq!(low_post.get(tk::SPEED_INDEX), Some(0.0));
     assert_eq!(low_post.get(tk::SPEED_FRAC), Some(0.0));
     assert!(
         (low_post.get(tk::PART_LOAD_FACTOR).unwrap() - low_pre_plf).abs() < 1e-12,
         "below-Stage-0 restore must preserve cycling PLF"
+    );
+
+    // Top-stage restore: SPEED_INDEX must be 1.0, SPEED_FRAC 0.0, and PLF 1.0.
+    let (top_eq, top_mode) = run_ideal_heating(&cfg, &env, 10_000.0, 900);
+    assert_eq!(top_mode, OperatingMode::HeatingHPAndER);
+    let top_pre = top_eq.telemetry();
+    assert_eq!(top_pre.get(tk::SPEED_INDEX), Some(1.0));
+    assert_eq!(top_pre.get(tk::SPEED_FRAC), Some(0.0));
+    assert_eq!(top_pre.get(tk::PART_LOAD_FACTOR), Some(1.0));
+
+    let top_blob = top_eq.save_state().expect("save top-stage state");
+    let mut top_restored = ASHPHeater::new(cfg.clone());
+    top_restored.init(&cfg, &env).expect("top restored init");
+    top_restored
+        .load_state(&top_blob)
+        .expect("restore top-stage state");
+    let top_post = top_restored.telemetry();
+    assert_eq!(
+        top_post.get(tk::SPEED_INDEX),
+        Some(1.0),
+        "top-stage restore-instant SPEED_INDEX must match saved stage 1"
+    );
+    assert_eq!(
+        top_post.get(tk::SPEED_FRAC),
+        Some(0.0),
+        "top-stage restore-instant SPEED_FRAC must match 0.0"
+    );
+    assert_eq!(
+        top_post.get(tk::PART_LOAD_FACTOR),
+        Some(1.0),
+        "top-stage restore-instant PART_LOAD_FACTOR must match 1.0"
     );
 }
 

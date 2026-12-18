@@ -375,7 +375,8 @@ fn two_stage_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
 #[test]
 fn mid_bracket_two_stage_ideal_checkpoint_restores_bit_identically() {
     const CHECKPOINT_VERSION_PIN: u32 = 34;
-    const EQUIPMENT_CHECKPOINT_VERSION_PIN: u32 = 7;
+    const AC_CHECKPOINT_VERSION_PIN: u32 = 7;
+    const HEATER_CHECKPOINT_VERSION_PIN: u32 = 8;
     const TAIL_STEPS: usize = 4;
 
     let (_continuous_dir, mut continuous) = two_stage_checkpoint_dwelling();
@@ -424,7 +425,10 @@ fn mid_bracket_two_stage_ideal_checkpoint_restores_bit_identically() {
         hares_core::CHECKPOINT_VERSION,
         "the checkpoint uses the live format version"
     );
-    for name in ["ASHP Cooler", "ASHP Heater"] {
+    for (name, expected_version) in [
+        ("ASHP Cooler", AC_CHECKPOINT_VERSION_PIN),
+        ("ASHP Heater", HEATER_CHECKPOINT_VERSION_PIN),
+    ] {
         let state = checkpoint
             .equipment_states
             .iter()
@@ -440,7 +444,7 @@ fn mid_bracket_two_stage_ideal_checkpoint_restores_bit_identically() {
                 .expect("the version token is four bytes"),
         );
         assert_eq!(
-            version, EQUIPMENT_CHECKPOINT_VERSION_PIN,
+            version, expected_version,
             "{name} keeps its pinned equipment checkpoint version"
         );
     }
