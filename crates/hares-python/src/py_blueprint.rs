@@ -9,13 +9,10 @@ use hares_input::{ParsedDefaults, ParsedHpxml, ParsedSchedule, ParsedWeather};
 use hares_types::EndUse;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyType};
+use pyo3::types::{PyDict, PyType};
 
 use crate::py_config::{PyNaturalVentilationConfig, apply_natural_ventilation_override};
-use crate::py_dwelling::{
-    PyDwelling, construct_detached, lut_provenance_to_py, resolved_zones_to_py, to_py_err,
-    warnings_to_py,
-};
+use crate::py_dwelling::{PyDwelling, construct_detached, to_py_err};
 use crate::py_enums::PyEndUse;
 use crate::py_hvac::{
     PyASHPCooler, PyASHPHeater, PyAirConditioner, PyElectricBaseboard, PyElectricBoiler,
@@ -30,6 +27,7 @@ use crate::py_inputs::{
     DefaultsArg, HpxmlArg, PyParsedDefaults, PyParsedHpxml, PyParsedSchedule, PyParsedWeather,
     ScheduleArg, WeatherArg, hpxml_arg, schedule_arg, weather_arg,
 };
+use crate::py_resolved::resolved_model_to_py;
 use crate::py_water_heater::{
     PyElectricResistanceWH, PyGasWaterHeater, PyHeatPumpWH, PyIndirectTank, PyTanklessWaterHeater,
     elec_res_wh_spec_from_py, gas_wh_spec_from_py, hpwh_spec_from_py, indirect_tank_spec_from_py,
@@ -245,16 +243,11 @@ impl PyDwellingBlueprint {
 
     /// Run the assembly alone and read the resolved model back as a dict:
     /// every construction-time check `build` runs, with no warm-up and no
-    /// step. The dict carries the site with its per-field sources, the
-    /// clock, the boundaries' layers, the zones' canonical identity and
-    /// classification, each equipment's typed parameters,
-    /// the active setpoint sources and the assembly's construction-time
-    /// warnings (one `"{source}: {message}"` string each);
-    /// `Dwelling.resolved_model()` is the fuller read-back (the equipment
-    /// entries with their setpoint labels, the windows and the
-    /// infiltration block). The blueprint is not consumed: the builder is
-    /// cloned, the frozen blueprint the clone freezes is validated and
-    /// dropped.
+    /// step. The dict is the same read-back `Dwelling.resolved_model()`
+    /// returns, including each equipment's live DER metadata
+    /// (`inverter_capacity_va` and `der_1547`). The blueprint is not
+    /// consumed: the builder is cloned, the frozen blueprint the clone
+    /// freezes is validated and dropped.
     pub fn validate(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let blueprint = self.frozen_for_readback(py, "validate")?;
         let model = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -500,150 +493,4 @@ fn py_any_to_equipment_spec(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::Equ
     let bus_id: Option<u16> = obj.getattr("electrical_bus_id")?.extract()?;
     spec.electrical_bus_id = bus_id.map(hares_types::BusId);
     Ok(spec)
-}
-
-/// The resolved model as the dict `DwellingBlueprint.validate()` returns:
-/// the site with its per-field sources, the clock, every boundary's layers,
-/// every zone's canonical identity and classification, each equipment's typed
-/// parameters, the active setpoint sources, the live ``electrical_service``
-/// (the uniform seven-key ``ResolvedElectricalServiceDict`` both read-backs
-/// share) and the assembly's construction-time warnings.
-/// `Dwelling.resolved_model()` is the fuller read-back: the same equipment
-/// names, ids, end uses and parameters, with each entry's setpoint labels,
-/// plus the windows, the infiltration block and the resolved
-/// natural-ventilation openings.
-pub(crate) fn resolved_model_to_py(
-    py: Python<'_>,
-    model: &hares_core::ResolvedModel,
-) -> PyResult<Py<PyAny>> {
-    use hares_input::hpxml::BoundaryType;
-
-    let site = PyDict::new(py);
-    for (value, name, source) in [
-        (
-            model.site.latitude_deg,
-            "latitude_deg",
-            model.site.latitude_source,
-        ),
-        (
-            model.site.longitude_deg,
-            "longitude_deg",
-            model.site.longitude_source,
-        ),
-        (
-            model.site.elevation_m,
-            "elevation_m",
-            model.site.elevation_source,
-        ),
-        (
-            model.site.utc_offset_h,
-            "utc_offset_h",
-            model.site.utc_offset_source,
-        ),
-    ] {
-        site.set_item(name, value)?;
-        site.set_item(format!("{name}_source"), source.label())?;
-    }
-
-    let clock = PyDict::new(py);
-    clock.set_item(
-        "start",
-        model.clock.start.format("%Y-%m-%dT%H:%M:%S").to_string(),
-    )?;
-    clock.set_item("utc_offset_s", model.clock.utc_offset_s)?;
-    clock.set_item("time_res_s", model.clock.time_res_s)?;
-    clock.set_item("steps", model.clock.steps)?;
-
-    let kind_label = |kind: &BoundaryType| -> String {
-        match kind {
-            BoundaryType::Wall => "Wall".to_string(),
-            BoundaryType::Roof => "Roof".to_string(),
-            BoundaryType::Floor => "Floor".to_string(),
-            BoundaryType::Window => "Window".to_string(),
-            BoundaryType::Skylight => "Skylight".to_string(),
-            BoundaryType::Door => "Door".to_string(),
-            BoundaryType::FoundationWall => "FoundationWall".to_string(),
-            BoundaryType::RimJoist => "RimJoist".to_string(),
-            BoundaryType::Slab => "Slab".to_string(),
-            BoundaryType::Other(raw) => raw.clone(),
-        }
-    };
-    let boundaries = PyList::empty(py);
-    for boundary in &model.boundaries {
-        let entry = PyDict::new(py);
-        entry.set_item("id", boundary.id.clone())?;
-        entry.set_item("kind", kind_label(&boundary.kind))?;
-        entry.set_item("area_m2", boundary.area_m2)?;
-        entry.set_item("r_effective_m2k_w", boundary.r_effective_m2k_w)?;
-        entry.set_item("films_m2k_w", boundary.films_m2k_w)?;
-        entry.set_item("c_j_k", boundary.c_j_k)?;
-        let layers = PyList::empty(py);
-        for layer in &boundary.layers {
-            let item = PyDict::new(py);
-            item.set_item("r_m2k_w", layer.r_m2k_w)?;
-            item.set_item("c_j_m2k", layer.c_j_m2k)?;
-            layers.append(item)?;
-        }
-        entry.set_item("layers", layers)?;
-        entry.set_item("lut", lut_provenance_to_py(py, boundary.lut.as_ref())?)?;
-        boundaries.append(entry)?;
-    }
-
-    // The active setpoint source per side, copied from the equipment specs
-    // the schedule resolution stamped (`SetpointSource`, the inputs ledger's
-    // setpoint-source rule): every HVAC spec on a side agrees, so the first
-    // non-None is the side's source, `None` when no side source resolved.
-    let side_source = |side: fn(
-        &hares_core::resolved::ResolvedEquipment,
-    ) -> &Option<hares_input::SetpointSource>|
-     -> Option<hares_input::SetpointSource> {
-        model.equipment.iter().find_map(|e| side(e).clone())
-    };
-
-    let setpoints = PyDict::new(py);
-    for (side, source) in [
-        ("heating", side_source(|e| &e.heating_setpoint)),
-        ("cooling", side_source(|e| &e.cooling_setpoint)),
-    ] {
-        match source {
-            Some(s) => {
-                let json = serde_json::to_value(&s)
-                    .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
-                setpoints.set_item(side, crate::py_tariff::json_value_to_py(py, &json)?)?;
-            }
-            None => setpoints.set_item(side, py.None())?,
-        }
-    }
-
-    let equipment = PyList::empty(py);
-    for eq in &model.equipment {
-        let entry = PyDict::new(py);
-        entry.set_item("name", eq.name.clone())?;
-        entry.set_item("id", eq.id.0)?;
-        entry.set_item("end_use", eq.end_use.as_str())?;
-        let parameters = PyList::empty(py);
-        for p in &eq.parameters {
-            let parameter = PyDict::new(py);
-            parameter.set_item("name", p.name)?;
-            parameter.set_item("value", p.value)?;
-            parameter.set_item("unit", p.unit.symbol())?;
-            parameters.append(parameter)?;
-        }
-        entry.set_item("parameters", parameters)?;
-        equipment.append(entry)?;
-    }
-
-    let out = PyDict::new(py);
-    out.set_item("site", site)?;
-    out.set_item("clock", clock)?;
-    out.set_item("zones", resolved_zones_to_py(py, &model.zones)?)?;
-    out.set_item(
-        "electrical_service",
-        crate::utils::resolved_electrical_service_to_py(py, &model.electrical_service)?,
-    )?;
-    out.set_item("boundaries", boundaries)?;
-    out.set_item("equipment", equipment)?;
-    out.set_item("setpoints", setpoints)?;
-    out.set_item("warnings", warnings_to_py(py, &model.warnings)?)?;
-    Ok(out.into_any().unbind())
 }

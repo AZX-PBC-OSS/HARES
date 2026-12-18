@@ -1,8 +1,7 @@
 //! The resolved-parameter read-back's acceptance tests: the parameters the
 //! physics actually uses, read back from the built dwelling, each with the
-//! value the assembly resolved. The read-back is computed at assembly,
-//! after defaults, autosizing and overrides, before warm-up, so the value
-//! before the first step is the value after a full run.
+//! value the assembly resolved. Assembly-time parameters do not move while
+//! stepping; live roster and DER operations refresh their own metadata.
 
 use std::path::{Path, PathBuf};
 
@@ -11,12 +10,21 @@ use hares_core::{
     Dwelling, DwellingBlueprint, DwellingConfig, DwellingSettings, RValueSource, SideRatioSource,
     WindowHeightSource,
 };
+use hares_equipment::der1547::GridCode;
+use hares_equipment::{
+    DerUpdate, Equipment, EquipmentConfig, EquipmentRegistry, GasFurnaceConfig, PvConfig,
+};
 use hares_input::hpxml::ZoneType;
 use hares_input::{
     DefaultsSource, InputSource, RowSelection, SetpointSource, SimulationConfig,
     SiteLocationOverride, WeatherInput,
 };
 use hares_physics::solar::OverhangGeometry;
+use hares_types::{EndUse, InverterPriority};
+use serde_json::json;
+
+mod common;
+use common::multi_der_names;
 
 #[path = "../../../tests/support/denver_offset.rs"]
 mod denver_offset;
@@ -3480,4 +3488,437 @@ fn resolved_model_electrical_service_tracks_live_service_updates() {
     assert_eq!(upgraded.main_breaker_a, Some(200));
     assert_eq!(upgraded.busbar_rating_a, Some(225));
     assert_eq!(dwelling.resolved_model().electrical_service, upgraded);
+}
+
+/// The resolved entry for `name` from the dwelling's read-back.
+fn resolved_entry<'a>(
+    dwelling: &'a Dwelling,
+    name: &str,
+) -> &'a hares_core::resolved::ResolvedEquipment {
+    dwelling
+        .resolved_model()
+        .equipment
+        .iter()
+        .find(|entry| entry.name == name)
+        .unwrap_or_else(|| panic!("resolved equipment '{name}' not found"))
+}
+
+fn replacement_equipment_snapshot(
+    dwelling: &Dwelling,
+    name: &str,
+) -> Option<hares_core::resolved::ResolvedDer1547> {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == name)
+        .and_then(|eq| eq.resolved_der())
+}
+
+/// The DER read-back is populated at assembly (live rating, resolved
+/// grid-code profile and priority, and the resolved curves), and stays
+/// `None` for non-DER equipment. Live updates preserve assembly-time
+/// parameters; equipment replacement rebuilds the whole entry.
+#[test]
+fn resolved_model_der_metadata_refreshes_across_update_and_replace() {
+    let profile = common::der_voltage_profile(0.0);
+    let mut dwelling =
+        common::build_multi_der_dwelling("2023-06-01T12:00:00-07:00", 3600, 900, &profile);
+    let names = multi_der_names(&dwelling);
+    let der_names = [&names.0, &names.1, &names.2];
+
+    for (name, expected_va) in [(&names.0, 5000.0), (&names.1, 7000.0), (&names.2, 6500.0)] {
+        let equipment = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == *name)
+            .unwrap_or_else(|| panic!("{name} is on the roster"));
+        let entry = resolved_entry(&dwelling, name);
+        assert_eq!(entry.inverter_capacity_va, Some(expected_va), "{name}");
+        assert_eq!(entry.inverter_capacity_va, equipment.inverter_capacity_va());
+        let resolved_der = equipment
+            .resolved_der()
+            .unwrap_or_else(|| panic!("{name} reports its grid-code layer"));
+        assert_eq!(entry.der_1547, Some(resolved_der), "{name}");
+        assert_eq!(resolved_der.grid_code, GridCode::Ieee1547CatII);
+        assert_eq!(resolved_der.inverter_priority, InverterPriority::Var);
+        assert!(resolved_der.volt_var.is_some());
+        assert!(resolved_der.volt_watt.is_some());
+    }
+    for entry in &dwelling.resolved_model().equipment {
+        if der_names.iter().any(|name| **name == entry.name) {
+            continue;
+        }
+        assert_eq!(entry.inverter_capacity_va, None, "{}", entry.name);
+        assert_eq!(entry.der_1547, None, "{}", entry.name);
+    }
+
+    let parameters_before: Vec<_> = dwelling
+        .resolved_model()
+        .equipment
+        .iter()
+        .map(|entry| entry.parameters.clone())
+        .collect();
+    let updated_settings: hares_equipment::Der1547Settings = serde_json::from_value(json!({
+        "category": "III",
+        "volt_watt": {"open_loop_response_time_s": 0.0},
+        "priority": "Watt",
+    }))
+    .expect("the replacement settings parse");
+    for (name, capacity_va) in [(&names.0, 5300.0), (&names.1, 7400.0), (&names.2, 6800.0)] {
+        dwelling
+            .update_der(
+                name,
+                &DerUpdate {
+                    inverter_capacity_va: Some(capacity_va),
+                    der_1547: Some(Some(updated_settings.clone())),
+                },
+            )
+            .expect("the live update succeeds");
+        let entry = resolved_entry(&dwelling, name);
+        assert_eq!(entry.inverter_capacity_va, Some(capacity_va), "{name}");
+        let resolved_der = entry.der_1547.expect("the updated layer resolves");
+        assert_eq!(resolved_der.grid_code, GridCode::Ieee1547CatIII);
+        assert_eq!(resolved_der.inverter_priority, InverterPriority::Watt);
+        assert!(resolved_der.volt_var.is_none());
+        assert!(resolved_der.volt_watt.is_some());
+    }
+    for (idx, entry) in dwelling.resolved_model().equipment.iter().enumerate() {
+        assert_eq!(
+            entry.parameters, parameters_before[idx],
+            "{}: live DER updates leave resolved_parameters untouched",
+            entry.name
+        );
+    }
+
+    // Replacing the PV with a freshly built array refreshes its whole
+    // resolved entry: name, identity, parameters and live DER metadata.
+    let non_pv_entries_before: Vec<_> = dwelling
+        .resolved_model()
+        .equipment
+        .iter()
+        .filter(|entry| entry.name != names.0)
+        .cloned()
+        .collect();
+    let old_pv_id = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == names.0)
+        .expect("PV is on the roster")
+        .descriptor()
+        .id;
+    let replacement_name = "PV Replacement".to_string();
+    let replacement_config = PvConfig {
+        equipment_id: None,
+        zone_id: None,
+        capacity_w: 4500.0,
+        tilt_deg: Some(20.0),
+        azimuth_deg: Some(180.0),
+        mount_location: hares_equipment::PvMountLocation::Roof,
+        attached_boundary_id: None,
+        module_type: None,
+        noct_c: None,
+        array_type: None,
+        system_losses_fraction: Some(0.14),
+        inverter_efficiency: Some(0.96),
+        inverter_capacity_w: None,
+        inverter_capacity_va: Some(5400.0),
+        power_factor: None,
+        export_limit_w: None,
+        surface_resolution_deg: None,
+        sam_lut_path: None,
+        soiling: None,
+        shading: None,
+        iam: None,
+        inverter_model: None,
+        bifacial: None,
+        arrays: None,
+        der_1547: Some(updated_settings),
+    };
+    let config = EquipmentConfig::from_typed(
+        replacement_name.clone(),
+        "PV".to_string(),
+        replacement_config,
+    )
+    .expect("the replacement PV config builds");
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initialises against the live environment");
+    dwelling
+        .replace_equipment(&names.0, replacement)
+        .expect("the replacement joins the roster");
+
+    let replacement_equipment = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == replacement_name)
+        .expect("the replacement is on the roster");
+    let entry = resolved_entry(&dwelling, &replacement_name);
+    assert_eq!(entry.id, replacement_equipment.descriptor().id);
+    assert_ne!(
+        entry.id, old_pv_id,
+        "the replacement receives a fresh identity"
+    );
+    assert_eq!(entry.end_use, replacement_equipment.descriptor().end_use);
+    assert_eq!(entry.inverter_capacity_va, Some(5400.0));
+    assert_eq!(
+        entry.inverter_capacity_va,
+        replacement_equipment.inverter_capacity_va()
+    );
+    assert_eq!(entry.der_1547, replacement_equipment.resolved_der());
+    let nameplate = entry
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "nameplate_w")
+        .expect("the replacement reports its nameplate");
+    assert_eq!(nameplate.value, 4500.0);
+    let non_pv_entries_after: Vec<_> = dwelling
+        .resolved_model()
+        .equipment
+        .iter()
+        .filter(|entry| entry.name != replacement_name)
+        .cloned()
+        .collect();
+    assert_eq!(
+        non_pv_entries_after, non_pv_entries_before,
+        "the replacement refreshes only its own resolved entry"
+    );
+
+    // Removing and re-adding the replacement keeps the entry aligned too.
+    let removed = dwelling
+        .remove_equipment(&replacement_name)
+        .expect("the replacement removes");
+    assert!(
+        dwelling
+            .resolved_model()
+            .equipment
+            .iter()
+            .all(|entry| entry.name != replacement_name),
+        "the removed equipment leaves the resolved model with it"
+    );
+    dwelling
+        .add_equipment(removed)
+        .expect("the replacement re-joins the roster");
+    let entry = resolved_entry(&dwelling, &replacement_name);
+    assert_eq!(entry.inverter_capacity_va, Some(5400.0));
+    assert_eq!(
+        entry.der_1547,
+        replacement_equipment_snapshot(&dwelling, &replacement_name)
+    );
+}
+
+/// Replacement preserves the spec's setpoint sources only when the new
+/// equipment reuses the old name; a renamed replacement has no source spec.
+#[test]
+fn resolved_model_replacement_preserves_setpoints_only_in_kind() {
+    let mut dwelling =
+        Dwelling::from_config(config(&fixture("base.xml"))).expect("the base dwelling builds");
+    let heating_before = resolved_entry(&dwelling, "Gas Furnace")
+        .heating_setpoint
+        .clone();
+    assert!(heating_before.is_some());
+
+    let env = dwelling.latest_env().clone();
+    let replacement = |name: &str, capacity_w: f64| {
+        let config = EquipmentConfig::from_typed(
+            name.to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                afue: 0.9,
+                capacity_w,
+                fan_power_w: Some(0.0),
+                zone_id: Some(1),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .expect("the replacement furnace config builds");
+        let mut equipment = EquipmentRegistry::new()
+            .create("Gas Furnace", config.clone())
+            .expect("the replacement furnace creates");
+        equipment
+            .init(&config, &env)
+            .expect("the replacement furnace initializes");
+        equipment
+    };
+
+    dwelling
+        .replace_equipment("Gas Furnace", replacement("Gas Furnace", 12_000.0))
+        .expect("the in-kind replacement joins");
+    let in_kind = resolved_entry(&dwelling, "Gas Furnace");
+    assert_eq!(in_kind.heating_setpoint, heating_before);
+    assert_eq!(
+        parameter(dwelling.resolved_model(), "Gas Furnace", "rated_capacity_w").value,
+        12_000.0
+    );
+
+    dwelling
+        .replace_equipment("Gas Furnace", replacement("Replacement Furnace", 14_000.0))
+        .expect("the renamed replacement joins");
+    let renamed = resolved_entry(&dwelling, "Replacement Furnace");
+    assert_eq!(renamed.heating_setpoint, None);
+    assert_eq!(renamed.cooling_setpoint, None);
+    assert_eq!(
+        parameter(
+            dwelling.resolved_model(),
+            "Replacement Furnace",
+            "rated_capacity_w"
+        )
+        .value,
+        14_000.0
+    );
+}
+
+/// A same-name replacement keeps only setpoint sources for thermostat axes
+/// the new equipment actually serves.
+#[test]
+fn resolved_model_replacement_drops_setpoints_the_replacement_does_not_serve() {
+    let mut dwelling =
+        Dwelling::from_config(config(&fixture("base.xml"))).expect("the base dwelling builds");
+    assert!(
+        resolved_entry(&dwelling, "Gas Furnace")
+            .heating_setpoint
+            .is_some()
+    );
+
+    let mut raw: std::collections::HashMap<String, hares_equipment::config::ConfigValue> =
+        std::collections::HashMap::new();
+    raw.insert("power_schedule_source".to_string(), "constant".into());
+    raw.insert("power_constant_w".to_string(), 100.0.into());
+    raw.insert("sensible_gain_fraction".to_string(), 0.0.into());
+    raw.insert("zone_id".to_string(), 1.0.into());
+    let config = EquipmentConfig::raw("Gas Furnace".to_string(), "ScheduledLoad".to_string(), raw);
+    let mut replacement = hares_equipment::scheduled_load::ScheduledLoad::new(
+        config.clone(),
+        EndUse::LIGHTING,
+        "Lighting",
+    );
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement load initialises");
+    dwelling
+        .replace_equipment("Gas Furnace", Box::new(replacement))
+        .expect("the cross-class replacement joins");
+
+    let entry = resolved_entry(&dwelling, "Gas Furnace");
+    assert_eq!(entry.end_use, EndUse::LIGHTING);
+    assert_eq!(entry.heating_setpoint, None);
+    assert_eq!(entry.cooling_setpoint, None);
+}
+
+/// Bulk roster removals keep the resolved entries aligned with the surviving
+/// equipment, so a later DER update still refreshes the intended entry.
+#[test]
+fn resolved_model_tracks_end_use_removals_and_clear() {
+    let profile = common::der_voltage_profile(0.0);
+    let mut dwelling =
+        common::build_multi_der_dwelling("2023-06-01T12:00:00-07:00", 3600, 900, &profile);
+    let names = multi_der_names(&dwelling);
+    let entries_before = dwelling.resolved_model().equipment.clone();
+
+    let removed = dwelling
+        .remove_equipment_by_end_use(&[EndUse::PV, EndUse::EV])
+        .expect("the PV and EV remove by end use");
+    assert_eq!(removed, 2);
+    let live_names: Vec<_> = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| eq.descriptor().name.as_str())
+        .collect();
+    let resolved_names: Vec<_> = dwelling
+        .resolved_model()
+        .equipment
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(resolved_names, live_names);
+    for entry in &dwelling.resolved_model().equipment {
+        let before = entries_before
+            .iter()
+            .find(|before| before.name == entry.name)
+            .expect("every surviving entry was present before removal");
+        assert_eq!(entry, before, "{} survives unchanged", entry.name);
+    }
+
+    dwelling
+        .update_der(
+            &names.1,
+            &DerUpdate {
+                inverter_capacity_va: Some(7_600.0),
+                der_1547: None,
+            },
+        )
+        .expect("the surviving battery accepts a rating update");
+    assert_eq!(
+        resolved_entry(&dwelling, &names.1).inverter_capacity_va,
+        Some(7_600.0),
+        "the update follows the battery to its shifted roster index"
+    );
+
+    dwelling.clear_equipment().expect("the roster clears");
+    assert!(dwelling.equipment().is_empty());
+    assert!(dwelling.resolved_model().equipment.is_empty());
+}
+
+/// A unidirectional EV reports its live EVSE apparent-power rating in
+/// `inverter_capacity_va` with `der_1547: None`, allows rating-only live
+/// updates via `update_der`, and rejects installing a `der_1547` profile.
+#[test]
+fn resolved_model_unidirectional_ev_reports_evse_va_and_rejects_der_1547() {
+    let config = common::cz6b_der_config(
+        common::multi_der_simulation_config("2023-06-01T12:00:00-07:00", 3600, 900),
+        Some(json!({
+            "Battery": {
+                "bms_mode": "\"Manual\"",
+            },
+            "Electric Vehicle": {
+                "driver_mode": "Manual",
+                "v2g_enabled": false,
+                "v2l_enabled": false,
+                "charger_capacity_va": 11_500.0,
+            }
+        })),
+    );
+    let mut dwelling = Dwelling::from_config(config).expect("unidirectional EV dwelling builds");
+    let ev_name = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type == "EV")
+        .expect("EV present on roster")
+        .descriptor()
+        .name
+        .clone();
+
+    let entry = resolved_entry(&dwelling, &ev_name);
+    assert_eq!(entry.inverter_capacity_va, Some(11_500.0));
+    assert_eq!(entry.der_1547, None);
+
+    let changed = dwelling
+        .update_der(
+            &ev_name,
+            &DerUpdate {
+                inverter_capacity_va: Some(9_600.0),
+                der_1547: None,
+            },
+        )
+        .expect("unidirectional EV accepts a live EVSE apparent-power rating update");
+    assert!(changed);
+    let updated = resolved_entry(&dwelling, &ev_name);
+    assert_eq!(updated.inverter_capacity_va, Some(9_600.0));
+    assert_eq!(updated.der_1547, None);
+
+    let settings: hares_equipment::Der1547Settings =
+        serde_json::from_value(json!({"category": "III"})).expect("settings parse");
+    let err = dwelling
+        .update_der(
+            &ev_name,
+            &DerUpdate {
+                inverter_capacity_va: None,
+                der_1547: Some(Some(settings)),
+            },
+        )
+        .expect_err("unidirectional EV rejects installing a der_1547 layer");
+    assert!(err.to_string().contains("no export"), "{err}");
+    assert_eq!(resolved_entry(&dwelling, &ev_name).der_1547, None);
 }

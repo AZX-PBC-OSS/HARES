@@ -471,6 +471,53 @@ fn der1547_as_nzs_storage_response_curtails_ev_charging() {
     );
 }
 
+/// A storage profile can keep charging after its export function trips.
+/// The charge leg's frequency-droop anchor is legitimate live state while
+/// the export trip remains latched, so the checkpoint must restore it.
+#[test]
+fn a_tripped_storage_profile_charge_step_remains_checkpoint_restorable() {
+    let settings = crate::der1547::Der1547Settings::from_grid_code(
+        crate::der1547::GridCode::AsNzs4777_2RegionA,
+    );
+    let config = v2g_config_with_der1547(Some(settings));
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &nominal).expect("init");
+    command_v2g_discharge(&mut ev, 3000.0);
+
+    let mut sag = nominal.clone();
+    sag.grid.voltage_pu = 0.6;
+    let mut ports = PortSlots::default();
+    ev.step(&sag, Duration::from_secs(900), &mut ports)
+        .expect("the export trips");
+    assert_eq!(ev.telemetry().get(tk::DER1547_TRIPPED), Some(1.0));
+
+    ev.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 3000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("charge setpoint");
+    let mut high_f = nominal.clone();
+    high_f.grid.frequency_hz = 51.5;
+    let mut ports = PortSlots::default();
+    ev.step(&high_f, Duration::from_secs(60), &mut ports)
+        .expect("the load-side charge continues");
+    assert!(ev.telemetry().get(tk::ACTIVE_POWER_KW).unwrap() > 0.0);
+    assert_eq!(ev.telemetry().get(tk::DER1547_TRIPPED), Some(1.0));
+
+    let state = ev.save_state().expect("the live state saves");
+    let mut restored = Ev::new(config.clone());
+    restored.init(&config, &nominal).expect("init");
+    restored
+        .load_state(&state)
+        .expect("a state the live EV produced must restore");
+    assert_eq!(restored.save_state().expect("the state saves"), state);
+}
+
 /// EN 50549-1 storage uses the Generic curve on the charge leg too: at
 /// 49.30 Hz the under-frequency reference removes 0.2 pu from the 3,000 W
 /// charge on the fixture's 5,000 W inverter rating.

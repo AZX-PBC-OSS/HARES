@@ -196,38 +196,51 @@ A malformed `"zip"` override is a hard configuration error at dwelling build tim
 For equipment that supports reactive control (PV, battery, EV):
 
 1. **`q_setpoint_var`** (`Option<f64>`, from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_var`): absolute override, passed through as-commanded. Positive = absorbing vars, negative = supplying vars. A commanded `0.0` is a real override (`Some(0.0)`) that forces Q = 0 over any pf < 1 baseline - `None` means "no override", not zero.
-2. **PowerFactorSetpoint-updated `power_factor`**: sets the displacement power factor and clears `q_setpoint_var` to `None`, so future steps use the updated pf for baseline computation.
-3. **Baseline ZIP `pf`** (from config sidecar → class defaults → 1.0): static pf producing `Q = P · tan(acos(pf))` at reference voltage.
+2. **PowerFactorSetpoint-updated `power_factor`**: sets the displacement power factor, selects the explicit power-factor authority, and clears `q_setpoint_var` to `None`.
+3. **Autonomous response**: on PV, battery, and EV, a configured IEEE 1547-2018 Volt-VAR curve (see [pv.md](./pv.md), [battery.md](./battery.md), [ev.md](./ev.md)); otherwise the baseline ZIP `pf` (from config sidecar → class defaults → 1.0), a static pf producing `Q = P · tan(acos(pf))` at reference voltage.
+
+`ReactiveModeRelease` (PV, battery, and EV) returns to tier 3: it restores the
+config's displacement power factor and hands reactive control back to the
+Volt-VAR curve, ramping from the reactive power the inverter last delivered so
+the transfer is bumpless.
+
+On the RL action path, an `ActionPlan` `ReactiveSetpoint` layout accepts the
+optional discrete `release` column (`0` commands the row's `var`, `1` emits
+`ReactiveModeRelease`); a value outside the exact integers `0` and `1` is
+refused before any dwelling changes.
 
 On PV (generator at pf < 1), the baseline path produces negative Q (supplying vars): `bus_q_var = -|P_gen| · tan(acos(pf))` (see the `bus_q_var` computation in `pv/mod.rs`).
 
-On battery and EV, reactive power is clamped to respect the inverter's apparent-power rating: `|Q| ≤ sqrt(max(0, S² − P²))` with active-power priority - real power is never curtailed to make room for reactive (the kVA clamp in `battery/mod.rs` `step()` and `ev/mod.rs` `compute_reactive_var()`).
+Without a configured voltage response or explicit inverter priority, battery and EV keep the legacy active-power-priority clamp `|Q| ≤ sqrt(max(0, S² − P²))` - real power is never curtailed to make room for reactive (the kVA clamp in `battery/mod.rs` `step()` and `ev/mod.rs` `compute_reactive_var()`). With a configured voltage response, an explicit profile `priority`, or `InverterPriorityMode`, they enforce the continuous pre-commit VA circle under the resolved `Watt`/`Var`/`Cpf` priority, so a `Var` or `Cpf` priority may curtail active power before the energy commit.
 
 ## Per-Equipment Reactive Behaviour
 
 ### PV
 
-- Supports `ReactiveSetpoint`, `PowerFactorSetpoint`, and `PowerSetpoint.reactive_power_var`
+- Supports `ReactiveSetpoint`, `PowerFactorSetpoint`, `PowerSetpoint.reactive_power_var`, `ReactiveModeRelease` and `InverterPriorityMode`
 - Unified sign convention: one signed bus Q used identically on port, CoreOutput, and telemetry (no negation)
 - At pf=1.0 (default): Q=0, unchanged from pre-PF behaviour
-- Config fields: `power_factor` (default 1.0), `inverter_capacity_va`
+- Config fields: `power_factor` (default 1.0), `inverter_capacity_va` (default: the effective active-power rating), `der_1547`
+- With a configured `volt_var` curve the autonomous response is the IEEE 1547-2018 Volt-VAR droop rather than the baseline pf, and the apparent-power limit is the continuous VA circle under the profile's inverter priority ([pv.md](./pv.md))
+- Checkpoint version 8 persists the live apparent rating, priority pin, reactive mode, last published `q_source`, and controller snapshot; restore replaces the destination's previous DER telemetry and zeroes the restore-instant AC/DC/reactive flows and loss accounts, and `update_der` mutates rating and grid-code profile atomically
 
 ### Battery
 
-- Supports `ReactiveSetpoint`, `PowerFactorSetpoint`, and `PowerSetpoint.reactive_power_var`
-- `PowerFactorSetpoint` clears the `q_setpoint_var` override to `None` (same as PV)
-- kVA clamp with active-power priority: real power is never reduced for reactive
-- Config fields in `BatteryConfig` (SI): `power_factor` (default 1.0), `inverter_capacity_va` (default `max(max_charge_w, max_discharge_w)`)
+- Supports `ReactiveSetpoint`, `PowerFactorSetpoint`, `PowerSetpoint.reactive_power_var`, `ReactiveModeRelease`, and `InverterPriorityMode`
+- `PowerFactorSetpoint` clears the `q_setpoint_var` override to `None` (same as PV); `ReactiveModeRelease` returns to the autonomous response or baseline pf
+- Grid-code `der_1547` Volt-VAR and signed storage Volt-Watt with the continuous pre-commit VA circle when configured; otherwise the legacy active-power-priority kVA clamp (see [battery.md](./battery.md))
+- Config fields in `BatteryConfig` (SI): `power_factor` (default 1.0), `inverter_capacity_va` (default `inverter_ac_limit_w` for a hybrid, otherwise `max(max_charge_w, max_discharge_w)`), `der_1547`
 - Charging battery at pf < 1 produces positive Q (absorbing vars); discharging at pf < 1 produces negative Q (supplying vars baseline — follows the sign of P)
+- Checkpoint version 7 persists the live apparent rating, priority pin, reactive mode, reactive-online state, published `q_source`, and controller snapshot; restore rebuilds the DER telemetry from that snapshot and zeroes the destination's previous restore-instant flows, and `update_der` mutates rating and grid-code profile atomically
 
 ### EV
 
-- Supports `ReactiveSetpoint`, `PowerFactorSetpoint`, and `PowerSetpoint.reactive_power_var` - same smart-inverter var control as the battery (IEEE 1547-2018 / SAE J3072)
-- `PowerFactorSetpoint` clears the `q_setpoint_var` override to `None` (same as battery)
-- kVA clamp with active-power priority: real power is never reduced for reactive
-- Config fields in `EvConfig` (SI): `power_factor` (default 1.0 for PFC unity bit-identical baseline), `charger_capacity_va` (default `max(max_charging_power_w, v2g_max_discharge_w, v2l_max_discharge_w)`)
+- Supports `ReactiveSetpoint`, `PowerFactorSetpoint`, `PowerSetpoint.reactive_power_var`, `ReactiveModeRelease`, and `InverterPriorityMode` - same smart-inverter var control as the battery (IEEE 1547-2018 / SAE J3072)
+- `PowerFactorSetpoint` clears the `q_setpoint_var` override to `None` (same as battery); `ReactiveModeRelease` returns to the autonomous response or baseline pf
+- `der_1547` supports Volt-VAR and signed storage Volt-Watt for V2G, Volt-VAR only for V2L-only, and is rejected for unidirectional EVs; the continuous pre-commit VA circle applies when a voltage response or explicit priority is configured, while the legacy active-power-priority clamp covers default no-curve runs (see [ev.md](./ev.md))
+- Config fields in `EvConfig` (SI): `power_factor` (default 1.0 for PFC unity bit-identical baseline), `charger_capacity_va` (default `max(max_charging_power_w, v2g_max_discharge_w, v2l_max_discharge_w)`), `der_1547`
 - Charging EV at pf < 1 produces positive Q (absorbing vars); V2G/V2L discharge at pf < 1 produces negative Q (supplying vars — baseline sign follows P)
-- Checkpoint version 3 persists `q_setpoint_var` (`Option<f64>`) and `power_factor`; `q_setpoint_var` resets to 0.0 on load (recomputed on next step)
+- Checkpoint version 12 persists the live apparent rating, priority pin, reactive mode, `q_setpoint_var` and its source, `power_factor`, the reactive-online state, the published `q_source`, and the controller snapshot; off-home checkpoints serialize zero residential output and `Off` mode without rewriting the live last-step outcome, while heater draw is kept only for a supplied away session, and `update_der` mutates rating and grid-code profile atomically
 
 ### Generator
 
@@ -258,6 +271,7 @@ The resolved ZIP is inspectable (read-only; never influences stepping or Q):
 
 - **Rust**: `Equipment::resolved_zip() -> Option<ResolvedZip>` (`crates/hares-equipment/src/lib.rs`) returns the *primary* resolved ZIP plus its regime, the one a user `"zip"` override retargets. Typed equipment returns the init-resolved class row (governing, `real_power_zip_applies = true`: the row's real coefficients scale the physics-computed draw at the bus voltage); scheduled and event loads return a governing ZIP (`real_power_zip_applies = true`: their scheduled draw is scaled by the real-power polynomial at the bus voltage); battery/EV/PV synthesize a constant-power reactive-only ZIP carrying the *current* effective pf (config baseline, later mutated by `PowerFactorSetpoint`, `real_power_zip_applies = false`); `None` means no electrical ZIP concept (generator, protocol bridge, indirect tank). HVAC secondary component ZIPs (fan/loop pump) are not exposed.
 - **Python**: `Equipment.resolved_zip` property and `Dwelling.equipment_zip(name)` both return a dict with keys `zp`/`ip`/`pp`/`zq`/`iq`/`pq`/`pf`/`v0`/`real_power_zip_applies` (or `None`); `equipment_zip` raises `ValueError` for an unknown name. `real_power_zip_applies` distinguishes a governing real side (`True`: the published real coefficients scale real power at the bus voltage, for scheduled/event loads and typed physics equipment) from the DER reactive-only view (`False`: real power comes from the equipment's own controller and only the reactive coefficients apply). Anything computing voltage sensitivity from the published real coefficients must check the flag first.
+- **Python DER live update and read-back**: `Dwelling.update_der(name, inverter_capacity_va=..., der_1547=...)` atomically updates a live DER's apparent-power rating and/or grid-code profile (`der_1547=None` removes the layer; omitting it leaves the layer untouched) and returns whether anything changed. Empty, unknown-keyword, bool, non-finite, tripped-disable, non-DER and `CustomEquipment` requests fail closed without mutation. A rating below the active-power rating is rejected for PV/Battery, and for EV while a grid-code layer remains; removing an EV's layer may restore its legacy lower-rated active-power-priority regime. The live `inverter_capacity_va` and `der_1547` read back on each `ResolvedEquipment` entry of `Dwelling.resolved_model()` and `DwellingBlueprint.validate()`, and survive dwelling checkpoints and envelope version 2 `HARESFS` fleet snapshots. `Dwelling.update_der` does not exist as a separate fleet-wide call; `SteppableFleet` restores and rolls back those live DER states from its snapshot.
 
 ### Premise-level ZIP
 
@@ -283,7 +297,6 @@ These are documented as potential enhancements, not currently implemented:
 - **Load-dependent PF**: compressors do not maintain constant pf across the full load range; a PLR-dependent pf curve would improve accuracy at part load
 - **Per-speed PF in multi-speed heat pumps**: each compressor speed stage could carry its own pf
 - **Per-component PF splitting for the HPWH**: HVAC per-component splitting has landed (see [HVAC (all types)](#hvac-all-types) and `crates/hares-equipment/src/hvac/reactive.rs`); the HPWH still folds one lab-blended 0.97 over compressor + backup + fan, so resistive HPWH backup power is assigned the blended pf and produces a (small) phantom-kvar artifact during backup events
-- **PV-style priority modes on battery**: Watt/Var/Cpf inverter priority modes (currently only active-power priority clamping is implemented)
 
 ## Source Files
 
@@ -295,4 +308,6 @@ These are documented as potential enhancements, not currently implemented:
 | `crates/hares-equipment/src/battery/config.rs` | `BatteryConfig.power_factor`, `BatteryConfig.inverter_capacity_va` |
 | `crates/hares-equipment/src/ev/config.rs` | `EvConfig.power_factor`, `EvConfig.charger_capacity_va` |
 | `crates/hares-equipment/src/ev/mod.rs` | `Ev::compute_reactive_var()`, `Ev::apply_control_unchecked()` |
+| `crates/hares-python/src/py_dwelling.rs` | `PyDwelling::update_der` Python binding |
+| `crates/hares-python/src/py_resolved.rs` | Unified resolved-model read-back serialization for `Dwelling.resolved_model()` and `DwellingBlueprint.validate()` |
 | `defaults/zip_parameters.toml` | TOML mirror of class table (drift-tested against `zip_defaults_for_class()`) |

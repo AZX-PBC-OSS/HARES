@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hares_equipment::{ComponentRollback, Equipment, EquipmentConfig, apply_identity_write};
+use hares_equipment::{
+    ComponentRollback, Equipment, EquipmentConfig, EquipmentRollback, apply_identity_write,
+};
 use hares_types::rng::RngStream;
 use hares_types::{
     BusId, CoreOutput, ElectricalService, EnvironmentState, EquipmentDescriptor, EquipmentId,
@@ -1724,8 +1726,14 @@ impl Equipment for PyEquipmentAdapter {
         }
     }
 
-    fn rollback_state(&mut self, state: &[u8]) -> ComponentRollback {
-        self.load_state_inner(state)
+    fn rollback_state(&mut self, state: &EquipmentRollback) -> ComponentRollback {
+        let Some(bytes) = state.as_bytes() else {
+            return ComponentRollback::Corrupted(HaresError::Equipment(format!(
+                "equipment '{}': rollback snapshot kind mismatch for equipment {:?}: expected raw bytes",
+                self.descriptor.name, self.descriptor.id
+            )));
+        };
+        self.load_state_inner(bytes)
     }
 }
 
@@ -3479,7 +3487,7 @@ model = RollbackModel()
             adapter.core_output = electric_output();
 
             // 1. Clean rollback returns Restored.
-            let saved = adapter.save_state().expect("save_state");
+            let saved = adapter.save_rollback_state().expect("save_rollback_state");
             let outcome = adapter.rollback_state(&saved);
             assert!(
                 matches!(outcome, ComponentRollback::Restored),
@@ -3490,7 +3498,9 @@ model = RollbackModel()
             //    and restores the mutated attribute back to the pre-restore value.
             obj.setattr("value", 20).expect("set value=20");
             obj.setattr("fail_load", true).expect("enable fail_load");
-            let saved_fail = adapter.save_state().expect("save_state before hook fail");
+            let saved_fail = adapter
+                .save_rollback_state()
+                .expect("save_rollback_state before hook fail");
             let outcome = adapter.rollback_state(&saved_fail);
             assert!(
                 matches!(outcome, ComponentRollback::RestoredWithHookError(_)),
@@ -3523,7 +3533,8 @@ model = RollbackModel()
             let _ = crate::py_bridge::take_py_error(&slot);
 
             // 4. Corrupt envelope bytes return Corrupted before invoking the hook.
-            let outcome = adapter.rollback_state(b"not-a-valid-blob");
+            let outcome = adapter
+                .rollback_state(&EquipmentRollback::from_bytes(b"not-a-valid-blob".to_vec()));
             assert!(
                 matches!(outcome, ComponentRollback::Corrupted(_)),
                 "corrupt envelope must return Corrupted, got: {outcome:?}"
@@ -3610,7 +3621,7 @@ model = SlotsRollbackModel()
 
             // 1. A __slots__-only subclass whose rollback load_state succeeds
             //    still returns ComponentRollback::Restored.
-            let saved = adapter.save_state().expect("save_state");
+            let saved = adapter.save_rollback_state().expect("save_rollback_state");
             obj.setattr("value", 99).expect("mutate slot value");
             let outcome = adapter.rollback_state(&saved);
             assert!(
@@ -3632,7 +3643,9 @@ model = SlotsRollbackModel()
             //    restoring the mirrored base mode.
             obj.setattr("value", 20).expect("set value=20");
             obj.setattr("fail_load", true).expect("enable fail_load");
-            let saved_fail = adapter.save_state().expect("save_state before hook fail");
+            let saved_fail = adapter
+                .save_rollback_state()
+                .expect("save_rollback_state before hook fail");
             adapter
                 .write_base_mode(OperatingMode::Cooling)
                 .expect("overwrite base mode before rollback");

@@ -354,6 +354,9 @@ def test_infer_signal_type_covers_the_expanded_vocabulary():
     from hares.rl.gym_env import _infer_signal_type
 
     assert _infer_signal_type(["var"]) == "ReactiveSetpoint"
+    assert _infer_signal_type(["var", "release"]) == "ReactiveSetpoint"
+    with pytest.raises(ValueError, match='requires a "var" field'):
+        _infer_signal_type(["release"])
     assert _infer_signal_type(["mode"]) == "ModeOverride"
     assert _infer_signal_type(["level"]) == "DemandResponse"
     with pytest.raises(ValueError, match='requires a "level" field'):
@@ -367,6 +370,18 @@ def test_infer_signal_type_covers_the_expanded_vocabulary():
     assert _infer_signal_type(["active_power_w", "min_soc", "max_soc"]) == "PowerSetpoint"
     assert _infer_signal_type(["reactive_power_var"]) == "PowerSetpoint"
     assert _infer_signal_type(["min_soc", "max_soc"]) == "SOCTarget"
+
+
+def test_reactive_release_layout_uses_the_var_alias():
+    layout, type_by_equipment = sorted_action_layout(
+        {"Battery": ["reactive_power_var", "release"]}
+    )
+
+    assert layout == [
+        ("Battery", "reactive_power_var"),
+        ("Battery", "release"),
+    ]
+    assert type_by_equipment == {"Battery": "ReactiveSetpoint"}
 
 
 def test_build_control_signal_covers_the_expanded_vocabulary():
@@ -388,6 +403,15 @@ def test_build_control_signal_covers_the_expanded_vocabulary():
         "ReactiveSetpoint", {"reactive_power_var": -250.0}
     ).to_dict()
     assert reactive_alias == reactive
+
+    released = build_control_signal(
+        "ReactiveSetpoint", {"var": -250.0, "release": 1.0}
+    ).to_dict()
+    assert released == {"type": "ReactiveModeRelease"}
+    commanded = build_control_signal(
+        "ReactiveSetpoint", {"var": -250.0, "release": 0.0}
+    ).to_dict()
+    assert commanded == reactive
 
     mode = build_control_signal("ModeOverride", {"mode": float(Mode.Defrost.code)}).to_dict()
     assert mode == {"type": "ModeOverride", "mode": "Defrost"}
@@ -449,6 +473,41 @@ def test_build_control_signal_requires_a_mode():
 
     with pytest.raises(ValueError, match='requires a "mode" field'):
         build_control_signal("ModeOverride", {})
+
+
+@pytest.mark.parametrize(
+    ("values", "reason"),
+    [
+        ({"var": 100.0, "release": 0.5}, "must be an exact integer"),
+        ({"var": 100.0, "release": 2.0}, "is outside"),
+        ({"var": 100.0, "release": -1.0}, "is outside"),
+    ],
+    ids=["fractional", "above-one", "negative"],
+)
+def test_build_control_signal_rejects_a_bad_release_column(values, reason):
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError, match=reason):
+        build_control_signal("ReactiveSetpoint", values)
+
+
+def test_build_control_signal_requires_a_reactive_var_column():
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError, match='requires a "var" field'):
+        build_control_signal("ReactiveSetpoint", {"release": 1.0})
+
+
+@pytest.mark.parametrize(
+    "var",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "positive-infinity", "negative-infinity"],
+)
+def test_release_signal_rejects_a_non_finite_var(var):
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError, match="var must be finite"):
+        build_control_signal("ReactiveSetpoint", {"var": var, "release": 1.0})
 
 
 def test_reactive_setpoint_rejects_an_unknown_field():
@@ -565,6 +624,65 @@ def test_python_action_paths_reject_demand_response_codes_before_clipping(
         with pytest.raises(ValueError, match=field):
             env.step(action)
         assert env.dwelling.telemetry().timestep_index == 0
+
+
+@pytest.mark.parametrize("vector", [False, True], ids=["single", "python-vector"])
+def test_python_action_paths_reject_reactive_release_before_clipping(
+    vector: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An out-of-range release must not clip into a valid release command."""
+    # Sorted layout places `release` at index 0 and `var` at index 1.
+    action_space_config = {"Gas Furnace": ["release", "var"]}
+    action = np.array([2.0, 100.0], dtype=np.float64)
+
+    if vector:
+        import hares.rl.vec_env as vec_env_module
+
+        monkeypatch.setattr(vec_env_module, "rust_batch_step", None)
+        dwelling = _make_dwelling()
+        env = VecDwellingGymEnv(
+            dwellings=[dwelling],
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_space_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+        env.reset(seed=0)
+        with pytest.raises(ValueError, match="release action"):
+            env.step(action.reshape(1, -1))
+        assert dwelling.telemetry().timestep_index == 0
+    else:
+        env = DwellingGymEnv(
+            config=_DWELLING_CONFIG,
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_space_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+        env.reset(seed=0)
+        with pytest.raises(ValueError, match="release action"):
+            env.step(action)
+        assert env.dwelling.telemetry().timestep_index == 0
+
+
+def test_reserved_release_field_rejected_outside_reactive_setpoint():
+    """The reserved `release` field fails closed outside ReactiveSetpoint."""
+    from hares import ActionPlan
+    from hares.rl.gym_env import build_control_signal
+
+    with pytest.raises(ValueError, match="release"):
+        build_control_signal(
+            "PowerSetpoint", {"active_power_w": 1000.0, "release": 1.0}
+        )
+    with pytest.raises(ValueError, match="release"):
+        build_control_signal("ThermalSetpoint", {"heat_c": 20.0, "release": 1.0})
+    with pytest.raises(ValueError, match="release"):
+        ActionPlan(
+            [("Battery", "active_power_w"), ("Battery", "release")],
+            {"Battery": "PowerSetpoint"},
+            [(-5000.0, 5000.0), (0.0, 1.0)],
+        )
 
 
 def test_vec_gym_step_batch_shape():
@@ -2459,6 +2577,9 @@ def test_python_action_bounds_match_the_engine():
         assert engine == python, f"{field}: engine {engine}, python {python}"
     for name in ("HEAT_C", "Mystery_Field"):
         assert field_bounds(name) == rust_field_bounds(name), name
+    # The reactive release is a 0/1 flag: its space must not fall through to
+    # the broad range, or an agent could sample a value the plan must refuse.
+    assert field_bounds("release") == (0.0, 1.0)
 
 
 _REPORTED_CONFIG = GymDwellingConfig(

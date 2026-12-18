@@ -1011,3 +1011,115 @@ def test_batch_buffer_step_observation_follows_zip_voltage_toggle() -> None:
     assert len({reading[0] for reading in flat}) == 1, f"constant active power: {flat}"
     assert len({reading[1] for reading in flat}) == 1, f"constant reactive power: {flat}"
     assert flat != cvr, "the toggle changed the buffer-observed voltage response"
+
+
+def test_batch_buffer_step_reactive_setpoint_release_and_fail_closed() -> None:
+    """SteppableFleet.step_into_buffers wires ActionPlan ReactiveSetpoint +
+    release end to end: 0.0 commands an external var override, 1.0 emits
+    ReactiveModeRelease returning to autonomous Volt-VAR, and invalid release
+    codes or layouts fail closed atomically."""
+    with pytest.raises(ValueError, match="release"):
+        ActionPlan(
+            [("Gas Furnace", "heating_setpoint_c"), ("Gas Furnace", "release")],
+            {"Gas Furnace": "ThermalSetpoint"},
+            [(-50.0, 80.0), (0.0, 1.0)],
+        )
+
+    der_hpxml = str(
+        EXAMPLES.parents[1]
+        / "tests"
+        / "fixtures"
+        / "hpxml"
+        / "ochre_samples"
+        / "base-pv-battery.xml"
+    )
+    profile = {
+        "category": "II",
+        "volt_var": {"open_loop_response_time_s": 0.0},
+        "volt_watt": {"open_loop_response_time_s": 0.0},
+    }
+    overrides: dict[str, object] = {
+        "Battery": {
+            "bms_mode": '"Manual"',
+            "inverter_capacity_va": 7000.0,
+            "der_1547": profile,
+        },
+    }
+    fleet = SteppableFleet.from_configs(
+        [
+            _buffer_config(
+                101,
+                start_time="2019-06-01T12:00:00",
+                duration=3600,
+                time_res=900,
+                hpxml=der_hpxml,
+                overrides=overrides,
+            ),
+            _buffer_config(
+                102,
+                start_time="2019-06-01T12:00:00",
+                duration=3600,
+                time_res=900,
+                hpxml=der_hpxml,
+                overrides=overrides,
+            ),
+        ],
+        n_threads=1,
+    )
+    action_plan = ActionPlan(
+        [("Battery", "var"), ("Battery", "release")],
+        {"Battery": "ReactiveSetpoint"},
+        [(-5000.0, 5000.0), (0.0, 1.0)],
+    )
+    obs_plan = fleet.observation_plan(["reactive_power_var"])
+    out = np.zeros((2, obs_plan.n_fields), dtype=np.float64)
+    voltages = np.array([1.08, 1.08], dtype=np.float64)
+
+    # Step 1: release = 0.0 commands -1500 var on home 0 and +1000 var on home 1.
+    # Identical twins at identical voltage differ only by their Battery Q command.
+    failures = fleet.step_into_buffers(
+        [(obs_plan, out)],
+        voltages_pu=voltages,
+        actions=np.array([[-1500.0, 0.0], [1000.0, 0.0]], dtype=np.float64),
+        action_plan=action_plan,
+    )
+    assert failures == []
+    assert fleet.current_step() == 1
+    assert float(out[0, 0]) == fleet.telemetry(0).reactive_power_var
+    assert float(out[1, 0]) == fleet.telemetry(1).reactive_power_var
+    assert math.isclose(
+        float(out[1, 0]) - float(out[0, 0]),
+        1000.0 - (-1500.0),
+        abs_tol=1e-6,
+    )
+
+    # Non-{0, 1} release fails closed without advancing the fleet or touching out.
+    out_before = out.copy()
+    for bad_release in (0.5, 2.0, -1.0, float("nan")):
+        with pytest.raises(ValueError):
+            fleet.step_into_buffers(
+                [(obs_plan, out)],
+                voltages_pu=voltages,
+                actions=np.array([[0.0, 0.0], [0.0, bad_release]], dtype=np.float64),
+                action_plan=action_plan,
+            )
+        assert fleet.current_step() == 1
+        assert np.array_equal(out, out_before)
+
+    # Step 2: release = 1.0 on home 0 returns Battery to autonomous Cat B Volt-VAR
+    # (+0.44 * 7000 = +3080 var at V = 1.08 pu), while home 1 holds +1000 var.
+    failures = fleet.step_into_buffers(
+        [(obs_plan, out)],
+        voltages_pu=voltages,
+        actions=np.array([[0.0, 1.0], [1000.0, 0.0]], dtype=np.float64),
+        action_plan=action_plan,
+    )
+    assert failures == []
+    assert fleet.current_step() == 2
+    assert float(out[0, 0]) == fleet.telemetry(0).reactive_power_var
+    assert float(out[1, 0]) == fleet.telemetry(1).reactive_power_var
+    assert math.isclose(
+        float(out[0, 0]) - float(out[1, 0]),
+        0.44 * 7000.0 - 1000.0,
+        abs_tol=1e-6,
+    )

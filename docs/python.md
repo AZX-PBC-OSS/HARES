@@ -512,6 +512,109 @@ dw.initialize()
 # PV #1: 6000 W nameplate, capped at 2000 W. PV #2: 4000 W, capped at 500 W.
 ```
 
+## DER grid codes and live updates
+
+`PV`, `Battery` (including a DC-coupled hybrid) and `EV` accept a
+`der_1547` configuration dict at construction and through the dwelling's
+override map. Exactly one of `category` (`"I"`, `"II"` or `"III"`) or
+`grid_code` (a named profile such as `"ieee_1547_cat_ii"`, or `"custom"`)
+must be set; `overrides` adjusts the profile's protection and
+frequency-Watt parameters, and `volt_var` / `volt_watt` configure the
+autonomous voltage response. IEEE 1547 categories and named IEEE profiles
+supply Category B defaults with per-field overrides; `"custom"` requires
+every curve coordinate and `open_loop_response_time_s` explicitly (no
+implicit Category B defaults); and `"en_50549_1"`,
+`"as_nzs_4777_2_2020_a2_region_a"` and `"iec_61727"` define no autonomous
+voltage response and reject `volt_var` / `volt_watt`. The resolved
+curves, storage defaults (`q_at_night` true for storage, false for PV),
+signed storage Volt-Watt composition, the continuous apparent-power
+circle and the inverter-priority modes are documented in
+[equipment/pv.md](equipment/pv.md), [equipment/battery.md](equipment/battery.md),
+[equipment/ev.md](equipment/ev.md), [equipment/control-system.md](equipment/control-system.md)
+and [equipment/power-factor.md](equipment/power-factor.md).
+
+`PV(..., inverter_capacity_va=...)` and
+`Battery(..., inverter_capacity_va=...)` set the inverter apparent-power
+rating; `EV` uses `charger_capacity_va` for the same rating. `EV` with a
+`der_1547` profile requires a bidirectional export function
+(`v2g_enabled` or `v2l_enabled`). HPXML has no V2G/V2L declaration and Python
+`EV(...)` construction does not expose `v2g_enabled` or `v2l_enabled`, so
+export capability must currently be enabled through the dwelling's config
+override map:
+
+```python
+overrides = {
+    "EV": {
+        "v2g_enabled": True,
+        "v2g_max_discharge_w": 5000.0,
+        "charger_capacity_va": 6500.0,
+        "der_1547": {"category": "III", "volt_var": {}, "volt_watt": {}},
+    }
+}
+```
+
+Use `"v2l_enabled": True` (with `"v2l_max_discharge_w"`) for a V2L-only setup:
+V2G supports Volt-VAR and Volt-Watt, V2L-only supports Volt-VAR and rejects
+Volt-Watt, and a unidirectional EV rejects `der_1547`.
+
+Reactive authority ranks an explicit `ReactiveSetpoint` (or
+`PowerSetpoint(..., reactive_power_var=...)`) over
+`PowerFactorSetpoint` over the autonomous response. `ReactiveModeRelease`
+(`ControlSignal.reactive_mode_release()`) releases the override and
+returns to the autonomous response with a bumpless transfer;
+`InverterPriorityMode` (`ControlSignal.inverter_priority_mode(...)`)
+switches which component yields in the apparent-power circle. On the
+`ActionPlan` RL path a `ReactiveSetpoint` layout accepts the optional
+discrete `release` column (`0` commands the row's `var`, `1` releases):
+
+```python
+from hares import ControlSignal, InverterPriority
+
+dw.apply_control("PV", ControlSignal.reactive_setpoint(var=1200.0))
+dw.apply_control("PV", ControlSignal.reactive_mode_release())
+dw.apply_control(
+    "Battery", ControlSignal.inverter_priority_mode(InverterPriority.Var)
+)
+```
+
+`Dwelling.update_der(name, **kwargs)` reconfigures a live DER atomically.
+At least one of `inverter_capacity_va` (a finite, non-bool number at least the
+active-power rating for PV/Battery and for EV while a grid-code layer remains;
+removing an EV's layer may restore its lower legacy rating) or `der_1547` (a
+settings dict, or `None` to remove a configured grid-code layer) must be
+supplied, and it returns whether the update changed the equipment. Omitting `der_1547`
+leaves the layer untouched, while `der_1547=None` removes it. The update
+is validated in full before anything mutates: empty updates, unknown
+keywords, non-finite or below-rating values, removing the layer of a
+tripped inverter, non-DER equipment and `CustomEquipment` fail closed
+without changing live state. A successful update preserves SOC, stored
+energy, thermal state, degradation and the simulation clock, refreshes
+`resolved_model()` immediately, and is preserved by checkpoints and
+`SteppableFleet` snapshots:
+
+```python
+changed = dw.update_der(
+    "PV",
+    inverter_capacity_va=6000.0,
+    der_1547={"category": "III", "volt_var": {"open_loop_response_time_s": 0.0}},
+)
+```
+
+`Dwelling.resolved_model()` and `DwellingBlueprint.validate()` both
+return the same resolved-model dict shape, including every equipment entry's
+`inverter_capacity_va` and `der_1547` read-back. `inverter_capacity_va`
+reports the live apparent-power rating in VA for `PV`, `Battery`, and `EV`
+(including unidirectional EVs, which always report their live EVSE
+`charger_capacity_va` and allow rating updates via `update_der`; it is not a
+DER export-capability sentinel), and `None` for all other equipment.
+`der_1547` is `None` whenever no grid-code layer is configured (including on a
+unidirectional EV). The live grid-code read-back carries `grid_code`,
+`technology` (`"non_synchronous"` or `"energy_storage"`), `inverter_priority`
+and the resolved `volt_var` and `volt_watt` curves. The strict TypedDicts
+`VoltVarSettings`, `VoltWattSettings`, `VoltVarCurveDict`, `VoltWattCurveDict`,
+`ResolvedDer1547Dict`, `ResolvedParameterDict` and `ResolvedEquipmentDict`
+are exported from `hares`.
+
 ## Natural ventilation
 
 Operable windows carry a validated control policy: the frozen
@@ -863,9 +966,10 @@ declared bounds of its column before the value reaches the dwelling, and
 the clipped values are counted on the acting dwelling's run health in every
 build; the count is exposed with the run's `RunResult`, alongside the other
 run-total counters. On every path, a discrete action column (`mode`,
-`level`, `duration_s_present`) is validated as an exact integer within its
-declared bounds and is never clipped; an invalid value is refused before
-any dwelling steps. The reward contract is one default on both environments:
+`level`, `duration_s_present`, `release`) is validated as an exact integer
+within its declared bounds and is never clipped; an invalid value is refused
+before any dwelling steps. The reward contract is one default on both
+environments:
 `reward_fn=None` pays minus the step's net electric power in **kW**,
 converted once from the step dict's `net_electric_power_w` in **W** (a 1 kW
 step pays -1.0), and a custom `reward_fn` reads the same context's watts
@@ -988,7 +1092,9 @@ precompiled action-plan path for the same contract: `ActionPlan(action_layout,
 signal_type_by_equipment, action_bounds)` validates the layout once
 (duplicate and case-variant duplicate fields, removed action keys, unknown
 signal types, a `deadband_c` column with no setpoint, an unknown
-`ReactiveSetpoint` field, a missing required `mode`/`level` column, a
+`ReactiveSetpoint` field, a `release` column on any signal kind other than
+`ReactiveSetpoint`, a `ReactiveSetpoint` without its `var` column, a
+missing required `mode`/`level` column, a
 `duration_s_present` without a `duration_s`, malformed bounds) and
 `batch_step_with_plan(dwellings, actions, plans, plan, obs_out,
 include_step_dict=False)` steps with two lock acquisitions per environment
@@ -1342,18 +1448,21 @@ for error in errors:
     print(error["dwelling_index"], error["bldg_id"], error["error"])
 ```
 
-The frame is the engine's own binary form: a `HARESFS` header, a
-per-dwelling directory, each dwelling's checkpoint beside its runtime
-sidecar (grid voltage and frequency overrides, price signal, queued
-controls, actor-interest history), and a trailing CRC-32/ISCSI. The
-snapshot is a counterfactual twin: restore it and the fleet resumes the
-captured trajectory bitwise, including a control queued just before the
-capture and any override in effect, so a caller can branch from a state
-and return to it exactly. An observation plan compiled before a capture
-needs no recompilation after `restore_state`: the fleet's identity is
-unchanged by restore, the existing `FleetObservationPlan` keeps filling
-its buffers, and replaying the same inputs from the restored state
-reproduces the subsequent buffer outputs bitwise.
+The frame is the engine's own binary form: a `HARESFS` header at envelope
+version 2, a per-dwelling directory, each dwelling's checkpoint beside
+its runtime sidecar (grid voltage and frequency overrides, price signal,
+queued controls, actor-interest history), and a trailing CRC-32/ISCSI.
+The envelope version covers the pending dispatch queue's
+`ReactiveModeRelease` signal, so a frame from an earlier build is refused
+rather than misread. The snapshot is a counterfactual twin: restore it
+and the fleet resumes the captured trajectory bitwise, including a
+control queued just before the capture and any override in effect, so a
+caller can branch from a state and return to it exactly. An observation
+plan compiled before a capture needs no recompilation after
+`restore_state`: the fleet's identity is unchanged by restore, the
+existing `FleetObservationPlan` keeps filling its buffers, and replaying
+the same inputs from the restored state reproduces the subsequent buffer
+outputs bitwise.
 
 `seed` re-derives every restored dwelling's random streams for the seed
 given, so restoring the same frame with the same seed resumes identical

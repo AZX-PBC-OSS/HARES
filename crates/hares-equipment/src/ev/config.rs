@@ -344,7 +344,9 @@ pub struct EvConfig {
     /// ~0.99+; default runs bit-identical to pre-reactive behaviour).
     pub power_factor: Option<f64>,
     /// Charger/inverter AC apparent-power rating (VA). Used as the VA
-    /// clamp for reactive power (active-power priority: P never curtailed).
+    /// limit for reactive control and the autonomous voltage response.
+    /// Legacy runs hold active-power priority; an explicit profile or
+    /// runtime priority may curtail active power to preserve reactive power.
     /// Defaults to `max(max_charging_power_w, v2g_max_discharge_w,
     /// v2l_max_discharge_w)` at init time.
     pub charger_capacity_va: Option<f64>,
@@ -616,8 +618,41 @@ impl EvConfig {
                 "EV cc_cv_transition_soc must be finite and within [0, 1]".to_string(),
             ));
         }
+        if let Some(settings) = &self.der_1547 {
+            validate_der_capability(
+                self.v2g_enabled.unwrap_or(false),
+                self.v2l_enabled.unwrap_or(false),
+                settings,
+                "EV",
+            )?;
+        }
         Ok(())
     }
+}
+
+/// Enforces the three-way export-inverter capability split on a grid-code
+/// configuration: a unidirectional EV has no DER function for `der_1547` to
+/// govern, and a V2L-only inverter supports `volt_var` while
+/// utility-connected but cannot deliver an export Volt-Watt ceiling.
+pub(super) fn validate_der_capability(
+    v2g_enabled: bool,
+    v2l_enabled: bool,
+    settings: &crate::der1547::Der1547Settings,
+    owner: &str,
+) -> Result<(), HaresError> {
+    if !v2g_enabled && !v2l_enabled {
+        return Err(HaresError::Equipment(format!(
+            "{owner}: der_1547 is configured but the EV has no export \
+             function (v2g_enabled and v2l_enabled are both false)"
+        )));
+    }
+    if !v2g_enabled && settings.volt_watt.is_some() {
+        return Err(HaresError::Equipment(format!(
+            "{owner}: volt_watt is not supported on a V2L-only EV; a \
+             V2L-only inverter supports volt_var only while utility-connected"
+        )));
+    }
+    Ok(())
 }
 
 /// The the EV's config's fields as the input schema publishes them.

@@ -183,6 +183,14 @@ class TestTypedHandles:
             case _:
                 pytest.fail("the PowerSetpoint variant must match")
 
+        released = hares.Signal.reactive_mode_release()
+        assert_type(released, hares.Signal)
+        match released:
+            case hares.Signal.ReactiveModeRelease():
+                pass
+            case _:
+                pytest.fail("the ReactiveModeRelease variant must match")
+
     def test_resolved_electrical_service_typed_dict_handle(self) -> None:
         service: hares.ResolvedElectricalServiceDict = {
             "phase": "split_phase",
@@ -318,6 +326,7 @@ class TestDwellingInterface:
             "add_ev",
             "remove_equipment",
             "replace_equipment",
+            "update_der",
             "update_equipment",
             "validate_control",
             "reset_with_seed",
@@ -1507,6 +1516,13 @@ class TestInternationalSurface:
         "BranchCircuit",
         "Der1547Settings",
         "Der1547Overrides",
+        "VoltVarSettings",
+        "VoltWattSettings",
+        "VoltVarCurveDict",
+        "VoltWattCurveDict",
+        "ResolvedDer1547Dict",
+        "ResolvedEquipmentDict",
+        "ResolvedParameterDict",
         "GridCodeName",
         "Der1547CategoryName",
         "DroopPowerReferenceName",
@@ -1545,7 +1561,70 @@ class TestInternationalSurface:
             "phase_count",
             "continuous_derate",
         },
-        "Der1547Settings": {"category", "grid_code", "overrides"},
+        "Der1547Settings": {
+            "category",
+            "grid_code",
+            "overrides",
+            "volt_var",
+            "volt_watt",
+            "priority",
+        },
+        "VoltVarSettings": {
+            "v1_pu",
+            "v2_pu",
+            "v3_pu",
+            "v4_pu",
+            "q1_pu",
+            "q2_pu",
+            "q3_pu",
+            "q4_pu",
+            "open_loop_response_time_s",
+            "q_at_night",
+        },
+        "VoltWattSettings": {
+            "v1_pu",
+            "v2_pu",
+            "p1_pu",
+            "p2_pu",
+            "open_loop_response_time_s",
+        },
+        "VoltVarCurveDict": {
+            "v1_pu",
+            "v2_pu",
+            "v3_pu",
+            "v4_pu",
+            "q1_pu",
+            "q2_pu",
+            "q3_pu",
+            "q4_pu",
+            "open_loop_response_time_s",
+            "q_at_night",
+        },
+        "VoltWattCurveDict": {
+            "v1_pu",
+            "v2_pu",
+            "p1_pu",
+            "p2_pu",
+            "open_loop_response_time_s",
+        },
+        "ResolvedDer1547Dict": {
+            "grid_code",
+            "technology",
+            "inverter_priority",
+            "volt_var",
+            "volt_watt",
+        },
+        "ResolvedEquipmentDict": {
+            "name",
+            "id",
+            "end_use",
+            "parameters",
+            "heating_setpoint",
+            "cooling_setpoint",
+            "inverter_capacity_va",
+            "der_1547",
+        },
+        "ResolvedParameterDict": {"name", "value", "unit"},
         "Der1547Overrides": {
             "uv1_v",
             "uv1_s",
@@ -1589,6 +1668,43 @@ class TestInternationalSurface:
             "busbar_rating_a",
         },
         "BranchCircuit": {"breaker_a"},
+        "VoltVarCurveDict": {
+            "v1_pu",
+            "v2_pu",
+            "v3_pu",
+            "v4_pu",
+            "q1_pu",
+            "q2_pu",
+            "q3_pu",
+            "q4_pu",
+            "open_loop_response_time_s",
+            "q_at_night",
+        },
+        "VoltWattCurveDict": {
+            "v1_pu",
+            "v2_pu",
+            "p1_pu",
+            "p2_pu",
+            "open_loop_response_time_s",
+        },
+        "ResolvedDer1547Dict": {
+            "grid_code",
+            "technology",
+            "inverter_priority",
+            "volt_var",
+            "volt_watt",
+        },
+        "ResolvedEquipmentDict": {
+            "name",
+            "id",
+            "end_use",
+            "parameters",
+            "heating_setpoint",
+            "cooling_setpoint",
+            "inverter_capacity_va",
+            "der_1547",
+        },
+        "ResolvedParameterDict": {"name", "value", "unit"},
     }
 
     def test_names_are_exported(self) -> None:

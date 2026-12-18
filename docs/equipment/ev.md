@@ -212,6 +212,10 @@ The driver's `needed_charge_hours` estimate keys on the equipment's published ch
 | `SOCTarget` | Primary SOC goal with optional min/max bounds |
 | `EvSetReadyBy` | Latch the ready-by deadline (departure hour + target SOC) |
 | `EvClearReadyBy` | Clear the latched ready-by deadline (the driver's trip cancellation) |
+| `ReactiveSetpoint` | Absolute reactive-power override, positive = absorbing |
+| `PowerFactorSetpoint` | Explicit displacement power factor in `(0, 1]` |
+| `ReactiveModeRelease` | Return reactive control to autonomous Volt-VAR or the baseline power factor |
+| `InverterPriorityMode` | Pin the VA-circle priority (`Watt`, `Var`, or `Cpf`) |
 
 ## Driver Mode and Control Ownership
 
@@ -275,37 +279,66 @@ graph LR
 - No thermal or fuel ports (the pack sits outdoors/garage; its heat is not a zone gain — a documented divergence from the zoned stationary Battery)
 - **Operating mode** keys on the pack-side net rate and the export leg, never the port total: `Charging` when the pack nets positive; `Discharging` when the export leg is nonzero (a grid-facing discharge — a negative net from the heater alone is internal preconditioning, not an export); `Heating` for the charger-fed preconditioning state (charge leg zero, heater drawing, the port billing the heater's AC-equivalent); `Standby` for the pack-fed preconditioning state (a commanded V2L/V2G export curtailed to zero — e.g. a GridEmergency DR event — while the heater draws from the pack: energized, zero port, the same label the stationary Battery reports for a commanded-zero discharge); `On` for standby var support, `Off` for all-zero flows
 
-### Smart-Inverter Var Control
+### Smart-Inverter Var Control and Grid-Code Voltage Response
 
-The EV is an inverter-coupled DER (V2G/V2L via DC-link inverter) and IEEE 1547-2018 / SAE J3072 require reactive capability. The EV supports the same smart-inverter var control as the battery:
+The EV is an inverter-coupled DER (V2G/V2L via DC-link inverter) and IEEE 1547-2018 / SAE J3072 require reactive capability. The EV supports the same smart-inverter var control as the battery, plus the IEEE 1547-2018 Category B autonomous voltage response.
 
 | Signal | Behaviour |
 |--------|-----------|
 | `PowerSetpoint.reactive_power_var: Some(q)` | Sets absolute var override (finite values accepted) |
 | `ReactiveSetpoint { var }` | Direct var setpoint, positive = absorbing |
-| `PowerFactorSetpoint { power_factor }` | Sets displacement power factor in `(0, 1]`, clears the `q_setpoint_var` override (`None`) |
+| `PowerFactorSetpoint { power_factor }` | Sets displacement power factor in `(0, 1]`, selects the explicit power-factor authority, and clears the `q_setpoint_var` override (`None`) |
+| `ReactiveModeRelease` | Returns reactive control to the autonomous Volt-VAR response, or to the configured baseline power factor when no Volt-VAR curve is configured |
+| `InverterPriorityMode { priority }` | Pins the VA-circle priority (`Watt`, `Var`, or `Cpf`) for the live inverter |
 
 **Config fields**:
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `power_factor` | `1.0` | Displacement power factor; 1.0 = unity (PFC rectifier baseline, bit-identical to legacy behaviour) |
-| `charger_capacity_va` | `max(max_charging_power_w, v2g_max_discharge_w, v2l_max_discharge_w)` | Apparent-power rating for VA clamp |
+| `charger_capacity_va` | `max(max_charging_power_w, v2g_max_discharge_w, v2l_max_discharge_w)` | Apparent-power rating for the VA circle and Volt-VAR scaling; live `update_der` maps `DerUpdate.inverter_capacity_va` onto this field |
+| `der_1547` | unset | The grid-code profile (IEEE 1547 categories, named grid codes, or `custom`) with optional `volt_var`, `volt_watt`, and `priority` blocks |
 
-**Precedence** (same as battery):
-1. `q_setpoint_kvar` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_var`): absolute override, passed through as-commanded
-2. `power_factor` baseline: `Q = P · tan(acos(pf))` — sign follows var flow (charging P>0 → Q>0 absorbing; V2G/V2L discharge P<0 → Q<0 supplying)
+**Reactive authority precedence**:
+1. `ExternalQ` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_var`): absolute override in bus var, passed through as-commanded
+2. `PowerFactor`: explicit `PowerFactorSetpoint` baseline `Q = P * tan(acos(pf))`, with sign following var flow (charging P > 0 gives Q > 0 absorbing; V2G/V2L discharge P < 0 gives Q < 0 supplying)
+3. `Automatic`: the autonomous Volt-VAR curve when configured, otherwise the config's displacement power factor baseline
 
-Both uses key on the **inverter leg** — the charge/discharge conversion power — never the heater-inclusive port total: a PTC pack heater is resistive and DC-fed, not inverter-coupled, so it produces no vars and consumes no inverter kVA headroom (the same inverter-leg keying the stationary Battery uses).
+A `ReactiveModeRelease` returns to `Automatic` with a bumpless transfer: the Volt-VAR filter already tracks the reactive power the inverter delivered, so the next request ramps from the last delivered value through the curve's open-loop response time. Volt-Watt remains active while an external reactive command or power factor governs.
 
-**VA clamp**: `|Q| ≤ sqrt(max(0, S² − P²))` with `S = charger_capacity_va` (an apparent power, VA) — active-power priority (P never curtailed for Q).
+**Three-way export capability split** (fail-closed):
 
-**Sign convention**: positive = inductive/absorbing vars, negative = capacitive/supplying vars. The same signed value is written to port, CoreOutput, and telemetry (`REACTIVE_POWER_KVAR` key) with no negation.
+| Export capability | `volt_var` | `volt_watt` | `der_1547` layer |
+|-------------------|------------|-------------|------------------|
+| V2G (`v2g_enabled`) | supported | supported (signed storage composition) | supported |
+| V2L-only (`v2l_enabled` without V2G) | supported while utility-connected | rejected at init and on `update_der` | supported |
+| Unidirectional (neither leg) | rejected | rejected | rejected at init and on `update_der` |
 
-**Checkpoint**: `q_setpoint_kvar` (`Option<f64>` — `None` = no override, `Some(0.0)` = commanded zero) and `power_factor` are persisted in the EV checkpoint (version 3), so reactive state survives save/load. On load, `reactive_power_kvar` resets to 0.0 (recomputed on next step).
+**Autonomous voltage response**:
+- `volt_var` and `volt_watt` are supported on IEEE 1547 profiles (with Category B defaults and per-field overrides) and on `"custom"` (where every curve coordinate and `open_loop_response_time_s` must be specified explicitly, with no implicit Category B defaults). `"en_50549_1"`, `"as_nzs_4777_2_2020_a2_region_a"`, and `"iec_61727"` define no autonomous voltage response and reject `volt_var` and `volt_watt`.
+- Both curves evaluate in IEEE injection-positive space and convert once to the HARES bus convention through `q_bus_var = -q_ieee_inj_pu * charger_capacity_va`.
+- Volt-VAR follows the Category B breakpoints (V1..V4 = 0.92, 0.98, 1.02, 1.08 pu; Q1..Q4 = +0.44, 0, 0, -0.44 of the apparent rating), with a 5 s default open-loop response time and a per-technology nighttime default (energy storage stays reactive at zero active power unless `q_at_night` is set false).
+- Volt-Watt follows the Category B breakpoints (V1 = 1.06, V2 = 1.10 pu; P1 = 1.0, P2 = 0.0) with a 10 s default open-loop response time. A negative `p2_pu` is a signed storage charging request scaled by the inverter's charge rating; at the default `p2_pu = 0.0`, overvoltage caps export at zero without stopping an existing charge.
+- Both curves use `libm::expm1` for the open-loop response lag; `open_loop_response_time_s = 0.0` is the explicit algebraic instant mode.
+- A HomePluggedIn bidirectional EV is grid-connected around the clock for Volt-VAR (including idle and charging steps). The autonomous response is absent while Disconnected, AwayPluggedIn, islanded, or de-energized.
+- The EV steps the frequency-Watt/trip layer on the export function; the charge leg remains load-side, with storage profiles (`EN 50549-1`, `custom`, `AS/NZS 4777.2`) also governing charge frequency response and away charging left ungoverned.
 
-**Default runs are bit-identical**: with `power_factor=1.0` (default), `compute_reactive_kvar` returns 0.0 — pre-existing simulations produce identical real power, energy, and thermal results.
+**Pre-commit VA circle**: the inverter apparent-power circle `P^2 + Q^2 <= S^2` is enforced before the pack energy commits. The active ceiling under the resolved priority (`Watt` holds active power and clips Q, `Var` holds Q and clips active power, `Cpf` scales both to preserve power factor) limits the charge or export leg before `apply_soc_and_thermal`; afterward only the final Q headroom is recomputed from the delivered P, so active power is never curtailed twice and SOC energy matches the committed power exactly. The default priority is `Watt` without a Volt-VAR curve and `Var` with one, unless `Der1547Settings.priority` or `InverterPriorityMode` overrides it.
 
-The EV declares `REACTIVE` core capability and `REACTIVE_SETPOINT | POWER_FACTOR_SETPOINT` control capabilities. `CoreOutput.flows.reactive_power_var` is `Some(q)` (VAR) with signed Q matching the port.
+The legacy path without `volt_var`, `volt_watt`, or an explicit inverter-priority override preserves the pre-existing reactive and real-power arithmetic bit for bit. Both reactive authorities key on the **inverter leg** (the charge/discharge conversion power), never the heater-inclusive port total: a PTC pack heater is resistive and DC-fed, not inverter-coupled, so it produces no vars and consumes no inverter VA headroom.
+
+**A tripped EV delivers zero reactive power**, while a legitimate outage island V2L export is not gated by the reactive gate: an untripped islanding V2L export runs under the outage contract, and a latched trip still clears through its return-to-service procedure.
+
+**Sign convention**: positive = inductive/absorbing vars, negative = capacitive/supplying vars. The same signed value is written to port, CoreOutput, and telemetry (`reactive_power_kvar` key) with no negation.
+
+**Live reconfiguration and read-back**: `Equipment::update_der` validates the capability split, the apparent-power rating (at least the active-power rating while a grid-code layer remains), the profile, and the trip-disable latch before mutating anything. Removing the layer may instead restore the legacy active-power-priority regime, whose apparent rating may be below the export rating. The update maps `DerUpdate.inverter_capacity_va` onto the live `charger_capacity_va`, preserves SOC, degradation, rainflow, thermal state, connection state, and ready-by state, and returns whether anything changed. `Equipment::resolved_der` reports the live grid code, technology, priority, and resolved curves; `Equipment::inverter_capacity_va` reports the live apparent rating. Reactive authority changes and a home plug-in also refresh the checkpointed `q_source` to match the live authority whenever the inverter is reactive-online (including an online unity-power-factor zero); a genuine offline source stays zero, and the next step publishes the new authority, so a checkpoint taken immediately after the change restores cleanly.
+
+**Internal telemetry**: `der1547_vv_q_pu` (the autonomous Volt-VAR request per unit of the apparent rating, IEEE injection-positive), `der1547_vw_limit_pu` (the Volt-Watt ceiling per unit of the active rating, IEEE injection-positive), and `q_source` (0 = none, including a unity displacement power factor, 1 = reactive_setpoint, 2 = power_factor, 3 = power_setpoint, 4 = volt_var) are declared on every EV as internal scope channels, so default exported output columns do not change.
+
+**Checkpoint**: EV checkpoint version 12 persists the live `charger_capacity_va`, `inverter_priority_override`, reactive mode, `q_setpoint_var` and its source, `power_factor`, the reactive-online state, the published `q_source`, and the full `Option<Der1547ControllerSnapshot>` (profile, trip and frequency-droop state, and voltage-response filters). The live DER state is validated before any live field mutates on `load_state`, and a v11 blob is refused rather than migrated. `reactive_power_var`, V2L dispatch state, heater draw, and away intake are restored verbatim for the saved connection state. An off-home checkpoint serializes zero residential active/reactive output, V2L dispatch state, and `Off` mode without rewriting the live last-step outcome. Heater draw is zero while disconnected or before an away charger is commanded, and is preserved for a supplied away session, so an immediate checkpoint cannot restore an unsupplied heater load.
+
+**Default runs are bit-identical**: with `power_factor=1.0` and no `volt_var` or `volt_watt` (outside the tripped-EV zero-VAR fix), pre-existing simulations produce identical real power, energy, and thermal results.
+
+The EV declares `REACTIVE` core capability and `REACTIVE_SETPOINT | POWER_FACTOR_SETPOINT | INVERTER_PRIORITY_MODE` control capabilities. `CoreOutput.flows.reactive_power_var` is `Some(q)` (VAR) with signed Q matching the port.
 
 For background on why and how other equipment handles reactive power, see [power-factor.md](./power-factor.md).
 

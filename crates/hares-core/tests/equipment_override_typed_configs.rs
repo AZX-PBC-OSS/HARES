@@ -798,6 +798,7 @@ fn blueprint_added_pv_applies_the_spec_bag_override() {
             system_losses_fraction: None,
             inverter_efficiency: None,
             inverter_capacity_w: None,
+            inverter_capacity_va: None,
             power_factor: None,
             surface_resolution_deg: None,
             sam_lut_path: None,

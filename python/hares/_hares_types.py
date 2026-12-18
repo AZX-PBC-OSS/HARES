@@ -617,6 +617,43 @@ class Der1547Overrides(TypedDict):
     fw_of_ref: NotRequired[DroopPowerReferenceName]
 
 
+class VoltVarSettings(TypedDict):
+    """An IEEE 1547-2018 Volt-VAR curve and its response policy.
+
+    Omitted coordinates take the Category B defaults on an IEEE profile and
+    are required on a ``custom`` profile. Reactive coordinates are per unit
+    of the inverter's apparent-power rating in injection-positive space.
+    """
+
+    v1_pu: NotRequired[float]
+    v2_pu: NotRequired[float]
+    v3_pu: NotRequired[float]
+    v4_pu: NotRequired[float]
+    q1_pu: NotRequired[float]
+    q2_pu: NotRequired[float]
+    q3_pu: NotRequired[float]
+    q4_pu: NotRequired[float]
+    open_loop_response_time_s: NotRequired[float]
+    q_at_night: NotRequired[bool]
+
+
+class VoltWattSettings(TypedDict):
+    """An IEEE 1547-2018 Volt-Watt active-power ceiling.
+
+    Omitted coordinates take the Category B defaults on an IEEE profile and
+    are required on a ``custom`` profile. Non-negative active-power
+    coordinates are per unit of the active-power rating in injection-positive
+    space; a negative ``p2_pu`` is a storage charging request per unit of the
+    charge rating.
+    """
+
+    v1_pu: NotRequired[float]
+    v2_pu: NotRequired[float]
+    p1_pu: NotRequired[float]
+    p2_pu: NotRequired[float]
+    open_loop_response_time_s: NotRequired[float]
+
+
 class Der1547Settings(TypedDict):
     """A DER's grid-code response configuration.
 
@@ -624,12 +661,105 @@ class Der1547Settings(TypedDict):
     abnormal-performance category) or ``grid_code`` (a named profile, or
     ``custom`` for a fully declared profile) must be set. ``overrides``
     tunes the resolved profile; a named profile rejects
-    ``overrides.nominal_freq_hz``.
+    ``overrides.nominal_freq_hz``. IEEE and custom profiles also accept the
+    autonomous voltage curves and an optional inverter-priority override.
     """
 
     category: NotRequired[Der1547CategoryName]
     grid_code: NotRequired[GridCodeName]
     overrides: NotRequired[Der1547Overrides]
+    volt_var: NotRequired[VoltVarSettings]
+    volt_watt: NotRequired[VoltWattSettings]
+    priority: NotRequired[Literal["Watt", "Var", "Cpf"]]
+
+
+class VoltVarCurveDict(TypedDict):
+    """A resolved IEEE 1547-2018 Volt-VAR curve.
+
+    Read from a ``ResolvedEquipment`` entry's ``der_1547["volt_var"]`` when a
+    Volt-VAR response is configured, or ``None`` when it is absent. Reactive
+    coordinates are per unit of the inverter's apparent-power rating in
+    injection-positive space.
+    """
+
+    v1_pu: float
+    v2_pu: float
+    v3_pu: float
+    v4_pu: float
+    q1_pu: float
+    q2_pu: float
+    q3_pu: float
+    q4_pu: float
+    open_loop_response_time_s: float
+    q_at_night: bool
+
+
+class VoltWattCurveDict(TypedDict):
+    """A resolved IEEE 1547-2018 Volt-Watt active-power ceiling.
+
+    Read from a ``ResolvedEquipment`` entry's ``der_1547["volt_watt"]`` when
+    a Volt-Watt response is configured, or ``None`` when it is absent.
+    Non-negative active-power coordinates are per unit of the active-power
+    rating in injection-positive space; a negative ``p2_pu`` is per unit of
+    the storage inverter's charge rating.
+    """
+
+    v1_pu: float
+    v2_pu: float
+    p1_pu: float
+    p2_pu: float
+    open_loop_response_time_s: float
+
+
+class ResolvedDer1547Dict(TypedDict):
+    """The live grid-code read-back of a configured DER.
+
+    Read from a ``ResolvedEquipment`` entry's ``der_1547`` key, or ``None``
+    when the equipment has no configured grid-code layer. ``grid_code`` is
+    the resolved grid-code identifier (for example ``"ieee_1547_cat_ii"``
+    even when configured via ``category="II"``), ``technology`` is the DER
+    class the profile governs (``"non_synchronous"`` or ``"energy_storage"``),
+    and ``inverter_priority`` is the live priority (``"Watt"``, ``"Var"`` or
+    ``"Cpf"``) after any profile, runtime pin, or live update.
+    """
+
+    grid_code: GridCodeName
+    technology: Literal["non_synchronous", "energy_storage"]
+    inverter_priority: Literal["Watt", "Var", "Cpf"]
+    volt_var: VoltVarCurveDict | None
+    volt_watt: VoltWattCurveDict | None
+
+
+class ResolvedParameterDict(TypedDict):
+    """One typed resolved parameter read from a ``ResolvedEquipment`` entry."""
+
+    name: str
+    value: float
+    unit: str
+
+
+class ResolvedEquipmentDict(TypedDict):
+    """One equipment entry in the resolved-model read-back.
+
+    Read from ``Dwelling.resolved_model()["equipment"]`` and
+    ``DwellingBlueprint.validate()["equipment"]``. The entry carries the
+    equipment's identity, typed parameters and active setpoint labels beside
+    its live DER metadata: ``inverter_capacity_va`` is the live inverter or
+    EVSE apparent-power rating in VA for PV, Battery, and EV (including
+    unidirectional EVs, which always report their live ``charger_capacity_va``;
+    not a DER export-capability sentinel) and ``None`` for all other equipment,
+    and ``der_1547`` is the resolved grid-code read-back (``None`` when no
+    layer is configured, including on a unidirectional EV).
+    """
+
+    name: str
+    id: int
+    end_use: str
+    parameters: list[ResolvedParameterDict]
+    heating_setpoint: str | None
+    cooling_setpoint: str | None
+    inverter_capacity_va: float | None
+    der_1547: ResolvedDer1547Dict | None
 
 
 # ---------------------------------------------------------------------------

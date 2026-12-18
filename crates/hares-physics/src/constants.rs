@@ -559,6 +559,80 @@ pub const IEEE1547_ES_F_HIGH_HZ: f64 = 60.1;
 /// (`ES_DELAY`).
 pub const IEEE1547_ES_DELAY_S: f64 = 300.0;
 
+// --- IEEE 1547-2018 autonomous voltage response ---
+//
+// The default Volt-VAR (Table 8) and Volt-Watt (Table 10) curves and their
+// open-loop response times. The curves are published in IEEE
+// injection-positive space: positive reactive power is vars delivered to the
+// grid, so the Volt-VAR curve injects vars on an under-voltage and absorbs
+// them on an over-voltage. `crates/hares-equipment/src/der1547_voltage.rs`
+// converts once to the load-positive bus convention.
+
+/// Volt-VAR curve breakpoint V1, in per unit: the lowest voltage in the
+/// continuous-operation band. IEEE 1547-2018 Table 8 default Volt-VAR
+/// control settings, the same table the MISO Guideline for IEEE Std 1547
+/// Implementation reproduces.
+pub const IEEE1547_VV_V1_PU: f64 = 0.92;
+
+/// Volt-VAR curve breakpoint V2, in per unit: the under-voltage edge of the
+/// zero-demand deadband. Same source as `IEEE1547_VV_V1_PU`.
+pub const IEEE1547_VV_V2_PU: f64 = 0.98;
+
+/// Volt-VAR curve breakpoint V3, in per unit: the over-voltage edge of the
+/// zero-demand deadband. Same source as `IEEE1547_VV_V1_PU`.
+pub const IEEE1547_VV_V3_PU: f64 = 1.02;
+
+/// Volt-VAR curve breakpoint V4, in per unit: the highest voltage in the
+/// continuous-operation band. Same source as `IEEE1547_VV_V1_PU`.
+pub const IEEE1547_VV_V4_PU: f64 = 1.08;
+
+/// The reactive power the Volt-VAR curve injects at and below V1, in per
+/// unit of the apparent-power rating. Same source as `IEEE1547_VV_V1_PU`.
+pub const IEEE1547_VV_Q1_PU: f64 = 0.44;
+
+/// The reactive power the Volt-VAR curve requests at V2, in per unit of the
+/// apparent-power rating. Same source as `IEEE1547_VV_V1_PU`.
+pub const IEEE1547_VV_Q2_PU: f64 = 0.0;
+
+/// The reactive power the Volt-VAR curve requests at V3, in per unit of the
+/// apparent-power rating. Same source as `IEEE1547_VV_V1_PU`.
+pub const IEEE1547_VV_Q3_PU: f64 = 0.0;
+
+/// The reactive power the Volt-VAR curve absorbs at and above V4, in per
+/// unit of the apparent-power rating. Same source as `IEEE1547_VV_V1_PU`.
+pub const IEEE1547_VV_Q4_PU: f64 = -0.44;
+
+/// The Volt-VAR function's default open-loop response time, in seconds: the
+/// time the inverter takes to reach 90 percent of a step change in its
+/// reactive output. IEEE 1547-2018 clause 5.3.3 default.
+pub const IEEE1547_VV_OPEN_LOOP_RESPONSE_S: f64 = 5.0;
+
+/// Volt-Watt curve breakpoint V1, in per unit: the highest voltage at which
+/// the inverter may still deliver its full active power. IEEE 1547-2018
+/// Table 10 default Volt-Watt control settings, the same table the MISO
+/// Guideline for IEEE Std 1547 Implementation reproduces.
+pub const IEEE1547_VW_V1_PU: f64 = 1.06;
+
+/// Volt-Watt curve breakpoint V2, in per unit: the voltage at which the
+/// ceiling reaches `IEEE1547_VW_P2_PU`. Same source as
+/// `IEEE1547_VW_V1_PU`.
+pub const IEEE1547_VW_V2_PU: f64 = 1.10;
+
+/// The active-power ceiling the Volt-Watt curve holds at and below V1, in
+/// per unit of the active-power rating. Same source as
+/// `IEEE1547_VW_V1_PU`.
+pub const IEEE1547_VW_P1_PU: f64 = 1.0;
+
+/// The active-power ceiling the Volt-Watt curve holds at and above V2, in
+/// per unit of the active-power rating. Same source as
+/// `IEEE1547_VW_V1_PU`.
+pub const IEEE1547_VW_P2_PU: f64 = 0.0;
+
+/// The Volt-Watt function's default open-loop response time, in seconds:
+/// the time the inverter takes to reach 90 percent of a step change in its
+/// active-power ceiling. IEEE 1547-2018 clause 5.4.2 default.
+pub const IEEE1547_VW_OPEN_LOOP_RESPONSE_S: f64 = 10.0;
+
 // --- 50 Hz grid-code presets ---
 //
 // The named 50 Hz profiles the DER response layer resolves for a 50 Hz

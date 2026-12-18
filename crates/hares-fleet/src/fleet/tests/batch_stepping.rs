@@ -1361,3 +1361,141 @@ fn step_batch_into_adds_no_allocation_beyond_the_step_itself() {
         );
     });
 }
+
+/// `ActionPlan` `ReactiveSetpoint` + discrete `release` flows through
+/// `SteppableFleet::step_batch_into`: `release = 0.0` commands the external
+/// reactive setpoint, non-`{0, 1}` release fails closed atomically with zero
+/// mutation, and `release = 1.0` emits `ReactiveModeRelease` so the battery
+/// returns to its autonomous Volt-VAR response.
+#[test]
+fn batch_reactive_setpoint_release_overrides_and_returns_to_volt_var_and_fails_closed() {
+    let _guard = exclusive();
+    let mut fleet = super::snapshot::build_der_fleet(2);
+    let plan = ActionPlan::compile(
+        &[
+            ("Battery".to_string(), "var".to_string()),
+            ("Battery".to_string(), "release".to_string()),
+        ],
+        &HashMap::from([("Battery".to_string(), "ReactiveSetpoint".to_string())]),
+        &[(-5000.0, 5000.0), (0.0, 1.0)],
+    )
+    .expect("ReactiveSetpoint + release plan compiles");
+    let obs_plan = fleet
+        .observation_plan(&["reactive_power_var".to_string()])
+        .expect("observation plan compiles");
+    let mut out = vec![0.0; 2];
+    let mut scratch = BatchStepScratch::default();
+    let over_voltage = [1.08, 1.08];
+
+    // Step 1: release = 0.0 latches an external reactive override (-1500 var
+    // injection) on home 0 and +1000 var absorption on home 1.
+    let override_actions = [-1500.0, 0.0, 1000.0, 0.0];
+    fleet
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &obs_plan,
+                out: &mut out,
+            }],
+            Some(&over_voltage),
+            Some((&plan, &override_actions)),
+            &mut scratch,
+        )
+        .expect("external reactive override batch step succeeds");
+    assert!(scratch.failures().is_empty());
+    assert_eq!(fleet.current_step(), 1);
+    let q0_override = fleet.dwellings[0]
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Battery")
+        .expect("Battery installed")
+        .core_output()
+        .flows
+        .reactive_power_var
+        .expect("home 0 Battery reactive power reported");
+    let q1_override = fleet.dwellings[1]
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Battery")
+        .expect("Battery installed")
+        .core_output()
+        .flows
+        .reactive_power_var
+        .expect("home 1 Battery reactive power reported");
+    assert!(
+        (q0_override - (-1500.0)).abs() < 1e-6,
+        "home 0 external reactive setpoint applied: {q0_override}"
+    );
+    assert!(
+        (q1_override - 1000.0).abs() < 1e-6,
+        "home 1 external reactive setpoint applied: {q1_override}"
+    );
+
+    // Invalid discrete release values fail closed before mutating any home
+    // or output slot.
+    let out_before = out.clone();
+    for bad_release in [0.5, 2.0, -1.0, f64::NAN] {
+        let bad_actions = [0.0, 0.0, 0.0, bad_release];
+        let err = fleet
+            .step_batch_into(
+                &mut [BatchOutput {
+                    plan: &obs_plan,
+                    out: &mut out,
+                }],
+                Some(&over_voltage),
+                Some((&plan, &bad_actions)),
+                &mut scratch,
+            )
+            .expect_err("non-{0,1} release value must fail closed");
+        assert!(
+            matches!(err, FleetError::ActionRowRejected { index: 1, .. }),
+            "bad_release={bad_release}: expected ActionRowRejected on home 1, got {err:?}"
+        );
+        assert_eq!(fleet.current_step(), 1, "clock unchanged after refusal");
+        assert_eq!(out, out_before, "output buffer unchanged after refusal");
+    }
+
+    // Step 2: release = 1.0 on home 0 emits ReactiveModeRelease and returns
+    // home 0's battery to autonomous Cat B Volt-VAR (+0.44 * 7000 = +3080 var
+    // absorbing at V = 1.08 pu), while home 1 keeps its external +1000 var.
+    let release_actions = [0.0, 1.0, 1000.0, 0.0];
+    fleet
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &obs_plan,
+                out: &mut out,
+            }],
+            Some(&over_voltage),
+            Some((&plan, &release_actions)),
+            &mut scratch,
+        )
+        .expect("reactive release batch step succeeds");
+    assert!(scratch.failures().is_empty());
+    assert_eq!(fleet.current_step(), 2);
+    let q0_released = fleet.dwellings[0]
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Battery")
+        .expect("Battery installed")
+        .core_output()
+        .flows
+        .reactive_power_var
+        .expect("home 0 Battery reactive power reported");
+    let q1_held = fleet.dwellings[1]
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Battery")
+        .expect("Battery installed")
+        .core_output()
+        .flows
+        .reactive_power_var
+        .expect("home 1 Battery reactive power reported");
+    let expected_vv_var = 0.44 * 7000.0;
+    assert!(
+        (q0_released - expected_vv_var).abs() < 1e-6,
+        "home 0 released to autonomous Volt-VAR ({expected_vv_var} var), got {q0_released}"
+    );
+    assert!(
+        (q1_held - 1000.0).abs() < 1e-6,
+        "home 1 stayed on external reactive override (1000 var), got {q1_held}"
+    );
+}

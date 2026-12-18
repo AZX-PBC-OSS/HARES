@@ -252,29 +252,35 @@ pub enum ControlSignal {
         zone: ZoneId,
         watts: f64,
     },
+    /// The release form of the external reactive-power overrides
+    /// ([`ControlSignal::ReactiveSetpoint`],
+    /// [`ControlSignal::PowerSetpoint`]'s `reactive_power_var`, and
+    /// [`ControlSignal::PowerFactorSetpoint`]). It carries no value and
+    /// hands the inverter's reactive output back to its own control, which
+    /// is the autonomous Volt-VAR curve when one is configured and the
+    /// baseline power-factor curve otherwise. A controller that commanded
+    /// an external Q or PF override dispatches this when the override ends,
+    /// the way [`ControlSignal::mode_release`] releases a mode override.
+    ReactiveModeRelease,
 }
 
 /// Inverter priority mode for smart inverter Watt/Var/CPF dispatch.
 ///
 /// Within the apparent-power rating a request passes unchanged in every
-/// mode; the modes govern only the overload, and their behavior at zero
-/// real power (P = 0) with a reactive request pending is where they
-/// disagree:
+/// mode; the modes govern only an overloaded request:
 ///
-/// - [`InverterPriority::Watt`]: real power is never curtailed for vars.
-///   With a minimum power factor configured (the default, 0.8), the
-///   min-pf enforcement bounds `|Q| <= |P|·tan(acos(min_pf))`, which is
-///   zero at P = 0 - Q falls to zero with the real power.
-/// - [`InverterPriority::Var`]: the Q ceiling is proportional to P
-///   (`|Q| <= |P|·tan(acos(min_pf))` via the max-q-at-pf ceiling), so Q
-///   also falls to zero at P = 0.
-/// - [`InverterPriority::Cpf`]: the apparent power is scaled to the
-///   rating preserving the power factor, so at P = 0 the full reactive
-///   request is delivered up to the rating (full Q at P = 0, capped at
-///   the apparent-power rating).
+/// - [`InverterPriority::Watt`]: hold active power and clip reactive power
+///   to the remaining VA-circle headroom.
+/// - [`InverterPriority::Var`]: hold reactive power and curtail active power
+///   to the remaining VA-circle headroom.
+/// - [`InverterPriority::Cpf`]: scale both components to the rating while
+///   preserving their requested ratio.
 ///
-/// The constructed default is Watt: active-power priority, matching the
-/// battery's and EV's kVA clamps' active-power-priority contract.
+/// Under the continuous circle, zero active power does not by itself suppress
+/// reactive power in any mode. Legacy paths without a configured voltage
+/// response may additionally apply their minimum-power-factor limit. The
+/// constructed default is Watt: active-power priority, matching the battery's
+/// and EV's legacy kVA clamps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InverterPriority {
     Watt,
@@ -684,6 +690,7 @@ impl ControlSignal {
                     )));
                 }
             }
+            Self::ReactiveModeRelease => {}
         }
         Ok(())
     }
@@ -721,6 +728,7 @@ impl ControlSignal {
             Self::EventDelay { .. } => ControlCapabilities::EVENT_DELAY,
             Self::MaxCapacityFraction { .. } => ControlCapabilities::MAX_CAPACITY_FRACTION,
             Self::NonHvacZoneInput { .. } => ControlCapabilities::NON_HVAC_ZONE_INPUT,
+            Self::ReactiveModeRelease => ControlCapabilities::REACTIVE_SETPOINT,
         }
     }
 }
@@ -842,10 +850,11 @@ mod tests {
                 zone: ZoneId(1),
                 watts: 100.0,
             },
+            ControlSignal::ReactiveModeRelease,
         ];
         // The list is an enumeration witness: one entry per ControlSignal
         // variant, so a new variant cannot slip past the round-trip.
-        assert_eq!(signals.len(), 29, "one entry per ControlSignal variant");
+        assert_eq!(signals.len(), 30, "one entry per ControlSignal variant");
 
         for signal in signals {
             let json = serde_json::to_string(&signal).expect("serialize signal");
@@ -1622,6 +1631,45 @@ mod tests {
     fn reactive_setpoint_valid() {
         assert_ok(&ControlSignal::ReactiveSetpoint { var: 5.0 });
         assert_ok(&ControlSignal::ReactiveSetpoint { var: -3.0 });
+    }
+
+    #[test]
+    fn reactive_mode_release_is_the_release_form_of_the_reactive_overrides() {
+        assert_ok(&ControlSignal::ReactiveModeRelease);
+        assert_eq!(
+            ControlSignal::ReactiveModeRelease.required_capability(),
+            ControlCapabilities::REACTIVE_SETPOINT,
+            "the release is gated by REACTIVE_SETPOINT"
+        );
+        assert!(
+            ensure_signal_supported(
+                ControlCapabilities::REACTIVE_SETPOINT,
+                &ControlSignal::ReactiveModeRelease
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_signal_supported(
+                ControlCapabilities::POWER_FACTOR_SETPOINT,
+                &ControlSignal::ReactiveModeRelease
+            )
+            .is_err()
+        );
+    }
+
+    /// Postcard encodes an enum variant as its declaration index, so the
+    /// release form is appended after every existing variant: a build that
+    /// inserted it mid-enum would renumber the variants a stored fleet
+    /// snapshot already wrote.
+    #[test]
+    fn reactive_mode_release_occupies_the_appended_postcard_index() {
+        let encoded = postcard::to_allocvec(&ControlSignal::ReactiveModeRelease)
+            .expect("a unit variant encodes");
+        assert_eq!(encoded, [29], "the appended variant's postcard index");
+        let (decoded, rest) = postcard::take_from_bytes::<ControlSignal>(&encoded)
+            .expect("the encoded index decodes");
+        assert_eq!(decoded, ControlSignal::ReactiveModeRelease);
+        assert!(rest.is_empty(), "the unit variant encodes no payload");
     }
 
     #[test]

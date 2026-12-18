@@ -583,10 +583,24 @@ pub const PV_LUT_INTERP_METHOD: &str = "pv_lut_interp_method";
 pub const PV_LUT_NN_FALLBACK_COUNT: &str = "pv_lut_nn_fallback_count";
 
 /// Reactive-power source: 0.0 = none, 1.0 = reactive_setpoint,
-/// 2.0 = power_factor, 3.0 = power_setpoint.
+/// 2.0 = power_factor, 3.0 = power_setpoint, 4.0 = volt_var.
 ///
 /// scope: internal
 pub const Q_SOURCE: &str = "q_source";
+
+/// The autonomous Volt-VAR reactive-power request this step, in per unit of
+/// the inverter's apparent-power rating, IEEE injection-positive (positive
+/// injects vars into the grid).
+///
+/// scope: internal
+pub const DER1547_VV_Q_PU: &str = "der1547_vv_q_pu";
+
+/// The Volt-Watt active-power ceiling this step, in per unit of the
+/// inverter's active-power rating, IEEE injection-positive (a negative
+/// value requests charging).
+///
+/// scope: internal
+pub const DER1547_VW_LIMIT_PU: &str = "der1547_vw_limit_pu";
 
 // ── Hybrid battery DC bus ──────────────────────────────────────────────────
 
@@ -1362,6 +1376,8 @@ mod tests {
             PV_LUT_INTERP_METHOD,
             PV_LUT_NN_FALLBACK_COUNT,
             Q_SOURCE,
+            DER1547_VV_Q_PU,
+            DER1547_VW_LIMIT_PU,
             DC_AVAILABLE_KW,
             CLIPPING_RECOVERY_DC_KW,
             BATTERY_WITHHOLD_KW,
@@ -1637,6 +1653,8 @@ mod tests {
             PV_LUT_INTERP_METHOD,
             PV_LUT_NN_FALLBACK_COUNT,
             Q_SOURCE,
+            DER1547_VV_Q_PU,
+            DER1547_VW_LIMIT_PU,
             DC_AVAILABLE_KW,
             CLIPPING_RECOVERY_DC_KW,
             BATTERY_WITHHOLD_KW,

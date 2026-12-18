@@ -28,8 +28,9 @@ impl PyActionPlan {
     /// `action_bounds` once, validating everything decidable without a
     /// dwelling. A duplicate field (including a case-variant duplicate), a
     /// removed action key, an unknown signal type, a `deadband_c` column with
-    /// no setpoint, an unknown `ReactiveSetpoint` field, a missing required
-    /// discrete column, or a malformed bounds pair raises `ValueError`.
+    /// no setpoint, an unknown `ReactiveSetpoint` field, a `ReactiveSetpoint`
+    /// without its `var` column, a missing required discrete column, or a
+    /// malformed bounds pair raises `ValueError`.
     #[new]
     pub fn new(
         action_layout: Vec<(String, String)>,

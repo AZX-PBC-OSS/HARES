@@ -7,7 +7,7 @@
 //! 1 UV2 ... 8 OF2).
 
 use hares_equipment::der1547::{
-    Der1547Category, Der1547Controller, Der1547Settings, Der1547Technology,
+    Der1547Category, Der1547Controller, Der1547Settings, Der1547Technology, DerRating,
 };
 
 const INPUT_INVALID: u8 = 9;
@@ -17,11 +17,14 @@ fn controller() -> Der1547Controller {
         category: Some(Der1547Category::CatII),
         grid_code: None,
         overrides: None,
+        volt_var: None,
+        volt_watt: None,
+        priority: None,
     };
     Der1547Controller::new(
         &settings,
         Der1547Technology::NonSynchronous,
-        5000.0,
+        DerRating::at_unity_pf(5000.0),
         "TestDER",
         60.0,
     )

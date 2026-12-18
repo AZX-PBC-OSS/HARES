@@ -123,6 +123,21 @@ pub struct PvConfig {
     pub inverter_efficiency: Option<f64>,
     pub inverter_capacity_w: Option<f64>,
 
+    /// The inverter's apparent-power rating `[VA]`, which bounds the vector
+    /// sum of its active and reactive output while the grid-code profile
+    /// configures a voltage response. Without one, the legacy limit keeps
+    /// using the effective active-power rating. `None` (the default) resolves
+    /// to [`Self::effective_inverter_capacity_w`], the unity-power-factor
+    /// inverter the model assumed before a VA rating existed. A supplied
+    /// value must be at least the effective active-power rating: a VA
+    /// rating below the active rating cannot describe an inverter. IEEE 1547
+    /// Category B Volt-VAR inverters are commonly VA-oversized (for example
+    /// 1.11x), which this rating models without touching the DC/AC ratio
+    /// bounds or the Sandia inverter re-resolution, both of which are
+    /// active-power quantities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inverter_capacity_va: Option<f64>,
+
     /// AC output
     pub power_factor: Option<f64>,
 
@@ -392,6 +407,16 @@ impl PvConfig {
         self.as_harvest_spec().roof_attachments()
     }
 
+    /// The inverter's active-power rating `[W]` the apparent-power rating
+    /// defaults to and may not fall below: the explicit
+    /// `inverter_capacity_w`, else the array's DC capacity at a 1:1 DC/AC
+    /// ratio (the OCHRE `PV.py:122` default the model applies at init).
+    #[must_use]
+    pub fn effective_inverter_capacity_w(&self) -> f64 {
+        self.inverter_capacity_w
+            .unwrap_or_else(|| self.as_harvest_spec().total_dc_capacity())
+    }
+
     /// Validate fields for physical plausibility.
     pub fn validate(&self) -> crate::Result<()> {
         use hares_types::HaresError;
@@ -455,6 +480,15 @@ impl PvConfig {
             return Err(HaresError::Equipment(
                 "PV inverter_capacity_w must be finite and > 0".to_string(),
             ));
+        }
+        if let Some(capacity_va) = self.inverter_capacity_va {
+            let effective_w = self.effective_inverter_capacity_w();
+            if !capacity_va.is_finite() || capacity_va < effective_w {
+                return Err(HaresError::Equipment(format!(
+                    "PV inverter_capacity_va must be finite and at least the effective \
+                     active-power rating ({effective_w} W), got {capacity_va} VA"
+                )));
+            }
         }
         if let Some(inv_cap) = self.inverter_capacity_w {
             // Fail closed outside the published window, which spans
@@ -575,6 +609,16 @@ impl hares_types::DescribeFields for PvConfig {
                 "inverter_capacity_w",
                 hares_types::FieldMeta {
                     description: Some("the inverter's capacity, watts"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "inverter_capacity_va",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the inverter's apparent-power rating, volt-amperes; \
+                         absent resolves to the effective active-power rating",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -716,6 +760,7 @@ mod tests {
             system_losses_fraction: None,
             inverter_efficiency: None,
             inverter_capacity_w: None,
+            inverter_capacity_va: None,
             power_factor: None,
             surface_resolution_deg: None,
             sam_lut_path: None,
@@ -1241,6 +1286,52 @@ mod tests {
             let err = cfg.validate().unwrap_err();
             assert!(err.to_string().contains("export_limit_w"), "{err}");
         }
+    }
+
+    /// The effective active-power rating is the explicit AC rating, else the
+    /// array's DC capacity at the model's 1:1 DC/AC default: the floor the
+    /// apparent-power rating defaults to and may not fall below.
+    #[test]
+    fn the_effective_active_rating_follows_the_ac_rating_or_the_dc_capacity() {
+        let mut cfg = minimal_pv_config();
+        cfg.capacity_w = 5000.0;
+        assert_eq!(cfg.effective_inverter_capacity_w(), 5000.0);
+        cfg.inverter_capacity_w = Some(4200.0);
+        assert_eq!(cfg.effective_inverter_capacity_w(), 4200.0);
+        cfg.arrays = Some(vec![
+            array(2500.0, Some(30.0), Some(180.0)),
+            array(1500.0, Some(30.0), Some(180.0)),
+        ]);
+        cfg.capacity_w = 4000.0;
+        cfg.inverter_capacity_w = None;
+        assert_eq!(cfg.effective_inverter_capacity_w(), 4000.0);
+    }
+
+    /// A supplied apparent-power rating must cover the active-power rating;
+    /// a VA-oversized inverter is the case the field exists for.
+    #[test]
+    fn a_supplied_inverter_capacity_va_must_cover_the_active_power_rating() {
+        let mut cfg = minimal_pv_config();
+        cfg.capacity_w = 5000.0;
+        cfg.inverter_capacity_w = Some(4200.0);
+        // A 1.11x VA-oversized inverter.
+        cfg.inverter_capacity_va = Some(4662.0);
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+        for capacity_va in [4199.0, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            cfg.inverter_capacity_va = Some(capacity_va);
+            let err = cfg
+                .validate()
+                .expect_err("a VA rating below the active rating must fail closed");
+            assert!(
+                err.to_string().contains("inverter_capacity_va"),
+                "{capacity_va} VA: {err}"
+            );
+        }
+        cfg.inverter_capacity_va = None;
+        assert!(
+            cfg.validate().is_ok(),
+            "an omitted VA rating resolves to the active rating"
+        );
     }
 
     #[test]

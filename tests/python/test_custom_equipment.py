@@ -2135,3 +2135,23 @@ def test_live_service_replacement_reaches_added_and_replaced_custom_equipment():
     dw.add_custom_equipment(VoltageRecorder("After"))
     dw.replace_equipment("Before", VoltageRecorder("Replaced"))
     assert seen == [("Before", 120.0), ("After", 230.0), ("Replaced", 230.0)]
+
+
+def test_update_der_on_custom_equipment_fails_closed_without_mutation():
+    """Calling Dwelling.update_der on a Python CustomEquipment fails closed:
+    the custom boundary exposes no live DER configuration and the rejected
+    request leaves the dwelling and its read-back unchanged."""
+    dwelling = build_with(Heater)
+    before = dwelling.resolved_model()
+    entry = next(
+        item for item in before["equipment"] if item["name"] == "PyHeater"
+    )
+    assert entry["inverter_capacity_va"] is None
+    assert entry["der_1547"] is None
+
+    with pytest.raises(ValueError, match="no live DER"):
+        dwelling.update_der("PyHeater", inverter_capacity_va=5000.0)
+    with pytest.raises(ValueError, match="no live DER"):
+        dwelling.update_der("PyHeater", der_1547={"category": "III"})
+
+    assert dwelling.resolved_model() == before

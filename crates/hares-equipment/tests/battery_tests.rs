@@ -1062,12 +1062,12 @@ fn ac_only_battery_keeps_the_base_descriptor_and_reinit_unregisters_hybrid_keys(
             .any(|f| f.name == "dc_power_kw")
     );
 
-    // Re-init as AC-coupled: the descriptor returns to the base 29 fields and
+    // Re-init as AC-coupled: the descriptor returns to the base field set and
     // every hybrid channel is unregistered, leaving no NaN tombstone.
     let ac_config = battery_config();
     bat.init(&ac_config, &base_env()).expect("AC re-init");
-    assert_eq!(bat.descriptor().telemetry_fields.len(), 29);
-    assert_eq!(bat.telemetry().len(), 29);
+    assert_eq!(bat.descriptor().telemetry_fields.len(), 32);
+    assert_eq!(bat.telemetry().len(), 32);
     for key in ["dc_power_kw", "pv_to_battery_dc_kw", "iam_factor"] {
         assert!(
             bat.telemetry().get(key).is_none(),
@@ -1084,7 +1084,7 @@ fn ac_only_battery_keeps_the_base_descriptor_and_reinit_unregisters_hybrid_keys(
 }
 
 #[test]
-fn hybrid_checkpoint_v4_is_refused_and_v5_round_trips() {
+fn hybrid_checkpoint_v5_is_refused_and_current_round_trips() {
     use hares_equipment::Equipment;
 
     let dc_pv = dc_pv_config();
@@ -1100,18 +1100,18 @@ fn hybrid_checkpoint_v4_is_refused_and_v5_round_trips() {
     let saved = bat.save_state().expect("save");
     let soc_saved = bat.telemetry().get("soc").expect("soc");
 
-    // A v4 blob is refused, not migrated.
-    let mut v4 = saved.clone();
-    v4[..4].copy_from_slice(&4u32.to_le_bytes());
-    let err = bat.load_state(&v4).expect_err("a v4 blob is refused");
-    assert!(err.to_string().contains("blob=4"), "{err}");
+    // A v5 blob is refused, not migrated.
+    let mut v5 = saved.clone();
+    v5[..4].copy_from_slice(&5u32.to_le_bytes());
+    let err = bat.load_state(&v5).expect_err("a v5 blob is refused");
+    assert!(err.to_string().contains("blob=5"), "{err}");
 
     // Step further, then restore and confirm bit-identical state.
     for _ in 0..10 {
         bat.step(&env, Duration::from_secs(900), &mut ports)
             .expect("step");
     }
-    bat.load_state(&saved).expect("v5 restore");
+    bat.load_state(&saved).expect("current restore");
     assert_eq!(bat.telemetry().get("soc").expect("soc"), soc_saved);
 
     // The next step after restore is deterministic against the saved state.
@@ -1119,7 +1119,7 @@ fn hybrid_checkpoint_v4_is_refused_and_v5_round_trips() {
     bat.step(&env, Duration::from_secs(900), &mut a)
         .expect("step");
     let soc_a = bat.telemetry().get("soc").expect("soc");
-    bat.load_state(&saved).expect("v5 restore again");
+    bat.load_state(&saved).expect("current restore again");
     let mut b = PortSlots::default();
     bat.step(&env, Duration::from_secs(900), &mut b)
         .expect("step");
@@ -1998,6 +1998,9 @@ fn hybrid_frequency_droop_respects_export_rule_and_inverter_limit() {
                     category: Some(Der1547Category::CatII),
                     grid_code: None,
                     overrides: None,
+                    volt_var: None,
+                    volt_watt: None,
+                    priority: None,
                 }),
                 ..base_battery_config()
             },
@@ -2046,6 +2049,9 @@ fn hybrid_frequency_boost_from_charging_preserves_one_way_flow() {
                     category: Some(Der1547Category::CatII),
                     grid_code: None,
                     overrides: None,
+                    volt_var: None,
+                    volt_watt: None,
+                    priority: None,
                 }),
                 ..base_battery_config()
             },
@@ -2100,6 +2106,9 @@ fn hybrid_over_frequency_reference_can_increase_charging() {
                 category: Some(Der1547Category::CatII),
                 grid_code: None,
                 overrides: None,
+                volt_var: None,
+                volt_watt: None,
+                priority: None,
             }),
             ..base_battery_config()
         },
@@ -2141,6 +2150,9 @@ fn hybrid_der_trip_ceases_ac_vars_and_dc_extraction() {
                 category: Some(Der1547Category::CatII),
                 grid_code: None,
                 overrides: None,
+                volt_var: None,
+                volt_watt: None,
+                priority: None,
             }),
             ..base_battery_config()
         },
@@ -2372,6 +2384,9 @@ fn ac_battery_site_export_allowance_preserves_local_load_under_frequency() {
                 category: Some(Der1547Category::CatII),
                 grid_code: None,
                 overrides: None,
+                volt_var: None,
+                volt_watt: None,
+                priority: None,
             }),
             ..base_battery_config()
         },
@@ -3069,6 +3084,9 @@ fn bypass_under_frequency_response_cannot_discharge_the_pack() {
         category: Some(Der1547Category::CatII),
         grid_code: None,
         overrides: None,
+        volt_var: None,
+        volt_watt: None,
+        priority: None,
     });
     let config =
         EquipmentConfig::from_typed("InlineUps".to_string(), "Battery".to_string(), cfg).unwrap();
@@ -3107,6 +3125,9 @@ fn bypass_over_frequency_response_respects_the_recharge_cap() {
         category: Some(Der1547Category::CatII),
         grid_code: None,
         overrides: None,
+        volt_var: None,
+        volt_watt: None,
+        priority: None,
     });
     let config =
         EquipmentConfig::from_typed("InlineUps".to_string(), "Battery".to_string(), cfg).unwrap();

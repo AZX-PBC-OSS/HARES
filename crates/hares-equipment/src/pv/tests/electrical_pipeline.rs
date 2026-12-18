@@ -3,7 +3,9 @@
 
 use hares_types::{ControlSignal, telemetry_keys as tk};
 
-use super::super::{DEFAULT_INVERTER_EFFICIENCY, Equipment, PvArraySpec};
+use super::super::{
+    DEFAULT_INVERTER_EFFICIENCY, Equipment, PvArraySpec, PvConfig, PvInverterModelConfig,
+};
 use super::as_nzs_settings;
 use super::fixtures::{
     dim_front, front_surface_id, initialized_pv, initialized_pv_on_service, part_load_config,
@@ -12,6 +14,7 @@ use super::fixtures::{
 use super::{
     approx_eq, base_pv_typed_config, cat2_settings, en50549_1_settings, env_with_surfaces,
 };
+use crate::der1547_voltage::{VoltVarSettings, VoltWattSettings};
 
 #[test]
 fn a_part_load_inverter_is_dark_below_the_self_consumption_onset() {
@@ -41,6 +44,55 @@ fn a_dark_part_load_inverter_suppresses_commanded_reactive_power() {
         assert_eq!(pv.telemetry().get(tk::REACTIVE_POWER_KVAR), Some(0.0));
         assert_eq!(ports.electrical.reactive_power_var, 0.0);
         assert_eq!(pv.core_output().flows.reactive_power_var, Some(0.0));
+    }
+}
+
+fn part_load_volt_var_config(model: PvInverterModelConfig, q_at_night: bool) -> PvConfig {
+    let mut cfg = part_load_config(model, None);
+    let mut der_1547 = cat2_settings();
+    der_1547.volt_var = Some(VoltVarSettings {
+        open_loop_response_time_s: Some(0.0),
+        q_at_night: Some(q_at_night),
+        ..Default::default()
+    });
+    cfg.der_1547 = Some(der_1547);
+    cfg
+}
+
+/// Installing a Volt-VAR curve does not bypass the part-load model's
+/// night-tare clamp for an external reactive command.
+#[test]
+fn a_dark_part_load_inverter_suppresses_external_vars_with_a_curve_configured() {
+    for model in [sandia_model(), tabulated_model()] {
+        let cfg = part_load_volt_var_config(model, false);
+        let sid = front_surface_id(&cfg);
+        let (mut pv, env) = initialized_pv(cfg, vec![dim_front(sid)]);
+        pv.apply_control(&ControlSignal::ReactiveSetpoint { var: 1500.0 })
+            .expect("the reactive command is accepted");
+
+        let ports = step_once(&mut pv, &env);
+
+        assert_eq!(pv.telemetry().get(tk::AC_POWER_KW), Some(0.0));
+        assert_eq!(pv.telemetry().get(tk::REACTIVE_POWER_KVAR), Some(0.0));
+        assert_eq!(ports.electrical.reactive_power_var, 0.0);
+    }
+}
+
+/// The autonomous response alone may override that clamp, when its explicit
+/// nighttime policy opts the inverter into STATCOM operation.
+#[test]
+fn a_dark_part_load_inverter_delivers_opted_in_autonomous_vars() {
+    for model in [sandia_model(), tabulated_model()] {
+        let cfg = part_load_volt_var_config(model, true);
+        let sid = front_surface_id(&cfg);
+        let (mut pv, mut env) = initialized_pv(cfg, vec![dim_front(sid)]);
+        env.grid.voltage_pu = 1.08;
+
+        let ports = step_once(&mut pv, &env);
+
+        approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), 0.0);
+        approx_eq(pv.telemetry().get(tk::REACTIVE_POWER_KVAR).unwrap(), 2200.0);
+        approx_eq(ports.electrical.reactive_power_var, 2200.0);
     }
 }
 
@@ -497,6 +549,47 @@ fn a_part_load_inverter_back_calculates_dc_on_a_der1547_droop() {
             pv.telemetry().get(tk::INVERTER_EFFICIENCY).unwrap(),
             ac / dc,
         );
+    }
+}
+
+/// At the Volt-Watt plateau the active-power ceiling is the hardware
+/// rating, so the model's hardware clip remains visible. A deeper ceiling
+/// backs the DC operating point below the clipping onset and clears it.
+#[test]
+fn a_clipping_part_load_inverter_keeps_hardware_clipping_at_the_volt_watt_plateau() {
+    for inverter_model in [sandia_model(), tabulated_model()] {
+        let mut baseline_cfg = part_load_config(inverter_model.clone(), None);
+        baseline_cfg.system_losses_fraction = Some(0.0);
+        let sid = front_surface_id(&baseline_cfg);
+        let sunny = very_sunny_front(sid);
+        let (mut baseline, baseline_env) = initialized_pv(baseline_cfg, vec![sunny.clone()]);
+        step_once(&mut baseline, &baseline_env);
+        let baseline_ac_w = baseline.telemetry().get(tk::AC_POWER_KW).unwrap();
+        let baseline_clip_w = baseline.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+        assert!(baseline_clip_w > 0.0, "the fixture clips at nominal");
+
+        let mut cfg = part_load_config(inverter_model, None);
+        cfg.system_losses_fraction = Some(0.0);
+        let mut der_1547 = cat2_settings();
+        der_1547.volt_watt = Some(VoltWattSettings {
+            open_loop_response_time_s: Some(0.0),
+            ..Default::default()
+        });
+        cfg.der_1547 = Some(der_1547);
+        let sid = front_surface_id(&cfg);
+        let (mut pv, env) = initialized_pv(cfg, vec![very_sunny_front(sid)]);
+        step_once(&mut pv, &env);
+        approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), baseline_ac_w);
+        approx_eq(
+            pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap(),
+            baseline_clip_w,
+        );
+
+        let mut high_voltage = env.clone();
+        high_voltage.grid.voltage_pu = 1.10;
+        step_once(&mut pv, &high_voltage);
+        approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), 0.0);
+        approx_eq(pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap(), 0.0);
     }
 }
 

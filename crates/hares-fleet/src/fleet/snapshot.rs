@@ -33,7 +33,7 @@ use super::{FleetError, Result};
 /// The frame's fixed magic.
 pub(super) const MAGIC: [u8; 8] = *b"HARESFS\0";
 /// The wire envelope version this build writes and accepts.
-pub(super) const ENVELOPE_VERSION: u16 = 1;
+pub(super) const ENVELOPE_VERSION: u16 = 2;
 /// The fixed header length in bytes: magic, envelope, flags, checkpoint
 /// version, fleet length, fleet step, total steps, time resolution, and the
 /// directory entry count.

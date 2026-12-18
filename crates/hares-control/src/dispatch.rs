@@ -60,7 +60,7 @@ impl From<&ControlSignal> for PriorityTier {
     /// | Tier          | Signals                                                                 |
     /// |---------------|-------------------------------------------------------------------------|
     /// | Safety (3)    | (reserved — no signal maps here)                                        |
-    /// | Grid (2)      | DemandResponse, CurtailmentPercent, ReactiveSetpoint, PowerFactorSetpoint, InverterPriorityMode, PowerLimit |
+    /// | Grid (2)      | DemandResponse, CurtailmentPercent, ReactiveSetpoint, ReactiveModeRelease, PowerFactorSetpoint, InverterPriorityMode, PowerLimit |
     /// | UserOverride (1) | ThermalSetpoint, HumiditySetpoint, ModeOverride, ModeOverrideRelease, ThermalSetpointDelta |
     /// | Schedule (0)  | PowerSetpoint, ChargePowerLimit, SOCTarget, DutyCycle, LoadFraction, GridConnect, SelfConsumption, ProtocolNative, IdealCapacity, IdealCapacityModeOverride, EvPlugIn, EvDrive, EvAwayCharge, EvSetReadyBy, EvClearReadyBy, EventDelay, MaxCapacityFraction, NonHvacZoneInput |
     fn from(signal: &ControlSignal) -> Self {
@@ -74,6 +74,7 @@ impl From<&ControlSignal> for PriorityTier {
             ControlSignal::DemandResponse { .. }
             | ControlSignal::CurtailmentPercent { .. }
             | ControlSignal::ReactiveSetpoint { .. }
+            | ControlSignal::ReactiveModeRelease
             | ControlSignal::PowerFactorSetpoint { .. }
             | ControlSignal::InverterPriorityMode { .. }
             | ControlSignal::PowerLimit { .. } => PriorityTier::Grid,
@@ -303,10 +304,11 @@ mod tier_mapping_tests {
 
     #[test]
     fn grid_signals_map_to_grid_tier() {
-        let signals: [ControlSignal; 6] = [
+        let signals: [ControlSignal; 7] = [
             ControlSignal::demand_response(DRLevel::High, Some(3600.0)),
             ControlSignal::CurtailmentPercent { percent: 25.0 },
             ControlSignal::ReactiveSetpoint { var: 10.0 },
+            ControlSignal::ReactiveModeRelease,
             ControlSignal::PowerFactorSetpoint { power_factor: 0.95 },
             ControlSignal::InverterPriorityMode {
                 priority: InverterPriority::Watt,
@@ -369,10 +371,10 @@ mod tier_mapping_tests {
     }
 
     #[test]
-    fn all_29_variants_are_covered_by_mapping() {
+    fn every_variant_is_covered_by_the_tier_mapping() {
         // If this test compiles, the exhaustive match covers all variants.
         // We construct every variant to prove the match arms compile.
-        let all: [ControlSignal; 29] = [
+        let all: [ControlSignal; 30] = [
             ControlSignal::thermal_setpoint(Some(20.0), Some(24.0), Some(1.0)),
             ControlSignal::humidity_setpoint(0.45, Some(0.30), Some(0.60)),
             ControlSignal::power_setpoint(3.0, None),
@@ -422,6 +424,7 @@ mod tier_mapping_tests {
                 zone: ZoneId(1),
                 watts: 100.0,
             },
+            ControlSignal::ReactiveModeRelease,
         ];
 
         let mut tiers_seen = std::collections::HashSet::new();
@@ -450,8 +453,8 @@ mod tier_mapping_tests {
 
         assert_eq!(
             all.len(),
-            29,
-            "verify the array has exactly 29 elements, one per ControlSignal variant"
+            30,
+            "verify the array has exactly 30 elements, one per ControlSignal variant"
         );
     }
 

@@ -35,6 +35,9 @@ pub(super) fn default_telemetry(charging_level: ChargingLevel) -> Telemetry {
     t.insert(tk::DER1547_ENTER_SERVICE_S, 0.0);
     t.insert(tk::DER1547_FW_ADJ_PU, 0.0);
     t.insert(tk::DER1547_UNCONFIGURED_EXCURSIONS, 0.0);
+    t.insert(tk::DER1547_VV_Q_PU, 0.0);
+    t.insert(tk::DER1547_VW_LIMIT_PU, 0.0);
+    t.insert(tk::Q_SOURCE, 0.0);
     t
 }
 
@@ -165,6 +168,31 @@ pub(super) fn telemetry_fields() -> Vec<TelemetryField> {
             tk::DER1547_UNCONFIGURED_EXCURSIONS,
             hares_types::Unit::Count,
             "Grid excursions seen while no der_1547 tables were configured",
+        ),
+        TelemetryField::code_code(
+            tk::Q_SOURCE,
+            &[
+                "none",
+                "reactive_setpoint",
+                "power_factor",
+                "power_setpoint",
+                "volt_var",
+            ],
+            "Reactive-power source: 0.0 = none, 1.0 = reactive_setpoint, \
+             2.0 = power_factor, 3.0 = power_setpoint, 4.0 = volt_var",
+        ),
+        TelemetryField::ratio(
+            tk::DER1547_VV_Q_PU,
+            "The autonomous Volt-VAR reactive-power request this step, per \
+                 unit of the inverter's apparent-power rating, IEEE \
+                 injection-positive (0.0 while an external reactive command or \
+                 power factor replaces the request, and with no curve)",
+        ),
+        TelemetryField::ratio(
+            tk::DER1547_VW_LIMIT_PU,
+            "The Volt-Watt active-power ceiling this step, per unit of the \
+                 inverter's active-power rating, IEEE injection-positive (a \
+                 negative value requests charging, 0.0 with no curve)",
         ),
     ]
 }

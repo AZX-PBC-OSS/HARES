@@ -24,7 +24,75 @@ V_terminal = V_oc/2 + sqrt((V_oc/2)^2 + P_dc * R)
 - When discriminant < 0, power clamped to `P_max = V_oc^2 / (4R)`
 - Pack resistance: `R_pack = (R_cell * n_series) / n_parallel` (default R_cell = 0.005 ohm)
 - Inverter efficiency: 0.97 default (applied to AC-DC conversion both directions)
-- **Reactive control**: supports `ReactiveSetpoint`, `PowerFactorSetpoint`, and `PowerSetpoint.reactive_power_var` per [power-factor.md](./power-factor.md). kVA clamp with active-power priority: `|Q| ≤ sqrt(max(0, S² − P²))`. Config fields (SI): `power_factor` (default 1.0), `inverter_capacity_va` (default `inverter_ac_limit_w` for a hybrid, otherwise `max(max_charge_w, max_discharge_w)`)
+- **Reactive control**: supports `ReactiveSetpoint`, `PowerFactorSetpoint`, `PowerSetpoint.reactive_power_var`, and `ReactiveModeRelease`. The shared bus sign convention is defined in [power-factor.md](./power-factor.md). Reactive authority ranks `ExternalQ` (an explicit vars command) over `PowerFactor` over `Automatic` (the autonomous Volt-VAR curve when one is configured, otherwise the displacement power-factor baseline). `ReactiveModeRelease` returns to `Automatic` with bumpless transfer through the Volt-VAR open-loop response time from the reactive power last delivered. Config fields (SI): `power_factor` (default 1.0), `inverter_capacity_va` (default `inverter_ac_limit_w` for a hybrid, otherwise `max(max_charge_w, max_discharge_w)`, and not smaller than the active-power rating)
+
+### IEEE 1547-2018 voltage response and inverter priority
+
+A configured `der_1547` profile may carry `volt_var` and/or `volt_watt`
+curves on IEEE 1547 profiles (which supply Category B defaults with per-field
+overrides) or on `"custom"` (where every curve coordinate and
+`open_loop_response_time_s` are mandatory, with no implicit Category B
+defaults); `"en_50549_1"`, `"as_nzs_4777_2_2020_a2_region_a"` and
+`"iec_61727"` define no autonomous voltage response and reject `volt_var` /
+`volt_watt`. The operator-facing schema and validation match the PV inverter,
+and a storage profile accepts a signed Volt-Watt ceiling (`p2_pu` in
+`[-1.0, p1_pu]`) because an energy-storage inverter can absorb charging power
+as well as curtail export.
+
+- **Volt-VAR**: the Category B curve maps voltage to reactive power through the
+  profile's open-loop response time (0.0 is the algebraically exact QSTS mode).
+  Storage defaults `q_at_night` to `true`, so an idle, grid-connected
+  inverter can operate 24/7 as a STATCOM and follow the curve at zero active
+  throughput; an explicit `q_at_night = false` disables that idle response.
+  The internal `der1547_vv_q_pu` channel reports the request per unit of
+  `inverter_capacity_va` (IEEE injection-positive) and `q_source`
+  reports `4.0` while the curve governs.
+- **Signed storage Volt-Watt**: the ceiling is in IEEE injection-positive
+  terms and composes with the frequency-Watt reference and the inverter's
+  deliverable active window (`P_ref = max(P_floor, min(P_avail, P_fw, P_vw))`).
+  At the default `p2_pu = 0.0` an over-voltage caps export at zero without
+  interrupting an existing charge; a negative `p2_pu` requests charging scaled
+  by the inverter's charge rating, bounded by the configured charge limit and
+  the pack's SOC and temperature capability. The internal
+  `der1547_vw_limit_pu` channel reports the active ceiling per unit of the
+  active-power rating. Volt-Watt remains in force while an external reactive
+  command or power factor drives the reactive output.
+- **Inverter priority and pre-commit VA circle**: `ControlSignal::InverterPriorityMode`
+  and `Der1547Settings.priority` select `Watt`, `Var`, or `Cpf` resolution of
+  `P^2 + Q^2 <= inverter_capacity_va^2`. The default is `Var` when a Volt-VAR
+  curve is configured and `Watt` otherwise. When a voltage response or an
+  explicit priority governs, the apparent-power circle limits the active
+  target before the energy commit: `Watt` holds active power and clips vars,
+  `Var` holds vars and clips active power, and `Cpf` scales both to the
+  apparent rating. After the commit only the final reactive headroom is
+  recomputed from the delivered active power, so active power is never
+  curtailed twice. On a hybrid the reduced active ceiling offers the freed PV
+  DC to the pack through the shared ladder before booking any remainder as
+  curtailment, keeping the hybrid's harvest and energy accounts conserved.
+  With no voltage response and the default `Watt` priority the legacy
+  active-power-priority clamp
+  (`|Q| <= sqrt(max(0, S^2 - P^2))`) and arithmetic are preserved bit for bit.
+- **Tripped inverter**: a tripped inverter delivers no reactive power
+  (`Q == 0`) on either topology, whatever setpoint or curve is commanded, while
+  an energized bus keeps supplying the battery's auxiliary standby draw.
+- **Live reconfiguration and checkpoint**: `Equipment::update_der` changes
+  `inverter_capacity_va` and/or `der_1547` atomically (validating the whole
+  request before mutating, rejecting removal of `der_1547` while tripped, and
+  preserving SOC, stored energy, degradation, rainflow, thermal state and
+  hybrid DC PV soiling). `Equipment::resolved_der` and
+  `Equipment::inverter_capacity_va` read the live configuration back. Battery
+  checkpoint format 7 persists the live apparent rating, inverter-priority
+  pin, reactive control mode, reactive-online state, published `q_source`, and
+  controller snapshot (profile, trip state with frequency-droop latches, and
+  voltage-response filters), validated before mutation on restore. Reactive
+  authority changes and reconnections refresh the published source immediately
+  while the inverter is reactive-online (including an online unity-power-factor
+  zero), so a checkpoint taken between steps remains restorable; a genuine
+  offline source stays zero, and a disconnected checkpoint normalizes an
+  active mode to `Standby` without rewriting the live last-step outcome. Restore rebuilds the
+  grid-code telemetry from the checkpoint's controller and zeroes the
+  destination's previous active and reactive step flows rather than publishing
+  a mixed restore-instant outcome.
 
 ## SOC Tracking
 
@@ -168,7 +236,7 @@ operating SOC window against the pack's hardware limits. Supplied bounds must
 be finite, lie in `[0, 1]`, and remain ordered after hardware narrowing. When
 both fields are `None`, the prior operating window is preserved.
 
-**Capabilities declared**: `POWER_SETPOINT | SOC_TARGET | GRID_CONNECT | SELF_CONSUMPTION | POWER_LIMIT | DEMAND_RESPONSE | REACTIVE_SETPOINT | POWER_FACTOR_SETPOINT`
+**Capabilities declared**: `POWER_SETPOINT | SOC_TARGET | GRID_CONNECT | SELF_CONSUMPTION | POWER_LIMIT | DEMAND_RESPONSE | REACTIVE_SETPOINT | POWER_FACTOR_SETPOINT | INVERTER_PRIORITY_MODE`
 
 ### Import/Export Limits
 
@@ -207,7 +275,11 @@ Efficiency semantics, with no double counting:
 - `inverter_efficiency` (default `0.97`) applies strictly to PV DC to shared
   AC-bus inversion, and doubles as the default one-way charge/discharge
   efficiency.
-- `inverter_capacity_va` defaults to `inverter_ac_limit_w`.
+- `inverter_capacity_va` defaults to `inverter_ac_limit_w` and must be at
+  least that active rating. The shared inverter's reactive response and
+  pre-commit VA circle size against it; when a reactive ceiling lowers AC
+  export, the shared ladder routes the freed PV DC into the pack up to its
+  remaining charge capability before curtailing the remainder.
 
 Each step runs a single-commit DC-bus ladder: PV DC first serves the local AC
 load, then charges the pack through the DC/DC converter (recovering DC above
@@ -215,10 +287,12 @@ the inverter's AC ceiling instead of clipping it), then the pack serves any
 residual load, and finally the surplus exports. When grid charging is needed
 the net one-way rule routes every PV DC watt into the pack and the grid
 serves the load, so the inverter never inverts and rectifies at the same time.
-The IEEE 1547 layer's per-unit base is `inverter_ac_limit_w`. On a utility
-outage a grid-following (`grid_forming = false`) hybrid ceases AC, vars and DC
-extraction on every outage step, even when another source energizes the
-island.
+The IEEE 1547 layer's active-power per-unit base (frequency-Watt and
+Volt-Watt) is `inverter_ac_limit_w`, while its apparent-power per-unit base
+(Volt-VAR and the VA circle) is `inverter_capacity_va`. On a utility
+outage a grid-following (`grid_forming = false`) hybrid ceases active and
+reactive inverter output, auxiliary draw, and DC extraction on every outage
+step, even when another source energizes the island.
 
 ### Declaring a Hybrid in Python
 
@@ -249,7 +323,7 @@ graph LR
     BAT -->|"ohmic_loss_w only"| TH["Thermal Port<br/>(Zone, if configured)"]
 ```
 
-- **Electrical**: `active_power_kw (W) = actual_power + standby (5 W) + heater`, all W. Reactive per [power-factor.md](./power-factor.md): control-precedence then baseline pf, kVA-clamped
+- **Electrical**: `active_power_kw (W) = actual_power + standby (5 W) + heater`, all W. Reactive authority precedence is `ExternalQ > PowerFactor > Automatic` (Volt-VAR when configured, otherwise baseline pf), using the bus sign convention in [power-factor.md](./power-factor.md); without a voltage response and under the default Watt priority the legacy kVA clamp applies, while a configured voltage response or explicit priority uses the continuous pre-commit VA circle.
 - **Deliberate physics — inverter-side vs port-side P**: the baseline reactive power and the kVA clamp use the *inverter-side* `actual_power_w` (AC charge/discharge power through the inverter), while the electrical-port P additionally includes standby electronics and the cell heater. Standby and heater draws are not inverter throughput, so whenever they are nonzero the *port-level* ratio Q/P deviates slightly from `tan(acos(pf))`. This is intentional, not drift — the inverter holds the displacement power factor only on the power it converts
 - **Thermal**: only I^2R ohmic losses to zone (heater energy enters cell thermal mass first, couples via UA; no double-counting)
 - **Category**: `ThermalCategory::InternalGain`
@@ -268,6 +342,9 @@ graph LR
 | `cycle_count` | - | Equivalent full cycles (rainflow) |
 | `capacity_fade_pct` | 0-100 (percent) | Capacity degradation percentage |
 | `reactive_power_kvar` | var | Signed bus reactive power (positive = absorbing). The key keeps its kvar reporting spelling; the value is VAR (SI) |
+| `q_source` | code | Internal: reactive-power source (0 = none, including a unity displacement power factor, 1 = reactive_setpoint, 2 = power_factor, 3 = power_setpoint, 4 = volt_var) |
+| `der1547_vv_q_pu` | pu | Internal: autonomous Volt-VAR request this step per unit of `inverter_capacity_va`, IEEE injection-positive |
+| `der1547_vw_limit_pu` | pu | Internal: Volt-Watt active ceiling this step per unit of the active-power rating, IEEE injection-positive |
 
 A hybrid battery additionally declares the PV channels it reuses
 (`dc_power_kw`, `inverter_clipping_kw`, `curtailment_kw`, `irradiance_w_m2`,

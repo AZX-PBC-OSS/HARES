@@ -64,7 +64,7 @@ dwelling.set_price_signal(signal)                  // stored for controller acce
 
 ## Capability Gating
 
-16 capabilities as `u32` bitflags:
+26 capabilities as `u32` bitflags:
 
 | Capability | Signal |
 |-----------|--------|
@@ -72,32 +72,46 @@ dwelling.set_price_signal(signal)                  // stored for controller acce
 | `SOC_TARGET` | `SOCTarget` |
 | `THERMAL_SETPOINT` | `ThermalSetpoint` |
 | `HUMIDITY_SETPOINT` | `HumiditySetpoint` |
-| `POWER_LIMIT` | `PowerLimit` |
-| `MODE_OVERRIDE` | `ModeOverride` |
+| `POWER_LIMIT` | `PowerLimit`, `ChargePowerLimit` |
+| `MODE_OVERRIDE` | `ModeOverride`, `ModeOverrideRelease` |
 | `DUTY_CYCLE` | `DutyCycle` |
 | `LOAD_FRACTION` | `LoadFraction` |
 | `GRID_CONNECT` | `GridConnect` |
 | `SELF_CONSUMPTION` | `SelfConsumption` |
 | `DEMAND_RESPONSE` | `DemandResponse` |
+| `PROTOCOL_NATIVE` | `ProtocolNative` |
 | `CURTAILMENT_PERCENT` | `CurtailmentPercent` |
-| `REACTIVE_SETPOINT` | `ReactiveSetpoint` |
+| `REACTIVE_SETPOINT` | `ReactiveSetpoint`, `ReactiveModeRelease` |
 | `POWER_FACTOR_SETPOINT` | `PowerFactorSetpoint` |
 | `INVERTER_PRIORITY_MODE` | `InverterPriorityMode` |
-| `PROTOCOL_NATIVE` | `ProtocolNative` |
+| `IDEAL_CAPACITY` | `IdealCapacity` |
+| `THERMAL_SETPOINT_DELTA` | `ThermalSetpointDelta` |
+| `IDEAL_CAPACITY_MODE_OVERRIDE` | `IdealCapacityModeOverride` |
+| `EV_PLUG_IN` | `EvPlugIn` |
+| `EV_DRIVE` | `EvDrive` |
+| `EV_AWAY_CHARGE` | `EvAwayCharge` |
+| `EV_SET_READY_BY` | `EvSetReadyBy`, `EvClearReadyBy` |
+| `EVENT_DELAY` | `EventDelay` |
+| `MAX_CAPACITY_FRACTION` | `MaxCapacityFraction` |
+| `NON_HVAC_ZONE_INPUT` | `NonHvacZoneInput` |
 
 Equipment declares capabilities at initialization. `apply_control()` validates the signal's required capability before dispatching to `apply_control_unchecked()`. Rejection is binary: supported (continues) or unsupported (returns Err).
 
 ### Reactive Control Signals
 
-Three signals control reactive power on capable equipment (PV, battery, and EV; see [power-factor.md](power-factor.md) for the full model):
+The reactive control signals act on capable equipment (PV, battery, and EV; see [power-factor.md](power-factor.md) for the full model):
 
 | Signal | Semantics | Accepts On |
 |--------|-----------|------------|
 | `ReactiveSetpoint { var }` | Direct var setpoint. Positive = absorbing (inductive), negative = supplying (capacitive). Passed through as-commanded with no sign flip. | PV, Battery, EV |
-| `PowerFactorSetpoint { power_factor }` | Sets displacement power factor in (0, 1]. Clears the `q_setpoint_var` override (to `None`) so future steps use the updated pf for baseline reactive computation. | PV, Battery, EV |
+| `PowerFactorSetpoint { power_factor }` | Sets displacement power factor in (0, 1]. Selects the explicit power-factor authority and clears the `q_setpoint_var` override (to `None`). | PV, Battery, EV |
 | `PowerSetpoint.reactive_power_var: Some(q)` | Var command embedded in the power setpoint; any `Some(q)`, including `Some(0.0)`, arms the same absolute override as `ReactiveSetpoint` (a commanded zero forces Q = 0 over a pf < 1 baseline). `None` leaves the reactive state untouched. | PV, Battery, EV |
+| `ReactiveModeRelease` | Drops a latched external Q or PF override and returns to autonomous reactive control (the configured Volt-VAR curve when there is one, the baseline power-factor curve otherwise). | PV, Battery, EV |
+| `InverterPriorityMode { priority }` | Pins the VA-circle priority (`Watt`, `Var`, or `Cpf`) for the live inverter. | PV, Battery, EV |
 
-**EV accepts all three reactive control paths** with the same smart-inverter var-control semantics as the battery: q_setpoint > PowerFactorSetpoint > baseline precedence, kVA clamp with active-power priority, signed Q on port/CoreOutput/telemetry. The EV is an inverter-coupled DER (V2G/V2L) where IEEE 1547-2018 / SAE J3072 require reactive capability. Default `power_factor=1.0` (PFC unity baseline) produces Q=0, preserving bit-identical real power for pre-reactive simulations. See [ev.md](ev.md) for config fields and [power-factor.md](power-factor.md) for the full reactive model.
+**EV accepts the reactive control paths** with the same smart-inverter var-control semantics as the battery: external Q over explicit power factor over autonomous response, signed Q on port/CoreOutput/telemetry, and the grid-code voltage response with profile-driven or runtime-pinned priority. The EV is an inverter-coupled DER (V2G/V2L) where IEEE 1547-2018 / SAE J3072 require reactive capability. Default `power_factor=1.0` (PFC unity baseline) produces Q=0, preserving bit-identical real power for pre-reactive simulations when no voltage response or explicit priority is configured. See [ev.md](ev.md) for config fields and [power-factor.md](power-factor.md) for the full reactive model.
+
+**Reactive mode release.** `ReactiveModeRelease` is the release form of the external-Q and power-factor signals: it carries no value, requires `REACTIVE_SETPOINT` (the capability shared with `ReactiveSetpoint`, whereas `PowerSetpoint(reactive_power_var=...)` requires `POWER_SETPOINT` and `PowerFactorSetpoint` requires `POWER_FACTOR_SETPOINT`), and asks the inverter to drop a latched external Q or PF override and return to autonomous reactive control with a bumpless transfer from the reactive power last delivered. PV, Battery, and EV implement the release. An equipment whose reactive-control handler does not implement the release refuses the signal at dispatch, which the dwelling records as a warning like any other unsupported signal. On the RL action path the same release is the optional discrete `release` column of a `ReactiveSetpoint` layout: `0` commands the row's `var`, `1` releases.
 
 ## OpenADR 3.0 Compatibility
 
@@ -201,6 +215,9 @@ from hares import ControlSignal, DRLevel, EndUse
 signal = ControlSignal.power_setpoint(active_power_w=5_000.0, reactive_power_var=None)
 signal = ControlSignal.thermal_setpoint(heat_c=20.0, cool_c=25.0)
 signal = ControlSignal.demand_response(level=DRLevel.High, duration_s=3600.0)
+
+# Release a latched external reactive-power override
+signal = ControlSignal.reactive_mode_release()
 
 # From dict
 signal = ControlSignal.from_dict({

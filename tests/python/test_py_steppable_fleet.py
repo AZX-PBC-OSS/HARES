@@ -647,3 +647,104 @@ def test_snapshot_restore_preserves_live_panel_headroom_bitwise() -> None:
             struct.pack("<d", telemetry.panel_headroom_va),
         ) == expected
     assert [step_keys(fleet) for _ in range(2)] == forward
+
+
+def _fleet_config(
+    hpxml: str, bldg_id: int, overrides: dict | None = None
+) -> DwellingConfig:
+    return DwellingConfig(
+        hpxml=hpxml,
+        schedule=str(EXAMPLES / "BEopt_example_schedule.csv"),
+        weather=str(EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        config=SimulationConfig(
+            start_time="2019-07-15T12:00:00", duration=7200, time_res=900
+        ),
+        defaults=str(ROOT / "python" / "hares" / "defaults"),
+        bldg_id=bldg_id,
+        overrides=overrides,
+    )
+
+
+def _der_pv_battery_config(bldg_id: int) -> DwellingConfig:
+    """A fleet home with configured PV and Battery DERs: Cat B Volt-VAR and
+    Volt-Watt profiles and oversized apparent-power ratings."""
+    return _fleet_config(
+        str(
+            ROOT
+            / "tests"
+            / "fixtures"
+            / "hpxml"
+            / "ochre_samples"
+            / "base-pv-battery.xml"
+        ),
+        bldg_id,
+        {
+            "PV": {
+                "inverter_capacity_va": 7000.0,
+                "der_1547": {"category": "III", "volt_var": {}},
+            },
+            "Battery": {
+                "bms_mode": "Manual",
+                "inverter_capacity_va": 7000.0,
+                "der_1547": {
+                    "category": "III",
+                    "volt_var": {},
+                    "volt_watt": {},
+                },
+            },
+        },
+    )
+
+
+def test_snapshot_restore_preserves_live_der_state_bitwise() -> None:
+    """A DER-configured fleet's snapshot restores the live grid-code
+    controller and apparent rating: the restored trajectory, including the
+    reactive power, is bitwise the captured one."""
+    fleet = SteppableFleet.from_configs([_der_pv_battery_config(1)], n_threads=0)
+    assert fleet.build_errors == []
+    fleet.set_grid_voltage_all(1.08)
+    step0 = fleet.step()
+    result0 = step0[0].get("result")
+    assert result0 is not None
+    q_var0 = result0.get("reactive_power_var")
+    assert q_var0 is not None and q_var0 > 5000.0, (
+        "precondition: 1.08 pu overvoltage must drive substantial Volt-VAR "
+        f"reactive absorption across PV and Battery, got {q_var0}"
+    )
+    assert fleet.telemetry(0).reactive_power_var == q_var0
+    der_types = {d.equipment_type for d in fleet.equipment_descriptors(0)}
+    assert {"PV", "Battery"}.issubset(der_types), (
+        f"precondition: fleet home must carry PV and Battery DERs, got {der_types}"
+    )
+    state = fleet.snapshot_state()
+    forward = [step_keys(fleet) for _ in range(2)]
+    fleet.restore_state(state)
+    assert fleet.current_step() == 1
+    assert [step_keys(fleet) for _ in range(2)] == forward
+
+
+def test_failed_restore_rolls_back_and_preserves_der_state() -> None:
+    """A snapshot this DER fleet cannot restore fails atomically, leaving
+    the target's live DER state and trajectory untouched."""
+    target = SteppableFleet.from_configs([_der_pv_battery_config(1)], n_threads=0)
+    reference = SteppableFleet.from_configs(
+        [_der_pv_battery_config(1)], n_threads=0
+    )
+    source = SteppableFleet.from_configs(
+        [_fleet_config(str(BASE_HPXML), 1)], n_threads=0
+    )
+    for fleet in (target, reference):
+        fleet.set_grid_voltage_all(1.08)
+        for _ in range(2):
+            fleet.step()
+    source.set_grid_voltage_all(1.08)
+    for _ in range(2):
+        source.step()
+
+    with pytest.raises(ValueError, match="restoring dwelling"):
+        target.restore_state(source.snapshot_state())
+
+    assert target.current_step() == 2
+    assert [step_keys(target) for _ in range(3)] == [
+        step_keys(reference) for _ in range(3)
+    ]

@@ -9,12 +9,13 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use hares_core::Dwelling;
+use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_equipment::config::ConfigValue;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
+use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
 use hares_types::{BusId, EndUse, IslandTransfer};
 
 /// A synthetic single-bus dwelling TOML body with `building_id`,
@@ -290,4 +291,95 @@ pub fn ev_charge_days_and_peak_cancelled(
         }
     }
     (charge_days, cancelled_peak)
+}
+
+/// A simulation config for the multi-DER fixtures: a positive duration and
+/// step in seconds, starting at `start_time`.
+pub fn multi_der_simulation_config(
+    start_time: &str,
+    duration_s: u32,
+    time_res_s: u32,
+) -> SimulationConfig {
+    SimulationConfig::from_toml(&format!(
+        "start_time = \"{start_time}\"\nduration = {duration_s}\ntime_res = {time_res_s}\n"
+    ))
+    .expect("the multi-DER simulation config parses")
+}
+
+/// The `cz6b_pv_battery_ev` parity fixture's inputs: one PV array, one
+/// battery, and one electric vehicle on the real HPXML assembly path.
+pub fn cz6b_der_config(
+    sim_config: SimulationConfig,
+    overrides: Option<serde_json::Value>,
+) -> DwellingConfig {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let home = root.join("tests/fixtures/parity/cz6b_pv_battery_ev");
+    DwellingConfig {
+        hpxml: InputSource::Path(home.join("building.xml")),
+        schedule: Some(InputSource::Path(home.join("schedule.csv"))),
+        weather: WeatherInput::Path(home.join("weather.epw")),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config, overrides, 1, None),
+    }
+}
+
+/// An IEEE 1547-2018 Category B voltage-response profile with the given
+/// Volt-VAR open-loop response time and an instant Volt-Watt ceiling.
+pub fn der_voltage_profile(open_loop_response_time_s: f64) -> serde_json::Value {
+    serde_json::json!({
+        "category": "II",
+        "volt_var": {"open_loop_response_time_s": open_loop_response_time_s},
+        "volt_watt": {"open_loop_response_time_s": 0.0},
+    })
+}
+
+/// Overrides configuring the `cz6b_pv_battery_ev` fixture's PV, battery and
+/// electric vehicle for live DER testing: manual battery/EV control, distinct
+/// apparent-power ratings, and the given grid-code profile on all three.
+pub fn multi_der_overrides(profile: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "PV": {
+            "inverter_capacity_va": 5000.0,
+            "der_1547": profile,
+        },
+        "Battery": {
+            "bms_mode": "\"Manual\"",
+            "inverter_capacity_va": 7000.0,
+            "der_1547": profile,
+        },
+        "Electric Vehicle": {
+            "driver_mode": "Manual",
+            "v2g_enabled": true,
+            "v2g_max_discharge_w": 5000.0,
+            "charger_capacity_va": 6500.0,
+            "der_1547": profile,
+        },
+    })
+}
+
+/// The DER equipment names in the multi-DER fixture, located by class.
+pub fn multi_der_names(dwelling: &Dwelling) -> (String, String, String) {
+    let find = |needle: &str| {
+        dwelling
+            .equipment()
+            .iter()
+            .map(|eq| eq.descriptor().name.clone())
+            .find(|name| name.contains(needle))
+            .unwrap_or_else(|| panic!("the fixture carries equipment named like '{needle}'"))
+    };
+    (find("PV"), find("Battery"), find("Vehicle"))
+}
+
+/// A built `cz6b_pv_battery_ev` dwelling configured by [`multi_der_overrides`].
+pub fn build_multi_der_dwelling(
+    start_time: &str,
+    duration_s: u32,
+    time_res_s: u32,
+    profile: &serde_json::Value,
+) -> Dwelling {
+    let config = cz6b_der_config(
+        multi_der_simulation_config(start_time, duration_s, time_res_s),
+        Some(multi_der_overrides(profile)),
+    );
+    Dwelling::from_config(config).expect("the multi-DER dwelling assembles")
 }

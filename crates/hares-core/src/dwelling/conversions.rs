@@ -3706,6 +3706,7 @@ pub(super) mod tests {
             system_losses_fraction: None,
             inverter_efficiency: None,
             inverter_capacity_w: None,
+            inverter_capacity_va: None,
             power_factor: None,
             surface_resolution_deg: None,
             sam_lut_path: None,

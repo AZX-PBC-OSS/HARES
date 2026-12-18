@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use chrono_tz::Tz;
 use hares_control::{DispatchRequest, PRIORITY_TIER_COUNT};
 use hares_envelope::{ElectricalSolver, FluidSolver, ThermalSolver};
-use hares_equipment::ComponentRollback;
+use hares_equipment::{ComponentRollback, EquipmentRollback};
 use hares_input::Destination;
 use hares_output::{MetricsCalculator, StreamingRecorder};
 use hares_types::{
@@ -88,9 +88,14 @@ pub struct PreparedDwellingRestore {
     env_equipment_telemetry: HashMap<String, Telemetry>,
     env_equipment_core: HashMap<EquipmentId, CoreOutput>,
     runtime: PreparedRuntimeState,
-    saved_equipment: Vec<Vec<u8>>,
+    saved_equipment: Vec<EquipmentRollback>,
     saved_actors: Vec<Vec<u8>>,
     saved_rng: ChaCha8Rng,
+    /// Changed live DER metadata captured from the loaded equipment after
+    /// Phase 1 succeeded, applied to `resolved.equipment` by the Phase-2
+    /// commit with no allocation or equipment call. Empty when the restore
+    /// leaves every equipment's resolved DER metadata unchanged.
+    resolved_equipment_der: Vec<(usize, crate::resolved::ResolvedEquipmentDer)>,
 }
 
 type Result<T> = std::result::Result<T, HaresError>;
@@ -606,11 +611,13 @@ impl Dwelling {
         let prepared_runtime = self.prepare_runtime_state(runtime);
         let saved_rng = self.rng.clone();
         // The component blobs are the one live mutation Phase 1 makes; the
-        // pre-call blobs are captured for rollback.
+        // pre-call backups are captured via `save_rollback_state` so rollback
+        // restores live published outputs verbatim even when a component's
+        // persisted checkpoint normalizes or zeroes restore-instant flows.
         let saved_equipment = self
             .equipment
             .iter()
-            .map(|eq| eq.save_state())
+            .map(|eq| eq.save_rollback_state())
             .collect::<Result<Vec<_>>>()?;
         let saved_actors = self
             .actors
@@ -636,9 +643,8 @@ impl Dwelling {
         if let Some(seed) = seed
             && let Err(err) = self.reseed(seed)
         {
-            let equipment: Vec<&[u8]> = saved_equipment.iter().map(Vec::as_slice).collect();
             let actors: Vec<&[u8]> = saved_actors.iter().map(Vec::as_slice).collect();
-            let rollback_errors = self.rollback_component_blobs(&equipment, &actors);
+            let rollback_errors = self.rollback_component_blobs(&saved_equipment, &actors);
             if !rollback_errors.is_empty() {
                 return Err(self.latch_corrupted(format!(
                     "reseed failed ({err}), and reloading the previous equipment and \
@@ -654,6 +660,28 @@ impl Dwelling {
         } else {
             restored_rng
         };
+        // The loaded equipment blobs carry their live DER ratings and
+        // grid-code controllers; capture any changed entries once here so
+        // Phase 2 only assigns them into the resolved model and steady-state
+        // restores allocate nothing.
+        debug_assert_eq!(
+            self.resolved.equipment.len(),
+            self.equipment.len(),
+            "resolved equipment list is aligned with the live roster"
+        );
+        let resolved_equipment_der = self
+            .equipment
+            .iter()
+            .zip(&self.resolved.equipment)
+            .enumerate()
+            .filter_map(|(idx, (eq, current))| {
+                let captured = crate::resolved::ResolvedEquipmentDer::capture(eq.as_ref());
+                (captured.inverter_capacity_va.map(f64::to_bits)
+                    != current.inverter_capacity_va.map(f64::to_bits)
+                    || captured.der_1547 != current.der_1547)
+                    .then_some((idx, captured))
+            })
+            .collect();
         Ok(PreparedDwellingRestore {
             env,
             thermal_solver,
@@ -681,6 +709,7 @@ impl Dwelling {
             saved_equipment,
             saved_actors,
             saved_rng,
+            resolved_equipment_der,
         })
     }
 
@@ -718,6 +747,7 @@ impl Dwelling {
             saved_equipment: _,
             saved_actors: _,
             saved_rng: _,
+            resolved_equipment_der,
         } = prepared;
         self.consecutive_step_failures = consecutive_step_failures;
         self.latest_env = env;
@@ -777,6 +807,12 @@ impl Dwelling {
         // as a replay blocker (composed in Phase 1): the snapshot's blockers
         // plus this one, the same set a single-dwelling restore carries.
         self.install_prepared_runtime(runtime);
+        // Assign any DER metadata that changed in Phase 1; the resolved
+        // model's parameters and the rest of its equipment entries stay
+        // untouched, and the loop moves and assigns only.
+        for (idx, der) in resolved_equipment_der {
+            der.apply(&mut self.resolved.equipment[idx]);
+        }
     }
 
     /// Rolls a prepared restore back: reloads the pre-call equipment and
@@ -791,9 +827,8 @@ impl Dwelling {
     /// latches its fail-closed terminal state and the caller treats it as
     /// poisoned.
     pub fn rollback_prepared_restore(&mut self, prepared: PreparedDwellingRestore) -> Result<()> {
-        let equipment: Vec<&[u8]> = prepared.saved_equipment.iter().map(Vec::as_slice).collect();
         let actors: Vec<&[u8]> = prepared.saved_actors.iter().map(Vec::as_slice).collect();
-        let rollback_errors = self.rollback_component_blobs(&equipment, &actors);
+        let rollback_errors = self.rollback_component_blobs(&prepared.saved_equipment, &actors);
         if !rollback_errors.is_empty() {
             return Err(self.latch_corrupted(format!(
                 "reloading the previous equipment and actor state failed ({})",
@@ -1629,7 +1664,7 @@ impl Dwelling {
         &mut self,
         equipment_blobs: &[&[u8]],
         actor_blobs: &[&[u8]],
-        saved_equipment: &[Vec<u8>],
+        saved_equipment: &[EquipmentRollback],
         saved_actors: &[Vec<u8>],
         check_loaded: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
@@ -1639,9 +1674,8 @@ impl Dwelling {
         else {
             return Ok(());
         };
-        let saved_equipment: Vec<&[u8]> = saved_equipment.iter().map(Vec::as_slice).collect();
         let saved_actors: Vec<&[u8]> = saved_actors.iter().map(Vec::as_slice).collect();
-        let rollback_errors = self.rollback_component_blobs(&saved_equipment, &saved_actors);
+        let rollback_errors = self.rollback_component_blobs(saved_equipment, &saved_actors);
         if !rollback_errors.is_empty() {
             return Err(self.latch_corrupted(format!(
                 "checkpoint load failed ({err}), and reloading the previous equipment \
@@ -1673,10 +1707,14 @@ impl Dwelling {
     /// user hook raised during rollback, but the adapter restored its detached
     /// pre-restore snapshot so live component state remains intact and must
     /// not poison the dwelling.
-    fn rollback_component_blobs(&mut self, equipment: &[&[u8]], actors: &[&[u8]]) -> Vec<String> {
+    fn rollback_component_blobs(
+        &mut self,
+        equipment: &[EquipmentRollback],
+        actors: &[&[u8]],
+    ) -> Vec<String> {
         let mut errors = Vec::new();
-        for (eq, blob) in self.equipment.iter_mut().zip(equipment) {
-            match eq.rollback_state(blob) {
+        for (eq, backup) in self.equipment.iter_mut().zip(equipment) {
+            match eq.rollback_state(backup) {
                 ComponentRollback::Restored | ComponentRollback::RestoredWithHookError(_) => {}
                 ComponentRollback::Corrupted(err) => {
                     errors.push(format!("equipment '{}': {err}", eq.descriptor().name));

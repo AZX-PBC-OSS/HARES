@@ -632,6 +632,8 @@ pub enum PySignal {
     ReactiveSetpoint {
         var: f64,
     },
+    // pyo3 0.29 complex enums: a fieldless variant must be an empty tuple.
+    ReactiveModeRelease(),
     PowerFactorSetpoint {
         power_factor: f64,
     },
@@ -825,6 +827,7 @@ impl PySignal {
                 ControlSignal::CurtailmentPercent { percent }
             }
             PySignal::ReactiveSetpoint { var } => ControlSignal::ReactiveSetpoint { var },
+            PySignal::ReactiveModeRelease() => ControlSignal::ReactiveModeRelease,
             PySignal::PowerFactorSetpoint { power_factor } => {
                 ControlSignal::PowerFactorSetpoint { power_factor }
             }
@@ -941,6 +944,7 @@ impl From<&ControlSignal> for PySignal {
                 PySignal::CurtailmentPercent { percent: *percent }
             }
             ControlSignal::ReactiveSetpoint { var } => PySignal::ReactiveSetpoint { var: *var },
+            ControlSignal::ReactiveModeRelease => PySignal::ReactiveModeRelease(),
             ControlSignal::PowerFactorSetpoint { power_factor } => PySignal::PowerFactorSetpoint {
                 power_factor: *power_factor,
             },
@@ -1437,6 +1441,18 @@ impl PyDispatchRequest {
         })
     }
 
+    /// The release form of `reactive_setpoint`: hands the inverter's reactive
+    /// output back to its own control.
+    #[staticmethod]
+    #[pyo3(signature = (target, priority=None))]
+    fn reactive_mode_release(target: String, priority: Option<PyPriority>) -> PyResult<Self> {
+        Ok(Self {
+            target,
+            signal: PySignal::ReactiveModeRelease(),
+            priority: priority.unwrap_or(PyPriority::Schedule),
+        })
+    }
+
     #[staticmethod]
     #[pyo3(signature = (target, power_factor, priority=None))]
     fn power_factor_setpoint(
@@ -1708,6 +1724,13 @@ impl PySignal {
     fn reactive_setpoint(var: f64, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         crate::py_control::check_signal_kwargs("Signal.reactive_setpoint", kwargs)?;
         Ok(PySignal::ReactiveSetpoint { var })
+    }
+
+    /// The release form of `reactive_setpoint`: hands the inverter's reactive
+    /// output back to its own control.
+    #[staticmethod]
+    fn reactive_mode_release() -> Self {
+        PySignal::ReactiveModeRelease()
     }
 
     #[staticmethod]
@@ -2626,6 +2649,7 @@ mod tests {
             },
             ControlSignal::CurtailmentPercent { percent: 50.0 },
             ControlSignal::ReactiveSetpoint { var: 250.0 },
+            ControlSignal::ReactiveModeRelease,
             ControlSignal::PowerFactorSetpoint { power_factor: 0.95 },
             ControlSignal::InverterPriorityMode {
                 priority: InverterPriority::Watt,

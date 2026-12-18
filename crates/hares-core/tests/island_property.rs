@@ -182,6 +182,9 @@ fn build_case(scratch: &Path, case: (usize, IslandCase)) -> Dwelling {
                 category: Some(hares_equipment::der1547::Der1547Category::CatII),
                 grid_code: None,
                 overrides: None,
+                volt_var: None,
+                volt_watt: None,
+                priority: None,
             })
         } else {
             None

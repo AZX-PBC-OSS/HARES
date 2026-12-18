@@ -1,6 +1,8 @@
 //! The DER grid-code response layer: trip tables, the frequency-droop
-//! (frequency-Watt) function, and the return-to-service delay for IEEE
-//! 1547-2018 categories, named 50 Hz profiles, and custom profiles.
+//! (frequency-Watt) function, the autonomous voltage response (Volt-VAR and
+//! Volt-Watt, specified in [`crate::der1547_voltage`]), and the
+//! return-to-service delay for IEEE 1547-2018 categories, named 50 Hz
+//! profiles, and custom profiles.
 //!
 //! The layer is an explicit configuration surface: a DER (PV, battery
 //! inverter, EV export) without a `der_1547` settings block behaves as the
@@ -66,7 +68,13 @@ use hares_physics::constants::{
     IEEE1547_UF2_TRIP_T_S,
 };
 
+use hares_types::InverterPriority;
+
 use crate::HaresError;
+use crate::der1547_voltage::{
+    VoltVarCurve, VoltVarSettings, VoltWattCurve, VoltWattSettings, VoltageResponse,
+    VoltageResponseState,
+};
 
 /// Trip-condition codes published in `der1547_trip_reason` telemetry.
 pub mod trip_reason {
@@ -213,6 +221,26 @@ pub struct TripPoint {
     pub clearing_s: f64,
 }
 
+/// Which autonomous voltage response a profile resolves.
+#[derive(Clone, Copy)]
+enum VoltageProfile {
+    /// An IEEE 1547-2018 profile: the Category B defaults for every field
+    /// the operator leaves unset.
+    IeeeDefaults,
+    /// `custom`: every voltage-response field is mandatory.
+    CustomRequired,
+    /// A profile with no autonomous voltage response: a `volt_var` or
+    /// `volt_watt` block is rejected rather than silently ignored.
+    Unsupported(GridCode),
+}
+
+/// The voltage-response fields a resolved profile carries.
+struct ResolvedVoltage {
+    volt_var: Option<VoltVarCurve>,
+    volt_watt: Option<VoltWattCurve>,
+    inverter_priority: InverterPriority,
+}
+
 /// The resolved grid-code response tables: the profile's defaults with
 /// any applicable operator overrides applied. Built by
 /// [`Der1547Settings::resolve_tables`].
@@ -264,6 +292,17 @@ pub struct Der1547Tables {
     pub fw_of_ref: DroopPowerReference,
     /// The stateless frequency-Watt response shape the profile selects.
     pub frequency_response: FrequencyResponseKind,
+    /// The resolved autonomous Volt-VAR curve, when the profile configures
+    /// one.
+    pub volt_var: Option<VoltVarCurve>,
+    /// The resolved autonomous Volt-Watt curve, when the profile configures
+    /// one.
+    pub volt_watt: Option<VoltWattCurve>,
+    /// The inverter priority the profile runs when a request cannot be
+    /// delivered whole: the operator's explicit setting, else `Var` when a
+    /// Volt-VAR curve is configured (the autonomous reactive response is the
+    /// point of the profile) and `Watt` otherwise.
+    pub inverter_priority: InverterPriority,
 }
 
 /// The operator-settable grid-code surface for one DER. Most fields name
@@ -317,9 +356,9 @@ pub struct Der1547Overrides {
 /// A DER's grid-code configuration: exactly one of the legacy
 /// `category` (an IEEE 1547-2018 abnormal-performance category) or a
 /// `grid_code` (a named profile, or `custom` for a fully declared one),
-/// plus optional parameter overrides. Stored on the equipment config
-/// (`der_1547`); `None` means the layer is not configured and the DER
-/// behaves as the pre-1547 model did.
+/// plus optional parameter overrides and the autonomous voltage response.
+/// Stored on the equipment config (`der_1547`); `None` means the layer is
+/// not configured and the DER behaves as the pre-1547 model did.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Der1547Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -328,6 +367,19 @@ pub struct Der1547Settings {
     pub grid_code: Option<GridCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<Der1547Overrides>,
+    /// The autonomous Volt-VAR response. Accepted on the IEEE 1547 profiles
+    /// (which supply the Category B defaults) and on `custom` (which
+    /// requires every coordinate); the 50 Hz profiles reject it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volt_var: Option<VoltVarSettings>,
+    /// The autonomous Volt-Watt response, with the same profile acceptance
+    /// as `volt_var`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volt_watt: Option<VoltWattSettings>,
+    /// The inverter priority for an overloaded request. Unset resolves to
+    /// `Var` when a Volt-VAR curve is configured and `Watt` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<InverterPriority>,
 }
 
 /// The deserialization shadow: it enforces the unknown-field contract and
@@ -343,6 +395,12 @@ struct Der1547SettingsShadow {
     grid_code: Option<GridCode>,
     #[serde(default)]
     overrides: Option<Der1547Overrides>,
+    #[serde(default)]
+    volt_var: Option<VoltVarSettings>,
+    #[serde(default)]
+    volt_watt: Option<VoltWattSettings>,
+    #[serde(default)]
+    priority: Option<InverterPriority>,
 }
 
 impl<'de> Deserialize<'de> for Der1547Settings {
@@ -356,11 +414,17 @@ impl<'de> Deserialize<'de> for Der1547Settings {
                 category: Some(category),
                 grid_code: None,
                 overrides: shadow.overrides,
+                volt_var: shadow.volt_var,
+                volt_watt: shadow.volt_watt,
+                priority: shadow.priority,
             }),
             (None, Some(grid_code)) => Ok(Self {
                 category: None,
                 grid_code: Some(grid_code),
                 overrides: shadow.overrides,
+                volt_var: shadow.volt_var,
+                volt_watt: shadow.volt_watt,
+                priority: shadow.priority,
             }),
             (Some(_), Some(_)) => Err(serde::de::Error::custom(
                 "der_1547 must set exactly one of `category` or `grid_code`; both were supplied",
@@ -380,6 +444,9 @@ impl Der1547Settings {
             category: Some(category),
             grid_code: None,
             overrides: None,
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         }
     }
 
@@ -389,6 +456,23 @@ impl Der1547Settings {
             category: None,
             grid_code: Some(grid_code),
             overrides: None,
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
+        }
+    }
+
+    /// The named profile these settings select: the declared `grid_code`, or
+    /// the named IEEE 1547-2018 profile the legacy `category` resolves to.
+    /// `None` when the settings set neither or both.
+    #[must_use]
+    pub fn profile(&self) -> Option<GridCode> {
+        match (self.category, self.grid_code) {
+            (Some(Der1547Category::CatI), None) => Some(GridCode::Ieee1547CatI),
+            (Some(Der1547Category::CatII), None) => Some(GridCode::Ieee1547CatII),
+            (Some(Der1547Category::CatIII), None) => Some(GridCode::Ieee1547CatIII),
+            (None, Some(grid_code)) => Some(grid_code),
+            _ => None,
         }
     }
 
@@ -429,7 +513,7 @@ impl Der1547Settings {
         owner: &str,
     ) -> crate::Result<Der1547Tables> {
         match (self.category, self.grid_code) {
-            (Some(category), None) => self.resolve_ieee(category, true, owner),
+            (Some(category), None) => self.resolve_ieee(category, true, technology, owner),
             (None, Some(grid_code)) => self.resolve_grid_code(grid_code, technology, owner),
             (Some(_), Some(_)) => Err(HaresError::Equipment(format!(
                 "{owner}: der_1547 must set exactly one of `category` or `grid_code`; \
@@ -450,13 +534,85 @@ impl Der1547Settings {
         owner: &str,
     ) -> crate::Result<Der1547Tables> {
         match grid_code {
-            GridCode::Ieee1547CatI => self.resolve_ieee(Der1547Category::CatI, false, owner),
-            GridCode::Ieee1547CatII => self.resolve_ieee(Der1547Category::CatII, false, owner),
-            GridCode::Ieee1547CatIII => self.resolve_ieee(Der1547Category::CatIII, false, owner),
+            GridCode::Ieee1547CatI => {
+                self.resolve_ieee(Der1547Category::CatI, false, technology, owner)
+            }
+            GridCode::Ieee1547CatII => {
+                self.resolve_ieee(Der1547Category::CatII, false, technology, owner)
+            }
+            GridCode::Ieee1547CatIII => {
+                self.resolve_ieee(Der1547Category::CatIII, false, technology, owner)
+            }
             GridCode::En50549_1 => self.resolve_en50549_1(technology, owner),
             GridCode::AsNzs4777_2RegionA => self.resolve_as_nzs(technology, owner),
             GridCode::Iec61727 => self.resolve_iec61727(technology, owner),
-            GridCode::Custom => self.resolve_custom(owner),
+            GridCode::Custom => self.resolve_custom(technology, owner),
+        }
+    }
+
+    /// The autonomous voltage response a profile carries: the curves it
+    /// resolves and the inverter priority those curves default to.
+    fn resolve_voltage(
+        &self,
+        technology: Der1547Technology,
+        policy: VoltageProfile,
+        owner: &str,
+    ) -> crate::Result<ResolvedVoltage> {
+        match policy {
+            VoltageProfile::Unsupported(grid_code) => {
+                let supplied: Vec<&str> = [
+                    ("volt_var", self.volt_var.is_some()),
+                    ("volt_watt", self.volt_watt.is_some()),
+                ]
+                .into_iter()
+                .filter(|(_, present)| *present)
+                .map(|(name, _)| name)
+                .collect();
+                if !supplied.is_empty() {
+                    return Err(HaresError::Equipment(format!(
+                        "{owner}: der_1547 grid_code \"{}\" defines no autonomous \
+                         voltage response; remove: {}",
+                        grid_code.as_str(),
+                        supplied.join(", ")
+                    )));
+                }
+                Ok(ResolvedVoltage {
+                    volt_var: None,
+                    volt_watt: None,
+                    inverter_priority: self.priority.unwrap_or(InverterPriority::Watt),
+                })
+            }
+            VoltageProfile::IeeeDefaults | VoltageProfile::CustomRequired => {
+                let required = matches!(policy, VoltageProfile::CustomRequired);
+                let volt_var = match &self.volt_var {
+                    Some(settings) if required => {
+                        Some(settings.resolve_required(technology, owner)?)
+                    }
+                    Some(settings) => Some(settings.resolve_with_defaults(technology, owner)?),
+                    None => None,
+                };
+                let volt_watt = match &self.volt_watt {
+                    Some(settings) if required => {
+                        Some(settings.resolve_required(technology, owner)?)
+                    }
+                    Some(settings) => Some(settings.resolve_with_defaults(technology, owner)?),
+                    None => None,
+                };
+                Ok(ResolvedVoltage {
+                    // The autonomous reactive response is the point of a
+                    // profile that configures Volt-VAR, so it keeps the vars
+                    // when the circle binds unless the operator says
+                    // otherwise; a profile without one keeps the legacy
+                    // active-power priority.
+                    inverter_priority: self.priority.unwrap_or(if volt_var.is_some() {
+                        InverterPriority::Var
+                    } else {
+                        InverterPriority::Watt
+                    }),
+                    volt_var,
+                    volt_watt,
+                })
+            }
         }
     }
 
@@ -467,6 +623,7 @@ impl Der1547Settings {
         &self,
         category: Der1547Category,
         allow_nominal: bool,
+        technology: Der1547Technology,
         owner: &str,
     ) -> crate::Result<Der1547Tables> {
         let o = self.overrides.as_ref();
@@ -476,6 +633,7 @@ impl Der1547Settings {
                  overrides.nominal_freq_hz only with grid_code = \"custom\""
             )));
         }
+        let voltage = self.resolve_voltage(technology, VoltageProfile::IeeeDefaults, owner)?;
         let (uv1_v_d, uv1_t_d, uv2_v_d, uv2_t_d, ov1_t_d) = match category {
             Der1547Category::CatI => (
                 IEEE1547_CAT12_UV1_TRIP_V_PU,
@@ -545,6 +703,9 @@ impl Der1547Settings {
             es_delay_s: pick(o.and_then(|x| x.es_delay_s), IEEE1547_ES_DELAY_S),
             fw_of_ref: o.and_then(|x| x.fw_of_ref).unwrap_or_default(),
             frequency_response: FrequencyResponseKind::Generic,
+            volt_var: voltage.volt_var,
+            volt_watt: voltage.volt_watt,
+            inverter_priority: voltage.inverter_priority,
         };
         // A non-60 Hz nominal is a different grid code, not a tweak of the
         // 60 Hz defaults: the frequency thresholds and enter-service bounds
@@ -594,6 +755,11 @@ impl Der1547Settings {
         let o = self.overrides.as_ref();
         reject_named_nominal(o, GridCode::En50549_1, owner)?;
         require_fields(owner, GridCode::En50549_1, &interface_protection_fields(o))?;
+        let voltage = self.resolve_voltage(
+            technology,
+            VoltageProfile::Unsupported(GridCode::En50549_1),
+            owner,
+        )?;
         let default_ref = match technology {
             Der1547Technology::NonSynchronous => DroopPowerReference::FrozenPower,
             Der1547Technology::EnergyStorage => DroopPowerReference::RatedPower,
@@ -643,6 +809,9 @@ impl Der1547Settings {
             es_delay_s: pick(o.and_then(|x| x.es_delay_s), EN50549_1_ES_DELAY_S),
             fw_of_ref: o.and_then(|x| x.fw_of_ref).unwrap_or(default_ref),
             frequency_response: FrequencyResponseKind::Generic,
+            volt_var: voltage.volt_var,
+            volt_watt: voltage.volt_watt,
+            inverter_priority: voltage.inverter_priority,
         };
         tables.validate(owner)?;
         Ok(tables)
@@ -660,6 +829,11 @@ impl Der1547Settings {
         reject_named_nominal(o, GridCode::AsNzs4777_2RegionA, owner)?;
         reject_fw_overrides(o, GridCode::AsNzs4777_2RegionA, owner)?;
         reject_stage2_freq_overrides(o, GridCode::AsNzs4777_2RegionA, owner)?;
+        let voltage = self.resolve_voltage(
+            technology,
+            VoltageProfile::Unsupported(GridCode::AsNzs4777_2RegionA),
+            owner,
+        )?;
         let frequency_response = match technology {
             Der1547Technology::NonSynchronous => FrequencyResponseKind::AsNzsGeneration,
             Der1547Technology::EnergyStorage => FrequencyResponseKind::AsNzsStorage,
@@ -705,6 +879,9 @@ impl Der1547Settings {
             es_delay_s: pick(o.and_then(|x| x.es_delay_s), ASNZS4777_2_ES_DELAY_S),
             fw_of_ref: DroopPowerReference::RatedPower,
             frequency_response,
+            volt_var: voltage.volt_var,
+            volt_watt: voltage.volt_watt,
+            inverter_priority: voltage.inverter_priority,
         };
         tables.validate(owner)?;
         Ok(tables)
@@ -729,6 +906,11 @@ impl Der1547Settings {
         reject_named_nominal(o, GridCode::Iec61727, owner)?;
         reject_fw_overrides(o, GridCode::Iec61727, owner)?;
         reject_stage2_freq_overrides(o, GridCode::Iec61727, owner)?;
+        let voltage = self.resolve_voltage(
+            technology,
+            VoltageProfile::Unsupported(GridCode::Iec61727),
+            owner,
+        )?;
         let uf1 = TripPoint {
             threshold: pick(o.and_then(|x| x.uf1_hz), IEC61727_UF1_TRIP_F_HZ),
             clearing_s: pick(o.and_then(|x| x.uf1_s), IEC61727_UF1_TRIP_T_S),
@@ -770,6 +952,9 @@ impl Der1547Settings {
             es_delay_s: pick(o.and_then(|x| x.es_delay_s), IEC61727_ES_DELAY_S),
             fw_of_ref: DroopPowerReference::RatedPower,
             frequency_response: FrequencyResponseKind::Disabled,
+            volt_var: voltage.volt_var,
+            volt_watt: voltage.volt_watt,
+            inverter_priority: voltage.inverter_priority,
         };
         tables.validate(owner)?;
         Ok(tables)
@@ -778,9 +963,14 @@ impl Der1547Settings {
     /// `custom`: every one of the twenty-six core fields is mandatory, so a
     /// custom profile can never inherit a 50 Hz trip point from a 60 Hz
     /// default. `fw_of_ref` alone keeps a default (`RatedPower`).
-    fn resolve_custom(&self, owner: &str) -> crate::Result<Der1547Tables> {
+    fn resolve_custom(
+        &self,
+        technology: Der1547Technology,
+        owner: &str,
+    ) -> crate::Result<Der1547Tables> {
         let o = self.overrides.as_ref();
         require_fields(owner, GridCode::Custom, &core_fields(o))?;
+        let voltage = self.resolve_voltage(technology, VoltageProfile::CustomRequired, owner)?;
         let tables = Der1547Tables {
             nominal_freq_hz: required(o.and_then(|x| x.nominal_freq_hz), "nominal_freq_hz"),
             uv1: TripPoint {
@@ -826,6 +1016,9 @@ impl Der1547Settings {
             es_delay_s: required(o.and_then(|x| x.es_delay_s), "es_delay_s"),
             fw_of_ref: o.and_then(|x| x.fw_of_ref).unwrap_or_default(),
             frequency_response: FrequencyResponseKind::Generic,
+            volt_var: voltage.volt_var,
+            volt_watt: voltage.volt_watt,
+            inverter_priority: voltage.inverter_priority,
         };
         tables.validate(owner)?;
         Ok(tables)
@@ -906,7 +1099,8 @@ fn require_fields(
         Ok(())
     } else {
         Err(HaresError::Equipment(format!(
-            "{owner}: der_1547 grid_code \"{}\" requires every field; missing: {}",
+            "{owner}: der_1547 grid_code \"{}\" requires every mandatory field; \
+             missing: {}",
             profile.as_str(),
             missing.join(", ")
         )))
@@ -1147,6 +1341,25 @@ pub struct Der1547State {
 }
 
 impl Der1547State {
+    /// Clamps the run state to a live profile's windows and rescales its
+    /// per-unit frequency-droop state: `fw_scale` is the old active-power
+    /// rating over the new one.
+    fn clamp_to(&mut self, tables: &Der1547Tables, fw_scale: f64) {
+        self.uv1_s = self.uv1_s.min(tables.uv1.clearing_s);
+        self.uv2_s = self.uv2_s.min(tables.uv2.clearing_s);
+        self.ov1_s = self.ov1_s.min(tables.ov1.clearing_s);
+        self.ov2_s = self.ov2_s.min(tables.ov2.clearing_s);
+        self.uf1_s = self.uf1_s.min(tables.uf1.clearing_s);
+        self.uf2_s = self.uf2_s.min(tables.uf2.clearing_s);
+        self.of1_s = self.of1_s.min(tables.of1.clearing_s);
+        self.of2_s = self.of2_s.min(tables.of2.clearing_s);
+        self.es_s = self.es_s.min(tables.es_delay_s);
+        if let Some(p_pre_pu) = self.fw_p_pre_pu {
+            self.fw_p_pre_pu = Some(p_pre_pu * fw_scale);
+        }
+        self.last_fw_adj_pu *= fw_scale;
+    }
+
     /// The largest accumulated in-band time across the eight trip points,
     /// in seconds: how far into the closest clearing-time window the
     /// disturbance is. The state-based read for the steps the layer does
@@ -1190,47 +1403,346 @@ pub struct Der1547Outcome {
     pub enter_service_s: f64,
 }
 
-/// The per-DER grid-code controller: the resolved tables plus the run
-/// state. Constructed at equipment init from the config's `der_1547`
-/// block; its state rides the equipment's checkpoint.
+/// The `postcard`-safe image of a DER's grid-code settings, carried by
+/// [`Der1547ControllerSnapshot`] so a checkpoint restores the profile that
+/// was live when it was taken, including one installed by a live
+/// reconfiguration.
+///
+/// The operator-facing [`Der1547Settings`] block is a JSON contract: unset
+/// fields are skipped on the way out and parsed through a shadow on the way
+/// in, so a `postcard` field sequence cannot decode it back. This image is
+/// the same settings with plain derived serde. It is built from a live
+/// block and converted back losslessly; it is not a second configuration
+/// surface, so its fields stay private.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Der1547SettingsSnapshot {
+    category: Option<Der1547Category>,
+    grid_code: Option<GridCode>,
+    overrides: Option<Der1547OverridesSnapshot>,
+    volt_var: Option<VoltVarSettings>,
+    volt_watt: Option<VoltWattSettings>,
+    priority: Option<InverterPriority>,
+}
+
+impl Der1547SettingsSnapshot {
+    /// The live settings block this image records.
+    #[must_use]
+    pub fn to_settings(&self) -> Der1547Settings {
+        Der1547Settings {
+            category: self.category,
+            grid_code: self.grid_code,
+            overrides: self
+                .overrides
+                .as_ref()
+                .map(Der1547OverridesSnapshot::to_overrides),
+            volt_var: self.volt_var.clone(),
+            volt_watt: self.volt_watt.clone(),
+            priority: self.priority,
+        }
+    }
+}
+
+impl From<&Der1547Settings> for Der1547SettingsSnapshot {
+    fn from(settings: &Der1547Settings) -> Self {
+        Self {
+            category: settings.category,
+            grid_code: settings.grid_code,
+            overrides: settings
+                .overrides
+                .as_ref()
+                .map(Der1547OverridesSnapshot::from),
+            volt_var: settings.volt_var.clone(),
+            volt_watt: settings.volt_watt.clone(),
+            priority: settings.priority,
+        }
+    }
+}
+
+/// The `postcard`-safe image of [`Der1547Overrides`]: the same fields with
+/// plain derived serde, because the operator-facing block omits an unset
+/// `fw_of_ref` from its JSON and a `postcard` field sequence cannot decode
+/// a short struct back. Both conversions below name every field, so adding
+/// one to [`Der1547Overrides`] fails to compile here instead of silently
+/// dropping it from every checkpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Der1547OverridesSnapshot {
+    uv1_v: Option<f64>,
+    uv1_s: Option<f64>,
+    uv2_v: Option<f64>,
+    uv2_s: Option<f64>,
+    ov1_v: Option<f64>,
+    ov1_s: Option<f64>,
+    ov2_v: Option<f64>,
+    ov2_s: Option<f64>,
+    nominal_freq_hz: Option<f64>,
+    uf1_hz: Option<f64>,
+    uf1_s: Option<f64>,
+    uf2_hz: Option<f64>,
+    uf2_s: Option<f64>,
+    of1_hz: Option<f64>,
+    of1_s: Option<f64>,
+    of2_hz: Option<f64>,
+    of2_s: Option<f64>,
+    fw_db_of_hz: Option<f64>,
+    fw_db_uf_hz: Option<f64>,
+    fw_k_of: Option<f64>,
+    fw_k_uf: Option<f64>,
+    es_v_low_pu: Option<f64>,
+    es_v_high_pu: Option<f64>,
+    es_f_low_hz: Option<f64>,
+    es_f_high_hz: Option<f64>,
+    es_delay_s: Option<f64>,
+    fw_of_ref: Option<DroopPowerReference>,
+}
+
+impl Der1547OverridesSnapshot {
+    /// The operator-facing overrides block this image records.
+    fn to_overrides(&self) -> Der1547Overrides {
+        Der1547Overrides {
+            uv1_v: self.uv1_v,
+            uv1_s: self.uv1_s,
+            uv2_v: self.uv2_v,
+            uv2_s: self.uv2_s,
+            ov1_v: self.ov1_v,
+            ov1_s: self.ov1_s,
+            ov2_v: self.ov2_v,
+            ov2_s: self.ov2_s,
+            nominal_freq_hz: self.nominal_freq_hz,
+            uf1_hz: self.uf1_hz,
+            uf1_s: self.uf1_s,
+            uf2_hz: self.uf2_hz,
+            uf2_s: self.uf2_s,
+            of1_hz: self.of1_hz,
+            of1_s: self.of1_s,
+            of2_hz: self.of2_hz,
+            of2_s: self.of2_s,
+            fw_db_of_hz: self.fw_db_of_hz,
+            fw_db_uf_hz: self.fw_db_uf_hz,
+            fw_k_of: self.fw_k_of,
+            fw_k_uf: self.fw_k_uf,
+            es_v_low_pu: self.es_v_low_pu,
+            es_v_high_pu: self.es_v_high_pu,
+            es_f_low_hz: self.es_f_low_hz,
+            es_f_high_hz: self.es_f_high_hz,
+            es_delay_s: self.es_delay_s,
+            fw_of_ref: self.fw_of_ref,
+        }
+    }
+}
+
+impl From<&Der1547Overrides> for Der1547OverridesSnapshot {
+    fn from(overrides: &Der1547Overrides) -> Self {
+        Self {
+            uv1_v: overrides.uv1_v,
+            uv1_s: overrides.uv1_s,
+            uv2_v: overrides.uv2_v,
+            uv2_s: overrides.uv2_s,
+            ov1_v: overrides.ov1_v,
+            ov1_s: overrides.ov1_s,
+            ov2_v: overrides.ov2_v,
+            ov2_s: overrides.ov2_s,
+            nominal_freq_hz: overrides.nominal_freq_hz,
+            uf1_hz: overrides.uf1_hz,
+            uf1_s: overrides.uf1_s,
+            uf2_hz: overrides.uf2_hz,
+            uf2_s: overrides.uf2_s,
+            of1_hz: overrides.of1_hz,
+            of1_s: overrides.of1_s,
+            of2_hz: overrides.of2_hz,
+            of2_s: overrides.of2_s,
+            fw_db_of_hz: overrides.fw_db_of_hz,
+            fw_db_uf_hz: overrides.fw_db_uf_hz,
+            fw_k_of: overrides.fw_k_of,
+            fw_k_uf: overrides.fw_k_uf,
+            es_v_low_pu: overrides.es_v_low_pu,
+            es_v_high_pu: overrides.es_v_high_pu,
+            es_f_low_hz: overrides.es_f_low_hz,
+            es_f_high_hz: overrides.es_f_high_hz,
+            es_delay_s: overrides.es_delay_s,
+            fw_of_ref: overrides.fw_of_ref,
+        }
+    }
+}
+
+/// The persisted per-DER grid-code snapshot (checkpoint payload): the live
+/// profile beside the run state, so restoring a checkpoint resumes the
+/// inverter under the settings that were in force when it was written,
+/// including any live reconfiguration since the equipment was built.
+///
+/// Plain derived serde by contract: this rides a `postcard` checkpoint, so
+/// no field is skipped or defaulted and no struct in it carries a custom
+/// `Deserialize`. The profile travels as [`Der1547SettingsSnapshot`], never
+/// as the operator-facing settings block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Der1547ControllerSnapshot {
+    pub settings: Der1547SettingsSnapshot,
+    pub state: Der1547State,
+    pub voltage: VoltageResponseState,
+}
+
+/// A live DER reconfiguration request: the inverter's apparent-power rating
+/// and its grid-code block, each optional and independent.
+///
+/// Both dimensions are validated in full before anything mutates, so a
+/// rejected request leaves the equipment exactly as it was.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DerUpdate {
+    /// The new apparent-power rating, in VA.
+    pub inverter_capacity_va: Option<f64>,
+    /// `None` leaves the grid-code layer as it is, `Some(None)` removes it,
+    /// and `Some(Some(settings))` replaces it.
+    pub der_1547: Option<Option<Der1547Settings>>,
+}
+
+impl DerUpdate {
+    /// True when the request asks for no change.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inverter_capacity_va.is_none() && self.der_1547.is_none()
+    }
+
+    /// Rejects a request the live equipment cannot accept, before anything
+    /// mutates.
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Equipment` when the request is empty, when the rating is
+    /// not a positive finite apparent power, or when it would remove the
+    /// grid-code layer from a tripped inverter: a latched trip is a safety
+    /// state, and dropping the layer that holds it would re-energize the
+    /// inverter without the standard's return-to-service procedure.
+    pub fn validate(&self, current: Option<&Der1547Controller>, owner: &str) -> crate::Result<()> {
+        if self.is_empty() {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: a DER update must change the inverter rating or the \
+                 der_1547 layer; both were left unset"
+            )));
+        }
+        if let Some(capacity_va) = self.inverter_capacity_va
+            && (!capacity_va.is_finite() || capacity_va <= 0.0)
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: a DER update requires a positive finite \
+                 inverter_capacity_va, got {capacity_va} VA"
+            )));
+        }
+        if matches!(self.der_1547, Some(None))
+            && current.is_some_and(|controller| controller.state().tripped)
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: cannot disable der_1547 while the inverter is tripped; \
+                 the trip latch waits on the standard's return-to-service \
+                 procedure, so the layer must stay configured until it clears"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The live grid-code configuration a DER reports: the profile it resolved,
+/// the technology it is governed as, the inverter priority it runs, and the
+/// effective voltage-response curves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedDer1547 {
+    pub grid_code: GridCode,
+    pub technology: Der1547Technology,
+    pub inverter_priority: InverterPriority,
+    pub volt_var: Option<VoltVarCurve>,
+    pub volt_watt: Option<VoltWattCurve>,
+}
+
+/// The inverter ratings the grid-code response scales by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DerRating {
+    /// The active-power rating at unity power factor, in W: the per-unit
+    /// base the frequency-Watt and Volt-Watt responses ramp against.
+    pub p_max_w: f64,
+    /// The apparent-power rating, in VA: the base the Volt-VAR response
+    /// converts to bus var and the circle the inverter's output is limited
+    /// to. At least `p_max_w`.
+    pub s_rated_va: f64,
+}
+
+impl DerRating {
+    /// The rating of an inverter whose apparent-power rating is its
+    /// active-power rating: a legacy inverter with no VA oversizing.
+    #[must_use]
+    pub fn at_unity_pf(p_max_w: f64) -> Self {
+        Self {
+            p_max_w,
+            s_rated_va: p_max_w,
+        }
+    }
+
+    /// Rejects a rating the grid-code response cannot scale by.
+    fn validate(self, owner: &str) -> crate::Result<()> {
+        if !self.p_max_w.is_finite() || self.p_max_w <= 0.0 {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 requires a positive active-power rating, \
+                 got {} W",
+                self.p_max_w
+            )));
+        }
+        if !self.s_rated_va.is_finite() || self.s_rated_va < self.p_max_w {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 requires an apparent-power rating of at \
+                 least the active-power rating ({} W), got {} VA",
+                self.p_max_w, self.s_rated_va
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The per-DER grid-code controller: the declared settings, the resolved
+/// tables, the ratings the response scales by, and the run state.
+/// Constructed at equipment init from the config's `der_1547` block; the
+/// live settings and run state ride the equipment's checkpoint as a
+/// [`Der1547ControllerSnapshot`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Der1547Controller {
+    settings: Der1547Settings,
+    grid_code: GridCode,
+    technology: Der1547Technology,
+    rating: DerRating,
+    service_nominal_freq_hz: f64,
     tables: Der1547Tables,
-    p_max_w: f64,
     state: Der1547State,
     /// Whether the selected profile and technology define a charge-leg
     /// frequency response. Resolved once with the tables, never per step.
     governs_charge: bool,
+    voltage: VoltageResponse,
 }
 
 impl Der1547Controller {
     /// Builds a controller from a settings block, the DER technology the
-    /// profile governs, and the inverter's active-power rating, in W at
-    /// unity power factor (the droop's per-unit base). The rating must be
-    /// positive. `service_nominal_freq_hz` is the declared nominal service
-    /// frequency the dwelling is connected to
-    /// (`env.grid.nominal_frequency_hz`): the profile's own `nominal_freq_hz`
-    /// must match it, so a 60 Hz profile cannot be attached to a 50 Hz
-    /// service.
+    /// profile governs, and the inverter's ratings. `service_nominal_freq_hz`
+    /// is the declared nominal service frequency the dwelling is connected
+    /// to (`env.grid.nominal_frequency_hz`): the profile's own
+    /// `nominal_freq_hz` must match it, so a 60 Hz profile cannot be
+    /// attached to a 50 Hz service.
     ///
     /// # Errors
     ///
-    /// `HaresError::Equipment` when the tables fail validation, the rating is
-    /// not a positive finite value, or the profile's nominal frequency does
-    /// not match the service's.
+    /// `HaresError::Equipment` when neither or both of `category` and
+    /// `grid_code` are set, the profile fails validation (including the
+    /// voltage-response block it configures), a rating is not positive and
+    /// finite with an apparent-power rating at least the active-power
+    /// rating, or the profile's nominal frequency does not match the
+    /// service's.
     pub fn new(
         settings: &Der1547Settings,
         technology: Der1547Technology,
-        p_max_w: f64,
+        rating: DerRating,
         owner: &str,
         service_nominal_freq_hz: f64,
     ) -> crate::Result<Self> {
-        if !p_max_w.is_finite() || p_max_w <= 0.0 {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: der_1547 requires a positive active-power rating, \
-                 got {p_max_w} W"
-            )));
-        }
+        rating.validate(owner)?;
+        let grid_code = settings.profile().ok_or_else(|| {
+            HaresError::Equipment(format!(
+                "{owner}: der_1547 must set exactly one of `category` or `grid_code`"
+            ))
+        })?;
         let tables = settings.resolve_tables_for(technology, owner)?;
         if !(service_nominal_freq_hz.is_finite()
             && (tables.nominal_freq_hz - service_nominal_freq_hz).abs() <= 1e-6)
@@ -1248,8 +1760,13 @@ impl Der1547Controller {
                 Some(GridCode::En50549_1 | GridCode::AsNzs4777_2RegionA | GridCode::Custom)
             );
         Ok(Self {
+            voltage: VoltageResponse::new(tables.volt_var, tables.volt_watt, rating),
+            settings: settings.clone(),
+            grid_code,
+            technology,
+            rating,
+            service_nominal_freq_hz,
             tables,
-            p_max_w,
             state: Der1547State::default(),
             governs_charge,
         })
@@ -1260,11 +1777,29 @@ impl Der1547Controller {
         &self.tables
     }
 
+    /// The live settings block the controller was resolved from.
+    pub fn settings(&self) -> &Der1547Settings {
+        &self.settings
+    }
+
+    /// The ratings the response scales by.
+    pub fn rating(&self) -> DerRating {
+        self.rating
+    }
+
     pub fn state(&self) -> &Der1547State {
         &self.state
     }
 
-    /// Restores checkpointed state.
+    /// Restores only the trip and frequency-Watt run state directly without
+    /// running snapshot validation, leaving the voltage-response filters
+    /// untouched.
+    ///
+    /// Built-in equipment checkpoint loaders do not use this method for
+    /// checkpoint migration (they refuse older blob versions and validate
+    /// full snapshots through [`Self::restore_snapshot`]). This low-level
+    /// setter exists only for callers that construct or test `Der1547State`
+    /// directly.
     pub fn restore_state(&mut self, state: Der1547State) {
         self.state = state;
     }
@@ -1274,10 +1809,315 @@ impl Der1547Controller {
     /// latch clears, so an excursion that ended while the inverter was
     /// idle cannot anchor the next one. The trip latch and the
     /// enter-service accumulation are the export leg's own state and are
-    /// untouched.
+    /// untouched, as are the voltage-response filters: an inverter that
+    /// produced nothing records a delivered reactive power of zero through
+    /// [`Self::volt_var_track_delivered`], which resets the Volt-VAR filter
+    /// it would otherwise resume from.
     pub fn note_inactive_step(&mut self) {
         self.state.fw_p_pre_pu = None;
         self.state.last_fw_adj_pu = 0.0;
+    }
+
+    /// Clears the ride-through accumulators and the frequency-droop latch:
+    /// the disturbance they timed has ended, so a later excursion starts
+    /// from a fresh window instead of inheriting the spent one.
+    fn clear_ride_through_and_droop(&mut self) {
+        self.state.uv1_s = 0.0;
+        self.state.uv2_s = 0.0;
+        self.state.ov1_s = 0.0;
+        self.state.ov2_s = 0.0;
+        self.state.uf1_s = 0.0;
+        self.state.uf2_s = 0.0;
+        self.state.of1_s = 0.0;
+        self.state.of2_s = 0.0;
+        self.state.fw_p_pre_pu = None;
+        self.state.last_fw_adj_pu = 0.0;
+    }
+
+    /// Latches a trip: the reason, the cleared ride-through accumulators,
+    /// and the cleared voltage-response filters. A tripped inverter produces
+    /// nothing, so the response it was shaping is no longer the one it would
+    /// deliver; the return to service starts the response afresh.
+    fn latch_trip(&mut self, reason: u8) {
+        self.state.tripped = true;
+        self.state.trip_reason = reason;
+        self.state.es_s = 0.0;
+        self.clear_ride_through_and_droop();
+        self.voltage.reset();
+    }
+
+    /// Applies a live reconfiguration atomically: the new settings block and
+    /// ratings are resolved and validated in full before the run state is
+    /// carried across, so a rejected profile leaves the controller exactly
+    /// as it was.
+    ///
+    /// The trip latch, its reason, the enter-service accumulation and the
+    /// filters for voltage responses that remain configured carry across
+    /// unchanged, so reconfiguring a disturbed inverter is not a disturbance
+    /// of its own. The ride-through
+    /// accumulators clamp to the new clearing times (an accumulator that
+    /// the tighter window would already have spent trips on its next step),
+    /// and the frequency-droop latch and last adjustment rescale from the
+    /// old active-power rating to the new one so the per-unit state keeps
+    /// its physical meaning. A tripped profile's charge-leg-only anchor
+    /// clears when the replacement does not govern charging.
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Equipment` when the new settings or ratings fail the
+    /// same validation [`Self::new`] applies.
+    pub fn reconfigure(
+        &mut self,
+        settings: &Der1547Settings,
+        rating: DerRating,
+        owner: &str,
+    ) -> crate::Result<()> {
+        let mut candidate = Self::new(
+            settings,
+            self.technology,
+            rating,
+            owner,
+            self.service_nominal_freq_hz,
+        )?;
+        candidate.state = self.state.clone();
+        candidate
+            .state
+            .clamp_to(&candidate.tables, self.rating.p_max_w / rating.p_max_w);
+        if candidate.state.tripped && !candidate.governs_charge {
+            // The export trip cleared its own anchor, so this is the charge
+            // leg's state. A profile that does not govern charging cannot
+            // carry it into a valid checkpoint.
+            candidate.state.fw_p_pre_pu = None;
+            candidate.state.last_fw_adj_pu = 0.0;
+        }
+        // A curve the new profile no longer configures carries no filter
+        // history: keeping one would apply a stale response the moment the
+        // curve came back.
+        let mut voltage = self.voltage.state();
+        if candidate.tables.volt_var.is_none() {
+            voltage.vv_q_lpf_var = 0.0;
+        }
+        if candidate.tables.volt_watt.is_none() {
+            voltage.vw_p_lpf_w = None;
+        }
+        candidate.voltage.restore(voltage);
+        *self = candidate;
+        Ok(())
+    }
+
+    /// Applies a live rating change, preserving the resolved profile and the
+    /// run state. Equivalent to [`Self::reconfigure`] with the live
+    /// settings.
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Equipment` when the rating fails the validation
+    /// [`Self::new`] applies.
+    pub fn set_rating(&mut self, rating: DerRating, owner: &str) -> crate::Result<()> {
+        let settings = self.settings.clone();
+        self.reconfigure(&settings, rating, owner)
+    }
+
+    /// The voltage-response filters' live state.
+    pub fn voltage_state(&self) -> VoltageResponseState {
+        self.voltage.state()
+    }
+
+    /// The autonomous Volt-VAR request for this step, in bus var (positive
+    /// absorbing), or `None` when the profile configures no Volt-VAR curve.
+    ///
+    /// The request lags the curve's target by the profile's open-loop
+    /// response time, starting from the reactive power the inverter
+    /// delivered last step; record that delivered value with
+    /// [`Self::volt_var_track_delivered`] so a VA-circle clip or an external
+    /// reactive override never winds the request past what the inverter
+    /// produced. A tripped inverter requests zero when a curve is configured:
+    /// it delivers no reactive power, and the latch that tripped it cleared
+    /// the filters.
+    pub fn volt_var_request_var(
+        &mut self,
+        v_pu: f64,
+        dt_s: f64,
+        active_power_w: f64,
+    ) -> Option<f64> {
+        if self.state.tripped {
+            return self.tables.volt_var.map(|_| 0.0);
+        }
+        self.voltage
+            .volt_var_request_var(v_pu, dt_s, active_power_w)
+    }
+
+    /// Records the reactive power this step actually delivered, in bus var.
+    pub fn volt_var_track_delivered(&mut self, q_var: f64) {
+        self.voltage.volt_var_track_delivered(q_var);
+    }
+
+    /// The Volt-Watt active-power ceiling for this step, in W in IEEE
+    /// injection-positive space (negative requests charging), or `None` when
+    /// the profile configures no Volt-Watt curve. Compose it with
+    /// [`crate::der1547_voltage::compose_power_reference_w`]. A tripped
+    /// inverter's ceiling is zero: it exports nothing.
+    pub fn volt_watt_ceiling_w(
+        &mut self,
+        v_pu: f64,
+        dt_s: f64,
+        p_charge_max_w: f64,
+    ) -> Option<f64> {
+        if self.state.tripped {
+            return self.tables.volt_watt.map(|_| 0.0);
+        }
+        self.voltage.volt_watt_ceiling_w(v_pu, dt_s, p_charge_max_w)
+    }
+
+    /// The controller's live profile and run state as the checkpoint
+    /// persists them.
+    pub fn snapshot(&self) -> Der1547ControllerSnapshot {
+        Der1547ControllerSnapshot {
+            settings: Der1547SettingsSnapshot::from(&self.settings),
+            state: self.state.clone(),
+            voltage: self.voltage.state(),
+        }
+    }
+
+    /// Restores a checkpointed snapshot: the profile it was taken under,
+    /// the trip and frequency-Watt state, and the voltage-response filters.
+    ///
+    /// The snapshotted profile is resolved afresh against this controller's
+    /// technology, its current rating and its service frequency, and the
+    /// run state is then validated against that same profile, all before
+    /// anything mutates: a rejected snapshot leaves the controller exactly
+    /// as it was. The rating is the equipment checkpoint's own field, not
+    /// the controller snapshot's.
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Equipment` when the snapshotted settings do not resolve
+    /// for this controller's technology, rating and service frequency, or
+    /// when the run state is not one that profile could have produced: a
+    /// value that is not finite, the trip latch and its reason disagree, the
+    /// reason is outside the published vocabulary, an accumulator exceeds
+    /// the profile's clearing time, the enter-service accumulation exceeds
+    /// the delay, ride-through timers or voltage filters survive a trip, a
+    /// frequency-droop latch survives a trip on a profile that does not
+    /// govern the charge leg, or a Volt-Watt filter arrives without a
+    /// configured curve.
+    pub fn restore_snapshot(
+        &mut self,
+        snapshot: Der1547ControllerSnapshot,
+        owner: &str,
+    ) -> crate::Result<()> {
+        let mut candidate = Self::new(
+            &snapshot.settings.to_settings(),
+            self.technology,
+            self.rating,
+            owner,
+            self.service_nominal_freq_hz,
+        )?;
+        candidate.validate_snapshot(&snapshot, owner)?;
+        candidate.state = snapshot.state;
+        candidate.voltage.restore(snapshot.voltage);
+        *self = candidate;
+        Ok(())
+    }
+
+    /// Every check a checkpointed snapshot must pass against its own
+    /// resolved profile before it can replace the run state.
+    fn validate_snapshot(
+        &self,
+        snapshot: &Der1547ControllerSnapshot,
+        owner: &str,
+    ) -> crate::Result<()> {
+        let timers = [
+            ("uv1_s", snapshot.state.uv1_s, self.tables.uv1.clearing_s),
+            ("uv2_s", snapshot.state.uv2_s, self.tables.uv2.clearing_s),
+            ("ov1_s", snapshot.state.ov1_s, self.tables.ov1.clearing_s),
+            ("ov2_s", snapshot.state.ov2_s, self.tables.ov2.clearing_s),
+            ("uf1_s", snapshot.state.uf1_s, self.tables.uf1.clearing_s),
+            ("uf2_s", snapshot.state.uf2_s, self.tables.uf2.clearing_s),
+            ("of1_s", snapshot.state.of1_s, self.tables.of1.clearing_s),
+            ("of2_s", snapshot.state.of2_s, self.tables.of2.clearing_s),
+        ];
+        for (name, value, clearing_s) in timers {
+            if !value.is_finite() || value < 0.0 || value > clearing_s {
+                return Err(HaresError::Equipment(format!(
+                    "{owner}: der_1547 checkpoint {name} = {value} s is outside \
+                     [0, {clearing_s}]"
+                )));
+            }
+        }
+        if !snapshot.state.es_s.is_finite()
+            || snapshot.state.es_s < 0.0
+            || snapshot.state.es_s > self.tables.es_delay_s
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 checkpoint es_s = {} s is outside [0, {}]",
+                snapshot.state.es_s, self.tables.es_delay_s
+            )));
+        }
+        if !(snapshot.state.tripped == (snapshot.state.trip_reason != trip_reason::NONE))
+            || usize::from(snapshot.state.trip_reason) >= trip_reason::LABELS.len()
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 checkpoint trip latch (tripped = {}, reason = {}) \
+                 is not a state the layer produces",
+                snapshot.state.tripped, snapshot.state.trip_reason
+            )));
+        }
+        if snapshot.state.tripped
+            && (snapshot.state.max_accumulator_s() != 0.0
+                || snapshot.voltage != VoltageResponseState::default())
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 checkpoint trip-cleared state is present: \
+                 ride-through timers and voltage filters must be clear while \
+                 tripped"
+            )));
+        }
+        // The frequency-droop anchor is shared with the charge leg, which
+        // does not trip: a profile that governs charging can legitimately
+        // latch it while the export function remains tripped.
+        if snapshot.state.tripped
+            && !self.governs_charge
+            && (snapshot.state.fw_p_pre_pu.is_some() || snapshot.state.last_fw_adj_pu != 0.0)
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 checkpoint trip-cleared state is present: \
+                 the frequency-droop latch and adjustment must be clear while \
+                 tripped unless the profile governs the charge leg"
+            )));
+        }
+        for (name, value) in [
+            ("fw_p_pre_pu", snapshot.state.fw_p_pre_pu),
+            ("last_fw_adj_pu", Some(snapshot.state.last_fw_adj_pu)),
+        ] {
+            if let Some(value) = value
+                && !value.is_finite()
+            {
+                return Err(HaresError::Equipment(format!(
+                    "{owner}: der_1547 checkpoint {name} = {value} is not finite"
+                )));
+            }
+        }
+        snapshot.voltage.validate(owner)?;
+        if self.tables.volt_watt.is_none() && snapshot.voltage.vw_p_lpf_w.is_some() {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 checkpoint volt-watt filter state is present, \
+                 but the snapshotted profile configures no Volt-Watt curve"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The live configuration this controller represents, for the resolved
+    /// model's DER read-back.
+    pub fn resolved(&self) -> ResolvedDer1547 {
+        ResolvedDer1547 {
+            grid_code: self.grid_code,
+            technology: self.technology,
+            inverter_priority: self.tables.inverter_priority,
+            volt_var: self.tables.volt_var,
+            volt_watt: self.tables.volt_watt,
+        }
     }
 
     /// The frequency-droop (frequency-Watt) reference for an online step, in
@@ -1389,7 +2229,7 @@ impl Der1547Controller {
             self.note_inactive_step();
             return p_normal_w;
         }
-        let p_max = self.p_max_w;
+        let p_max = self.rating.p_max_w;
         let p_normal_pu = p_normal_w / p_max;
         // The charge leg never exports, so the availability is zero: an
         // under-frequency generation-style ask caps at no injection rather
@@ -1498,19 +2338,7 @@ impl Der1547Controller {
             // record and the return-to-service wait are untouched (the
             // poison step publishes the latched arm's own outcome shape).
             if !self.state.tripped {
-                self.state.tripped = true;
-                self.state.trip_reason = trip_reason::INPUT_INVALID;
-                self.state.es_s = 0.0;
-                self.state.uv1_s = 0.0;
-                self.state.uv2_s = 0.0;
-                self.state.ov1_s = 0.0;
-                self.state.ov2_s = 0.0;
-                self.state.uf1_s = 0.0;
-                self.state.uf2_s = 0.0;
-                self.state.of1_s = 0.0;
-                self.state.of2_s = 0.0;
-                self.state.fw_p_pre_pu = None;
-                self.state.last_fw_adj_pu = 0.0;
+                self.latch_trip(trip_reason::INPUT_INVALID);
             }
             return Ok(Der1547Outcome {
                 tripped: true,
@@ -1521,7 +2349,7 @@ impl Der1547Controller {
                 enter_service_s: self.state.es_s,
             });
         }
-        let p_max = self.p_max_w;
+        let p_max = self.rating.p_max_w;
         let p_normal_pu = p_normal_w / p_max;
         let p_avail_pu = p_avail_w / p_max;
         let p_floor_pu = p_floor_w / p_max;
@@ -1574,16 +2402,8 @@ impl Der1547Controller {
             // grid-following inverter; an islanded bus is the island
             // source's physics). The trip timers and the droop latch reset;
             // the caller's outage gate handles the power.
-            self.state.uv1_s = 0.0;
-            self.state.uv2_s = 0.0;
-            self.state.ov1_s = 0.0;
-            self.state.ov2_s = 0.0;
-            self.state.uf1_s = 0.0;
-            self.state.uf2_s = 0.0;
-            self.state.of1_s = 0.0;
-            self.state.of2_s = 0.0;
-            self.state.fw_p_pre_pu = None;
-            self.state.last_fw_adj_pu = 0.0;
+            self.clear_ride_through_and_droop();
+            self.voltage.reset();
             Ok(Der1547Outcome {
                 tripped: false,
                 trip_reason: trip_reason::NONE,
@@ -1687,19 +2507,7 @@ impl Der1547Controller {
                     trip_reason::OF2 if self.tables.of2 == self.tables.of1 => trip_reason::OF1,
                     other => other,
                 };
-                self.state.tripped = true;
-                self.state.trip_reason = reason;
-                self.state.es_s = 0.0;
-                self.state.uv1_s = 0.0;
-                self.state.uv2_s = 0.0;
-                self.state.ov1_s = 0.0;
-                self.state.ov2_s = 0.0;
-                self.state.uf1_s = 0.0;
-                self.state.uf2_s = 0.0;
-                self.state.of1_s = 0.0;
-                self.state.of2_s = 0.0;
-                self.state.fw_p_pre_pu = None;
-                self.state.last_fw_adj_pu = 0.0;
+                self.latch_trip(reason);
                 Ok(Der1547Outcome {
                     tripped: true,
                     trip_reason: reason,
@@ -1820,6 +2628,9 @@ mod tests {
             category: Some(Der1547Category::CatII),
             grid_code: None,
             overrides: None,
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         }
     }
 
@@ -1844,6 +2655,9 @@ mod tests {
             category: Some(Der1547Category::CatII),
             grid_code: None,
             overrides: Some(fifty_hz_overrides()),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         }
     }
 
@@ -1851,11 +2665,27 @@ mod tests {
         Der1547Controller::new(
             settings,
             Der1547Technology::NonSynchronous,
-            p_max_w,
+            DerRating::at_unity_pf(p_max_w),
             OWNER,
             IEEE1547_NOMINAL_FREQ_HZ,
         )
         .expect("valid controller")
+    }
+
+    /// A controller on a 50 Hz service, for the profiles whose nominal
+    /// frequency is 50 Hz (`custom`, EN 50549-1, AS/NZS 4777.2, IEC 61727).
+    fn fifty_hz_controller(
+        settings: &Der1547Settings,
+        technology: Der1547Technology,
+    ) -> Der1547Controller {
+        Der1547Controller::new(
+            settings,
+            technology,
+            DerRating::at_unity_pf(10_000.0),
+            OWNER,
+            GRID_CODE_50HZ_NOMINAL_FREQ_HZ,
+        )
+        .expect("valid 50 Hz controller")
     }
 
     /// One grid-connected step at the given voltage and frequency for a
@@ -1916,6 +2746,9 @@ mod tests {
             category: Some(Der1547Category::CatI),
             grid_code: None,
             overrides: None,
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let t1 = *controller(&cat1, 5000.0).tables();
         assert_eq!(t1.uv1.threshold, 0.70);
@@ -1928,6 +2761,9 @@ mod tests {
             category: Some(Der1547Category::CatIII),
             grid_code: None,
             overrides: None,
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let t3 = *controller(&cat3, 5000.0).tables();
         assert_eq!(t3.uv1.threshold, 0.88);
@@ -1951,6 +2787,9 @@ mod tests {
                 es_delay_s: Some(60.0),
                 ..Default::default()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let t = *controller(&settings, 5000.0).tables();
         assert_eq!(t.uv1.clearing_s, 21.0);
@@ -1984,11 +2823,14 @@ mod tests {
                 category: Some(Der1547Category::CatII),
                 grid_code: None,
                 overrides: Some(bad),
+                volt_var: None,
+                volt_watt: None,
+                priority: None,
             };
             let err = Der1547Controller::new(
                 &settings,
                 Der1547Technology::NonSynchronous,
-                5000.0,
+                DerRating::at_unity_pf(5000.0),
                 OWNER,
                 IEEE1547_NOMINAL_FREQ_HZ,
             )
@@ -1999,7 +2841,7 @@ mod tests {
         let err = Der1547Controller::new(
             &cat2(),
             Der1547Technology::NonSynchronous,
-            -1.0,
+            DerRating::at_unity_pf(-1.0),
             OWNER,
             IEEE1547_NOMINAL_FREQ_HZ,
         )
@@ -2136,6 +2978,9 @@ mod tests {
                 uv1_s: Some(0.0),
                 ..Default::default()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let mut ctrl = controller(&settings, 5000.0);
         let nominal = one_step(&mut ctrl, 1.0, 60.0, 900.0, 4500.0);
@@ -2556,6 +3401,9 @@ mod tests {
                 of2_s: Some(0.16),
                 ..Default::default()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let mut ctrl = controller(&settings, 5000.0);
         let _ = ctrl
@@ -2677,6 +3525,9 @@ mod tests {
                 es_delay_s: Some(0.0),
                 ..Default::default()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let mut ctrl = controller(&settings, 5000.0);
         let trip = one_step(&mut ctrl, 0.4, 60.0, 900.0, 2700.0);
@@ -2980,11 +3831,10 @@ mod tests {
         // A poisoned voltage on an untripped controller mid-ride-through:
         // the fail-safe TRIP fires, latched with its own code, and the
         // return to service runs the enter-service procedure from zero.
-        // The red state at the parent published a reasonless trip
-        // (reason 0, "none") with no latch and carried the part-spent
-        // window, resuming the ride on the next finite step: a poison
-        // mid-ride is the same cannot-evaluate state a dead bus is, and
-        // riding resumed on data the reading did not vouch for.
+        // A reasonless trip (reason 0, "none") with no latch would carry
+        // the part-spent window and resume the ride on the next finite step:
+        // a poison mid-ride is the same cannot-evaluate state a dead bus is,
+        // and riding must not resume on data the reading did not vouch for.
         let mut ctrl = controller(&cat2(), 5000.0);
         let _ = one_step(&mut ctrl, 0.6, 60.0, 5.0, 2700.0);
         let poisoned = ctrl
@@ -3012,10 +3862,9 @@ mod tests {
     }
 
     /// The published description names every code the vocabulary
-    /// publishes, in code order. The red state at the parent stopped at
-    /// 8.0 = of2 while `LABELS` had grown to ten: the one text the three
-    /// equipment writers declare the channel with did not disclose the
-    /// fail-safe's code.
+    /// publishes, in code order. Stopping at 8.0 = of2 while `LABELS` has
+    /// grown to ten would leave the one text the three equipment writers
+    /// declare the channel with unable to disclose the fail-safe's code.
     #[test]
     fn the_published_description_names_every_trip_code() {
         for (code, label) in trip_reason::LABELS.iter().enumerate() {
@@ -3104,6 +3953,9 @@ mod tests {
                 nominal_freq_hz: Some(50.0),
                 ..Default::default()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let json = serde_json::to_string(&with_overrides).expect("serializable");
         let decoded: Der1547Settings = serde_json::from_str(&json).expect("decodable");
@@ -3128,7 +3980,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &fifty_hz_settings(),
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -3174,7 +4026,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &fifty_hz_settings(),
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -3218,11 +4070,14 @@ mod tests {
                 nominal_freq_hz: Some(50.0),
                 ..Default::default()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let err = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -3253,11 +4108,14 @@ mod tests {
                 es_f_high_hz: None,
                 ..fifty_hz_overrides()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let err = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -3278,11 +4136,14 @@ mod tests {
                 es_f_low_hz: None,
                 ..fifty_hz_overrides()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let err = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -3321,11 +4182,14 @@ mod tests {
                 es_f_high_hz: Some(52.0),
                 ..Default::default()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         Der1547Controller::new(
             &single_stage,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -3413,11 +4277,14 @@ mod tests {
                 category: Some(Der1547Category::CatII),
                 grid_code: None,
                 overrides: Some(overrides),
+                volt_var: None,
+                volt_watt: None,
+                priority: None,
             };
             let err = Der1547Controller::new(
                 &settings,
                 Der1547Technology::NonSynchronous,
-                5000.0,
+                DerRating::at_unity_pf(5000.0),
                 OWNER,
                 50.0,
             )
@@ -3440,11 +4307,14 @@ mod tests {
                     es_f_high_hz: Some(nominal + 0.1),
                     ..Default::default()
                 }),
+                volt_var: None,
+                volt_watt: None,
+                priority: None,
             };
             Der1547Controller::new(
                 &at_range_boundary,
                 Der1547Technology::NonSynchronous,
-                5000.0,
+                DerRating::at_unity_pf(5000.0),
                 OWNER,
                 nominal,
             )
@@ -3460,11 +4330,14 @@ mod tests {
                     nominal_freq_hz: Some(nominal),
                     ..fifty_hz_overrides()
                 }),
+                volt_var: None,
+                volt_watt: None,
+                priority: None,
             };
             let err = Der1547Controller::new(
                 &out_of_range,
                 Der1547Technology::NonSynchronous,
-                5000.0,
+                DerRating::at_unity_pf(5000.0),
                 OWNER,
                 nominal,
             )
@@ -3484,7 +4357,7 @@ mod tests {
         let err = Der1547Controller::new(
             &cat2(),
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -3500,7 +4373,7 @@ mod tests {
         let err = Der1547Controller::new(
             &fifty_hz_settings(),
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             60.0,
         )
@@ -3516,7 +4389,7 @@ mod tests {
             let err = Der1547Controller::new(
                 &cat2(),
                 Der1547Technology::NonSynchronous,
-                5000.0,
+                DerRating::at_unity_pf(5000.0),
                 OWNER,
                 non_finite,
             )
@@ -3594,6 +4467,9 @@ mod tests {
             category: None,
             grid_code: Some(grid_code),
             overrides,
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         }
     }
 
@@ -3634,6 +4510,9 @@ mod tests {
                 uv1_s: Some(5.0),
                 ..Default::default()
             }),
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
         };
         let serialized = serde_json::to_string(&legacy_with_override).expect("serializable");
         assert!(
@@ -3913,7 +4792,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -3939,7 +4818,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &settings,
             Der1547Technology::EnergyStorage,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -3967,7 +4846,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -3987,7 +4866,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -4013,7 +4892,7 @@ mod tests {
             Der1547Controller::new(
                 &settings,
                 Der1547Technology::EnergyStorage,
-                5000.0,
+                DerRating::at_unity_pf(5000.0),
                 OWNER,
                 50.0,
             )
@@ -4094,7 +4973,7 @@ mod tests {
             Der1547Controller::new(
                 &settings,
                 Der1547Technology::EnergyStorage,
-                5000.0,
+                DerRating::at_unity_pf(5000.0),
                 OWNER,
                 50.0,
             )
@@ -4145,7 +5024,7 @@ mod tests {
             let mut ctrl = Der1547Controller::new(
                 &settings,
                 Der1547Technology::EnergyStorage,
-                5000.0,
+                DerRating::at_unity_pf(5000.0),
                 OWNER,
                 50.0,
             )
@@ -4184,7 +5063,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -4212,7 +5091,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -4229,7 +5108,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -4243,7 +5122,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -4264,7 +5143,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -4276,7 +5155,7 @@ mod tests {
         let mut ctrl = Der1547Controller::new(
             &settings,
             Der1547Technology::NonSynchronous,
-            5000.0,
+            DerRating::at_unity_pf(5000.0),
             OWNER,
             50.0,
         )
@@ -4317,7 +5196,7 @@ mod tests {
             let mut uf_ctrl = Der1547Controller::new(
                 &uf_settings,
                 Der1547Technology::NonSynchronous,
-                5000.0,
+                DerRating::at_unity_pf(5000.0),
                 OWNER,
                 50.0,
             )
@@ -4348,7 +5227,7 @@ mod tests {
             let mut of_ctrl = Der1547Controller::new(
                 &of_settings,
                 Der1547Technology::NonSynchronous,
-                5000.0,
+                DerRating::at_unity_pf(5000.0),
                 OWNER,
                 50.0,
             )
@@ -4380,7 +5259,7 @@ mod tests {
             let mut thresh_ctrl = Der1547Controller::new(
                 &thresh_settings,
                 Der1547Technology::NonSynchronous,
-                5000.0,
+                DerRating::at_unity_pf(5000.0),
                 OWNER,
                 50.0,
             )
@@ -4431,5 +5310,927 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ── Autonomous voltage response ────────────────────────────────────
+
+    fn category_b_var() -> VoltVarSettings {
+        VoltVarSettings::default()
+    }
+
+    fn category_b_watt() -> VoltWattSettings {
+        VoltWattSettings::default()
+    }
+
+    /// A Category II profile carrying both voltage-response blocks.
+    fn cat2_with_voltage() -> Der1547Settings {
+        Der1547Settings {
+            volt_var: Some(category_b_var()),
+            volt_watt: Some(category_b_watt()),
+            ..Der1547Settings::from_category(Der1547Category::CatII)
+        }
+    }
+
+    /// The IEEE profiles accept the voltage-response blocks and resolve the
+    /// Category B defaults; the inverter priority follows the curve set
+    /// unless the operator pins it.
+    #[test]
+    fn the_ieee_profiles_resolve_the_category_b_voltage_response() {
+        for settings in [
+            cat2_with_voltage(),
+            Der1547Settings {
+                category: None,
+                grid_code: Some(GridCode::Ieee1547CatII),
+                ..cat2_with_voltage()
+            },
+        ] {
+            let ctrl = controller(&settings, 10_000.0);
+            let tables = ctrl.tables();
+            let volt_var = tables.volt_var.expect("the Category B curve resolves");
+            assert_eq!(
+                (volt_var.v1_pu, volt_var.q4_pu, volt_var.q_at_night),
+                (0.92, -0.44, false),
+                "the Table 8 defaults for a generation inverter"
+            );
+            let volt_watt = tables.volt_watt.expect("the Category B curve resolves");
+            assert_eq!(
+                (volt_watt.v1_pu, volt_watt.v2_pu, volt_watt.p2_pu),
+                (1.06, 1.10, 0.0)
+            );
+            assert_eq!(
+                tables.inverter_priority,
+                InverterPriority::Var,
+                "a profile with Volt-VAR keeps the vars when the circle binds"
+            );
+        }
+
+        // A profile without Volt-VAR keeps the legacy active-power priority,
+        // and an explicit priority governs either way.
+        let bare = controller(
+            &Der1547Settings::from_category(Der1547Category::CatII),
+            5000.0,
+        );
+        assert!(bare.tables().volt_var.is_none());
+        assert_eq!(bare.tables().inverter_priority, InverterPriority::Watt);
+
+        let pinned = controller(
+            &Der1547Settings {
+                priority: Some(InverterPriority::Cpf),
+                ..cat2_with_voltage()
+            },
+            5000.0,
+        );
+        assert_eq!(pinned.tables().inverter_priority, InverterPriority::Cpf);
+
+        // The storage technology's nighttime default is the STATCOM one.
+        let storage = Der1547Controller::new(
+            &cat2_with_voltage(),
+            Der1547Technology::EnergyStorage,
+            DerRating::at_unity_pf(5000.0),
+            OWNER,
+            60.0,
+        )
+        .expect("storage resolves the same profile");
+        assert!(
+            storage
+                .tables()
+                .volt_var
+                .expect("the curve resolves")
+                .q_at_night
+        );
+    }
+
+    /// An oversized inverter's two ratings are not interchangeable: the
+    /// Volt-VAR response uses apparent power while the Volt-Watt ceiling uses
+    /// active power.
+    #[test]
+    fn an_oversized_rating_scales_each_voltage_response_by_its_own_base() {
+        let mut ctrl = Der1547Controller::new(
+            &cat2_with_voltage(),
+            Der1547Technology::NonSynchronous,
+            DerRating {
+                p_max_w: 10_000.0,
+                s_rated_va: 11_100.0,
+            },
+            OWNER,
+            IEEE1547_NOMINAL_FREQ_HZ,
+        )
+        .expect("an apparent-power rating above the active-power rating is valid");
+        assert_eq!(
+            ctrl.volt_var_request_var(1.08, 900.0, 5_000.0),
+            Some(4_884.0),
+            "0.44 of 11,100 VA absorbed on over-voltage"
+        );
+        assert_eq!(
+            ctrl.volt_watt_ceiling_w(1.0, 900.0, 0.0),
+            Some(10_000.0),
+            "the continuous-operation ceiling uses the 10,000 W active rating"
+        );
+    }
+
+    /// The 50 Hz profiles define no autonomous voltage response: supplying
+    /// one fails closed naming the supplied blocks and the profile, rather
+    /// than silently ignoring an operator's grid-code block.
+    #[test]
+    fn profiles_without_a_voltage_response_reject_one() {
+        for grid_code in [
+            GridCode::En50549_1,
+            GridCode::AsNzs4777_2RegionA,
+            GridCode::Iec61727,
+        ] {
+            for (section, settings) in [
+                (
+                    "volt_var",
+                    Der1547Settings {
+                        volt_var: Some(category_b_var()),
+                        ..grid_settings(grid_code, None)
+                    },
+                ),
+                (
+                    "volt_watt",
+                    Der1547Settings {
+                        volt_watt: Some(category_b_watt()),
+                        ..grid_settings(grid_code, None)
+                    },
+                ),
+            ] {
+                let overrides = match grid_code {
+                    GridCode::En50549_1 => Some(en50549_1_overrides()),
+                    _ => None,
+                };
+                let settings = Der1547Settings {
+                    overrides,
+                    ..settings
+                };
+                let technology = if grid_code == GridCode::Iec61727 {
+                    Der1547Technology::NonSynchronous
+                } else {
+                    Der1547Technology::EnergyStorage
+                };
+                let err = settings
+                    .resolve_tables_for(technology, OWNER)
+                    .expect_err("a profile without a voltage response rejects one");
+                let message = err.to_string();
+                assert!(message.contains(section), "{grid_code:?}: {message}");
+                assert!(
+                    message.contains(grid_code.as_str()),
+                    "{grid_code:?}: {message}"
+                );
+            }
+        }
+    }
+
+    /// A `custom` profile with a voltage-response block must declare every
+    /// coordinate of it: the block can never inherit a Category B breakpoint
+    /// on a profile whose other parameters are all mandatory.
+    #[test]
+    fn a_custom_profile_requires_the_voltage_curve_coordinates() {
+        let entity = Der1547Settings {
+            volt_var: Some(VoltVarSettings {
+                v1_pu: Some(0.9),
+                ..Default::default()
+            }),
+            volt_watt: Some(VoltWattSettings {
+                p2_pu: Some(0.0),
+                ..Default::default()
+            }),
+            ..grid_settings(GridCode::Custom, Some(custom_overrides()))
+        };
+        let err = entity
+            .resolve_tables_for(Der1547Technology::NonSynchronous, OWNER)
+            .expect_err("a partial custom voltage response fails closed");
+        let message = err.to_string();
+        for field in ["v2_pu", "q1_pu", "open_loop_response_time_s"] {
+            assert!(message.contains(field), "missing {field} in: {message}");
+        }
+        assert!(
+            !message.contains("v1_pu"),
+            "the supplied coordinate is not reported missing: {message}"
+        );
+
+        // A fully declared custom block resolves to the declared curve.
+        let declared = Der1547Settings {
+            volt_var: Some(VoltVarSettings {
+                v1_pu: Some(0.90),
+                v2_pu: Some(0.97),
+                v3_pu: Some(1.03),
+                v4_pu: Some(1.10),
+                q1_pu: Some(0.40),
+                q2_pu: Some(0.0),
+                q3_pu: Some(0.0),
+                q4_pu: Some(-0.40),
+                open_loop_response_time_s: Some(0.0),
+                q_at_night: Some(true),
+            }),
+            ..grid_settings(GridCode::Custom, Some(custom_overrides()))
+        };
+        let tables = declared
+            .resolve_tables_for(Der1547Technology::NonSynchronous, OWNER)
+            .expect("a fully declared custom curve resolves");
+        let curve = tables.volt_var.expect("the declared curve");
+        assert_eq!((curve.v1_pu, curve.v4_pu, curve.q1_pu), (0.90, 1.10, 0.40));
+        assert_eq!(curve.open_loop_response_time_s, 0.0);
+        assert!(curve.q_at_night);
+    }
+
+    /// An operator may override a single coordinate of a Category B block:
+    /// the fields left out take the standard's default, and the block
+    /// round-trips in its partial JSON form.
+    #[test]
+    fn a_partial_voltage_response_block_takes_the_category_b_defaults() {
+        let settings: Der1547Settings = serde_json::from_str(
+            r#"{"category":"II","volt_var":{"v4_pu":1.06,"q_at_night":true},
+                "volt_watt":{"p2_pu":0.0}}"#,
+        )
+        .expect("a partial voltage-response block is a supported setting");
+        let tables = settings
+            .resolve_tables_for(Der1547Technology::NonSynchronous, OWNER)
+            .expect("the block resolves against the Category B defaults");
+        let volt_var = tables.volt_var.expect("the volt_var block was supplied");
+        assert_eq!((volt_var.v1_pu, volt_var.v4_pu), (0.92, 1.06));
+        assert_eq!(volt_var.q1_pu, 0.44);
+        assert!(volt_var.q_at_night, "the declared nighttime policy wins");
+        assert_eq!(volt_var.open_loop_response_time_s, 5.0);
+        let volt_watt = tables.volt_watt.expect("the volt_watt block was supplied");
+        assert_eq!((volt_watt.v1_pu, volt_watt.v2_pu), (1.06, 1.10));
+        assert_eq!(volt_watt.p1_pu, 1.0);
+    }
+
+    /// A tripped inverter reports a zero voltage response: the trip that
+    /// latched it cleared the filters, and reporting a request it cannot
+    /// deliver (or resuming a response from before the trip) would be a
+    /// failure that looks like ordinary operation.
+    #[test]
+    fn a_tripped_inverter_requests_no_voltage_response() {
+        let mut ctrl = controller(&cat2_with_voltage(), 10_000.0);
+        ctrl.step(0.2, 60.0, 1.0, true, 4000.0, 10_000.0, 0.0)
+            .expect("a deep sag trips");
+        assert!(ctrl.state().tripped);
+        assert_eq!(ctrl.volt_var_request_var(0.95, 1.0, 4000.0), Some(0.0));
+        assert_eq!(ctrl.volt_watt_ceiling_w(1.20, 1.0, 0.0), Some(0.0));
+        assert_eq!(
+            ctrl.voltage_state(),
+            VoltageResponseState::default(),
+            "a tripped inverter's filters stay cleared"
+        );
+        // No curve, no request: the gate does not invent one.
+        let mut bare = controller(
+            &Der1547Settings::from_category(Der1547Category::CatII),
+            5000.0,
+        );
+        bare.step(0.2, 60.0, 1.0, true, 4000.0, 5000.0, 0.0)
+            .expect("a deep sag trips");
+        assert_eq!(bare.volt_var_request_var(0.95, 1.0, 4000.0), None);
+        assert_eq!(bare.volt_watt_ceiling_w(1.20, 1.0, 0.0), None);
+    }
+
+    /// The voltage-response blocks are part of the configuration contract:
+    /// they round-trip through JSON and reject an unknown key rather than
+    /// ignoring an operator's typo.
+    #[test]
+    fn the_voltage_response_settings_round_trip_and_reject_unknown_keys() {
+        let settings = Der1547Settings {
+            priority: Some(InverterPriority::Var),
+            ..cat2_with_voltage()
+        };
+        let json = serde_json::to_string(&settings).expect("serializable");
+        let decoded: Der1547Settings = serde_json::from_str(&json).expect("decodable");
+        assert_eq!(decoded, settings);
+
+        for text in [
+            r#"{"category":"II","volt_var":{"v5_pu":1.0}}"#,
+            r#"{"category":"II","volt_watt":{"p3_pu":1.0}}"#,
+            r#"{"category":"II","voltage_var":{}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Der1547Settings>(text).is_err(),
+                "{text} must fail closed on an unknown key"
+            );
+        }
+    }
+
+    /// The checkpoint snapshot carries the profile and the whole run state:
+    /// a riding inverter's spent ride-through window and live
+    /// voltage-response filters restore bit-for-bit through `postcard`.
+    #[test]
+    fn the_controller_snapshot_round_trips_through_postcard() {
+        let mut source = controller(&cat2_with_voltage(), 10_000.0);
+        source
+            .step(0.6, 60.0, 5.0, true, 4000.0, 4000.0, 0.0)
+            .expect("a UV1 excursion step rides its window");
+        assert_eq!(source.state().uv1_s, 5.0);
+        let request = source
+            .volt_var_request_var(1.08, 900.0, 4000.0)
+            .expect("the Volt-VAR curve requests vars");
+        assert!(request > 0.0, "an over-voltage absorbs vars");
+        source.volt_var_track_delivered(request);
+        let snapshot = source.snapshot();
+        assert_eq!(snapshot.voltage.vv_q_lpf_var, request);
+
+        let bytes = postcard::to_allocvec(&snapshot).expect("serializable snapshot");
+        let decoded: Der1547ControllerSnapshot =
+            postcard::from_bytes(&bytes).expect("decodable snapshot");
+        assert_eq!(decoded, snapshot);
+
+        let mut restored = controller(&cat2_with_voltage(), 10_000.0);
+        restored
+            .restore_snapshot(decoded, OWNER)
+            .expect("a live snapshot restores");
+        assert_eq!(restored.snapshot(), snapshot);
+        assert_eq!(restored.state().uv1_s, 5.0);
+        assert_eq!(restored.voltage_state().vv_q_lpf_var, request);
+    }
+
+    /// A checkpoint taken after live reconfiguration restores the replacement
+    /// profile as well as the run state onto equipment rebuilt from its
+    /// original configuration.
+    #[test]
+    fn the_controller_snapshot_restores_the_live_profile_after_reconfiguration() {
+        let original = cat2_with_voltage();
+        let replacement = Der1547Settings {
+            overrides: Some(Der1547Overrides {
+                es_delay_s: Some(100.0),
+                ..Default::default()
+            }),
+            volt_var: Some(VoltVarSettings {
+                q4_pu: Some(-0.30),
+                ..Default::default()
+            }),
+            volt_watt: None,
+            priority: Some(InverterPriority::Cpf),
+            ..original.clone()
+        };
+        let mut source = controller(&original, 10_000.0);
+        source
+            .reconfigure(&replacement, DerRating::at_unity_pf(10_000.0), OWNER)
+            .expect("the replacement profile applies");
+
+        let bytes = postcard::to_allocvec(&source.snapshot()).expect("serializable snapshot");
+        let decoded: Der1547ControllerSnapshot =
+            postcard::from_bytes(&bytes).expect("decodable snapshot");
+        let mut restored = controller(&original, 10_000.0);
+        restored
+            .restore_snapshot(decoded, OWNER)
+            .expect("the live snapshot restores");
+
+        assert_eq!(restored.resolved(), source.resolved());
+        assert_eq!(restored.settings(), source.settings());
+    }
+
+    /// A fully declared profile survives the checkpoint field for field: a
+    /// `custom` grid code with every override, both voltage curves and an
+    /// explicit priority restores onto equipment built with a different
+    /// profile on the same service, and the restored profile, not the one
+    /// the equipment was built with, drives the next response.
+    #[test]
+    fn a_fully_declared_profile_restores_field_for_field_from_a_checkpoint() {
+        let settings = Der1547Settings {
+            category: None,
+            grid_code: Some(GridCode::Custom),
+            overrides: Some(Der1547Overrides {
+                fw_of_ref: Some(DroopPowerReference::FrozenPower),
+                ..custom_overrides()
+            }),
+            volt_var: Some(VoltVarSettings {
+                v1_pu: Some(0.90),
+                v2_pu: Some(0.97),
+                v3_pu: Some(1.03),
+                v4_pu: Some(1.10),
+                q1_pu: Some(0.40),
+                q2_pu: Some(0.05),
+                q3_pu: Some(-0.05),
+                q4_pu: Some(-0.40),
+                open_loop_response_time_s: Some(3.0),
+                q_at_night: Some(true),
+            }),
+            volt_watt: Some(VoltWattSettings {
+                v1_pu: Some(1.05),
+                v2_pu: Some(1.12),
+                p1_pu: Some(0.95),
+                p2_pu: Some(0.10),
+                open_loop_response_time_s: Some(7.0),
+            }),
+            priority: Some(InverterPriority::Cpf),
+        };
+        let mut source = fifty_hz_controller(&settings, Der1547Technology::NonSynchronous);
+        let request = source
+            .volt_var_request_var(1.10, 1.0, 4_000.0)
+            .expect("the custom Volt-VAR curve requests vars");
+        source.volt_var_track_delivered(request);
+        let ceiling = source
+            .volt_watt_ceiling_w(1.11, 1.0, 0.0)
+            .expect("the custom Volt-Watt ceiling applies");
+
+        let bytes = postcard::to_allocvec(&source.snapshot()).expect("serializable snapshot");
+        let decoded: Der1547ControllerSnapshot =
+            postcard::from_bytes(&bytes).expect("decodable snapshot");
+        let mut restored = fifty_hz_controller(
+            &Der1547Settings {
+                category: None,
+                grid_code: Some(GridCode::En50549_1),
+                overrides: Some(en50549_1_overrides()),
+                volt_var: None,
+                volt_watt: None,
+                priority: None,
+            },
+            Der1547Technology::NonSynchronous,
+        );
+        restored
+            .restore_snapshot(decoded, OWNER)
+            .expect("the custom snapshot restores");
+
+        assert_eq!(restored.settings(), &settings);
+        assert_eq!(restored.resolved(), source.resolved());
+        assert_eq!(restored.voltage_state().vv_q_lpf_var, request);
+        assert_eq!(restored.voltage_state().vw_p_lpf_w, Some(ceiling));
+
+        // The restored profile, not the one the equipment was built with,
+        // drives the next response, and it continues from the restored
+        // filter rather than from a fresh one.
+        let from_restored = restored
+            .volt_var_request_var(1.10, 1.0, 4_000.0)
+            .expect("the restored controller runs the custom Volt-VAR curve");
+        let from_source = source
+            .volt_var_request_var(1.10, 1.0, 4_000.0)
+            .expect("the source controller runs the same curve");
+        assert_eq!(from_restored, from_source);
+        assert_ne!(from_restored, request, "the request ramps from the filter");
+    }
+
+    /// A checkpoint carrying a profile the restoring equipment cannot run is
+    /// rejected before any mutation: the technology the controller is fixed
+    /// to and the service frequency on its bus both gate the restore.
+    #[test]
+    fn a_checkpoint_profile_the_restoring_equipment_cannot_run_is_rejected() {
+        let generation_only = fifty_hz_controller(
+            &Der1547Settings::from_grid_code(GridCode::Iec61727),
+            Der1547Technology::NonSynchronous,
+        );
+        let iec61727 = generation_only.snapshot();
+        let mut storage = fifty_hz_controller(
+            &Der1547Settings {
+                category: None,
+                grid_code: Some(GridCode::En50549_1),
+                overrides: Some(en50549_1_overrides()),
+                volt_var: None,
+                volt_watt: None,
+                priority: None,
+            },
+            Der1547Technology::EnergyStorage,
+        );
+        let before = storage.clone();
+        let err = storage
+            .restore_snapshot(iec61727, OWNER)
+            .expect_err("an IEC 61727 profile cannot govern an energy-storage inverter");
+        assert!(err.to_string().contains("iec_61727"), "{err}");
+        assert_eq!(storage, before, "a rejected restore is atomic");
+
+        let mut sixty_hz = controller(&cat2_with_voltage(), 10_000.0);
+        let before = sixty_hz.clone();
+        let err = sixty_hz
+            .restore_snapshot(generation_only.snapshot(), OWNER)
+            .expect_err("a 50 Hz profile cannot be restored onto a 60 Hz service");
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert_eq!(sixty_hz, before, "a rejected restore is atomic");
+    }
+
+    /// A trip clears the voltage response the inverter was shaping: a
+    /// tripped inverter produces nothing, so the return to service starts
+    /// the filters afresh rather than resuming a response it never
+    /// delivered.
+    #[test]
+    fn a_trip_clears_the_voltage_response_filters() {
+        let mut ctrl = controller(&cat2_with_voltage(), 10_000.0);
+        ctrl.step(0.6, 60.0, 1.0, true, 4000.0, 4000.0, 0.0)
+            .expect("a UV1 excursion step");
+        let request = ctrl
+            .volt_var_request_var(1.08, 900.0, 4000.0)
+            .expect("the Volt-VAR curve requests vars");
+        ctrl.volt_var_track_delivered(request);
+        assert!(ctrl.volt_watt_ceiling_w(1.10, 900.0, 0.0).is_some());
+        assert_ne!(ctrl.voltage_state(), VoltageResponseState::default());
+
+        let outcome = ctrl
+            .step(0.2, 60.0, 1.0, true, 4000.0, 4000.0, 0.0)
+            .expect("a deep sag trips");
+        assert!(outcome.tripped);
+        assert_eq!(
+            ctrl.voltage_state(),
+            VoltageResponseState::default(),
+            "a trip clears the response filters"
+        );
+    }
+
+    /// A snapshot the live profile could not have produced is rejected
+    /// before any mutation, so a corrupt or stale checkpoint cannot carry a
+    /// poisoned controller forward.
+    #[test]
+    fn a_checkpoint_the_profile_could_not_produce_is_rejected() {
+        let mut ctrl = controller(&cat2_with_voltage(), 10_000.0);
+        let fut = ctrl
+            .step(1.0, 60.0, 1.0, true, 4000.0, 4000.0, 0.0)
+            .expect("a nominal step");
+        assert!(!fut.tripped);
+        let live = ctrl.snapshot();
+
+        let mut poisoned: Vec<(&str, Der1547ControllerSnapshot)> = Vec::new();
+        let mut snapshot = live.clone();
+        snapshot.state.uv1_s = 1_000.0; // beyond the 10 s clearing time
+        poisoned.push(("uv1_s", snapshot));
+        let mut snapshot = live.clone();
+        snapshot.state.es_s = -1.0;
+        poisoned.push(("es_s", snapshot));
+        let mut snapshot = live.clone();
+        snapshot.state.trip_reason = trip_reason::UV1; // untripped with a reason
+        poisoned.push(("trip latch", snapshot));
+        let mut snapshot = live.clone();
+        snapshot.state.trip_reason = 42;
+        poisoned.push(("trip latch", snapshot));
+        let mut snapshot = live.clone();
+        snapshot.state.fw_p_pre_pu = Some(f64::NAN);
+        poisoned.push(("fw_p_pre_pu", snapshot));
+        let mut snapshot = live.clone();
+        snapshot.voltage.vv_q_lpf_var = f64::INFINITY;
+        poisoned.push(("volt-var filter", snapshot));
+        let mut snapshot = live.clone();
+        snapshot.state.tripped = true;
+        snapshot.state.trip_reason = trip_reason::UV1;
+        snapshot.state.uv1_s = 5.0;
+        poisoned.push(("trip-cleared state", snapshot));
+        let mut snapshot = live.clone();
+        snapshot.state.tripped = true;
+        snapshot.state.trip_reason = trip_reason::UV1;
+        snapshot.voltage.vv_q_lpf_var = 1_000.0;
+        poisoned.push(("trip-cleared state", snapshot));
+        let mut snapshot = live.clone();
+        snapshot.state.tripped = true;
+        snapshot.state.trip_reason = trip_reason::UV1;
+        snapshot.state.fw_p_pre_pu = Some(0.8);
+        poisoned.push(("trip-cleared state", snapshot));
+        let mut snapshot = live.clone();
+        snapshot.state.tripped = true;
+        snapshot.state.trip_reason = trip_reason::UV1;
+        snapshot.state.last_fw_adj_pu = -0.2;
+        poisoned.push(("trip-cleared state", snapshot));
+
+        let before = ctrl.clone();
+        for (name, snapshot) in poisoned {
+            let err = ctrl.restore_snapshot(snapshot, OWNER).expect_err(name);
+            assert!(err.to_string().contains(name), "{name}: {err}");
+            assert_eq!(
+                ctrl.snapshot(),
+                before.snapshot(),
+                "a rejected restore leaves the controller untouched"
+            );
+        }
+
+        // A snapshot whose own profile configures no Volt-Watt curve cannot
+        // carry that curve's filter state.
+        let mut stale = live;
+        stale.settings =
+            Der1547SettingsSnapshot::from(&Der1547Settings::from_category(Der1547Category::CatII));
+        stale.voltage.vw_p_lpf_w = Some(4_000.0);
+        let err = ctrl
+            .restore_snapshot(stale, OWNER)
+            .expect_err("a profile without Volt-Watt cannot carry its filter state");
+        assert!(err.to_string().contains("volt-watt filter"), "{err}");
+        assert_eq!(
+            ctrl.snapshot(),
+            before.snapshot(),
+            "a rejected restore is atomic"
+        );
+    }
+
+    /// The frequency-droop anchor is shared with the charge leg, which does
+    /// not trip: a storage profile that governs charging can latch it while
+    /// the export function is tripped, and that live state restores.
+    #[test]
+    fn a_tripped_storage_profile_restores_its_charge_leg_droop_anchor() {
+        let settings = grid_settings(GridCode::AsNzs4777_2RegionA, None);
+        let storage = || {
+            Der1547Controller::new(
+                &settings,
+                Der1547Technology::EnergyStorage,
+                DerRating::at_unity_pf(5_000.0),
+                OWNER,
+                50.0,
+            )
+            .expect("valid storage controller")
+        };
+        let mut source = storage();
+        let outcome = source
+            .step(0.6, 50.0, 900.0, true, 3_000.0, 5_000.0, 0.0)
+            .expect("the sustained sag trips the export function");
+        assert!(outcome.tripped);
+        let _ = source.droop_charge_reference_w(51.5, true, -3_000.0, -5_000.0);
+        assert!(
+            source.state().tripped,
+            "the charge leg does not clear the export trip latch"
+        );
+        assert!(
+            source.state().fw_p_pre_pu.is_some(),
+            "the charge leg latches its pre-disturbance anchor"
+        );
+        assert_ne!(source.state().last_fw_adj_pu, 0.0);
+
+        let bytes = postcard::to_allocvec(&source.snapshot()).expect("serializable snapshot");
+        let decoded: Der1547ControllerSnapshot =
+            postcard::from_bytes(&bytes).expect("decodable snapshot");
+        let mut restored = storage();
+        restored
+            .restore_snapshot(decoded, OWNER)
+            .expect("a tripped charge-governed storage snapshot restores");
+        assert_eq!(restored.snapshot(), source.snapshot());
+
+        let mut poisoned = source.snapshot();
+        poisoned.state.uv1_s = 5.0;
+        let err = restored
+            .restore_snapshot(poisoned, OWNER)
+            .expect_err("a charge-governed profile still rejects ride-through state while tripped");
+        assert!(err.to_string().contains("trip-cleared state"), "{err}");
+    }
+
+    /// A charge-leg droop anchor has no meaning on a replacement profile
+    /// whose charge leg is not governed. Clearing it keeps the tripped live
+    /// state inside the replacement profile's checkpoint invariant.
+    #[test]
+    fn reconfiguring_off_the_charge_leg_clears_its_tripped_droop_anchor() {
+        let mut ctrl = fifty_hz_controller(
+            &grid_settings(GridCode::Custom, Some(custom_overrides())),
+            Der1547Technology::EnergyStorage,
+        );
+        let outcome = ctrl
+            .step(0.6, 50.0, 900.0, true, 3_000.0, 5_000.0, 0.0)
+            .expect("the sustained sag trips the export function");
+        assert!(outcome.tripped);
+        let _ = ctrl.droop_charge_reference_w(51.5, true, -3_000.0, -5_000.0);
+        assert!(ctrl.state().fw_p_pre_pu.is_some());
+        assert_ne!(ctrl.state().last_fw_adj_pu, 0.0);
+
+        ctrl.reconfigure(
+            &fifty_hz_settings(),
+            DerRating::at_unity_pf(10_000.0),
+            OWNER,
+        )
+        .expect("the export-only replacement profile applies");
+        assert!(!ctrl.governs_charge());
+        assert_eq!(ctrl.state().fw_p_pre_pu, None);
+        assert_eq!(ctrl.state().last_fw_adj_pu, 0.0);
+
+        let snapshot = ctrl.snapshot();
+        let mut restored =
+            fifty_hz_controller(&fifty_hz_settings(), Der1547Technology::EnergyStorage);
+        restored
+            .restore_snapshot(snapshot, OWNER)
+            .expect("the reconfigured live state restores");
+    }
+
+    /// A live settings swap keeps the disturbance the inverter is already
+    /// riding: the trip latch, its reason, the enter-service clock, and the
+    /// voltage-response filters carry across.
+    #[test]
+    fn reconfiguring_a_tripped_inverter_keeps_its_latch_and_clock() {
+        let mut ctrl = controller(&cat2_with_voltage(), 10_000.0);
+        let outcome = ctrl
+            .step(0.2, 60.0, 1.0, true, 4000.0, 4000.0, 0.0)
+            .expect("a deep sag trips");
+        assert!(outcome.tripped);
+        let reason = ctrl.state().trip_reason;
+        // The return-to-service clock accumulates inside the windows.
+        ctrl.step(1.0, 60.0, 7.0, true, 4000.0, 4000.0, 0.0)
+            .expect("a nominal step accumulates");
+        assert_eq!(ctrl.state().es_s, 7.0);
+
+        let replacement = Der1547Settings {
+            overrides: Some(Der1547Overrides {
+                es_delay_s: Some(100.0),
+                uv1_s: Some(5.0),
+                ..Default::default()
+            }),
+            ..cat2_with_voltage()
+        };
+        ctrl.reconfigure(&replacement, DerRating::at_unity_pf(20_000.0), OWNER)
+            .expect("a valid reconfiguration applies");
+        assert!(ctrl.state().tripped, "the trip latch survives");
+        assert_eq!(ctrl.state().trip_reason, reason);
+        assert_eq!(ctrl.state().es_s, 7.0, "the clock survives");
+        assert_eq!(ctrl.tables().es_delay_s, 100.0);
+        assert_eq!(ctrl.rating().p_max_w, 20_000.0);
+        // The clamp follows the new window: the clock is inside it.
+        let snapshot = ctrl.snapshot();
+        let mut fresh = ctrl.clone();
+        fresh
+            .restore_snapshot(snapshot, OWNER)
+            .expect("the reconfigured snapshot validates");
+    }
+
+    /// A live reconfiguration clamps the ride-through accumulators to the
+    /// new clearing times and rescales the per-unit frequency-droop state
+    /// from the old active-power rating to the new one.
+    #[test]
+    fn reconfiguring_clamps_timers_and_rescales_the_droop_state() {
+        let mut ctrl = controller(&cat2_with_voltage(), 5_000.0);
+        // Accumulate 4 s of the Category II 10 s UV1 window.
+        let outcome = ctrl
+            .step(0.60, 60.0, 4.0, true, 3_000.0, 5_000.0, 0.0)
+            .expect("a sustained sag rides its window");
+        assert!(!outcome.tripped);
+        assert_eq!(ctrl.state().uv1_s, 4.0);
+
+        // The over-frequency droop latches the pre-disturbance output: 3 kW
+        // of a 5 kW rating is 0.6 pu.
+        let mut droop = controller(&cat2_with_voltage(), 5_000.0);
+        droop
+            .step(1.0, 60.2, 1.0, true, 3_000.0, 5_000.0, 0.0)
+            .expect("an over-frequency step droops");
+        assert_eq!(droop.state().fw_p_pre_pu, Some(0.6));
+        let adjustment = droop.state().last_fw_adj_pu;
+        assert!(adjustment < 0.0, "the over-frequency ramp curtails");
+
+        // A live filter history survives the rating change.
+        let request = droop
+            .volt_var_request_var(1.08, 900.0, 3_000.0)
+            .expect("the Volt-VAR curve requests vars");
+        droop.volt_var_track_delivered(request);
+        let live = droop
+            .volt_watt_ceiling_w(1.10, 900.0, 0.0)
+            .expect("the Volt-Watt curve caps active power");
+        let filters = droop.voltage_state();
+        assert_ne!(filters, VoltageResponseState::default());
+        assert_eq!(filters.vw_p_lpf_w, Some(live));
+
+        // A rating change to 10 kW halves both per-unit values.
+        droop
+            .set_rating(DerRating::at_unity_pf(10_000.0), OWNER)
+            .expect("the rating applies");
+        assert_eq!(droop.state().fw_p_pre_pu, Some(0.3));
+        assert!((droop.state().last_fw_adj_pu - adjustment / 2.0).abs() < 1e-12);
+        assert_eq!(
+            droop.voltage_state(),
+            filters,
+            "the filters are rating-independent and survive the change"
+        );
+
+        // Removing the voltage-response blocks clears the filters they fed.
+        droop
+            .reconfigure(
+                &Der1547Settings {
+                    volt_var: None,
+                    volt_watt: None,
+                    ..cat2_with_voltage()
+                },
+                DerRating::at_unity_pf(10_000.0),
+                OWNER,
+            )
+            .expect("the bare profile applies");
+        assert_eq!(
+            droop.voltage_state(),
+            VoltageResponseState::default(),
+            "a disabled curve carries no filter history"
+        );
+
+        // The timer clamp: a tighter UV1 window spends an accumulator that
+        // the new window would already have reached.
+        ctrl.reconfigure(
+            &Der1547Settings {
+                overrides: Some(Der1547Overrides {
+                    uv1_s: Some(2.0),
+                    ..Default::default()
+                }),
+                ..cat2_with_voltage()
+            },
+            DerRating::at_unity_pf(5_000.0),
+            OWNER,
+        )
+        .expect("the tighter window applies");
+        assert_eq!(
+            ctrl.state().uv1_s,
+            2.0,
+            "the accumulator clamps to the new clearing time"
+        );
+    }
+
+    /// A rejected reconfiguration leaves the whole controller exactly as it
+    /// was: settings, ratings, and run state.
+    #[test]
+    fn a_rejected_reconfiguration_leaves_the_controller_untouched() {
+        let mut ctrl = controller(&cat2_with_voltage(), 10_000.0);
+        ctrl.step(0.60, 60.0, 3.0, true, 4_000.0, 10_000.0, 0.0)
+            .expect("a ride-through step");
+        let request = ctrl
+            .volt_var_request_var(0.95, 1.0, 4_000.0)
+            .expect("the curve requests vars");
+        ctrl.volt_var_track_delivered(request);
+        let before = ctrl.clone();
+
+        // A charging Volt-Watt request is a storage option alone.
+        let invalid = Der1547Settings {
+            volt_watt: Some(VoltWattSettings {
+                p2_pu: Some(-1.0),
+                ..Default::default()
+            }),
+            ..cat2_with_voltage()
+        };
+        let err = ctrl
+            .reconfigure(&invalid, DerRating::at_unity_pf(20_000.0), OWNER)
+            .expect_err("the generation inverter cannot be told to charge with a negative ceiling");
+        assert!(err.to_string().contains("p2_pu"), "{err}");
+        assert_eq!(ctrl, before, "nothing perturbs a rejected update");
+
+        let err = ctrl
+            .set_rating(
+                DerRating {
+                    p_max_w: 10_000.0,
+                    s_rated_va: 5_000.0,
+                },
+                OWNER,
+            )
+            .expect_err("an apparent-power rating below the active rating is refused");
+        assert!(err.to_string().contains("apparent-power"), "{err}");
+        assert_eq!(ctrl, before);
+    }
+
+    /// The live grid-code configuration reads back for the resolved model:
+    /// the profile the settings select, the technology, the priority, and
+    /// the effective curves.
+    #[test]
+    fn the_resolved_read_back_reports_the_live_profile() {
+        let ctrl = controller(&cat2_with_voltage(), 10_000.0);
+        let resolved = ctrl.resolved();
+        assert_eq!(resolved.grid_code, GridCode::Ieee1547CatII);
+        assert_eq!(resolved.technology, Der1547Technology::NonSynchronous);
+        assert_eq!(resolved.inverter_priority, InverterPriority::Var);
+        assert_eq!(resolved.volt_var, ctrl.tables().volt_var);
+        assert_eq!(resolved.volt_watt, ctrl.tables().volt_watt);
+
+        let named = controller(
+            &Der1547Settings::from_grid_code(GridCode::Ieee1547CatIII),
+            5_000.0,
+        );
+        assert_eq!(
+            named.resolved().grid_code,
+            GridCode::Ieee1547CatIII,
+            "a named profile reports its own identity"
+        );
+        assert!(named.resolved().volt_var.is_none());
+    }
+
+    /// A live DER update validates every dimension before it can mutate:
+    /// an empty request, a non-positive rating, and a trip-disable are all
+    /// refused.
+    #[test]
+    fn a_der_update_validates_before_mutation() {
+        let mut ctrl = controller(&cat2_with_voltage(), 10_000.0);
+        let state = ctrl
+            .step(0.2, 60.0, 1.0, true, 4_000.0, 10_000.0, 0.0)
+            .expect("a deep sag trips");
+        assert!(state.tripped);
+
+        let empty = DerUpdate::default();
+        assert!(empty.is_empty());
+        let err = empty
+            .validate(Some(&ctrl), OWNER)
+            .expect_err("an empty update is refused");
+        assert!(err.to_string().contains("both were left unset"), "{err}");
+
+        let bad_rating = DerUpdate {
+            inverter_capacity_va: Some(0.0),
+            ..Default::default()
+        };
+        assert!(
+            bad_rating
+                .validate(Some(&ctrl), OWNER)
+                .expect_err("a zero rating is refused")
+                .to_string()
+                .contains("inverter_capacity_va")
+        );
+
+        let disable = DerUpdate {
+            der_1547: Some(None),
+            ..Default::default()
+        };
+        let err = disable
+            .validate(Some(&ctrl), OWNER)
+            .expect_err("a tripped inverter cannot drop the layer holding its latch");
+        assert!(err.to_string().contains("tripped"), "{err}");
+        // The same request is legal once the trip has cleared.
+        let untripped = DerUpdate {
+            der_1547: Some(None),
+            ..Default::default()
+        };
+        assert!(
+            untripped
+                .validate(Some(&controller(&cat2_with_voltage(), 10_000.0)), OWNER)
+                .is_ok()
+        );
+        assert!(untripped.validate(None, OWNER).is_ok());
+
+        let healthy = DerUpdate {
+            inverter_capacity_va: Some(12_000.0),
+            der_1547: Some(Some(cat2_with_voltage())),
+        };
+        healthy
+            .validate(Some(&ctrl), OWNER)
+            .expect("a complete update validates");
     }
 }

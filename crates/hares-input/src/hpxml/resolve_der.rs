@@ -175,6 +175,9 @@ pub(super) fn resolve_pv(
             system_losses_fraction: child_f64(pv, &SYSTEM_LOSSES_FRACTION)?,
             inverter_efficiency: inverter_eff,
             inverter_capacity_w,
+            // HPXML declares an inverter's maximum active output only, so an
+            // omitted apparent-power rating resolves to that rating.
+            inverter_capacity_va: None,
             power_factor: None,
             surface_resolution_deg: None,
             sam_lut_path: None,

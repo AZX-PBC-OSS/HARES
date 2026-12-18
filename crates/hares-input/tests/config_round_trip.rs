@@ -597,6 +597,7 @@ fn sample_pv_config() -> PvConfig {
         system_losses_fraction: Some(0.14),
         inverter_efficiency: Some(0.96),
         inverter_capacity_w: Some(5500.0),
+        inverter_capacity_va: None,
         power_factor: Some(1.0),
         surface_resolution_deg: Some(5.0),
         sam_lut_path: None,

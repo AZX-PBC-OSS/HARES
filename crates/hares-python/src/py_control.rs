@@ -3,11 +3,11 @@
 use hares_types::{
     ControlSignal, DRLevel, DutyCycleComponent as RustDutyCycleComponent,
     EvConnectionState as RustEvConnectionState, IdealCapacityMode, InverterPriority, OperatingMode,
-    ProtocolId,
+    ProtocolId, ZoneId,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyType};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyType};
 
 use crate::py_actor::{PyDRLevel, PyMode};
 use crate::py_enums::{
@@ -339,12 +339,23 @@ impl PyControlSignal {
     #[pyo3(signature = (*, var, **kwargs))]
     pub fn reactive_setpoint(var: f64, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         check_signal_kwargs("ControlSignal.reactive_setpoint", kwargs)?;
-        // Signed per the core contract (negative = absorbing); finiteness
+        // Signed per the core contract (positive = absorbing, negative = supplying);
         // only — same boundary rationale as `thermal_setpoint` above.
         validate_finite(var, "var")?;
         Ok(Self {
             signal: ControlSignal::ReactiveSetpoint { var },
         })
+    }
+
+    /// The release form of the external reactive-power overrides
+    /// (`reactive_setpoint`, `power_setpoint(reactive_power_var=...)` and
+    /// `power_factor_setpoint`): hands the inverter's reactive output back
+    /// to its own control.
+    #[staticmethod]
+    pub fn reactive_mode_release() -> Self {
+        Self {
+            signal: ControlSignal::ReactiveModeRelease,
+        }
     }
 
     #[staticmethod]
@@ -585,6 +596,7 @@ impl PyControlSignal {
             "ReactiveSetpoint" => ControlSignal::ReactiveSetpoint {
                 var: finite_f64_required(d, "var")?,
             },
+            "ReactiveModeRelease" => ControlSignal::ReactiveModeRelease,
             "PowerFactorSetpoint" => ControlSignal::PowerFactorSetpoint {
                 power_factor: finite_f64_required(d, "power_factor")?,
             },
@@ -650,6 +662,31 @@ impl PyControlSignal {
                 let fraction: f64 = dict_required(d, "fraction")?;
                 validate_range(fraction, 0.0, 1.0, "fraction")?;
                 ControlSignal::MaxCapacityFraction { fraction }
+            }
+            "ChargePowerLimit" => {
+                let max_charge_w = finite_f64_optional(d, "max_charge_w")?;
+                if let Some(w) = max_charge_w {
+                    validate_non_negative(w, "max_charge_w")?;
+                }
+                ControlSignal::ChargePowerLimit { max_charge_w }
+            }
+            "NonHvacZoneInput" => {
+                let zone_val = d
+                    .get_item("zone")?
+                    .ok_or_else(|| PyValueError::new_err("missing required key `zone`"))?;
+                if zone_val.is_instance_of::<PyBool>() {
+                    return Err(PyValueError::new_err(
+                        "invalid value for `zone`: bool is not a zone id",
+                    ));
+                }
+                let zone: u16 = zone_val
+                    .extract()
+                    .map_err(|_| PyValueError::new_err("invalid value for `zone`"))?;
+                let watts = finite_f64_required(d, "watts")?;
+                ControlSignal::NonHvacZoneInput {
+                    zone: ZoneId(zone),
+                    watts,
+                }
             }
             _ => {
                 return Err(PyValueError::new_err(format!(
@@ -777,6 +814,9 @@ impl PyControlSignal {
             ControlSignal::ReactiveSetpoint { var } => {
                 dict.set_item("type", "ReactiveSetpoint")?;
                 dict.set_item("var", var)?;
+            }
+            ControlSignal::ReactiveModeRelease => {
+                dict.set_item("type", "ReactiveModeRelease")?;
             }
             ControlSignal::PowerFactorSetpoint { power_factor } => {
                 dict.set_item("type", "PowerFactorSetpoint")?;

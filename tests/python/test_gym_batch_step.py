@@ -624,6 +624,133 @@ def test_action_plan_rejects_an_unknown_reactive_setpoint_field():
         )
 
 
+def test_action_plan_compiles_with_and_without_the_reactive_release_column():
+    from hares._hares import ActionPlan
+
+    var_only = ActionPlan(
+        [("Battery", "var")],
+        {"Battery": "ReactiveSetpoint"},
+        [(-1.0e6, 1.0e6)],
+    )
+    assert var_only.n_actions == 1
+
+    with_release = ActionPlan(
+        [("Battery", "var"), ("Battery", "release")],
+        {"Battery": "ReactiveSetpoint"},
+        [(-1.0e6, 1.0e6), (0.0, 1.0)],
+    )
+    assert with_release.n_actions == 2
+    assert with_release.layout == [("Battery", "var"), ("Battery", "release")]
+
+
+def test_action_plan_rejects_a_reactive_setpoint_without_its_var_column():
+    from hares._hares import ActionPlan
+
+    with pytest.raises(ValueError, match='requires a "var" field'):
+        ActionPlan(
+            [("Battery", "release")],
+            {"Battery": "ReactiveSetpoint"},
+            [(0.0, 1.0)],
+        )
+
+
+@pytest.mark.parametrize(
+    ("release", "reason"),
+    [
+        (0.5, "must be an exact integer"),
+        (2.0, "outside its declared bounds"),
+        (-1.0, "outside its declared bounds"),
+    ],
+    ids=["fractional", "above-one", "negative"],
+)
+def test_batch_step_with_plan_refuses_a_bad_release_action(release, reason):
+    """The `release` column is discrete: a fractional or out-of-range action
+    is refused before any dwelling changes."""
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    dwelling = _multi_zone_dwelling()
+    plan = ActionPlan(
+        [("Battery", "var"), ("Battery", "release")],
+        {"Battery": "ReactiveSetpoint"},
+        [(-1.0e6, 1.0e6), (0.0, 1.0)],
+    )
+    buffer = _zero_buffer(1, len(_OBS_FIELDS))
+    before = bytes(buffer)
+    with pytest.raises(ValueError, match=reason):
+        batch_step_with_plan(
+            [dwelling],
+            array("d", [250.0, release]),
+            [_plan(dwelling)],
+            plan,
+            buffer,
+            False,
+        )
+    assert bytes(buffer) == before
+    assert dwelling.telemetry().timestep_index == 0
+
+
+def test_batch_step_with_plan_dispatches_reactive_release_and_setpoint():
+    from hares import (
+        ControlCapabilities,
+        CoreOutput,
+        CustomEquipment,
+        EndUse,
+        EquipmentDescriptor,
+        Signal,
+    )
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    applied = []
+
+    class ReactiveRecorder(CustomEquipment):
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name="PyReactiveRecorder",
+                end_use=EndUse.OTHER,
+                equipment_type="PyReactiveRecorder",
+                control_capabilities=ControlCapabilities.REACTIVE_SETPOINT,
+            )
+
+        def apply_control(self, signal):
+            applied.append(signal)
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    dwelling = make_dwelling(duration_s=600)
+    dwelling.add_custom_equipment(ReactiveRecorder())
+    dwelling.take_warnings()
+    action_plan = ActionPlan(
+        [
+            ("PyReactiveRecorder", "reactive_power_var"),
+            ("PyReactiveRecorder", "release"),
+        ],
+        {"PyReactiveRecorder": "ReactiveSetpoint"},
+        [(-1.0e6, 1.0e6), (0.0, 1.0)],
+    )
+    observation_plan = _plan(dwelling)
+    buffer = _zero_buffer(1, len(_OBS_FIELDS))
+
+    for release in (1.0, 0.0):
+        rows = batch_step_with_plan(
+            [dwelling],
+            array("d", [250.0, release]),
+            [observation_plan],
+            action_plan,
+            buffer,
+            False,
+        )
+        assert rows[0]["info"]["warning_count"] == 0
+
+    assert len(applied) == 2
+    assert isinstance(applied[0], Signal.ReactiveModeRelease)
+    match applied[1]:
+        case Signal.ReactiveSetpoint(var=250.0):
+            pass
+        case _:
+            pytest.fail("release == 0 must dispatch the row's reactive var setpoint")
+
+
 def test_action_plan_rejects_duration_present_without_a_duration():
     from hares._hares import ActionPlan
 

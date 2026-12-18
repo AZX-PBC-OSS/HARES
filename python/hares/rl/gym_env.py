@@ -325,8 +325,10 @@ _SETPOINT_FIELDS = {"heating_setpoint_c", "cooling_setpoint_c", "heat_c", "cool_
 
 def _validate_reactive_setpoint_fields(fields: Collection[str]) -> None:
     for field in sorted(fields):
-        if field not in {"var", "reactive_power_var"}:
+        if field not in {"var", "reactive_power_var", "release"}:
             raise ValueError(f"unsupported ReactiveSetpoint field {field!r}")
+    if "var" not in fields and "reactive_power_var" not in fields:
+        raise ValueError('ReactiveSetpoint requires a "var" field')
 
 
 def _validate_demand_response_fields(fields: Collection[str]) -> None:
@@ -340,6 +342,12 @@ def _validate_demand_response_fields(fields: Collection[str]) -> None:
 
 def _infer_signal_type(fields: Sequence[str]) -> str:
     normalized = {field.lower() for field in fields}
+    # Only ReactiveSetpoint accepts release. Check it before the legacy
+    # reactive_power_var -> PowerSetpoint inference so the alias cannot
+    # turn a release layout into a power layout that ignores the flag.
+    if "release" in normalized:
+        _validate_reactive_setpoint_fields(normalized)
+        return "ReactiveSetpoint"
     if normalized & (_SETPOINT_FIELDS | {"deadband_c"}):
         return "ThermalSetpoint"
     if normalized & {"active_power_w", "reactive_power_var"}:
@@ -391,6 +399,7 @@ _ACTION_FIELD_BOUNDS: dict[str, tuple[float, float]] = {
     "min_soc": (0.0, 1.0),
     "mode": (-1.0, 12.0),
     "on_fraction": (0.0, 1.0),
+    "release": (0.0, 1.0),
     "setpoint_c": (-50.0, 80.0),
     "soc": (0.0, 1.0),
     "solar_only_charging": (0.0, 1.0),
@@ -524,6 +533,8 @@ def validate_discrete_action(signal_type: str, field: str, value: float) -> None
             _integer_action_code(value, field, 0, 4)
         elif field == "duration_s_present":
             _integer_action_code(value, field, 0, 1)
+    elif signal_type == "ReactiveSetpoint" and field == "release":
+        _integer_action_code(value, field, 0, 1)
 
 
 def build_control_signal(signal_type: str, values: Mapping[str, float]) -> Any:
@@ -533,6 +544,10 @@ def build_control_signal(signal_type: str, values: Mapping[str, float]) -> Any:
     rather than building untyped dicts.
     """
     lower = {k.lower(): float(v) for k, v in values.items()}
+    if "release" in lower and signal_type != "ReactiveSetpoint":
+        raise ValueError(
+            f'reserved field "release" is only supported for ReactiveSetpoint, not {signal_type!r}'
+        )
     if signal_type == "ThermalSetpoint":
         return PyControlSignal.thermal_setpoint(
             heat_c=lower.get("heating_setpoint_c", lower.get("heat_c", lower.get("setpoint_c"))),
@@ -548,9 +563,13 @@ def build_control_signal(signal_type: str, values: Mapping[str, float]) -> Any:
         )
     if signal_type == "ReactiveSetpoint":
         _validate_reactive_setpoint_fields(lower.keys())
-        return PyControlSignal.reactive_setpoint(
-            var=lower.get("var", lower.get("reactive_power_var", 0.0)),
+        release = _integer_action_code(lower.get("release", 0.0), "release", 0, 1)
+        setpoint = PyControlSignal.reactive_setpoint(
+            var=lower["var"] if "var" in lower else lower["reactive_power_var"],
         )
+        if release == 1:
+            return PyControlSignal.reactive_mode_release()
+        return setpoint
     if signal_type == "ModeOverride":
         if "mode" not in lower:
             raise ValueError('ModeOverride requires a "mode" field')
