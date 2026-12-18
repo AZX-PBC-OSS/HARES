@@ -1,7 +1,6 @@
 //! Python bindings for Gymnasium RL environment.
 
 use std::collections::HashMap;
-use std::slice;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -16,6 +15,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use rayon::iter::Either;
 use rayon::prelude::*;
 
 use crate::buffer::{F64Buffer, buffers_overlap};
@@ -161,23 +161,6 @@ fn writable_f64_buffer(obj: &Bound<'_, PyAny>) -> PyResult<F64Buffer> {
     Ok(buffer)
 }
 
-/// The observation buffer's base pointer, `Send` for the parallel row
-/// writes: the F64Buffer export is held alive across the parallel section,
-/// the buffer is writable and C-contiguous, and no other writer touches it
-/// while the batch runs.
-#[derive(Clone, Copy)]
-struct SendObsPtr(*mut f64);
-#[expect(
-    unsafe_code,
-    reason = "the F64Buffer export is held alive across the parallel section, the buffer is writable and C-contiguous, and no other writer touches it while the batch runs"
-)]
-unsafe impl Send for SendObsPtr {}
-#[expect(
-    unsafe_code,
-    reason = "as for Send: the buffer export outlives the parallel section and only this batch writes it"
-)]
-unsafe impl Sync for SendObsPtr {}
-
 /// Thin wrapper around a raw pointer to [`PyDwelling`] that is `Send + Sync`.
 ///
 /// # Safety
@@ -199,24 +182,6 @@ unsafe impl Send for SendDwellingPtr {}
     reason = "as for Send: the dwelling outlives the wrapper and its methods are internally synchronised"
 )]
 unsafe impl Sync for SendDwellingPtr {}
-
-/// The action buffer's base pointer, `Send + Sync` for the detached read: the
-/// F64Buffer export is held alive across the detached section, the batch only
-/// reads the C-contiguous buffer, which does not overlap the observation buffer
-/// (refused up front by [`buffers_overlap`]), and the caller guarantees no
-/// other thread mutates it for the duration of the call.
-#[derive(Clone, Copy)]
-struct SendActionPtr(*const f64);
-#[expect(
-    unsafe_code,
-    reason = "the F64Buffer export is held alive across the detached section, the batch only reads the C-contiguous buffer, which is disjoint from the observation buffer, and the caller guarantees no concurrent writer"
-)]
-unsafe impl Send for SendActionPtr {}
-#[expect(
-    unsafe_code,
-    reason = "as for Send: the export outlives the detached section, the batch only reads it, and no concurrent writer touches it"
-)]
-unsafe impl Sync for SendActionPtr {}
 
 /// The engine's declared action-field bounds: one `(low, high)` pair per
 /// named field. This is the canonical table: the gym's action space is
@@ -892,8 +857,8 @@ fn batch_step_impl(
 
     // The buffer is the vector environment's own: filled in place, row by
     // row, through its buffer protocol. The F64Buffer keeps the export alive
-    // while the parallel section writes through the pointer.
-    let obs_buffer = writable_f64_buffer(obs_out)?;
+    // while the parallel section writes through the slice.
+    let mut obs_buffer = writable_f64_buffer(obs_out)?;
     if obs_buffer.item_count() != dwellings.len() * n_fields {
         return Err(PyValueError::new_err(format!(
             "the observation buffer holds {} floats for {} environments of {} fields",
@@ -930,71 +895,14 @@ fn batch_step_impl(
     // so a malformed buffer is refused before a mapping fault.
     let compiled = compile().map_err(PyValueError::new_err)?;
 
-    let obs_ptr = SendObsPtr(obs_buffer.buf_ptr().cast::<f64>());
-    #[expect(
-        unsafe_code,
-        reason = "the buffer is writable, C-contiguous, non-null and f64-aligned when width > 0, holds dwellings.len() * n_fields floats, and the F64Buffer keeps the export alive while the parallel section writes it"
-    )]
-    let obs_row = |env_index: usize, ptr: SendObsPtr, width: usize| -> &mut [f64] {
-        if width == 0 {
-            return &mut [];
-        }
-        // SAFETY: the buffer is writable, C-contiguous, holds
-        // dwellings.len() * n_fields floats (non-empty because dwellings is
-        // non-empty and width > 0, so F64Buffer verified non-null and
-        // f64-aligned), and the F64Buffer keeps the export alive for the
-        // write's duration; no other writer touches the buffer while the GIL
-        // is held or released by this call.
-        unsafe { slice::from_raw_parts_mut((ptr.0).add(env_index * width), width) }
-    };
-
-    // The action buffer is read in place, so no action matrix is copied.
-    // Planned execution keeps the export alive across the detached section;
-    // legacy consumes it attached and releases it before detaching. The
-    // overlap check above rules out the batch's own observation write
-    // aliasing it, and the caller guarantees no concurrent writer.
-    let mut action_ptr = action_buffer
-        .as_ref()
-        .map(|buffer| SendActionPtr(buffer.buf_ptr().cast::<f64>()));
-    let action_count = action_buffer
-        .as_ref()
-        .map_or(0, crate::buffer::F64Buffer::item_count);
-    #[expect(
-        unsafe_code,
-        reason = "F64Buffer guarantees float64 format, non-null pointer, and alignment on non-empty buffers; the buffer is C-contiguous and disjoint from the observation buffer, planned execution holds the export alive across its detached reads, and the caller guarantees no concurrent writer"
-    )]
-    let action_row = |env_index: usize, ptr: SendActionPtr, width: usize| -> &[f64] {
-        if width == 0 {
-            return &[];
-        }
-        // SAFETY: the batch only reads the C-contiguous action buffer, which
-        // holds dwellings.len() * action_width floats (non-empty because
-        // width > 0, so F64Buffer verified non-null and f64-aligned), and the F64Buffer
-        // keeps the export alive for the read's duration; no other writer
-        // touches it.
-        unsafe { slice::from_raw_parts(ptr.0.add(env_index * width), width) }
-    };
-
     let mut clamped_counts = match entry {
         BatchEntry::Legacy => {
-            // The attached pre-pass runs with the GIL held, so it reads the
-            // buffer directly.
-            #[expect(
-                unsafe_code,
-                reason = "the action buffer is C-contiguous, holds exactly item_count floats, and the F64Buffer keeps it alive while the GIL is held"
-            )]
-            let action_view: Option<&[f64]> = action_ptr.map(|ptr| {
-                if action_count == 0 {
-                    &[]
-                } else {
-                    unsafe { slice::from_raw_parts(ptr.0, action_count) }
-                }
-            });
+            let action_view: Option<&[f64]> = action_buffer.as_ref().map(F64Buffer::as_slice);
             run_legacy_attached(&borrows, &compiled, action_view, action_width)?;
             Vec::new()
         }
         BatchEntry::Planned => {
-            if action_ptr.is_some() && action_width > 0 {
+            if action_buffer.is_some() && action_width > 0 {
                 vec![0u64; borrows.len()]
             } else {
                 Vec::new()
@@ -1002,16 +910,30 @@ fn batch_step_impl(
         }
     };
 
+    // Legacy consumed every action while attached, so its export is released
+    // before detaching; the planned path keeps its export alive across the
+    // detached reads.
     let action_buffer = match entry {
         BatchEntry::Legacy => {
-            // Legacy consumed every action while attached. Do not carry a
-            // raw action slice or the export into detached stepping, where
-            // only the planned path reads actions.
-            action_ptr = None;
             drop(action_buffer);
             None
         }
         BatchEntry::Planned => action_buffer,
+    };
+    let action_values: Option<&[f64]> = if action_width > 0 {
+        action_buffer.as_ref().map(F64Buffer::as_slice)
+    } else {
+        None
+    };
+    let obs_values = obs_buffer.as_mut_slice("the observation buffer must be writable")?;
+    let obs_rows = if n_fields > 0 {
+        Either::Left(obs_values.par_chunks_exact_mut(n_fields))
+    } else {
+        Either::Right(
+            (0..borrows.len())
+                .into_par_iter()
+                .map(|_| &mut [] as &mut [f64]),
+        )
     };
 
     let ptrs: Vec<SendDwellingPtr> = borrows
@@ -1040,13 +962,9 @@ fn batch_step_impl(
         // per-environment Result allocation while keeping the GIL released and
         // preserving lowest-index error/panic precedence before any mutation or
         // observation write. One reusable scratch serves every row.
-        if matches!(entry, BatchEntry::Planned)
-            && action_width > 0
-            && let Some(ptr) = action_ptr
-        {
+        if let Some(values) = action_values {
             let mut scratch = PreparedActionRow::new();
-            for idx in 0..ptrs.len() {
-                let row = action_row(idx, ptr, action_width);
+            for (idx, row) in values.chunks_exact(action_width).enumerate() {
                 // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling>
                 // handles keep the objects alive, and acquire_string locks
                 // the internal Mutex<Dwelling>.
@@ -1073,13 +991,14 @@ fn batch_step_impl(
         let executed = ptrs
             .par_iter()
             .enumerate()
+            .zip(obs_rows)
             .map_init(
                 || (None, PreparedActionRow::new()),
                 |(
                     scratch,
                     prepared,
                 ): &mut (Option<hares_core::StepResult>, PreparedActionRow),
-                 (idx, SendDwellingPtr(ptr))| {
+                 ((idx, SendDwellingPtr(ptr)), obs_row)| {
                     // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling>
                     // handles keep the objects alive, and execute_env locks the
                     // internal Mutex<Dwelling>.
@@ -1088,7 +1007,10 @@ fn batch_step_impl(
                         reason = "the PyRef borrows and Py<PyDwelling> handles keep the objects alive, and execute_env locks the internal Mutex<Dwelling>"
                     )]
                     let dwelling = unsafe { &**ptr };
-                    let row = action_ptr.map(|ptr| action_row(idx, ptr, action_width));
+                    let row = action_values.map(|values| {
+                        let start = idx * action_width;
+                        &values[start..start + action_width]
+                    });
                     let clamped_count = clamped_counts.get(idx).copied().unwrap_or(0);
                     execute_env(
                         dwelling,
@@ -1097,7 +1019,7 @@ fn batch_step_impl(
                         prepared,
                         clamped_count,
                         &plan_handles[idx],
-                        obs_row(idx, obs_ptr, n_fields),
+                        obs_row,
                         include_step_dict,
                         scratch,
                         idx,
@@ -1192,7 +1114,8 @@ enum Phase1Error {
 /// frozen plan (`plans`, built at the environment's `reset`) into `obs_out`,
 /// the vector environment's `(n_envs, n_fields)` float64 buffer, filled in
 /// place through its buffer protocol: no per-row lists and no Python object
-/// per field. The buffer's row width is the plan's field count.
+/// per field. The buffer's row width is the plan's field count. No other
+/// thread may access `obs_out` or an alias until the call returns.
 ///
 /// When `include_step_dict` is true, each result dict carries `"step"`, the
 /// same dict `Dwelling.step()` returns (both go through one conversion), so
@@ -1278,12 +1201,13 @@ pub fn batch_step_py(
 /// - no dwelling configures `health_policy.max_clamped_actions` (the parallel
 ///   execution cannot report the health-policy violation atomically); and
 /// - the caller guarantees no other thread mutates a dwelling for the
-///   duration of the call, and (when `actions` is given) no other thread
-///   mutates the action buffer while the batch reads it.
+///   duration of the call, and no other thread accesses `actions` or an alias
+///   until the call returns.
 ///
 /// The first two preconditions are checked under the GIL and refused with
-/// `ValueError`. Legacy `batch_step` is the compatibility path outside these
-/// preconditions.
+/// `ValueError`. Legacy `batch_step` is the compatibility path outside the
+/// unique-handle, health-policy, and dwelling-mutation preconditions; both
+/// paths require the buffer exclusivity documented above.
 ///
 /// `actions`, `plans` and `obs_out` follow `batch_step` exactly. `plan` must
 /// be an `ActionPlan` compiled from the same layout the caller steps.

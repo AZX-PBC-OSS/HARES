@@ -94,7 +94,10 @@ use py_equipment::{
     PyBattery, PyCoreOutput, PyEquipment, PyEquipmentDescriptor, PyEv, PyPortDeclaration,
     PyProtocolBridge, PyPv, PyPvSoilingConfig, PyTelemetryField,
 };
-use py_fleet::{PyAlignment, PyCoverage, PyFleet, PyFleetReport, PyFleetResult, PySteppableFleet};
+use py_fleet::{
+    PyAlignment, PyCoverage, PyFleet, PyFleetObservationPlan, PyFleetReport, PyFleetResult,
+    PySteppableFleet,
+};
 use py_metrics::{
     PyEfficiencyMetrics, PyEnvelopeComponentLoadsKwh, PyGasEnergyMetrics, PyGridInteractionMetrics,
     PyPeakPowerKw, PyRollingPeakKw, PyRunMetrics, PyTotalEnergyKwh,
@@ -180,6 +183,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStepPorts>()?;
     m.add_class::<PyFleet>()?;
     m.add_class::<PySteppableFleet>()?;
+    m.add_class::<PyFleetObservationPlan>()?;
     m.add_class::<PyFleetReport>()?;
     m.add_class::<PyFleetResult>()?;
     m.add_class::<py_fleet::PyFleetTable>()?;

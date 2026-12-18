@@ -88,6 +88,19 @@ impl BatchStepScratch {
     pub fn failures(&self) -> &[FleetBatchFailure] {
         &self.failures
     }
+
+    /// The per-home step results of the most recent completed
+    /// [`SteppableFleet::step_batch_into`] call, in dwelling order.
+    ///
+    /// A call refused in its pre-checks returns `Err` before stepping and
+    /// leaves this slice describing the previous completed step. An `Ok`
+    /// entry is the home's [`StepResult`]; an `Err` entry is the home's
+    /// [`SimError`], the same classification [`BatchStepScratch::failures`]
+    /// reports alongside it.
+    #[must_use]
+    pub fn step_results(&self) -> &[std::result::Result<StepResult, SimError>] {
+        &self.step_results
+    }
 }
 
 impl SteppableFleet {

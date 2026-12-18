@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import math
 import re
 import shutil
 import struct
 import sys
 import threading
 import tomllib
-from collections.abc import Callable
+from array import array
+from collections.abc import Buffer, Callable
 from pathlib import Path
+from typing import assert_type
 
+import numpy as np
 import pytest
 
 from hares import (
+    ActionPlan,
     ControlSignal,
     DwellingBlueprint,
     DwellingConfig,
+    FleetObservationPlan,
+    FleetStepError,
+    HealthPolicy,
     ParsedDefaults,
     ParsedHpxml,
     ParsedSchedule,
@@ -1179,3 +1187,814 @@ def test_from_hpxml_batch_rejects_a_negative_thread_count() -> None:
             duration=3600,
             n_threads=-1,
         )
+
+# ---------------------------------------------------------------------------
+# SteppableFleet zero-copy buffer stepping
+# ---------------------------------------------------------------------------
+
+_BUFFER_FIELDS = ["total_power_w", "reactive_power_var", "gas_power_w"]
+_SETPOINT_PLAN = ActionPlan(
+    [("Gas Furnace", "heating_setpoint_c")],
+    {"Gas Furnace": "ThermalSetpoint"},
+    [(-50.0, 80.0)],
+)
+_BLANK_ACTION_PLAN = ActionPlan([], {}, [])
+
+
+def _buffer_config(
+    bldg_id: int,
+    *,
+    duration: int = 300,
+    time_res: int = 60,
+    start_time: str = "2019-01-01T00:00:00",
+    hpxml: str | ParsedHpxml = str(BASE_HPXML),
+    defaults: str | None = None,
+    overrides: dict[str, object] | None = None,
+    health_policy: HealthPolicy | None = None,
+) -> DwellingConfig:
+    if health_policy is None:
+        config = SimulationConfig(
+            start_time=start_time, duration=duration, time_res=time_res
+        )
+    else:
+        config = SimulationConfig(
+            start_time=start_time,
+            duration=duration,
+            time_res=time_res,
+            health_policy=health_policy,
+        )
+    return DwellingConfig(
+        hpxml=hpxml,
+        schedule=str(BEOPT_SCHEDULE),
+        weather=str(DENVER_EPW),
+        config=config,
+        bldg_id=bldg_id,
+        defaults=defaults,
+        overrides=overrides,
+    )
+
+
+def _mixed_roster_fleet() -> SteppableFleet:
+    return SteppableFleet.from_configs(
+        [
+            _buffer_config(
+                1,
+                duration=7200,
+                time_res=900,
+                start_time="2019-07-01T12:00:00",
+            ),
+            _buffer_config(
+                2,
+                duration=7200,
+                time_res=900,
+                start_time="2019-07-01T12:00:00",
+                hpxml=str(EXAMPLES / "pv_battery_example.xml"),
+                defaults=str(PACKAGED_DEFAULTS),
+                overrides={"Battery": {"bms_mode": "Manual"}},
+            ),
+        ],
+        n_threads=0,
+    )
+
+
+def _buffered_pair() -> tuple[SteppableFleet, SteppableFleet]:
+    """Two identical two-home fleets on the same span and timestep."""
+    configs = [
+        _buffer_config(1, duration=600, time_res=60),
+        _buffer_config(2, duration=600, time_res=60),
+    ]
+    return (
+        SteppableFleet.from_configs(configs, n_threads=0),
+        SteppableFleet.from_configs(
+            [
+                _buffer_config(1, duration=600, time_res=60),
+                _buffer_config(2, duration=600, time_res=60),
+            ],
+            n_threads=0,
+        ),
+    )
+
+
+def _snapshot(buffer: Buffer) -> bytes:
+    if isinstance(buffer, np.ndarray):
+        return buffer.tobytes()
+    return memoryview(buffer).tobytes()
+
+
+def _rows(buffer: Buffer, n_rows: int, width: int) -> list[list[float]]:
+    values = np.asarray(buffer, dtype=np.float64).reshape(n_rows, width)
+    return [[float(value) for value in row] for row in values]
+
+
+def _assert_bits_equal(actual: float, expected: float, label: str) -> None:
+    if math.isnan(actual) and math.isnan(expected):
+        return
+    assert struct.pack("<d", actual) == struct.pack("<d", expected), (
+        f"{label}: expected {expected!r}, got {actual!r}"
+    )
+
+
+def _assert_row_bits_equal(
+    actual: list[float], expected: list[float], label: str
+) -> None:
+    assert len(actual) == len(expected), f"{label}: width"
+    for slot, (a, b) in enumerate(zip(actual, expected, strict=True)):
+        _assert_bits_equal(a, b, f"{label} slot {slot}")
+
+
+def _misaligned_f64_view(n_items: int) -> memoryview[float]:
+    raw = bytearray(1 + 8 * n_items)
+    return memoryview(raw)[1 : 1 + 8 * n_items].cast("d")
+
+
+def _assert_step_refused(
+    fleet: SteppableFleet,
+    call: Callable[[], object],
+    *,
+    buffers: tuple[Buffer, ...] = (),
+    match: str,
+    label: str = "step",
+) -> None:
+    before = [_snapshot(buffer) for buffer in buffers]
+    step_before = fleet.current_step()
+    with pytest.raises(ValueError, match=match):
+        call()
+    assert fleet.current_step() == step_before, f"{label}: the step counter moved"
+    assert [_snapshot(buffer) for buffer in buffers] == before, (
+        f"{label}: a refused call changed a buffer"
+    )
+
+
+@pytest.mark.parametrize("n_threads", [0, 1, 2, 8])
+@pytest.mark.parametrize("buffer_kind", ["numpy", "array"])
+def test_step_into_buffers_matches_scalar_stepping_bitwise(
+    n_threads: int, buffer_kind: str
+) -> None:
+    """A buffer step with per-home voltages and action rows produces the same
+    results bit for bit as scalar voltage, control and step calls, for every
+    thread count and over both NumPy and stdlib array buffers."""
+    batch = SteppableFleet.from_configs(
+        [
+            _buffer_config(1, duration=300, time_res=60),
+            _buffer_config(2, duration=300, time_res=60),
+        ],
+        n_threads=n_threads,
+    )
+    scalar = SteppableFleet.from_configs(
+        [
+            _buffer_config(1, duration=300, time_res=60),
+            _buffer_config(2, duration=300, time_res=60),
+        ],
+        n_threads=n_threads,
+    )
+    plan = batch.observation_plan(_BUFFER_FIELDS)
+    first_draws: list[bytes] = []
+
+    for step in range(4):
+        voltages = [1.02 - 0.01 * step, 0.98 + 0.01 * step]
+        setpoints = [20.0 + step, 19.0 + step]
+        for index in range(2):
+            scalar.set_grid_voltage(index, voltages[index])
+            scalar.apply_control(
+                index,
+                "Gas Furnace",
+                ControlSignal.thermal_setpoint(heat_c=setpoints[index]),
+            )
+        scalar_entries = scalar.step()
+
+        if buffer_kind == "numpy":
+            voltages_buffer: Buffer = np.array(voltages, dtype=np.float64)
+            actions_buffer: Buffer = np.array(
+                setpoints, dtype=np.float64
+            ).reshape(2, 1)
+            output_buffer: Buffer = np.zeros(
+                (2, len(_BUFFER_FIELDS)), dtype=np.float64
+            )
+        else:
+            voltages_buffer = array("d", voltages)
+            actions_buffer = array("d", setpoints)
+            output_buffer = array("d", [0.0] * (2 * len(_BUFFER_FIELDS)))
+
+        failures = batch.step_into_buffers(
+            [(plan, output_buffer)],
+            actions=actions_buffer,
+            action_plan=_SETPOINT_PLAN,
+            voltages_pu=voltages_buffer,
+        )
+        assert failures == []
+        rows = _rows(output_buffer, 2, len(_BUFFER_FIELDS))
+        for index, entry in enumerate(scalar_entries):
+            result = entry.get("result")
+            assert result is not None
+            reactive_power_var = result.get("reactive_power_var")
+            assert reactive_power_var is not None
+            _assert_row_bits_equal(
+                rows[index],
+                [
+                    result["net_electric_power_w"],
+                    reactive_power_var,
+                    result["gas_power_w"],
+                ],
+                f"n_threads={n_threads} kind={buffer_kind} step={step} home={index}",
+            )
+        first_draws.append(struct.pack("<d", rows[0][0]))
+
+    assert len(set(first_draws)) > 1, "the changing inputs must reach the physics"
+    assert batch.current_step() == scalar.current_step() == 4
+
+
+@pytest.mark.parametrize("buffer_kind", ["numpy", "array"])
+def test_set_grid_voltages_matches_scalar_and_accepts_read_only(
+    buffer_kind: str,
+) -> None:
+    fleet, scalar = _buffered_pair()
+    voltages = [0.95, 1.05]
+    if buffer_kind == "numpy":
+        buffer: Buffer = np.array(voltages, dtype=np.float64)
+    else:
+        buffer = array("d", voltages)
+    fleet.set_grid_voltages(buffer)
+    for index, voltage in enumerate(voltages):
+        scalar.set_grid_voltage(index, voltage)
+    assert [_entry_key(entry) for entry in fleet.step()] == [
+        _entry_key(entry) for entry in scalar.step()
+    ]
+
+    read_only, scalar = _buffered_pair()
+    for index, voltage in enumerate(voltages):
+        scalar.set_grid_voltage(index, voltage)
+    read_only.set_grid_voltages(
+        memoryview(array("d", voltages)).toreadonly()
+    )
+    assert [_entry_key(entry) for entry in read_only.step()] == [
+        _entry_key(entry) for entry in scalar.step()
+    ]
+
+
+def test_set_grid_voltages_rejects_invalid_buffers_atomically() -> None:
+    fleet, reference = _buffered_pair()
+    for index in range(2):
+        fleet.set_grid_voltage(index, 0.95)
+        reference.set_grid_voltage(index, 0.95)
+
+    cases: list[tuple[str, Buffer, str]] = [
+        ("float32", np.array([1.0, 1.0], dtype=np.float32), "float64"),
+        ("wrong-length", np.array([1.0], dtype=np.float64), "shape"),
+        ("wrong-rank", np.array([[1.0, 1.0]], dtype=np.float64), "shape"),
+        ("misaligned", _misaligned_f64_view(2), "aligned"),
+        ("strided", np.zeros(4, dtype=np.float64)[::2], "C-contiguous"),
+        ("late-nan", np.array([1.05, float("nan")], dtype=np.float64), "grid voltage"),
+        ("late-out-of-band", np.array([1.05, 1.75], dtype=np.float64), "grid voltage"),
+    ]
+    for label, buffer, match in cases:
+        with pytest.raises(ValueError, match=match):
+            fleet.set_grid_voltages(buffer)
+        assert [_entry_key(entry) for entry in fleet.step()] == [
+            _entry_key(entry) for entry in reference.step()
+        ], f"{label}: a refused vector must not mutate any dwelling's voltage"
+
+
+def test_observation_plan_mixed_roster_metadata_placeholders_and_rejections() -> None:
+    fleet = _mixed_roster_fleet()
+    fields = [
+        "battery_soc",
+        "equipment_power[Battery]",
+        "end_use_electric_w[pv]",
+        "zone_temp[Indoor]",
+        "total_power_w",
+        "clock_step",
+    ]
+    plan = fleet.observation_plan(fields)
+    assert isinstance(plan, FleetObservationPlan)
+    assert plan.n_dwellings == 2
+    assert plan.n_fields == len(fields)
+    assert plan.fields == fields
+    assert plan.field_units == ["fraction", "W", "W", "C", "W", "count"]
+
+    output = np.zeros((2, len(fields)), dtype=np.float64)
+    assert fleet.step_into_buffers([(plan, output)]) == []
+    rows = _rows(output, 2, len(fields))
+    plain, battery = rows
+    assert math.isnan(plain[0]), "the plain home lacks a battery SoC"
+    assert plain[1] == 0.0, "an absent battery carries no power flow"
+    assert plain[2] == 0.0, "an absent PV end use carries no power"
+    assert battery[0] == battery[0] and 0.0 <= battery[0] <= 1.0
+    assert math.isfinite(battery[1]) and math.isfinite(battery[2])
+    assert all(math.isfinite(row[3]) and math.isfinite(row[4]) for row in rows)
+    assert [row[5] for row in rows] == [1.0, 1.0]
+
+    with pytest.raises(ValueError, match="total_power_kwx"):
+        fleet.observation_plan(["total_power_kwx"])
+    with pytest.raises(ValueError, match=r"zone_temp\[Zone9\]"):
+        fleet.observation_plan(["zone_temp[Zone9]"])
+    with pytest.raises(ValueError, match="BatteryManagementActor:Battery.soc"):
+        fleet.observation_plan(["BatteryManagementActor:Battery.soc"])
+
+    battery_overrides: dict[str, object] = {
+        "Battery": {
+            "bms_mode": {
+                "SelfConsumption": {
+                    "min_soc": 0.1,
+                    "max_soc": 1.0,
+                    "solar_only_charging": False,
+                }
+            }
+        }
+    }
+    battery_fleet = SteppableFleet.from_configs(
+        [
+            _buffer_config(
+                1,
+                duration=7200,
+                time_res=900,
+                start_time="2019-07-01T12:00:00",
+                hpxml=str(EXAMPLES / "pv_battery_example.xml"),
+                defaults=str(PACKAGED_DEFAULTS),
+                overrides=battery_overrides,
+            ),
+            _buffer_config(
+                2,
+                duration=7200,
+                time_res=900,
+                start_time="2019-07-01T12:00:00",
+                hpxml=str(EXAMPLES / "pv_battery_example.xml"),
+                defaults=str(PACKAGED_DEFAULTS),
+                overrides=battery_overrides,
+            ),
+        ],
+        n_threads=0,
+    )
+    actor_field = "BatteryManagementActor:Battery.soc"
+    actor_plan = battery_fleet.observation_plan([actor_field])
+    assert actor_plan.fields == [actor_field]
+    assert actor_plan.field_units == [""]
+    actor_output = np.zeros((2, 1), dtype=np.float64)
+    assert battery_fleet.step_into_buffers([(actor_plan, actor_output)]) == []
+    for row in _rows(actor_output, 2, 1):
+        assert math.isfinite(row[0]) and 0.0 <= row[0] <= 1.0
+
+
+def test_step_into_buffers_fills_dual_outputs_and_accepts_empty_shapes() -> None:
+    fleet, scalar = _buffered_pair()
+    meter = fleet.observation_plan(["total_power_w", "clock_step"])
+    diagnostic = fleet.observation_plan(["zone_temp[Indoor]", "gas_power_w"])
+    empty = fleet.observation_plan([])
+    assert empty.n_fields == 0
+    assert empty.fields == []
+    assert empty.field_units == []
+
+    meter_buffer = np.zeros((2, 2), dtype=np.float64)
+    diagnostic_buffer = array("d", [0.0] * 4)
+    empty_buffer = np.zeros((2, 0), dtype=np.float64)
+    flat_empty_buffer = array("d")
+    failures = fleet.step_into_buffers(
+        [
+            (meter, meter_buffer),
+            (diagnostic, diagnostic_buffer),
+            (empty, empty_buffer),
+            (empty, flat_empty_buffer),
+        ],
+        actions=array("d"),
+        action_plan=_BLANK_ACTION_PLAN,
+    )
+    assert failures == []
+    assert empty_buffer.size == 0
+    assert len(flat_empty_buffer) == 0
+
+    scalar_entries = scalar.step()
+    meter_rows = _rows(meter_buffer, 2, 2)
+    diagnostic_rows = _rows(diagnostic_buffer, 2, 2)
+    for index, entry in enumerate(scalar_entries):
+        result = entry.get("result")
+        assert result is not None
+        _assert_bits_equal(
+            meter_rows[index][0],
+            result["net_electric_power_w"],
+            f"meter home {index}",
+        )
+        assert meter_rows[index][1] == 1.0
+        assert math.isfinite(diagnostic_rows[index][0])
+        _assert_bits_equal(
+            diagnostic_rows[index][1],
+            result["gas_power_w"],
+            f"diagnostic home {index}",
+        )
+
+
+def _guard_fleet() -> tuple[SteppableFleet, FleetObservationPlan]:
+    fleet = SteppableFleet.from_configs(
+        [
+            _buffer_config(1, duration=300, time_res=60),
+            _buffer_config(2, duration=300, time_res=60),
+        ],
+        n_threads=0,
+    )
+    return fleet, fleet.observation_plan(["total_power_w", "clock_step"])
+
+
+def test_step_into_buffers_rejects_invalid_output_buffers() -> None:
+    fleet, plan = _guard_fleet()
+    non_native_float64 = (
+        np.dtype(">f8") if sys.byteorder == "little" else np.dtype("<f8")
+    )
+    read_only = np.zeros((2, 2), dtype=np.float64)
+    read_only.setflags(write=False)
+    strided = np.zeros((2, 4), dtype=np.float64)[:, ::2]
+    cases: list[tuple[str, Buffer, str]] = [
+        ("read-only", read_only, "writable"),
+        ("float32", np.zeros((2, 2), dtype=np.float32), "float64"),
+        ("int64", np.zeros((2, 2), dtype=np.int64), "float64"),
+        ("non-native", np.zeros((2, 2), dtype=non_native_float64), "float64"),
+        ("rank-3", np.zeros((2, 1, 2), dtype=np.float64), "shape"),
+        ("wrong-2d-shape", np.zeros((1, 4), dtype=np.float64), "shape"),
+        ("wrong-flat-count", np.zeros(3, dtype=np.float64), "shape"),
+        ("misaligned", _misaligned_f64_view(4), "aligned"),
+        ("fortran", np.asfortranarray(np.zeros((2, 2), dtype=np.float64)), "C-contiguous"),
+        ("strided", strided, "C-contiguous"),
+    ]
+    for label, buffer, match in cases:
+        _assert_step_refused(
+            fleet,
+            lambda buffer=buffer: fleet.step_into_buffers([(plan, buffer)]),
+            buffers=(buffer,),
+            match=match,
+            label=label,
+        )
+    assert fleet.current_step() == 0
+
+
+def test_step_into_buffers_rejects_overlapping_buffers() -> None:
+    fleet, plan = _guard_fleet()
+    single_plan = fleet.observation_plan(["total_power_w"])
+
+    shared = np.zeros((2, 2), dtype=np.float64)
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers([(plan, shared), (plan, shared)]),
+        buffers=(shared,),
+        match="must not overlap",
+    )
+
+    backing = np.zeros(5, dtype=np.float64)
+    first_slice = backing[:4]
+    second_slice = backing[1:5]
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers(
+            [(plan, first_slice), (plan, second_slice)]
+        ),
+        buffers=(backing,),
+        match="must not overlap",
+    )
+
+    shared_single = np.zeros(2, dtype=np.float64)
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers(
+            [(single_plan, shared_single)],
+            actions=memoryview(shared_single),
+            action_plan=_SETPOINT_PLAN,
+        ),
+        buffers=(shared_single,),
+        match="must not overlap",
+    )
+
+    shared_voltage = np.array([1.0, 1.0], dtype=np.float64)
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers(
+            [(single_plan, shared_voltage)],
+            voltages_pu=memoryview(shared_voltage),
+        ),
+        buffers=(shared_voltage,),
+        match="must not overlap",
+    )
+
+    partial_backing = np.zeros(3, dtype=np.float64)
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers(
+            [(single_plan, partial_backing[:2])],
+            actions=memoryview(partial_backing)[1:3],
+            action_plan=_SETPOINT_PLAN,
+        ),
+        buffers=(partial_backing,),
+        match="must not overlap",
+    )
+
+    output = np.zeros(2, dtype=np.float64)
+    shared_inputs = np.array([1.0, 1.0], dtype=np.float64)
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers(
+            [(single_plan, output)],
+            actions=shared_inputs,
+            action_plan=_SETPOINT_PLAN,
+            voltages_pu=shared_inputs,
+        ),
+        buffers=(shared_inputs, output),
+        match="must not overlap",
+    )
+
+
+def test_step_into_buffers_validates_input_pairing_and_buffer_shapes() -> None:
+    fleet, plan = _guard_fleet()
+    single_plan = fleet.observation_plan(["total_power_w"])
+    output = np.zeros(2, dtype=np.float64)
+    actions = np.array([21.0, 21.0], dtype=np.float64)
+
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers(
+            [(single_plan, output)], actions=actions
+        ),
+        buffers=(output,),
+        match="action_plan",
+    )
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers(
+            [(single_plan, output)], action_plan=_SETPOINT_PLAN
+        ),
+        buffers=(output,),
+        match="action_plan",
+    )
+
+    voltage_cases: list[tuple[str, Buffer, str]] = [
+        ("length", np.zeros(3, dtype=np.float64), "shape"),
+        ("rank-2", np.zeros((1, 2), dtype=np.float64), "shape"),
+        ("float32", np.zeros(2, dtype=np.float32), "float64"),
+        ("misaligned", _misaligned_f64_view(2), "aligned"),
+        ("strided", np.zeros(4, dtype=np.float64)[::2], "C-contiguous"),
+    ]
+    for label, buffer, match in voltage_cases:
+        _assert_step_refused(
+            fleet,
+            lambda buffer=buffer: fleet.step_into_buffers(
+                [(single_plan, output)], voltages_pu=buffer
+            ),
+            buffers=(output,),
+            match=match,
+            label=label,
+        )
+
+    action_cases: list[tuple[str, Buffer, str]] = [
+        ("length", np.zeros(3, dtype=np.float64), "shape"),
+        ("wrong-2d-shape", np.zeros((1, 2), dtype=np.float64), "shape"),
+        ("float32", np.zeros((2, 1), dtype=np.float32), "float64"),
+        ("misaligned", _misaligned_f64_view(2), "aligned"),
+        ("strided", np.zeros((2, 2), dtype=np.float64)[:, ::2], "C-contiguous"),
+    ]
+    for label, buffer, match in action_cases:
+        _assert_step_refused(
+            fleet,
+            lambda buffer=buffer: fleet.step_into_buffers(
+                [(single_plan, output)],
+                actions=buffer,
+                action_plan=_SETPOINT_PLAN,
+            ),
+            buffers=(output,),
+            match=match,
+            label=label,
+        )
+    assert fleet.current_step() == 0
+
+    read_only_actions = memoryview(array("d", [21.0, 21.0])).toreadonly()
+    read_only_voltages = memoryview(array("d", [1.0, 1.0])).toreadonly()
+    assert (
+        fleet.step_into_buffers(
+            [(single_plan, output)],
+            actions=read_only_actions,
+            action_plan=_SETPOINT_PLAN,
+            voltages_pu=read_only_voltages,
+        )
+        == []
+    )
+    assert all(math.isfinite(value) for value in output.tolist())
+
+
+def test_step_into_buffers_late_invalid_inputs_leave_fleet_and_outputs_unchanged() -> None:
+    fleet, reference = _buffered_pair()
+    plan = fleet.observation_plan(["total_power_w", "clock_step"])
+    fleet.set_grid_voltages(np.array([0.95, 0.95], dtype=np.float64))
+    reference.set_grid_voltages(np.array([0.95, 0.95], dtype=np.float64))
+
+    output = np.full((2, 2), 7.0, dtype=np.float64)
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers(
+            [(plan, output)],
+            voltages_pu=np.array([1.05, float("nan")], dtype=np.float64),
+        ),
+        buffers=(output,),
+        match="grid voltage",
+    )
+
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers(
+            [(plan, output)],
+            actions=np.array([21.0, float("nan")], dtype=np.float64),
+            action_plan=_SETPOINT_PLAN,
+        ),
+        buffers=(output,),
+        match="not finite",
+    )
+
+    fleet_output = np.zeros((2, 2), dtype=np.float64)
+    reference_output = np.zeros((2, 2), dtype=np.float64)
+    assert fleet.step_into_buffers([(plan, fleet_output)]) == []
+    reference_plan = reference.observation_plan(["total_power_w", "clock_step"])
+    assert reference.step_into_buffers([(reference_plan, reference_output)]) == []
+    assert _snapshot(fleet_output) == _snapshot(reference_output)
+    assert fleet.current_step() == reference.current_step() == 1
+
+
+def test_step_into_buffers_refuses_clamped_action_policy_atomically() -> None:
+    fleet = SteppableFleet.from_configs(
+        [
+            _buffer_config(1, duration=300, time_res=60),
+            _buffer_config(
+                2,
+                duration=300,
+                time_res=60,
+                health_policy=HealthPolicy(max_clamped_actions=1),
+            ),
+        ],
+        n_threads=0,
+    )
+    plan = fleet.observation_plan(["total_power_w"])
+    output = np.full((2, 1), 0.25, dtype=np.float64)
+    _assert_step_refused(
+        fleet,
+        lambda: fleet.step_into_buffers(
+            [(plan, output)],
+            actions=np.array([21.0, 21.0], dtype=np.float64),
+            action_plan=_SETPOINT_PLAN,
+        ),
+        buffers=(output,),
+        match="max_clamped_actions",
+    )
+    assert fleet.step_into_buffers([(plan, output)]) == []
+    assert np.isfinite(output).all()
+
+
+def test_step_into_buffers_rejects_a_plan_from_another_fleet() -> None:
+    first, second = _buffered_pair()
+    plan = first.observation_plan(["total_power_w"])
+    output = np.full((2, 1), 3.5, dtype=np.float64)
+    with pytest.raises(ValueError, match="belongs to fleet"):
+        second.step_into_buffers([(plan, output)])
+    assert second.current_step() == 0
+    assert np.array_equal(output, np.full((2, 1), 3.5, dtype=np.float64))
+
+
+def test_step_into_buffers_rejects_a_finished_fleet() -> None:
+    fleet = SteppableFleet.from_configs(
+        [
+            _buffer_config(1, duration=60, time_res=60),
+            _buffer_config(2, duration=60, time_res=60),
+        ],
+        n_threads=0,
+    )
+    plan = fleet.observation_plan(["total_power_w"])
+    output = np.zeros((2, 1), dtype=np.float64)
+    assert fleet.step_into_buffers([(plan, output)]) == []
+    output.fill(9.0)
+    before = output.copy()
+    with pytest.raises(HaresSimulationError, match="finished"):
+        fleet.step_into_buffers([(plan, output)])
+    assert fleet.current_step() == 1
+    assert np.array_equal(output, before)
+
+
+def test_step_into_buffers_isolates_a_failed_home() -> None:
+    fleet = SteppableFleet.from_configs(
+        [
+            _buffer_config(1, duration=600, time_res=60),
+            _buffer_config(
+                2,
+                duration=600,
+                time_res=60,
+                health_policy=HealthPolicy(max_rejected_control_signals=0),
+            ),
+        ],
+        n_threads=0,
+    )
+    plan = fleet.observation_plan(["total_power_w", "clock_step"])
+    fleet.apply_control(
+        1,
+        "Electric Resistance Water Heater",
+        ControlSignal.thermal_setpoint(cool_c=25.0),
+    )
+    output = np.full((2, 2), 0.5, dtype=np.float64)
+    failures = fleet.step_into_buffers([(plan, output)])
+    assert len(failures) == 1, failures
+    assert_type(failures[0], FleetStepError)
+    failure = failures[0]
+    assert isinstance(failure, dict)
+    assert set(failure) == {
+        "dwelling_index",
+        "bldg_id",
+        "error",
+        "skipped",
+        "observation_index",
+    }
+    assert failure["dwelling_index"] == 1
+    assert failure["bldg_id"] == 2
+    assert isinstance(failure["error"], str)
+    assert "RejectedControlSignal" in failure["error"]
+    assert failure["skipped"] is False
+    assert failure["observation_index"] is None
+
+    rows = _rows(output, 2, 2)
+    assert math.isfinite(rows[0][0]) and rows[0][1] == 1.0
+    assert math.isnan(rows[1][0]) and math.isnan(rows[1][1]), (
+        "the failed home's row is NaN, never the previous or sentinel value"
+    )
+    assert fleet.current_step() == 1
+
+    output.fill(0.5)
+    repeated = fleet.step_into_buffers([(plan, output)])
+    assert len(repeated) == 1, repeated
+    assert repeated[0]["dwelling_index"] == 1
+    rows = _rows(output, 2, 2)
+    assert math.isfinite(rows[0][0])
+    assert math.isnan(rows[1][0]) and math.isnan(rows[1][1])
+
+
+def test_step_into_buffers_healthy_step_returns_an_empty_list() -> None:
+    fleet, _ = _buffered_pair()
+    plan = fleet.observation_plan(_BUFFER_FIELDS)
+    output = np.zeros((2, len(_BUFFER_FIELDS)), dtype=np.float64)
+    result = fleet.step_into_buffers([(plan, output)])
+    assert result == []
+    assert isinstance(result, list)
+
+
+def test_concurrent_step_into_buffers_preserves_step_ownership() -> None:
+    fields = ["clock_step", "total_power_w"]
+    reference = SteppableFleet.from_configs(
+        [
+            _buffer_config(1, duration=600, time_res=60),
+            _buffer_config(2, duration=600, time_res=60),
+        ],
+        n_threads=0,
+    )
+    reference_plan = reference.observation_plan(fields)
+    expected: dict[int, bytes] = {}
+    while not reference.is_finished():
+        output = np.zeros((2, len(fields)), dtype=np.float64)
+        assert reference.step_into_buffers([(reference_plan, output)]) == []
+        rows = _rows(output, 2, len(fields))
+        assert rows[0][0] == rows[1][0]
+        expected[int(rows[0][0])] = _snapshot(output)
+    assert len(expected) == reference.total_steps()
+
+    shared = SteppableFleet.from_configs(
+        [
+            _buffer_config(1, duration=600, time_res=60),
+            _buffer_config(2, duration=600, time_res=60),
+        ],
+        n_threads=2,
+    )
+    plan = shared.observation_plan(fields)
+    collected: dict[int, bytes] = {}
+    failures: list[BaseException] = []
+    collected_lock = threading.Lock()
+
+    def worker() -> None:
+        output = np.zeros((2, len(fields)), dtype=np.float64)
+        try:
+            while True:
+                try:
+                    errors = shared.step_into_buffers([(plan, output)])
+                except HaresSimulationError:
+                    return
+                assert errors == []
+                rows = _rows(output, 2, len(fields))
+                assert rows[0][0] == rows[1][0]
+                step = int(rows[0][0])
+                snapshot = _snapshot(output)
+                with collected_lock:
+                    assert step not in collected, f"step {step} returned twice"
+                    collected[step] = snapshot
+        except BaseException as exc:  # noqa: BLE001  # thread worker records any failure for the main thread
+            failures.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, name=f"buffer-stepper-{index}", daemon=True)
+        for index in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads), "no thread deadlocked"
+    assert failures == [], f"worker failures: {failures!r}"
+    assert set(collected) == set(expected)
+    for step, snapshot in collected.items():
+        assert snapshot == expected[step], (
+            f"step {step} does not match the serialized fleet's step"
+        )
+    assert shared.current_step() == shared.total_steps()

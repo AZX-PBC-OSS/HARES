@@ -909,8 +909,9 @@ the same validity guard.
 The extension's `batch_step` takes the actions as a C-contiguous
 `(n_envs, n_actions)` float64 buffer (read in place, one row per dwelling;
 a read-only buffer is accepted; `None` steps every dwelling with no
-actions). The action and observation output buffers must not share bytes.
-The entrypoint builds no step dicts unless asked:
+actions). The action and observation output buffers must not share bytes,
+and no other thread may access the observation buffer or an alias until the
+call returns. The entrypoint builds no step dicts unless asked:
 `include_step_dict=True` adds each row's `"step"`, the same
 dict `Dwelling.step()` returns, for the reward functions that read it.
 Its `info` carries `"warning_count"` as an int on every step (the warnings
@@ -934,11 +935,13 @@ wall-clock latency remains governed by Rayon step execution on small
 single-column layouts. This precompiled action-plan path applies only to a
 batch whose dwelling handles are unique, none of which configures
 `health_policy.max_clamped_actions`, and where no other thread mutates a
-dwelling or the action buffer while the batch reads it for the duration of
-the call; both `batch_step` and `batch_step_with_plan` accept read-only
-action buffers without copying and reject an action buffer whose bytes
-overlap `obs_out` with `ValueError`. Legacy `batch_step` remains the
-compatibility path outside those preconditions. Legacy `batch_step` also
+dwelling or accesses the action buffer or an alias for the duration of the
+call; both `batch_step` and `batch_step_with_plan` accept read-only action
+buffers without copying and reject an action buffer whose bytes overlap
+`obs_out` with `ValueError`.
+Legacy `batch_step` remains the compatibility path outside the unique-handle,
+health-policy, and dwelling-mutation preconditions; both paths require the
+buffer exclusivity documented above. Legacy `batch_step` also
 compiles its action layout through `ActionPlan` for deterministic sorted
 target dispatch, so it rejects case-variant duplicate fields (for example
 `heat_c` and `HEAT_C` on the same equipment) and validates malformed layouts

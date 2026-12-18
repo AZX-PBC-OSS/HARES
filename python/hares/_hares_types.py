@@ -46,6 +46,21 @@ class FleetStepEntry(TypedDict):
     result: NotRequired[SteppableStepResult]
     error: NotRequired[str]
 
+class FleetStepError(TypedDict):
+    """One failed dwelling or observation from ``SteppableFleet.step_into_buffers``.
+
+    ``dwelling_index`` and ``bldg_id`` identify the home, ``error`` carries the
+    failure's own message, ``skipped`` is ``True`` when an earlier permanent
+    failure skipped the home, and ``observation_index`` names the output whose
+    observation failed (``None`` for a step failure).
+    """
+
+    dwelling_index: int
+    bldg_id: int
+    error: str
+    skipped: bool
+    observation_index: int | None
+
 class SteppableBuildError(TypedDict):
     bldg_id: int
     error: str
