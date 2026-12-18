@@ -5233,8 +5233,8 @@ class Dwelling:
         self, fraction: float | None
     ) -> None:
         """Set the operable-window open-fraction override (``None`` releases
-        it back to the configured policy). A ``Some`` value must be finite and
-        in ``[0.0, 1.0]``; ``-0.0`` canonicalizes to ``+0.0``. An invalid
+        it back to the configured policy). A non-``None`` value must be finite
+        and in ``[0.0, 1.0]``; ``-0.0`` canonicalizes to ``+0.0``. An invalid
         value raises ``ValueError`` and leaves the previous override
         unchanged."""
         ...
@@ -5627,7 +5627,9 @@ def clip_action(
     action: list[float],
     action_layout: list[tuple[str, str]],
 ) -> list[float]: ...
-# clip_action refuses a non-finite action with a ValueError naming the
+# clip_action refuses a non-finite action, or a negative value on a
+# @natural_ventilation column other than the exact ActionPlan.NAT_VENT_RELEASE
+# sentinel (-1.0) on release-enabled bounds, with a ValueError naming the
 # layout column and the value, before anything is clamped or counted.
 
 def field_bounds(field: str) -> tuple[float, float]: ...

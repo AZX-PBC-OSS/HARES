@@ -1522,9 +1522,10 @@ factor `>= 0.0` (canonicalizing `-0.0` to `+0.0`; factors above `1.0` are
 supported) and carries the `Schedule` priority tier.
 
 **Loads.** `ScheduledLoad`, `EventBasedLoad`, and `WetAppliance` keep a
-separate runtime usage multiplier beside any configured schedule
-`usage_multiplier`, so `resolved_parameters()` reports the configured baseline
-unchanged. The multiplier is applied once to the base power on the electric
+separate runtime usage multiplier; on `ScheduledLoad`, this stays separate
+from the configured schedule `usage_multiplier`, so `resolved_parameters()`
+reports the configured baseline unchanged. The multiplier is applied once to
+the base power on the electric
 and fuel schedule and event-cycle paths, orthogonally to `LoadFraction` and
 leaving absolute `PowerSetpoint` values unscaled: `let scaled = if m == 1.0 {
 base } else { base * m };`. The explicit `1.0` branch is bitwise pass-through,
@@ -1549,10 +1550,11 @@ its hourly accumulation stay finite. After the tank solve,
 `water_heater::storage_observer_draw_volume_l` records the volume at the
 established post-step top-node density, preserving default behavior there as
 well. Tankless hot-side demand and fuel input are
-likewise validated before its tracker or ports. Because the multiplier scales
-only the draw and `LoadFraction` remains strictly on heating duty, a wet
-appliance also holding a usage multiplier scales its water-heater draw once,
-never squared.
+likewise validated before its tracker or ports. Because a water heater's own
+usage multiplier scales only its fixture and appliance draw streams while
+`LoadFraction` remains strictly on heating duty, and a wet appliance's usage
+multiplier scales only the appliance's electric or fuel cycle, the water-heater
+draw is scaled once by the water heater's multiplier and never squared.
 Restoring a water heater checkpoint clears its transient `ctrl_load_fraction`
 and `TanklessWH.power_limit_w`.
 

@@ -2402,6 +2402,21 @@ mod tests {
                 ControlSignal::MaxCapacityFraction { fraction: 0.8 },
                 ControlCapabilities::MAX_CAPACITY_FRACTION,
             ),
+            (
+                ControlSignal::NonHvacZoneInput {
+                    zone: ZoneId(1),
+                    watts: 100.0,
+                },
+                ControlCapabilities::NON_HVAC_ZONE_INPUT,
+            ),
+            (
+                ControlSignal::ReactiveModeRelease,
+                ControlCapabilities::REACTIVE_SETPOINT,
+            ),
+            (
+                ControlSignal::UsageMultiplier { multiplier: 1.5 },
+                ControlCapabilities::USAGE_MULTIPLIER,
+            ),
         ];
 
         for (signal, required) in representatives {

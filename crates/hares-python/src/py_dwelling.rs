@@ -1072,6 +1072,14 @@ pub struct PyDwelling {
     /// first. The mutex is the batch path's handle: it builds dicts from
     /// a shared borrow of the dwelling on the parent thread.
     pub(crate) zone_keys: Mutex<Option<Vec<String>>>,
+    /// Per-dwelling cache of resolved reserved equipment-group expansions for
+    /// `ActionPlan` batch stepping (`batch_step_with_plan` and `batch_step`).
+    /// Keyed inside `ActionTargetCache` by `(action_plan_id, dwelling_id,
+    /// roster_epoch)`, so Phase 1 validation and Phase 2 apply share one
+    /// expansion on the first step and steady-state steps allocate nothing for
+    /// target expansion. Always locked after `self.dwelling` so lock order is
+    /// invariant across every batch path.
+    pub(crate) action_target_cache: Mutex<hares_core::ActionTargetCache>,
     /// The single-step loop's reused result: the step writes it in place
     /// (the `step_into` form), so a Python loop calling `step()` per
     /// timestep pays the zone-temperature allocation once, at the first
@@ -1220,6 +1228,7 @@ impl PyDwelling {
             registry: ActorRegistry::new(),
             equipment_registry: EquipmentRegistry::new(),
             zone_keys: Mutex::new(None),
+            action_target_cache: Mutex::new(hares_core::ActionTargetCache::default()),
             step_scratch: hares_core::StepResult::default(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
@@ -3258,11 +3267,29 @@ impl PyDwelling {
             registry: ActorRegistry::new(),
             equipment_registry: EquipmentRegistry::new(),
             zone_keys: Mutex::new(None),
+            action_target_cache: Mutex::new(hares_core::ActionTargetCache::default()),
             step_scratch: hares_core::StepResult::default(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
             equipment_errors,
             last_step_error_msg: Mutex::new(None),
+        }
+    }
+
+    /// Lock the dwelling's reusable `ActionTargetCache`. Callers must acquire
+    /// `self.dwelling` first so lock order stays invariant across every batch
+    /// path. If a prior panic poisoned the mutex, the cache is invalidated
+    /// before reuse so no partial expansion can survive.
+    pub(crate) fn lock_action_target_cache(
+        &self,
+    ) -> std::sync::MutexGuard<'_, hares_core::ActionTargetCache> {
+        match self.action_target_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.invalidate();
+                guard
+            }
         }
     }
 
@@ -6730,7 +6757,8 @@ mod blueprint_readback_tests {
                 read[1],
                 residents * night_fraction,
                 "occupants_present is the schedule's occupancy fraction times the \
-                 resident count, the product the occupancy gains read"
+                 resident count times the dwelling's runtime occupancy_multiplier \
+                 (1.0 by default), the three-factor product the occupancy gains read"
             );
             assert_eq!(
                 read[2], 0.0,

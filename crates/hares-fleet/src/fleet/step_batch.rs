@@ -69,10 +69,11 @@ pub struct FleetBatchFailure {
 /// target list is re-derived from the fleet and the caller's inputs whenever
 /// its key changes, so the same scratch serves any fleet of the same roster
 /// size. Every per-home buffer is keyed by the dwelling index the fleet is
-/// stepped in, never by a position the caller supplies; the target caches
-/// additionally key on `(fleet_id, action_plan_id)` and each dwelling's
-/// `roster_epoch`, so a fleet change, plan change, or mid-run roster change
-/// never reuses stale group membership.
+/// stepped in, never by a position the caller supplies; each per-dwelling
+/// [`ActionTargetCache`] keys on `(action_plan_id, dwelling_id, roster_epoch)`
+/// (beside the scratch's `(fleet_id, action_plan_id)` key), so a fleet change,
+/// plan change, dwelling replacement, or mid-run roster change never reuses
+/// stale group membership.
 #[derive(Debug, Default)]
 pub struct BatchStepScratch {
     step_results: Vec<std::result::Result<StepResult, SimError>>,

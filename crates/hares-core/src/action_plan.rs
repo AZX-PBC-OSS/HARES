@@ -571,15 +571,15 @@ impl Clone for ActionPlan {
 ///
 /// The plan's equipment-group targets expand against the dwelling's live
 /// roster; this cache holds the sorted matched names so steady-state rows
-/// reuse them without per-step allocation. The cache is keyed by the plan's
-/// [`ActionPlan::action_plan_id`] and the dwelling's
-/// [`Dwelling::roster_epoch`]; either changing rebuilds it. A caller that
-/// serves more than one fleet through the same scratch must call
-/// [`Self::invalidate`] when the fleet changes, because two fleets can share
-/// equal local roster epochs while carrying different rosters.
+/// reuse them without per-step allocation. The cache is keyed by
+/// `(action_plan_id, dwelling_id, roster_epoch)` ([`ActionPlan::action_plan_id`],
+/// [`Dwelling::dwelling_id`], and [`Dwelling::roster_epoch`]); changing the
+/// plan, reusing the cache against another dwelling instance (even one with
+/// an equal `roster_epoch`), or mutating the dwelling's roster rebuilds it.
 #[derive(Debug, Default)]
 pub struct ActionTargetCache {
     plan_id: Option<u64>,
+    dwelling_id: u64,
     roster_epoch: u64,
     groups: Vec<Vec<Arc<str>>>,
 }
@@ -594,15 +594,17 @@ impl ActionTargetCache {
 
     /// Ensures the cache holds `plan`'s group expansions for `dwelling`.
     fn ensure_for(&mut self, plan: &ActionPlan, dwelling: &Dwelling) {
-        if self.plan_id != Some(plan.action_plan_id) {
+        let plan_changed = self.plan_id != Some(plan.action_plan_id);
+        if plan_changed {
             self.plan_id = Some(plan.action_plan_id);
             self.groups.resize_with(plan.group_targets.len(), Vec::new);
-            self.roster_epoch = u64::MAX;
         }
+        let dwelling_id = dwelling.dwelling_id();
         let epoch = dwelling.roster_epoch();
-        if self.roster_epoch == epoch {
+        if !plan_changed && self.dwelling_id == dwelling_id && self.roster_epoch == epoch {
             return;
         }
+        self.dwelling_id = dwelling_id;
         self.roster_epoch = epoch;
         for (group, members) in plan.group_targets.iter().zip(self.groups.iter_mut()) {
             members.clear();
@@ -988,9 +990,13 @@ impl ActionPlan {
         prepared: &mut PreparedActionRow,
     ) -> Result<u64, ActionRowError> {
         let mut cache = ActionTargetCache::default();
-        self.validate_row_with_cache(dwelling, raw, prepared, &mut cache, |equipment, signal| {
-            dwelling.check_control(equipment, signal)
-        })
+        self.validate_row_with_check_cached(
+            dwelling,
+            raw,
+            prepared,
+            &mut cache,
+            |equipment, signal| dwelling.check_control(equipment, signal),
+        )
     }
 
     /// Validate one dwelling's raw action row against this plan, delegating
@@ -1013,11 +1019,12 @@ impl ActionPlan {
         check_control: impl FnMut(&Arc<str>, &ControlSignal) -> Result<(), HaresError>,
     ) -> Result<u64, ActionRowError> {
         let mut cache = ActionTargetCache::default();
-        self.validate_row_with_cache(dwelling, raw, prepared, &mut cache, check_control)
+        self.validate_row_with_check_cached(dwelling, raw, prepared, &mut cache, check_control)
     }
 
     /// Validate one dwelling's raw action row against this plan, reusing
-    /// `cache`'s resolved group expansions for this plan and roster epoch.
+    /// `cache`'s resolved group expansions for this plan, dwelling, and roster
+    /// epoch.
     ///
     /// # Errors
     ///
@@ -1029,12 +1036,18 @@ impl ActionPlan {
         prepared: &mut PreparedActionRow,
         cache: &mut ActionTargetCache,
     ) -> Result<u64, ActionRowError> {
-        self.validate_row_with_cache(dwelling, raw, prepared, cache, |equipment, signal| {
+        self.validate_row_with_check_cached(dwelling, raw, prepared, cache, |equipment, signal| {
             dwelling.check_control(equipment, signal)
         })
     }
 
-    fn validate_row_with_cache(
+    /// [`Self::validate_row_with_check`] reusing `cache`'s resolved group
+    /// expansions for this plan, dwelling, and roster epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionRowError`] naming the first fault.
+    pub fn validate_row_with_check_cached(
         &self,
         dwelling: &Dwelling,
         raw: &[f64],
@@ -1148,11 +1161,11 @@ impl ActionPlan {
         apply_control: impl FnMut(&mut Dwelling, &Arc<str>, ControlSignal) -> Result<(), HaresError>,
     ) -> Result<(), ActionRowError> {
         let mut cache = ActionTargetCache::default();
-        self.apply_row_with_cache(dwelling, prepared, clamped, &mut cache, apply_control)
+        self.apply_row_with_cached(dwelling, prepared, clamped, &mut cache, apply_control)
     }
 
     /// [`Self::apply_row`] reusing `cache`'s resolved group expansions for
-    /// this plan and roster epoch.
+    /// this plan, dwelling, and roster epoch.
     ///
     /// # Errors
     ///
@@ -1164,7 +1177,7 @@ impl ActionPlan {
         clamped: u64,
         cache: &mut ActionTargetCache,
     ) -> Result<(), ActionRowError> {
-        self.apply_row_with_cache(
+        self.apply_row_with_cached(
             dwelling,
             prepared,
             clamped,
@@ -1175,7 +1188,13 @@ impl ActionPlan {
         )
     }
 
-    fn apply_row_with_cache(
+    /// [`Self::apply_row_with`] reusing `cache`'s resolved group expansions
+    /// for this plan, dwelling, and roster epoch.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::apply_row_with`].
+    pub fn apply_row_with_cached(
         &self,
         dwelling: &mut Dwelling,
         prepared: &PreparedActionRow,
@@ -3400,6 +3419,100 @@ occupancy = 1.0
         assert_eq!(
             dwelling.natural_ventilation_open_fraction_override(),
             Some(0.75)
+        );
+    }
+
+    #[test]
+    fn action_target_cache_refreshes_across_distinct_dwellings_with_equal_roster_epoch() {
+        let plan = ActionPlan::compile(
+            &layout(&[("@plug_loads", "multiplier")]),
+            &signal_types(&[("@plug_loads", "UsageMultiplier")]),
+            &[(0.0, 5.0)],
+        )
+        .expect("reserved plug-load plan compiles");
+
+        let mut dwelling_a = furnace_dwelling(None);
+        add_plug_load(&mut dwelling_a, "HomeA Plug");
+
+        let mut dwelling_b = furnace_dwelling(None);
+        add_plug_load(&mut dwelling_b, "HomeB Plug");
+
+        assert_eq!(
+            dwelling_a.roster_epoch(),
+            dwelling_b.roster_epoch(),
+            "both dwellings underwent the same number of roster mutations"
+        );
+        assert_ne!(
+            dwelling_a.dwelling_id(),
+            dwelling_b.dwelling_id(),
+            "distinct dwelling instances must carry distinct identities"
+        );
+
+        let mut cache = ActionTargetCache::default();
+        let mut prepared = PreparedActionRow::new();
+
+        // Warm the cache on dwelling A.
+        let mut checked_a = Vec::new();
+        let clamped_a = plan
+            .validate_row_with_check_cached(
+                &dwelling_a,
+                &[1.5],
+                &mut prepared,
+                &mut cache,
+                |equipment, signal| {
+                    checked_a.push((equipment.to_string(), signal.clone()));
+                    dwelling_a.check_control(equipment, signal)
+                },
+            )
+            .expect("dwelling A row validates");
+        assert_eq!(
+            checked_a
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["HomeA Plug"]
+        );
+        plan.apply_row_cached(&mut dwelling_a, &prepared, clamped_a, &mut cache)
+            .expect("dwelling A row applies");
+
+        // Reuse the exact same cache (without calling invalidate()) on
+        // dwelling B, which has an equal roster_epoch but a different roster.
+        let mut checked_b = Vec::new();
+        let clamped_b = plan
+            .validate_row_with_check_cached(
+                &dwelling_b,
+                &[2.25],
+                &mut prepared,
+                &mut cache,
+                |equipment, signal| {
+                    checked_b.push((equipment.to_string(), signal.clone()));
+                    dwelling_b.check_control(equipment, signal)
+                },
+            )
+            .expect("dwelling B row validates against B's own roster, not stale A names");
+        assert_eq!(
+            checked_b
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["HomeB Plug"]
+        );
+        let mut applied_b = Vec::new();
+        plan.apply_row_with_cached(
+            &mut dwelling_b,
+            &prepared,
+            clamped_b,
+            &mut cache,
+            |inner, equipment, signal| {
+                applied_b.push((equipment.to_string(), signal.clone()));
+                inner.apply_control_validated_arc(Arc::clone(equipment), signal, None)
+            },
+        )
+        .expect("dwelling B row applies to B's own roster");
+        assert_eq!(applied_b, checked_b);
+        assert_eq!(
+            applied_b[0].1,
+            ControlSignal::UsageMultiplier { multiplier: 2.25 }
         );
     }
 

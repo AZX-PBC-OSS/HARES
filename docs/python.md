@@ -748,11 +748,17 @@ and dishwasher loads, and `@water_heaters` to every water heater model
 including `IndirectTank`; `ProtocolBridge` belongs to no group and an empty
 group is an explicit no-op. Equipment-group expansion is the engine's typed
 `Equipment::usage_group` classification, capability-checked for every matched
-unit before any mutation. `SteppableFleet.step_into_buffers` caches the
-resolved membership in its batch scratch per `(fleet, plan identity, roster
-epoch)` for zero steady-state engine allocations; `batch_step`,
-`batch_step_with_plan`, and both Gym environments expand the same groups per
-call. `Dwelling.usage_group_targets(target)`
+unit before any mutation. `SteppableFleet.step_into_buffers` caches the resolved membership in its batch
+scratch per `(action_plan_id, dwelling_id, roster_epoch)` (alongside the
+scratch's fleet key) for zero steady-state engine allocations;
+`batch_step_with_plan` (and `VecDwellingGymEnv` on its compiled path) reuses a
+per-dwelling `ActionTargetCache` keyed on the same `(action_plan_id,
+dwelling_id, roster_epoch)` across Phase 1 validation, Phase 2 apply, and
+successive steps so steady-state reserved-group dispatch allocates nothing for
+target expansion. Legacy `batch_step` expands each reserved group once in
+Phase 1 and reuses that expansion in Phase 2, and `DwellingGymEnv` /
+pure-Python fallback paths resolve membership through
+`Dwelling.usage_group_targets(target)`. `Dwelling.usage_group_targets(target)`
 reads the sorted roster names an equipment-group target addresses on the live
 dwelling (an absent group returns an empty list; a non-group target raises
 `ValueError`). The same Phase-1 validation and Phase-2 apply semantics serve
@@ -1119,10 +1125,12 @@ reset touches a dwelling.
 The observation's schedule, occupancy and clock fields read the engine's
 own state at the step: `schedule_row` (the environment's published
 schedule row, NaN when the state carries none), `occupants_present` (the
-schedule's occupancy column value times the resident count, the product
-the occupancy gains read; 0.0 when the dwelling carries no occupancy
-column, NaN before the first step where no schedule row has been read
-yet), `clock_hour` (the step's own start instant's fractional local
+schedule's occupancy column value times the resident count times the dwelling's
+runtime `occupancy_multiplier`, i.e. `fraction * occupancy_scale *
+occupancy_multiplier`, the product the occupancy gains read; 0.0 when the
+dwelling carries no occupancy column, NaN before the first step where no
+schedule row has been read yet), `clock_hour` (the step's own start instant's
+fractional local
 hour, in [0, 24), the same instant the step dict's `timestamp` carries),
 `clock_day` (that instant's local date's day of year) and `clock_step`
 (the dwelling's step index).
@@ -1178,11 +1186,12 @@ column, a missing required `mode`/`level`/`multiplier`/`occupancy_multiplier`/
 `open_fraction` column, a `duration_s_present` without a `duration_s`,
 malformed bounds, negative multiplier bounds, and operable-window bounds
 outside `[0, 1]` unless release-enabled) and `ActionPlan.NAT_VENT_RELEASE`
-exposes the operable-window release sentinel. `batch_step_with_plan(dwellings,
-actions, plans, plan, obs_out, include_step_dict=False)` steps with two lock
-acquisitions per environment on the Rayon pool and deterministic target order,
-expanding the reserved equipment groups per dwelling in Phase 1. Precompiling
-eliminates
+exposes the operable-window release sentinel. `batch_step_with_plan(dwellings, actions, plans, plan, obs_out,
+include_step_dict=False)` steps with two lock acquisitions per environment on
+the Rayon pool and deterministic target order, reusing a per-dwelling
+`ActionTargetCache` keyed by `(action_plan_id, dwelling_id, roster_epoch)`
+across Phase 1, Phase 2, and successive steps so steady-state reserved-group
+expansion allocates nothing. Precompiling eliminates
 per-step Python action-layout and bounds marshaling and plan compilation,
 reducing calling-thread allocations 2-3x on eligible batches, while total
 wall-clock latency remains governed by Rayon step execution on small

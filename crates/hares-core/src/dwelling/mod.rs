@@ -1839,9 +1839,22 @@ enum ObserveAllocSite {
     ZoneUpdateCapture,
 }
 
+/// The source of [`Dwelling`]'s process-unique identity: every constructed
+/// dwelling takes the next non-zero value, so caches keyed on dwelling
+/// identity never alias two distinct dwellings even when they share a
+/// `bldg_id` and `roster_epoch`. Never serialized into checkpoints.
+static NEXT_DWELLING_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_dwelling_id() -> u64 {
+    NEXT_DWELLING_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Top-level single-dwelling simulation orchestrator.
 pub struct Dwelling {
     pub bldg_id: i64,
+    /// Process-unique instance identity assigned at construction, never
+    /// persisted in checkpoints.
+    dwelling_id: u64,
     /// Set when the dwelling panicked during [`step()`](Self::step) and must
     /// never be stepped again.  A `failed` dwelling is permanently excluded
     /// from fleet simulation; its state may be inconsistent.
@@ -3940,6 +3953,7 @@ fn assemble_from_blueprint_with_seed(
 
     let mut dwelling = Dwelling {
         bldg_id: config.bldg_id,
+        dwelling_id: next_dwelling_id(),
         blueprint: Arc::clone(bp),
         resolved,
         electrical_service,
@@ -6853,6 +6867,15 @@ impl Dwelling {
             )));
         }
         Ok(hares_types::canonicalize_signed_zero(multiplier))
+    }
+
+    /// Process-unique dwelling identity assigned at construction (never
+    /// serialized into checkpoints). Action target caches key on
+    /// `(action_plan_id, dwelling_id, roster_epoch)` so reusing one cache
+    /// across distinct dwellings with equal roster epochs always refreshes.
+    #[must_use]
+    pub fn dwelling_id(&self) -> u64 {
+        self.dwelling_id
     }
 
     /// The monotonic roster-change counter, incremented on every equipment

@@ -30,7 +30,7 @@
 //!   BESTEST constant. Input identity only: a ground-policy replacement
 //!   is not an arm unless the inputs first disagree.
 //! - **Arm e - the TARP skip**: the withheld-correction count per case
-//!   (the T-0034 limitation's measured reach) plus the film-regime
+//!   (the withheld TARP correction's measured reach) plus the film-regime
 //!   identity.
 //!
 //! Every arm delta printed is a measurement of the two runs named. The
@@ -66,13 +66,15 @@ const CLOSURE_MEAN_MAX_W: f64 = 600.0;
 
 /// Full-precision production controls, `(heating kWh, cooling kWh, peak C,
 /// min C)`, printed at round-trip precision. The controls were re-based on
-/// 2026-12-18 on the current production physics: the ISO 13370 slab-ground
-/// coupling, the inter-zone and unconditioned-face LWR wiring, the
-/// sequential HVAC load allocation, and the committed-temperature diagnostic
-/// closure landed after the 2026-12-12 window-solar re-base and moved every
-/// case's annual metrics. The pins are the current production runs' bitwise
-/// output; a future physics change re-bases them with its own measured
-/// movement rather than editing an arm's delta.
+/// 2026-12-18 against commit `209902f5d` (enforcing deterministic `libm`
+/// arithmetic across production targets), which moved all six annual control
+/// pins to these exact values (Case 395's cooling and peak shifted
+/// non-trivially while the other cases shifted at ULP scale). Commit
+/// `fda3e7b7c` (ISO 13370 slab-ground coupling) moved closure residuals (the
+/// `600FF` measurement comment and `SCRIPTF_ARM_CLOSURE_MAX_W` bound above)
+/// rather than the annual control pins. The pins are the current production
+/// runs' bitwise output; a future physics change re-bases them with its own
+/// measured movement rather than editing an arm's delta.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (

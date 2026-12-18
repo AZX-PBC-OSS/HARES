@@ -563,15 +563,22 @@ fn validate_plan_row(
     prepared: &mut PreparedActionRow,
 ) -> Result<u64, String> {
     let guard = dwelling.acquire_string().map_err(|failure| failure.msg())?;
-    plan.validate_row_with_check(&guard, raw, prepared, |equipment, signal| {
-        let (result, recorded) =
-            dwelling.scope_equipment_error(|| guard.check_control(equipment, signal));
-        debug_assert!(
-            result.is_err() || recorded.is_none(),
-            "queue-time control validation recorded an exception but returned success"
-        );
-        result
-    })
+    let mut target_cache = dwelling.lock_action_target_cache();
+    plan.validate_row_with_check_cached(
+        &guard,
+        raw,
+        prepared,
+        &mut target_cache,
+        |equipment, signal| {
+            let (result, recorded) =
+                dwelling.scope_equipment_error(|| guard.check_control(equipment, signal));
+            debug_assert!(
+                result.is_err() || recorded.is_none(),
+                "queue-time control validation recorded an exception but returned success"
+            );
+            result
+        },
+    )
     .map_err(|err| err.to_string())
 }
 
@@ -610,48 +617,53 @@ fn execute_env(
                     Ordinary { terminal: bool },
                 }
                 let mut apply_failure: Option<ApplyFailure> = None;
-                let applied = plan.apply_row_with(
-                    &mut guard,
-                    prepared,
-                    clamped_count,
-                    |inner, equipment, signal| {
-                        let terminal_preexisting = inner.has_terminal_error();
-                        if terminal_preexisting {
-                            // A control hook may still run after an earlier
-                            // terminal failure. Scope its recording so the row
-                            // carries its own exception without consuming or
-                            // replacing the exception the run already latched.
-                            let (result, recorded) = dwelling.scope_equipment_error(|| {
-                                inner.apply_control_validated_arc(
+                let applied = {
+                    let mut target_cache = dwelling.lock_action_target_cache();
+                    plan.apply_row_with_cached(
+                        &mut guard,
+                        prepared,
+                        clamped_count,
+                        &mut target_cache,
+                        |inner, equipment, signal| {
+                            let terminal_preexisting = inner.has_terminal_error();
+                            if terminal_preexisting {
+                                // A control hook may still run after an earlier
+                                // terminal failure. Scope its recording so the row
+                                // carries its own exception without consuming or
+                                // replacing the exception the run already latched.
+                                let (result, recorded) = dwelling.scope_equipment_error(|| {
+                                    inner.apply_control_validated_arc(
+                                        Arc::clone(equipment),
+                                        signal,
+                                        None,
+                                    )
+                                });
+                                debug_assert!(
+                                    result.is_err() || recorded.is_none(),
+                                    "planned control apply recorded an exception but returned success"
+                                );
+                                if let Err(err) = result {
+                                    apply_failure =
+                                        Some(ApplyFailure::TerminalPreexisting(recorded));
+                                    return Err(err);
+                                }
+                                Ok(())
+                            } else {
+                                let result = inner.apply_control_validated_arc(
                                     Arc::clone(equipment),
                                     signal,
                                     None,
-                                )
-                            });
-                            debug_assert!(
-                                result.is_err() || recorded.is_none(),
-                                "planned control apply recorded an exception but returned success"
-                            );
-                            if let Err(err) = result {
-                                apply_failure = Some(ApplyFailure::TerminalPreexisting(recorded));
-                                return Err(err);
+                                );
+                                let terminal = inner.has_terminal_error();
+                                if let Err(err) = result {
+                                    apply_failure = Some(ApplyFailure::Ordinary { terminal });
+                                    return Err(err);
+                                }
+                                Ok(())
                             }
-                            Ok(())
-                        } else {
-                            let result = inner.apply_control_validated_arc(
-                                Arc::clone(equipment),
-                                signal,
-                                None,
-                            );
-                            let terminal = inner.has_terminal_error();
-                            if let Err(err) = result {
-                                apply_failure = Some(ApplyFailure::Ordinary { terminal });
-                                return Err(err);
-                            }
-                            Ok(())
-                        }
-                    },
-                );
+                        },
+                    )
+                };
                 if let Err(error) = applied {
                     return Err(match error {
                         ActionRowError::Dwelling { source } => match apply_failure {
@@ -771,24 +783,28 @@ fn run_legacy_attached(
         // reached no dwelling and records nothing.
         let mut guard = dwelling.acquire()?;
         let mut closure_failed = false;
-        let applied = plan.apply_row_with(
-            &mut guard,
-            &prepared,
-            clamped_counts[idx],
-            |inner, equipment, signal| {
-                let (result, recorded) = dwelling.scope_equipment_error(|| {
-                    inner.apply_control_validated_arc(Arc::clone(equipment), signal, None)
-                });
-                debug_assert!(
-                    result.is_err() || recorded.is_none(),
-                    "attached control apply recorded an exception but returned success"
-                );
-                if result.is_err() {
-                    closure_failed = true;
-                }
-                result
-            },
-        );
+        let applied = {
+            let mut target_cache = dwelling.lock_action_target_cache();
+            plan.apply_row_with_cached(
+                &mut guard,
+                &prepared,
+                clamped_counts[idx],
+                &mut target_cache,
+                |inner, equipment, signal| {
+                    let (result, recorded) = dwelling.scope_equipment_error(|| {
+                        inner.apply_control_validated_arc(Arc::clone(equipment), signal, None)
+                    });
+                    debug_assert!(
+                        result.is_err() || recorded.is_none(),
+                        "attached control apply recorded an exception but returned success"
+                    );
+                    if result.is_err() {
+                        closure_failed = true;
+                    }
+                    result
+                },
+            )
+        };
         if let Err(error) = applied {
             return Err(match error {
                 ActionRowError::Dwelling { source } if closure_failed => {
@@ -2880,6 +2896,169 @@ mod tests {
             reference, planned[0].0,
             "the serial reference's observations match the planned path's"
         );
+    }
+
+    #[test]
+    fn batch_step_with_plan_reserved_targets_cache_reuses_expansion_with_zero_steady_state_allocations()
+     {
+        use hares_types::alloc_count::thread_allocations;
+
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        Python::attach(|py| {
+            let layout = vec![
+                ("@plug_loads".to_string(), "multiplier".to_string()),
+                ("@appliances".to_string(), "multiplier".to_string()),
+                ("@water_heaters".to_string(), "multiplier".to_string()),
+                ("@occupancy".to_string(), "occupancy_multiplier".to_string()),
+                (
+                    "@natural_ventilation".to_string(),
+                    "open_fraction".to_string(),
+                ),
+            ];
+            let signal_types = HashMap::from([
+                ("@plug_loads".to_string(), "UsageMultiplier".to_string()),
+                ("@appliances".to_string(), "UsageMultiplier".to_string()),
+                ("@water_heaters".to_string(), "UsageMultiplier".to_string()),
+                ("@occupancy".to_string(), "OccupancyMultiplier".to_string()),
+                (
+                    "@natural_ventilation".to_string(),
+                    "NaturalVentilationOpenFraction".to_string(),
+                ),
+            ]);
+            let bounds = vec![(0.0, 5.0), (0.0, 5.0), (0.0, 5.0), (0.0, 5.0), (-1.0, 1.0)];
+            let py_plan = Py::new(
+                py,
+                PyActionPlan::new(layout, signal_types, bounds)
+                    .expect("reserved-target plan compiles"),
+            )
+            .expect("wrap action plan");
+            let plan = Arc::clone(&py_plan.bind(py).borrow().plan);
+
+            let dwellings = [
+                base_dwelling_with_duration(py, 7_200),
+                base_dwelling_with_duration(py, 7_200),
+            ];
+            let plans: Vec<Py<PyObservationPlan>> = dwellings
+                .iter()
+                .map(|dwelling| {
+                    let obs = dwelling
+                        .bind(py)
+                        .borrow()
+                        .observation_plan(vec!["total_power_w".to_string()])
+                        .expect("observation plan builds");
+                    Py::new(py, obs).expect("wrap observation plan")
+                })
+                .collect();
+            let buffer = numpy::PyArray2::<f64>::zeros(py, (2, 1), false);
+            let row_values = [2.0, 1.5, 1.25, 0.75, 0.5];
+            let actions = actions_array(py, &[&row_values[..], &row_values[..]]);
+
+            // Warm the per-dwelling ActionTargetCache and pending_dispatch capacity
+            // through the real batch_step_with_plan entrypoint.
+            let first = batch_step_with_plan_py(
+                py,
+                dwellings.iter().map(|d| d.clone_ref(py)).collect(),
+                Some(actions.bind(py)),
+                plans.iter().map(|p| p.clone_ref(py)).collect(),
+                py_plan.bind(py).borrow(),
+                buffer.as_any(),
+                false,
+            )
+            .expect("first batch_step_with_plan succeeds");
+            assert_eq!(first.len(), 2);
+
+            // Second step via batch_step_with_plan must succeed cleanly and
+            // preserve the updated dwelling-level multipliers.
+            let next_values = [0.5, 2.0, 1.0, 1.5, -1.0];
+            let next_actions = actions_array(py, &[&next_values[..], &next_values[..]]);
+            let second = batch_step_with_plan_py(
+                py,
+                dwellings.iter().map(|d| d.clone_ref(py)).collect(),
+                Some(next_actions.bind(py)),
+                plans.iter().map(|p| p.clone_ref(py)).collect(),
+                py_plan.bind(py).borrow(),
+                buffer.as_any(),
+                false,
+            )
+            .expect("second batch_step_with_plan succeeds");
+            assert_eq!(second.len(), 2);
+
+            // Once warm, Phase 1 validation and Phase 2 cached apply for a
+            // reserved-target plan must reuse the per-dwelling ActionTargetCache
+            // with zero heap allocations.
+            let dw0 = dwellings[0].bind(py).borrow();
+            let mut prepared = PreparedActionRow::new();
+            let _ = validate_plan_row(&dw0, &plan, &row_values, &mut prepared)
+                .expect("warm prepare_row buffer");
+
+            let before_validate = thread_allocations().expect("counting allocator installed");
+            let clamped = validate_plan_row(&dw0, &plan, &row_values, &mut prepared)
+                .expect("warm reserved-target validation succeeds");
+            let after_validate = thread_allocations().expect("counting allocator installed");
+            assert_eq!(
+                after_validate - before_validate,
+                0,
+                "warm Phase-1 validate_plan_row must not re-expand or allocate for reserved targets"
+            );
+
+            let before_apply = thread_allocations().expect("counting allocator installed");
+            {
+                let mut guard = dw0.acquire().expect("acquire dwelling");
+                let mut cache = dw0.lock_action_target_cache();
+                plan.apply_row_with_cached(
+                    &mut guard,
+                    &prepared,
+                    clamped,
+                    &mut cache,
+                    |inner, equipment, signal| {
+                        inner.apply_control_validated_arc(Arc::clone(equipment), signal, None)
+                    },
+                )
+                .expect("warm reserved-target apply succeeds");
+            }
+            let after_apply = thread_allocations().expect("counting allocator installed");
+            assert_eq!(
+                after_apply - before_apply,
+                0,
+                "warm Phase-2 apply_row_with_cached must reuse the cached group expansion with zero allocations"
+            );
+
+            // Roster mutation bumps roster_epoch and refreshes the cache cleanly
+            // without requiring manual invalidation.
+            let plug_targets = dw0
+                .usage_group_targets("@plug_loads")
+                .expect("read @plug_loads membership");
+            assert!(
+                !plug_targets.is_empty(),
+                "base dwelling must carry at least one @plug_loads unit"
+            );
+            let removed = plug_targets[0].clone();
+            {
+                let mut guard = dw0.acquire().expect("acquire dwelling");
+                guard
+                    .remove_equipment(&removed)
+                    .expect("remove a plug load to advance roster_epoch");
+            }
+            // If the cache were stale it would still dispatch `removed` and
+            // fail closed with an unknown-equipment error.
+            validate_plan_row(&dw0, &plan, &row_values, &mut prepared)
+                .expect("roster mutation must refresh the cached group expansion");
+            drop(dw0);
+            let third = batch_step_with_plan_py(
+                py,
+                dwellings.iter().map(|d| d.clone_ref(py)).collect(),
+                Some(actions.bind(py)),
+                plans.iter().map(|p| p.clone_ref(py)).collect(),
+                py_plan.bind(py).borrow(),
+                buffer.as_any(),
+                false,
+            )
+            .expect("batch_step_with_plan succeeds after live roster mutation");
+            assert_eq!(third.len(), 2);
+        });
     }
 
     /// Hand-run measurement (ignored; `cargo test -p hares-python --release

@@ -1236,6 +1236,11 @@ impl Equipment for EventBasedLoad {
     }
 
     fn expected_mean_power_w(&self) -> Option<crate::ExpectedMeanPower> {
+        // Non-electric event loads draw combustion fuel rather than electric
+        // power, so their expected electric draw is identically zero.
+        if self.fuel_type != FuelType::Electric {
+            return Some(crate::ExpectedMeanPower::W(0.0));
+        }
         crate::scale_expected_mean_power(
             self.replay.expected_mean_power_w(self.month_multipliers),
             self.runtime_usage_multiplier,
@@ -1954,6 +1959,11 @@ impl Equipment for WetAppliance {
     }
 
     fn expected_mean_power_w(&self) -> Option<crate::ExpectedMeanPower> {
+        // Non-electric wet appliances draw combustion fuel rather than
+        // electric power, so their expected electric draw is identically zero.
+        if self.fuel_type != FuelType::Electric {
+            return Some(crate::ExpectedMeanPower::W(0.0));
+        }
         crate::scale_expected_mean_power(
             self.replay.expected_mean_power_w(self.month_multipliers),
             self.runtime_usage_multiplier,
@@ -6663,6 +6673,40 @@ mod tests {
             assert_eq!(expected_for(1.0), Some(crate::ExpectedMeanPower::W(1500.0)));
             assert_eq!(expected_for(2.0), Some(crate::ExpectedMeanPower::W(3000.0)));
             assert_eq!(expected_for(f64::MAX), None);
+        }
+
+        // Gas-fired event and wet appliances draw combustion fuel rather than
+        // electric power, so their expected electric mean stays 0.0 regardless
+        // of replay wattage or runtime usage multiplier.
+        for (is_wet, mut config) in [
+            (false, gas_event_config("gas_mean_event")),
+            (true, gas_wet_config("gas_mean_wet")),
+        ] {
+            config.test_extras_mut().insert(
+                KEY_EVENT_POWER_W_SERIES.to_string(),
+                crate::config::ConfigValue::FloatArray(vec![0.0, 2000.0, 4000.0, 0.0]),
+            );
+            let env = base_env();
+            for multiplier in [0.0, 1.0, 2.5, f64::MAX] {
+                let expected = if is_wet {
+                    let mut eq = WetAppliance::new(config.clone(), "Clothes Dryer");
+                    eq.init(&config, &env).unwrap();
+                    eq.apply_control(&ControlSignal::UsageMultiplier { multiplier })
+                        .unwrap();
+                    eq.expected_mean_power_w()
+                } else {
+                    let mut eq = EventBasedLoad::new(config.clone());
+                    eq.init(&config, &env).unwrap();
+                    eq.apply_control(&ControlSignal::UsageMultiplier { multiplier })
+                        .unwrap();
+                    eq.expected_mean_power_w()
+                };
+                assert_eq!(
+                    expected,
+                    Some(crate::ExpectedMeanPower::W(0.0)),
+                    "non-electric load (is_wet={is_wet}, multiplier={multiplier}) must report 0 W expected electric power"
+                );
+            }
         }
     }
 

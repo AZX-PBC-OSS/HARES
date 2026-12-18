@@ -4332,6 +4332,162 @@ def test_reserved_action_vocabulary_layout_bounds_and_signal_builder():
     assert action_bounds(dwelling, "@plug_loads", "multiplier") == field_bounds("multiplier")
 
 
+def test_gym_reserved_target_vocabulary_matches_engine_action_plan_bidirectionally():
+    from hares._hares import ActionPlan, field_bounds_table
+    from hares.rl.gym_env import DwellingGymEnv, action_bounds
+    from hares.rl.vec_env import VecDwellingGymEnv
+
+    dwelling = _make_dwelling()
+    candidate_targets = [
+        "@plug_loads",
+        "@appliances",
+        "@water_heaters",
+        "@occupancy",
+        "@natural_ventilation",
+        "@unknown",
+        "@hvac",
+        "@lighting",
+        "@water_heater",
+        "@PLUG_LOADS",
+        "@",
+    ]
+    candidate_fields = sorted(
+        {
+            *field_bounds_table().keys(),
+            "not_a_field",
+            "MULTIPLIER",
+            "USAGE_MULTIPLIER",
+            "Occupancy_Multiplier",
+            "Open_Fraction",
+            "Natural_Ventilation_Open_Fraction",
+        }
+    )
+    all_signal_types = [
+        "UsageMultiplier",
+        "OccupancyMultiplier",
+        "NaturalVentilationOpenFraction",
+        "ThermalSetpoint",
+        "PowerSetpoint",
+        "PowerLimit",
+        "SOCTarget",
+        "LoadFraction",
+        "DutyCycle",
+        "HumiditySetpoint",
+        "GridConnect",
+        "SelfConsumption",
+        "ReactiveSetpoint",
+        "ModeOverride",
+        "DemandResponse",
+    ]
+
+    engine_accepted: dict[tuple[str, str], set[str]] = {}
+    gym_accepted: dict[tuple[str, str], str] = {}
+
+    for target in candidate_targets:
+        for field in candidate_fields:
+            compiled_types: set[str] = set()
+            for signal_type in all_signal_types:
+                try:
+                    ActionPlan([(target, field)], {target: signal_type}, [(0.0, 1.0)])
+                except ValueError:
+                    continue
+                compiled_types.add(signal_type)
+            if compiled_types:
+                engine_accepted[(target, field)] = compiled_types
+
+            try:
+                layout, type_by_equipment = sorted_action_layout({target: [field]})
+            except ValueError:
+                assert (target, field) not in engine_accepted, (
+                    f"Gym rejected ({target!r}, {field!r}) that ActionPlan accepted "
+                    f"with {engine_accepted[(target, field)]}"
+                )
+                continue
+
+            gym_signal_type = type_by_equipment[target]
+            gym_accepted[(target, field)] = gym_signal_type
+            bounds = action_bounds(dwelling, target, field)
+            # Every (target, field) Gym accepts must compile cleanly in ActionPlan
+            # with the Gym-resolved signal type and action_bounds.
+            plan = ActionPlan(layout, type_by_equipment, [bounds])
+            assert plan.n_actions == 1
+            assert (target, field) in engine_accepted, (
+                f"Gym accepted ({target!r}, {field!r}) as {gym_signal_type!r} "
+                "but ActionPlan rejected it for every signal type"
+            )
+            assert engine_accepted[(target, field)] == {gym_signal_type}, (
+                f"signal-type mismatch for ({target!r}, {field!r}): "
+                f"Gym={gym_signal_type!r}, ActionPlan={engine_accepted[(target, field)]!r}"
+            )
+
+    # Reverse direction: every (target, field) accepted by ActionPlan must be
+    # accepted by Gym with the identical signal type.
+    assert set(gym_accepted.keys()) == set(engine_accepted.keys())
+    assert len(gym_accepted) > 0
+
+    # Verify both Gym environments construct cleanly for every canonical and
+    # alias lowercase (target, field) pair accepted by ActionPlan.
+    from datetime import timedelta as _timedelta
+
+    for (target, field), signal_type in sorted(gym_accepted.items()):
+        if field != field.lower():
+            continue
+        expected_bounds = action_bounds(dwelling, target, field)
+        env = DwellingGymEnv(
+            config=_DWELLING_CONFIG,
+            observation_fields=["total_power_w"],
+            action_space_config={target: [field]},
+            reward_fn=None,
+            episode_length=_timedelta(minutes=5),
+        )
+        assert env.action_space.shape == (1,)
+        assert float(env.action_space.low[0]) == expected_bounds[0]
+        assert float(env.action_space.high[0]) == expected_bounds[1]
+        assert env._signal_type_by_equipment == {target: signal_type}
+
+        vec = VecDwellingGymEnv(
+            dwellings=[dwelling],
+            observation_fields=["total_power_w"],
+            action_space_config={target: [field]},
+            reward_fn=None,
+            episode_length=_timedelta(minutes=5),
+        )
+        assert vec.single_action_space.shape == (1,)
+        assert float(vec.single_action_space.low[0]) == expected_bounds[0]
+        assert float(vec.single_action_space.high[0]) == expected_bounds[1]
+
+    # Verify both Gym environments fail closed on unknown reserved targets and
+    # invalid fields symmetrically with ActionPlan.
+    for bad_config in ({"@unknown": ["multiplier"]}, {"@plug_loads": ["open_fraction"]}):
+        with pytest.raises(ValueError):
+            DwellingGymEnv(
+                config=_DWELLING_CONFIG,
+                observation_fields=["total_power_w"],
+                action_space_config=bad_config,
+                reward_fn=None,
+                episode_length=_timedelta(minutes=5),
+            )
+        with pytest.raises(ValueError):
+            VecDwellingGymEnv(
+                dwellings=[dwelling],
+                observation_fields=["total_power_w"],
+                action_space_config=bad_config,
+                reward_fn=None,
+                episode_length=_timedelta(minutes=5),
+            )
+
+    # Concrete-equipment rejection symmetry for reserved-only dwelling signals.
+    for field, signal_type in [
+        ("occupancy_multiplier", "OccupancyMultiplier"),
+        ("open_fraction", "NaturalVentilationOpenFraction"),
+        ("natural_ventilation_open_fraction", "NaturalVentilationOpenFraction"),
+    ]:
+        with pytest.raises(ValueError):
+            sorted_action_layout({"Gas Furnace": [field]})
+        with pytest.raises(ValueError):
+            ActionPlan([("Gas Furnace", field)], {"Gas Furnace": signal_type}, [(0.0, 1.0)])
+
+
 @pytest.mark.parametrize(
     "action_config",
     [_RESERVED_ACTION_CONFIG, _RESERVED_ALIAS_ACTION_CONFIG],
