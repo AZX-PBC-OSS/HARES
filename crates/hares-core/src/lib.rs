@@ -47,7 +47,7 @@ pub mod telemetry;
 mod temp_file;
 
 pub use action_plan::{
-    ActionColumn, ActionPlan, ActionPlanError, ActionRowError, PreparedActionRow,
+    ActionColumn, ActionPlan, ActionPlanError, ActionRowError, ActionTargetCache, PreparedActionRow,
 };
 pub use actor::{Actor, ActorEquipment, ActorInterest, ActorTarget};
 pub use actor_registry::{ActorConfig, ActorFactory, ActorRegistry};

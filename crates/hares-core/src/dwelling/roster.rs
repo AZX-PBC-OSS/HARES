@@ -197,6 +197,11 @@ pub(super) struct RosterCaches {
     /// Rebuilt on every roster change and re-applied to the equipment after a
     /// checkpoint restore; read on the step path.
     pub(super) sequential_hvac: super::sequential_hvac::SequentialHvacPlan,
+    /// Monotonic roster-change counter, incremented by
+    /// [`Dwelling::install_roster_caches`] on every roster mutation. Action
+    /// target caches key on it so a mid-run roster change invalidates any
+    /// expanded equipment-group membership.
+    pub(super) roster_epoch: u64,
 }
 
 impl Default for RosterCaches {
@@ -218,6 +223,7 @@ impl Default for RosterCaches {
             bus_topology: BusTopology::default(),
             has_sub_buses: false,
             sequential_hvac: super::sequential_hvac::SequentialHvacPlan::default(),
+            roster_epoch: 0,
         }
     }
 }
@@ -2161,6 +2167,11 @@ impl Dwelling {
     /// panic. Every entrance commits its new equipment and actor rosters
     /// immediately before calling this.
     fn install_roster_caches(&mut self, plan: RosterPlan) {
+        self.roster.roster_epoch = self
+            .roster
+            .roster_epoch
+            .checked_add(1)
+            .expect("roster epoch overflow is unreachable in a simulation");
         // Every roster change funnels here (add, remove, replace, actor
         // changes, the assembly install). The step path's persistent
         // stage-rank scratch (`stepped_stage_ranks`) is deliberately NOT

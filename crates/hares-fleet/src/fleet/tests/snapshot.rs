@@ -932,6 +932,53 @@ fn counterfactual_twin_parity(n_threads: usize) {
     );
 }
 
+/// A queued `UsageMultiplier` survives the full `HARESFS\0` envelope's
+/// postcard round-trip inside `FleetDwellingRuntimeState::pending_dispatch`
+/// and applies on the restored branch exactly as on the continuous one.
+#[test]
+fn fleet_snapshot_round_trip_preserves_queued_usage_multiplier() {
+    use hares_control::DispatchTarget;
+
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut reference = build_fleet(dir.path(), 2, 1);
+    let mut twin = build_fleet(dir.path(), 2, 1);
+    reference.step().expect("the reference steps");
+    twin.step().expect("the twin steps");
+
+    let signal = ControlSignal::UsageMultiplier { multiplier: 2.5 };
+    for fleet in [&mut reference, &mut twin] {
+        fleet
+            .apply_control(0, "MELs", signal.clone())
+            .expect("the queued usage multiplier lands");
+    }
+
+    let bytes = twin.snapshot_state(None).expect("the twin snapshots");
+    FleetSnapshot::from_bytes(&bytes).expect("the frame decodes");
+
+    // Diverge the twin before restoring, so the restore is the only path
+    // that can put the pending dispatch back.
+    twin.step().expect("the divergent branch steps");
+    twin.restore_state(&bytes, None).expect("the twin restores");
+    let runtime = twin.dwellings[0].save_runtime_state();
+    assert!(
+        runtime.pending_dispatch.iter().any(|request| {
+            matches!(&request.target, DispatchTarget::ByName(name) if name.as_ref() == "MELs")
+                && request.signal == signal
+        }),
+        "the decoded sidecar still queues the UsageMultiplier: {:?}",
+        runtime.pending_dispatch
+    );
+
+    reference.step().expect("the reference steps");
+    twin.step().expect("the restored twin steps");
+    assert_eq!(
+        checkpoints(&twin),
+        checkpoints(&reference),
+        "the restored branch applies the queued usage multiplier exactly as the reference"
+    );
+}
+
 /// A mid-run panel upgrade on a twin fleet is rolled back by restoring the
 /// pre-upgrade snapshot: the restored dwellings hold the pre-upgrade service
 /// and headroom, and their future trajectory is bitwise the unmutated

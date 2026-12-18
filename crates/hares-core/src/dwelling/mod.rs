@@ -6838,13 +6838,29 @@ impl Dwelling {
     /// [`HaresError::InvalidState`] when `multiplier` is non-finite or
     /// negative; the previous multiplier is left unchanged.
     pub fn set_occupancy_multiplier(&mut self, multiplier: f64) -> Result<()> {
+        self.occupancy_multiplier = Self::checked_occupancy_multiplier(multiplier)?;
+        Ok(())
+    }
+
+    /// Validates and canonicalizes an occupancy multiplier with the setter's
+    /// contract; shared with the action plan's Phase-1 validation so both
+    /// entry points accept exactly the same values.
+    pub(crate) fn checked_occupancy_multiplier(multiplier: f64) -> Result<f64> {
         if !multiplier.is_finite() || multiplier < 0.0 {
             return Err(HaresError::InvalidState(format!(
                 "occupancy_multiplier must be finite and >= 0, got {multiplier}"
             )));
         }
-        self.occupancy_multiplier = hares_types::canonicalize_signed_zero(multiplier);
-        Ok(())
+        Ok(hares_types::canonicalize_signed_zero(multiplier))
+    }
+
+    /// The monotonic roster-change counter, incremented on every equipment
+    /// or actor roster mutation installed through `install_roster_caches`.
+    /// Action target caches key on it to invalidate expanded group
+    /// membership after a roster change.
+    #[must_use]
+    pub fn roster_epoch(&self) -> u64 {
+        self.roster.roster_epoch
     }
 
     /// The runtime operable-window opening-fraction override, or `None` when

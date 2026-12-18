@@ -2,6 +2,9 @@
 //! output buffers.
 
 use super::*;
+use hares_equipment::protocol_bridge::{ProtocolBridge, ProtocolBridgeConfig};
+use hares_equipment::{Equipment, EquipmentConfig};
+use hares_types::UsageGroup;
 
 /// The plug load every batch test scales: the home's largest controllable
 /// electric draw, so a fraction the batch applies moves the meter visibly.
@@ -1498,4 +1501,805 @@ fn batch_reactive_setpoint_release_overrides_and_returns_to_volt_var_and_fails_c
         (q1_held - 1000.0).abs() < 1e-6,
         "home 1 stayed on external reactive override (1000 var), got {q1_held}"
     );
+}
+
+/// A two-home heterogeneous fleet: the plain sample home beside the
+/// multiple-water-heater sample (which carries all five water-heater models,
+/// including the indirect tank), with a protocol bridge added to the second
+/// home so the reserved-group expansion must leave it out.
+fn heterogeneous_fleet(dir: &Path, n_threads: usize) -> SteppableFleet {
+    write_fleet_inputs(dir);
+    let homes = vec![
+        roster_home(dir, fixture_hpxml_path(), 1, None),
+        roster_home(
+            dir,
+            sample_fixtures().join("base-dhw-multiple.xml"),
+            2,
+            None,
+        ),
+    ];
+    let (mut fleet, build_errors) =
+        SteppableFleet::from_configs(homes, n_threads).expect("both heterogeneous homes build");
+    assert!(
+        build_errors.is_empty(),
+        "both heterogeneous homes build: {build_errors:?}"
+    );
+    add_protocol_bridge(&mut fleet.dwellings[1], "Protocol Bridge");
+    fleet
+}
+
+/// Initializes and registers a protocol bridge on `dwelling`; the bridge
+/// belongs to no usage group and refuses `UsageMultiplier`.
+fn add_protocol_bridge(dwelling: &mut Dwelling, name: &str) {
+    let config = EquipmentConfig::from_typed(
+        name.to_string(),
+        "ProtocolBridge".to_string(),
+        ProtocolBridgeConfig::default(),
+    )
+    .expect("the bridge config builds");
+    let mut bridge = ProtocolBridge::new(config.clone());
+    let env = dwelling.latest_env().clone();
+    bridge.init(&config, &env).expect("the bridge initializes");
+    dwelling
+        .add_equipment(Box::new(bridge))
+        .expect("the bridge registers");
+}
+
+/// The equipment names in `dwelling` belonging to `group`, sorted exactly as
+/// [`hares_core::ActionPlan`] expands a reserved group target.
+fn sorted_group_names(dwelling: &Dwelling, group: UsageGroup) -> Vec<String> {
+    let mut names: Vec<String> = dwelling
+        .equipment()
+        .iter()
+        .filter(|equipment| equipment.usage_group() == Some(group))
+        .map(|equipment| equipment.descriptor().name.clone())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// Applies one five-column reserved-target row through direct dwelling calls
+/// in the plan's sorted-target order, independent of `ActionPlan` expansion.
+fn apply_reserved_row_scalar(
+    dwelling: &mut Dwelling,
+    plug: f64,
+    appliances: f64,
+    water_heaters: f64,
+    occupancy: f64,
+    natural_ventilation: f64,
+) {
+    for (group, multiplier) in [
+        (UsageGroup::Appliances, appliances),
+        (UsageGroup::PlugLoads, plug),
+        (UsageGroup::WaterHeaters, water_heaters),
+    ] {
+        // Preserve the plan's sorted target order relative to the dwelling
+        // setters: @appliances, @natural_ventilation, @occupancy, @plug_loads,
+        // @water_heaters.
+        if group == UsageGroup::PlugLoads {
+            dwelling
+                .set_natural_ventilation_open_fraction_override(
+                    (natural_ventilation != hares_core::action_plan::NAT_VENT_RELEASE)
+                        .then_some(natural_ventilation),
+                )
+                .expect("the scalar override sets");
+            dwelling
+                .set_occupancy_multiplier(occupancy)
+                .expect("the scalar occupancy multiplier sets");
+        }
+        for name in sorted_group_names(dwelling, group) {
+            dwelling
+                .apply_control_validated(&name, ControlSignal::UsageMultiplier { multiplier }, None)
+                .expect("the scalar usage multiplier validates");
+        }
+    }
+}
+
+/// The five-column reserved-target plan shared by the parity and allocation
+/// tests.
+fn five_column_plan() -> ActionPlan {
+    ActionPlan::compile(
+        &[
+            ("@plug_loads".to_string(), "multiplier".to_string()),
+            ("@appliances".to_string(), "multiplier".to_string()),
+            ("@water_heaters".to_string(), "multiplier".to_string()),
+            ("@occupancy".to_string(), "occupancy_multiplier".to_string()),
+            (
+                "@natural_ventilation".to_string(),
+                "open_fraction".to_string(),
+            ),
+        ],
+        &HashMap::from([
+            ("@plug_loads".to_string(), "UsageMultiplier".to_string()),
+            ("@appliances".to_string(), "UsageMultiplier".to_string()),
+            ("@water_heaters".to_string(), "UsageMultiplier".to_string()),
+            ("@occupancy".to_string(), "OccupancyMultiplier".to_string()),
+            (
+                "@natural_ventilation".to_string(),
+                "NaturalVentilationOpenFraction".to_string(),
+            ),
+        ]),
+        &[(0.0, 3.0), (0.0, 3.0), (0.0, 3.0), (0.0, 3.0), (-1.0, 1.0)],
+    )
+    .expect("the five-column plan compiles")
+}
+
+/// The reserved five-column matrix reaches heterogeneous homes bitwise
+/// identically to scalar application across thread counts, including the
+/// indirect tank, the protocol bridge exclusion, release decoding, and the
+/// dwelling occupancy and natural-ventilation setters.
+#[test]
+fn reserved_five_column_matrix_matches_scalar_across_thread_counts() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let fields: Vec<String> = batch_fields()
+        .into_iter()
+        .chain(std::iter::once("occupants_present".to_string()))
+        .collect();
+    let width = fields.len();
+    let measured_steps = 4u64;
+
+    for n_threads in [0usize, 1, 2, 8] {
+        let mut batch_fleet = heterogeneous_fleet(dir.path(), n_threads);
+        let mut scalar_fleet = heterogeneous_fleet(dir.path(), n_threads);
+        assert!(
+            batch_fleet.dwellings[1]
+                .equipment()
+                .iter()
+                .any(|equipment| equipment.descriptor().name == "Indirect Tank"
+                    && equipment.usage_group() == Some(UsageGroup::WaterHeaters)),
+            "the multiple-water-heater home carries the indirect tank in the group"
+        );
+        assert!(
+            batch_fleet.dwellings[1]
+                .equipment()
+                .iter()
+                .any(|equipment| equipment.descriptor().name == "Protocol Bridge"
+                    && equipment.usage_group().is_none()),
+            "the protocol bridge belongs to no usage group"
+        );
+        let plan = five_column_plan();
+        let observation = batch_fleet
+            .observation_plan(&fields)
+            .expect("the batch layout compiles");
+        let scalar_observation = scalar_fleet
+            .observation_plan(&fields)
+            .expect("the scalar layout compiles");
+        let mut rows = vec![f64::NAN; batch_fleet.len() * width];
+        let mut scratch = BatchStepScratch::default();
+        let mut scalar_row = vec![f64::NAN; width];
+
+        for step in 0..measured_steps {
+            let step_offset = step as f64;
+            let per_home = [0usize, 1].map(|home| {
+                (
+                    0.5 + 0.05 * step_offset + 0.1 * home as f64,
+                    1.25 + 0.05 * step_offset - 0.1 * home as f64,
+                    1.5 + 0.1 * step_offset + 0.05 * home as f64,
+                    0.5 + 0.1 * step_offset + 0.2 * home as f64,
+                    if (home + step as usize).is_multiple_of(2) {
+                        hares_core::action_plan::NAT_VENT_RELEASE
+                    } else {
+                        0.35 + 0.1 * step_offset
+                    },
+                )
+            });
+            let mut actions = Vec::with_capacity(batch_fleet.len() * 5);
+            for home in &per_home {
+                actions.extend([home.0, home.1, home.2, home.3, home.4]);
+            }
+            for (index, values) in per_home.iter().enumerate() {
+                apply_reserved_row_scalar(
+                    &mut scalar_fleet.dwellings[index],
+                    values.0,
+                    values.1,
+                    values.2,
+                    values.3,
+                    values.4,
+                );
+            }
+            let scalar_results = scalar_fleet.step().expect("the scalar leg steps");
+            assert!(
+                scalar_results.iter().all(Result::is_ok),
+                "step {step}: scalar homes step: {scalar_results:?}"
+            );
+            batch_fleet
+                .step_batch_into(
+                    &mut [BatchOutput {
+                        plan: &observation,
+                        out: &mut rows,
+                    }],
+                    None,
+                    Some((&plan, &actions)),
+                    &mut scratch,
+                )
+                .expect("the batch leg steps");
+            assert!(
+                scratch.failures().is_empty(),
+                "step {step}: no home failed: {:?}",
+                scratch.failures()
+            );
+            for (index, dwelling_plan) in scalar_observation
+                .batch()
+                .dwelling_plans()
+                .iter()
+                .enumerate()
+            {
+                scalar_fleet.dwellings[index]
+                    .observe_into(dwelling_plan, &mut scalar_row)
+                    .expect("the scalar home observes");
+                assert_rows_bitwise_equal(
+                    &rows[index * width..(index + 1) * width],
+                    &scalar_row,
+                    &format!("n_threads={n_threads} step={step} home={index}"),
+                );
+            }
+        }
+        for index in 0..batch_fleet.len() {
+            assert_eq!(
+                batch_fleet.dwellings[index]
+                    .occupancy_multiplier()
+                    .to_bits(),
+                scalar_fleet.dwellings[index]
+                    .occupancy_multiplier()
+                    .to_bits(),
+                "n_threads={n_threads} home={index} occupancy parity"
+            );
+            assert_eq!(
+                batch_fleet.dwellings[index]
+                    .natural_ventilation_open_fraction_override()
+                    .map(f64::to_bits),
+                scalar_fleet.dwellings[index]
+                    .natural_ventilation_open_fraction_override()
+                    .map(f64::to_bits),
+                "n_threads={n_threads} home={index} override parity"
+            );
+        }
+        assert_eq!(
+            checkpoints(&batch_fleet),
+            checkpoints(&scalar_fleet),
+            "n_threads={n_threads}: every dwelling checkpoint matches the scalar leg"
+        );
+    }
+}
+
+/// The water-heater group expansion reaches every water heater on a
+/// heterogeneous home (including the indirect tank) and excludes the
+/// protocol bridge, matching direct named application bitwise.
+#[test]
+fn water_heater_group_expansion_includes_indirect_tank_and_excludes_protocol_bridge() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut batch_fleet = heterogeneous_fleet(dir.path(), 0);
+    let mut scalar_fleet = heterogeneous_fleet(dir.path(), 0);
+    let plan = single_column_plan(
+        "@water_heaters",
+        "UsageMultiplier",
+        "multiplier",
+        (0.0, 3.0),
+    );
+    let fields = power_fields();
+    let observation = batch_fleet.observation_plan(&fields).expect("the layout");
+    let mut rows = vec![f64::NAN; batch_fleet.len()];
+    let mut scratch = BatchStepScratch::default();
+
+    let multiplier = 2.25;
+    for index in 0..scalar_fleet.len() {
+        for name in sorted_group_names(&scalar_fleet.dwellings[index], UsageGroup::WaterHeaters) {
+            scalar_fleet
+                .apply_control(index, &name, ControlSignal::UsageMultiplier { multiplier })
+                .expect("the direct water-heater multiplier queues");
+        }
+    }
+    scalar_fleet.step().expect("the scalar leg steps");
+    batch_fleet
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &observation,
+                out: &mut rows,
+            }],
+            None,
+            Some((&plan, &[multiplier, multiplier])),
+            &mut scratch,
+        )
+        .expect("the group plan steps the heterogeneous fleet");
+    assert!(scratch.failures().is_empty(), "{:?}", scratch.failures());
+    assert_eq!(checkpoints(&batch_fleet), checkpoints(&scalar_fleet));
+
+    // An empty group on one home is an explicit no-op while the other home
+    // still scales: removing every water heater leaves the batch identical
+    // to the scalar leg that applies nothing on the emptied home.
+    let dir = tempdir().expect("temp dir");
+    let mut emptied_batch = heterogeneous_fleet(dir.path(), 0);
+    let mut emptied_scalar = heterogeneous_fleet(dir.path(), 0);
+    for fleet in [&mut emptied_batch, &mut emptied_scalar] {
+        let removed = fleet.dwellings[0]
+            .remove_equipment_by_end_use(&[hares_types::EndUse::WATER_HEATING])
+            .expect("the water heaters leave the first home");
+        assert!(removed > 0, "the plain home had water heaters to remove");
+    }
+    let observation = emptied_batch.observation_plan(&fields).expect("the layout");
+    let mut rows = vec![f64::NAN; emptied_batch.len()];
+    for index in 0..emptied_scalar.len() {
+        for name in sorted_group_names(&emptied_scalar.dwellings[index], UsageGroup::WaterHeaters) {
+            emptied_scalar
+                .apply_control(
+                    index,
+                    &name,
+                    ControlSignal::UsageMultiplier { multiplier: 0.5 },
+                )
+                .expect("the remaining water heaters queue");
+        }
+    }
+    emptied_scalar.step().expect("the scalar leg steps");
+    emptied_batch
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &observation,
+                out: &mut rows,
+            }],
+            None,
+            Some((&plan, &[0.5, 0.5])),
+            &mut scratch,
+        )
+        .expect("an empty matched group is an explicit no-op");
+    assert!(scratch.failures().is_empty(), "{:?}", scratch.failures());
+    assert_eq!(checkpoints(&emptied_batch), checkpoints(&emptied_scalar));
+}
+
+/// A single scratch reused across distinct plans on one fleet never reuses
+/// the earlier plan's expanded group membership.
+#[test]
+fn reused_scratch_invalidates_distinct_plans_by_action_plan_identity() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut reused = heterogeneous_fleet(dir.path(), 0);
+    let mut fresh = heterogeneous_fleet(dir.path(), 0);
+    let plan_plug = single_column_plan("@plug_loads", "UsageMultiplier", "multiplier", (0.0, 3.0));
+    let plan_appliances =
+        single_column_plan("@appliances", "UsageMultiplier", "multiplier", (0.0, 3.0));
+    assert_ne!(plan_plug.action_plan_id(), plan_appliances.action_plan_id());
+    let fields = power_fields();
+    let reused_observation = reused.observation_plan(&fields).expect("the layout");
+    let fresh_observation = fresh.observation_plan(&fields).expect("the layout");
+    let mut reused_rows = vec![f64::NAN; reused.len()];
+    let mut fresh_rows = vec![f64::NAN; fresh.len()];
+    let mut reused_scratch = BatchStepScratch::default();
+
+    for (plan, multiplier) in [
+        (&plan_plug, 2.0_f64),
+        (&plan_appliances, 0.5_f64),
+        (&plan_plug, 1.25_f64),
+    ] {
+        let mut fresh_scratch = BatchStepScratch::default();
+        reused
+            .step_batch_into(
+                &mut [BatchOutput {
+                    plan: &reused_observation,
+                    out: &mut reused_rows,
+                }],
+                None,
+                Some((plan, &[multiplier, multiplier])),
+                &mut reused_scratch,
+            )
+            .expect("the reused-scratch step runs");
+        fresh
+            .step_batch_into(
+                &mut [BatchOutput {
+                    plan: &fresh_observation,
+                    out: &mut fresh_rows,
+                }],
+                None,
+                Some((plan, &[multiplier, multiplier])),
+                &mut fresh_scratch,
+            )
+            .expect("the fresh-scratch step runs");
+        assert_eq!(
+            checkpoints(&reused),
+            checkpoints(&fresh),
+            "plan {} must expand against its own group target",
+            plan.action_plan_id()
+        );
+    }
+}
+
+/// One scratch reused across two equal-sized fleets with different rosters
+/// and equal local roster epochs never reuses the first fleet's expanded
+/// membership; a mid-run roster mutation invalidates the affected home by
+/// its `roster_epoch`.
+#[test]
+fn reused_scratch_isolates_fleets_and_roster_mutations() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let plan = single_column_plan(
+        "@water_heaters",
+        "UsageMultiplier",
+        "multiplier",
+        (0.0, 3.0),
+    );
+    let fields = power_fields();
+
+    // Two equal-sized fleets built from different fixtures: both assemblies
+    // end at the same local roster epoch, so only the fleet identity keeps
+    // one fleet's expansion from serving the other.
+    write_fleet_inputs(dir.path());
+    let plain_configs = vec![
+        roster_home(dir.path(), fixture_hpxml_path(), 1, None),
+        roster_home(dir.path(), fixture_hpxml_path(), 2, None),
+    ];
+    let multiple_configs = vec![
+        roster_home(
+            dir.path(),
+            sample_fixtures().join("base-dhw-multiple.xml"),
+            1,
+            None,
+        ),
+        roster_home(
+            dir.path(),
+            sample_fixtures().join("base-dhw-multiple.xml"),
+            2,
+            None,
+        ),
+    ];
+    let build = |configs: Vec<DwellingConfig>| {
+        let (fleet, errors) = SteppableFleet::from_configs(configs, 0).expect("the fleet builds");
+        assert!(errors.is_empty(), "{errors:?}");
+        fleet
+    };
+    let mut plain = build(plain_configs);
+    let mut multiple = build(multiple_configs.clone());
+    let mut multiple_twin = build(multiple_configs);
+    assert_eq!(
+        plain.dwellings[0].roster_epoch(),
+        multiple.dwellings[0].roster_epoch(),
+        "the two fleets start at the same local roster epoch"
+    );
+
+    // Plain fleet first, multiple-water-heater fleet second.
+    let plain_observation = plain.observation_plan(&fields).expect("the layout");
+    let multiple_observation = multiple.observation_plan(&fields).expect("the layout");
+    let multiple_twin_observation = multiple_twin.observation_plan(&fields).expect("the layout");
+    let mut rows = vec![f64::NAN; 2];
+    let mut scratch = BatchStepScratch::default();
+    plain
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &plain_observation,
+                out: &mut rows,
+            }],
+            None,
+            Some((&plan, &[2.0, 2.0])),
+            &mut scratch,
+        )
+        .expect("the plain fleet step runs");
+    multiple
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &multiple_observation,
+                out: &mut rows,
+            }],
+            None,
+            Some((&plan, &[2.0, 2.0])),
+            &mut scratch,
+        )
+        .expect("the multiple-water-heater fleet expands its own roster");
+    let mut twin_scratch = BatchStepScratch::default();
+    multiple_twin
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &multiple_twin_observation,
+                out: &mut rows,
+            }],
+            None,
+            Some((&plan, &[2.0, 2.0])),
+            &mut twin_scratch,
+        )
+        .expect("the fresh-scratch twin step runs");
+    assert_eq!(checkpoints(&multiple), checkpoints(&multiple_twin));
+
+    // Multiple-water-heater fleet first, plain fleet second: a stale
+    // six-water-heater expansion would reject the plain home's missing
+    // equipment instead of serving it.
+    let mut scratch = BatchStepScratch::default();
+    let multiple_configs_again = vec![
+        roster_home(
+            dir.path(),
+            sample_fixtures().join("base-dhw-multiple.xml"),
+            1,
+            None,
+        ),
+        roster_home(
+            dir.path(),
+            sample_fixtures().join("base-dhw-multiple.xml"),
+            2,
+            None,
+        ),
+    ];
+    let plain_configs_again = vec![
+        roster_home(dir.path(), fixture_hpxml_path(), 1, None),
+        roster_home(dir.path(), fixture_hpxml_path(), 2, None),
+    ];
+    let mut multiple_first = build(multiple_configs_again);
+    let mut plain_second = build(plain_configs_again.clone());
+    let mut plain_second_twin = build(plain_configs_again);
+    let mf_observation = multiple_first.observation_plan(&fields).expect("layout");
+    let ps_observation = plain_second.observation_plan(&fields).expect("layout");
+    let ps_twin_observation = plain_second_twin.observation_plan(&fields).expect("layout");
+    multiple_first
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &mf_observation,
+                out: &mut rows,
+            }],
+            None,
+            Some((&plan, &[2.0, 2.0])),
+            &mut scratch,
+        )
+        .expect("the first fleet expands");
+    plain_second
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &ps_observation,
+                out: &mut rows,
+            }],
+            None,
+            Some((&plan, &[2.0, 2.0])),
+            &mut scratch,
+        )
+        .expect("the second fleet expands its own roster");
+    let mut ps_twin_scratch = BatchStepScratch::default();
+    plain_second_twin
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &ps_twin_observation,
+                out: &mut rows,
+            }],
+            None,
+            Some((&plan, &[2.0, 2.0])),
+            &mut ps_twin_scratch,
+        )
+        .expect("the fresh-scratch plain twin runs");
+    assert_eq!(checkpoints(&plain_second), checkpoints(&plain_second_twin));
+
+    // Mid-run roster mutation: after the cache is warm, removing a water
+    // heater must invalidate that home's roster epoch so the next row does
+    // not check or dispatch to the departed equipment, and the twin that
+    // rebuilds from a fresh scratch ends bitwise identical.
+    let dir = tempdir().expect("temp dir");
+    write_fleet_inputs(dir.path());
+    let mutation_configs = || {
+        vec![
+            roster_home(dir.path(), fixture_hpxml_path(), 1, None),
+            roster_home(dir.path(), fixture_hpxml_path(), 2, None),
+        ]
+    };
+    let mut mutated = build(mutation_configs());
+    let mut twin = build(mutation_configs());
+    let mutated_observation = mutated.observation_plan(&fields).expect("layout");
+    let twin_observation = twin.observation_plan(&fields).expect("layout");
+    let mut scratch = BatchStepScratch::default();
+    mutated
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &mutated_observation,
+                out: &mut rows,
+            }],
+            None,
+            Some((&plan, &[1.5, 1.5])),
+            &mut scratch,
+        )
+        .expect("the first step warms the cache");
+    // Keep the shared scratch on the mutated fleet: switching it to the twin
+    // would let fleet-key invalidation mask a broken roster epoch.
+    let mut twin_first_scratch = BatchStepScratch::default();
+    twin.step_batch_into(
+        &mut [BatchOutput {
+            plan: &twin_observation,
+            out: &mut rows,
+        }],
+        None,
+        Some((&plan, &[1.5, 1.5])),
+        &mut twin_first_scratch,
+    )
+    .expect("the twin first step runs");
+    let epoch_before = mutated.dwellings[0].roster_epoch();
+    let departed = sorted_group_names(&mutated.dwellings[0], UsageGroup::WaterHeaters)[0].clone();
+    mutated.dwellings[0]
+        .remove_equipment(&departed)
+        .expect("the water heater leaves");
+    twin.dwellings[0]
+        .remove_equipment(&departed)
+        .expect("the twin's water heater leaves");
+    assert!(
+        mutated.dwellings[0].roster_epoch() > epoch_before,
+        "the roster mutation advances the home's epoch"
+    );
+    // The reused scratch still serves the home after removal; a stale cache
+    // would fail validation naming the departed equipment.
+    mutated
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &mutated_observation,
+                out: &mut rows,
+            }],
+            None,
+            Some((&plan, &[0.75, 0.75])),
+            &mut scratch,
+        )
+        .expect("the mutated home expands its new roster");
+    let mut twin_scratch = BatchStepScratch::default();
+    twin.step_batch_into(
+        &mut [BatchOutput {
+            plan: &twin_observation,
+            out: &mut rows,
+        }],
+        None,
+        Some((&plan, &[0.75, 0.75])),
+        &mut twin_scratch,
+    )
+    .expect("the fresh-scratch twin step runs");
+    assert_eq!(checkpoints(&mutated), checkpoints(&twin));
+}
+
+/// A late-row refusal in a reserved-target row leaves every earlier home,
+/// the step counter and every output slot untouched.
+#[test]
+fn reserved_target_late_row_fault_is_atomic() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = heterogeneous_fleet(dir.path(), 1);
+    let plan = ActionPlan::compile(
+        &[
+            ("@occupancy".to_string(), "occupancy_multiplier".to_string()),
+            (
+                "@natural_ventilation".to_string(),
+                "open_fraction".to_string(),
+            ),
+        ],
+        &HashMap::from([
+            ("@occupancy".to_string(), "OccupancyMultiplier".to_string()),
+            (
+                "@natural_ventilation".to_string(),
+                "NaturalVentilationOpenFraction".to_string(),
+            ),
+        ]),
+        &[(0.0, 3.0), (-1.0, 1.0)],
+    )
+    .expect("the dwelling-target plan compiles");
+    let fields = power_fields();
+    let observation = fleet.observation_plan(&fields).expect("the layout");
+    let sentinel = 0.125;
+    let mut rows = vec![sentinel; fleet.len()];
+    let mut scratch = BatchStepScratch::default();
+    let before = checkpoints(&fleet);
+    let step_before = fleet.current_step();
+
+    let err = fleet
+        .step_batch_into(
+            &mut [BatchOutput {
+                plan: &observation,
+                out: &mut rows,
+            }],
+            None,
+            Some((&plan, &[2.0, -1.0, 1.5, -0.5])),
+            &mut scratch,
+        )
+        .expect_err("the final home's non-release negative override fails closed");
+    assert!(
+        matches!(
+            err,
+            FleetError::ActionRowRejected {
+                index: 1,
+                bldg_id: 2,
+                ..
+            }
+        ),
+        "got: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("negative") && err.to_string().contains("-1"),
+        "{err}"
+    );
+    assert_eq!(checkpoints(&fleet), before, "no home mutated");
+    assert_eq!(fleet.current_step(), step_before, "no step advanced");
+    assert!(
+        rows.iter().all(|&value| value == sentinel),
+        "no output slot written"
+    );
+    assert_eq!(
+        fleet.dwellings[0].occupancy_multiplier(),
+        1.0,
+        "the first home's valid row did not land"
+    );
+    assert_eq!(
+        fleet.dwellings[0].natural_ventilation_open_fraction_override(),
+        None
+    );
+}
+
+/// The five-column reserved-target batch step allocates exactly what the
+/// plain `step_into` path allocates once its target caches are warm: no
+/// per-step expansion or dwelling-setter allocation.
+#[test]
+fn reserved_five_column_batch_step_adds_no_steady_state_allocation() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let fields = power_fields();
+    let width = fields.len();
+    let measured_steps = 4;
+
+    let mut plain = plain_homes(dir.path(), 0);
+    let mut batched = plain_homes(dir.path(), 0);
+    let observation = batched.observation_plan(&fields).expect("the layout");
+    let plan = five_column_plan();
+    let actions = [
+        1.25_f64,
+        0.75,
+        1.5,
+        2.0,
+        hares_core::action_plan::NAT_VENT_RELEASE,
+        1.25,
+        0.75,
+        1.5,
+        2.0,
+        0.5,
+    ];
+    let mut rows = vec![f64::NAN; batched.len() * width];
+    let mut scratch = BatchStepScratch::default();
+    let mut results: Vec<std::result::Result<StepResult, SimError>> = Vec::new();
+
+    let measurement_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("the one-worker measurement pool builds");
+    measurement_pool.install(|| {
+        // Warm both legs: allocations at first use (including the resolved
+        // group target caches) are paid before the measured window.
+        plain.step_into(&mut results).expect("the plain first step");
+        batched
+            .step_batch_into(
+                &mut [BatchOutput {
+                    plan: &observation,
+                    out: &mut rows,
+                }],
+                None,
+                Some((&plan, &actions)),
+                &mut scratch,
+            )
+            .expect("the batch first step");
+
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the fleet test binary installs the counting allocator");
+        for _ in 0..measured_steps {
+            plain.step_into(&mut results).expect("the plain steps run");
+        }
+        let after_plain = hares_types::alloc_count::thread_allocations()
+            .expect("the counting allocator is installed");
+        for _ in 0..measured_steps {
+            batched
+                .step_batch_into(
+                    &mut [BatchOutput {
+                        plan: &observation,
+                        out: &mut rows,
+                    }],
+                    None,
+                    Some((&plan, &actions)),
+                    &mut scratch,
+                )
+                .expect("the batch steps run");
+        }
+        let after_batch = hares_types::alloc_count::thread_allocations()
+            .expect("the counting allocator is installed");
+        let plain_allocations = after_plain - before;
+        let batch_allocations = after_batch - after_plain;
+        assert!(
+            plain_allocations > 0,
+            "the plain leg's window must see the step path's own allocations"
+        );
+        assert_eq!(
+            batch_allocations, plain_allocations,
+            "the five-column reserved-target batch path allocated {batch_allocations} times \
+             against the plain step path's {plain_allocations}"
+        );
+    });
 }
