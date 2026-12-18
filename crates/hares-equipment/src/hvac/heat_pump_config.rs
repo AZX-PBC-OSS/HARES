@@ -74,13 +74,15 @@ pub struct HeatPumpCommonConfig {
     pub number_of_speeds: u8,
     /// The speed-control mode the input declared, when it stated one.
     ///
-    /// `None` (the serde default) keeps the established derivation from
-    /// [`Self::number_of_speeds`] and [`Self::is_mini_split`]. Mini-split
-    /// equipment and heat-pump coolers honor an explicit value, so their HPXML
-    /// `<CompressorType>` reaches the equipment unchanged; non-mini-split
-    /// heaters retain their established count-derived control. Fixed-stage
-    /// modes must agree with `number_of_speeds` and every per-stage table or
-    /// the owning config's `validate` refuses the config.
+    /// `None` (the serde default) keeps the established count-derived
+    /// derivation: mini-split heaters and coolers default to
+    /// `VariableSpeedIdeal`, while their non-mini-split counterparts map
+    /// stage count to the historic control mode. An explicit value is honored
+    /// by both heater and cooler families, so HPXML `<CompressorType>` reaches
+    /// the equipment unchanged. Fixed-stage modes must agree with
+    /// `number_of_speeds` and
+    /// every per-stage table or the owning config's `validate` refuses the
+    /// config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_control_mode: Option<SpeedControlMode>,
     #[serde(default)]

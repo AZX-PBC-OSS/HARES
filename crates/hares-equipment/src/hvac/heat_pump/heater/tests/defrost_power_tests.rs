@@ -1034,6 +1034,7 @@ fn non_ideal_available_operating_point_matches_commit_capacity_under_defrost() {
             speed_frac,
             zone_temp_c: 20.8,
             selected_plr: Some(duty),
+            discrete_ideal_bracket: false,
         },
         None,
     );

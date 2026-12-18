@@ -198,7 +198,9 @@ Speed control modes:
 - **SingleSpeed**: On/off cycling at rated capacity
 - **TwoSpeed**: Setpoint/time/alternating switching between two stages
 - **MultiSpeedInterpolated**: Linear interpolation between bracketing stages
-- **VariableSpeed**: Ideal modulation to match load
+- **VariableSpeedIdeal**: Ideal modulation to match load
+
+On the ideal-capacity path, discrete multi-stage modes bracket the request against the current-condition curve-corrected capacity ladder. Below Stage 0 they cycle Stage 0 with its PLF curve and fan draw. Between adjacent stages, delivered capacity and compressor power are extensive stage sums, fan power blends each stage's full-on draw, and PLR, PLF, and RTF are 1.0. At or above the top stage, the top stage runs full-on with the same unity factors. Heating brackets against the post-defrost ladder, falling back to the pre-defrost ladder when a discrete defrost event or melt term leaves no post-defrost capacity, and nets any continuous resistive defrost element before sizing the coil. Single-speed and fine-cycling paths keep their thermostat cycling control.
 
 How HPXML declarations select these modes and the stage tables and curve families behind them is documented in [Efficiency Ratings and Multi-Speed Resolution](#efficiency-ratings-and-multi-speed-resolution).
 
@@ -254,7 +256,7 @@ Separate capacity + EIR stages with lockout logic:
   configured soft duration (`er_soft_lockout_time_s`, defaulting to the hard
   lockout's own value per OCHRE, where the stage is inert and the ER engages at
   the hard expiry; a soft time below the hard one clamps up to it)
-- **Temperature lockout**: HP locked out below -17.78C; ER locked out below 4.44C
+- **Temperature lockout**: HP locked out below -17.78C; ER locked out at or above 4.44C
 - **Supplemental threshold**: ER disabled when OAT > 21C
 
 Dispatch depends on the control mode. In ideal mode (`use_ideal`, the

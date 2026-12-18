@@ -17,7 +17,9 @@ use super::super::defrost::{
 };
 use super::HeatPumpHeaterCore;
 use crate::hvac::helpers::lookup_zone;
-use crate::hvac::speed_control::SpeedControlMode;
+use crate::hvac::hvac_core::MAX_SPEEDS;
+use crate::hvac::speed_control::{SpeedControlMode, SpeedSelection, interpolate_speed_stages};
+use crate::hvac::staging::{blend_discrete_stage_capacity_weighted, blend_discrete_stage_rate};
 
 /// The defrost state a step's compressor output faces: the weather- and
 /// rating-driven evaluation plus whether the discrete cycle resolves to
@@ -40,6 +42,22 @@ pub(super) struct HpCurveSelection {
     pub(super) speed_frac: f64,
     pub(super) zone_temp_c: f64,
     pub(super) selected_plr: Option<f64>,
+    /// When true, an ideal request brackets the discrete multi-stage ladder
+    /// against current-condition post-defrost capacities instead of using the
+    /// fixed stage fields above.
+    pub(super) discrete_ideal_bracket: bool,
+}
+
+/// The selected discrete multi-stage ideal bracket details shared by staging,
+/// preview, and commit. Pure and stack-only.
+#[derive(Clone, Copy)]
+pub(super) struct DiscreteHeatingBracket {
+    /// Full-on bracket: PLR, PLF, and RTF are all 1.0 unconditionally.
+    pub(super) full_on: bool,
+    /// Blended full-on indoor fan power at the operating point [W].
+    pub(super) fan_power_w: f64,
+    /// Selected bracket's blended post-defrost full-on capacity [W].
+    pub(super) steady_post_capacity_w: f64,
 }
 
 /// The compressor's delivered capacity, power operating point, and defrost
@@ -56,6 +74,10 @@ pub(super) struct HpOperatingPoint {
     pub(super) part_load_ratio: f64,
     pub(super) runtime_fraction: f64,
     pub(super) defrost: Option<StepDefrost>,
+    pub(super) speed_index: usize,
+    pub(super) speed_frac: f64,
+    /// Discrete multi-stage ideal bracket details, `None` for every other path.
+    pub(super) discrete: Option<DiscreteHeatingBracket>,
 }
 
 /// The predicted defrost zone heat and electric components, split by the
@@ -322,6 +344,223 @@ impl HeatPumpHeaterCore {
         high
     }
 
+    /// Bracket one request against a capacity ladder with the same clamp and
+    /// interpolation ordering as `curve_corrected_selection`. Stack-only.
+    fn bracket_against_capacity_ladder(
+        &self,
+        ladder: &[f64; MAX_SPEEDS],
+        num_speeds: usize,
+        request_w: f64,
+    ) -> SpeedSelection {
+        let max_capacity_w = num_speeds
+            .checked_sub(1)
+            .map(|top| ladder[top])
+            .unwrap_or(0.0);
+        if num_speeds == 0 || max_capacity_w <= 0.0 {
+            return SpeedSelection {
+                speed_index: 0,
+                speed_frac: 0.0,
+                part_load_ratio: 0.0,
+            };
+        }
+        let mut fractions = [0.0_f64; MAX_SPEEDS];
+        for stage in 0..num_speeds {
+            fractions[stage] = ladder[stage] / max_capacity_w;
+        }
+        let requested_capacity_w = request_w
+            .abs()
+            .min(max_capacity_w * self.hvac.control.max_capacity_fraction);
+        let requested_fraction = (requested_capacity_w / max_capacity_w).clamp(0.0, 1.0);
+        interpolate_speed_stages(requested_fraction, &fractions[..num_speeds], true)
+    }
+
+    /// Resolve the discrete multi-stage ideal heating bracket and operating
+    /// point against the post-defrost capacity ladder. Pure and stack-only:
+    /// the pre- and post-defrost ladders live in fixed arrays and every
+    /// consumer (staging, delivery previews, ER threshold, and commit) reads
+    /// this one resolution.
+    fn discrete_ideal_operating_point(
+        &self,
+        env: &EnvironmentState,
+        zone_temp_c: f64,
+        request_w: f64,
+        step_defrost: Option<StepDefrost>,
+    ) -> HpOperatingPoint {
+        let dt_s = env.time_step_secs().max(0.0);
+        let capacities = &self.hvac.config.heating_capacities_w;
+        let total_speeds = capacities.len().max(1);
+        let populated = capacities.len().min(MAX_SPEEDS);
+        let source_temp_c = self.source_temp.compute(env);
+        let (pre_ladder, _) =
+            self.hvac
+                .curve_corrected_ladder(true, zone_temp_c, source_temp_c, 1.0);
+        let mut post_ladder = [0.0_f64; MAX_SPEEDS];
+        for stage in 0..populated {
+            post_ladder[stage] = match step_defrost.as_ref() {
+                Some(step) => self.post_defrost_capacity_w(step, pre_ladder[stage]),
+                None => pre_ladder[stage],
+            };
+        }
+        let max_pre_capacity_w = populated
+            .checked_sub(1)
+            .map(|top| pre_ladder[top])
+            .unwrap_or(0.0);
+        let max_post_capacity_w = populated
+            .checked_sub(1)
+            .map(|top| post_ladder[top])
+            .unwrap_or(0.0);
+        let element_capacity_w = self.continuous_defrost_element_capacity_w(step_defrost.as_ref());
+
+        let mut speed_index = 0usize;
+        let mut speed_frac = 0.0_f64;
+        let mut part_load_ratio = 0.0_f64;
+        let mut full_on = false;
+        if populated > 0 && max_pre_capacity_w > 0.0 {
+            if element_capacity_w > 0.0 && request_w <= post_ladder[0] + element_capacity_w {
+                let stage0_capacity_w = capacities.first().copied().unwrap_or(0.0);
+                part_load_ratio = self.ideal_part_load_ratio(
+                    request_w,
+                    post_ladder[0],
+                    element_capacity_w,
+                    stage0_capacity_w,
+                    0,
+                );
+            } else if element_capacity_w > 0.0 {
+                let coil_target_w = (request_w - element_capacity_w).max(0.0);
+                let selection = if max_post_capacity_w <= 0.0 {
+                    self.bracket_against_capacity_ladder(&pre_ladder, populated, coil_target_w)
+                } else {
+                    self.bracket_against_capacity_ladder(&post_ladder, populated, coil_target_w)
+                };
+                speed_index = selection.speed_index;
+                speed_frac = selection.speed_frac;
+                part_load_ratio = 1.0;
+                full_on = true;
+            } else {
+                let use_post_ladder = max_post_capacity_w > 0.0;
+                let selection = if use_post_ladder {
+                    self.bracket_against_capacity_ladder(&post_ladder, populated, request_w)
+                } else {
+                    self.bracket_against_capacity_ladder(&pre_ladder, populated, request_w)
+                };
+                speed_index = selection.speed_index;
+                speed_frac = selection.speed_frac;
+                part_load_ratio = selection.part_load_ratio;
+                full_on = speed_frac > 0.0 || speed_index >= populated.saturating_sub(1);
+            }
+        }
+        let low = speed_index.min(populated.saturating_sub(1));
+        let high = (speed_index + 1).min(populated.saturating_sub(1));
+        let low_nominal_capacity_w = capacities.get(low).copied().unwrap_or(0.0);
+        let high_nominal_capacity_w = capacities.get(high).copied().unwrap_or(0.0);
+        let low_pre_capacity_w = pre_ladder.get(low).copied().unwrap_or(0.0);
+        let high_pre_capacity_w = pre_ladder.get(high).copied().unwrap_or(0.0);
+        let low_post_capacity_w = post_ladder.get(low).copied().unwrap_or(0.0);
+        let high_post_capacity_w = post_ladder.get(high).copied().unwrap_or(0.0);
+        let steady_pre_capacity_w =
+            blend_discrete_stage_rate(low_pre_capacity_w, high_pre_capacity_w, speed_frac);
+        let steady_post_capacity_w =
+            blend_discrete_stage_rate(low_post_capacity_w, high_post_capacity_w, speed_frac);
+
+        let eir_curve_low = self
+            .hvac
+            .interpolated_biquadratic(
+                low * 2 + 1,
+                0.0,
+                total_speeds,
+                zone_temp_c,
+                source_temp_c,
+                1.0,
+            )
+            .flow_adjusted;
+        let eir_curve_high = if speed_frac > 0.0 {
+            self.hvac
+                .interpolated_biquadratic(
+                    high * 2 + 1,
+                    0.0,
+                    total_speeds,
+                    zone_temp_c,
+                    source_temp_c,
+                    1.0,
+                )
+                .flow_adjusted
+        } else {
+            eir_curve_low
+        };
+        let eir_low = self.hvac.eir_at_stage(low) * eir_curve_low;
+        let eir_high = self.hvac.eir_at_stage(high) * eir_curve_high;
+        let effective_eir = blend_discrete_stage_capacity_weighted(
+            low_pre_capacity_w,
+            eir_low,
+            high_pre_capacity_w,
+            eir_high,
+            speed_frac,
+        );
+        let plf = if full_on {
+            1.0
+        } else {
+            self.hvac.part_load_factor_at(part_load_ratio, speed_index)
+        };
+        let runtime_fraction = if plf > 0.0 {
+            (part_load_ratio / plf).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let (stage_eir, eir_ratio) = if full_on {
+            (effective_eir, 1.0)
+        } else {
+            let stage_nominal_eir = self.hvac.eir_at_stage(speed_index);
+            let ratio = if plf > 0.0 {
+                eir_curve_low / plf
+            } else {
+                eir_curve_low
+            };
+            (stage_nominal_eir, ratio)
+        };
+        let full_on_fan_power_w = self.hvac.blend_discrete_stage_fan_power_w(
+            low_nominal_capacity_w,
+            high_nominal_capacity_w,
+            speed_frac,
+        );
+        let fan_power_w = if full_on {
+            full_on_fan_power_w
+        } else {
+            self.staged_indoor_fan_power_w(low_nominal_capacity_w) * part_load_ratio
+        };
+
+        let mut startup = self.hvac.runtime.startup;
+        let startup_multiplier = startup.capacity_multiplier(true, dt_s / 60.0);
+        let max_capacity_fraction = self.hvac.control.max_capacity_fraction;
+        let power_capacity_w = if max_pre_capacity_w <= 0.0 || part_load_ratio <= 0.0 {
+            0.0
+        } else {
+            (steady_pre_capacity_w * part_load_ratio * startup_multiplier)
+                .min(max_pre_capacity_w * max_capacity_fraction)
+        };
+        let capacity_w = if max_post_capacity_w <= 0.0 || part_load_ratio <= 0.0 {
+            0.0
+        } else {
+            (steady_post_capacity_w * part_load_ratio * startup_multiplier)
+                .min(max_post_capacity_w * max_capacity_fraction)
+        };
+        HpOperatingPoint {
+            capacity_w,
+            power_capacity_w,
+            stage_eir,
+            eir_ratio,
+            part_load_ratio,
+            runtime_fraction,
+            defrost: step_defrost,
+            speed_index,
+            speed_frac,
+            discrete: Some(DiscreteHeatingBracket {
+                full_on,
+                fan_power_w,
+                steady_post_capacity_w,
+            }),
+        }
+    }
+
     /// The post-defrost, startup-degraded heating capacity and part-load ratio
     /// at current conditions for a curve-corrected capacity. When
     /// `ideal_request_w` is present, returns the operating point at that
@@ -340,6 +579,40 @@ impl HeatPumpHeaterCore {
         selection: HpCurveSelection,
         ideal_request_w: Option<f64>,
     ) -> HpOperatingPoint {
+        let dt_s = env.time_step_secs().max(0.0);
+        let step_defrost = self.step_defrost(env, dt_s);
+        self.hp_available_operating_point_at_step(env, selection, ideal_request_w, step_defrost)
+    }
+
+    /// [`Self::hp_available_operating_point`] with the committing step's
+    /// already-evaluated defrost state, so `compute_step` shares one frost
+    /// evaluation per step. Pure.
+    pub(super) fn hp_available_operating_point_at_step(
+        &self,
+        env: &EnvironmentState,
+        selection: HpCurveSelection,
+        ideal_request_w: Option<f64>,
+        step_defrost: Option<StepDefrost>,
+    ) -> HpOperatingPoint {
+        if selection.discrete_ideal_bracket
+            && self.use_ideal
+            && matches!(
+                self.hvac.config.speed_control_mode,
+                SpeedControlMode::TwoSpeedSetpoint
+                    | SpeedControlMode::TwoSpeedTime
+                    | SpeedControlMode::TwoSpeedAlternating
+                    | SpeedControlMode::MultiSpeedInterpolated
+            )
+            && self.hvac.config.heating_capacities_w.len().max(1) > 1
+            && let Some(request_w) = ideal_request_w
+        {
+            return self.discrete_ideal_operating_point(
+                env,
+                selection.zone_temp_c,
+                request_w,
+                step_defrost,
+            );
+        }
         let HpCurveSelection {
             curve_capacity_w,
             stage_capacity_w,
@@ -347,9 +620,9 @@ impl HeatPumpHeaterCore {
             speed_frac,
             zone_temp_c,
             selected_plr,
+            ..
         } = selection;
         let dt_s = env.time_step_secs().max(0.0);
-        let step_defrost = self.step_defrost(env, dt_s);
         let post_defrost_w = if self.use_ideal {
             match step_defrost {
                 Some(step) => self.post_defrost_capacity_w(&step, curve_capacity_w),
@@ -507,6 +780,9 @@ impl HeatPumpHeaterCore {
             part_load_ratio,
             runtime_fraction,
             defrost: step_defrost,
+            speed_index,
+            speed_frac,
+            discrete: None,
         }
     }
 
@@ -539,6 +815,9 @@ impl HeatPumpHeaterCore {
             return StepDefrostDelivery::default();
         };
         if step.discrete_defrosting {
+            if point.discrete.is_some() && point.power_capacity_w <= 0.0 {
+                return StepDefrostDelivery::default();
+            }
             return match self.defrost_config.strategy {
                 DefrostStrategy::ReverseCycle if point.power_capacity_w > 0.0 => {
                     let duty = if step.weather.active && step.weather.time_fraction > 0.0 {

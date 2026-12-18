@@ -677,9 +677,11 @@ fn ashp_zone_temp(dwelling: &Dwelling) -> f64 {
 #[test]
 fn ashp_er_hard_lockout_holds_for_the_configured_steps_in_a_dwelling() {
     // 1800 s at the 900 s step is two steps; soft = hard makes the soft stage
-    // inert so the release step isolates the hard clock.
+    // inert so the release step isolates the hard clock. The -20 C outdoor
+    // temperature puts the base load above that of the best stage so the
+    // backup element legitimately runs before the setpoint raise.
     let (_dir, mut dwelling) = ashp_dwelling_with_setpoint_raise(
-        -15.0,
+        -20.0,
         serde_json::json!({"ASHP Heater": {
             "er_hard_lockout_time_s": 1800.0,
             "er_soft_lockout_time_s": 1800.0,
@@ -773,7 +775,7 @@ fn ashp_er_soft_timeout_holds_for_the_configured_steps_in_a_dwelling() {
     // hard = 1800 s (2 steps), soft = 5400 s (6 steps): the pair holds the ER
     // off for six steps and releases on the seventh.
     let (_dir, mut dwelling) = ashp_dwelling_with_setpoint_raise(
-        -15.0,
+        -20.0,
         serde_json::json!({"ASHP Heater": {
             "er_hard_lockout_time_s": 1800.0,
             "er_soft_lockout_time_s": 5400.0,
