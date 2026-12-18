@@ -111,6 +111,14 @@ pub struct PrecomputedLayer {
     pub thickness_m: Option<f64>,
 }
 
+/// The three optional construction filters supplied to one envelope LUT lookup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnvelopeLookupFilters<'a> {
+    pub construction_type: Option<&'a str>,
+    pub finish_type: Option<&'a str>,
+    pub insulation_details: Option<&'a str>,
+}
+
 /// How a lookup treats a supplied filter that matches no candidate row.
 ///
 /// [`LutFilterPolicy::FailClosed`] is the default for [`EnvelopeLookup::lookup`]:
@@ -879,15 +887,15 @@ impl EnvelopeLookup {
         findings
     }
 
-    /// The row-selection convention's film resistance for a boundary
-    /// name: the interior-plus-exterior film sum (OCHRE's frozen films)
-    /// added to the LUT's material-only `Assembly R Value` when comparing
-    /// it with a film-inclusive declared R. The declared
-    /// assembly R speaks this same convention - HPXML's assembly R-value
-    /// includes the standard films - so the opaque-R precedence's
-    /// scaling (`k`, the numeric-fixes ledger's opaque-R precedence
-    /// entry) and its film-sum error use it, and `lookup` uses it for
-    /// the nearest-row match.
+    /// Legacy OCHRE two-constant film resistance for a boundary name: the
+    /// interior-plus-exterior film sum (OCHRE's frozen films) added to the
+    /// LUT's material-only `Assembly R Value` when comparing it with a
+    /// film-inclusive declared R.
+    ///
+    /// Kept as the compatibility wrapper for [`Self::lookup`] and
+    /// [`Self::lookup_with_policy`]; production boundary assembly computes
+    /// the OpenStudio-HPXML standard film sum per boundary and passes it to
+    /// [`Self::lookup_with_standard_films`].
     #[must_use]
     pub fn convention_films(&self, boundary_name: &str) -> f64 {
         if FLOOR_CEILING_BOUNDARIES.contains(&boundary_name) {
@@ -930,6 +938,9 @@ impl EnvelopeLookup {
     /// case-insensitively and progressively; deduplicate same-`boundary_type`
     /// overlay rows keeping the last CSV row; check the minimal-R sentinel
     /// before a single-row match; then select the row and its material stack.
+    /// Row selection uses the legacy [`Self::convention_films`] sum; callers
+    /// with a computed standard film sum use
+    /// [`Self::lookup_with_standard_films`].
     #[must_use = "the result carries the selected construction's provenance"]
     pub fn lookup_with_policy(
         &self,
@@ -938,6 +949,36 @@ impl EnvelopeLookup {
         finish_type: Option<&str>,
         insulation_details: Option<&str>,
         assembly_r_value: Option<f64>,
+        policy: LutFilterPolicy,
+    ) -> Result<EnvelopeLookupResult, EnvelopeLookupError> {
+        self.lookup_with_standard_films(
+            boundary_name,
+            EnvelopeLookupFilters {
+                construction_type,
+                finish_type,
+                insulation_details,
+            },
+            assembly_r_value,
+            self.convention_films(boundary_name),
+            policy,
+        )
+    }
+
+    /// [`Self::lookup`] with an explicit combined standard film sum
+    /// [m^2*K/W] for nearest-row selection, replacing the legacy
+    /// [`Self::convention_films`] constants.
+    ///
+    /// Production boundary assembly computes the OpenStudio-HPXML standard
+    /// film sum once per boundary and passes it here so row selection and
+    /// layer scaling speak the same film convention as the declared
+    /// `AssemblyEffectiveRValue`.
+    #[must_use = "the result carries the selected construction's provenance"]
+    pub fn lookup_with_standard_films(
+        &self,
+        boundary_name: &str,
+        filters: EnvelopeLookupFilters<'_>,
+        assembly_r_value: Option<f64>,
+        standard_films_m2_k_w: f64,
         policy: LutFilterPolicy,
     ) -> Result<EnvelopeLookupResult, EnvelopeLookupError> {
         let candidates = self
@@ -961,9 +1002,12 @@ impl EnvelopeLookup {
         let mut filtered: Vec<&BoundaryTypeRow> = candidates.iter().collect();
         let mut filter_outcomes: Vec<FilterOutcome> = Vec::new();
         for (column, provided) in [
-            (LutFilterColumn::ConstructionType, construction_type),
-            (LutFilterColumn::FinishType, finish_type),
-            (LutFilterColumn::InsulationDetails, insulation_details),
+            (LutFilterColumn::ConstructionType, filters.construction_type),
+            (LutFilterColumn::FinishType, filters.finish_type),
+            (
+                LutFilterColumn::InsulationDetails,
+                filters.insulation_details,
+            ),
         ] {
             let Some(provided) = provided.filter(|value| !value.trim().is_empty()) else {
                 continue;
@@ -1034,7 +1078,7 @@ impl EnvelopeLookup {
             let (full_deduped, _) = deduplicate_by_boundary_type(&full);
             let (tied, _) = nearest_rows(
                 &full_deduped,
-                self.convention_films(boundary_name),
+                standard_films_m2_k_w,
                 HIGH_R_CLAMP_TARGET_M2_K_W,
             );
             (
@@ -1058,8 +1102,7 @@ impl EnvelopeLookup {
             };
             (row, selection)
         } else if let Some(r_val) = assembly_r_value {
-            let (tied, delta_r_m2_k_w) =
-                nearest_rows(&deduped, self.convention_films(boundary_name), r_val);
+            let (tied, delta_r_m2_k_w) = nearest_rows(&deduped, standard_films_m2_k_w, r_val);
             let winner = pool_head(&tied, boundary_name)?;
             let tied_rows: Vec<LutRowRef> = tied.iter().map(|row| lut_row_ref(row)).collect();
             if tied.len() == 1 || self.tied_rows_equivalent(boundary_name, &tied) {

@@ -781,14 +781,19 @@ mod tests {
             // opaque-R precedence entry):
             // whether any member declares an assembly R-value, and the
             // group's expected UA under it: the declared members'
-            // R_total is (declared - convention films) + the boundary's
-            // own films, the undeclared members' is the row's.
+            // R_total is the conversion's material-only fallback_r plus the
+            // boundary's own films, the undeclared members' is the row's.
             any_declared_r: bool,
             expected_ua_w_k: f64,
         }
         let mut hares_by_name: std::collections::HashMap<String, AggregatedBoundary> =
             std::collections::HashMap::new();
-        for (bd, diag_bd) in building.boundaries.iter().zip(diag.boundaries.iter()) {
+        for ((bd, bd_input), diag_bd) in building
+            .boundaries
+            .iter()
+            .zip(&boundary_inputs)
+            .zip(diag.boundaries.iter())
+        {
             let name = bd
                 .lut_boundary_name
                 .clone()
@@ -822,13 +827,11 @@ mod tests {
             entry.capacitance_j_k += diag_bd.capacitance_j_k;
             entry.n_rc_nodes += diag_bd.n_rc_nodes;
             entry.count += 1;
-            let declared_ua = bd.assembly_r_value_m2_k_w.map(|declared| {
-                let films_conv = defaults
-                    .envelope_lut()
-                    .map(|lut| lut.convention_films(&name))
-                    .unwrap_or(0.0);
+            let declared_ua = bd.assembly_r_value_m2_k_w.map(|_declared| {
+                // The declared assembly R's stripped material part is the
+                // conversion's fallback_r, with the runtime films added once.
                 diag_bd.area_m2
-                    / ((declared - films_conv)
+                    / (bd_input.fallback_r_m2_k_w
                         + diag_bd.r_film_int_m2_k_w
                         + diag_bd.r_film_ext_m2_k_w)
             });

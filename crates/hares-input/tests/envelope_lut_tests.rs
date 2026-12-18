@@ -1,8 +1,9 @@
 use std::path::Path;
 
 use hares_input::envelope_lut::{
-    BoundarySurfaceClass, EnvelopeLookup, EnvelopeLookupError, EnvelopeLutError, FilterOutcome,
-    LutFilterColumn, LutFilterPolicy, RowSelection, resolve_boundary_name,
+    BoundarySurfaceClass, EnvelopeLookup, EnvelopeLookupError, EnvelopeLookupFilters,
+    EnvelopeLutError, FilterOutcome, LutFilterColumn, LutFilterPolicy, RowSelection,
+    resolve_boundary_name,
 };
 use hares_input::hpxml::building::{BoundaryType, FloorOrCeiling, ZoneType};
 
@@ -192,6 +193,87 @@ fn high_r_value_treated_as_minimal() {
         "should match Minimal variant, got R={}",
         r.provenance.row.assembly_r_value_m2_k_w
     );
+}
+
+/// The explicit combined standard film sum drives nearest-row selection,
+/// while the compatibility wrappers (`lookup`, `lookup_with_policy`, and
+/// `convention_films`) keep the legacy two-constant OCHRE convention.
+#[test]
+fn standard_film_sum_drives_nearest_row_selection_and_wrappers_keep_the_legacy_convention() {
+    let dir = scratch_lut_dir(
+        "Interior Wall,TypeA,,,,1.0\nInterior Wall,TypeB,,,,1.6\n",
+        "Interior Wall,TypeA,1.0,10.0\nInterior Wall,TypeB,1.6,20.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).expect("load scratch LUT");
+
+    // With the legacy 0.1585 film, 1.6 is nearer to the 1.5 target.
+    // With the inter-zone wall's 0.23951 standard film, 1.0 is nearer.
+    let legacy = lut
+        .lookup("Interior Wall", None, None, None, Some(1.5))
+        .expect("legacy lookup matches a row");
+    assert_eq!(legacy.provenance.row.boundary_type, "TypeB");
+
+    let explicit = lut
+        .lookup_with_standard_films(
+            "Interior Wall",
+            EnvelopeLookupFilters::default(),
+            Some(1.5),
+            0.23951,
+            LutFilterPolicy::FailClosed,
+        )
+        .expect("the explicit film sum selects a row");
+    assert_eq!(explicit.provenance.row.boundary_type, "TypeA");
+    assert!(matches!(
+        explicit.provenance.selection,
+        RowSelection::NearestR { .. }
+    ));
+
+    let with_policy = lut
+        .lookup_with_policy(
+            "Interior Wall",
+            None,
+            None,
+            None,
+            Some(1.5),
+            LutFilterPolicy::FailClosed,
+        )
+        .expect("the compatibility policy wrapper matches the legacy row");
+    assert_eq!(with_policy.provenance.row.boundary_type, "TypeB");
+    assert_eq!(lut.convention_films("Exterior Wall"), 0.1585);
+    assert_eq!(lut.convention_films("Attic Floor"), 0.2642);
+}
+
+/// The explicit film sum also selects the construction nearest the high-R
+/// minimal fallback target rather than only changing ordinary nearest-R rows.
+#[test]
+fn standard_film_sum_drives_high_r_minimal_fallback() {
+    let dir = scratch_lut_dir(
+        "Interior Wall,TypeA,,,,87.76049\nInterior Wall,TypeB,,,,87.8415\n",
+        "Interior Wall,TypeA,1.0,10.0\nInterior Wall,TypeB,1.0,10.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).expect("load scratch LUT");
+
+    // TypeB plus the legacy film and TypeA plus the inter-zone wall film
+    // each equal the 88.0 minimal-fallback target exactly.
+    let legacy = lut
+        .lookup("Interior Wall", None, None, None, Some(20.0))
+        .expect("legacy high-R lookup matches a row");
+    assert_eq!(legacy.provenance.row.boundary_type, "TypeB");
+
+    let explicit = lut
+        .lookup_with_standard_films(
+            "Interior Wall",
+            EnvelopeLookupFilters::default(),
+            Some(20.0),
+            0.23951,
+            LutFilterPolicy::FailClosed,
+        )
+        .expect("explicit-film high-R lookup matches a row");
+    assert_eq!(explicit.provenance.row.boundary_type, "TypeA");
+    assert!(matches!(
+        explicit.provenance.selection,
+        RowSelection::HighRMinimalFallback { .. }
+    ));
 }
 
 // ── Boundary name resolution ────────────────────────────────────────────────

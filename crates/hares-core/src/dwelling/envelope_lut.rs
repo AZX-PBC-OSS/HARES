@@ -6,8 +6,8 @@ use hares_envelope::longwave_radiation::{
 };
 use hares_envelope::{BoundaryInput, ExteriorTarget, LayerInput};
 use hares_input::{
-    Building, DefaultsStore, EnvelopeLookup, EnvelopeLookupError, EnvelopeLutProvenance,
-    FilterOutcome, LutFilterPolicy, RowSelection,
+    Building, DefaultsStore, EnvelopeLookup, EnvelopeLookupError, EnvelopeLookupFilters,
+    EnvelopeLutProvenance, FilterOutcome, LutFilterPolicy, RowSelection,
 };
 use hares_physics::ground::{
     FoundationWallGroundSpec, FoundationWallGroupInput, ISO13370_CONCRETE_CONDUCTIVITY_W_M_K,
@@ -148,30 +148,9 @@ pub fn convert_building_boundaries(
             boundary_outside_roughness(bd, exterior_label)?.0,
         );
 
-        // fallback_r is material-only R (no film). HPXML AssemblyEffectiveRValue
-        // includes film per spec, so subtract computed film R to get material-only.
-        // NominalRValue layers are already material-only. Film R is added back in
-        // boundary_rc.rs for all three construction paths.
-        //
-        // The declared assembly R is the opaque-R precedence's winner
-        // (the numeric-fixes ledger's opaque-R precedence entry): on the
-        // LUT path it sets the
-        // matched row's layer resistances below, and here it feeds the
-        // single-resistor fallback. Its old `.max(1e-6)` clamp is gone:
-        // a declared R that leaves no material resistance is the
-        // film-sum error checked on the LUT path, not a silent near-zero.
-        let material_r = match bd.assembly_r_value_m2_k_w {
-            Some(r) => Some(r - r_film_int - r_film_ext),
-            None => {
-                let sum: f64 = bd.r_value_layers_m2_k_w.iter().sum();
-                if sum > 0.0 { Some(sum) } else { None }
-            }
-        };
-
-        // The envelope's own view of the material layers, mapped once so
-        // the RC planner and this module's fallback decision read the same
-        // usable-layer predicate: the fallback log and observe-mode count
-        // must fire exactly when the assembly takes the default.
+        // The envelope's own view of the material layers, mapped once so the
+        // RC planner and this module's path ownership and fallback decisions
+        // read the same usable-layer predicate.
         let material_layers: Vec<LayerInput> = bd
             .material_layers
             .iter()
@@ -183,18 +162,54 @@ pub fn convert_building_boundaries(
                 area_m2: l.area_m2,
             })
             .collect();
-
-        // A boundary whose material layers carry a usable resistance
-        // derives its resistance from them, so the 2.5 m²·K/W default is
-        // never selected and neither the fallback log nor the observe-mode
-        // count applies. A boundary with no usable R data at all (no
-        // declared assembly R, no nominal layers, no usable layer) takes
-        // the default. The decision itself waits until the slab, LUT, and
-        // fenestration resolutions below have had their chance to supply
-        // the boundary's resistance.
         let has_valid_material_layers = material_layers.iter().any(LayerInput::is_usable);
 
-        let fallback_r = material_r.unwrap_or(DEFAULT_R_M2_K_W).max(1e-6);
+        // The OpenStudio-HPXML v1.9 combined standard film sum is computed
+        // once per boundary and feeds both LUT row selection/scaling and the
+        // single-resistor fallback's material-R stripping. Usable explicit
+        // material layers, fenestration Step 1, ISO 13370 slabs, and typed or
+        // ground foundation walls own their resistance and are not rejected here.
+        let standard_films = standard_air_film_sum(bd);
+        let standard_film_owned = uses_standard_air_film(bd, has_valid_material_layers);
+        if standard_film_owned && let Some(declared) = bd.assembly_r_value_m2_k_w {
+            validate_declared_r_above_standard_films(&bd.id, declared, standard_films)?;
+        }
+
+        // fallback_r is material-only R (no film). HPXML AssemblyEffectiveRValue
+        // includes the standard films per spec, so the standard-film-bound
+        // paths strip the computed standard AirFilm sum; usable explicit
+        // material layers keep the legacy runtime-film subtraction so their
+        // path is untouched. NominalRValue layers are already material-only. Film R
+        // is added back in boundary_rc.rs for all three construction paths.
+        //
+        // The declared assembly R is the opaque-R precedence's winner
+        // (the numeric-fixes ledger's opaque-R precedence entry): on the
+        // LUT path it sets the matched row's layer resistances below, and
+        // here it feeds the single-resistor fallback. On these
+        // standard-film-owned paths the old `.max(1e-6)` clamp is gone: a
+        // declared R that leaves no material resistance is a film-sum error,
+        // not a silent near-zero.
+        let material_r = match bd.assembly_r_value_m2_k_w {
+            Some(r) if standard_film_owned => Some(r - standard_films),
+            Some(r) => Some(r - r_film_int - r_film_ext),
+            None => {
+                let sum: f64 = bd.r_value_layers_m2_k_w.iter().sum();
+                if sum > 0.0 { Some(sum) } else { None }
+            }
+        };
+
+        // A boundary whose material layers carry a usable resistance derives
+        // its resistance from them, so the 2.5 m²·K/W default is never
+        // selected. A boundary with no usable R data at all takes the default.
+        // The decision itself waits until the slab, LUT, and fenestration
+        // resolutions below have had their chance to supply the resistance.
+        let fallback_r = match material_r {
+            Some(r) if standard_film_owned => r,
+            // Paths that own their resistance keep the legacy clamp on this
+            // auxiliary field; the standard-film paths above reject instead.
+            Some(r) => r.max(1e-6),
+            None => DEFAULT_R_M2_K_W,
+        };
 
         // ISO 13370:2017 reduced annual-harmonic ground model for slab
         // boundaries. Replaces the unconditional slab-on-grade F-factor
@@ -285,25 +300,23 @@ pub fn convert_building_boundaries(
             (Vec::new(), None, Vec::new())
         } else {
             // The opaque-R precedence (the numeric-fixes ledger's
-            // opaque-R precedence entry): the row selection is unchanged - by the
-            // construction and finish filters, then the row whose
-            // assembly R plus the convention films is nearest the
-            // declared R - and a declared `AssemblyEffectiveRValue`
-            // then sets the matched row's resistance: every layer
-            // resistance of the row is multiplied by
-            // `k = (declared R - convention films) / sum(row layer
-            // resistances)`, so the layers plus the convention films
-            // equal the declared R in the convention the declaration
-            // and the row selection speak. The row's layer
-            // capacitances are kept (they are mass, not resistance).
-            // The convention films are the LUT's row-selection films,
-            // not the weather's convection-only films: the declared
-            // assembly R includes the standard films per HPXML, and
-            // HARES's convection-only film sums (the radiative part
-            // rides the LWR network) exceed legitimate declared
-            // assembly R values - the corpus's low-R roofs and
-            // floors among them - so the network's films cannot be
-            // the scaling's or the error's measure.
+            // opaque-R precedence entry): by the construction and finish filters,
+            // the row whose assembly R plus the computed standard film sum is
+            // nearest the declared R is selected - and a declared
+            // `AssemblyEffectiveRValue` then sets the matched row's resistance:
+            // every layer resistance of the row is multiplied by
+            // `k = (declared R - standard films) / sum(row layer
+            // resistances)`, so the layers plus the standard films equal the
+            // declared R in the convention the declaration and the row
+            // selection speak. The row's layer capacitances are kept (they are
+            // mass, not resistance). The standard films come from the
+            // OpenStudio-HPXML v1.9 AirFilm table, not the weather's
+            // convection-only films: the declared assembly R includes the
+            // standard films per HPXML, and HARES's convection-only film sums
+            // (the radiative part rides the LWR network) exceed legitimate
+            // declared assembly R values - the corpus's low-R roofs and floors
+            // among them - so the network's films cannot be the scaling's or
+            // the error's measure.
             //
             // A same-zone (adiabatic) opaque surface must resolve a
             // construction; a silent empty layer stack would drop its
@@ -326,6 +339,7 @@ pub fn convert_building_boundaries(
                         boundary_name.as_deref(),
                         bd,
                         lut,
+                        standard_films,
                         policy,
                         is_same_zone,
                     )?
@@ -532,6 +546,101 @@ pub fn convert_building_boundaries(
         lut_provenance,
         warnings,
     })
+}
+
+/// Whether a boundary's declared assembly R is stripped and scaled in the
+/// OpenStudio-HPXML standard film convention: true for the LUT and
+/// single-resistor fallback paths, false where usable explicit material
+/// layers, fenestration Step 1, ISO 13370 slabs, or typed or ground
+/// foundation walls own the boundary's resistance.
+fn uses_standard_air_film(
+    bd: &hares_input::hpxml::Boundary,
+    has_valid_material_layers: bool,
+) -> bool {
+    use hares_input::hpxml::building::{BoundaryType, ZoneType};
+    !(bd.boundary_type == BoundaryType::Slab
+        || (bd.boundary_type == BoundaryType::FoundationWall
+            && ((bd.exterior_zone.as_ref() == Some(&ZoneType::Ground) && bd.area_m2 > 0.0)
+                || bd.foundation_wall_spec.is_some()))
+        || has_valid_material_layers
+        || matches!(
+            bd.boundary_type,
+            BoundaryType::Window | BoundaryType::Skylight
+        ))
+}
+
+/// The combined OpenStudio-HPXML v1.9 standard air-film resistance
+/// [m^2*K/W] for one boundary, keyed by its actual boundary type, tilt,
+/// `FloorOrCeiling`, and exterior adjacency.
+fn standard_air_film_sum(bd: &hares_input::hpxml::Boundary) -> f64 {
+    use hares_input::hpxml::building::{BoundaryType, FloorOrCeiling, ZoneType};
+    use hares_physics::film_coefficients::{
+        AirFilmBoundaryType, AirFilmFloorOrCeiling, StandardAirFilmBoundary,
+        standard_combined_air_film_r,
+    };
+
+    let boundary_type = match bd.boundary_type {
+        BoundaryType::Wall => AirFilmBoundaryType::Wall,
+        BoundaryType::Roof => AirFilmBoundaryType::Roof,
+        BoundaryType::Floor => AirFilmBoundaryType::Floor,
+        BoundaryType::Window => AirFilmBoundaryType::Window,
+        BoundaryType::Skylight => AirFilmBoundaryType::Skylight,
+        BoundaryType::Door => AirFilmBoundaryType::Door,
+        BoundaryType::FoundationWall => AirFilmBoundaryType::FoundationWall,
+        BoundaryType::RimJoist => AirFilmBoundaryType::RimJoist,
+        BoundaryType::Slab => AirFilmBoundaryType::Slab,
+        BoundaryType::Other(_) => AirFilmBoundaryType::Wall,
+    };
+    let floor_or_ceiling = if bd.boundary_type == BoundaryType::Floor {
+        Some(match bd.floor_or_ceiling {
+            Some(FloorOrCeiling::Floor) => AirFilmFloorOrCeiling::Floor,
+            Some(FloorOrCeiling::Ceiling) => AirFilmFloorOrCeiling::Ceiling,
+            None => match bd.tilt_deg {
+                Some(tilt) if tilt <= 90.0 => AirFilmFloorOrCeiling::Ceiling,
+                Some(_) => AirFilmFloorOrCeiling::Floor,
+                None if bd.exterior_zone.as_ref() == Some(&ZoneType::Attic) => {
+                    AirFilmFloorOrCeiling::Ceiling
+                }
+                None => AirFilmFloorOrCeiling::Floor,
+            },
+        })
+    } else {
+        None
+    };
+    let tilt_deg = bd.tilt_deg.unwrap_or(match bd.boundary_type {
+        BoundaryType::Roof | BoundaryType::Skylight => 0.0,
+        BoundaryType::Floor | BoundaryType::Slab => 180.0,
+        _ => 90.0,
+    });
+    standard_combined_air_film_r(StandardAirFilmBoundary {
+        boundary_type,
+        tilt_deg,
+        floor_or_ceiling,
+        exterior_adjacent: bd.exterior_zone.as_ref() == Some(&ZoneType::Outdoor),
+    })
+}
+
+/// Reject a declared assembly R-value that leaves no material resistance
+/// once the combined standard film sum is stripped, naming the boundary,
+/// the declared R, and the film sum.
+fn validate_declared_r_above_standard_films(
+    boundary_id: &str,
+    declared: f64,
+    standard_films: f64,
+) -> Result<()> {
+    if !declared.is_finite() {
+        return Err(HaresError::Dwelling(format!(
+            "boundary '{boundary_id}' has a non-finite assembly R-value {declared}"
+        )));
+    }
+    if declared <= standard_films {
+        return Err(HaresError::Dwelling(format!(
+            "boundary '{boundary_id}': the declared assembly R-value {declared} m²·K/W \
+             is at or below the standard film resistance sum {standard_films} m²·K/W, so the \
+             films alone leave no material resistance for the construction"
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve one slab boundary's pure-SI [`SlabGroundInput`] and its ISO
@@ -1010,6 +1119,7 @@ fn resolve_boundary_lut_layers(
     boundary_name: Option<&str>,
     bd: &hares_input::hpxml::Boundary,
     lut: &EnvelopeLookup,
+    standard_films: f64,
     policy: LutFilterPolicy,
     is_same_zone: bool,
 ) -> Result<(
@@ -1055,26 +1165,15 @@ fn resolve_boundary_lut_layers(
         ));
     };
 
-    // A declared R at or below the convention film sum leaves no material
-    // resistance: a construction error naming the boundary, the declared R
-    // and the film sum, where the old clamp scaled the LUT layers to almost
-    // no resistance without a word.
-    if let Some(declared) = bd.assembly_r_value_m2_k_w {
-        let films = lut.convention_films(boundary_name);
-        if declared <= films {
-            return Err(HaresError::Dwelling(format!(
-                "boundary '{boundary_id}': the declared assembly R-value {declared} m²·K/W \
-                 is at or below the film resistance sum {films} m²·K/W, so the films alone \
-                 leave no material resistance for the construction"
-            )));
-        }
-    }
-    match lut.lookup_with_policy(
+    match lut.lookup_with_standard_films(
         boundary_name,
-        bd.construction_type.as_deref(),
-        bd.finish_type.as_deref(),
-        bd.insulation_details.as_deref(),
+        EnvelopeLookupFilters {
+            construction_type: bd.construction_type.as_deref(),
+            finish_type: bd.finish_type.as_deref(),
+            insulation_details: bd.insulation_details.as_deref(),
+        },
         r_value,
+        standard_films,
         policy,
     ) {
         Ok(result) => {
@@ -1104,10 +1203,9 @@ fn resolve_boundary_lut_layers(
                     .collect(),
             };
             if let Some(declared) = bd.assembly_r_value_m2_k_w {
-                let films = lut.convention_films(boundary_name);
                 let row_sum: f64 = layers.iter().map(|l| l.resistance_m2_k_w).sum();
                 if row_sum > 0.0 {
-                    let k = (declared - films) / row_sum;
+                    let k = (declared - standard_films) / row_sum;
                     for layer in &mut layers {
                         layer.resistance_m2_k_w *= k;
                     }
@@ -1398,6 +1496,251 @@ mod tests {
         );
     }
 
+    fn wall_exterior_standard_films() -> f64 {
+        hares_physics::film_coefficients::standard_combined_air_film_r(
+            hares_physics::film_coefficients::StandardAirFilmBoundary {
+                boundary_type: hares_physics::film_coefficients::AirFilmBoundaryType::Wall,
+                tilt_deg: 90.0,
+                floor_or_ceiling: None,
+                exterior_adjacent: true,
+            },
+        )
+    }
+
+    /// The production boundary assembly maps each boundary's actual type,
+    /// tilt, FloorOrCeiling, and exterior adjacency to the OpenStudio-HPXML
+    /// v1.9 standard film sum, and the RCPath::FallbackR material resistance
+    /// strips that sum from the declared assembly R.
+    #[test]
+    fn standard_air_film_mapping_reaches_fallback_material_r() {
+        use hares_input::hpxml::building::FloorOrCeiling;
+
+        let store = load_defaults_store();
+        let mut attic = conditioned_zone();
+        attic.zone_type = ZoneType::Attic;
+        let mut garage = conditioned_zone();
+        garage.zone_type = ZoneType::Garage;
+
+        let mut interzone_wall = lut_wall("interzone-wall", Some("No Such Wall"));
+        interzone_wall.exterior_zone = Some(ZoneType::Garage);
+        interzone_wall.assembly_r_value_m2_k_w = Some(10.0);
+
+        let mut attic_ceiling = lut_wall("attic-ceiling", Some("No Such Floor"));
+        attic_ceiling.boundary_type = BoundaryType::Floor;
+        attic_ceiling.exterior_zone = Some(ZoneType::Attic);
+        attic_ceiling.floor_or_ceiling = Some(FloorOrCeiling::Ceiling);
+        attic_ceiling.tilt_deg = Some(0.0);
+        attic_ceiling.assembly_r_value_m2_k_w = Some(10.0);
+
+        let mut floor_over_garage = lut_wall("floor-over-garage", Some("No Such Floor"));
+        floor_over_garage.boundary_type = BoundaryType::Floor;
+        floor_over_garage.exterior_zone = Some(ZoneType::Garage);
+        floor_over_garage.floor_or_ceiling = Some(FloorOrCeiling::Floor);
+        floor_over_garage.tilt_deg = Some(180.0);
+        floor_over_garage.assembly_r_value_m2_k_w = Some(10.0);
+
+        let mut flat_roof = lut_wall("flat-roof", Some("No Such Roof"));
+        flat_roof.boundary_type = BoundaryType::Roof;
+        flat_roof.exterior_zone = Some(ZoneType::Outdoor);
+        flat_roof.tilt_deg = Some(0.0);
+        flat_roof.assembly_r_value_m2_k_w = Some(10.0);
+
+        let mut sloped_roof = lut_wall("sloped-roof", Some("No Such Roof"));
+        sloped_roof.boundary_type = BoundaryType::Roof;
+        sloped_roof.exterior_zone = Some(ZoneType::Outdoor);
+        sloped_roof.tilt_deg = Some(libm::atan(6.0 / 12.0).to_degrees());
+        sloped_roof.assembly_r_value_m2_k_w = Some(10.0);
+
+        let mut exterior_wall = lut_wall("exterior-wall", Some("No Such Wall"));
+        exterior_wall.assembly_r_value_m2_k_w = Some(10.0);
+
+        let mut parking_garage = conditioned_zone();
+        parking_garage.zone_type = ZoneType::Garage;
+
+        let cases = [
+            (
+                "exterior wall",
+                exterior_wall,
+                vec![conditioned_zone()],
+                0.15445,
+                5e-6,
+            ),
+            (
+                "inter-zone wall",
+                interzone_wall,
+                vec![conditioned_zone(), garage.clone()],
+                0.23951,
+                5e-6,
+            ),
+            (
+                "attic ceiling",
+                attic_ceiling,
+                vec![conditioned_zone(), attic],
+                0.26945,
+                5e-6,
+            ),
+            (
+                "floor over garage",
+                floor_over_garage,
+                vec![conditioned_zone(), parking_garage],
+                0.32404,
+                5e-6,
+            ),
+            (
+                "flat roof",
+                flat_roof,
+                vec![conditioned_zone()],
+                0.16942,
+                5e-6,
+            ),
+            (
+                "6:12 sloped roof",
+                sloped_roof,
+                vec![conditioned_zone()],
+                0.160288,
+                5e-7,
+            ),
+        ];
+        for (label, boundary, zones, expected_films, tolerance) in cases {
+            let declared = boundary
+                .assembly_r_value_m2_k_w
+                .expect("the case declares an assembly R");
+            let id = boundary.id.clone();
+            let n_zones = zones.len();
+            let building = minimal_building(zones, vec![boundary]);
+            let conversion = convert_building_boundaries(
+                &building,
+                n_zones,
+                &store,
+                2.0,
+                10.0,
+                10.0,
+                hares_input::LutFilterPolicy::RelaxAndWarn,
+            )
+            .unwrap_or_else(|err| panic!("{label}: conversion failed: {err}"));
+            let input = &conversion.inputs[0];
+            assert!(
+                input.precomputed_rc.is_empty(),
+                "{label}: an unknown construction name leaves the FallbackR path"
+            );
+            let expected_fallback = declared - expected_films;
+            assert!(
+                (input.fallback_r_m2_k_w - expected_fallback).abs() <= tolerance,
+                "{label} ('{id}'): fallback_r must be {declared} - {expected_films} = \
+                 {expected_fallback}, got {}",
+                input.fallback_r_m2_k_w
+            );
+        }
+    }
+
+    /// A declared assembly R at or below the standard film sum leaves no
+    /// material resistance and fails closed naming the boundary, the declared
+    /// R, and the film sum on both the LUT and FallbackR paths.
+    #[cfg(unix)]
+    #[test]
+    fn declared_r_at_or_below_standard_films_fails_closed_on_both_paths() {
+        let films = wall_exterior_standard_films();
+        let declared = films;
+        let (guard, store) = lut_store("Test Wall,TypeA,,,,1.0\n", "Test Wall,TypeA,1.0,10.0\n");
+        for policy in [
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+            hares_input::LutFilterPolicy::FailClosed,
+        ] {
+            let mut lut_boundary = lut_wall("lut-wall", Some("Test Wall"));
+            lut_boundary.assembly_r_value_m2_k_w = Some(declared);
+            let err = convert_single(lut_boundary, &store, policy)
+                .expect_err("a declared R at the standard film sum must fail on the LUT path");
+            let message = err.to_string();
+            for needle in [
+                "lut-wall".to_string(),
+                format!("{declared}"),
+                format!("{films}"),
+            ] {
+                assert!(
+                    message.contains(&needle),
+                    "LUT error must name {needle}, got: {message}"
+                );
+            }
+        }
+
+        let mut fallback_boundary = lut_wall("fallback-wall", Some("No Such Wall"));
+        fallback_boundary.assembly_r_value_m2_k_w = Some(declared);
+        let err = convert_single(
+            fallback_boundary,
+            &store,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect_err("a declared R at the standard film sum must fail on the FallbackR path");
+        drop(guard);
+        let message = err.to_string();
+        for needle in [
+            "fallback-wall".to_string(),
+            format!("{declared}"),
+            format!("{films}"),
+        ] {
+            assert!(
+                message.contains(&needle),
+                "FallbackR error must name {needle}, got: {message}"
+            );
+        }
+    }
+
+    /// Unusable material layers do not own the RC material-layer path. The
+    /// resulting FallbackR path strips the standard films and rejects every
+    /// declared R that cannot produce a positive finite material resistance.
+    #[test]
+    fn fallback_r_with_unusable_material_layers_uses_standard_film_contract() {
+        let store = load_defaults_store();
+        let films = wall_exterior_standard_films();
+        let boundary = |id: &str, declared: f64| {
+            let mut boundary = lut_wall(id, Some("No Such Wall"));
+            boundary.assembly_r_value_m2_k_w = Some(declared);
+            boundary
+                .material_layers
+                .push(hares_input::hpxml::MaterialLayer {
+                    thickness_m: 0.02,
+                    conductivity_w_m_k: 0.0,
+                    density_kg_m3: 545.0,
+                    specific_heat_j_kg_k: 1215.0,
+                    area_m2: 20.0,
+                });
+            boundary
+        };
+
+        let declared = 3.5;
+        let conversion = convert_single(
+            boundary("unusable-layer-wall", declared),
+            &store,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("a positive declared material R converts through FallbackR");
+        assert!(conversion.inputs[0].precomputed_rc.is_empty());
+        assert_eq!(
+            conversion.inputs[0].fallback_r_m2_k_w.to_bits(),
+            (declared - films).to_bits(),
+            "an unusable layer leaves the standard-film FallbackR path"
+        );
+
+        for (index, declared) in [films, f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("invalid-fallback-r-{index}");
+            let err = convert_single(
+                boundary(&id, declared),
+                &store,
+                hares_input::LutFilterPolicy::RelaxAndWarn,
+            )
+            .expect_err("FallbackR requires a positive finite declared material R");
+            let message = err.to_string();
+            assert!(message.contains(&id), "the error names {id}: {message}");
+            assert!(
+                message.contains(&format!("{declared}")),
+                "the error names the declared R {declared}: {message}"
+            );
+        }
+    }
+
     /// A slab without a resolved tilt takes the horizontal film its
     /// buoyancy threshold needs. Non-slab boundaries keep their established
     /// film conversion, including a programmatic attic floor without a
@@ -1595,8 +1938,17 @@ mod tests {
         }
         let layers = &conversion.inputs[0].precomputed_rc;
         assert_eq!(layers.len(), 1);
-        // The declared film-inclusive R scales the selected row's layers.
-        assert_eq!(layers[0].resistance_m2_k_w, 1.8415);
+        // The declared film-inclusive R scales the selected row's layers by the
+        // OpenStudio-HPXML standard exterior-wall film sum.
+        let standard_films = hares_physics::film_coefficients::standard_combined_air_film_r(
+            hares_physics::film_coefficients::StandardAirFilmBoundary {
+                boundary_type: hares_physics::film_coefficients::AirFilmBoundaryType::Wall,
+                tilt_deg: 90.0,
+                floor_or_ceiling: None,
+                exterior_adjacent: true,
+            },
+        );
+        assert_eq!(layers[0].resistance_m2_k_w, 2.0 - standard_films);
         assert_eq!(layers[0].capacitance_kj_m2_k, 10.0);
         let provenance = conversion.lut_provenance[0]
             .as_ref()
@@ -1637,7 +1989,15 @@ mod tests {
         }
         let layers = &conversion.inputs[0].precomputed_rc;
         assert_eq!(layers.len(), 1);
-        assert_eq!(layers[0].resistance_m2_k_w, 19.8415);
+        let standard_films = hares_physics::film_coefficients::standard_combined_air_film_r(
+            hares_physics::film_coefficients::StandardAirFilmBoundary {
+                boundary_type: hares_physics::film_coefficients::AirFilmBoundaryType::Wall,
+                tilt_deg: 90.0,
+                floor_or_ceiling: None,
+                exterior_adjacent: true,
+            },
+        );
+        assert_eq!(layers[0].resistance_m2_k_w, 20.0 - standard_films);
         assert_eq!(layers[0].capacitance_kj_m2_k, 10.0);
         let provenance = conversion.lut_provenance[0]
             .as_ref()
@@ -2389,6 +2749,41 @@ mod tests {
             (input.foundation_depth_m - group.effective_ground_depth_m).abs() < 1e-12,
             "the ground node uses the ISO equivalent depth"
         );
+    }
+
+    /// A declared assembly R below the standard film sum leaves the ISO 13370
+    /// ground foundation wall path untouched: the ground-coupled wall keeps
+    /// its massless soil plus wall layers and zero exterior film.
+    #[test]
+    fn declared_r_below_standard_films_leaves_ground_foundation_wall_untouched() {
+        use hares_input::hpxml::{FoundationWallLayer, FoundationWallThermalSpec};
+
+        let spec = FoundationWallThermalSpec {
+            connected_space: None,
+            depth_below_grade_m: 2.1336,
+            layers: vec![FoundationWallLayer {
+                resistance_m2_k_w: 1.5,
+                capacitance_kj_m2_k: 100.0,
+            }],
+        };
+        let mut wall = ground_wall_boundary(Some(spec));
+        wall.assembly_r_value_m2_k_w = Some(0.01);
+        let building = minimal_building(vec![conditioned_zone()], vec![wall]);
+        let conversion = convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the ground foundation wall owns the resistance and is not rejected");
+        let input = &conversion.inputs[0];
+        assert_eq!(input.precomputed_rc.len(), 2, "massless soil plus the wall");
+        assert_eq!(input.precomputed_rc[1].resistance_m2_k_w, 1.5);
+        assert_eq!(input.r_film_exterior_m2_k_w, 0.0);
+        assert!(conversion.lut_provenance[0].is_none());
     }
 
     /// A typed ground wall with no opaque area is inert, but still bypasses

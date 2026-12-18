@@ -4,10 +4,10 @@
 //!
 //! The shipped table has no `Garage Roof` row whose `Construction Type` is
 //! `Flat`. The relaxed lookup selected the nearest existing row: the `asphalt
-//! or fiberglass shingles, Unfinished, Uninsulated, Pitched, Radiant Barrier`
-//! roof row. The added row reuses that row's `Boundary Type` and `Assembly R
-//! Value`, so the material lookup and the assembled RC are identical to the
-//! fallback it replaced.
+//! or fiberglass shingles, Unfinished, Uninsulated, Pitched` roof row. The
+//! added row reuses that row's `Boundary Type` and `Assembly R Value`, so the
+//! material lookup and the assembled RC are identical to the fallback it
+//! replaced.
 //!
 //! Included with `#[path]` by the fleet crate's tests and the regression
 //! harness; it depends only on `std` and `tempfile`.
@@ -25,9 +25,9 @@ thread_local! {
 /// The `Envelope Boundary Types.csv` row that closes the gap, copying the
 /// `Boundary Type` of the row the relaxed lookup chose.
 const CLOSED_GAP_BOUNDARY_ROWS: &str = concat!(
-    "Garage Roof,\"asphalt or fiberglass shingles, Unfinished, Uninsulated, Pitched, Radiant Barrier\",",
+    "Garage Roof,\"asphalt or fiberglass shingles, Unfinished, Uninsulated, Pitched\",",
     "asphalt or fiberglass shingles,Flat,\"Unfinished, Uninsulated\",",
-    "Copied from the Pitched Radiant Barrier row,0.2447154061\n",
+    "Copied from the Pitched row,0.2447144981\n",
 );
 
 /// Mirrors `repo` into a fresh temp directory, appending the closed-gap row
