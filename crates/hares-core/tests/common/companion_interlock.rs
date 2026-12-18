@@ -154,6 +154,69 @@ fn default_non_overlapping_ashp_and_mshp_keep_full_crankcase_draw() {
     );
 }
 
+/// A heating-only HPXML heat pump retains a zero-fraction cooler spec, but
+/// that inactive axis cannot overlap the heater's crankcase operation and
+/// must not require a compressor pair identity.
+#[test]
+fn heating_only_heat_pump_ignores_inactive_cooler_during_overlap_planning() {
+    let hpxml = hvac_assembled::two_stage_air_source_heat_pump(24000.0).replace(
+        "</HeatPump>",
+        "<FractionCoolLoadServed>0.0</FractionCoolLoadServed></HeatPump>",
+    );
+    let overrides = serde_json::json!({"ASHP Cooler": {"min_oat_cooling_c": 0.0}});
+    let (_dir, mut dwelling) = hvac_assembled::build_with_overrides(&hpxml, 5.0, overrides);
+    force_cooling_call(&mut dwelling, "ASHP Cooler", "ASHP Heater", 10.0, 5.0);
+
+    dwelling
+        .step()
+        .expect("the inactive cooling axis must not reject the heating-only dwelling");
+    assert_eq!(
+        dwelling_equipment_telemetry(&dwelling, "ASHP Cooler", tk::RUNTIME_FRACTION),
+        0.0,
+        "the zero-fraction cooler remains inactive"
+    );
+    assert_eq!(
+        dwelling_equipment_telemetry(&dwelling, "ASHP Heater", tk::CRANKCASE_KW),
+        50.0,
+        "the heating-only unit keeps its full crankcase draw"
+    );
+}
+
+/// A cooling-only air-source heat pump has no heating axis to serve, so its
+/// inactive heater spec must not demand a backup heating capacity.
+#[test]
+fn cooling_only_heat_pump_does_not_require_backup_capacity() {
+    let hpxml = hvac_assembled::two_stage_air_source_heat_pump(24000.0)
+        .replace("<HeatingCapacity>24000.0</HeatingCapacity>", "")
+        .replace("<BackupType>integrated</BackupType>", "")
+        .replace("<BackupSystemFuel>electricity</BackupSystemFuel>", "")
+        .replace(
+            "<BackupAnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></BackupAnnualHeatingEfficiency>",
+            "",
+        )
+        .replace("<BackupHeatingCapacity>12000.0</BackupHeatingCapacity>", "")
+        .replace(
+            "</HeatPump>",
+            "<FractionHeatLoadServed>0.0</FractionHeatLoadServed></HeatPump>",
+        );
+    let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, 5.0);
+    force_cooling_call(&mut dwelling, "ASHP Cooler", "ASHP Heater", 10.0, 5.0);
+
+    dwelling
+        .step()
+        .expect("the cooling-only dwelling steps without backup heat");
+    assert_eq!(
+        dwelling_equipment_telemetry(&dwelling, "ASHP Cooler", tk::CRANKCASE_KW),
+        50.0,
+        "the active cooling side owns the crankcase draw"
+    );
+    assert_eq!(
+        dwelling_equipment_telemetry(&dwelling, "ASHP Heater", tk::CRANKCASE_KW),
+        0.0,
+        "the inactive heating side draws nothing and needs no backup"
+    );
+}
+
 /// A custom overlapping ASHP configuration orders the cooler ahead of the
 /// heater and forwards the delivered cooling runtime fraction, including a
 /// post-PowerLimit reduction, into the heater's crankcase equation.

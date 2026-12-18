@@ -73,6 +73,16 @@ fn cz4a_dwelling(
     step_s: i64,
     verbosity: u8,
 ) -> Dwelling {
+    cz4a_dwelling_with_overrides(start, duration_s, step_s, verbosity, None)
+}
+
+fn cz4a_dwelling_with_overrides(
+    start: DateTime<FixedOffset>,
+    duration_s: i64,
+    step_s: i64,
+    verbosity: u8,
+    overrides: Option<serde_json::Value>,
+) -> Dwelling {
     let fixture = project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh");
     let config = DwellingConfig {
         hpxml: InputSource::Path(fixture.join("building.xml")),
@@ -81,12 +91,21 @@ fn cz4a_dwelling(
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             sim_config(start, duration_s, step_s, verbosity),
-            None,
+            overrides,
             1,
             None,
         ),
     };
     Dwelling::from_config(config).expect("cz4a dwelling builds")
+}
+
+/// The standby crankcase draw is its own load (exercised by the crankcase
+/// tests); disabling it lets the winter fixture's Off steps exercise the
+/// zero-when-inactive and undefined-quantity output contracts.
+fn without_heater_crankcase_draw() -> Option<serde_json::Value> {
+    Some(serde_json::json!({
+        "ASHP Heater": {"crankcase_heater_w": 0.0}
+    }))
 }
 
 /// The named column of a run's frame: every row's (value, validity) in
@@ -130,7 +149,8 @@ fn undefined_quantities_are_null() {
         .with_ymd_and_hms(2023, 1, 1, 0, 0, 0)
         .single()
         .expect("start");
-    let mut dwelling = cz4a_dwelling(start, 2 * 86_400, 900, 7);
+    let mut dwelling =
+        cz4a_dwelling_with_overrides(start, 2 * 86_400, 900, 7, without_heater_crankcase_draw());
     dwelling.simulate().expect("the run completes");
 
     let mode = column(&dwelling, "ASHP Heater Mode (-)");
@@ -223,7 +243,8 @@ fn inactive_power_is_zero_not_null() {
         .with_ymd_and_hms(2023, 1, 1, 0, 0, 0)
         .single()
         .expect("start");
-    let mut dwelling = cz4a_dwelling(start, 2 * 86_400, 900, 7);
+    let mut dwelling =
+        cz4a_dwelling_with_overrides(start, 2 * 86_400, 900, 7, without_heater_crankcase_draw());
     dwelling.simulate().expect("the run completes");
 
     let mode = column(&dwelling, "ASHP Heater Mode (-)");

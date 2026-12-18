@@ -669,7 +669,7 @@ impl HvacEquipment {
         capacity_w.max(0.0) * self.config.airflow_m3_s_per_w
     }
 
-    /// Indoor blower electric power [W] from the cubic fan affinity law.
+    /// Indoor blower electric power (W) from the cubic fan affinity law.
     ///
     /// `P(q) = (q / q_design)^2 * fan_power_w_per_m3_s * q`, with an exact
     /// identity at `q == q_design` (avoiding reciprocal drift on single-speed
@@ -690,7 +690,7 @@ impl HvacEquipment {
         self.config.fan_power_w_per_m3_s * q * ratio * ratio
     }
 
-    /// Linear incremental blower power [W] for an added outdoor-air flow.
+    /// Linear incremental blower power (W) for an added outdoor-air flow.
     ///
     /// The economizer OA damper penalty is an incremental term on top of the
     /// coil fan flow; evaluating the cubic law across the combined coil and

@@ -1411,9 +1411,9 @@ impl HeatPumpHeaterCore {
                 .hvac
                 .config
                 .heating_capacities_w
-                .last()
+                .iter()
                 .copied()
-                .unwrap_or(0.0);
+                .fold(0.0, f64::max);
         self.hvac.config.design_airflow_m3_s =
             super::super::core_config::resolve_design_airflow_m3_s(
                 config.name.as_str(),
@@ -1425,22 +1425,28 @@ impl HeatPumpHeaterCore {
         self.hvac.rebuild_thermal_ports(&mut self.ports, false);
         self.descriptor.zone = self.hvac.config.zone_id;
 
-        // Backup heating from typed config.
-        // For ASHP, backup capacity is required — either explicit in HPXML
-        // or computed by autosizing from the design heating load.
-        // For MSHP and GSHP, backup is optional (defaults to 0.0 W).
+        // Backup heating from typed config. An active ASHP heating axis
+        // requires backup capacity, either explicit in HPXML or computed by
+        // autosizing from the design heating load. A cooling-only unit keeps
+        // an inactive heater spec, but that spec needs no backup. MSHP and
+        // source-loop backup are optional and default to 0.0 W.
         self.backup_capacity_w = if let Some(cap) = cfg.common.backup_capacity_w {
             cap.max(0.0)
         } else {
             match self.variant {
-                HeaterVariant::Ashp => {
+                HeaterVariant::Ashp
+                    if cfg.common.fraction_heating_load_served.unwrap_or(1.0) > 0.0 =>
+                {
                     return Err(HaresError::Equipment(
                         "backup_capacity_w required for ASHP Heater; \
                          backup capacity must be provided in HPXML or computed by autosizing"
                             .into(),
                     ));
                 }
-                HeaterVariant::Minisplit | HeaterVariant::Gshp | HeaterVariant::Wshp => 0.0,
+                HeaterVariant::Ashp
+                | HeaterVariant::Minisplit
+                | HeaterVariant::Gshp
+                | HeaterVariant::Wshp => 0.0,
             }
         };
         self.backup_eir = cfg
@@ -14278,6 +14284,19 @@ mod tests {
         eq.init(&explicit_cfg, &environment)
             .expect("an explicit heater design airflow above own max is accepted");
         assert_eq!(eq.core.hvac.config.design_airflow_m3_s, explicit);
+
+        let non_monotonic = heater_config_with(|typed| {
+            typed.common.number_of_speeds = 2;
+            typed.common.stage_heating_capacities_w = Some(vec![9_000.0, 6_000.0]);
+            typed.common.stage_heating_eirs = Some(vec![0.33, 0.33]);
+            typed.common.design_airflow_m3_s =
+                Some(7_000.0 * crate::hvac::AIRFLOW_HEATING_M3_S_PER_W);
+        });
+        let mut eq = ASHPHeater::new(non_monotonic.clone());
+        let err = eq.init(&non_monotonic, &environment).expect_err(
+            "design airflow below any primary stage's airflow must fail, not only below the final stage",
+        );
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
     }
 
     #[test]

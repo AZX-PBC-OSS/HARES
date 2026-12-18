@@ -189,9 +189,12 @@ fn ochre_ashp_fixture_peak_hvac_power_aligns() {
     //   HP heating capacity: 71,325 W thermal
     //   Backup ER capacity:  37,582 W thermal (EIR = 1.0 → same as electrical)
     //
-    // The peak must lie between HP-only electrical draw and full HP+ER draw.
-    // HP-only electrical peak observed from OCHRE reference: ~11.8 kW.
-    // Full HP+ER upper bound (at worst COP ≈ 1): 11.8 + 37.6 ≈ 49.4 kW.
+    // The peak must lie near the HP-only electrical draw and below the full
+    // HP+ER draw. HP-only electrical peak observed from OCHRE reference:
+    // ~11.8 kW, which uses OCHRE's linear blower scaling; the cubic blower
+    // affinity law lowers HARES part-load fan draw, so the lower bound keeps
+    // a 5 percent allowance for that measured divergence. Full HP+ER upper
+    // bound (at worst COP ≈ 1): 11.8 + 37.6 ≈ 49.4 kW.
     let fixture = ParityFixture::new("cz4a_ashp_hpwh");
     let Some(reference) = read_parquet_columns_opt(&fixture.reference_output_parquet()) else {
         eprintln!(
@@ -205,15 +208,17 @@ fn ochre_ashp_fixture_peak_hvac_power_aligns() {
     let actual_peak = peak_hvac_power(&actual).expect("actual HVAC peak power missing");
     let reference_peak = peak_hvac_power(&reference).expect("reference HVAC peak power missing");
 
-    // HP-only peak (from OCHRE reference, no dual-fuel) is the lower bound.
-    // Full HP+ER upper bound: HP peak + full backup ER capacity (37.582 kW).
+    // HP-only peak from the OCHRE reference carries a 5 percent allowance
+    // for the cubic blower law before serving as the lower bound. Full HP+ER
+    // upper bound: HP peak + full backup ER capacity (37.582 kW).
     let hp_only_peak_kw = reference_peak;
+    let hp_only_peak_lower_kw = hp_only_peak_kw * 0.95;
     let backup_er_capacity_kw = 37.582_f64;
     let hp_plus_er_upper_kw = hp_only_peak_kw + backup_er_capacity_kw;
 
     assert!(
-        actual_peak >= hp_only_peak_kw,
-        "ASHP peak power must be at least the HP-only draw: actual={actual_peak:.6} kW, hp_only={hp_only_peak_kw:.6} kW"
+        actual_peak >= hp_only_peak_lower_kw,
+        "ASHP peak power must stay near the HP-only draw: actual={actual_peak:.6} kW, lower_bound={hp_only_peak_lower_kw:.6} kW"
     );
     assert!(
         actual_peak <= hp_plus_er_upper_kw,
@@ -401,10 +406,12 @@ fn ochre_ashp_fixture_total_shape_and_timing_aligns() {
     // the same-zone precomputed boundary's resistor order (the cut stub is
     // the resistor removed, so the partition wall's multi-layer fin stores
     // its capacitors one half-layer toward the cut surface and the zone
-    // warms earlier: centre 35 to 32), and the ISO 13370 slab ground model
+    // warms earlier: centre 35 to 32), the ISO 13370 slab ground model
     // (the slab's damped equivalent ground depth and massless soil raise the
-    // ground-coupled resistance: centre 32 to 35).
-    let expected_center: usize = 35;
+    // ground-coupled resistance: centre 32 to 35), and the cubic blower
+    // affinity law with shared design airflow (lower part-load fan heat and
+    // electric draw weight the hour earlier: centre 35 to 31).
+    let expected_center: usize = 31;
     assert!(
         actual_center.abs_diff(expected_center) <= 2,
         "ASHP HVAC electric power timing center must stay near step {expected_center}: actual={actual_center}"

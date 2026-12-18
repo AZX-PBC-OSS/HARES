@@ -52,12 +52,14 @@ struct HeaterUnit<'a> {
     idx: usize,
     pair_id: Option<&'a str>,
     threshold_c: f64,
+    axis_active: bool,
 }
 
 struct CoolerUnit<'a> {
     idx: usize,
     pair_id: Option<&'a str>,
     min_oat_c: f64,
+    axis_active: bool,
 }
 
 /// The explicit, non-blank compressor pair identifier of `eq`, if any.
@@ -103,6 +105,12 @@ pub(crate) fn build(equipment: &[&dyn Equipment]) -> Result<CompanionInterlockPl
         let pair_id = explicit_pair_id(*eq);
         let crankcase_threshold_c = eq.crankcase_threshold_c();
         let cooling_min_oat_c = eq.cooling_min_oat_c();
+        // HPXML retains zero-fraction equipment specs. Such an axis cannot
+        // run, so it must not create an overlap or consume a live partner;
+        // its identity still participates in the duplicate checks below.
+        let axis_active = eq
+            .hvac_load_fraction()
+            .is_none_or(|fraction| fraction > 0.0);
         if pair_id.is_some() && (crankcase_threshold_c.is_some() || cooling_min_oat_c.is_none()) {
             // Pair identity belongs to heat-pump heaters and coolers. A
             // cooler always exposes its minimum OAT, so an identified unit
@@ -115,6 +123,7 @@ pub(crate) fn build(equipment: &[&dyn Equipment]) -> Result<CompanionInterlockPl
                 idx,
                 pair_id,
                 threshold_c,
+                axis_active,
             });
         }
         if let Some(min_oat_c) = cooling_min_oat_c {
@@ -122,6 +131,7 @@ pub(crate) fn build(equipment: &[&dyn Equipment]) -> Result<CompanionInterlockPl
                 idx,
                 pair_id,
                 min_oat_c,
+                axis_active,
             });
         }
     }
@@ -137,12 +147,16 @@ pub(crate) fn build(equipment: &[&dyn Equipment]) -> Result<CompanionInterlockPl
     let cooler_by_pair_id: HashMap<&str, usize> = coolers
         .iter()
         .enumerate()
+        .filter(|(_, cooler)| cooler.axis_active)
         .filter_map(|(pos, cooler)| cooler.pair_id.map(|id| (id, pos)))
         .collect();
     let mut heater_matched = vec![false; heaters.len()];
     let mut cooler_matched = vec![false; coolers.len()];
 
     for (heater_pos, heater) in heaters.iter().enumerate() {
+        if !heater.axis_active {
+            continue;
+        }
         let Some(pair_id) = heater.pair_id else {
             continue;
         };
@@ -171,11 +185,14 @@ pub(crate) fn build(equipment: &[&dyn Equipment]) -> Result<CompanionInterlockPl
     }
 
     for (heater_pos, heater) in heaters.iter().enumerate() {
-        if heater_matched[heater_pos] {
+        if heater_matched[heater_pos] || !heater.axis_active {
             continue;
         }
         for (cooler_pos, cooler) in coolers.iter().enumerate() {
-            if cooler_matched[cooler_pos] || cooler.min_oat_c >= heater.threshold_c {
+            if !cooler.axis_active
+                || cooler_matched[cooler_pos]
+                || cooler.min_oat_c >= heater.threshold_c
+            {
                 continue;
             }
             if heater.pair_id.is_some() && cooler.pair_id.is_some() {

@@ -10,7 +10,8 @@ use hares_equipment::hvac::cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
 };
 use hares_equipment::hvac::crankcase::{
-    ASHP_CRANKCASE_HEATER_THRESHOLD_C, DEFAULT_CRANKCASE_HEATER_W, DEFAULT_MSHP_CRANKCASE_HEATER_W,
+    ASHP_CRANKCASE_HEATER_THRESHOLD_C, DEFAULT_CRANKCASE_HEATER_THRESHOLD_C,
+    DEFAULT_CRANKCASE_HEATER_W, DEFAULT_MSHP_CRANKCASE_HEATER_W,
     HPXML_CRANKCASE_HEATER_THRESHOLD_C, MSHP_CRANKCASE_HEATER_THRESHOLD_C,
 };
 use hares_equipment::hvac::heat_pump::CapacityRetention;
@@ -828,6 +829,10 @@ fn materialize_typed_dx_parameters(spec: &mut EquipmentSpec, axis: DxAxis) {
         "is_mini_split",
         "compressor_pair_id",
         "design_airflow_m3_s",
+        "crankcase_heater_w",
+        "crankcase_heater_threshold_c",
+        "crankcase_capacity_curve_coeffs",
+        "min_oat_cooling_c",
         "shr",
         "biquadratic_x1_min",
         "biquadratic_x1_max",
@@ -2036,6 +2041,25 @@ fn validate_non_negative_hpxml_power(
     Ok(())
 }
 
+/// Read the optional crankcase capacity curve without dropping a malformed
+/// declaration during a typed-config rebuild.
+fn crankcase_capacity_curve_from_params(
+    params: &Map<String, Value>,
+    name: &str,
+) -> std::result::Result<Option<[f64; 3]>, HpxmlError> {
+    let Some(value) = params.get("crankcase_capacity_curve_coeffs") else {
+        return Ok(None);
+    };
+    serde_json::from_value(value.clone()).map_err(|err| {
+        HpxmlError::Parse(
+            format!(
+                "equipment '{name}': its crankcase_capacity_curve_coeffs payload is invalid: {err}"
+            )
+            .into(),
+        )
+    })
+}
+
 /// Extract fan power from params. Preference order within this function:
 /// 1. `fan_power_w` (from HPXML `<extension>/<FanPowerWatts>`)
 /// 2. `auxiliary_power_w` (from `ElectricAuxiliaryEnergy` divided by an
@@ -2692,18 +2716,22 @@ fn try_build_central_ac_config(
         hysteresis_c: None,
         airflow_m3_s_per_w: Some(airflow_m3_s_per_w),
         fraction_load_served,
-        // Crankcase heater: read from HPXML extension (CrankcaseHeaterPowerWatts in W),
-        // stored in W: no conversion on either side.
-        // Central AC/ASHP defaults: 50 W at 12.78°C (55°F) per OCHRE.
-        // Room ACs typically have no crankcase heater (0.0 W).
+        // Crankcase heater watts stay in W. HPXML resolution stamps its
+        // 12.78 C threshold; programmatic resolution preserves the direct
+        // 12.8 C default. Room ACs default to no crankcase heater.
         crankcase_heater_w: Some(
             params
                 .get("crankcase_heater_w")
                 .and_then(Value::as_f64)
                 .unwrap_or(DEFAULT_CRANKCASE_HEATER_W),
         ),
-        crankcase_heater_threshold_c: Some(HPXML_CRANKCASE_HEATER_THRESHOLD_C),
-        crankcase_capacity_curve_coeffs: None,
+        crankcase_heater_threshold_c: Some(
+            params
+                .get("crankcase_heater_threshold_c")
+                .and_then(Value::as_f64)
+                .unwrap_or(DEFAULT_CRANKCASE_HEATER_THRESHOLD_C),
+        ),
+        crankcase_capacity_curve_coeffs: crankcase_capacity_curve_from_params(params, name)?,
         duct,
         system_type,
         startup_cd,
@@ -2838,8 +2866,10 @@ fn try_build_room_ac_config(
             .get("crankcase_heater_w")
             .and_then(Value::as_f64)
             .or(Some(0.0)),
-        crankcase_heater_threshold_c: None,
-        crankcase_capacity_curve_coeffs: None,
+        crankcase_heater_threshold_c: params
+            .get("crankcase_heater_threshold_c")
+            .and_then(Value::as_f64),
+        crankcase_capacity_curve_coeffs: crankcase_capacity_curve_from_params(params, name)?,
         min_oat_compressor_cooling_c: None,
         curves: curves_from_params(params, name)?,
         secondary_pf: secondary_pf_from_params(params, name)?,
@@ -3201,7 +3231,7 @@ fn try_build_heat_pump_heater_config(
         crankcase_heater_threshold_c: params
             .get("crankcase_heater_threshold_c")
             .and_then(Value::as_f64),
-        crankcase_capacity_curve_coeffs: None,
+        crankcase_capacity_curve_coeffs: crankcase_capacity_curve_from_params(params, name)?,
         defrost: {
             let mut d = DefrostConfig::default();
             if let Some(s) = params.get("defrost_control").and_then(Value::as_str)
@@ -3486,7 +3516,7 @@ fn try_build_heat_pump_cooler_config(
         crankcase_heater_threshold_c: params
             .get("crankcase_heater_threshold_c")
             .and_then(Value::as_f64),
-        crankcase_capacity_curve_coeffs: None,
+        crankcase_capacity_curve_coeffs: crankcase_capacity_curve_from_params(params, name)?,
         // Minimum OAT for cooling compressor lockout [°C]. Default 10.0 °C per
         // ASHRAE 90.1-2022 §6.5.1.4 economizer changeover guidance.
         min_oat_cooling_c: params
@@ -4183,6 +4213,14 @@ pub(super) fn resolve_hvac(
         // files that pre-date the OpenStudio-HPXML extension convention).
         if let Some(w) = crankcase_w {
             params.insert("crankcase_heater_w".to_string(), json!(w));
+        }
+        // HPXML standalone central AC uses the reference's 12.78 C threshold;
+        // direct programmatic construction retains its distinct 12.8 C default.
+        if name == "Air Conditioner" {
+            params.insert(
+                "crankcase_heater_threshold_c".to_string(),
+                json!(HPXML_CRANKCASE_HEATER_THRESHOLD_C),
+            );
         }
         // A cooling-only mini-split owns its crankcase heater on the cooling
         // side, defaulting to 15 W and a 0 C threshold.

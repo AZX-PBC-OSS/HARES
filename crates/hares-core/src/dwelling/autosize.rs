@@ -871,6 +871,10 @@ pub(crate) fn autosize_equipment_capacities(
             }
             preserve_typed_config_field(spec, "design_airflow_m3_s");
             preserve_typed_config_field(spec, "compressor_pair_id");
+            preserve_typed_config_field(spec, "crankcase_heater_w");
+            preserve_typed_config_field(spec, "crankcase_heater_threshold_c");
+            preserve_typed_config_field(spec, "crankcase_capacity_curve_coeffs");
+            preserve_typed_config_field(spec, "min_oat_cooling_c");
             preserve_typed_config_field(spec, "is_mini_split");
             preserve_typed_config_field(spec, "secondary_pf");
             // A combustion furnace or boiler carries its fuel through the
@@ -2437,7 +2441,7 @@ mod tests {
     }
 
     #[test]
-    fn autosize_rebuild_preserves_blower_design_and_pairing_fields() {
+    fn autosize_rebuild_preserves_blower_and_crankcase_configuration() {
         let spec = typed_autosize_spec;
         let mut specs = vec![
             spec(
@@ -2453,6 +2457,9 @@ mod tests {
                     "compressor_pair_id": "pair-1",
                     "design_airflow_m3_s": 2.0,
                     "airflow_m3_s_per_w": 0.00004,
+                    "crankcase_heater_w": 75.0,
+                    "crankcase_heater_threshold_c": 4.5,
+                    "crankcase_capacity_curve_coeffs": [1.0, 0.1, -0.01],
                     "charge_defect_ratio": -0.1,
                     "fan_power_w": 200.0
                 }),
@@ -2466,8 +2473,31 @@ mod tests {
                     "zone_id": 1,
                     "design_airflow_m3_s": 2.0,
                     "airflow_m3_s_per_w": 0.00005,
+                    "crankcase_heater_w": 75.0,
+                    "crankcase_heater_threshold_c": 4.5,
+                    "crankcase_capacity_curve_coeffs": [1.0, 0.1, -0.01],
                     "charge_defect_ratio": -0.1,
                     "fan_power_w": 300.0
+                }),
+            ),
+            spec(
+                "ASHP Cooler",
+                "autosize_cooling",
+                json!({
+                    "cooling_capacity_w": 10_000.0,
+                    "cooling_eir": 0.33,
+                    "zone_id": 1,
+                    "speed_control_mode": "VariableSpeedIdeal",
+                    "is_mini_split": true,
+                    "compressor_pair_id": "pair-1",
+                    "min_oat_cooling_c": 0.0,
+                    "design_airflow_m3_s": 2.0,
+                    "airflow_m3_s_per_w": 0.00004,
+                    "crankcase_heater_w": 75.0,
+                    "crankcase_heater_threshold_c": 4.5,
+                    "crankcase_capacity_curve_coeffs": [1.0, 0.1, -0.01],
+                    "charge_defect_ratio": -0.1,
+                    "fan_power_w": 400.0
                 }),
             ),
             spec(
@@ -2539,9 +2569,23 @@ mod tests {
                 "{} retains its explicit blower design airflow",
                 spec.name
             );
-            if spec.name == "ASHP Heater" {
+            if matches!(spec.name.as_str(), "ASHP Heater" | "ASHP Cooler") {
                 assert_eq!(data.get("is_mini_split"), Some(&json!(true)));
                 assert_eq!(data.get("compressor_pair_id"), Some(&json!("pair-1")));
+            }
+            if spec.name == "ASHP Cooler" {
+                assert_eq!(data.get("min_oat_cooling_c"), Some(&json!(0.0)));
+            }
+            if matches!(
+                spec.name.as_str(),
+                "ASHP Heater" | "ASHP Cooler" | "Air Conditioner"
+            ) {
+                assert_eq!(data.get("crankcase_heater_w"), Some(&json!(75.0)));
+                assert_eq!(data.get("crankcase_heater_threshold_c"), Some(&json!(4.5)));
+                assert_eq!(
+                    data.get("crankcase_capacity_curve_coeffs"),
+                    Some(&json!([1.0, 0.1, -0.01]))
+                );
             }
             let expected_airflow = if spec.name == "Air Conditioner" {
                 0.00005

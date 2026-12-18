@@ -296,6 +296,51 @@ fn cooling_system_crankcase_defaults_and_overrides_resolve() {
 }
 
 #[test]
+fn programmatic_central_ac_resolution_preserves_direct_crankcase_configuration() {
+    let resolve = |params: Map<String, Value>| {
+        let mut spec = build_spec(
+            "Air Conditioner".to_string(),
+            FuelType::Electric,
+            params,
+            &DefaultsStore::empty(),
+        );
+        resolve_dx_spec_with_defaults(&mut spec, &DefaultsStore::empty(), &mut Vec::new())
+            .expect("programmatic central AC resolves");
+        spec.typed_config
+            .as_ref()
+            .expect("resolved typed config")
+            .typed::<CentralAirConditionerConfig>()
+            .expect("CentralAirConditionerConfig")
+    };
+    let mut base = Map::new();
+    base.insert("cooling_capacity_w".to_string(), json!(12_000.0));
+    base.insert("eir".to_string(), json!(0.25));
+    base.insert("zone_id".to_string(), json!(1));
+
+    let direct_default = resolve(base.clone());
+    assert_eq!(direct_default.crankcase_heater_w, Some(50.0));
+    assert_eq!(
+        direct_default.crankcase_heater_threshold_c,
+        Some(hares_equipment::hvac::crankcase::DEFAULT_CRANKCASE_HEATER_THRESHOLD_C),
+        "programmatic resolution must preserve the direct 12.8 C default, not the HPXML value"
+    );
+
+    base.insert("crankcase_heater_w".to_string(), json!(75.0));
+    base.insert("crankcase_heater_threshold_c".to_string(), json!(4.5));
+    base.insert(
+        "crankcase_capacity_curve_coeffs".to_string(),
+        json!([1.0, 0.1, -0.01]),
+    );
+    let explicit = resolve(base);
+    assert_eq!(explicit.crankcase_heater_w, Some(75.0));
+    assert_eq!(explicit.crankcase_heater_threshold_c, Some(4.5));
+    assert_eq!(
+        explicit.crankcase_capacity_curve_coeffs,
+        Some([1.0, 0.1, -0.01])
+    );
+}
+
+#[test]
 fn cooling_system_crankcase_rejects_negative_and_non_finite_values() {
     for extra in [
         "<CrankcaseHeaterWatts>-1</CrankcaseHeaterWatts>",

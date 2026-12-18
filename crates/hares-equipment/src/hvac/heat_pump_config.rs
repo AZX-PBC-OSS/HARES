@@ -570,20 +570,20 @@ pub struct HeatPumpHeaterConfig {
     /// declared at, from HPXML `<HeatingCapacityRetention><Temperature>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heating_capacity_retention_temp_c: Option<f64>,
-    /// Crankcase heater rated power [W]. Applied as a standby load when the
+    /// Crankcase heater rated power (W). Applied as a standby load when the
     /// outdoor air is below the threshold and the shared compressor is off.
     /// Air-source heat pumps default to 50 W (ASHP) or 15 W (MSHP); ground-
     /// and water-source heat pumps disable the heater and reject explicit
     /// positive values at init.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_w: Option<f64>,
-    /// Crankcase heater activation threshold [C]. The heater draws power when
+    /// Crankcase heater activation threshold (C). The heater draws power when
     /// the outdoor temperature is below this threshold and the compressor is
     /// off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_threshold_c: Option<f64>,
     /// Crankcase heater capacity curve coefficients `[c0, c1, c2]` over the
-    /// outdoor temperature [C].
+    /// outdoor temperature (C).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_capacity_curve_coeffs: Option<[f64; 3]>,
     /// Defrost configuration: control mode, strategy, timing, capacity.
@@ -2096,18 +2096,18 @@ pub struct HeatPumpCoolerConfig {
     /// Per-stage sensible heat ratios.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_shrs: Option<Vec<f64>>,
-    /// Crankcase heater rated power [W]. Applied as a standby load when the
+    /// Crankcase heater rated power (W). Applied as a standby load when the
     /// compressor is off and outdoor air temperature is below the threshold.
     /// A direct cooler config defaults to 0 W so a paired heater is the sole
     /// owner; cooling-only paths supply explicit watts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_w: Option<f64>,
-    /// Crankcase heater activation threshold [C]. The heater draws power when
+    /// Crankcase heater activation threshold (C). The heater draws power when
     /// OAT < this threshold and the compressor is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_threshold_c: Option<f64>,
     /// Crankcase heater capacity curve coefficients `[c0, c1, c2]` over the
-    /// outdoor temperature [C].
+    /// outdoor temperature (C).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_capacity_curve_coeffs: Option<[f64; 3]>,
     /// Minimum outdoor air temperature for cooling compressor operation [°C].

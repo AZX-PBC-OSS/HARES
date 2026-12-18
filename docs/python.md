@@ -1688,8 +1688,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   use at the EnergyPlus/OpenStudio-HPXML thresholds (ASHP 50 W at 10.0 C,
   MSHP 15 W at 0.0 C) with an overlap-only `compressor_pair_id` companion
   interlock, cooling-only air-source heat pumps keep crankcase heating on
-  the cooling end use, standalone central AC keeps 50 W / 12.78 C, room AC
-  defaults to 0 W, and GSHP/WSHP disable and reject explicit positive
+  the cooling end use, standalone central AC keeps 50 W with 12.8 C direct
+  and 12.78 C HPXML thresholds, room AC defaults to 0 W, and GSHP/WSHP
+  disable and reject explicit positive
   crankcase watts. Forced-air blowers now follow the cubic affinity law
   `(q / q_design)^2 * fan_power_w_per_m3_s * q` with a 0-ULP design-point
   short-circuit, one shared `Q_design = max(Q_heat_max, Q_cool_max)` per air
@@ -1724,11 +1725,16 @@ Maturin builds against the Python in the active virtualenv. Verify with
   45.791 kWh; the Rust `resstock_bldg0112631_24h` recorded actual peak HVAC
   power moves 1.0702 to 0.9210 kW and actual HVAC energy 59.3228 to
   59.2372 kWh, and the other twelve Rust parity fixtures pass within their
-  bands. See `docs/PHYSICS_DECISIONS.md`, "Air-source heat pump crankcase
-  heating is owned by the heating side with an overlap-only companion
-  interlock" and "HVAC blower electric power follows the cubic affinity law
-  with one shared design airflow", and `docs/alignment/DIVERGENCES.md`
-  D-055 and D-056.
+  bands. The cz4a diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  with the same physics: zone 1 temperature moves by up to 0.016 C and the
+  largest heating-step sensible gain falls by 293.3 W as part-load blower
+  heat falls; the 1 h ASHP alignment timing center moves from step 35 to
+  31 for the same reason. See `docs/PHYSICS_DECISIONS.md`, "Air-source heat
+  pump crankcase heating is owned by the heating side with an overlap-only
+  companion interlock" and "HVAC blower electric power follows the cubic
+  affinity law with one shared design airflow", and
+  `docs/alignment/DIVERGENCES.md` D-055 and D-056.
 
 - 2026-12-18: Runtime multipliers for loads, DHW draws, occupancy, and
   operable windows. `ControlSignal::UsageMultiplier` (appended as the last

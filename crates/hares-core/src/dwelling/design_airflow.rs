@@ -172,16 +172,19 @@ fn own_max_airflow_m3_s(
 }
 
 fn heat_pump_pair_key(spec: &EquipmentSpec, data: &Map<String, Value>) -> Option<String> {
-    if let Some(system_id) = spec
-        .system_id
-        .as_deref()
+    // Programmatic pairing is declared on the effective config, so an
+    // unrelated source-system label must not hide it. HPXML stamps the same
+    // identity in both places (or uses this field's deterministic token).
+    if let Some(pair_id) = data
+        .get("compressor_pair_id")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        return Some(system_id.to_string());
+        return Some(pair_id.to_string());
     }
-    data.get("compressor_pair_id")
-        .and_then(Value::as_str)
+    spec.system_id
+        .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
@@ -557,6 +560,29 @@ mod tests {
                 "ambiguous or unidentified systems must fall back to their own max"
             );
         }
+    }
+
+    #[test]
+    fn programmatic_heat_pumps_pair_by_compressor_id_when_system_ids_differ() {
+        let specs = vec![
+            spec("ASHP Heater", Some("heating-system"), None, false),
+            spec("ASHP Cooler", Some("cooling-system"), None, false),
+        ];
+        let mut configs = vec![
+            prepared(
+                0,
+                typed_config("heater", heater_json(Some("shared-compressor"), 1_000.0)),
+            ),
+            prepared(
+                1,
+                typed_config("cooler", cooler_json(Some("shared-compressor"), 2_000.0)),
+            ),
+        ];
+
+        resolve_shared_design_airflow(&specs, &mut configs);
+
+        assert_eq!(design_airflow(&configs[0].config), Some(2.0));
+        assert_eq!(design_airflow(&configs[1].config), Some(2.0));
     }
 
     #[test]

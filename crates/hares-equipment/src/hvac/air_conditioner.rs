@@ -1219,10 +1219,18 @@ impl CoolingCore {
                 .copied()
                 .unwrap_or(0.0);
             let fan_flow = self.hvac.config.airflow_m3_s_per_w * rated_cap;
+            let own_max_airflow_m3_s = self
+                .hvac
+                .config
+                .cooling_capacities_w
+                .iter()
+                .copied()
+                .fold(0.0, f64::max)
+                * self.hvac.config.airflow_m3_s_per_w;
             self.hvac.config.design_airflow_m3_s = super::core_config::resolve_design_airflow_m3_s(
                 config.name.as_str(),
                 cfg.design_airflow_m3_s,
-                fan_flow,
+                own_max_airflow_m3_s,
             )?;
             let n_speeds = self.hvac.config.cooling_capacities_w.len().min(255) as u8;
             let cap_low = (n_speeds > 1)
@@ -3421,6 +3429,7 @@ impl CoolingCore {
 
         self.telemetry.insert(tk::ELECTRIC_KW, decoded.electric_w);
         self.telemetry.insert(tk::CRANKCASE_KW, 0.0);
+        self.telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
         self.telemetry
             .insert(tk::SENSIBLE_COOLING_W, decoded.sensible_cooling_w);
         self.telemetry
@@ -10499,6 +10508,18 @@ mod tests {
             .expect("an explicit design airflow above own max is accepted");
         assert_eq!(ac.core.hvac.config.design_airflow_m3_s, explicit);
 
+        let non_monotonic = ac_config_with(|typed| {
+            typed.number_of_speeds = 2;
+            typed.stage_capacities_w = Some(vec![9_000.0, 6_000.0]);
+            typed.stage_eirs = Some(vec![0.25, 0.25]);
+            typed.design_airflow_m3_s = Some(7_000.0 * crate::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W);
+        });
+        let mut ac = AirConditioner::new(non_monotonic.clone());
+        let err = ac.init(&non_monotonic, &environment).expect_err(
+            "design airflow below any primary stage's airflow must fail, not only below the final stage",
+        );
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+
         let room_cfg = room_ac_config();
         let mut room = RoomAC::new(room_cfg.clone());
         room.init(&room_cfg, &environment).expect("room AC inits");
@@ -11768,6 +11789,10 @@ mod crankcase_tests {
             restored.last_cooling_rtf() > 0.0,
             "the reused unit must carry delivered runtime before restore"
         );
+        assert!(
+            restored.telemetry().get(tk::RUNTIME_FRACTION) > Some(0.0),
+            "the reused unit must publish delivered runtime before restore"
+        );
 
         restored.load_state(&checkpoint).unwrap();
 
@@ -11780,6 +11805,11 @@ mod crankcase_tests {
             restored.last_cooling_rtf(),
             0.0,
             "restore must not retain the replaced run's delivered compressor runtime"
+        );
+        assert_eq!(
+            restored.telemetry().get(tk::RUNTIME_FRACTION),
+            Some(0.0),
+            "restore must not publish the replaced run's delivered compressor runtime"
         );
     }
 

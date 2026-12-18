@@ -10,21 +10,21 @@
 //! fractions.
 
 /// Default crankcase heater rated power for air-source heat pumps and
-/// central air conditioners [W].
+/// central air conditioners (W).
 pub const DEFAULT_CRANKCASE_HEATER_W: f64 = 50.0;
-/// Default crankcase heater rated power for mini-split heat pumps [W].
+/// Default crankcase heater rated power for mini-split heat pumps (W).
 pub const DEFAULT_MSHP_CRANKCASE_HEATER_W: f64 = 15.0;
-/// Default crankcase activation threshold for air-source heat pumps [C].
+/// Default crankcase activation threshold for air-source heat pumps (C).
 pub const ASHP_CRANKCASE_HEATER_THRESHOLD_C: f64 = 10.0;
-/// Default crankcase activation threshold for mini-split heat pumps [C].
+/// Default crankcase activation threshold for mini-split heat pumps (C).
 pub const MSHP_CRANKCASE_HEATER_THRESHOLD_C: f64 = 0.0;
 /// Default crankcase activation threshold for a directly constructed
-/// central air conditioner [C].
+/// central air conditioner (C).
 pub const DEFAULT_CRANKCASE_HEATER_THRESHOLD_C: f64 = 12.8;
-/// HPXML central air conditioner crankcase activation threshold [C].
+/// HPXML central air conditioner crankcase activation threshold (C).
 pub const HPXML_CRANKCASE_HEATER_THRESHOLD_C: f64 = 12.78;
 
-/// Crankcase heater electrical draw [W].
+/// Crankcase heater electrical draw (W).
 ///
 /// Draws nothing when the heater is disabled (`rated_w <= 0.0`) or the
 /// outdoor air has reached the activation threshold. Below the threshold
