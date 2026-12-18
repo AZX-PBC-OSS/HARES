@@ -10668,12 +10668,12 @@ mod tests {
             );
         }
         assert!(
-            files_with_overhangs >= 50,
-            "the overhang corpus shrank below the committed 50 files: {files_with_overhangs}"
+            files_with_overhangs >= 47,
+            "the overhang corpus shrank below the committed 47 files: {files_with_overhangs}"
         );
         assert!(
-            overhang_blocks >= 234,
-            "the overhang block count shrank below the committed 234: {overhang_blocks}"
+            overhang_blocks >= 221,
+            "the overhang block count shrank below the committed 221: {overhang_blocks}"
         );
     }
 

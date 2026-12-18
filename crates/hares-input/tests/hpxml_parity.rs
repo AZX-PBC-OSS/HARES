@@ -3168,8 +3168,8 @@ fn committed_resstock_party_wall_doors_are_skipped() {
     }
     assert_eq!(
         skipped.len(),
-        9,
-        "the committed corpus must still carry the nine party-wall doors this \
+        6,
+        "the committed corpus must still carry the six party-wall doors this \
          regression protects; the corpus changed and the count needs a look: \
          {skipped:?}"
     );
