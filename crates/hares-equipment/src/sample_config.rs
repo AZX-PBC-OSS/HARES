@@ -55,6 +55,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
         "Gas Furnace" => typed_alias_config(
             class,
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 equipment_id: None,
                 zone_id: None,
                 afue: 0.8,
@@ -73,6 +74,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
         "Electric Furnace" => typed_alias_config(
             class,
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 equipment_id: None,
                 zone_id: None,
                 eir: 1.0,
@@ -137,6 +139,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
         "Air Conditioner" => typed_alias_config(
             class,
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -184,6 +187,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
         "Room AC" => typed_alias_config(
             class,
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: None,
@@ -235,6 +239,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 HeatPumpHeaterConfig {
                     reject_unknown_keys: RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         heating_capacity_w: Some(8_000.0),
@@ -271,6 +276,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
             HeatPumpCoolerConfig {
                 reject_unknown_keys: RejectUnknownKeys,
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     heating_capacity_w: Some(8_000.0),

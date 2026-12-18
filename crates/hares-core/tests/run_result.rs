@@ -1012,6 +1012,7 @@ fn load_equipment_init_warning_reaches_dwelling_and_run_result() {
         DwellingBlueprintBuilder::from_config(dwelling_config(&sim_toml(""))).expect("blueprint");
     blueprint
         .add_equipment_spec(EquipmentSpec {
+            distribution_system_idref: None,
             name: "Microwave".to_string(),
             instance_name: None,
             fuel_type: hares_types::FuelType::Electric,

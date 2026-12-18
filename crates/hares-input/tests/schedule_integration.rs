@@ -64,6 +64,7 @@ fn make_spec(name: &str, annual_kwh: f64) -> EquipmentSpec {
     );
     parameters.insert("sensible_gain_fraction".to_string(), Value::from(0.0));
     EquipmentSpec {
+        distribution_system_idref: None,
         instance_name: None,
         name: name.to_string(),
         fuel_type: FuelType::Electric,
@@ -890,6 +891,7 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
 
     let mut specs = vec![
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "ASHP Heater".to_string(),
             fuel_type: FuelType::Electric,
@@ -902,6 +904,7 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
                     "ASHP Heater".to_string(),
                     HeatPumpHeaterConfig {
                         common: HeatPumpCommonConfig {
+                            design_airflow_m3_s: None,
                             plf_cd: None,
                             speed_control_mode: None,
                             zone_id: Some(1),
@@ -923,6 +926,7 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
             hvac_is_backup: false,
         },
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "ASHP Cooler".to_string(),
             fuel_type: FuelType::Electric,
@@ -935,6 +939,7 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
                     "ASHP Cooler".to_string(),
                     HeatPumpCoolerConfig {
                         common: HeatPumpCommonConfig {
+                            design_airflow_m3_s: None,
                             plf_cd: None,
                             speed_control_mode: None,
                             zone_id: Some(1),

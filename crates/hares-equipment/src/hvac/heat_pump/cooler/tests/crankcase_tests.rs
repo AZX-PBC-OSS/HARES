@@ -138,7 +138,8 @@ fn cooling_only_ashp_and_mshp_honor_explicit_crankcase_watts() {
 
 #[test]
 fn gshp_and_wshp_coolers_reject_explicit_crankcase_heater() {
-    let cases: [(&str, fn(EquipmentConfig) -> Box<dyn Equipment>); 2] = [
+    type CoolerFactory = fn(EquipmentConfig) -> Box<dyn Equipment>;
+    let cases: [(&str, CoolerFactory); 2] = [
         ("GSHP Cooler", |cfg| Box::new(GshpCooler::new(cfg))),
         ("WSHP Cooler", |cfg| Box::new(WshpCooler::new(cfg))),
     ];

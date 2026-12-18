@@ -101,6 +101,7 @@ pub fn sample_spec(class: &str) -> Option<hares_input::EquipmentSpec> {
         }
     }
     Some(hares_input::EquipmentSpec {
+        distribution_system_idref: None,
         name: class.to_string(),
         instance_name: None,
         fuel_type: hares_types::FuelType::Electric,

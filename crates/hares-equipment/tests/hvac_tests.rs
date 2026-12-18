@@ -38,6 +38,7 @@ fn gas_furnace_config(name: &str) -> EquipmentConfig {
         name.to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
@@ -162,6 +163,7 @@ fn zone_id_0_equipment_fails_init_naming_the_unit() {
         "furnace_z0".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             zone_id: Some(0),
             afue: 0.80,
             capacity_w: 10_000.0,
@@ -198,6 +200,7 @@ fn discrete_defrost_no_phantom_draw_when_compressor_off() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -325,6 +328,7 @@ fn gas_furnace_consumes_gas_fuel() {
         "GF".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.8,
@@ -425,6 +429,7 @@ fn gas_furnace_specific_fan_power_produces_matching_blower_draw() {
         "GF".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.8,
@@ -475,6 +480,7 @@ fn ashp_heating_cop_above_unity() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -603,6 +609,7 @@ fn hvac_port_contributions_are_correct_sign() {
         "ac".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -883,6 +890,7 @@ fn electric_resistance_heaters_use_eir_as_input_ratio() {
         "ef".to_string(),
         "Electric Furnace".to_string(),
         ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             eir: EIR,
@@ -1127,6 +1135,7 @@ fn ashp_sub_consumption_telemetry() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -1283,6 +1292,7 @@ fn ashp_defaults_match_reference() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -1395,6 +1405,7 @@ fn ashp_defaults_match_reference() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -1504,6 +1515,7 @@ fn mshp_defaults_match_reference() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -1652,6 +1664,7 @@ fn bang_bang_single_speed_cycles_within_deadband() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -2006,6 +2019,7 @@ fn fsm_narrow_non_inverted_pair_never_calls_heating_and_cooling_together() {
                 "furnace_narrow".to_string(),
                 "Gas Furnace".to_string(),
                 GasFurnaceConfig {
+                    design_airflow_m3_s: None,
                     zone_id: Some(1),
                     afue: 0.80,
                     fuel_type: FuelType::Gas,
@@ -2118,6 +2132,7 @@ fn fsm_both_paths_respect_min_cycle_time_lockout() {
         "furnace_mct".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
@@ -2197,6 +2212,7 @@ fn defrost_discrete_cycle_starts_in_accumulating() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -2309,6 +2325,7 @@ fn defrost_discrete_cycle_transitions_to_defrosting() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -2419,6 +2436,7 @@ fn defrost_discrete_cycle_returns_to_accumulating() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -2521,6 +2539,7 @@ fn defrost_event_draw_exceeds_the_continuous_average_defrost_power() {
     let typed = HeatPumpHeaterConfig {
         reject_unknown_keys: RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -2665,6 +2684,7 @@ fn defrost_no_spurious_defrost_after_warm_hiatus() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -2811,6 +2831,7 @@ fn heating_latent_always_zero_during_normal_heating() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -2911,6 +2932,7 @@ fn heating_latent_nonzero_during_defrost_with_sub1_shr() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -3013,6 +3035,7 @@ fn heating_latent_zero_with_default_shr_during_defrost() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -3099,6 +3122,7 @@ fn heating_latent_telemetry_key_present() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -3186,6 +3210,7 @@ fn heating_sensible_plus_latent_equals_total_thermal_output() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -3302,6 +3327,7 @@ fn defrost_accumulating_applies_continuous_multiplier() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -3437,6 +3463,7 @@ fn mshp_load_above_stage1_runs_continuously() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -3633,6 +3660,7 @@ fn defrost_typed_config_propagates_to_heater_init() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -3793,6 +3821,7 @@ fn defrost_config_serde_round_trip() {
     let cfg = HeatPumpHeaterConfig {
         reject_unknown_keys: RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: Some(1),
@@ -3858,6 +3887,7 @@ fn update_mode_heating_to_deadband_transition() {
         "furnace_016".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
@@ -3909,6 +3939,7 @@ fn update_mode_cooling_transition() {
         "ac_016".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -4038,6 +4069,7 @@ fn ac_core_output_carries_cop() {
         "ac018".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -4168,6 +4200,7 @@ fn speed_staging_keys_present_in_telemetry() {
         "ac019".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -4266,6 +4299,7 @@ fn single_speed_duty_cycle_equals_part_load_ratio() {
         "ac019b".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -4351,6 +4385,7 @@ fn schedule_setpoint_keys_reflect_static_when_no_schedule_source() {
         "ac020sched".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -4615,6 +4650,7 @@ fn furnace_thermal_port_equals_rated_capacity_at_sf1() {
         "ef".to_string(),
         "Electric Furnace".to_string(),
         ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             eir: EIR,
@@ -4717,6 +4753,7 @@ fn ac_sensible_thermal_port_strongly_negative_at_sf1() {
         "ac".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -4791,6 +4828,7 @@ fn ac_delivers_full_nameplate_at_half_sf() {
             "ac".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -4928,6 +4966,7 @@ fn mshp_binary_er_low_load_overshoot_stays_within_hysteresis() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -5204,6 +5243,7 @@ fn configured_hysteresis_below_a_thermostat_band_is_rejected() {
             "ASHP Heater".to_string(),
             HeatPumpHeaterConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -5316,6 +5356,7 @@ fn a_failed_hvac_step_leaves_no_partial_state() {
         "ASHP Heater".to_string(),
         HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 zone_id: Some(1),
@@ -5332,6 +5373,7 @@ fn a_failed_hvac_step_leaves_no_partial_state() {
         "ac_partial".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -5724,6 +5766,7 @@ fn secondary_pf_inapplicable_component_fails_closed_at_equipment_init() {
         "ef".to_string(),
         "Electric Furnace".to_string(),
         ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
             capacity_w: 10_000.0,
             zone_id: Some(1),
             secondary_pf: Some(SecondaryMotorPfConfig {
@@ -5747,6 +5790,7 @@ fn electric_furnace_secondary_pf_config(fan_power_w: f64, fan_pf: Option<f64>) -
         "ef".to_string(),
         "Electric Furnace".to_string(),
         ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             eir: 1.0,

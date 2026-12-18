@@ -328,6 +328,7 @@ mod tests {
 
     fn make_spec(name: &str, fuel: FuelType) -> EquipmentSpec {
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: name.to_string(),
             fuel_type: fuel,

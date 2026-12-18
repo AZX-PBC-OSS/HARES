@@ -35,6 +35,7 @@ fn repo_defaults() -> DefaultsStore {
 
 fn dx_spec(name: &str, parameters: Map<String, Value>) -> EquipmentSpec {
     EquipmentSpec {
+        distribution_system_idref: None,
         name: name.to_string(),
         instance_name: Some(name.to_string()),
         fuel_type: FuelType::Electric,

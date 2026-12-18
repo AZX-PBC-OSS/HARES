@@ -17,6 +17,7 @@ fn spec_with_raw_equipment_id(id: Value) -> EquipmentSpec {
     let mut parameters = Map::new();
     parameters.insert("equipment_id".to_string(), id);
     EquipmentSpec {
+        distribution_system_idref: None,
         name: "EV".to_string(),
         instance_name: None,
         fuel_type: FuelType::Electric,
@@ -74,6 +75,7 @@ fn malformed_equipment_id_in_the_typed_payload_is_left_untouched() {
         },
     );
     let mut spec = EquipmentSpec {
+        distribution_system_idref: None,
         name: "Dehumidifier".to_string(),
         instance_name: None,
         fuel_type: FuelType::Electric,
@@ -132,6 +134,7 @@ fn null_equipment_id_is_classified_absent_and_gets_an_assigned_id() {
                 },
             );
             EquipmentSpec {
+                distribution_system_idref: None,
                 name: "Dehumidifier".to_string(),
                 instance_name: None,
                 fuel_type: FuelType::Electric,

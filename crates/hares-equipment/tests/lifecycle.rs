@@ -446,6 +446,7 @@ fn lifecycle_gas_furnace() {
         "Gas Furnace".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
@@ -657,6 +658,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
         "Gas Furnace" => typed_alias_config(
             class,
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 equipment_id: None,
                 zone_id: None,
                 afue: 0.8,
@@ -675,6 +677,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
         "Electric Furnace" => typed_alias_config(
             class,
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 equipment_id: None,
                 zone_id: None,
                 eir: 1.0,
@@ -738,6 +741,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
         "Air Conditioner" => typed_alias_config(
             class,
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -784,6 +788,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
         "Room AC" => typed_alias_config(
             class,
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: None,
@@ -835,6 +840,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 HeatPumpHeaterConfig {
                     reject_unknown_keys: RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         equipment_id: None,
@@ -897,6 +903,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
             HeatPumpCoolerConfig {
                 reject_unknown_keys: RejectUnknownKeys,
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
@@ -2201,6 +2208,7 @@ fn gshp_heater_pump_power_in_telemetry_and_ports() {
     let typed = HeatPumpHeaterConfig {
         reject_unknown_keys: RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             zone_id: Some(1),
@@ -2286,6 +2294,7 @@ fn gshp_cooler_pump_power_in_telemetry_and_ports() {
     let typed = HeatPumpCoolerConfig {
         reject_unknown_keys: RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             zone_id: Some(1),

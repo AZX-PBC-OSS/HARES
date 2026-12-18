@@ -294,6 +294,7 @@ pub fn make_spec(
         reject_nulled_value(key, value)?;
     }
     Ok(EquipmentSpec {
+        distribution_system_idref: None,
         name: canonical_name.to_string(),
         instance_name: Some(instance_name.to_string()),
         fuel_type,

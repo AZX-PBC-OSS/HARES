@@ -60,6 +60,7 @@ fn ashp_heater_config() -> EquipmentConfig {
     let typed = HeatPumpHeaterConfig {
         reject_unknown_keys: RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,

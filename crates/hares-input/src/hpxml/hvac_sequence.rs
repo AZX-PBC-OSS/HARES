@@ -70,7 +70,7 @@ fn is_ideal_hvac_heating_node(heating: &XmlNode) -> bool {
 
 /// The `DistributionSystem/@idref` a heating or cooling system references,
 /// when it declares one.
-fn distribution_idref(system: &XmlNode) -> Option<&str> {
+pub(super) fn distribution_idref(system: &XmlNode) -> Option<&str> {
     system
         .child(&DISTRIBUTION_SYSTEM)
         .and_then(|node| node.attrs.get("idref"))

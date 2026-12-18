@@ -1066,6 +1066,7 @@ pub(crate) fn merged_equipment_config(
         zip_params,
         typed_config: spec.typed_config.clone(),
         system_id: spec.system_id.clone(),
+        distribution_system_idref: spec.distribution_system_idref.clone(),
         related_hvac_idref: spec.related_hvac_idref.clone(),
         primary_role: spec.primary_role.clone(),
         heating_setpoint_source: spec.heating_setpoint_source.clone(),
@@ -2736,6 +2737,7 @@ pub(super) mod tests {
 
     fn gas_furnace_spec() -> hares_input::EquipmentSpec {
         let typed_cfg = GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: Some(7),
             zone_id: Some(1),
             capacity_w: 12_000.0,
@@ -2756,6 +2758,7 @@ pub(super) mod tests {
             .cloned()
             .expect("furnace config object");
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Gas Furnace".to_string(),
             fuel_type: FuelType::Gas,
@@ -2848,6 +2851,7 @@ pub(super) mod tests {
             .cloned()
             .expect("HRV config object");
         let spec = hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "HRV".to_string(),
             fuel_type: FuelType::Electric,
@@ -3153,6 +3157,7 @@ pub(super) mod tests {
             ..IdealHvacConfig::default()
         };
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Ideal HVAC".to_string(),
             fuel_type: FuelType::Electric,
@@ -3728,6 +3733,7 @@ pub(super) mod tests {
         let mut typed_overrides = serde_json::Map::new();
         typed_overrides.insert("capacity_w".to_string(), json!(override_kw * 1000.0));
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "PV".to_string(),
             fuel_type: FuelType::Electric,
@@ -3806,6 +3812,7 @@ pub(super) mod tests {
         let mut typed_overrides = serde_json::Map::new();
         typed_overrides.insert("fuel_type".to_string(), json!("natural gas"));
         let mut spec = hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Gas Water Heater".to_string(),
             fuel_type: FuelType::Gas,
@@ -3897,6 +3904,7 @@ pub(super) mod tests {
             .expect("gas water heater config object");
         typed_overrides.insert("fuel_type".to_string(), json!("ban gas"));
         let mut spec = hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: Some("Hot Water".to_string()),
             name: "Gas Water Heater".to_string(),
             fuel_type: FuelType::Gas,
@@ -3976,6 +3984,7 @@ pub(super) mod tests {
         let mut typed_overrides = serde_json::Map::new();
         typed_overrides.insert(field.to_string(), value);
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: type_name.to_string(),
             fuel_type: FuelType::Electric,
@@ -4190,6 +4199,7 @@ pub(super) mod tests {
     fn heat_pump_heater_spec_with_backup_fuel(fuel: FuelType) -> hares_input::EquipmentSpec {
         let typed_cfg = hares_equipment::HeatPumpHeaterConfig {
             common: hares_equipment::HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 backup_fuel: Some(fuel),
@@ -4203,6 +4213,7 @@ pub(super) mod tests {
             .cloned()
             .expect("heater config object");
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "ASHP Heater".to_string(),
             fuel_type: FuelType::Electric,
@@ -4237,6 +4248,7 @@ pub(super) mod tests {
             .cloned()
             .expect("heater config object");
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "ASHP Heater".to_string(),
             fuel_type: FuelType::Electric,
@@ -4294,6 +4306,7 @@ pub(super) mod tests {
             .cloned()
             .expect("dehumidifier config object");
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Dehumidifier".to_string(),
             fuel_type: FuelType::Electric,
@@ -4366,6 +4379,7 @@ pub(super) mod tests {
         reconciliations: Vec<SetpointReconciliation>,
     ) -> hares_input::EquipmentSpec {
         let typed_cfg = GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: Some(7),
             zone_id: Some(1),
             capacity_w: 12_000.0,
@@ -4393,6 +4407,7 @@ pub(super) mod tests {
         .unwrap();
         eq_cfg.setpoints_reconciled = Some(reconciliations);
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Gas Furnace".to_string(),
             fuel_type: FuelType::Gas,
@@ -4466,6 +4481,7 @@ pub(super) mod tests {
             .expect("the furnace's typed config reads");
         let source_config = |cooling_source: ScheduleSourceConfig| {
             let typed_cfg = GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 setpoint: HvacSetpointConfig {
                     heating_setpoint_c: Some(26.0),
                     cooling_setpoint_source: Some(cooling_source),
@@ -4585,6 +4601,7 @@ pub(super) mod tests {
         // seeded at 26 C and the surviving cooling schedule's coldest step is
         // 18 C, a crossing the scan must not attribute to the constant.
         let seeded = GasFurnaceConfig {
+            design_airflow_m3_s: None,
             setpoint: HvacSetpointConfig {
                 heating_setpoint_c: Some(26.0),
                 heating_setpoint_source: Some(profile(26.0)),
@@ -4755,6 +4772,7 @@ pub(super) mod tests {
 
     fn raw_ashp_spec() -> hares_input::EquipmentSpec {
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "ASHP Heater".to_string(),
             fuel_type: FuelType::Electric,
@@ -7137,6 +7155,7 @@ pub(super) mod tests {
             unreachable!()
         };
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: class.to_string(),
             fuel_type: FuelType::Electric,
@@ -7778,6 +7797,7 @@ pub(super) mod tests {
     /// below add.
     fn typed_payload_spec(type_name: &str, data: Map<String, Value>) -> hares_input::EquipmentSpec {
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: type_name.to_string(),
             fuel_type: FuelType::Electric,
@@ -8081,6 +8101,7 @@ pub(super) mod tests {
         )
         .expect("the config is well-formed");
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Tankless Water Heater".to_string(),
             fuel_type: FuelType::Gas,
@@ -8145,6 +8166,7 @@ pub(super) mod tests {
         )
         .expect("the config is well-formed");
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Gas Water Heater".to_string(),
             fuel_type: FuelType::Gas,
@@ -8192,6 +8214,7 @@ pub(super) mod tests {
     /// bag.
     fn override_test_spec(class: &str) -> hares_input::EquipmentSpec {
         let base = hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: class.to_string(),
             fuel_type: FuelType::Electric,
@@ -8224,6 +8247,7 @@ pub(super) mod tests {
             }
         };
         hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             typed_config: Some(hares_equipment::EquipmentConfig::with_payload(
                 "test".to_string(),
                 class.to_string(),

@@ -1406,6 +1406,20 @@ impl HeatPumpHeaterCore {
                 0.0
             };
         }
+        let own_max_airflow_m3_s = self.hvac.config.airflow_m3_s_per_w
+            * self
+                .hvac
+                .config
+                .heating_capacities_w
+                .last()
+                .copied()
+                .unwrap_or(0.0);
+        self.hvac.config.design_airflow_m3_s =
+            super::super::core_config::resolve_design_airflow_m3_s(
+                config.name.as_str(),
+                cfg.common.design_airflow_m3_s,
+                own_max_airflow_m3_s,
+            )?;
 
         self.hvac.update_zone_heat_fractions()?;
         self.hvac.rebuild_thermal_ports(&mut self.ports, false);
@@ -2906,7 +2920,12 @@ impl HeatPumpHeaterCore {
         } else {
             0.0
         };
-        let airflow_m3_s = self.hvac.airflow_m3_s_for_capacity_w(stage_capacity_w);
+        let fan_stage_capacity_w = if self.operating_mode == OperatingMode::HeatingER {
+            self.er_only_fan_capacity_w(stage_capacity_w)
+        } else {
+            stage_capacity_w
+        };
+        let airflow_m3_s = self.hvac.airflow_m3_s_for_capacity_w(fan_stage_capacity_w);
         let mut fan_power_w = if let Some(point) = discrete_operating_point {
             point.discrete.map_or(0.0, |bracket| bracket.fan_power_w)
         } else {
@@ -4117,16 +4136,28 @@ impl HeatPumpHeaterCore {
         self.staged_indoor_fan_power_w(stage_capacity_w)
     }
 
+    /// The full primary heating design capacity the ER-only blower runs at,
+    /// falling back to the selected stage when the ladder is empty.
+    fn er_only_fan_capacity_w(&self, stage_capacity_w: f64) -> f64 {
+        self.hvac
+            .config
+            .heating_capacities_w
+            .last()
+            .copied()
+            .unwrap_or(stage_capacity_w)
+    }
+
     /// The indoor fan's electric draw in the compressor-off (ER-only) branch,
-    /// where the fan follows the delivered backup load. Mirrors the
-    /// `compute_step` part-load ratio and fan composition for that case.
+    /// where the fan follows the delivered backup load at the full primary
+    /// heating design airflow. Mirrors the `compute_step` part-load ratio and
+    /// fan composition for that case.
     fn er_only_fan_draw_w(&self, requested_w: f64, stage_capacity_w: f64) -> f64 {
         let plr = if self.backup_capacity_w > 0.0 {
             (requested_w / self.backup_capacity_w).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        self.staged_indoor_fan_power_w(stage_capacity_w) * plr
+        self.staged_indoor_fan_power_w(self.er_only_fan_capacity_w(stage_capacity_w)) * plr
     }
 
     /// Whether the step delivers any heat for the given ideal request (the
@@ -4318,7 +4349,7 @@ impl HeatPumpHeaterCore {
             && self.backup_survives_power_limit(
                 env,
                 self.backup_capacity_w,
-                self.staged_indoor_fan_power_w(selection.stage_capacity_w),
+                self.er_only_fan_draw_w(self.backup_capacity_w, selection.stage_capacity_w),
                 defrost,
             )
     }
@@ -5012,6 +5043,7 @@ mod tests {
         HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -5083,6 +5115,7 @@ mod tests {
         HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -8631,6 +8664,7 @@ mod tests {
     fn er_stages_validation_rejects_zero() {
         let cfg = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 er_stages: 0,
@@ -8649,6 +8683,7 @@ mod tests {
     fn er_stages_validation_rejects_five() {
         let cfg = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 er_stages: 5,
@@ -10635,6 +10670,7 @@ mod tests {
 
         let cfg = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 zone_id: Some(1),
@@ -10673,6 +10709,7 @@ mod tests {
         use crate::config::EquipmentTypedConfig;
         let mut typed = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 zone_id: Some(1),
@@ -13399,6 +13436,7 @@ mod tests {
             HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     charge_defect_ratio,
@@ -14191,6 +14229,173 @@ mod tests {
         assert_eq!(eq.core.hvac.config.biquadratic_x1_bounds, (16.0, 26.0));
         assert_eq!(eq.core.hvac.config.stage_ff_bounds, Some(vec![(0.6, 1.2)]));
     }
+
+    fn heater_test_ports() -> PortSlots {
+        PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        }
+    }
+
+    #[test]
+    fn heater_design_airflow_defaults_to_own_max_and_rejects_invalid_values() {
+        let environment = env(18.0, 5.0, 0.003);
+        let cfg = heater_config();
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &environment).expect("ASHP heater inits");
+        let own_max = eq.core.hvac.config.airflow_m3_s_per_w * 8_000.0;
+        assert!(
+            (eq.core.hvac.config.design_airflow_m3_s - own_max).abs() < 1e-15,
+            "an absent heater design airflow must default to own max: expected {own_max}, got {}",
+            eq.core.hvac.config.design_airflow_m3_s
+        );
+
+        for bad in [0.0, -1.0, own_max * 0.5] {
+            let bad_cfg = heater_config_with(|typed| {
+                typed.common.design_airflow_m3_s = Some(bad);
+            });
+            let mut eq = ASHPHeater::new(bad_cfg.clone());
+            let err = eq
+                .init(&bad_cfg, &environment)
+                .expect_err("an invalid heater design airflow must fail closed");
+            assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+        }
+
+        let mut typed = heater_config()
+            .typed::<HeatPumpHeaterConfig>()
+            .expect("heater config deserializes");
+        typed.common.design_airflow_m3_s = Some(f64::NAN);
+        let err = typed
+            .validate()
+            .expect_err("a non-finite heater design airflow must fail validation");
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+
+        let explicit = own_max * 1.5;
+        let explicit_cfg = heater_config_with(|typed| {
+            typed.common.design_airflow_m3_s = Some(explicit);
+        });
+        let mut eq = ASHPHeater::new(explicit_cfg.clone());
+        eq.init(&explicit_cfg, &environment)
+            .expect("an explicit heater design airflow above own max is accepted");
+        assert_eq!(eq.core.hvac.config.design_airflow_m3_s, explicit);
+    }
+
+    #[test]
+    fn er_only_uses_full_primary_heating_airflow_while_hp_and_er_uses_selected_stage() {
+        let cfg = heater_config_with(|typed| {
+            typed.common.heating_capacity_w = None;
+            typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
+            typed.common.stage_heating_eirs = Some(vec![0.33, 0.33]);
+            typed.common.backup_capacity_w = Some(4_000.0);
+            typed.common.backup_eir = Some(1.0);
+            typed.common.fan_power_w = Some(200.0);
+            typed.common.airflow_m3_s_per_w = Some(4.0e-5);
+            typed.hp_lockout_temp_c = Some(-20.0);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.er_setpoint_offset_c = Some(0.0);
+            typed.defrost = DefrostConfig {
+                control: crate::DefrostControl::Disabled,
+                ..DefrostConfig::default()
+            };
+        });
+        let environment = env(18.0, 5.0, 0.003);
+
+        let mut er_eq = ASHPHeater::new(cfg.clone());
+        er_eq.init(&cfg, &environment).unwrap();
+        er_eq
+            .apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::HeatingER,
+            })
+            .unwrap();
+        assert_eq!(er_eq.update_control(&environment), OperatingMode::HeatingER);
+        er_eq
+            .step(
+                &environment,
+                Duration::from_secs(60),
+                &mut heater_test_ports(),
+            )
+            .unwrap();
+        assert!(
+            (er_eq.telemetry().get(tk::FAN_KW).unwrap() - 200.0).abs() < 1e-6,
+            "ER-only must run the full primary design airflow fan draw, got {:?}",
+            er_eq.telemetry().get(tk::FAN_KW)
+        );
+
+        let mut hp_eq = ASHPHeater::new(cfg.clone());
+        hp_eq.init(&cfg, &environment).unwrap();
+        hp_eq
+            .apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::HeatingHPAndER,
+            })
+            .unwrap();
+        assert_eq!(
+            hp_eq.update_control(&environment),
+            OperatingMode::HeatingHPAndER
+        );
+        hp_eq.core.hvac.runtime.last_speed_index = 0;
+        hp_eq.core.hvac.runtime.last_speed_frac = 0.0;
+        hp_eq
+            .step(
+                &environment,
+                Duration::from_secs(60),
+                &mut heater_test_ports(),
+            )
+            .unwrap();
+        assert!(
+            (hp_eq.telemetry().get(tk::FAN_KW).unwrap() - 25.0).abs() < 1e-6,
+            "HeatingHPAndER must keep the selected Stage-0 compressor airflow fan draw, got {:?}",
+            hp_eq.telemetry().get(tk::FAN_KW)
+        );
+    }
+
+    #[test]
+    fn er_only_delivery_preview_uses_full_primary_fan_heat() {
+        let cfg = heater_config_with(|typed| {
+            typed.common.heating_capacity_w = None;
+            typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
+            typed.common.stage_heating_eirs = Some(vec![0.33, 0.33]);
+            typed.common.backup_capacity_w = Some(4_000.0);
+            typed.common.backup_eir = Some(1.0);
+            typed.common.fan_power_w = Some(200.0);
+            typed.common.airflow_m3_s_per_w = Some(4.0e-5);
+            typed.hp_lockout_temp_c = Some(10.0);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.er_setpoint_offset_c = Some(0.0);
+            typed.defrost = DefrostConfig {
+                control: crate::DefrostControl::Disabled,
+                ..DefrostConfig::default()
+            };
+        });
+        let mut cfg = cfg;
+        cfg.test_extras_mut()
+            .insert("use_ideal_capacity".to_string(), true.into());
+        let environment = env(18.0, 0.0, 0.0);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::PowerLimit {
+            max_power_w: 2_050.0,
+            ramp_rate_w_per_s: None,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::HeatingER,
+        })
+        .unwrap();
+        eq.prepare_control(&environment);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 2_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert!(
+            !eq.preview_hvac_call(&environment),
+            "the ER-only preview must charge the full primary fan heat against the power limit"
+        );
+        assert!(
+            !eq.ideal_capacity_has_delivery(&environment, 21.0, 2_000.0),
+            "the solved-request predicate must charge the same full primary fan heat"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -14267,6 +14472,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
@@ -14507,6 +14713,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
@@ -14717,6 +14924,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
@@ -14859,6 +15067,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
@@ -14959,6 +15168,7 @@ mod ideal_capacity_tests {
         let mut typed = crate::HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: crate::HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -15618,6 +15828,7 @@ mod ideal_capacity_tests {
             "ASHP Heater".to_string(),
             HeatPumpHeaterConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -15920,6 +16131,7 @@ mod ideal_capacity_tests {
             class.to_string(),
             crate::HeatPumpHeaterConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     zone_id: Some(1),
                     heating_capacity_w: Some(hp_w),
                     heating_eir: Some(0.33),
@@ -15966,6 +16178,7 @@ mod ideal_capacity_tests {
             "ASHP Heater".to_string(),
             crate::HeatPumpHeaterConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     zone_id: Some(1),
                     heating_eir: Some(0.33),
                     stage_heating_capacities_w: Some(vec![5_000.0, 10_000.0]),

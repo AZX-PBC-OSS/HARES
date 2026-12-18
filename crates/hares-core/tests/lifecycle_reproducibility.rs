@@ -387,6 +387,7 @@ fn event_start_rate_follows_the_normalization_at_every_resolution() {
         // on the committed ResStock sample dwelling (the stream keyed on
         // the load's identity as every event load's is).
         let spec = EquipmentSpec {
+            distribution_system_idref: None,
             name: "EventBasedLoad".to_string(),
             instance_name: None,
             fuel_type: FuelType::Electric,

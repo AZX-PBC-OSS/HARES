@@ -112,6 +112,7 @@ pub fn electric_furnace_config(name: &str) -> EquipmentConfig {
         name.to_string(),
         "Electric Furnace".to_string(),
         ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             eir: 1.0,

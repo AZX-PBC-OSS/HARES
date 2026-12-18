@@ -385,7 +385,8 @@ fn compressor_pair_hooks_forward_through_the_registry_wrapper() {
 
 #[test]
 fn ground_and_water_source_heaters_reject_explicit_crankcase_heater() {
-    let cases: [(&str, fn(EquipmentConfig) -> Box<dyn Equipment>); 2] = [
+    type HeaterFactory = fn(EquipmentConfig) -> Box<dyn Equipment>;
+    let cases: [(&str, HeaterFactory); 2] = [
         ("GSHP Heater", |cfg| Box::new(GshpHeater::new(cfg))),
         ("WSHP Heater", |cfg| Box::new(WshpHeater::new(cfg))),
     ];

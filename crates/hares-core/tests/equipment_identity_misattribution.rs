@@ -333,6 +333,7 @@ fn malformed_equipment_id_rejection_names_the_received_value() {
     let mut blueprint =
         hares_core::dwelling::DwellingBlueprintBuilder::from_config(config).expect("blueprint");
     let mut spec = hares_input::EquipmentSpec {
+        distribution_system_idref: None,
         name: "Dehumidifier".to_string(),
         instance_name: None,
         fuel_type: FuelType::Electric,
@@ -404,6 +405,7 @@ fn equipment_named_total_at_build_time_never_silences_the_aggregate_total() {
     );
     blueprint
         .add_equipment_spec(hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             name: "Dehumidifier".to_string(),
             instance_name: Some("Total".to_string()),
             fuel_type: FuelType::Electric,

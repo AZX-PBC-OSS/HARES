@@ -48,6 +48,10 @@ pub struct EquipmentSpec {
     pub typed_config: Option<hares_equipment::EquipmentConfig>,
     /// HPXML SystemIdentifier/@id from the source element, for cross-referencing.
     pub system_id: Option<String>,
+    /// HPXML `DistributionSystem/@idref` the system references, for pairing
+    /// furnace and central air-conditioner air handlers that share one
+    /// distribution system.
+    pub distribution_system_idref: Option<String>,
     /// HPXML RelatedHVACSystem/@idref from WaterHeatingSystem elements.
     pub related_hvac_idref: Option<String>,
     /// HPXML `<PrimarySystems>` designation: `"heating"` or `"cooling"` for the
@@ -376,6 +380,7 @@ pub(crate) fn build_spec(
         zip_params,
         typed_config: None,
         system_id: None,
+        distribution_system_idref: None,
         related_hvac_idref: None,
         primary_role: None,
         hvac_sequence_rank: None,
@@ -416,6 +421,7 @@ where
         typed_overrides: serde_json::Map::new(),
         typed_config: Some(typed_config),
         system_id: None,
+        distribution_system_idref: None,
         related_hvac_idref: None,
         primary_role: None,
         hvac_sequence_rank: None,

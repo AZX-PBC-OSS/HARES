@@ -5,6 +5,7 @@ pub mod blueprint;
 mod bus_topology;
 mod checkpointing;
 mod companion_interlock;
+mod design_airflow;
 pub use checkpointing::PreparedDwellingRestore;
 pub(crate) mod conversions;
 mod dispatcher;
@@ -3593,26 +3594,38 @@ fn assemble_from_blueprint_with_seed(
     // value.
     let electrical_service = bp.electrical_service;
     let mut hvac_stage_tables: HashMap<String, hares_input::HvacStageTable> = HashMap::new();
-    for ((spec, rng_identity), &autosize) in equipment_specs
-        .iter()
-        .zip(&rng_identities)
-        .zip(&hvac_autosize)
-    {
+    // One config generation per equipment: the merged config (the spec's
+    // typed payload with the dwelling-level overrides applied and validated
+    // against the typed struct; a blueprint-added spec's own parameters
+    // landed in its payload at add time) is what the constructor and `init`
+    // both read, so every constructor-time decision sees the same config the
+    // step's flows follow. All configs are merged first so the shared blower
+    // design airflow resolves once from the final effective configs before
+    // any equipment is constructed.
+    let mut prepared_configs: Vec<design_airflow::PreparedAirflowConfig> = Vec::new();
+    for (spec_index, spec) in equipment_specs.iter().enumerate() {
         if HANDLED_OUTSIDE_REGISTRY.contains(&spec.name.as_str()) {
             continue;
         }
-        // One config generation per equipment: the merged config (the
-        // spec's typed payload with the dwelling-level overrides applied
-        // and validated against the typed struct; a blueprint-added spec's
-        // own parameters landed in its payload at add time) is what the
-        // constructor and `init` both read, so every constructor-time
-        // decision sees the same config the step's flows follow.
-        let mut merged_cfg = merged_equipment_config(spec, &override_root)?;
-        if let Some(table) = hares_input::HvacStageTable::from_spec_and_effective_config(
+        let merged_cfg = merged_equipment_config(spec, &override_root)?;
+        let stage_table = hares_input::HvacStageTable::from_spec_and_effective_config(
             spec,
             &merged_cfg,
-            autosize,
-        )? {
+            hvac_autosize[spec_index],
+        )?;
+        prepared_configs.push(design_airflow::PreparedAirflowConfig {
+            spec_index,
+            config: merged_cfg,
+            stage_table,
+        });
+    }
+    design_airflow::resolve_shared_design_airflow(&equipment_specs, &mut prepared_configs);
+    for prepared in prepared_configs {
+        let spec_index = prepared.spec_index;
+        let spec = &equipment_specs[spec_index];
+        let rng_identity = &rng_identities[spec_index];
+        let mut merged_cfg = prepared.config;
+        if let Some(table) = prepared.stage_table {
             let display = spec.effective_instance_name();
             hvac_stage_tables.insert(display.to_string(), table);
         }
@@ -14680,6 +14693,7 @@ occupancy = 1.0
     fn dwelling_equipment_creation_errors_on_unknown_class() {
         let registry = EquipmentRegistry::new();
         let spec = hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Imaginary Widget".to_string(),
             fuel_type: hares_types::FuelType::Electric,

@@ -45,8 +45,8 @@ pub use heat_pump_config::{
 };
 pub use hvac_core::{
     AIRFLOW_CENTRAL_AC_M3_S_PER_W, AIRFLOW_HEATING_M3_S_PER_W, AIRFLOW_MSHP_COOLING_M3_S_PER_W,
-    AIRFLOW_ROOM_AC_M3_S_PER_W, HvacConfig, HvacControlState, HvacEquipment, HvacEquipmentType,
-    HvacRuntimeState, MAX_SPEEDS,
+    AIRFLOW_ROOM_AC_M3_S_PER_W, CC_CHARGE_DEFECT, HvacConfig, HvacControlState, HvacEquipment,
+    HvacEquipmentType, HvacRuntimeState, MAX_SPEEDS,
 };
 pub use speed_control::{
     SpeedControlMode, SpeedSelection, StartupConfig, capacity_fractions_for,

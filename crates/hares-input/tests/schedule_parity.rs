@@ -59,6 +59,7 @@ fn make_spec_annual_kwh(name: &str, annual_kwh: f64) -> EquipmentSpec {
         Value::from(annual_kwh * 3.6e6),
     );
     EquipmentSpec {
+        distribution_system_idref: None,
         instance_name: None,
         name: name.to_string(),
         fuel_type: FuelType::Electric,
@@ -86,6 +87,7 @@ fn make_spec_with_duty_cycle(name: &str, annual_kwh: f64, duty_cycle: f64) -> Eq
     );
     parameters.insert("duty_cycle_fraction".to_string(), Value::from(duty_cycle));
     EquipmentSpec {
+        distribution_system_idref: None,
         instance_name: None,
         name: name.to_string(),
         fuel_type: FuelType::Electric,

@@ -33,7 +33,7 @@ use super::building::{
 };
 use super::equipment::{EquipmentSpec, build_spec, fuel_type_label};
 use super::hvac_sequence::{
-    compute_hvac_sequence_ranks, heat_pump_backup_ids, is_heat_pump_backup,
+    compute_hvac_sequence_ranks, distribution_idref, heat_pump_backup_ids, is_heat_pump_backup,
     is_ideal_hvac_heating_type, validate_aggregate_load_fraction,
 };
 use super::hvac_values::{EfficiencyChannel, HvacEfficiency, HvacSystem, HvacSystemKind};
@@ -90,11 +90,18 @@ fn airflow_defect_multiplier(params: &Map<String, Value>) -> f64 {
         .unwrap_or(1.0)
 }
 
-fn airflow_m3_s_per_w_from_explicit_cfm(
+fn airflow_m3_s_per_w_from_params(
     params: &Map<String, Value>,
     key: &str,
     capacity_w: f64,
 ) -> Option<f64> {
+    if let Some(value) = params
+        .get("airflow_m3_s_per_w")
+        .or_else(|| params.get("duct_airflow_m3_s_per_w"))
+        .and_then(Value::as_f64)
+    {
+        return Some(value);
+    }
     if !capacity_w.is_finite() || capacity_w <= 0.0 {
         return None;
     }
@@ -378,11 +385,13 @@ pub fn rebuild_hvac_typed_config(
         "Air Conditioner" => try_build_central_ac_config(name, params, duct_params),
         "Room AC" => try_build_room_ac_config(name, params),
         "ASHP Heater" | "MSHP Heater" => {
-            let is_mini_split = name.starts_with("MSHP");
+            let is_mini_split = name.starts_with("MSHP")
+                || params.get("is_mini_split").and_then(Value::as_bool) == Some(true);
             try_build_heat_pump_heater_config(name, params, duct_params, is_mini_split)
         }
         "ASHP Cooler" | "MSHP Cooler" => {
-            let is_mini_split = name.starts_with("MSHP");
+            let is_mini_split = name.starts_with("MSHP")
+                || params.get("is_mini_split").and_then(Value::as_bool) == Some(true);
             try_build_heat_pump_cooler_config(name, params, duct_params, is_mini_split)
         }
         "GSHP Heater" | "WSHP Heater" => {
@@ -409,6 +418,11 @@ pub(crate) enum DxAxis {
 /// Whether the runtime treats this spec as a mini-split.
 pub(crate) fn is_mini_split_spec(spec: &EquipmentSpec) -> bool {
     matches!(spec.name.as_str(), "MSHP Cooler" | "MSHP Heater")
+        || spec
+            .parameters
+            .get("is_mini_split")
+            .and_then(Value::as_bool)
+            == Some(true)
         || (spec.name == "Air Conditioner"
             && spec.parameters.get("system_type").and_then(Value::as_str) == Some("mini-split"))
 }
@@ -811,6 +825,9 @@ fn materialize_typed_dx_parameters(spec: &mut EquipmentSpec, axis: DxAxis) {
         "speed_control_mode",
         "min_compressor_fraction",
         "system_type",
+        "is_mini_split",
+        "compressor_pair_id",
+        "design_airflow_m3_s",
         "shr",
         "biquadratic_x1_min",
         "biquadratic_x1_max",
@@ -2171,10 +2188,9 @@ fn try_build_gas_furnace_config(
     let (fan_power_w, fan_power_w_per_m3_s) =
         furnace_fan_power_from_params(params, name, "Gas Furnace")?;
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "heating_airflow_cfm", capacity_w)
-            .unwrap_or_else(|| {
-                350.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params)
-            });
+        airflow_m3_s_per_w_from_params(params, "heating_airflow_cfm", capacity_w).unwrap_or_else(
+            || 350.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params),
+        );
     let fraction_load_served = params.get("fraction_load_served").and_then(Value::as_f64);
     let mut ducts = compute_duct_config(
         duct_params,
@@ -2191,6 +2207,7 @@ fn try_build_gas_furnace_config(
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let cfg = GasFurnaceConfig {
+        design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
         equipment_id: None,
         zone_id,
         afue,
@@ -2239,10 +2256,9 @@ fn try_build_electric_furnace_config(
     let (fan_power_w, fan_power_w_per_m3_s) =
         furnace_fan_power_from_params(params, name, "Electric Furnace")?;
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "heating_airflow_cfm", capacity_w)
-            .unwrap_or_else(|| {
-                350.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params)
-            });
+        airflow_m3_s_per_w_from_params(params, "heating_airflow_cfm", capacity_w).unwrap_or_else(
+            || 350.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params),
+        );
     let fraction_load_served = params.get("fraction_load_served").and_then(Value::as_f64);
     let mut ducts = compute_duct_config(
         duct_params,
@@ -2259,6 +2275,7 @@ fn try_build_electric_furnace_config(
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let cfg = ElectricFurnaceConfig {
+        design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
         equipment_id: None,
         zone_id,
         eir,
@@ -2630,10 +2647,9 @@ fn try_build_central_ac_config(
     let fraction_load_served = params.get("fraction_load_served").and_then(Value::as_f64);
     let curve_bounds = extract_curve_bounds(params);
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "cooling_airflow_cfm", capacity_w)
-            .unwrap_or_else(|| {
-                400.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params)
-            });
+        airflow_m3_s_per_w_from_params(params, "cooling_airflow_cfm", capacity_w).unwrap_or_else(
+            || 400.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params),
+        );
     let duct = compute_duct_config(
         duct_params,
         duct_dse_capacity(fraction_load_served, capacity_w),
@@ -2648,6 +2664,7 @@ fn try_build_central_ac_config(
 
     let zone_id = zone_id_from_params(params);
     let cfg = CentralAirConditionerConfig {
+        design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
         plf_cd: params.get("plf_cd").and_then(Value::as_f64),
         speed_control_mode: speed_control_mode_from_params(params, false),
         equipment_id: None,
@@ -2784,15 +2801,15 @@ fn try_build_room_ac_config(
 
     let curve_bounds = extract_curve_bounds(params);
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "cooling_airflow_cfm", capacity_w)
-            .unwrap_or_else(|| {
-                320.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params)
-            });
+        airflow_m3_s_per_w_from_params(params, "cooling_airflow_cfm", capacity_w).unwrap_or_else(
+            || 320.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params),
+        );
     let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
     let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let cfg = RoomAcConfig {
+        design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
         plf_cd: params.get("plf_cd").and_then(Value::as_f64),
         equipment_id: None,
         zone_id,
@@ -3018,14 +3035,15 @@ fn try_build_heat_pump_heater_config(
     let curve_bounds = extract_curve_bounds(params);
     let ref_cap_w = heating_capacity_w.or(cooling_capacity_w).unwrap_or(0.0);
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "heating_airflow_cfm", ref_cap_w)
-            .unwrap_or_else(|| {
+        airflow_m3_s_per_w_from_params(params, "heating_airflow_cfm", ref_cap_w).unwrap_or_else(
+            || {
                 (if is_mini_split {
                     312.0_f64 * CFM_TO_M3_S / W_PER_TON
                 } else {
                     400.0_f64 * CFM_TO_M3_S / W_PER_TON
                 }) * airflow_defect_multiplier(params)
-            });
+            },
+        );
     let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
     let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
@@ -3057,6 +3075,7 @@ fn try_build_heat_pump_heater_config(
     let cfg = HeatPumpHeaterConfig {
         reject_unknown_keys: hares_equipment::RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
             plf_cd: params.get("plf_cd").and_then(Value::as_f64),
             speed_control_mode: speed_control_mode_from_params(params, true),
             compressor_pair_id: params
@@ -3311,14 +3330,15 @@ fn try_build_heat_pump_cooler_config(
     let curve_bounds = extract_curve_bounds(params);
     let ref_cap_w = cooling_capacity_w.or(heating_capacity_w).unwrap_or(0.0);
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "cooling_airflow_cfm", ref_cap_w)
-            .unwrap_or_else(|| {
+        airflow_m3_s_per_w_from_params(params, "cooling_airflow_cfm", ref_cap_w).unwrap_or_else(
+            || {
                 (if is_mini_split {
                     312.0_f64 * CFM_TO_M3_S / W_PER_TON
                 } else {
                     400.0_f64 * CFM_TO_M3_S / W_PER_TON
                 }) * airflow_defect_multiplier(params)
-            });
+            },
+        );
     let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
     let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
@@ -3350,6 +3370,7 @@ fn try_build_heat_pump_cooler_config(
     let cfg = HeatPumpCoolerConfig {
         reject_unknown_keys: hares_equipment::RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
             plf_cd: params.get("plf_cd").and_then(Value::as_f64),
             speed_control_mode: speed_control_mode_from_params(params, false),
             compressor_pair_id: params
@@ -4009,6 +4030,7 @@ pub(super) fn resolve_hvac(
         let mut spec = build_spec(name, fuel, params, defaults);
         spec.typed_config = typed_config;
         spec.system_id = element_id(heating);
+        spec.distribution_system_idref = distribution_idref(heating).map(str::to_string);
         spec.hvac_sequence_rank = Some(sequence_ranks.heating[heating_idx]);
         spec.hvac_cooling_sequence_rank = sequence_ranks.heating_cooling[heating_idx];
         // A heating system a heat pump names as its separate backup serves
@@ -4232,6 +4254,7 @@ pub(super) fn resolve_hvac(
             cooling_sys_ids.push(id.clone());
         }
         spec.system_id = sys_id;
+        spec.distribution_system_idref = distribution_idref(cooling).map(str::to_string);
         spec.hvac_sequence_rank = Some(sequence_ranks.cooling[cooling_idx]);
         specs.push(spec);
     }
@@ -4634,6 +4657,7 @@ pub(super) fn resolve_hvac(
         );
         heater_spec.typed_config = heater_typed;
         heater_spec.system_id = hp_sys_id.clone();
+        heater_spec.distribution_system_idref = distribution_idref(heat_pump).map(str::to_string);
         heater_spec.hvac_sequence_rank = Some(sequence_ranks.heat_pump_heating[heat_pump_idx]);
         if let Some(ref id) = hp_sys_id {
             heating_sys_ids.push(id.clone());
@@ -4651,6 +4675,7 @@ pub(super) fn resolve_hvac(
             cooling_sys_ids.push(id.clone());
         }
         cooler_spec.system_id = hp_sys_id;
+        cooler_spec.distribution_system_idref = distribution_idref(heat_pump).map(str::to_string);
         cooler_spec.hvac_sequence_rank = Some(sequence_ranks.heat_pump_cooling[heat_pump_idx]);
         specs.push(cooler_spec);
     }
@@ -16134,6 +16159,59 @@ mod tests {
         )
         .expect("fixture HVAC resolves");
         specs
+    }
+
+    #[test]
+    fn furnace_and_central_ac_specs_carry_their_distribution_system_idref() {
+        let systems = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems>
+                    <PrimaryHeatingSystem idref="hs1"/>
+                    <PrimaryCoolingSystem idref="cs1"/>
+                </PrimarySystems>
+                {}{}
+            </HVACPlant></HVAC>"#,
+            gas_furnace_system_xml("hs1", Some("HVACDistribution1"), "1.0"),
+            central_ac_system_xml("cs1", Some("HVACDistribution1"), "1.0"),
+        );
+        let specs = resolve_systems(&systems).expect("a paired furnace and AC resolve");
+        let furnace = specs
+            .iter()
+            .find(|spec| spec.name == "Gas Furnace")
+            .expect("the furnace spec");
+        assert_eq!(
+            furnace.distribution_system_idref.as_deref(),
+            Some("HVACDistribution1"),
+            "the furnace must carry the DistributionSystem idref it references"
+        );
+        let ac = specs
+            .iter()
+            .find(|spec| spec.name == "Air Conditioner")
+            .expect("the central AC spec");
+        assert_eq!(
+            ac.distribution_system_idref.as_deref(),
+            Some("HVACDistribution1"),
+            "the central AC must carry the same DistributionSystem idref"
+        );
+
+        let unpaired = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems>
+                    <PrimaryHeatingSystem idref="hs1"/>
+                    <PrimaryCoolingSystem idref="cs1"/>
+                </PrimarySystems>
+                {}{}
+            </HVACPlant></HVAC>"#,
+            gas_furnace_system_xml("hs1", None, "1.0"),
+            central_ac_system_xml("cs1", None, "1.0"),
+        );
+        let specs = resolve_systems(&unpaired).expect("an unpaired furnace and AC resolve");
+        for spec in &specs {
+            assert_eq!(
+                spec.distribution_system_idref, None,
+                "a system without a DistributionSystem reference must carry None"
+            );
+        }
     }
 
     /// A standalone Central AC or Room AC named `<PrimaryCoolingSystem>` must

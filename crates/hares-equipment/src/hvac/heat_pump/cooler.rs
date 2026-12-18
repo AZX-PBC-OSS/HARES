@@ -146,6 +146,7 @@ impl HpCooler {
             },
             hysteresis_c: hp_cfg.common.hysteresis_c,
             airflow_m3_s_per_w: hp_cfg.common.airflow_m3_s_per_w,
+            design_airflow_m3_s: hp_cfg.common.design_airflow_m3_s,
             fraction_load_served: hp_cfg.common.fraction_cooling_load_served,
             crankcase_heater_w: Some(hp_cfg.crankcase_heater_w.unwrap_or(0.0)),
             crankcase_heater_threshold_c: Some(hp_cfg.crankcase_heater_threshold_c.unwrap_or(
@@ -551,6 +552,7 @@ impl GshpCooler {
             },
             hysteresis_c: hp_cfg.common.hysteresis_c,
             airflow_m3_s_per_w: hp_cfg.common.airflow_m3_s_per_w,
+            design_airflow_m3_s: hp_cfg.common.design_airflow_m3_s,
             fraction_load_served: hp_cfg.common.fraction_cooling_load_served,
             // Ground-source coolers have no crankcase heater; the explicit
             // zero keeps the mapped central-AC default out of the unit.
@@ -1095,6 +1097,7 @@ impl WshpCooler {
             },
             hysteresis_c: hp_cfg.common.hysteresis_c,
             airflow_m3_s_per_w: hp_cfg.common.airflow_m3_s_per_w,
+            design_airflow_m3_s: hp_cfg.common.design_airflow_m3_s,
             fraction_load_served: hp_cfg.common.fraction_cooling_load_served,
             // Water-source coolers have no crankcase heater; the explicit
             // zero keeps the mapped central-AC default out of the unit.
@@ -1542,6 +1545,7 @@ mod tests {
             crate::HeatPumpCoolerConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
@@ -1645,6 +1649,7 @@ mod tests {
             equipment_type.to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
                     enter_water_temp_c: Some(20.0),
@@ -2173,6 +2178,7 @@ mod tests {
             "MSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -2535,6 +2541,7 @@ mod tests {
                 "MSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
@@ -2660,6 +2667,7 @@ mod tests {
             class.to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
@@ -2735,6 +2743,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -2763,6 +2772,7 @@ mod tests {
                     crate::HeatPumpCoolerConfig {
                         reject_unknown_keys: crate::RejectUnknownKeys,
                         common: crate::HeatPumpCommonConfig {
+                            design_airflow_m3_s: None,
                             plf_cd: None,
                             speed_control_mode: None,
                             zone_id: Some(1),
@@ -2800,6 +2810,7 @@ mod tests {
                 "WSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
@@ -2898,6 +2909,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -2938,6 +2950,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -2988,6 +3001,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3008,6 +3022,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3064,6 +3079,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3178,6 +3194,7 @@ mod tests {
                 "GSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         zone_id: Some(1),
                         cooling_capacity_w: Some(8_000.0),
                         cooling_eir: Some(0.33),
@@ -3239,6 +3256,7 @@ mod tests {
                 "GSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         zone_id: Some(1),
                         cooling_capacity_w: Some(8_000.0),
                         cooling_eir: Some(0.33),
@@ -3343,6 +3361,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3404,6 +3423,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3443,6 +3463,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3501,6 +3522,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3641,6 +3663,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -4040,6 +4063,7 @@ mod tests {
             rated_point: None,
         };
         let common = crate::HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             zone_id: Some(1),
             cooling_capacity_w: Some(8_000.0),
             cooling_eir: Some(0.33),
@@ -4092,6 +4116,63 @@ mod tests {
             cooler.drain_warnings(&mut second);
             assert!(second.is_empty(), "{class} must drain its warnings once");
         }
+    }
+
+    #[test]
+    fn cooler_design_airflow_defaults_to_own_max_and_rejects_invalid_values() {
+        let env = cooling_env(24.0, 35.0);
+        let cfg = base_config();
+        let mut eq = HpCooler::ashp_cooler(cfg.clone());
+        eq.init(&cfg, &env).expect("ASHP cooler inits");
+        let own_max = eq.inner.core.hvac.config.airflow_m3_s_per_w * 8_000.0;
+        assert!(
+            (eq.inner.core.hvac.config.design_airflow_m3_s - own_max).abs() < 1e-15,
+            "an absent cooler design airflow must default to own max: expected {own_max}, got {}",
+            eq.inner.core.hvac.config.design_airflow_m3_s
+        );
+
+        for bad in [0.0, -1.0, own_max * 0.5] {
+            let mut typed = cfg
+                .typed::<crate::HeatPumpCoolerConfig>()
+                .expect("cooler config deserializes");
+            typed.common.design_airflow_m3_s = Some(bad);
+            let bad_cfg = EquipmentConfig::from_typed(
+                "HP-Cooler-BAD".to_string(),
+                "ASHP Cooler".to_string(),
+                typed,
+            )
+            .expect("finite invalid values deserialize");
+            let mut eq = HpCooler::ashp_cooler(bad_cfg.clone());
+            let err = eq
+                .init(&bad_cfg, &env)
+                .expect_err("an invalid cooler design airflow must fail closed");
+            assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+        }
+
+        let mut typed = cfg
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .expect("cooler config deserializes");
+        typed.common.design_airflow_m3_s = Some(f64::NAN);
+        let err = typed
+            .validate()
+            .expect_err("a non-finite cooler design airflow must fail validation");
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+
+        let explicit = own_max * 1.25;
+        let mut typed = cfg
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .expect("cooler config deserializes");
+        typed.common.design_airflow_m3_s = Some(explicit);
+        let explicit_cfg = EquipmentConfig::from_typed(
+            "HP-Cooler-Explicit".to_string(),
+            "ASHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = HpCooler::ashp_cooler(explicit_cfg.clone());
+        eq.init(&explicit_cfg, &env)
+            .expect("an explicit cooler design airflow above own max is accepted");
+        assert_eq!(eq.inner.core.hvac.config.design_airflow_m3_s, explicit);
     }
     mod crankcase_tests;
 }

@@ -1442,6 +1442,7 @@ mod tests {
 
     fn spec(name: &str, fuel: FuelType) -> EquipmentSpec {
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: name.to_string(),
             fuel_type: fuel,
@@ -1846,16 +1847,19 @@ mod tests {
         let specs: Vec<EquipmentSpec> = vec![
             // HVAC with compressor (heat pump)
             EquipmentSpec {
+                distribution_system_idref: None,
                 instance_name: Some("ASHP Heater".to_string()),
                 ..spec("ASHP Heater", FuelType::Electric)
             },
             // PV
             EquipmentSpec {
+                distribution_system_idref: None,
                 instance_name: Some("PV".to_string()),
                 ..spec("PV", FuelType::Electric)
             },
             // EV
             EquipmentSpec {
+                distribution_system_idref: None,
                 instance_name: Some("EV".to_string()),
                 ..spec("EV", FuelType::Electric)
             },

@@ -1116,6 +1116,11 @@ impl CoolingCore {
             self.hvac.config.airflow_m3_s_per_w = cfg
                 .airflow_m3_s_per_w
                 .unwrap_or(super::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W);
+            self.hvac.config.design_airflow_m3_s = super::core_config::resolve_design_airflow_m3_s(
+                config.name.as_str(),
+                cfg.design_airflow_m3_s,
+                cfg.capacity_w * self.hvac.config.airflow_m3_s_per_w,
+            )?;
             let default_shr = super::hvac_core::derive_default_shr(
                 Some(self.hvac.config.airflow_m3_s_per_w),
                 Some(cfg.capacity_w),
@@ -1214,6 +1219,11 @@ impl CoolingCore {
                 .copied()
                 .unwrap_or(0.0);
             let fan_flow = self.hvac.config.airflow_m3_s_per_w * rated_cap;
+            self.hvac.config.design_airflow_m3_s = super::core_config::resolve_design_airflow_m3_s(
+                config.name.as_str(),
+                cfg.design_airflow_m3_s,
+                fan_flow,
+            )?;
             let n_speeds = self.hvac.config.cooling_capacities_w.len().min(255) as u8;
             let cap_low = (n_speeds > 1)
                 .then(|| self.hvac.config.cooling_capacities_w.first().copied())
@@ -1980,7 +1990,7 @@ impl CoolingCore {
                 let fan_duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
                 oa_flow_at_fan_duty_m3_s =
                     self.damper_position_fraction * econ.damper.design_oa_flow_m3_s * fan_duty;
-                fan_w += self.hvac.fan_power_w(oa_flow_at_fan_duty_m3_s);
+                fan_w += self.hvac.linear_fan_power_w(oa_flow_at_fan_duty_m3_s);
             }
 
             // Apply compound load multipliers (duty cycle * transient load * DR).
@@ -2599,7 +2609,7 @@ impl CoolingCore {
                 air_properties::moist_air_density_kg_m3,
                 psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K,
             };
-            let fan_power_w = self.hvac.config.fan_power_w_per_m3_s * flow_m3_s_for_fan;
+            let fan_power_w = self.hvac.fan_power_w(flow_m3_s_for_fan);
             let rho = moist_air_density_kg_m3(
                 env.weather.pressure_kpa * 1000.0,
                 zone.temperature_c,
@@ -3754,6 +3764,7 @@ fn typed_ac_test_config(eir: f64) -> EquipmentConfig {
         "AC".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -3890,6 +3901,7 @@ mod tests {
             "AC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -4208,6 +4220,7 @@ mod tests {
             "room_ac_explicit".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -4240,6 +4253,7 @@ mod tests {
             "room_ac_iso_cspf".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: Some(0.25),
                 equipment_id: None,
                 zone_id: Some(1),
@@ -4268,6 +4282,7 @@ mod tests {
             "room_ac_derived".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -4302,6 +4317,7 @@ mod tests {
             "room_ac_fallback".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -4327,6 +4343,7 @@ mod tests {
 
     fn room_ac_defaults() -> RoomAcConfig {
         RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: Some(1),
@@ -7144,6 +7161,7 @@ mod tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -8346,6 +8364,7 @@ mod tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -8900,6 +8919,7 @@ mod tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 charge_defect_ratio,
@@ -9033,6 +9053,7 @@ mod tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -9311,6 +9332,7 @@ mod tests {
     /// Create and init an AirConditioner with a specific `min_oat_cooling_c` and speed mode.
     fn init_ac_with_lockout(min_oat_cooling_c: f64, n_speeds: u8) -> AirConditioner {
         let inner_cfg = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -10435,6 +10457,144 @@ mod tests {
             "the room AC's only stage is its top stage: it reports its declared EIR"
         );
     }
+
+    #[test]
+    fn design_airflow_defaults_to_own_max_and_rejects_invalid_explicit_values() {
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let cfg = ac_config();
+        let mut ac = AirConditioner::new(cfg.clone());
+        ac.init(&cfg, &environment)
+            .expect("default central AC inits");
+        let own_max = ac.core.hvac.config.airflow_m3_s_per_w * 8_000.0;
+        assert!(
+            (ac.core.hvac.config.design_airflow_m3_s - own_max).abs() < 1e-15,
+            "an absent design airflow must default to the unit's own maximum primary airflow:              expected {own_max}, got {}",
+            ac.core.hvac.config.design_airflow_m3_s
+        );
+
+        for bad in [0.0, -1.0, own_max * 0.5] {
+            let cfg = ac_config_with(|typed| typed.design_airflow_m3_s = Some(bad));
+            let mut ac = AirConditioner::new(cfg.clone());
+            let err = ac
+                .init(&cfg, &environment)
+                .expect_err("an invalid explicit design airflow must fail closed");
+            assert!(
+                err.to_string().contains("design_airflow_m3_s"),
+                "the rejection must name design_airflow_m3_s: {err}"
+            );
+        }
+        let mut typed = ac_config()
+            .typed::<CentralAirConditionerConfig>()
+            .expect("the test config deserializes");
+        typed.design_airflow_m3_s = Some(f64::NAN);
+        let err = typed
+            .validate()
+            .expect_err("a non-finite design airflow must fail validation");
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+
+        let explicit = own_max * 1.5;
+        let cfg = ac_config_with(|typed| typed.design_airflow_m3_s = Some(explicit));
+        let mut ac = AirConditioner::new(cfg.clone());
+        ac.init(&cfg, &environment)
+            .expect("an explicit design airflow above own max is accepted");
+        assert_eq!(ac.core.hvac.config.design_airflow_m3_s, explicit);
+
+        let room_cfg = room_ac_config();
+        let mut room = RoomAC::new(room_cfg.clone());
+        room.init(&room_cfg, &environment).expect("room AC inits");
+        let room_own_max = room.core.hvac.config.airflow_m3_s_per_w * 3_500.0;
+        assert!(
+            (room.core.hvac.config.design_airflow_m3_s - room_own_max).abs() < 1e-15,
+            "the room AC's absent design airflow must default to its own maximum"
+        );
+        let room_typed = room_cfg
+            .typed::<RoomAcConfig>()
+            .expect("the room AC config deserializes");
+        let bad_room = EquipmentConfig::from_typed(
+            "RAC-BAD".to_string(),
+            "Room AC".to_string(),
+            RoomAcConfig {
+                design_airflow_m3_s: Some(room_own_max * 0.5),
+                ..room_typed
+            },
+        )
+        .expect("the invalid value is finite so from_typed accepts the payload");
+        let mut room = RoomAC::new(bad_room.clone());
+        let err = room
+            .init(&bad_room, &environment)
+            .expect_err("a room AC design airflow below own max must fail closed");
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+    }
+
+    #[test]
+    fn coil_entering_air_uses_the_cubic_fan_shaft_heat() {
+        let own_max = 8_000.0 * crate::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W;
+        let cfg = ac_config_with(|typed| typed.design_airflow_m3_s = Some(own_max * 2.0));
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let mut ac = AirConditioner::new(cfg.clone());
+        ac.init(&cfg, &environment).expect("central AC inits");
+
+        let zone = &environment.zones[0];
+        let (flow_m3_s, entering_db_c) =
+            ac.core
+                .coil_entering_flow_and_db(8_000.0, zone, &environment);
+        let fpp = ac.core.hvac.config.fan_power_w_per_m3_s;
+        let design = ac.core.hvac.config.design_airflow_m3_s;
+        let ratio = flow_m3_s / design;
+        let cubic_fan_w = fpp * flow_m3_s * ratio * ratio;
+        let rho = hares_physics::air_properties::moist_air_density_kg_m3(
+            environment.weather.pressure_kpa * 1000.0,
+            zone.temperature_c,
+            zone.humidity_ratio.max(0.0),
+        );
+        let mfr = flow_m3_s * rho;
+        let cp = hares_physics::psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0;
+        let expected_db_c = zone.temperature_c + cubic_fan_w / (mfr * cp);
+        assert!(
+            (entering_db_c - expected_db_c).abs() < 1e-12,
+            "coil entering air must include the cubic fan shaft heat: expected {expected_db_c},              got {entering_db_c}"
+        );
+        let linear_db_c = zone.temperature_c + (fpp * flow_m3_s) / (mfr * cp);
+        assert!(
+            (entering_db_c - linear_db_c).abs() > 1e-6,
+            "the fixture must distinguish cubic fan shaft heat from linear"
+        );
+    }
+
+    #[test]
+    fn economizer_oa_damper_penalty_stays_linear_under_cubic_fan_law() {
+        let own_max = 8_000.0 * crate::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W;
+        let cfg = ac_config_with(|typed| {
+            typed.crankcase_heater_w = Some(0.0);
+            typed.design_airflow_m3_s = Some(own_max * 2.0);
+            typed.economizer = Some(economizer_config());
+        });
+        let cool = env_with_oa(26.0, 9.0, 0.005);
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &cool).unwrap();
+        assert_eq!(eq.update_control(&cool), OperatingMode::Cooling);
+        let mut ports = cooling_ports();
+        eq.step(&cool, Duration::from_secs(60), &mut ports).unwrap();
+
+        let oa_flow = eq
+            .telemetry()
+            .get(tk::ECONOMIZER_OA_FLOW_M3_S)
+            .expect("the economizer publishes its outdoor-air flow");
+        let fan_w = eq.telemetry().get(tk::FAN_KW).expect("fan power published");
+        let fpp = eq.core.hvac.config.fan_power_w_per_m3_s;
+        let coil_flow = eq.core.hvac.config.airflow_m3_s_per_w * 8_000.0;
+        let plr = eq.core.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
+        let expected = eq.core.hvac.fan_power_w(coil_flow) * plr + oa_flow * fpp;
+        assert!(
+            (fan_w - expected).abs() < 1e-6,
+            "the economizer damper penalty must stay the linear OA flow increment: expected              {expected} W, got {fan_w} W (oa_flow={oa_flow}, plr={plr})"
+        );
+        let cubic_penalty = eq.core.hvac.fan_power_w(oa_flow);
+        assert!(
+            (oa_flow * fpp - cubic_penalty).abs() > 1.0,
+            "the fixture must distinguish the linear penalty from a cubic flow term"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -10521,6 +10681,7 @@ mod dr_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -11145,6 +11306,7 @@ mod crankcase_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -11256,6 +11418,7 @@ mod crankcase_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -11905,6 +12068,7 @@ mod ideal_capacity_tests {
             "rac".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -11977,6 +12141,7 @@ mod ideal_capacity_tests {
             "rac_fine".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -12034,6 +12199,7 @@ mod ideal_capacity_tests {
             "ac_par".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -12088,6 +12254,7 @@ mod ideal_capacity_tests {
             "rac_par".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -12719,6 +12886,7 @@ mod defaults_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -13372,6 +13540,7 @@ mod speed_selection_parity_tests {
     /// cooling_capacities_w directly so both sides use the same stage values.
     fn make_cooling_core(capacities_w: Vec<f64>) -> CoolingCore {
         let typed = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -13528,6 +13697,7 @@ mod speed_selection_parity_tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -13579,6 +13749,7 @@ mod speed_selection_parity_tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -13633,6 +13804,7 @@ mod speed_selection_parity_tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -13670,6 +13842,7 @@ mod speed_selection_parity_tests {
             "CAC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -13751,6 +13924,7 @@ mod speed_selection_parity_tests {
         n_eir_curves: usize,
     ) -> EquipmentConfig {
         let typed = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,

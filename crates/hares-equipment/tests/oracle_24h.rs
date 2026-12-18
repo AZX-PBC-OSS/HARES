@@ -127,6 +127,7 @@ fn oracle_gas_furnace_24h_constant_heating() {
         "TestFurnace".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w,

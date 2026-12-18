@@ -540,6 +540,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             hares_equipment::HeatPumpCoolerConfig {
                 common: hares_equipment::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(5_000.0),
                     cooling_eir: Some(0.3),
@@ -643,6 +644,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             hares_equipment::HeatPumpCoolerConfig {
                 common: hares_equipment::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(5_000.0),
                     cooling_eir: Some(0.3),

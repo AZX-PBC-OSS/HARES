@@ -133,11 +133,60 @@ fn run_ideal_request(
 }
 
 fn stage_fan_power_w(stage_capacity_w: f64, top_capacity_w: f64) -> f64 {
-    TOP_FAN_POWER_W * stage_capacity_w / top_capacity_w
+    let ratio = stage_capacity_w / top_capacity_w;
+    TOP_FAN_POWER_W * ratio * ratio * ratio
 }
 
 fn delivered_cooling_w(perf: &PerformanceResult) -> f64 {
     perf.sensible_cooling_w + perf.latent_cooling_w
+}
+
+struct BracketAirflows {
+    nominal_low_w: f64,
+    nominal_high_w: f64,
+    corrected_low_w: f64,
+    corrected_high_w: f64,
+}
+
+/// The capacity-weighted stage SHR the bracket must produce at its blended
+/// entering air. The cubic fan affinity law makes the fan shaft-heat rise
+/// depend on the bracket's airflow, so the two stage coils share the blended
+/// nominal stage's entering dry-bulb rather than the endpoint stages' own.
+fn expected_blended_shr(
+    core: &CoolingCore,
+    env: &EnvironmentState,
+    stage_index: usize,
+    flows: BracketAirflows,
+    speed_frac: f64,
+) -> f64 {
+    let zone = &env.zones[0];
+    let blended_nominal_w = if speed_frac > 0.0 {
+        flows.nominal_low_w * (1.0 - speed_frac) + flows.nominal_high_w * speed_frac
+    } else {
+        flows.nominal_low_w
+    };
+    let (_, entering_db_c) = core.coil_entering_flow_and_db(blended_nominal_w, zone, env);
+    let stage_shr = |stage: usize, capacity_w: f64, nominal_w: f64| -> f64 {
+        super::super::calculate_shr(
+            entering_db_c,
+            zone.humidity_ratio,
+            env.weather.pressure_kpa,
+            capacity_w,
+            core.hvac.airflow_m3_s_for_capacity_w(nominal_w),
+            core.ao_for_speed(stage),
+        )
+        .expect("the stage coil solve succeeds")
+        .shr
+    };
+    let shr_low = stage_shr(stage_index, flows.corrected_low_w, flows.nominal_low_w);
+    let shr_high = stage_shr(
+        stage_index + 1,
+        flows.corrected_high_w,
+        flows.nominal_high_w,
+    );
+    (flows.corrected_low_w * (1.0 - speed_frac) * shr_low
+        + flows.corrected_high_w * speed_frac * shr_high)
+        / (flows.corrected_low_w * (1.0 - speed_frac) + flows.corrected_high_w * speed_frac)
 }
 
 /// Two-stage discrete modes blend adjacent stages extensively at mid-bracket:
@@ -169,13 +218,7 @@ fn discrete_two_stage_modes_blend_mid_bracket_extensively_across_timesteps() {
             "{mode:?}: fixture stages must differ for the extensive blend to be observable: \
              shr_lo={shr_lo}, shr_hi={shr_hi}"
         );
-        let weighted_shr =
-            (0.5 * capacities_w[0] * shr_lo + 0.5 * capacities_w[1] * shr_hi) / request_w;
         let intensive_shr = 0.5 * (shr_lo + shr_hi);
-        assert!(
-            (weighted_shr - intensive_shr).abs() > 1e-3,
-            "{mode:?}: the fixture must distinguish capacity-weighted from intensive SHR"
-        );
 
         let expected_compressor_w =
             0.5 * capacities_w[0] * eirs[0] + 0.5 * capacities_w[1] * eirs[1];
@@ -185,6 +228,22 @@ fn discrete_two_stage_modes_blend_mid_bracket_extensively_across_timesteps() {
 
         for dt_min in [5.0, 15.0, 60.0] {
             let (core, perf) = run_ideal_request(&cfg, &env, request_w, dt_min);
+            let weighted_shr = expected_blended_shr(
+                &core,
+                &env,
+                0,
+                BracketAirflows {
+                    nominal_low_w: capacities_w[0],
+                    nominal_high_w: capacities_w[1],
+                    corrected_low_w: capacities_w[0],
+                    corrected_high_w: capacities_w[1],
+                },
+                0.5,
+            );
+            assert!(
+                (weighted_shr - intensive_shr).abs() > 1e-3,
+                "{mode:?}: the fixture must distinguish capacity-weighted from intensive SHR"
+            );
             assert_eq!(
                 core.hvac.runtime.last_speed_index, 0,
                 "{mode:?} dt={dt_min}min: a 6000 W request on [4000, 8000] W brackets at stage 0"
@@ -344,7 +403,7 @@ fn discrete_stage_zero_boundary_runs_full_on_without_power_step() {
     assert_eq!(perf.rtf, 1.0);
     assert!((delivered_cooling_w(&perf) - 4_000.0).abs() < 1e-9);
     assert!((perf.compressor_w - 4_000.0 * 0.25).abs() < 1e-9);
-    assert!((perf.fan_w - 75.0).abs() < 1e-9);
+    assert!((perf.fan_w - stage_fan_power_w(4_000.0, 8_000.0)).abs() < 1e-9);
 
     let (above_core, above_perf) = run_ideal_request(&cfg, &env, 4_000.001, 15.0);
     assert_eq!(above_core.hvac.runtime.plf_state, 1.0);
@@ -411,7 +470,7 @@ fn discrete_ideal_capacity_limit_below_stage_zero_applies_once() {
         delivered_cooling_w(&perf)
     );
     assert!((perf.compressor_w - (2_000.0 * 0.25 / 0.75)).abs() < 1e-9);
-    assert!((perf.fan_w - 37.5).abs() < 1e-9);
+    assert!((perf.fan_w - stage_fan_power_w(4_000.0, 8_000.0) * 0.5).abs() < 1e-9);
 }
 
 /// At or above the top stage the discrete ideal bracket holds the top stage
@@ -506,10 +565,6 @@ fn multi_speed_four_stage_blends_interior_brackets_across_timesteps() {
     ] {
         // The stage SHRs at the two bracket endpoints are observable at their
         // own full-on capacities.
-        let (_, low_perf) = run_ideal_request(&four_stage, &env, cap_lo_w, 15.0);
-        let (_, high_perf) = run_ideal_request(&four_stage, &env, cap_hi_w, 15.0);
-        let weighted_shr =
-            (0.5 * cap_lo_w * low_perf.shr + 0.5 * cap_hi_w * high_perf.shr) / request_w;
         let eir_lo = eirs[expected_index];
         let eir_hi = eirs[expected_index + 1];
         let expected_compressor_w = 0.5 * cap_lo_w * eir_lo + 0.5 * cap_hi_w * eir_hi;
@@ -519,6 +574,18 @@ fn multi_speed_four_stage_blends_interior_brackets_across_timesteps() {
 
         for dt_min in [5.0, 15.0, 60.0] {
             let (core, perf) = run_ideal_request(&four_stage, &env, request_w, dt_min);
+            let weighted_shr = expected_blended_shr(
+                &core,
+                &env,
+                expected_index,
+                BracketAirflows {
+                    nominal_low_w: cap_lo_w,
+                    nominal_high_w: cap_hi_w,
+                    corrected_low_w: cap_lo_w,
+                    corrected_high_w: cap_hi_w,
+                },
+                0.5,
+            );
             assert_eq!(
                 core.hvac.runtime.last_speed_index, expected_index,
                 "{label} dt={dt_min}min: wrong bracket stage"
@@ -589,7 +656,7 @@ fn multi_speed_exact_interior_stage_runs_full_on_without_cycling_penalty() {
         "4000 W at the stage-1 EIR of 0.25 must draw 1000 W, got {} W",
         perf.compressor_w
     );
-    assert!((perf.fan_w - 75.0).abs() < 1e-9);
+    assert!((perf.fan_w - stage_fan_power_w(4_000.0, 8_000.0)).abs() < 1e-9);
 }
 
 /// Ideal discrete brackets interpolate the per-stage capacity and EIR curves
@@ -621,11 +688,6 @@ fn discrete_ideal_brackets_blend_curve_corrected_stages_for_all_modes() {
             Some(NON_UNITY_PLF_CURVE),
             &curve_ratios,
         );
-        let (_, low_perf) = run_ideal_request(&cfg, &env, corrected_lo_cap_w, 15.0);
-        let (_, high_perf) = run_ideal_request(&cfg, &env, corrected_hi_cap_w, 15.0);
-        let weighted_shr = (0.5 * corrected_lo_cap_w * low_perf.shr
-            + 0.5 * corrected_hi_cap_w * high_perf.shr)
-            / request_w;
         let expected_compressor_w =
             0.5 * corrected_lo_cap_w * eir_lo + 0.5 * corrected_hi_cap_w * eir_hi;
         let expected_fan_w = 0.5
@@ -634,6 +696,18 @@ fn discrete_ideal_brackets_blend_curve_corrected_stages_for_all_modes() {
 
         for dt_min in [5.0, 15.0, 60.0] {
             let (core, perf) = run_ideal_request(&cfg, &env, request_w, dt_min);
+            let weighted_shr = expected_blended_shr(
+                &core,
+                &env,
+                0,
+                BracketAirflows {
+                    nominal_low_w: capacities_w[0],
+                    nominal_high_w: capacities_w[1],
+                    corrected_low_w: corrected_lo_cap_w,
+                    corrected_high_w: corrected_hi_cap_w,
+                },
+                0.5,
+            );
             assert_eq!(
                 core.hvac.runtime.last_speed_index, 0,
                 "{mode:?} dt={dt_min}min: the corrected ladder [2000, 8000] W brackets 5000 W \

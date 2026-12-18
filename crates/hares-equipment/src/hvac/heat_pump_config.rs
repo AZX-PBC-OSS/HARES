@@ -5,6 +5,7 @@ use tracing::warn;
 
 use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
+use super::core_config::validate_design_airflow_m3_s;
 use super::core_config::validate_load_fraction;
 use super::core_config::validate_plf_cd;
 use super::core_config::validate_speed_control_consistency;
@@ -108,6 +109,10 @@ pub struct HeatPumpCommonConfig {
     pub fan_power_w_per_cfm: Option<f64>,
     #[serde(default)]
     pub airflow_m3_s_per_w: Option<f64>,
+    /// Shared blower design airflow [m^3/s]. Defaults to the unit's own
+    /// maximum primary-stage airflow when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_airflow_m3_s: Option<f64>,
     #[serde(default)]
     pub setpoint: HvacSetpointConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,6 +300,7 @@ impl Default for HeatPumpCommonConfig {
             fan_power_w: None,
             fan_power_w_per_cfm: None,
             airflow_m3_s_per_w: None,
+            design_airflow_m3_s: None,
             setpoint: HvacSetpointConfig::default(),
             hysteresis_c: None,
             duct: DuctConfig::default(),
@@ -767,6 +773,14 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                 "airflow_m3_s_per_w",
                 hares_types::FieldMeta {
                     description: Some("the explicit airflow per watt of capacity, m3/s/W"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "design_airflow_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the shared blower design airflow, m3/s"),
+                    unit: Some("m3/s"),
                     ..Default::default()
                 },
             ),
@@ -1439,6 +1453,14 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                 },
             ),
             (
+                "design_airflow_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the shared blower design airflow, m3/s"),
+                    unit: Some("m3/s"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "setpoint",
                 hares_types::FieldMeta {
                     description: Some("the thermostat setpoint configuration"),
@@ -1860,6 +1882,7 @@ impl HeatPumpHeaterConfig {
         use hares_types::HaresError;
         validate_borehole_fields(&self.common, "HeatPumpHeaterConfig")?;
         validate_compressor_pair_id(&self.common, "HeatPumpHeaterConfig")?;
+        validate_design_airflow_m3_s("HeatPumpHeaterConfig", self.common.design_airflow_m3_s)?;
         validate_crankcase_fields(
             "HeatPumpHeaterConfig",
             self.crankcase_heater_w,
@@ -2203,6 +2226,7 @@ impl HeatPumpCoolerConfig {
 
         validate_borehole_fields(&self.common, "HeatPumpCoolerConfig")?;
         validate_compressor_pair_id(&self.common, "HeatPumpCoolerConfig")?;
+        validate_design_airflow_m3_s("HeatPumpCoolerConfig", self.common.design_airflow_m3_s)?;
         validate_crankcase_fields(
             "HeatPumpCoolerConfig",
             self.crankcase_heater_w,
@@ -2377,6 +2401,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(1),
@@ -2453,6 +2478,7 @@ mod tests {
     fn heat_pump_cooler_effective_control_mode_tracks_typed_intent() {
         let mut cfg = HeatPumpCoolerConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -2486,6 +2512,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(2),
@@ -2543,6 +2570,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -2598,6 +2626,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 heating_capacity_w: Some(-1.0),
@@ -2716,6 +2745,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(1),
@@ -2786,6 +2816,7 @@ mod tests {
         let mut cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(2),
@@ -2908,6 +2939,7 @@ mod tests {
         let mut cfg_below = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -2943,6 +2975,7 @@ mod tests {
         let mut cooler = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
                 ..HeatPumpCommonConfig::default()
@@ -3014,6 +3047,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -3036,6 +3070,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -3058,6 +3093,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -3080,6 +3116,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -3102,6 +3139,7 @@ mod tests {
     fn heat_pump_effective_number_of_speeds_tracks_explicit_mini_split_ladder() {
         let mut heater = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 is_mini_split: true,
@@ -3135,6 +3173,7 @@ mod tests {
 
         let mut cooler = HeatPumpCoolerConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 is_mini_split: true,
@@ -3363,6 +3402,7 @@ mod tests {
         }
 
         let valid = HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             borehole_depth_m: Some(60.0),
             borehole_radius_m: Some(0.0762),
             borehole_shank_spacing_m: Some(0.062),

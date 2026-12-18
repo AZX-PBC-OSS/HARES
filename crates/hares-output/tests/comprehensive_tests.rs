@@ -51,6 +51,7 @@ fn test_config(deadband: Option<f64>) -> SimulationConfig {
 
 fn make_spec(name: &str, fuel: FuelType) -> hares_input::EquipmentSpec {
     hares_input::EquipmentSpec {
+        distribution_system_idref: None,
         instance_name: None,
         name: name.to_string(),
         fuel_type: fuel,

@@ -284,6 +284,7 @@ mod tests {
 
     fn typed_spec<T: EquipmentTypedConfig>(name: &str, config: T) -> EquipmentSpec {
         EquipmentSpec {
+            distribution_system_idref: None,
             name: name.to_string(),
             instance_name: None,
             fuel_type: FuelType::None,
@@ -310,6 +311,7 @@ mod tests {
         parameters: serde_json::Map<String, serde_json::Value>,
     ) -> EquipmentSpec {
         EquipmentSpec {
+            distribution_system_idref: None,
             name: name.to_string(),
             instance_name: None,
             fuel_type: FuelType::None,

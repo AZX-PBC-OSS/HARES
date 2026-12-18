@@ -393,6 +393,7 @@ fn malformed_explicit_equipment_id_fails_the_build_loudly() {
     )
     .expect("typed config");
     let mut spec = hares_input::EquipmentSpec {
+        distribution_system_idref: None,
         name: "Dehumidifier".to_string(),
         instance_name: None,
         fuel_type: FuelType::Electric,
@@ -521,6 +522,7 @@ fn malformed_equipment_id_in_the_typed_payload_fails_the_build_loudly() {
         },
     );
     let spec = hares_input::EquipmentSpec {
+        distribution_system_idref: None,
         name: "Dehumidifier".to_string(),
         instance_name: None,
         fuel_type: FuelType::Electric,
@@ -601,6 +603,7 @@ fn non_identity_init_failure_is_fatal_after_the_identity_checks() {
         },
     );
     let spec = hares_input::EquipmentSpec {
+        distribution_system_idref: None,
         name: "Dehumidifier".to_string(),
         instance_name: None,
         fuel_type: FuelType::Electric,
