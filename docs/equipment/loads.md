@@ -60,12 +60,13 @@ Heat distribution (`gain_fractions.rs`), per watt of electric plus fuel input:
 | Signal | Effect |
 |--------|--------|
 | `LoadFraction` | Direct multiplier on output power |
+| `UsageMultiplier { multiplier }` | Persistent runtime multiplier on electric and gas scheduled draws; finite and `>= 0.0`, orthogonal to `LoadFraction`, and does not scale `PowerSetpoint` |
 | `ModeOverride(Off)` | Forces zero output |
 | `PowerSetpoint` | Overrides schedule for one step |
 
 ### Port Interactions
 
-- **Electrical**: the scheduled power in W (schedule x usage_multiplier x load_fraction x ZIP), the reactive in VAR; the telemetry keys keep their kW/kvar reporting spellings with W/VAR values
+- **Electrical**: the scheduled power in W (schedule x configured usage_multiplier x load_fraction x runtime_usage_multiplier x ZIP), the reactive in VAR; the telemetry keys keep their kW/kvar reporting spellings with W/VAR values
 - **Fuel**: optional gas consumption
 - **Thermal**: sensible + latent to assigned zone
 
@@ -132,6 +133,7 @@ Multi-phase cycles (e.g., washer: fill -> wash -> spin), the powers in W (SI):
 | Signal | Effect |
 |--------|--------|
 | `LoadFraction` | Multiplies active phase power |
+| `UsageMultiplier { multiplier }` | Persistent runtime multiplier on active-phase electric and fuel draws; finite and `>= 0.0`, orthogonal to `LoadFraction`, and does not scale `PowerSetpoint` |
 | `ModeOverride(Off)` | Forces Idle |
 | `ModeOverride(Standby)` | Starts/holds Active |
 | `PowerSetpoint` | Overrides active power for one step |

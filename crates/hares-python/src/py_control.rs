@@ -3,7 +3,7 @@
 use hares_types::{
     ControlSignal, DRLevel, DutyCycleComponent as RustDutyCycleComponent,
     EvConnectionState as RustEvConnectionState, IdealCapacityMode, InverterPriority, OperatingMode,
-    ProtocolId, ZoneId,
+    ProtocolId, ZoneId, validate_usage_multiplier,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -163,6 +163,15 @@ impl PyControlSignal {
         validate_range(fraction, 0.0, 1.0, "fraction")?;
         Ok(Self {
             signal: ControlSignal::LoadFraction { fraction },
+        })
+    }
+
+    #[staticmethod]
+    pub fn usage_multiplier(multiplier: f64) -> PyResult<Self> {
+        let multiplier = validate_usage_multiplier(multiplier)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self {
+            signal: ControlSignal::UsageMultiplier { multiplier },
         })
     }
 
@@ -577,6 +586,12 @@ impl PyControlSignal {
                 validate_range(fraction, 0.0, 1.0, "fraction")?;
                 ControlSignal::LoadFraction { fraction }
             }
+            "UsageMultiplier" => {
+                let multiplier: f64 = dict_required(d, "multiplier")?;
+                let multiplier = validate_usage_multiplier(multiplier)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                ControlSignal::UsageMultiplier { multiplier }
+            }
             "GridConnect" => ControlSignal::GridConnect {
                 connected: dict_required(d, "connected")?,
             },
@@ -848,6 +863,10 @@ impl PyControlSignal {
             ControlSignal::LoadFraction { fraction } => {
                 dict.set_item("type", "LoadFraction")?;
                 dict.set_item("fraction", fraction)?;
+            }
+            ControlSignal::UsageMultiplier { multiplier } => {
+                dict.set_item("type", "UsageMultiplier")?;
+                dict.set_item("multiplier", multiplier)?;
             }
             ControlSignal::ModeOverride { mode } => {
                 dict.set_item("type", "ModeOverride")?;
@@ -1156,6 +1175,30 @@ mod tests {
     }
 
     #[test]
+    fn usage_multiplier_rejects_negative_and_non_finite() {
+        for bad in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                PyControlSignal::usage_multiplier(bad).is_err(),
+                "multiplier {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_multiplier_accepts_zero_above_one_and_canonicalizes_negative_zero() {
+        for ok in [0.0, 0.5, 1.0, 2.0] {
+            assert!(PyControlSignal::usage_multiplier(ok).is_ok());
+        }
+        let sig = PyControlSignal::usage_multiplier(-0.0).unwrap();
+        match sig.signal {
+            ControlSignal::UsageMultiplier { multiplier } => {
+                assert_eq!(multiplier.to_bits(), 0.0_f64.to_bits());
+            }
+            other => panic!("unexpected signal: {other:?}"),
+        }
+    }
+
+    #[test]
     fn duty_cycle_rejects_out_of_range_fraction() {
         assert!(PyControlSignal::duty_cycle(-0.1, None, None).is_err());
         assert!(PyControlSignal::duty_cycle(1.5, None, None).is_err());
@@ -1328,6 +1371,34 @@ mod tests {
     }
 
     #[test]
+    fn from_dict_round_trips_usage_multiplier_and_rejects_invalid_values() {
+        test_requires_python(|py| {
+            let cls = py.get_type::<PyControlSignal>();
+            let d = PyDict::new(py);
+            d.set_item("type", "UsageMultiplier").unwrap();
+            d.set_item("multiplier", 2.5_f64).unwrap();
+            let sig = PyControlSignal::from_dict(&cls, &d).unwrap();
+            assert_eq!(
+                sig.signal,
+                ControlSignal::UsageMultiplier { multiplier: 2.5 }
+            );
+            let round_tripped = sig.to_dict(py).unwrap();
+            let back = PyControlSignal::from_dict(&cls, &round_tripped).unwrap();
+            assert_eq!(back.signal, sig.signal);
+
+            for bad in [-0.1_f64, f64::NAN, f64::INFINITY] {
+                let bad_dict = PyDict::new(py);
+                bad_dict.set_item("type", "UsageMultiplier").unwrap();
+                bad_dict.set_item("multiplier", bad).unwrap();
+                assert!(
+                    PyControlSignal::from_dict(&cls, &bad_dict).is_err(),
+                    "from_dict must reject multiplier {bad}"
+                );
+            }
+        });
+    }
+
+    #[test]
     fn from_dict_rejects_negative_ev_away_charge() {
         test_requires_python(|py| {
             let d = PyDict::new(py);
@@ -1365,7 +1436,7 @@ mod tests {
     fn from_dict_accepts_valid_boundary_values() {
         test_requires_python(|py| {
             let cls = py.get_type::<PyControlSignal>();
-            let cases: [(&str, &[(&str, f64)]); 15] = [
+            let cases: [(&str, &[(&str, f64)]); 17] = [
                 ("PowerSetpoint", &[("active_power_w", 0.0)]),
                 ("PowerLimit", &[("max_power_w", 0.0)]),
                 ("SOCTarget", &[("target_soc", 0.0)]),
@@ -1374,6 +1445,8 @@ mod tests {
                 ("DutyCycle", &[("on_fraction", 1.0)]),
                 ("LoadFraction", &[("fraction", 0.0)]),
                 ("LoadFraction", &[("fraction", 1.0)]),
+                ("UsageMultiplier", &[("multiplier", 0.0)]),
+                ("UsageMultiplier", &[("multiplier", 2.0)]),
                 ("CurtailmentPercent", &[("percent", 0.0)]),
                 ("CurtailmentPercent", &[("percent", 100.0)]),
                 ("IdealCapacity", &[("capacity_w", 0.0)]),

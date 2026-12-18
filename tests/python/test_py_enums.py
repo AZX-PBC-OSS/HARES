@@ -279,6 +279,7 @@ class TestControlCapabilities:
         assert ControlCapabilities.REACTIVE_SETPOINT is not None
         assert ControlCapabilities.POWER_FACTOR_SETPOINT is not None
         assert ControlCapabilities.INVERTER_PRIORITY_MODE is not None
+        assert ControlCapabilities.USAGE_MULTIPLIER is not None
 
     def test_or_combine_flags(self):
         caps = ControlCapabilities.POWER_SETPOINT | ControlCapabilities.SOC_TARGET
@@ -294,6 +295,9 @@ class TestControlCapabilities:
         caps = ControlCapabilities.from_list(["POWER_SETPOINT", "SOC_TARGET"])
         assert ControlCapabilities.POWER_SETPOINT in caps
         assert ControlCapabilities.SOC_TARGET in caps
+        usage = ControlCapabilities.from_list(["USAGE_MULTIPLIER"])
+        assert ControlCapabilities.USAGE_MULTIPLIER in usage
+        assert "USAGE_MULTIPLIER" in repr(usage)
 
     def test_from_list_invalid_raises(self):
         with pytest.raises(ValueError):

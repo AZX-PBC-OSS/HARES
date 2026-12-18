@@ -203,7 +203,7 @@ impl GainFractions {
     }
 
     /// The zone heat from `input_w` of electric and fuel input.
-    pub(crate) fn of(&self, input_w: f64) -> ZoneHeat {
+    fn of(&self, input_w: f64) -> ZoneHeat {
         let radiant_w = input_w * self.radiant;
         let shortwave_w = input_w * self.visible;
         ZoneHeat {
@@ -212,6 +212,24 @@ impl GainFractions {
             shortwave_w,
             latent_w: input_w * self.latent,
         }
+    }
+
+    /// The zone heat and total sensible heat when the input and every output
+    /// channel are finite.
+    pub(crate) fn checked_of(&self, input_w: f64) -> Option<(ZoneHeat, f64)> {
+        let gain = self.of(input_w);
+        let total_sensible_w = input_w * self.sensible;
+        (input_w.is_finite()
+            && total_sensible_w.is_finite()
+            && [
+                gain.convective_w,
+                gain.radiant_w,
+                gain.shortwave_w,
+                gain.latent_w,
+            ]
+            .iter()
+            .all(|value| value.is_finite()))
+        .then_some((gain, total_sensible_w))
     }
 }
 

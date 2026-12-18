@@ -36,6 +36,8 @@ pub trait ControlSignalConstructors {
 
     fn load_fraction(fraction: f64) -> ControlSignal;
 
+    fn usage_multiplier(multiplier: f64) -> ControlSignal;
+
     fn grid_connect(connected: bool) -> ControlSignal;
 
     fn self_consumption(enabled: bool, solar_only_charging: bool) -> ControlSignal;
@@ -155,6 +157,16 @@ impl ControlSignalConstructors for ControlSignal {
             "fraction must be in [0,1] and finite"
         );
         ControlSignal::LoadFraction { fraction }
+    }
+
+    fn usage_multiplier(multiplier: f64) -> ControlSignal {
+        debug_assert!(
+            multiplier >= 0.0 && multiplier.is_finite(),
+            "multiplier must be >= 0.0 and finite"
+        );
+        ControlSignal::UsageMultiplier {
+            multiplier: hares_types::canonicalize_signed_zero(multiplier),
+        }
     }
 
     fn grid_connect(connected: bool) -> ControlSignal {
@@ -286,6 +298,17 @@ mod tests {
             ControlSignal::load_fraction(0.8),
             ControlSignal::LoadFraction { fraction: 0.8 }
         );
+
+        assert_eq!(
+            ControlSignal::usage_multiplier(2.0),
+            ControlSignal::UsageMultiplier { multiplier: 2.0 }
+        );
+        match ControlSignal::usage_multiplier(-0.0) {
+            ControlSignal::UsageMultiplier { multiplier } => {
+                assert_eq!(multiplier.to_bits(), 0.0_f64.to_bits());
+            }
+            other => panic!("unexpected signal: {other:?}"),
+        }
 
         assert_eq!(
             ControlSignal::grid_connect(true),
@@ -451,6 +474,22 @@ mod tests {
         #[should_panic(expected = "fraction must be in [0,1] and finite")]
         fn load_fraction_rejects_infinite_fraction() {
             ControlSignal::load_fraction(f64::INFINITY);
+        }
+
+        // ── usage_multiplier ───────────────────────────────────────
+
+        #[test]
+        #[cfg(debug_assertions)]
+        #[should_panic(expected = "multiplier must be >= 0.0 and finite")]
+        fn usage_multiplier_rejects_negative_multiplier() {
+            ControlSignal::usage_multiplier(-0.1);
+        }
+
+        #[test]
+        #[cfg(debug_assertions)]
+        #[should_panic(expected = "multiplier must be >= 0.0 and finite")]
+        fn usage_multiplier_rejects_infinite_multiplier() {
+            ControlSignal::usage_multiplier(f64::INFINITY);
         }
 
         // ── demand_response ────────────────────────────────────────

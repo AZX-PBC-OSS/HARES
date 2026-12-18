@@ -466,6 +466,7 @@ class ControlCapabilities:
     EV_DRIVE: ControlCapabilities
     EV_AWAY_CHARGE: ControlCapabilities
     EV_SET_READY_BY: ControlCapabilities
+    USAGE_MULTIPLIER: ControlCapabilities
     @staticmethod
     def from_list(names: list[str]) -> ControlCapabilities: ...
     def __or__(self, other: ControlCapabilities) -> ControlCapabilities: ...
@@ -952,6 +953,8 @@ class ControlSignal:
     @staticmethod
     def load_fraction(fraction: float) -> ControlSignal: ...
     @staticmethod
+    def usage_multiplier(multiplier: float) -> ControlSignal: ...
+    @staticmethod
     def mode_override(mode: Mode) -> ControlSignal: ...
     @staticmethod
     def mode_override_str(mode: str) -> ControlSignal: ...
@@ -1038,6 +1041,10 @@ class Signal:
     class LoadFraction(Signal):
         __match_args__: tuple[Literal["fraction"]]
         fraction: float
+
+    class UsageMultiplier(Signal):
+        __match_args__: tuple[Literal["multiplier"]]
+        multiplier: float
 
     class PowerLimit(Signal):
         __match_args__: tuple[Literal["max_power_w"], Literal["ramp_rate_w_per_s"]]
@@ -1178,6 +1185,8 @@ class Signal:
     @staticmethod
     def load_fraction(fraction: float) -> Signal: ...
     @staticmethod
+    def usage_multiplier(multiplier: float) -> Signal: ...
+    @staticmethod
     def power_limit(
         *,
         max_power_w: float,
@@ -1280,6 +1289,10 @@ class DispatchRequest:
     @staticmethod
     def load_fraction(
         target: str, fraction: float, priority: Priority | None = ...
+    ) -> DispatchRequest: ...
+    @staticmethod
+    def usage_multiplier(
+        target: str, multiplier: float, priority: Priority | None = ...
     ) -> DispatchRequest: ...
     @staticmethod
     def power_limit(

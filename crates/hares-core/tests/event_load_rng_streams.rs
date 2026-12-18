@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::dwelling::DwellingBlueprintBuilder;
 use hares_core::{Dwelling, DwellingConfig, SimulationConfig};
-use hares_types::{FuelType, HaresError, telemetry_keys as tk};
+use hares_types::{ControlSignal, FuelType, HaresError, telemetry_keys as tk};
 use serde_json::json;
 
 const PROBE_A: &str = "EventBasedLoad";
@@ -168,16 +168,44 @@ fn write_hpxml_with_microwaves(dir: &Path, microwave_ids: &[&str]) -> PathBuf {
     path
 }
 
-fn is_on(dwelling: &Dwelling, name: &str) -> bool {
-    let eq = dwelling
+fn active_power_w(dwelling: &Dwelling, name: &str) -> f64 {
+    dwelling
         .equipment()
         .iter()
         .find(|eq| eq.descriptor().name == name)
-        .unwrap_or_else(|| panic!("probe '{name}' missing from the dwelling"));
-    eq.telemetry()
+        .unwrap_or_else(|| panic!("probe '{name}' missing from the dwelling"))
+        .telemetry()
         .get(tk::ACTIVE_POWER_KW)
         .expect("event load publishes active power")
-        > 0.0
+}
+
+fn is_on(dwelling: &Dwelling, name: &str) -> bool {
+    active_power_w(dwelling, name) > 0.0
+}
+
+#[test]
+fn usage_multiplier_dispatches_through_dwelling_and_holds_across_steps() {
+    let mut reference = build(&[PROBE_A]);
+    let mut doubled = build(&[PROBE_A]);
+    doubled.apply_control(PROBE_A, ControlSignal::UsageMultiplier { multiplier: 2.0 });
+    let mut saw_active_event = false;
+
+    for _ in 0..STEPS {
+        reference.step().expect("reference step");
+        doubled.step().expect("doubled step");
+        let reference_w = active_power_w(&reference, PROBE_A);
+        let doubled_w = active_power_w(&doubled, PROBE_A);
+        saw_active_event |= reference_w > 0.0;
+        assert_eq!(
+            doubled_w.to_bits(),
+            (reference_w * 2.0).to_bits(),
+            "the queued multiplier must scale the current step and persist without redispatch"
+        );
+    }
+    assert!(
+        saw_active_event,
+        "the fixture must include active events so the scaling assertion is not vacuous"
+    );
 }
 
 /// Steps `steps` times and returns each named probe's on/off pattern.

@@ -262,6 +262,14 @@ pub enum ControlSignal {
     /// an external Q or PF override dispatches this when the override ends,
     /// the way [`ControlSignal::mode_release`] releases a mode override.
     ReactiveModeRelease,
+    /// Persistent zero-order-hold multiplier applied to a load's runtime
+    /// draw, independent of its configured baseline and of `LoadFraction`.
+    ///
+    /// Finite values `>= 0.0` are valid, including values above `1.0`; `-0.0`
+    /// is canonicalized to `+0.0` where a consumer latches the value.
+    UsageMultiplier {
+        multiplier: f64,
+    },
 }
 
 /// Inverter priority mode for smart inverter Watt/Var/CPF dispatch.
@@ -318,6 +326,7 @@ bitflags! {
         const EVENT_DELAY = 1 << 23;
         const MAX_CAPACITY_FRACTION = 1 << 24;
         const NON_HVAC_ZONE_INPUT = 1 << 25;
+        const USAGE_MULTIPLIER = 1 << 26;
     }
 }
 
@@ -691,6 +700,9 @@ impl ControlSignal {
                 }
             }
             Self::ReactiveModeRelease => {}
+            Self::UsageMultiplier { multiplier } => {
+                validate_usage_multiplier(*multiplier)?;
+            }
         }
         Ok(())
     }
@@ -729,8 +741,29 @@ impl ControlSignal {
             Self::MaxCapacityFraction { .. } => ControlCapabilities::MAX_CAPACITY_FRACTION,
             Self::NonHvacZoneInput { .. } => ControlCapabilities::NON_HVAC_ZONE_INPUT,
             Self::ReactiveModeRelease => ControlCapabilities::REACTIVE_SETPOINT,
+            Self::UsageMultiplier { .. } => ControlCapabilities::USAGE_MULTIPLIER,
         }
     }
+}
+
+/// Canonicalize a signed zero to `+0.0`, leaving every other value unchanged.
+#[inline]
+#[must_use]
+pub fn canonicalize_signed_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+/// Validate a runtime usage multiplier and return its canonical form.
+///
+/// The multiplier is finite and `>= 0.0` (values above `1.0` are valid), with
+/// `-0.0` canonicalized to `+0.0`.
+pub fn validate_usage_multiplier(multiplier: f64) -> Result<f64, HaresError> {
+    if !multiplier.is_finite() || multiplier < 0.0 {
+        return Err(HaresError::Control(format!(
+            "UsageMultiplier multiplier must be finite and >= 0, got {multiplier}"
+        )));
+    }
+    Ok(canonicalize_signed_zero(multiplier))
 }
 
 pub fn ensure_signal_supported(
@@ -851,10 +884,11 @@ mod tests {
                 watts: 100.0,
             },
             ControlSignal::ReactiveModeRelease,
+            ControlSignal::UsageMultiplier { multiplier: 2.0 },
         ];
         // The list is an enumeration witness: one entry per ControlSignal
         // variant, so a new variant cannot slip past the round-trip.
-        assert_eq!(signals.len(), 30, "one entry per ControlSignal variant");
+        assert_eq!(signals.len(), 31, "one entry per ControlSignal variant");
 
         for signal in signals {
             let json = serde_json::to_string(&signal).expect("serialize signal");
@@ -1384,6 +1418,148 @@ mod tests {
         assert_err(&ControlSignal::LoadFraction { fraction: 1.1 });
         assert_err(&ControlSignal::LoadFraction { fraction: 5.0 });
         assert_err(&ControlSignal::LoadFraction { fraction: f64::NAN });
+    }
+
+    #[test]
+    fn usage_multiplier_accepts_non_negative_finite_and_canonicalizes_zero() {
+        assert_ok(&ControlSignal::UsageMultiplier { multiplier: 0.0 });
+        assert_ok(&ControlSignal::UsageMultiplier { multiplier: 0.5 });
+        assert_ok(&ControlSignal::UsageMultiplier { multiplier: 1.0 });
+        assert_ok(&ControlSignal::UsageMultiplier { multiplier: 2.0 });
+        assert_ok(&ControlSignal::UsageMultiplier { multiplier: -0.0 });
+        assert_eq!(
+            validate_usage_multiplier(-0.0).expect("signed zero is valid"),
+            canonicalize_signed_zero(-0.0)
+        );
+        assert_eq!(canonicalize_signed_zero(-0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(validate_usage_multiplier(2.0), Ok(2.0));
+    }
+
+    #[test]
+    fn usage_multiplier_rejects_negative_nan_and_infinite() {
+        for bad in [-0.001, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_err(&ControlSignal::UsageMultiplier { multiplier: bad });
+            assert!(
+                validate_usage_multiplier(bad).is_err(),
+                "multiplier {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_multiplier_requires_usage_multiplier_capability() {
+        let signal = ControlSignal::UsageMultiplier { multiplier: 2.0 };
+        assert_eq!(
+            signal.required_capability(),
+            ControlCapabilities::USAGE_MULTIPLIER
+        );
+        assert_eq!(ControlCapabilities::USAGE_MULTIPLIER.bits(), 1 << 26);
+        assert!(ensure_signal_supported(ControlCapabilities::USAGE_MULTIPLIER, &signal).is_ok());
+        assert!(ensure_signal_supported(ControlCapabilities::LOAD_FRACTION, &signal).is_err());
+    }
+
+    /// Appending a variant keeps the postcard variant index of every
+    /// existing signal unchanged, so queued binary dispatch requests decode
+    /// to the same variant they encoded from.
+    #[test]
+    fn postcard_variant_indices_match_declaration_order() {
+        let signals = [
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            ControlSignal::HumiditySetpoint {
+                target_rh: 0.5,
+                min_rh: None,
+                max_rh: None,
+            },
+            ControlSignal::PowerSetpoint {
+                active_power_w: 0.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            },
+            ControlSignal::PowerLimit {
+                max_power_w: 0.0,
+                ramp_rate_w_per_s: None,
+            },
+            ControlSignal::ChargePowerLimit { max_charge_w: None },
+            ControlSignal::SOCTarget {
+                target_soc: 0.5,
+                min_soc: None,
+                max_soc: None,
+            },
+            ControlSignal::ModeOverride {
+                mode: OperatingMode::Off,
+            },
+            ControlSignal::ModeOverrideRelease,
+            ControlSignal::DutyCycle {
+                on_fraction: 0.5,
+                period_s: None,
+                component: None,
+            },
+            ControlSignal::LoadFraction { fraction: 0.5 },
+            ControlSignal::GridConnect { connected: false },
+            ControlSignal::SelfConsumption {
+                enabled: false,
+                solar_only_charging: false,
+            },
+            ControlSignal::DemandResponse {
+                level: DRLevel::Normal,
+                duration_s: None,
+            },
+            ControlSignal::ProtocolNative {
+                protocol: ProtocolId(0),
+                payload: Vec::new(),
+            },
+            ControlSignal::CurtailmentPercent { percent: 0.0 },
+            ControlSignal::ReactiveSetpoint { var: 0.0 },
+            ControlSignal::PowerFactorSetpoint { power_factor: 1.0 },
+            ControlSignal::InverterPriorityMode {
+                priority: InverterPriority::Watt,
+            },
+            ControlSignal::IdealCapacity {
+                capacity_w: 0.0,
+                degraded: false,
+            },
+            ControlSignal::ThermalSetpointDelta {
+                heating_delta_c: None,
+                cooling_delta_c: None,
+            },
+            ControlSignal::IdealCapacityModeOverride {
+                mode: IdealCapacityMode::Auto,
+            },
+            ControlSignal::EvPlugIn {
+                state: EvConnectionState::Disconnected,
+            },
+            ControlSignal::EvDrive { energy_j: 0.0 },
+            ControlSignal::EvAwayCharge { power_w: 0.0 },
+            ControlSignal::EvSetReadyBy {
+                departure_hour: 0.0,
+                target_soc: 0.0,
+            },
+            ControlSignal::EvClearReadyBy,
+            ControlSignal::EventDelay { delay_s: 1.0 },
+            ControlSignal::MaxCapacityFraction { fraction: 0.5 },
+            ControlSignal::NonHvacZoneInput {
+                zone: ZoneId(1),
+                watts: 0.0,
+            },
+            ControlSignal::ReactiveModeRelease,
+            ControlSignal::UsageMultiplier { multiplier: 2.0 },
+        ];
+        for (index, signal) in signals.iter().enumerate() {
+            let encoded = postcard::to_allocvec(signal).expect("postcard serialize");
+            assert_eq!(
+                encoded.first().copied(),
+                Some(index as u8),
+                "variant {signal:?} must encode at postcard index {index}"
+            );
+            let decoded: ControlSignal =
+                postcard::from_bytes(&encoded).expect("postcard deserialize");
+            assert_eq!(&decoded, signal);
+        }
     }
 
     #[test]

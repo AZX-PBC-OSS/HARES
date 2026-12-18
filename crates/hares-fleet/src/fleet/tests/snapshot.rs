@@ -1701,9 +1701,9 @@ fn fleet_envelope_and_sidecar_schema() -> String {
     .expect("serialize envelope and sidecar schema")
 }
 
-const PINNED_ENVELOPE_VERSION: u16 = 2;
+const PINNED_ENVELOPE_VERSION: u16 = 3;
 const PINNED_ENVELOPE_SCHEMA_SHA256: &str =
-    "3ef43cd31b4441cd37a2f8e84d2664ac4bbdcadf4f9f93f8a19e1c6e332924d7";
+    "8cdb05d53ad071edb067b652e8bf6bdcab2c83653783c402e78a6312dc9905d6";
 
 /// Pins the `HARESFS\0` envelope layout, `FleetDwellingPayload` field shape,
 /// and `FleetDwellingRuntimeState` recursive serde schema to

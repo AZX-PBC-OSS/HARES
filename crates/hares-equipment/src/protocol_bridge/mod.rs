@@ -564,6 +564,12 @@ mod tests {
     }
 
     #[test]
+    fn protocol_bridge_belongs_to_no_usage_group() {
+        let bridge = ProtocolBridge::new(minimal_config());
+        assert_eq!(bridge.usage_group(), None);
+    }
+
+    #[test]
     fn init_without_typed_config_returns_err() {
         let raw_config = EquipmentConfig::with_payload(
             "test-bridge".to_string(),

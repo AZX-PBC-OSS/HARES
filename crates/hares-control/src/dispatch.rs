@@ -62,7 +62,7 @@ impl From<&ControlSignal> for PriorityTier {
     /// | Safety (3)    | (reserved — no signal maps here)                                        |
     /// | Grid (2)      | DemandResponse, CurtailmentPercent, ReactiveSetpoint, ReactiveModeRelease, PowerFactorSetpoint, InverterPriorityMode, PowerLimit |
     /// | UserOverride (1) | ThermalSetpoint, HumiditySetpoint, ModeOverride, ModeOverrideRelease, ThermalSetpointDelta |
-    /// | Schedule (0)  | PowerSetpoint, ChargePowerLimit, SOCTarget, DutyCycle, LoadFraction, GridConnect, SelfConsumption, ProtocolNative, IdealCapacity, IdealCapacityModeOverride, EvPlugIn, EvDrive, EvAwayCharge, EvSetReadyBy, EvClearReadyBy, EventDelay, MaxCapacityFraction, NonHvacZoneInput |
+    /// | Schedule (0)  | PowerSetpoint, ChargePowerLimit, SOCTarget, DutyCycle, LoadFraction, UsageMultiplier, GridConnect, SelfConsumption, ProtocolNative, IdealCapacity, IdealCapacityModeOverride, EvPlugIn, EvDrive, EvAwayCharge, EvSetReadyBy, EvClearReadyBy, EventDelay, MaxCapacityFraction, NonHvacZoneInput |
     fn from(signal: &ControlSignal) -> Self {
         match signal {
             ControlSignal::ThermalSetpoint { .. }
@@ -96,7 +96,8 @@ impl From<&ControlSignal> for PriorityTier {
             | ControlSignal::EvClearReadyBy
             | ControlSignal::EventDelay { .. }
             | ControlSignal::MaxCapacityFraction { .. }
-            | ControlSignal::NonHvacZoneInput { .. } => PriorityTier::Schedule,
+            | ControlSignal::NonHvacZoneInput { .. }
+            | ControlSignal::UsageMultiplier { .. } => PriorityTier::Schedule,
         }
     }
 }
@@ -326,7 +327,7 @@ mod tier_mapping_tests {
 
     #[test]
     fn schedule_signals_map_to_schedule_tier() {
-        let signals: [ControlSignal; 18] = [
+        let signals: [ControlSignal; 19] = [
             ControlSignal::power_setpoint(3.0, None),
             ControlSignal::ChargePowerLimit {
                 max_charge_w: Some(2500.0),
@@ -360,6 +361,7 @@ mod tier_mapping_tests {
                 zone: ZoneId(1),
                 watts: 100.0,
             },
+            ControlSignal::usage_multiplier(2.0),
         ];
         for s in &signals {
             assert_eq!(
@@ -374,7 +376,7 @@ mod tier_mapping_tests {
     fn every_variant_is_covered_by_the_tier_mapping() {
         // If this test compiles, the exhaustive match covers all variants.
         // We construct every variant to prove the match arms compile.
-        let all: [ControlSignal; 30] = [
+        let all: [ControlSignal; 31] = [
             ControlSignal::thermal_setpoint(Some(20.0), Some(24.0), Some(1.0)),
             ControlSignal::humidity_setpoint(0.45, Some(0.30), Some(0.60)),
             ControlSignal::power_setpoint(3.0, None),
@@ -425,6 +427,7 @@ mod tier_mapping_tests {
                 watts: 100.0,
             },
             ControlSignal::ReactiveModeRelease,
+            ControlSignal::usage_multiplier(2.0),
         ];
 
         let mut tiers_seen = std::collections::HashSet::new();
@@ -453,8 +456,8 @@ mod tier_mapping_tests {
 
         assert_eq!(
             all.len(),
-            30,
-            "verify the array has exactly 30 elements, one per ControlSignal variant"
+            31,
+            "verify the array has exactly 31 elements, one per ControlSignal variant"
         );
     }
 

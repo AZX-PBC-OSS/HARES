@@ -12,7 +12,8 @@ use hares_types::{
     CoreFlows, CoreOutput, CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError,
     OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource, Telemetry,
-    TelemetryField, TelemetrySlotCache, Warning, ZoneId, telemetry_keys as tk,
+    TelemetryField, TelemetrySlotCache, UsageGroup, Warning, ZoneId, telemetry_keys as tk,
+    validate_usage_multiplier,
 };
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
@@ -31,7 +32,7 @@ use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_s
 use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 
 /// Format version of `EventBasedLoadState` and `WetApplianceState`.
-const EVENT_LOAD_CHECKPOINT_VERSION: u32 = 4;
+const EVENT_LOAD_CHECKPOINT_VERSION: u32 = 5;
 /// ChaCha8 words consumed by one `f64` start draw.
 const WORDS_PER_DRAW: u128 = 2;
 
@@ -513,6 +514,7 @@ struct EventBasedLoadState {
     phase: EventPhase,
     remaining_phase_s: f64,
     load_fraction: f64,
+    runtime_usage_multiplier: f64,
     forced_mode: Option<ForcedMode>,
     rng_stream: RngStream,
     rng_draws: u64,
@@ -527,6 +529,7 @@ struct WetApplianceState {
     phase_index: usize,
     elapsed_in_phase_s: f64,
     load_fraction: f64,
+    runtime_usage_multiplier: f64,
     forced_mode: Option<ForcedMode>,
     rng_stream: RngStream,
     rng_draws: u64,
@@ -564,6 +567,8 @@ pub struct EventBasedLoad {
     phase: EventPhase,
     remaining_phase_s: f64,
     load_fraction: f64,
+    /// Runtime multiplier latched by `ControlSignal::UsageMultiplier`.
+    runtime_usage_multiplier: f64,
     forced_mode: Option<ForcedMode>,
     /// Per-step absolute power override set by `PowerSetpoint`. Cleared after each step.
     power_setpoint_override: Option<f64>,
@@ -613,6 +618,8 @@ pub struct WetAppliance {
     phase_index: usize,
     elapsed_in_phase_s: f64,
     load_fraction: f64,
+    /// Runtime multiplier latched by `ControlSignal::UsageMultiplier`.
+    runtime_usage_multiplier: f64,
     forced_mode: Option<ForcedMode>,
     delay_remaining_s: f64,
 
@@ -667,7 +674,8 @@ impl EventBasedLoad {
             control_capabilities: ControlCapabilities::LOAD_FRACTION
                 | ControlCapabilities::MODE_OVERRIDE
                 | ControlCapabilities::POWER_SETPOINT
-                | ControlCapabilities::EVENT_DELAY,
+                | ControlCapabilities::EVENT_DELAY
+                | ControlCapabilities::USAGE_MULTIPLIER,
             core_capabilities: CoreCapabilities::ELECTRIC,
             telemetry_fields: event_load_telemetry_fields(),
             zone_type: None,
@@ -690,6 +698,7 @@ impl EventBasedLoad {
             phase: EventPhase::Idle,
             remaining_phase_s: 0.0,
             load_fraction: 1.0,
+            runtime_usage_multiplier: 1.0,
             forced_mode: None,
             power_setpoint_override: None,
             delay_remaining_s: 0.0,
@@ -815,12 +824,26 @@ impl EventBasedLoad {
         // flows are the step's averages, and a dwell holding only part of the
         // step powers that part, not the whole step.
         let active_power_w = if active_now {
-            let base_w = self.replay.power_w().unwrap_or(self.active_power_w);
-            let scaled = base_w * self.load_fraction.max(0.0) * month_scale * powered_fraction;
-            self.power_setpoint_override
-                .take()
-                .map(|setpoint_w| setpoint_w * powered_fraction)
-                .unwrap_or(scaled)
+            if let Some(setpoint_w) = self.power_setpoint_override.take() {
+                setpoint_w * powered_fraction
+            } else {
+                let base_w = self.replay.power_w().unwrap_or(self.active_power_w);
+                let base = base_w * self.load_fraction.max(0.0) * month_scale * powered_fraction;
+                let scaled = if self.runtime_usage_multiplier == 1.0 {
+                    base
+                } else {
+                    base * self.runtime_usage_multiplier
+                };
+                if !scaled.is_finite() {
+                    return Err(HaresError::Simulation(format!(
+                        "event load `{}` produced a non-finite electric draw: \
+                         base {base_w} W x load_fraction {} x month_scale {month_scale} x \
+                         powered_fraction {powered_fraction} x runtime_usage_multiplier {}",
+                        self.descriptor.name, self.load_fraction, self.runtime_usage_multiplier,
+                    )));
+                }
+                scaled
+            }
         } else {
             self.power_setpoint_override = None;
             0.0
@@ -857,7 +880,12 @@ impl EventBasedLoad {
         // kW→W conversion at the electrical↔thermal boundary.
         let active_power_w = electric_power_w;
         let gain_source_w = active_power_w + fuel_consumption_w;
-        let gain = self.gains.of(gain_source_w);
+        let Some((gain, total_sensible_w)) = self.gains.checked_of(gain_source_w) else {
+            return Err(HaresError::Simulation(format!(
+                "event load `{}` produced a non-finite thermal gain: input {gain_source_w} W",
+                self.descriptor.name,
+            )));
+        };
 
         if electric_power_w != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
@@ -890,7 +918,7 @@ impl EventBasedLoad {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.sensible_gain_w,
             tk::SENSIBLE_GAIN_W,
-            gain_source_w * self.gains.sensible,
+            total_sensible_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.latent_gain_w,
@@ -1010,6 +1038,10 @@ impl Equipment for EventBasedLoad {
         &self.descriptor
     }
 
+    fn usage_group(&self) -> Option<UsageGroup> {
+        Some(UsageGroup::Appliances)
+    }
+
     fn rename(&mut self, name: String) {
         self.descriptor.name = name;
         self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
@@ -1090,6 +1122,7 @@ impl Equipment for EventBasedLoad {
         self.phase = EventPhase::Idle;
         self.remaining_phase_s = 0.0;
         self.load_fraction = 1.0;
+        self.runtime_usage_multiplier = 1.0;
         self.forced_mode = None;
         self.power_setpoint_override = None;
         self.delay_remaining_s = 0.0;
@@ -1203,7 +1236,10 @@ impl Equipment for EventBasedLoad {
     }
 
     fn expected_mean_power_w(&self) -> Option<crate::ExpectedMeanPower> {
-        self.replay.expected_mean_power_w(self.month_multipliers)
+        crate::scale_expected_mean_power(
+            self.replay.expected_mean_power_w(self.month_multipliers),
+            self.runtime_usage_multiplier,
+        )
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
@@ -1213,6 +1249,7 @@ impl Equipment for EventBasedLoad {
                 phase: self.phase,
                 remaining_phase_s: self.remaining_phase_s,
                 load_fraction: self.load_fraction,
+                runtime_usage_multiplier: self.runtime_usage_multiplier,
                 forced_mode: self.forced_mode,
                 rng_stream: start_draws.stream,
                 rng_draws: start_draws.draws,
@@ -1258,9 +1295,17 @@ impl Equipment for EventBasedLoad {
             "EventBasedLoad",
             self.descriptor().id,
         )?;
+        let runtime_usage_multiplier = validate_usage_multiplier(decoded.runtime_usage_multiplier)
+            .map_err(|err| {
+                HaresError::Equipment(format!(
+                    "EventBasedLoad checkpoint has invalid runtime_usage_multiplier: {err}"
+                ))
+            })?;
         self.phase = decoded.phase;
         self.remaining_phase_s = decoded.remaining_phase_s;
         self.load_fraction = decoded.load_fraction;
+        self.runtime_usage_multiplier = runtime_usage_multiplier;
+        self.power_setpoint_override = None;
         self.forced_mode = decoded.forced_mode;
         self.delay_remaining_s = decoded.delay_remaining_s;
         self.start_draws = Some(StartDraws::at(decoded.rng_stream, decoded.rng_draws));
@@ -1324,6 +1369,9 @@ impl Equipment for EventBasedLoad {
                 }
                 self.load_fraction = fraction.max(0.0);
             }
+            ControlSignal::UsageMultiplier { multiplier } => {
+                self.runtime_usage_multiplier = validate_usage_multiplier(*multiplier)?;
+            }
             ControlSignal::ModeOverride { mode } => {
                 self.forced_mode = Some(mode_to_forced(*mode));
             }
@@ -1376,7 +1424,8 @@ impl WetAppliance {
             stage: ExecutionStage::Independent,
             control_capabilities: ControlCapabilities::LOAD_FRACTION
                 | ControlCapabilities::MODE_OVERRIDE
-                | ControlCapabilities::EVENT_DELAY,
+                | ControlCapabilities::EVENT_DELAY
+                | ControlCapabilities::USAGE_MULTIPLIER,
             core_capabilities: CoreCapabilities::ELECTRIC,
             telemetry_fields: wet_appliance_telemetry_fields(),
             zone_type: None,
@@ -1401,6 +1450,7 @@ impl WetAppliance {
             phase_index: 0,
             elapsed_in_phase_s: 0.0,
             load_fraction: 1.0,
+            runtime_usage_multiplier: 1.0,
             forced_mode: None,
             delay_remaining_s: 0.0,
             start_draws: config.rng_stream.map(|stream| StartDraws::at(stream, 0)),
@@ -1534,7 +1584,21 @@ impl WetAppliance {
                 .replay
                 .power_w()
                 .unwrap_or(phase_power_w * self.n_units);
-            base_w * self.load_fraction.max(0.0) * month_scale
+            let base = base_w * self.load_fraction.max(0.0) * month_scale;
+            let scaled = if self.runtime_usage_multiplier == 1.0 {
+                base
+            } else {
+                base * self.runtime_usage_multiplier
+            };
+            if !scaled.is_finite() {
+                return Err(HaresError::Simulation(format!(
+                    "wet appliance `{}` produced a non-finite electric draw: \
+                     base {base_w} W x load_fraction {} x month_scale {month_scale} x \
+                     runtime_usage_multiplier {}",
+                    self.descriptor.name, self.load_fraction, self.runtime_usage_multiplier,
+                )));
+            }
+            scaled
         } else {
             0.0
         };
@@ -1564,7 +1628,12 @@ impl WetAppliance {
 
         let active_power_w = electric_power_w;
         let gain_source_w = active_power_w + fuel_consumption_w;
-        let gain = self.gains.of(gain_source_w);
+        let Some((gain, total_sensible_w)) = self.gains.checked_of(gain_source_w) else {
+            return Err(HaresError::Simulation(format!(
+                "wet appliance `{}` produced a non-finite thermal gain: input {gain_source_w} W",
+                self.descriptor.name,
+            )));
+        };
 
         if electric_power_w != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
@@ -1597,7 +1666,7 @@ impl WetAppliance {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.sensible_gain_w,
             tk::SENSIBLE_GAIN_W,
-            gain_source_w * self.gains.sensible,
+            total_sensible_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.latent_gain_w,
@@ -1709,6 +1778,10 @@ impl Equipment for WetAppliance {
         &self.descriptor
     }
 
+    fn usage_group(&self) -> Option<UsageGroup> {
+        Some(UsageGroup::Appliances)
+    }
+
     fn rename(&mut self, name: String) {
         self.descriptor.name = name;
     }
@@ -1788,6 +1861,7 @@ impl Equipment for WetAppliance {
         self.phase_index = 0;
         self.elapsed_in_phase_s = 0.0;
         self.load_fraction = 1.0;
+        self.runtime_usage_multiplier = 1.0;
         self.forced_mode = None;
         self.delay_remaining_s = 0.0;
         self.telemetry = default_wet_appliance_telemetry();
@@ -1880,7 +1954,10 @@ impl Equipment for WetAppliance {
     }
 
     fn expected_mean_power_w(&self) -> Option<crate::ExpectedMeanPower> {
-        self.replay.expected_mean_power_w(self.month_multipliers)
+        crate::scale_expected_mean_power(
+            self.replay.expected_mean_power_w(self.month_multipliers),
+            self.runtime_usage_multiplier,
+        )
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
@@ -1891,6 +1968,7 @@ impl Equipment for WetAppliance {
                 phase_index: self.phase_index,
                 elapsed_in_phase_s: self.elapsed_in_phase_s,
                 load_fraction: self.load_fraction,
+                runtime_usage_multiplier: self.runtime_usage_multiplier,
                 forced_mode: self.forced_mode,
                 rng_stream: start_draws.stream,
                 rng_draws: start_draws.draws,
@@ -1931,6 +2009,12 @@ impl Equipment for WetAppliance {
             "WetAppliance",
             self.descriptor().id,
         )?;
+        let runtime_usage_multiplier = validate_usage_multiplier(decoded.runtime_usage_multiplier)
+            .map_err(|err| {
+                HaresError::Equipment(format!(
+                    "WetAppliance checkpoint has invalid runtime_usage_multiplier: {err}"
+                ))
+            })?;
         self.active = decoded.active;
         if decoded.phase_index >= self.phases.len() {
             return Err(HaresError::Equipment(format!(
@@ -1942,6 +2026,7 @@ impl Equipment for WetAppliance {
         self.phase_index = decoded.phase_index;
         self.elapsed_in_phase_s = decoded.elapsed_in_phase_s;
         self.load_fraction = decoded.load_fraction;
+        self.runtime_usage_multiplier = runtime_usage_multiplier;
         self.forced_mode = decoded.forced_mode;
         self.delay_remaining_s = decoded.delay_remaining_s;
 
@@ -1998,6 +2083,9 @@ impl Equipment for WetAppliance {
                     ));
                 }
                 self.load_fraction = fraction.max(0.0);
+            }
+            ControlSignal::UsageMultiplier { multiplier } => {
+                self.runtime_usage_multiplier = validate_usage_multiplier(*multiplier)?;
             }
             ControlSignal::ModeOverride { mode } => {
                 self.forced_mode = Some(mode_to_forced(*mode));
@@ -3412,6 +3500,7 @@ mod tests {
             phase_index: 5,
             elapsed_in_phase_s: 0.0,
             load_fraction: 1.0,
+            runtime_usage_multiplier: 1.0,
             forced_mode: None,
             rng_stream: eq.start_draws.as_ref().expect("initialized").stream,
             rng_draws: 0,
@@ -3521,6 +3610,7 @@ mod tests {
             phase_index: 1,
             elapsed_in_phase_s: 10.0,
             load_fraction: 1.0,
+            runtime_usage_multiplier: 1.0,
             forced_mode: None,
             rng_stream: eq.start_draws.as_ref().expect("initialized").stream,
             rng_draws: 0,
@@ -6064,5 +6154,649 @@ mod tests {
             drained.is_empty(),
             "re-init must clear the prior warning, got {drained:?}"
         );
+    }
+    fn active_event_draw(
+        config: &EquipmentConfig,
+        multiplier: Option<f64>,
+        fraction: Option<f64>,
+    ) -> (f64, f64) {
+        let mut env = base_env();
+        set_schedule_payload(&mut env, vec![0.0, 0.0]);
+        set_schedule_payload(&mut env, vec![1.0, 1.0]);
+        let mut eq = EventBasedLoad::new(config.clone());
+        eq.init(config, &env).unwrap();
+        if let Some(m) = multiplier {
+            eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: m })
+                .unwrap();
+        }
+        if let Some(f) = fraction {
+            eq.apply_control(&ControlSignal::LoadFraction { fraction: f })
+                .unwrap();
+        }
+        let mut slots = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(60), &mut slots).unwrap();
+        (slots.electrical.load_power_w, slots.fuel.get(FuelType::Gas))
+    }
+
+    fn active_wet_draw(
+        config: &EquipmentConfig,
+        class: &'static str,
+        multiplier: Option<f64>,
+        fraction: Option<f64>,
+    ) -> (f64, f64) {
+        let mut env = base_env();
+        set_schedule_payload(&mut env, vec![1.0, 1.0]);
+        let mut eq = WetAppliance::new(config.clone(), class);
+        eq.init(config, &env).unwrap();
+        if let Some(m) = multiplier {
+            eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: m })
+                .unwrap();
+        }
+        if let Some(f) = fraction {
+            eq.apply_control(&ControlSignal::LoadFraction { fraction: f })
+                .unwrap();
+        }
+        let mut slots = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(60), &mut slots).unwrap();
+        (slots.electrical.load_power_w, slots.fuel.get(FuelType::Gas))
+    }
+
+    #[test]
+    fn event_load_runtime_usage_multiplier_scales_both_carriers_orthogonally() {
+        for config in [
+            event_config("event_scale", "EventBasedLoad"),
+            gas_event_config("gas_event_scale"),
+        ] {
+            let is_gas = config.get_str("fuel_type").is_some();
+            let baseline = active_event_draw(&config, None, None);
+            let explicit_one = active_event_draw(&config, Some(1.0), None);
+            assert_eq!(
+                baseline.0.to_bits(),
+                explicit_one.0.to_bits(),
+                "multiplier 1.0 must preserve electric bits"
+            );
+            assert_eq!(
+                baseline.1.to_bits(),
+                explicit_one.1.to_bits(),
+                "multiplier 1.0 must preserve gas bits"
+            );
+            let expected_base = if is_gas { (0.0, 1500.0) } else { (1500.0, 0.0) };
+            assert!((baseline.0 - expected_base.0).abs() < 1e-6);
+            assert!((baseline.1 - expected_base.1).abs() < 1e-6);
+
+            let zero = active_event_draw(&config, Some(0.0), None);
+            assert_eq!(zero, (0.0, 0.0));
+            let half = active_event_draw(&config, Some(0.5), None);
+            assert!((half.0 - expected_base.0 * 0.5).abs() < 1e-6);
+            assert!((half.1 - expected_base.1 * 0.5).abs() < 1e-6);
+            let double = active_event_draw(&config, Some(2.0), None);
+            assert!((double.0 - expected_base.0 * 2.0).abs() < 1e-6);
+            assert!((double.1 - expected_base.1 * 2.0).abs() < 1e-6);
+
+            let double_half = active_event_draw(&config, Some(2.0), Some(0.5));
+            assert!((double_half.0 - expected_base.0).abs() < 1e-6);
+            assert!((double_half.1 - expected_base.1).abs() < 1e-6);
+            let half_half = active_event_draw(&config, Some(0.5), Some(0.5));
+            assert!((half_half.0 - expected_base.0 * 0.25).abs() < 1e-6);
+            assert!((half_half.1 - expected_base.1 * 0.25).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn wet_appliance_runtime_usage_multiplier_scales_both_carriers_orthogonally() {
+        for (config, class, is_gas) in [
+            (
+                wet_config("wet_scale", "Clothes Washer", 1.0),
+                "Clothes Washer",
+                false,
+            ),
+            (gas_wet_config("gas_wet_scale"), "Clothes Dryer", true),
+        ] {
+            let baseline = active_wet_draw(&config, class, None, None);
+            let explicit_one = active_wet_draw(&config, class, Some(1.0), None);
+            assert_eq!(baseline.0.to_bits(), explicit_one.0.to_bits());
+            assert_eq!(baseline.1.to_bits(), explicit_one.1.to_bits());
+            let expected_base = if is_gas { (0.0, 500.0) } else { (500.0, 0.0) };
+            assert!((baseline.0 - expected_base.0).abs() < 1e-6);
+            assert!((baseline.1 - expected_base.1).abs() < 1e-6);
+
+            let zero = active_wet_draw(&config, class, Some(0.0), None);
+            assert_eq!(zero, (0.0, 0.0));
+            let half = active_wet_draw(&config, class, Some(0.5), None);
+            assert!((half.0 - expected_base.0 * 0.5).abs() < 1e-6);
+            assert!((half.1 - expected_base.1 * 0.5).abs() < 1e-6);
+            let double = active_wet_draw(&config, class, Some(2.0), None);
+            assert!((double.0 - expected_base.0 * 2.0).abs() < 1e-6);
+            assert!((double.1 - expected_base.1 * 2.0).abs() < 1e-6);
+
+            let double_half = active_wet_draw(&config, class, Some(2.0), Some(0.5));
+            assert!((double_half.0 - expected_base.0).abs() < 1e-6);
+            assert!((double_half.1 - expected_base.1).abs() < 1e-6);
+            let half_half = active_wet_draw(&config, class, Some(0.5), Some(0.5));
+            assert!((half_half.0 - expected_base.0 * 0.25).abs() < 1e-6);
+            assert!((half_half.1 - expected_base.1 * 0.25).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn event_load_power_setpoint_stays_outside_the_runtime_multiplier() {
+        let config = event_config("event_setpoint_scale", "EventBasedLoad");
+        let mut env = base_env();
+        set_schedule_payload(&mut env, vec![1.0, 1.0]);
+        let mut eq = EventBasedLoad::new(config.clone());
+        eq.init(&config, &env).unwrap();
+        eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .unwrap();
+        eq.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: 700.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .unwrap();
+        let mut slots = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(60), &mut slots).unwrap();
+        assert_eq!(slots.electrical.load_power_w, 700.0);
+    }
+
+    #[test]
+    fn event_loads_advertise_usage_multiplier_and_appliance_group() {
+        let event = EventBasedLoad::new(event_config("group_event", "EventBasedLoad"));
+        assert!(
+            event
+                .descriptor()
+                .control_capabilities
+                .contains(hares_types::ControlCapabilities::USAGE_MULTIPLIER)
+        );
+        assert_eq!(
+            event.usage_group(),
+            Some(hares_types::UsageGroup::Appliances)
+        );
+
+        let wet = WetAppliance::new(
+            wet_config("group_wet", "Clothes Washer", 1.0),
+            "Clothes Washer",
+        );
+        assert!(
+            wet.descriptor()
+                .control_capabilities
+                .contains(hares_types::ControlCapabilities::USAGE_MULTIPLIER)
+        );
+        assert_eq!(wet.usage_group(), Some(hares_types::UsageGroup::Appliances));
+    }
+
+    fn stochastic_probability_config(name: &str) -> EquipmentConfig {
+        let mut raw: HashMap<String, crate::config::ConfigValue> = HashMap::new();
+        raw.insert("zone_id".to_string(), 1.0.into());
+        raw.insert("event_window_source".to_string(), "constant".into());
+        raw.insert("event_probability_source".to_string(), "constant".into());
+        raw.insert("event_probability_constant".to_string(), 0.5.into());
+        raw.insert("active_power_w".to_string(), 1500.0.into());
+        raw.insert("active_duration_s".to_string(), 60.0.into());
+        raw.insert("cooldown_duration_s".to_string(), 0.0.into());
+        raw.insert("sensible_gain_fraction".to_string(), 0.0.into());
+        raw_config(name.to_string(), "EventBasedLoad".to_string(), raw)
+    }
+
+    #[test]
+    fn runtime_usage_multiplier_zero_preserves_event_rng_and_phase_timing() {
+        let config = stochastic_probability_config("rng_zero");
+        let env = base_env();
+        let build = || {
+            let mut eq = EventBasedLoad::new(config.clone());
+            eq.init(&config, &env).unwrap();
+            eq
+        };
+        let mut zeroed = build();
+        zeroed
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 0.0 })
+            .unwrap();
+        let mut reference = build();
+        for step in 0..8 {
+            let mut env_step = env.clone();
+            env_step.current_time += ChronoDuration::minutes(step);
+            let mut slots_a = PortSlots::from_declarations(zeroed.ports());
+            let mut slots_b = PortSlots::from_declarations(reference.ports());
+            zeroed
+                .step(&env_step, Duration::from_secs(60), &mut slots_a)
+                .unwrap();
+            reference
+                .step(&env_step, Duration::from_secs(60), &mut slots_b)
+                .unwrap();
+            assert_eq!(slots_a.electrical.load_power_w, 0.0);
+        }
+        zeroed
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 1.0 })
+            .unwrap();
+        for step in 0..4 {
+            let mut env_step = env.clone();
+            env_step.current_time += ChronoDuration::minutes(8 + step);
+            let mut slots_a = PortSlots::from_declarations(zeroed.ports());
+            let mut slots_b = PortSlots::from_declarations(reference.ports());
+            zeroed
+                .step(&env_step, Duration::from_secs(60), &mut slots_a)
+                .unwrap();
+            reference
+                .step(&env_step, Duration::from_secs(60), &mut slots_b)
+                .unwrap();
+            assert_eq!(
+                slots_a.electrical.load_power_w.to_bits(),
+                slots_b.electrical.load_power_w.to_bits(),
+                "step {step} after restoring the multiplier must match: RNG draws and \
+                 phase timing must not have been skipped at multiplier 0"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_usage_multiplier_zero_preserves_wet_appliance_phase_timing() {
+        let mut config = wet_config("wet_zero_phase", "Clothes Washer", 1.0);
+        let extras = config.test_extras_mut();
+        extras.insert("active_duration_s".to_string(), 60.0.into());
+        extras.insert("phase_len".to_string(), 0.0.into());
+        extras.insert("event_window_source".to_string(), "constant".into());
+        extras.insert("event_probability_source".to_string(), "constant".into());
+        extras.insert("event_probability_constant".to_string(), 0.5.into());
+        let env = base_env();
+        let build = || {
+            let mut eq = WetAppliance::new(config.clone(), "Clothes Washer");
+            eq.init(&config, &env).unwrap();
+            eq
+        };
+        let mut zeroed = build();
+        zeroed
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 0.0 })
+            .unwrap();
+        let mut reference = build();
+        for step in 0..8 {
+            let mut env_step = env.clone();
+            env_step.current_time += ChronoDuration::minutes(step);
+            let mut slots_a = PortSlots::from_declarations(zeroed.ports());
+            let mut slots_b = PortSlots::from_declarations(reference.ports());
+            zeroed
+                .step(&env_step, Duration::from_secs(60), &mut slots_a)
+                .unwrap();
+            reference
+                .step(&env_step, Duration::from_secs(60), &mut slots_b)
+                .unwrap();
+            assert_eq!(slots_a.electrical.load_power_w, 0.0);
+        }
+        zeroed
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 1.0 })
+            .unwrap();
+        for step in 0..4 {
+            let mut env_step = env.clone();
+            env_step.current_time += ChronoDuration::minutes(8 + step);
+            let mut slots_a = PortSlots::from_declarations(zeroed.ports());
+            let mut slots_b = PortSlots::from_declarations(reference.ports());
+            zeroed
+                .step(&env_step, Duration::from_secs(60), &mut slots_a)
+                .unwrap();
+            reference
+                .step(&env_step, Duration::from_secs(60), &mut slots_b)
+                .unwrap();
+            assert_eq!(
+                slots_a.electrical.load_power_w.to_bits(),
+                slots_b.electrical.load_power_w.to_bits(),
+                "step {step} after restoring the multiplier must match: cycle timing and \
+                 RNG draws must not have been skipped at multiplier 0"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_usage_multiplier_zero_preserves_replay_traversal() {
+        let mut config = event_config("replay_zero", "EventBasedLoad");
+        config.test_extras_mut().insert(
+            KEY_EVENT_POWER_W_SERIES.to_string(),
+            crate::config::ConfigValue::FloatArray(vec![0.0, 2000.0, 4000.0, 0.0]),
+        );
+        let env = base_env();
+        let build = || {
+            let mut eq = EventBasedLoad::new(config.clone());
+            eq.init(&config, &env).unwrap();
+            eq
+        };
+        let mut zeroed = build();
+        zeroed
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 0.0 })
+            .unwrap();
+        let mut reference = build();
+        for row in 0..4 {
+            let mut env_step = env.clone();
+            set_schedule_payload(&mut env_step, vec![row as f64, 1.0]);
+            env_step.schedule_row = Some(row);
+            let mut slots_a = PortSlots::from_declarations(zeroed.ports());
+            let mut slots_b = PortSlots::from_declarations(reference.ports());
+            zeroed
+                .step(&env_step, Duration::from_secs(60), &mut slots_a)
+                .unwrap();
+            reference
+                .step(&env_step, Duration::from_secs(60), &mut slots_b)
+                .unwrap();
+            assert_eq!(slots_a.electrical.load_power_w, 0.0);
+        }
+        zeroed
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 1.0 })
+            .unwrap();
+        let mut env_step = env.clone();
+        set_schedule_payload(&mut env_step, vec![2.0, 1.0]);
+        env_step.schedule_row = Some(2);
+        let mut slots_a = PortSlots::from_declarations(zeroed.ports());
+        let mut slots_b = PortSlots::from_declarations(reference.ports());
+        zeroed
+            .step(&env_step, Duration::from_secs(60), &mut slots_a)
+            .unwrap();
+        reference
+            .step(&env_step, Duration::from_secs(60), &mut slots_b)
+            .unwrap();
+        assert_eq!(
+            slots_a.electrical.load_power_w.to_bits(),
+            slots_b.electrical.load_power_w.to_bits()
+        );
+    }
+
+    #[test]
+    fn event_load_checkpoint_persists_runtime_multiplier_and_clears_transient_setpoint() {
+        let mut config = event_config("event_checkpoint", "EventBasedLoad");
+        config
+            .test_extras_mut()
+            .insert("active_duration_s".to_string(), 3600.0.into());
+        let env = base_env();
+        let mut source = EventBasedLoad::new(config.clone());
+        source.init(&config, &env).unwrap();
+        source
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .unwrap();
+        let mut env_active = env.clone();
+        set_schedule_payload(&mut env_active, vec![1.0, 1.0]);
+        let mut slots = PortSlots::from_declarations(source.ports());
+        source
+            .step(&env_active, Duration::from_secs(60), &mut slots)
+            .unwrap();
+        assert_eq!(slots.electrical.load_power_w, 3000.0);
+        assert_eq!(<EventBasedLoad as Equipment>::checkpoint_version(), 5);
+        let blob = source.save_state().unwrap();
+
+        let mut restored = EventBasedLoad::new(config.clone());
+        restored.init(&config, &env).unwrap();
+        restored
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: 500.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .unwrap();
+        restored.load_state(&blob).unwrap();
+        let mut slots_restored = PortSlots::from_declarations(restored.ports());
+        restored
+            .step(&env_active, Duration::from_secs(60), &mut slots_restored)
+            .unwrap();
+        assert_eq!(
+            slots_restored.electrical.load_power_w, 3000.0,
+            "restored runtime multiplier must persist and the transient PowerSetpoint must clear"
+        );
+
+        // Reset keeps the persistent multiplier; init resets it.
+        restored.reset_stochastic_state();
+        restored
+            .apply_control(&ControlSignal::ModeOverride {
+                mode: hares_types::OperatingMode::On,
+            })
+            .unwrap();
+        let mut slots_reset = PortSlots::from_declarations(restored.ports());
+        restored
+            .step(&env_active, Duration::from_secs(60), &mut slots_reset)
+            .unwrap();
+        assert_eq!(slots_reset.electrical.load_power_w, 3000.0);
+        restored.init(&config, &env).unwrap();
+        restored
+            .apply_control(&ControlSignal::ModeOverride {
+                mode: hares_types::OperatingMode::On,
+            })
+            .unwrap();
+        let mut slots_reinit = PortSlots::from_declarations(restored.ports());
+        restored
+            .step(&env_active, Duration::from_secs(60), &mut slots_reinit)
+            .unwrap();
+        assert_eq!(slots_reinit.electrical.load_power_w, 1500.0);
+    }
+
+    #[test]
+    fn wet_appliance_runtime_multiplier_persists_until_full_init() {
+        let mut config = wet_config("wet_checkpoint", "Clothes Washer", 1.0);
+        config
+            .test_extras_mut()
+            .insert("event_window_source".to_string(), "constant".into());
+        config
+            .test_extras_mut()
+            .insert("event_probability_source".to_string(), "constant".into());
+        config
+            .test_extras_mut()
+            .insert("event_probability_constant".to_string(), 1.0.into());
+        let mut env = base_env();
+        set_schedule_payload(&mut env, vec![1.0, 1.0]);
+        let mut source = WetAppliance::new(config.clone(), "Clothes Washer");
+        source.init(&config, &env).unwrap();
+        source
+            .apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .unwrap();
+        let mut slots = PortSlots::from_declarations(source.ports());
+        source
+            .step(&env, Duration::from_secs(60), &mut slots)
+            .unwrap();
+        assert_eq!(slots.electrical.load_power_w, 1000.0);
+        assert_eq!(<WetAppliance as Equipment>::checkpoint_version(), 5);
+        let blob = source.save_state().unwrap();
+
+        let mut restored = WetAppliance::new(config.clone(), "Clothes Washer");
+        restored.init(&config, &env).unwrap();
+        restored.load_state(&blob).unwrap();
+        let mut slots_restored = PortSlots::from_declarations(restored.ports());
+        restored
+            .step(&env, Duration::from_secs(60), &mut slots_restored)
+            .unwrap();
+        assert_eq!(
+            slots_restored.electrical.load_power_w, 2400.0,
+            "the restored multiplier applies to the next cycle phase"
+        );
+
+        restored.reset_stochastic_state();
+        restored
+            .apply_control(&ControlSignal::ModeOverride {
+                mode: hares_types::OperatingMode::On,
+            })
+            .unwrap();
+        let mut slots_reset = PortSlots::from_declarations(restored.ports());
+        restored
+            .step(&env, Duration::from_secs(60), &mut slots_reset)
+            .unwrap();
+        assert_eq!(
+            slots_reset.electrical.load_power_w, 1000.0,
+            "stochastic reset must preserve the latched multiplier"
+        );
+
+        restored.init(&config, &env).unwrap();
+        restored
+            .apply_control(&ControlSignal::ModeOverride {
+                mode: hares_types::OperatingMode::On,
+            })
+            .unwrap();
+        let mut slots_reinit = PortSlots::from_declarations(restored.ports());
+        restored
+            .step(&env, Duration::from_secs(60), &mut slots_reinit)
+            .unwrap();
+        assert_eq!(
+            slots_reinit.electrical.load_power_w, 500.0,
+            "full init must restore the default multiplier"
+        );
+    }
+
+    #[test]
+    fn event_load_runtime_usage_multiplier_expected_mean_and_overflow() {
+        for (is_wet, mut config) in [
+            (false, event_config("mean_event", "EventBasedLoad")),
+            (true, wet_config("mean_wet", "Clothes Washer", 1.0)),
+        ] {
+            config.test_extras_mut().insert(
+                KEY_EVENT_POWER_W_SERIES.to_string(),
+                crate::config::ConfigValue::FloatArray(vec![0.0, 2000.0, 4000.0, 0.0]),
+            );
+            let env = base_env();
+            let expected_for = |multiplier: f64| {
+                if is_wet {
+                    let mut eq = WetAppliance::new(config.clone(), "Clothes Washer");
+                    eq.init(&config, &env).unwrap();
+                    eq.apply_control(&ControlSignal::UsageMultiplier { multiplier })
+                        .unwrap();
+                    eq.expected_mean_power_w()
+                } else {
+                    let mut eq = EventBasedLoad::new(config.clone());
+                    eq.init(&config, &env).unwrap();
+                    eq.apply_control(&ControlSignal::UsageMultiplier { multiplier })
+                        .unwrap();
+                    eq.expected_mean_power_w()
+                }
+            };
+            assert_eq!(expected_for(0.0), Some(crate::ExpectedMeanPower::W(0.0)));
+            assert_eq!(expected_for(1.0), Some(crate::ExpectedMeanPower::W(1500.0)));
+            assert_eq!(expected_for(2.0), Some(crate::ExpectedMeanPower::W(3000.0)));
+            assert_eq!(expected_for(f64::MAX), None);
+        }
+    }
+
+    #[test]
+    fn event_load_runtime_usage_multiplier_overflow_fails_before_port_writes() {
+        let mut env = base_env();
+        set_schedule_payload(&mut env, vec![1.0, 1.0]);
+        let mut event_config = event_config("overflow_event", "EventBasedLoad");
+        event_config
+            .test_extras_mut()
+            .insert("event_window_source".to_string(), "constant".into());
+        event_config
+            .test_extras_mut()
+            .insert("event_probability_source".to_string(), "constant".into());
+        event_config
+            .test_extras_mut()
+            .insert("event_probability_constant".to_string(), 1.0.into());
+        let mut event = EventBasedLoad::new(event_config.clone());
+        event.init(&event_config, &env).unwrap();
+        event
+            .apply_control(&ControlSignal::UsageMultiplier {
+                multiplier: f64::MAX,
+            })
+            .unwrap();
+        let mut slots = PortSlots::from_declarations(event.ports());
+        assert!(
+            event
+                .step(&env, Duration::from_secs(60), &mut slots)
+                .is_err()
+        );
+        assert_eq!(slots.electrical.load_power_w, 0.0);
+        assert_eq!(slots.fuel.get(FuelType::Gas), 0.0);
+
+        let mut wet_config = wet_config("overflow_wet", "Clothes Washer", 1.0);
+        wet_config
+            .test_extras_mut()
+            .insert("event_window_source".to_string(), "constant".into());
+        wet_config
+            .test_extras_mut()
+            .insert("event_probability_source".to_string(), "constant".into());
+        wet_config
+            .test_extras_mut()
+            .insert("event_probability_constant".to_string(), 1.0.into());
+        let mut wet = WetAppliance::new(wet_config.clone(), "Clothes Washer");
+        wet.init(&wet_config, &env).unwrap();
+        wet.apply_control(&ControlSignal::UsageMultiplier {
+            multiplier: f64::MAX,
+        })
+        .unwrap();
+        let mut slots = PortSlots::from_declarations(wet.ports());
+        assert!(wet.step(&env, Duration::from_secs(60), &mut slots).is_err());
+        assert_eq!(slots.electrical.load_power_w, 0.0);
+        assert_eq!(slots.fuel.get(FuelType::Gas), 0.0);
+    }
+
+    #[test]
+    fn event_loads_reject_thermal_gain_overflow_before_any_port_write() {
+        let mut event_config = event_config("thermal_overflow_event", "EventBasedLoad");
+        {
+            let extras = event_config.test_extras_mut();
+            extras.insert("active_power_w".to_string(), (f64::MAX / 2.0).into());
+            extras.insert("event_window_source".to_string(), "constant".into());
+            extras.insert("event_probability_source".to_string(), "constant".into());
+            extras.insert("event_probability_constant".to_string(), 1.0.into());
+            extras.insert("sensible_gain_fraction".to_string(), (1.0 + 5e-10).into());
+            extras.insert("latent_gain_fraction".to_string(), 0.0.into());
+        }
+        let event = Box::new(EventBasedLoad::new(event_config.clone()));
+
+        let mut wet_config = wet_config("thermal_overflow_wet", "Clothes Washer", 1.0);
+        {
+            let extras = wet_config.test_extras_mut();
+            extras.insert("phase_0_power_w".to_string(), (f64::MAX / 2.0).into());
+            extras.insert("event_window_source".to_string(), "constant".into());
+            extras.insert("event_probability_source".to_string(), "constant".into());
+            extras.insert("event_probability_constant".to_string(), 1.0.into());
+            extras.insert("sensible_gain_fraction".to_string(), (1.0 + 5e-10).into());
+            extras.insert("latent_gain_fraction".to_string(), 0.0.into());
+        }
+        let wet = Box::new(WetAppliance::new(wet_config.clone(), "Clothes Washer"));
+
+        let cases: [(EquipmentConfig, Box<dyn Equipment>); 2] =
+            [(event_config, event), (wet_config, wet)];
+        let mut env = base_env();
+        set_schedule_payload(&mut env, vec![1.0, 1.0]);
+        for (config, mut eq) in cases {
+            eq.init(&config, &env).unwrap();
+            eq.apply_control(&ControlSignal::UsageMultiplier { multiplier: 2.0 })
+                .unwrap();
+            let mut slots = PortSlots::from_declarations(eq.ports());
+
+            eq.step(&env, Duration::from_secs(60), &mut slots)
+                .expect_err("thermal gain overflow must reject the step");
+
+            assert_eq!(slots.electrical.load_power_w, 0.0);
+            assert!(slots.thermal.iter().all(|slot| {
+                slot.sensible_gain_w == 0.0
+                    && slot.radiant_gain_w == 0.0
+                    && slot.latent_gain_w == 0.0
+                    && slot.shortwave_gain_w == 0.0
+            }));
+        }
+    }
+
+    #[test]
+    fn gas_event_loads_reject_runtime_multiplier_overflow_before_fuel_writes() {
+        let event_config = gas_event_config("gas_overflow_event");
+        let event = Box::new(EventBasedLoad::new(event_config.clone()));
+        let wet_config = gas_wet_config("gas_overflow_wet");
+        let wet = Box::new(WetAppliance::new(wet_config.clone(), "Clothes Dryer"));
+        let cases: [(EquipmentConfig, Box<dyn Equipment>); 2] =
+            [(event_config, event), (wet_config, wet)];
+        let mut env = base_env();
+        set_schedule_payload(&mut env, vec![1.0, 1.0]);
+
+        for (config, mut eq) in cases {
+            eq.init(&config, &env).unwrap();
+            eq.apply_control(&ControlSignal::UsageMultiplier {
+                multiplier: f64::MAX,
+            })
+            .unwrap();
+            let mut slots = PortSlots::from_declarations(eq.ports());
+
+            eq.step(&env, Duration::from_secs(60), &mut slots)
+                .expect_err("gas draw overflow must reject the step");
+
+            assert_eq!(slots.electrical.load_power_w, 0.0);
+            assert_eq!(slots.fuel.get(FuelType::Gas), 0.0);
+            assert!(slots.thermal.iter().all(|slot| {
+                slot.sensible_gain_w == 0.0
+                    && slot.radiant_gain_w == 0.0
+                    && slot.latent_gain_w == 0.0
+                    && slot.shortwave_gain_w == 0.0
+            }));
+        }
     }
 }
