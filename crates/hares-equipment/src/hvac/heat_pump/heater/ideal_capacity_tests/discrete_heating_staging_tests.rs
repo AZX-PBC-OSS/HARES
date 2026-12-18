@@ -205,6 +205,126 @@ fn non_mini_split_init_preserves_explicit_speed_control_modes() {
 }
 
 #[test]
+fn non_mini_split_explicit_modes_select_matching_no_curve_plf_cd_and_respect_override() {
+    let env = warm_env(18.0, 900);
+
+    let variable_cfg = discrete_heating_config_with(
+        SpeedControlMode::VariableSpeedIdeal,
+        &[2_500.0, 5_000.0, 7_500.0, 10_000.0],
+        &[0.35; 4],
+        &identity_ratios(4),
+        false,
+        |typed| {
+            typed.common.eir_plr_coefficients = None;
+            typed.common.backup_capacity_w = Some(0.0);
+        },
+    );
+    let (var_eq, _) = run_ideal_heating(&variable_cfg, &env, 1_250.0, 900);
+    let var_tel = var_eq.telemetry();
+    let var_plr = var_tel.get(tk::PART_LOAD_RATIO).unwrap();
+    let var_plf = var_tel.get(tk::PART_LOAD_FACTOR).unwrap();
+    assert!(
+        var_plr < 1.0,
+        "request must land below Stage 0 to exercise cycling; plr={var_plr}"
+    );
+    assert_eq!(
+        var_plf, 1.0,
+        "VariableSpeedIdeal without a PLF curve must cycle with Cd = 0.0; got {var_plf} at PLR {var_plr}"
+    );
+
+    for mode in [
+        SpeedControlMode::TwoSpeedSetpoint,
+        SpeedControlMode::TwoSpeedTime,
+        SpeedControlMode::TwoSpeedAlternating,
+    ] {
+        let two_cfg = discrete_heating_config_with(
+            mode,
+            &[5_000.0, 10_000.0],
+            &[0.35, 0.35],
+            &identity_ratios(2),
+            false,
+            |typed| {
+                typed.common.eir_plr_coefficients = None;
+                typed.common.backup_capacity_w = Some(0.0);
+            },
+        );
+        let (two_eq, _) = run_ideal_heating(&two_cfg, &env, 1_500.0, 900);
+        let two_tel = two_eq.telemetry();
+        let two_plr = two_tel.get(tk::PART_LOAD_RATIO).unwrap();
+        let two_plf = two_tel.get(tk::PART_LOAD_FACTOR).unwrap();
+        let expected = 1.0 - 0.11 * (1.0 - two_plr);
+        assert!(
+            two_plr < 1.0,
+            "{mode:?}: request must land below Stage 0; plr={two_plr}"
+        );
+        assert!(
+            (two_plf - expected).abs() < 1e-9,
+            "{mode:?} without a PLF curve must cycle with Cd = 0.11 (expected {expected} at PLR {two_plr}); got {two_plf}"
+        );
+    }
+
+    let override_cfg = discrete_heating_config_with(
+        SpeedControlMode::VariableSpeedIdeal,
+        &[2_500.0, 5_000.0, 7_500.0, 10_000.0],
+        &[0.35; 4],
+        &identity_ratios(4),
+        false,
+        |typed| {
+            typed.common.eir_plr_coefficients = None;
+            typed.common.plf_cd = Some(0.18);
+            typed.common.backup_capacity_w = Some(0.0);
+        },
+    );
+    let (override_eq, _) = run_ideal_heating(&override_cfg, &env, 1_250.0, 900);
+    let override_tel = override_eq.telemetry();
+    let override_plr = override_tel.get(tk::PART_LOAD_RATIO).unwrap();
+    let override_plf = override_tel.get(tk::PART_LOAD_FACTOR).unwrap();
+    let expected_override = 1.0 - 0.18 * (1.0 - override_plr);
+    assert!(
+        (override_plf - expected_override).abs() < 1e-9,
+        "explicit plf_cd override must win over VariableSpeedIdeal default (expected {expected_override} at PLR {override_plr}); got {override_plf}"
+    );
+}
+
+#[test]
+fn discrete_ideal_exact_stage_zero_boundary_runs_full_on_without_power_step() {
+    let env = warm_env(18.0, 900);
+    let cfg = discrete_heating_config(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.33, 0.25],
+    );
+
+    let (at_eq, at_mode) = run_ideal_heating(&cfg, &env, 4_000.0, 900);
+    assert_eq!(at_mode, OperatingMode::HeatingHP);
+    let tel_at = at_eq.telemetry();
+    assert_eq!(tel_at.get(tk::SPEED_INDEX), Some(0.0));
+    assert_eq!(tel_at.get(tk::SPEED_FRAC), Some(0.0));
+    assert_eq!(tel_at.get(tk::PART_LOAD_RATIO), Some(1.0));
+    assert_eq!(
+        tel_at.get(tk::PART_LOAD_FACTOR),
+        Some(1.0),
+        "exact Stage-0 ceiling is full-on and must not apply the cycling PLF curve"
+    );
+    assert_eq!(tel_at.get(tk::RUNTIME_FRACTION), Some(1.0));
+    let at_comp_w = tel_at.get(tk::COMPRESSOR_KW).unwrap();
+    assert!(
+        (at_comp_w - 4_000.0 * 0.33).abs() < 1e-6,
+        "exact Stage-0 compressor draw must equal C_0 * E_0, got {at_comp_w}"
+    );
+
+    let (above_eq, _) = run_ideal_heating(&cfg, &env, 4_000.001, 900);
+    let tel_above = above_eq.telemetry();
+    assert_eq!(tel_above.get(tk::PART_LOAD_FACTOR), Some(1.0));
+    let above_comp_w = tel_above.get(tk::COMPRESSOR_KW).unwrap();
+    assert!(
+        above_comp_w >= at_comp_w && (above_comp_w - at_comp_w).abs() < 1e-2,
+        "crossing Stage 0 must be continuous with no downward power step: \
+         at={at_comp_w} W, above={above_comp_w} W"
+    );
+}
+
+#[test]
 fn discrete_ideal_below_stage_zero_cycles_on_stage_zero_across_modes_and_steps() {
     let capacities = [4_000.0, 8_000.0];
     let eirs = [0.33, 0.28];
@@ -1065,6 +1185,22 @@ fn discrete_ideal_continuous_resistive_defrost_netting_and_stage_zero_continuity
     );
     assert_eq!(tel_at.get(tk::SPEED_INDEX), Some(0.0));
     assert_eq!(tel_at.get(tk::SPEED_FRAC), Some(0.0));
+    assert_eq!(tel_at.get(tk::PART_LOAD_RATIO), Some(1.0));
+    assert_eq!(
+        tel_at.get(tk::PART_LOAD_FACTOR),
+        Some(1.0),
+        "exact Stage-0 continuous-element ceiling must run full-on with PLF 1.0"
+    );
+    assert_eq!(tel_at.get(tk::RUNTIME_FRACTION), Some(1.0));
+    let at_comp_w = tel_at.get(tk::COMPRESSOR_KW).unwrap();
+
+    let (just_above, _) = run_ideal_heating(&cfg, &env, boundary_request_w + 0.001, 900);
+    let just_above_comp_w = just_above.telemetry().get(tk::COMPRESSOR_KW).unwrap();
+    assert!(
+        just_above_comp_w >= at_comp_w && (just_above_comp_w - at_comp_w).abs() < 1e-2,
+        "crossing the continuous-element Stage-0 ceiling must not drop compressor power: \
+         at={at_comp_w} W, just_above={just_above_comp_w} W"
+    );
 
     let above_request_w = boundary_request_w + 100.0;
     let (above, mode_committed) = run_ideal_heating(&cfg, &env, above_request_w, 900);
@@ -1442,5 +1578,143 @@ fn two_speed_time_fine_cycling_dwell_is_preserved_at_sixty_seconds() {
     assert!(
         escalated,
         "TwoSpeedTime must still escalate after its 60 s dwell when the zone keeps cooling"
+    );
+}
+
+#[test]
+fn discrete_ideal_checkpoint_restores_instant_speed_frac_and_plf() {
+    let env = warm_env(18.0, 900);
+    let cfg = discrete_heating_config(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.33, 0.25],
+    );
+
+    // Mid-bracket full-on restore: PLF must stay 1.0 and SPEED_FRAC must stay 0.5.
+    let (mid_eq, mid_mode) = run_ideal_heating(&cfg, &env, 6_000.0, 900);
+    assert_eq!(mid_mode, OperatingMode::HeatingHP);
+    let pre = mid_eq.telemetry();
+    assert_eq!(pre.get(tk::SPEED_INDEX), Some(0.0));
+    assert_eq!(pre.get(tk::SPEED_FRAC), Some(0.5));
+    assert_eq!(pre.get(tk::PART_LOAD_FACTOR), Some(1.0));
+
+    let blob = mid_eq.save_state().expect("save mid-bracket state");
+    let mut restored = ASHPHeater::new(cfg.clone());
+    restored.init(&cfg, &env).expect("restored init");
+    restored
+        .load_state(&blob)
+        .expect("restore mid-bracket state");
+
+    let post = restored.telemetry();
+    assert_eq!(
+        post.get(tk::SPEED_INDEX),
+        Some(0.0),
+        "restore-instant SPEED_INDEX must match saved bracket"
+    );
+    assert_eq!(
+        post.get(tk::SPEED_FRAC),
+        Some(0.5),
+        "restore-instant SPEED_FRAC must match saved mid-bracket weight"
+    );
+    assert_eq!(
+        post.get(tk::PART_LOAD_FACTOR),
+        Some(1.0),
+        "restore-instant PART_LOAD_FACTOR must match full-on discrete PLF 1.0"
+    );
+
+    // Below Stage 0 cycling restore: PLF must preserve the cycling value and SPEED_FRAC 0.0.
+    let (low_eq, low_mode) = run_ideal_heating(&cfg, &env, 2_000.0, 900);
+    assert_eq!(low_mode, OperatingMode::HeatingHP);
+    let low_pre_plf = low_eq.telemetry().get(tk::PART_LOAD_FACTOR).unwrap();
+    assert!((low_pre_plf - custom_plf_at(0.5)).abs() < 1e-12);
+
+    let low_blob = low_eq.save_state().expect("save below-stage0 state");
+    let mut low_restored = ASHPHeater::new(cfg.clone());
+    low_restored.init(&cfg, &env).expect("low restored init");
+    low_restored
+        .load_state(&low_blob)
+        .expect("restore below-stage0 state");
+    let low_post = low_restored.telemetry();
+    assert_eq!(low_post.get(tk::SPEED_FRAC), Some(0.0));
+    assert!(
+        (low_post.get(tk::PART_LOAD_FACTOR).unwrap() - low_pre_plf).abs() < 1e-12,
+        "below-Stage-0 restore must preserve cycling PLF"
+    );
+}
+
+#[test]
+fn zero_capacity_limit_preview_and_predicate_agree_with_committed_backup_delivery() {
+    let env = warm_env(18.0, 900);
+    let backup_cfg = discrete_heating_config(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.33, 0.25],
+    );
+    let mut eq = ASHPHeater::new(backup_cfg.clone());
+    eq.init(&backup_cfg, &env).expect("heater init");
+    eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.0 })
+        .expect("zero compressor ceiling");
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 4_000.0,
+        degraded: false,
+    })
+    .expect("ideal request");
+    eq.prepare_control(&env);
+    let preview = eq.preview_hvac_call(&env);
+    let has_delivery = eq.ideal_capacity_has_delivery(&env, 21.0, 4_000.0);
+    let mode = eq.update_control(&env);
+    eq.step(&env, Duration::from_secs(900), &mut make_ports())
+        .expect("step");
+    let tel = eq.telemetry();
+    assert_eq!(tel.get(tk::HP_CAPACITY_W), Some(0.0));
+    assert_eq!(tel.get(tk::COMPRESSOR_KW), Some(0.0));
+    assert!(
+        tel.get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0) > 0.0,
+        "backup-capable unit must deliver ER heat under a zero compressor ceiling"
+    );
+    assert_eq!(
+        (preview, has_delivery, mode),
+        (true, true, OperatingMode::HeatingER),
+        "preview and delivery predicate must agree with committed backup delivery"
+    );
+
+    // Without backup capacity, a zero compressor ceiling delivers nothing and
+    // preview, predicate, and commit all report off / no delivery.
+    let no_backup_cfg = discrete_heating_config_with(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.33, 0.25],
+        &identity_ratios(2),
+        true,
+        |typed| {
+            typed.common.backup_capacity_w = Some(0.0);
+        },
+    );
+    let mut no_backup_eq = ASHPHeater::new(no_backup_cfg.clone());
+    no_backup_eq.init(&no_backup_cfg, &env).expect("init");
+    no_backup_eq
+        .apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.0 })
+        .expect("zero ceiling");
+    no_backup_eq
+        .apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 4_000.0,
+            degraded: false,
+        })
+        .expect("ideal request");
+    no_backup_eq.prepare_control(&env);
+    let no_backup_preview = no_backup_eq.preview_hvac_call(&env);
+    let no_backup_delivery = no_backup_eq.ideal_capacity_has_delivery(&env, 21.0, 4_000.0);
+    let no_backup_mode = no_backup_eq.update_control(&env);
+    no_backup_eq
+        .step(&env, Duration::from_secs(900), &mut make_ports())
+        .expect("step");
+    assert_eq!(
+        no_backup_eq.telemetry().get(tk::THERMAL_OUTPUT_W),
+        Some(0.0)
+    );
+    assert_eq!(
+        (no_backup_preview, no_backup_delivery, no_backup_mode),
+        (false, false, OperatingMode::Off),
+        "without backup, a zero compressor ceiling must deny delivery in preview and commit"
     );
 }

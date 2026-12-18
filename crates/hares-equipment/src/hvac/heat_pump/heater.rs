@@ -1091,16 +1091,7 @@ impl HeatPumpHeaterCore {
             }
         }
 
-        let default_eir = cfg
-            .common
-            .heating_eir
-            .or_else(|| {
-                cfg.common
-                    .stage_heating_eirs
-                    .as_ref()
-                    .and_then(|eirs| eirs.last().copied())
-            })
-            .unwrap_or(DEFAULT_HEATING_EIR);
+        let default_eir = cfg.common.heating_eir.unwrap_or(DEFAULT_HEATING_EIR);
         self.hvac.config.eir_by_stage = if let Some(stages) = &cfg.common.stage_heating_eirs {
             if stages.is_empty() {
                 // An empty table is not a valid stage table: on a
@@ -1237,18 +1228,18 @@ impl HeatPumpHeaterCore {
         self.hvac.config.duct_zone_id = cfg.common.duct.duct_zone_id.map(hares_types::ZoneId);
 
         // Shared init resolves Cd before this equipment selects its final
-        // speed mode. Re-resolve the mini-split's declared mode now so the
-        // no-curve PLF fallback uses the matching coefficient; explicit Cd
-        // overrides still win.
-        if is_mini_split {
-            self.hvac.runtime.plf_cooling_degradation_coeff = super::super::core_config::resolve_cd(
+        // speed mode. Re-resolve for the final speed mode now so the no-curve
+        // PLF fallback uses the matching coefficient; explicit Cd overrides
+        // still win.
+        self.hvac.runtime.plf_cooling_degradation_coeff = cfg.common.plf_cd.unwrap_or_else(|| {
+            super::super::core_config::resolve_cd(
                 config,
                 self.hvac.config.speed_control_mode,
                 super::super::core_config::extract_numeric(config, "rated_seer"),
                 super::super::core_config::extract_numeric(config, "rated_hspf"),
                 super::super::staging::DEFAULT_PLF_DEGRADATION_COEFF,
-            );
-        }
+            )
+        });
 
         // The furnace's stage-count contract: the EIR table and the
         // capacity table describe the same stages. A user EIR table
@@ -4482,16 +4473,28 @@ impl HeatPumpHeaterCore {
             .insert(tk::THERMAL_OUTPUT_W, decoded.thermal_output_w);
         self.telemetry.insert(tk::SPEED_INDEX, decoded.speed_index);
         self.telemetry
+            .insert(tk::SPEED_FRAC, decoded.last_speed_frac);
+        self.telemetry
             .insert(tk::OPERATING_MODE, decoded.operating_mode.as_code());
         let compressor_mode = matches!(
             decoded.operating_mode,
             OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
         );
+        let is_discrete_multi_stage = self.hvac.config.heating_capacities_w.len() > 1
+            && matches!(
+                self.hvac.config.speed_control_mode,
+                SpeedControlMode::TwoSpeedSetpoint
+                    | SpeedControlMode::TwoSpeedTime
+                    | SpeedControlMode::TwoSpeedAlternating
+                    | SpeedControlMode::MultiSpeedInterpolated
+            );
+        let discrete_full_on = is_discrete_multi_stage && decoded.duty_cycle >= 1.0;
         // PLF is derived from the checkpointed duty and speed; a mode with no
-        // compressor call restores the neutral value. Runtime stays zero at the
-        // restore instant because compressor draw is not checkpointed. The next
-        // step recomputes both from actual operation.
-        let plf = if compressor_mode {
+        // compressor call or a full-on discrete multi-stage operating point
+        // restores the neutral value. Runtime stays zero at the restore instant
+        // because compressor draw is not checkpointed. The next step recomputes
+        // both from actual operation.
+        let plf = if compressor_mode && !discrete_full_on {
             self.hvac.part_load_factor(decoded.duty_cycle)
         } else {
             1.0
@@ -4625,7 +4628,6 @@ impl HeatPumpHeaterCore {
             || self.dr_load_fraction <= 0.0
             || self.hvac.config.space_fraction <= 0.0
             || !self.hvac.has_served_zone_delivery()
-            || self.hvac.control.max_capacity_fraction <= 0.0
         {
             return false;
         }
@@ -4665,7 +4667,6 @@ impl HeatPumpHeaterCore {
             || solved_capacity_w <= 1.0
             || self.hvac.config.space_fraction <= 0.0
             || !self.hvac.has_served_zone_delivery()
-            || self.hvac.control.max_capacity_fraction <= 0.0
             || self.hvac.control_forced_off
         {
             return false;

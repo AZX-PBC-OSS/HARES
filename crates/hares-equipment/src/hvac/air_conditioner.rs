@@ -1661,6 +1661,7 @@ impl CoolingCore {
         if self.hvac.has_control_error() {
             self.hvac.clear_control_preparation();
             self.hvac.runtime.duty_cycle = 0.0;
+            self.hvac.runtime.last_speed_index = 0;
             self.hvac.runtime.last_speed_frac = 0.0;
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
@@ -1689,7 +1690,7 @@ impl CoolingCore {
         self.economizer_free_cooling_w = 0.0;
 
         // Grid outage: a de-energized bus removes supply power for the
-        // compressor and blower — force off before any override handling
+        // compressor and blower - force off before any override handling
         // (WH precedent). Islanded (battery/generator-backed) homes keep an
         // energized bus and are not affected. See docs/outage-behavior.md.
         let bus_id = self.electrical_bus_id();
@@ -1697,6 +1698,7 @@ impl CoolingCore {
             || unavailable_period_forces_off(&mut self.hvac, env, false, true)
         {
             self.hvac.clear_control_preparation();
+            self.hvac.runtime.last_speed_index = 0;
             self.hvac.runtime.last_speed_frac = 0.0;
             self.operating_mode = OperatingMode::Off;
             self.hvac.update_prev_zone_temp(None);
@@ -1710,6 +1712,7 @@ impl CoolingCore {
         if self.hvac.config.space_fraction <= 0.0 {
             resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.hvac.runtime.duty_cycle = 0.0;
+            self.hvac.runtime.last_speed_index = 0;
             self.hvac.runtime.last_speed_frac = 0.0;
             self.operating_mode = OperatingMode::Standby;
             self.hvac.update_prev_zone_temp(None);
@@ -1720,6 +1723,7 @@ impl CoolingCore {
         if self.dr_load_fraction <= 0.0 || self.ctrl_mode_override == Some(OperatingMode::Off) {
             resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.hvac.runtime.duty_cycle = 0.0;
+            self.hvac.runtime.last_speed_index = 0;
             self.hvac.runtime.last_speed_frac = 0.0;
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
@@ -1738,6 +1742,7 @@ impl CoolingCore {
             );
             resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.hvac.runtime.duty_cycle = 0.0;
+            self.hvac.runtime.last_speed_index = 0;
             self.hvac.runtime.last_speed_frac = 0.0;
             self.operating_mode = OperatingMode::Off;
             self.hvac.update_prev_zone_temp(None);
@@ -1777,6 +1782,7 @@ impl CoolingCore {
             let dr_suppressed = self.dr_setpoint_offset_c > 0.0 && zone_temp <= setpoint;
             if dr_suppressed {
                 self.hvac.runtime.duty_cycle = 0.0;
+                self.hvac.runtime.last_speed_index = 0;
                 self.hvac.runtime.last_speed_frac = 0.0;
                 self.operating_mode = OperatingMode::Off;
                 self.hvac.update_prev_zone_temp(None);
@@ -1828,6 +1834,7 @@ impl CoolingCore {
             }
         } else {
             self.hvac.runtime.duty_cycle = 0.0;
+            self.hvac.runtime.last_speed_index = 0;
             self.hvac.runtime.last_speed_frac = 0.0;
             self.operating_mode = OperatingMode::Off;
             self.hvac.update_prev_zone_temp(None);
@@ -2859,7 +2866,9 @@ impl CoolingCore {
                 high_corrected_capacity_w,
                 eval_speed_frac,
             );
-            let is_full_on = eval_speed_frac > 0.0 || speed_index >= num_speeds - 1;
+            let is_full_on = eval_speed_frac > 0.0
+                || speed_index >= num_speeds - 1
+                || variable_selection.part_load_ratio >= 1.0;
             let blend = is_full_on.then(|| {
                 let eir_low = self.hvac.eir_at_stage(low) * eir_eval.flow_adjusted_low;
                 let eir_high = self.hvac.eir_at_stage(high) * eir_eval.flow_adjusted_high;
@@ -3415,6 +3424,12 @@ impl CoolingCore {
         }
         self.telemetry
             .insert(tk::OPERATING_MODE, decoded.operating_mode.as_code());
+        self.telemetry
+            .insert(tk::SPEED_INDEX, decoded.last_speed_index as f64);
+        self.telemetry
+            .insert(tk::SPEED_FRAC, decoded.last_speed_frac);
+        self.telemetry
+            .insert(tk::PART_LOAD_FACTOR, decoded.plf_state);
         // Rebuild the restore-instant output from the persisted step
         // values — mirroring the step's own literal where the checkpoint
         // carries the face: electric from `electric_w`, sensible/latent

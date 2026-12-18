@@ -333,10 +333,11 @@ fn discrete_modes_cycle_below_stage_zero_across_timesteps() {
     }
 }
 
-/// The inclusive Stage-0 boundary still uses the low stage's cycling PLF
-/// curve rather than switching to the full-on interstage rule.
+/// The exact Stage-0 ceiling (`Q == C_0`, `PLR == 1.0`) runs Stage 0 full-on
+/// with unity PLF so crossing Stage 0 into the interstage bracket produces no
+/// downward compressor power discontinuity for custom non-unity PLF curves.
 #[test]
-fn discrete_stage_zero_boundary_keeps_low_stage_cycling_plf() {
+fn discrete_stage_zero_boundary_runs_full_on_without_power_step() {
     let env = make_env(26.0, 900);
     let cfg = discrete_stage_config(
         SpeedControlMode::TwoSpeedSetpoint,
@@ -351,11 +352,21 @@ fn discrete_stage_zero_boundary_keeps_low_stage_cycling_plf() {
     assert_eq!(core.hvac.runtime.last_speed_index, 0);
     assert_eq!(core.hvac.runtime.last_speed_frac, 0.0);
     assert_eq!(core.hvac.runtime.duty_cycle, 1.0);
-    assert!((core.hvac.runtime.plf_state - 0.9).abs() < 1e-12);
+    assert_eq!(core.hvac.runtime.plf_state, 1.0);
     assert_eq!(perf.rtf, 1.0);
     assert!((delivered_cooling_w(&perf) - 4_000.0).abs() < 1e-9);
-    assert!((perf.compressor_w - (4_000.0 * 0.25 / 0.9)).abs() < 1e-9);
+    assert!((perf.compressor_w - 4_000.0 * 0.25).abs() < 1e-9);
     assert!((perf.fan_w - 75.0).abs() < 1e-9);
+
+    let (_, above_perf) = run_ideal_request(&cfg, &env, 4_000.001, 15.0);
+    assert!(
+        above_perf.compressor_w >= perf.compressor_w
+            && (above_perf.compressor_w - perf.compressor_w).abs() < 1e-2,
+        "crossing Stage 0 must be continuous with no downward power step: \
+         at={} W, above={} W",
+        perf.compressor_w,
+        above_perf.compressor_w
+    );
 }
 
 /// An external capacity limit below Stage 0 clips the solver request once.
@@ -870,6 +881,7 @@ fn cooling_off_outage_and_reset_exits_clear_last_speed_frac() {
     for (label, env, signal) in cases {
         let mut eq = AirConditioner::new(cfg.clone());
         eq.init(&cfg, &normal_env).unwrap();
+        eq.core.hvac.runtime.last_speed_index = 1;
         eq.core.hvac.runtime.last_speed_frac = 0.5;
         if let Some(signal) = signal {
             eq.apply_control(&signal).unwrap();
@@ -881,6 +893,10 @@ fn cooling_off_outage_and_reset_exits_clear_last_speed_frac() {
             "{label}: the off-path gate must resolve Off"
         );
         assert_eq!(
+            eq.core.hvac.runtime.last_speed_index, 0,
+            "{label}: the off exit must clear last_speed_index"
+        );
+        assert_eq!(
             eq.core.hvac.runtime.last_speed_frac, 0.0,
             "{label}: the off exit must clear last_speed_frac"
         );
@@ -890,6 +906,7 @@ fn cooling_off_outage_and_reset_exits_clear_last_speed_frac() {
     // staged bracket weight.
     let mut eq = AirConditioner::new(cfg.clone());
     eq.init(&cfg, &normal_env).unwrap();
+    eq.core.hvac.runtime.last_speed_index = 1;
     eq.core.hvac.runtime.last_speed_frac = 0.5;
     eq.apply_control(&ControlSignal::IdealCapacity {
         capacity_w: 0.0,
@@ -902,4 +919,111 @@ fn cooling_off_outage_and_reset_exits_clear_last_speed_frac() {
     assert_eq!(eq.core.hvac.runtime.last_speed_index, 0);
     assert_eq!(eq.core.hvac.runtime.last_speed_frac, 0.0);
     assert_eq!(eq.core.hvac.runtime.duty_cycle, 0.0);
+}
+
+#[test]
+fn explicit_cooling_modes_select_matching_no_curve_plf_cd_and_respect_override() {
+    let env = make_env(26.0, 900);
+
+    let variable_cfg = discrete_stage_config(
+        SpeedControlMode::VariableSpeedIdeal,
+        &[2_500.0, 5_000.0, 7_500.0, 10_000.0],
+        &[0.25, 0.28, 0.31, 0.34],
+        &[0.80, 0.78, 0.76, 0.74],
+        None,
+    );
+    let (var_core, _) = run_ideal_request(&variable_cfg, &env, 1_250.0, 15.0);
+    assert!(
+        var_core.hvac.runtime.duty_cycle < 1.0,
+        "request must land below Stage 0"
+    );
+    assert_eq!(
+        var_core.hvac.runtime.plf_state, 1.0,
+        "VariableSpeedIdeal without a PLF curve must cycle with Cd = 0.0"
+    );
+
+    let two_speed_cfg = discrete_stage_config(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.25, 0.40],
+        &[0.80, 0.60],
+        None,
+    );
+    let (two_core, _) = run_ideal_request(&two_speed_cfg, &env, 2_000.0, 15.0);
+    let two_plr = two_core.hvac.runtime.duty_cycle;
+    let expected_two_plf = 1.0 - 0.11 * (1.0 - two_plr);
+    assert!(
+        (two_core.hvac.runtime.plf_state - expected_two_plf).abs() < 1e-12,
+        "TwoSpeedSetpoint without a PLF curve must cycle with Cd = 0.11: expected {expected_two_plf}, got {}",
+        two_core.hvac.runtime.plf_state
+    );
+
+    let override_cfg = central_ac_config(|typed| {
+        configure_stage_table(
+            typed,
+            SpeedControlMode::TwoSpeedSetpoint,
+            &[4_000.0, 8_000.0],
+            &[0.25, 0.40],
+            &[0.80, 0.60],
+            None,
+            &[(1.0, 1.0); 2],
+        );
+        typed.plf_cd = Some(0.18);
+    });
+    let (override_core, _) = run_ideal_request(&override_cfg, &env, 2_000.0, 15.0);
+    let expected_override_plf = 1.0 - 0.18 * (1.0 - override_core.hvac.runtime.duty_cycle);
+    assert!(
+        (override_core.hvac.runtime.plf_state - expected_override_plf).abs() < 1e-12,
+        "explicit plf_cd override must win over mode default: expected {expected_override_plf}, got {}",
+        override_core.hvac.runtime.plf_state
+    );
+}
+
+#[test]
+fn discrete_ideal_cooling_checkpoint_restores_instant_speed_frac_and_plf() {
+    let env = make_env(26.0, 900);
+    let cfg = discrete_stage_config(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.25, 0.40],
+        &[0.80, 0.60],
+        Some(NON_UNITY_PLF_CURVE),
+    );
+    let mut eq = AirConditioner::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: -6_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+    eq.step(&env, Duration::from_secs(900), &mut make_ports())
+        .unwrap();
+
+    let pre = eq.telemetry();
+    assert_eq!(pre.get(tk::SPEED_INDEX), Some(0.0));
+    assert_eq!(pre.get(tk::SPEED_FRAC), Some(0.5));
+    assert_eq!(pre.get(tk::PART_LOAD_FACTOR), Some(1.0));
+
+    let blob = eq.save_state().unwrap();
+    let mut restored = AirConditioner::new(cfg.clone());
+    restored.init(&cfg, &env).unwrap();
+    restored.load_state(&blob).unwrap();
+
+    let post = restored.telemetry();
+    assert_eq!(
+        post.get(tk::SPEED_INDEX),
+        Some(0.0),
+        "restore-instant SPEED_INDEX must match saved bracket"
+    );
+    assert_eq!(
+        post.get(tk::SPEED_FRAC),
+        Some(0.5),
+        "restore-instant SPEED_FRAC must match saved mid-bracket weight"
+    );
+    assert_eq!(
+        post.get(tk::PART_LOAD_FACTOR),
+        Some(1.0),
+        "restore-instant PART_LOAD_FACTOR must match full-on discrete PLF 1.0"
+    );
 }

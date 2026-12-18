@@ -400,6 +400,7 @@ impl HeatPumpHeaterCore {
                     stage0_capacity_w,
                     0,
                 );
+                full_on = part_load_ratio >= 1.0;
             } else if element_capacity_w > 0.0 {
                 let coil_target_w = (request_w - element_capacity_w).max(0.0);
                 let selection = if max_post_capacity_w <= 0.0 {
@@ -428,7 +429,9 @@ impl HeatPumpHeaterCore {
                 speed_index = selection.speed_index;
                 speed_frac = selection.speed_frac;
                 part_load_ratio = selection.part_load_ratio;
-                full_on = speed_frac > 0.0 || speed_index >= populated.saturating_sub(1);
+                full_on = speed_frac > 0.0
+                    || speed_index >= populated.saturating_sub(1)
+                    || part_load_ratio >= 1.0;
             }
         }
         let low = speed_index.min(populated.saturating_sub(1));

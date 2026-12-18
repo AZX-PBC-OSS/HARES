@@ -16,21 +16,25 @@ replacement, plus the user-visible behavior changes in the same surfaces.
 - Fixed: multi-stage DX ideal-mode staging and full-load top-stage rated
   reporting. Discrete multi-stage cooling and heating modes now bracket
   the ideal request across the curve-corrected capacity ladder instead of
-  locking at Stage 0, blending adjacent stage capacity, compressor power,
-  SHR, and fan power extensively with unity PLR, PLF, and RTF; heating
+  locking cooling and time-staged heating at Stage 0, blending adjacent
+  stage capacity, compressor power, SHR, and fan power extensively with
+  unity PLR, PLF, and RTF from the Stage-0 ceiling upward; heating
   brackets against the post-defrost ladder, nets a continuous resistive
   defrost element before sizing the coil, and, when the compressor is
   available, engages electric-resistance backup when the gross request
-  exceeds available heat at the selected operating point. Startup
+  exceeds available heat at the selected operating point (including
+  delivering fan heat for discrete multi-stage ideal heating). Startup
   degradation, external curtailment, or compressor unavailability can
   require backup below the nameplate top-stage ceiling. Non-mini-split
-  heat-pump heaters now honor an explicit `speed_control_mode`, and
-  `resolved_model()["equipment"]` reports the full-load top stage for
-  `rated_capacity_w` and `rated_eir`. For a heat-pump cooler with no
-  scalar cooling EIR, the top-stage fallback also supplies the
-  SEER-derived PLF cycling coefficient used by `MultiSpeedInterpolated`
-  fine-cycling operation. No checkpoint version changes and no golden
-  manifests re-capture (`CHECKPOINT_VERSION` stays `34`); the
+  heat-pump heaters now honor an explicit `speed_control_mode` with its
+  matching no-curve PLF degradation coefficient `Cd` (preserving explicit
+  `plf_cd` overrides), and `resolved_model()["equipment"]` reports the
+  full-load top stage for `rated_capacity_w` and `rated_eir`. For a
+  heat-pump cooler with no scalar cooling EIR and no explicit PLF curve,
+  the top-stage fallback also supplies the SEER-derived PLF cycling
+  coefficient used by `MultiSpeedInterpolated` fine-cycling and
+  below-Stage-0 ideal-discrete cycling. No checkpoint version changes and
+  no golden manifests re-capture (`CHECKPOINT_VERSION` stays `34`); the
   ideal-mode discrete divergence from OCHRE is documented as D-054 in
   [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md), and the
   physics rationale in

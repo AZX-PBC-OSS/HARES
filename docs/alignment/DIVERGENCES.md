@@ -2963,21 +2963,24 @@ the references' differing scopes.
 - **HARES behavior (since this change):** all discrete multi-stage modes
   on the ideal path bracket the current-condition curve-corrected ladder,
   blend capacity, capacity-weighted EIR and SHR, and full-on stage fan
-  power extensively, hold PLR, PLF, and RTF at 1.0 mid-bracket, and cap
-  at the top stage. Heating brackets against the post-defrost ladder
-  with a pre-defrost fallback for discrete defrost events, nets a
-  continuous resistive defrost element before sizing the coil,
-  evaluates emergency resistance against available heat at the selected
-  operating point (post-defrost, startup-degraded, externally capped
-  compressor delivery plus delivering fan heat and defrost zone heat) with
-  strict `>` when the compressor is available, allows backup for a
-  positive request when it is unavailable, and preserves the residual
-  backup equation. Non-mini-split
-  heater initialization honors an explicit `speed_control_mode`, and the
+  power extensively, hold PLR, PLF, and RTF at 1.0 at the exact Stage-0
+  ceiling (`Q == C_0`) and mid-bracket, and cap at the top stage. Heating
+  brackets against the post-defrost ladder with a pre-defrost fallback
+  for discrete defrost events, nets a continuous resistive defrost
+  element before sizing the coil, evaluates emergency resistance against
+  available heat at the selected operating point (post-defrost,
+  startup-degraded, externally capped compressor delivery plus defrost
+  zone heat, and for discrete multi-stage ideal heating also delivering
+  fan heat) with strict `>` when the compressor is available, allows
+  backup for a positive request when it is unavailable, and preserves the
+  residual backup equation. Non-mini-split heater initialization honors
+  an explicit `speed_control_mode` and re-resolves no-curve PLF `Cd` for
+  the final mode (preserving explicit `plf_cd` overrides), and the
   resolved rated parameters report the full-load top stage of the ladder.
-  For a heat-pump cooler with no scalar cooling EIR, the top-stage fallback
-  also supplies the SEER-derived PLF cycling coefficient used by
-  `MultiSpeedInterpolated` fine-cycling operation.
+  For a heat-pump cooler with no scalar cooling EIR and no explicit PLF
+  curve, the top-stage fallback also supplies the SEER-derived PLF
+  cycling coefficient used by `MultiSpeedInterpolated` fine-cycling and
+  below-Stage-0 ideal-discrete cycling.
 - **Justification:** class (a). EnergyPlus is the authoritative
   multi-speed DX reference and its default `PLRImpact = false` produces
   exactly the extensive stage sums; OCHRE keeps discrete selectors out
