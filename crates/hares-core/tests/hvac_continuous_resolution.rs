@@ -6,7 +6,7 @@
 //! resolver, interpolate its stage efficiencies, and step without a warning;
 //! one whose rating falls outside the anchors must extrapolate and report
 //! exactly one consolidated warning per axis. Each case reads the built
-//! cooler's own resolved stage-0 efficiency and steps the dwelling for a day.
+//! cooler's own resolved top-stage efficiency and steps the dwelling for a day.
 //!
 //! The heat-pump cases: an air-source heat pump declaring the canonical HPXML
 //! `<HeatingCapacityRetention>` pair must re-anchor its heating capacity curve
@@ -89,7 +89,7 @@ fn two_stage_heat_pump(seer: f64, hspf: f64) -> String {
 }
 
 /// A 2-speed central air conditioner rated between the 17.0 and 18.0 SEER
-/// anchors assembles through the Dwelling, its first-stage EIR is the
+/// anchors assembles through the Dwelling, its top-stage EIR is the
 /// interpolation of the bracketing rows' COPs, the build emits no warning,
 /// and the run delivers cooling.
 #[test]
@@ -97,12 +97,12 @@ fn in_range_interpolation_reaches_the_built_cooler() {
     let (_dir, mut dwelling) = build(&two_stage_air_conditioner(INTERPOLATED_SEER), 35.0);
 
     let eir = parameter(dwelling.resolved_model(), "Air Conditioner", "rated_eir").value;
-    // The 17.0 and 18.0 SEER rows' first-stage COPs are 4.64342 and
-    // 4.95399; the midpoint is 4.798705.
-    let expected_cop = (4.64342 + 4.95399) / 2.0;
+    // The 17.0 and 18.0 SEER rows' top-stage COPs are 4.29226 and
+    // 4.59165; the midpoint is 4.441955.
+    let expected_cop = (4.29226 + 4.59165) / 2.0;
     assert!(
         (eir - 1.0 / expected_cop).abs() < 1e-12,
-        "the interpolated first-stage EIR must be {}, got {eir}",
+        "the interpolated top-stage EIR must be {}, got {eir}",
         1.0 / expected_cop
     );
 
@@ -129,7 +129,7 @@ fn in_range_interpolation_reaches_the_built_cooler() {
 }
 
 /// A 2-speed central air conditioner rated below the lowest anchor (16.0
-/// SEER) assembles through the Dwelling, its first-stage EIR is the
+/// SEER) assembles through the Dwelling, its top-stage EIR is the
 /// proportional extrapolation of the boundary row's COP, the build reports
 /// exactly one consolidated extrapolation warning, and the run steps.
 #[test]
@@ -137,12 +137,12 @@ fn out_of_range_extrapolation_reaches_the_built_cooler() {
     let (_dir, mut dwelling) = build(&two_stage_air_conditioner(EXTRAPOLATED_SEER), 35.0);
 
     let eir = parameter(dwelling.resolved_model(), "Air Conditioner", "rated_eir").value;
-    // The 16.0 SEER boundary row's first-stage COP is 4.33748, scaled by
+    // The 16.0 SEER boundary row's top-stage COP is 3.99889, scaled by
     // the rating ratio 15.5 / 16.0.
-    let expected_cop = 4.33748 * EXTRAPOLATED_SEER / 16.0;
+    let expected_cop = 3.99889 * EXTRAPOLATED_SEER / 16.0;
     assert!(
         (eir - 1.0 / expected_cop).abs() < 1e-12,
-        "the extrapolated first-stage EIR must be {}, got {eir}",
+        "the extrapolated top-stage EIR must be {}, got {eir}",
         1.0 / expected_cop
     );
 
@@ -218,10 +218,10 @@ fn each_heat_pump_axis_reports_one_extrapolation_warning() {
     );
 
     let heater_eir = parameter(dwelling.resolved_model(), "ASHP Heater", "rated_eir").value;
-    let expected_heater_cop = 4.12879 * 8.5 / 8.7;
+    let expected_heater_cop = 3.5847 * 8.5 / 8.7;
     assert!(
         (heater_eir - 1.0 / expected_heater_cop).abs() < 1e-12,
-        "the extrapolated heater first-stage EIR must be {}, got {heater_eir}",
+        "the extrapolated heater top-stage EIR must be {}, got {heater_eir}",
         1.0 / expected_heater_cop
     );
 

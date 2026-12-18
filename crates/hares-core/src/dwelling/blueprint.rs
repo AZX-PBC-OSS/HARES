@@ -1562,11 +1562,11 @@ mod tests {
                     .iter()
                     .find(|parameter| parameter.name == "rated_capacity_w")
             })
-            .expect("the assembled mini-split reports its first-stage capacity");
+            .expect("the assembled mini-split reports its top-stage capacity");
         assert_eq!(
             rated_capacity.value.to_bits(),
-            capacities[0].to_bits(),
-            "the runtime and inspection ladders start at the same capacity"
+            capacities[capacities.len() - 1].to_bits(),
+            "the runtime and inspection ladders end at the same capacity"
         );
         let assembled = dwelling
             .equipment()

@@ -2,7 +2,7 @@
 //! mini-splits, and of the four-speed variable-speed default.
 //!
 //! Each case drives the real HPXML resolver through `Dwelling::from_config`
-//! and reads the built cooler's own resolved stage-0 capacity and
+//! and reads the built cooler's own resolved top-stage capacity and
 //! efficiency plus its published speed index. A declared single-stage
 //! mini-split stays analytical, a declared two-stage mini-split
 //! downsamples the four stored stages to two and never runs a third stage,
@@ -181,17 +181,18 @@ fn two_stage_mini_split_downsamples_and_never_reaches_the_four_stage_ladder() {
     );
 
     let capacity = parameter(dwelling.resolved_model(), "MSHP Cooler", "rated_capacity_w").value;
-    // The four-speed `MSHP Cooler` 16.0 SEER row's first-stage capacity
-    // ratio is 0.48889.
-    let expected = 6000.0 * 0.293_071_07 * 0.48889;
+    // The four-speed `MSHP Cooler` 16.0 SEER row's top-stage capacity
+    // ratio is 1.2 (the overdrive stage), and the downsample keeps the
+    // endpoint pair [0, 3].
+    let expected = 6000.0 * 0.293_071_07 * 1.2;
     assert!(
         (capacity - expected).abs() < 1e-6,
-        "the downsampled first stage must keep the 0.48889 ratio ({expected} W), got {capacity}"
+        "the downsampled top stage must keep the 1.2 ratio ({expected} W), got {capacity}"
     );
     let eir = parameter(dwelling.resolved_model(), "MSHP Cooler", "rated_eir").value;
     assert!(
-        (eir - 1.0 / 4.33748).abs() < 1e-12,
-        "the downsampled first stage must keep the 16.0 SEER row's COP, got {eir}"
+        (eir - 1.0 / 2.99).abs() < 1e-12,
+        "the downsampled top stage must keep the 16.0 SEER row's stage-4 COP, got {eir}"
     );
 
     let warnings: Vec<_> = hpxml_warnings(&mut dwelling)
@@ -249,7 +250,7 @@ fn four_speed_mini_split_default_reaches_the_top_stage() {
 }
 
 /// An autosized declared single- or two-stage mini-split rebuilds after
-/// capacity injection to the same stage table: its first-stage EIR matches
+/// capacity injection to the same stage table: its top-stage EIR matches
 /// the explicitly sized case and its autosized capacity is positive.
 #[test]
 fn autosized_mini_split_reproduces_the_rated_stage_efficiency() {
@@ -273,7 +274,7 @@ fn autosized_mini_split_reproduces_the_rated_stage_efficiency() {
         assert!(
             (autosized_eir - rated_eir).abs() < 1e-12,
             "the {compressor} post-autosize rebuild must reproduce the rated \
-             first-stage EIR ({rated_eir}), got {autosized_eir}"
+             top-stage EIR ({rated_eir}), got {autosized_eir}"
         );
         assert!(
             autosized_capacity > 0.0,
@@ -329,8 +330,9 @@ fn two_stage_mini_split_heat_pump_resolves_and_steps_both_axes() {
 /// A variable-speed mini-split whose heating (COP) and cooling (EER) ratings
 /// both miss the defaults table keeps a symmetric four-stage fallback ladder
 /// on both axes: stage zero starts at `0.48889 * rated` (cooling) and
-/// `0.4 * rated` (heating), and a heavy cooling load reaches stage three with
-/// top-stage overdrive (`1.2 * rated`) delivery.
+/// `0.4 * rated` (heating), the reported rated capacity is the
+/// top-stage overdrive (`1.2 * rated`) on both axes, and a heavy cooling
+/// load reaches stage three with top-stage overdrive delivery.
 #[test]
 fn kind_missed_variable_speed_mini_split_keeps_four_stage_cooling_and_heating_ladders() {
     let rated_btu_h = 6000.0;
@@ -357,22 +359,22 @@ fn kind_missed_variable_speed_mini_split_keeps_four_stage_cooling_and_heating_la
 
     let (_dir, mut dwelling) = build(&xml, 35.0);
 
-    let cooler_stage_zero =
+    let cooler_top_stage =
         parameter(dwelling.resolved_model(), "MSHP Cooler", "rated_capacity_w").value;
-    let expected_cooler_stage_zero = rated_w * 0.48889;
+    let expected_cooler_top_stage = rated_w * 1.2;
     assert!(
-        (cooler_stage_zero - expected_cooler_stage_zero).abs() < 1e-6,
-        "the kind-missed four-stage cooler's first stage must be 0.48889 * rated \
-         ({expected_cooler_stage_zero} W), got {cooler_stage_zero}"
+        (cooler_top_stage - expected_cooler_top_stage).abs() < 1e-6,
+        "the kind-missed four-stage cooler's top stage must be 1.2 * rated \
+         ({expected_cooler_top_stage} W), got {cooler_top_stage}"
     );
 
-    let heater_stage_zero =
+    let heater_top_stage =
         parameter(dwelling.resolved_model(), "MSHP Heater", "rated_capacity_w").value;
-    let expected_heater_stage_zero = rated_w * 0.4;
+    let expected_heater_top_stage = rated_w * 1.2;
     assert!(
-        (heater_stage_zero - expected_heater_stage_zero).abs() < 1e-6,
-        "the kind-missed four-stage heater's first stage must be 0.4 * rated \
-         ({expected_heater_stage_zero} W), got {heater_stage_zero}"
+        (heater_top_stage - expected_heater_top_stage).abs() < 1e-6,
+        "the kind-missed four-stage heater's top stage must be 1.2 * rated \
+         ({expected_heater_top_stage} W), got {heater_top_stage}"
     );
 
     let mut peak_speed = 0.0_f64;

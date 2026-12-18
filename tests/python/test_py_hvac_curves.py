@@ -524,8 +524,8 @@ class TestStageTableInspection:
         parameters = {
             parameter["name"]: parameter["value"] for parameter in resolved["parameters"]
         }
-        assert parameters["rated_capacity_w"] == 6_000.0
-        assert parameters["rated_eir"] == 0.30
+        assert parameters["rated_capacity_w"] == 9_000.0
+        assert parameters["rated_eir"] == 0.25
 
     def test_frozen_blueprint_ref_exposes_stage_table(self) -> None:
         bp = _replace_hvac(_blueprint(), cooling=MSHPCooler("MC", autosize=True, seer=18.0))

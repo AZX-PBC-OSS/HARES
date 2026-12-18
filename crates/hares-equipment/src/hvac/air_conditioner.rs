@@ -889,8 +889,8 @@ impl CoolingCore {
     }
 
     /// The resolved cooling parameters the physics steps with: the rated
-    /// capacity and EIR of the first stage (the staging solve's entry
-    /// point) and the rated SHR the per-stage coil Ao and the
+    /// capacity and EIR of the full-load top stage (the ladder's maximum
+    /// delivery point) and the rated SHR the per-stage coil Ao and the
     /// `rated_latent_w` diagnostic read.
     fn resolved_cooling_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         vec![
@@ -899,7 +899,7 @@ impl CoolingCore {
                 self.hvac
                     .config
                     .cooling_capacities_w
-                    .first()
+                    .last()
                     .copied()
                     .unwrap_or_default(),
                 hares_types::Unit::Watt,
@@ -909,7 +909,7 @@ impl CoolingCore {
                 self.hvac
                     .config
                     .eir_by_stage
-                    .first()
+                    .last()
                     .copied()
                     .unwrap_or_default(),
                 hares_types::Unit::Dimensionless,
@@ -10358,6 +10358,64 @@ mod tests {
     }
 
     mod hot_loop_tests;
+
+    /// A multi-stage cooling ladder reports the full-load top stage:
+    /// `resolved_parameters()` reads the stage tables' last entries, so a
+    /// two-stage unit publishes its maximum delivery point rather than its
+    /// Stage-0 entry point. The single-stage room AC's only stage is its
+    /// top stage, so it reports its declared rating.
+    #[test]
+    fn resolved_cooling_parameters_report_the_top_stage() {
+        let two_stage = ac_config_with(|typed| {
+            typed.number_of_speeds = 2;
+            typed.stage_capacities_w = Some(vec![6_000.0, 9_000.0]);
+            typed.stage_eirs = Some(vec![0.30, 0.25]);
+        });
+        let mut ac = AirConditioner::new(two_stage.clone());
+        let environment = env(26.0, 0.009, 18.0, 30.0);
+        ac.init(&two_stage, &environment)
+            .expect("the two-stage air conditioner inits");
+        let value = |name: &str| {
+            Equipment::resolved_parameters(&ac)
+                .iter()
+                .find(|parameter| parameter.name == name)
+                .unwrap_or_else(|| panic!("the air conditioner must report {name}"))
+                .value
+        };
+        assert_eq!(
+            value("rated_capacity_w"),
+            9_000.0,
+            "a two-stage ladder must report the top stage's capacity, not Stage 0's 6_000 W"
+        );
+        assert_eq!(
+            value("rated_eir"),
+            0.25,
+            "a two-stage ladder must report the top stage's EIR, not Stage 0's 0.30"
+        );
+
+        let room = room_ac_config();
+        let mut room_ac = RoomAC::new(room.clone());
+        room_ac
+            .init(&room, &environment)
+            .expect("the room AC inits");
+        let value = |name: &str| {
+            Equipment::resolved_parameters(&room_ac)
+                .iter()
+                .find(|parameter| parameter.name == name)
+                .unwrap_or_else(|| panic!("the room AC must report {name}"))
+                .value
+        };
+        assert_eq!(
+            value("rated_capacity_w"),
+            3_500.0,
+            "the room AC's only stage is its top stage: it reports its declared rating"
+        );
+        assert_eq!(
+            value("rated_eir"),
+            10.0,
+            "the room AC's only stage is its top stage: it reports its declared EIR"
+        );
+    }
 }
 
 #[cfg(test)]

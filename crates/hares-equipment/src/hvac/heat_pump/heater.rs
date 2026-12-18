@@ -673,7 +673,7 @@ impl Equipment for HeatPumpHeaterCore {
                 self.hvac
                     .config
                     .heating_capacities_w
-                    .first()
+                    .last()
                     .copied()
                     .unwrap_or_default(),
                 hares_types::Unit::Watt,
@@ -683,7 +683,7 @@ impl Equipment for HeatPumpHeaterCore {
                 self.hvac
                     .config
                     .eir_by_stage
-                    .first()
+                    .last()
                     .copied()
                     .unwrap_or_default(),
                 hares_types::Unit::Dimensionless,
@@ -1098,7 +1098,7 @@ impl HeatPumpHeaterCore {
                 cfg.common
                     .stage_heating_eirs
                     .as_ref()
-                    .and_then(|eirs| eirs.first().copied())
+                    .and_then(|eirs| eirs.last().copied())
             })
             .unwrap_or(DEFAULT_HEATING_EIR);
         self.hvac.config.eir_by_stage = if let Some(stages) = &cfg.common.stage_heating_eirs {
@@ -13072,6 +13072,8 @@ mod tests {
     }
 
     mod capacity_retention_tests;
+
+    mod resolved_parameter_tests;
 
     // -----------------------------------------------------------------------
     // Charge defect ratio — physics-level regression test for HP heater
