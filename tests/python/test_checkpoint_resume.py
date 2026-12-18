@@ -6,6 +6,8 @@ into a fresh dwelling via ``load_state``, and run to the end, it finishes to
 the uninterrupted run's metrics, billing summaries, health and warnings.
 """
 
+import struct
+from array import array
 from datetime import datetime
 from pathlib import Path
 
@@ -432,3 +434,86 @@ class TestNaturalVentilationCheckpointResume:
         ]
         assert continuous_result.warnings_dropped == resumed_result.warnings_dropped
         assert continuous_result.health == resumed_result.health
+
+
+class TestPanelHeadroomCheckpointResume:
+    """A live panel upgrade or whole-service replacement survives the
+    checkpoint round trip, and the restored dwelling reads its headroom
+    immediately, before the next step."""
+
+    def _build(self):
+        from conftest import make_resstock_dwelling
+
+        dwelling = make_resstock_dwelling(
+            SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=60,
+                master_seed=7,
+            )
+        )
+        dwelling.initialize()
+        return dwelling
+
+    def _headroom_bits(self, dwelling) -> tuple[bytes, bytes]:
+        telemetry = dwelling.telemetry()
+        return (
+            struct.pack("<d", telemetry.panel_headroom_w),
+            struct.pack("<d", telemetry.panel_headroom_va),
+        )
+
+    def _observe_headroom_bits(self, dwelling) -> tuple[bytes, bytes]:
+        plan = dwelling.observation_plan(["panel_headroom_w", "panel_headroom_va"])
+        row = array("d", [0.0, 0.0])
+        dwelling.observe_into(plan, row)
+        return struct.pack("<d", row[0]), struct.pack("<d", row[1])
+
+    def test_panel_upgrade_survives_checkpoint_with_immediate_headroom(self):
+        donor = self._build()
+        for _ in range(2):
+            donor.step()
+        donor.upgrade_panel(300, busbar_rating_a=325)
+        expected_service = donor.resolved_model()["electrical_service"]
+        assert expected_service["main_breaker_a"] == 300
+        assert expected_service["busbar_rating_a"] == 325
+        pre_save_headroom = self._headroom_bits(donor)
+        pre_save_observed = self._observe_headroom_bits(donor)
+        assert pre_save_observed == pre_save_headroom
+        state = bytes(donor.save_checkpoint())
+        forward_steps = [donor.step() for _ in range(2)]
+
+        resumed = self._build()
+        resumed.load_state(state)
+        assert resumed.resolved_model()["electrical_service"] == expected_service
+        assert self._headroom_bits(resumed) == pre_save_headroom
+        assert self._observe_headroom_bits(resumed) == pre_save_headroom
+        assert [resumed.step() for _ in range(2)] == forward_steps
+
+    def test_whole_service_replacement_survives_checkpoint_resume(self):
+        from hares import ElectricalService
+
+        replacement: ElectricalService = {
+            "phase": "split_phase",
+            "line_to_neutral_v": 120.0,
+            "line_to_line_v": 240.0,
+            "standard": "nec",
+            "busbar_rule": "service_rated",
+            "main_breaker_a": 150,
+            "busbar_rating_a": 200,
+        }
+        donor = self._build()
+        for _ in range(2):
+            donor.step()
+        donor.set_electrical_service(replacement)
+        expected_service = donor.resolved_model()["electrical_service"]
+        assert expected_service["main_breaker_a"] == 150
+        assert expected_service["busbar_rule"] == "service_rated"
+        pre_save_headroom = self._headroom_bits(donor)
+        state = bytes(donor.save_checkpoint())
+        forward_steps = [donor.step() for _ in range(2)]
+
+        resumed = self._build()
+        resumed.load_state(state)
+        assert resumed.resolved_model()["electrical_service"] == expected_service
+        assert self._headroom_bits(resumed) == pre_save_headroom
+        assert [resumed.step() for _ in range(2)] == forward_steps

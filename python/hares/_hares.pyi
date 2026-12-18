@@ -100,6 +100,9 @@ from ._hares_types import (
     NaturalVentilationScheduleKindName as NaturalVentilationScheduleKindName,
 )
 from ._hares_types import (
+    ResolvedElectricalServiceDict as ResolvedElectricalServiceDict,
+)
+from ._hares_types import (
     ResolvedLutDict as ResolvedLutDict,
 )
 from ._hares_types import (
@@ -1503,6 +1506,23 @@ class Telemetry:
     def gas_power_w(self) -> float: ...
     @property
     def reactive_power_var(self) -> float: ...
+    @property
+    def panel_headroom_w(self) -> float:
+        """Instantaneous active-power headroom [W] below the declared panel
+        capacity at fixed reactive power: the further unity-power-factor
+        import before the apparent-power circle is reached. ``NaN`` before
+        the first completed step, without a declared main breaker, or on
+        non-finite inputs; ``NaN`` when ``|Q|`` exceeds the capacity;
+        exactly ``0.0`` during a raw utility outage."""
+        ...
+    @property
+    def panel_headroom_va(self) -> float:
+        """Instantaneous apparent-power headroom [VA] below the declared
+        panel capacity: capacity minus ``hypot(P, Q)``, negative on import,
+        export or reactive overload. ``NaN`` before the first completed
+        step, without a declared main breaker, or on non-finite inputs;
+        exactly ``0.0`` during a raw utility outage."""
+        ...
     @property
     def grid_interchange_w(self) -> float: ...
     @property
@@ -5002,8 +5022,9 @@ class DwellingBlueprint:
         sources, the clock, the boundaries' layers and each boundary's
         ``lut`` LUT provenance (a ``ResolvedLutDict`` or ``None``), the
         ``zones`` (one ``ResolvedZoneDict`` per thermal zone, sorted by
-        ascending zone id), each equipment's typed parameters, the active
-        setpoint sources and the
+        ascending zone id), ``electrical_service`` (the uniform seven-key
+        ``ResolvedElectricalServiceDict``), each equipment's typed parameters,
+        the active setpoint sources and the
         assembly's construction-time ``warnings`` (one ``"{source}: {message}"``
         string each, as ``Dwelling.take_warnings()`` returns them).
         ``Dwelling.resolved_model()`` is the fuller read-back."""
@@ -5076,8 +5097,11 @@ class Dwelling:
         ``boundaries`` (the RC network's effective R, films, C and layers,
         and each boundary's ``lut`` LUT provenance as a ``ResolvedLutDict``
         or ``None``), ``zones`` (one ``ResolvedZoneDict`` per thermal zone,
-        sorted by ascending zone id), ``windows`` (each entry's ``overhang``
-        as a ``ResolvedOverhangDict`` or ``None``), ``infiltration``,
+        sorted by ascending zone id), ``electrical_service`` (the live
+        uniform seven-key ``ResolvedElectricalServiceDict``, refreshed by
+        ``upgrade_panel`` and ``set_electrical_service``), ``windows``
+        (each entry's ``overhang`` as a ``ResolvedOverhangDict`` or
+        ``None``), ``infiltration``,
         ``natural_ventilation``
         (the resolved AFN configuration and per-aperture geometry/provenance
         as a ``ResolvedNaturalVentilationDict``, or ``None`` when the dwelling
@@ -5116,6 +5140,27 @@ class Dwelling:
         the script's content stays the caller's to hold."""
     def set_grid_voltage(self, voltage_pu: float) -> None: ...
     def set_frequency(self, frequency_hz: float) -> None: ...
+    def upgrade_panel(
+        self, main_breaker_a: int, *, busbar_rating_a: int | None = ...
+    ) -> None:
+        """Upgrade the service panel's main breaker, optionally setting its
+        busbar rating. ``busbar_rating_a=None`` leaves an existing busbar
+        untouched, so a smaller existing busbar fails closed instead of
+        fabricating a larger one. An invalid candidate leaves the dwelling,
+        its resolved model and every installed equipment untouched; a no-op
+        upgrade records no replay blocker. Python ``bool`` arguments are
+        rejected with ``TypeError``."""
+        ...
+    def set_electrical_service(
+        self, service: ElectricalService | ElectricalServiceName
+    ) -> None:
+        """Replace the dwelling's electrical service mid-run with a preset
+        name or an explicit ``ElectricalService`` table. The candidate is
+        validated in full before any state changes, so an invalid service
+        leaves the dwelling, its resolved model and every installed
+        equipment untouched; a candidate equal to the live service is a
+        no-op and records no replay blocker."""
+        ...
     def take_warnings(self) -> list[str]: ...
     def push_warning(self, message: str) -> None: ...
     def actor_count(self) -> int: ...

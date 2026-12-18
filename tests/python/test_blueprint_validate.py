@@ -4,12 +4,19 @@ and the catalogue equals the built dwelling's, all without running a
 step."""
 
 from pathlib import Path
+from typing import get_type_hints
 
 import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
 
-from hares import DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
+from hares import (
+    DwellingBlueprint,
+    GridServiceConfig,
+    NaturalVentilationConfig,
+    SimulationConfig,
+)
 from hares._hares import HaresEquipmentError
+from hares._hares_types import ResolvedElectricalServiceDict
 
 
 def _blueprint(duration_s=48 * 3600, time_res=3600, overrides=None):
@@ -248,3 +255,47 @@ def test_validate_surfaces_uncovered_explicit_schedule_warning(tmp_path: Path) -
     assert blueprint.validate()["warnings"] == warnings, (
         "validating the same blueprint again must return the same warning values"
     )
+
+
+def test_validate_reports_hpxml_panel_and_explicit_service_precedence():
+    """An explicit grid service wins wholesale over the HPXML panel: the
+    validated service keeps the HPXML ampacity when no service is declared,
+    and switches to the declared preset with no field merged from HPXML."""
+    resstock = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "resstock" / "2025.1"
+    config = SimulationConfig(
+        start_time="2019-01-01T00:00:00", duration=300, time_res=60
+    )
+    hpxml_panel = DwellingBlueprint.from_hpxml(
+        str(resstock / "bldg0176227" / "home.xml"),
+        str(resstock / "bldg0176227" / "in.schedules.csv"),
+        str(resstock / "weather" / "G0600770_2018.csv"),
+        config=config,
+        bldg_id=176227,
+    ).validate()["electrical_service"]
+    expected_keys = set(get_type_hints(ResolvedElectricalServiceDict))
+    assert set(hpxml_panel) == expected_keys
+    assert hpxml_panel["main_breaker_a"] == 200
+    assert hpxml_panel["busbar_rating_a"] is None
+
+    explicit = DwellingBlueprint.from_hpxml(
+        str(resstock / "bldg0176227" / "home.xml"),
+        str(resstock / "bldg0176227" / "in.schedules.csv"),
+        str(resstock / "weather" / "G0600770_2018.csv"),
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=300,
+            time_res=60,
+            grid=GridServiceConfig(service="iec_single_phase_230v"),
+        ),
+        bldg_id=176227,
+    ).validate()["electrical_service"]
+    assert set(explicit) == expected_keys
+    assert explicit == {
+        "phase": "single_phase",
+        "line_to_neutral_v": 230.0,
+        "line_to_line_v": None,
+        "standard": "iec",
+        "busbar_rule": "service_rated",
+        "main_breaker_a": None,
+        "busbar_rating_a": None,
+    }

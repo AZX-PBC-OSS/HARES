@@ -2084,3 +2084,54 @@ def test_assembled_journey_records_actor_dispatched_telemetry(tmp_path):
     parquet_metadata = dict(parquet_table.schema.field(COLUMN).metadata or {})
     assert parquet_metadata[b"unit"] == b"kW"
     assert parquet_metadata[b"unit_source"] == b"telemetry_field"
+
+
+def test_live_service_replacement_reaches_added_and_replaced_custom_equipment():
+    """A dynamically added or replaced Python equipment initializes from the
+    dwelling's live electrical service, not its launch grid config."""
+    from conftest import make_dwelling
+
+    from hares import ElectricalService
+
+    seen: list[tuple[str, float]] = []
+
+    class VoltageProbe(CustomEquipment):
+        def __init__(self, probe_name: str):
+            super().__init__()
+            self.probe_name = probe_name
+
+        def descriptor(self) -> EquipmentDescriptor:
+            return EquipmentDescriptor(
+                name=self.probe_name,
+                end_use=EndUse.OTHER,
+                equipment_type="VoltageProbe",
+                fuel_type=FuelType.Electric,
+                core_capabilities=CoreCapabilities.ELECTRIC,
+                telemetry_fields=[TelemetryField("power", "W", "power")],
+            )
+
+        def ports(self):
+            return [PortDeclaration.electrical()]
+
+        def init(self, context):
+            seen.append((self.probe_name, context.nominal_voltage_v))
+            return CoreOutput(electric_w=0.0, electric_convention="consumption")
+
+        def step(self, env, dt_s, ports):
+            ports.add_electrical(active_power_w=0.0)
+            self.set_output("power", 0.0)
+            return CoreOutput(electric_w=0.0, electric_convention="consumption")
+
+    service: ElectricalService = {
+        "phase": "single_phase",
+        "line_to_neutral_v": 230.0,
+        "standard": "iec",
+        "busbar_rule": "service_rated",
+        "main_breaker_a": 63,
+    }
+    dw = make_dwelling()
+    dw.add_custom_equipment(VoltageProbe("Before"))
+    dw.set_electrical_service(service)
+    dw.add_custom_equipment(VoltageProbe("After"))
+    dw.replace_equipment("Before", VoltageProbe("Replaced"))
+    assert seen == [("Before", 120.0), ("After", 230.0), ("Replaced", 230.0)]

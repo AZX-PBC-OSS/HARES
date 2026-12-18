@@ -150,6 +150,28 @@ impl PyTelemetry {
         self.inner.reactive_power_var
     }
 
+    /// Instantaneous active-power headroom below the declared panel
+    /// capacity [W]: the further unity-power-factor import available at the
+    /// current reactive power before reaching the apparent-power circle.
+    /// `NaN` before the first completed step, without a declared main
+    /// breaker, or on non-finite inputs; `NaN` when `|Q|` exceeds the
+    /// capacity; exactly `0.0` during a raw utility outage.
+    #[getter]
+    pub fn panel_headroom_w(&self) -> f64 {
+        self.inner.panel_headroom_w
+    }
+
+    /// Instantaneous apparent-power headroom below the declared panel
+    /// capacity [VA]: capacity minus `hypot(P, Q)`, so it goes negative on
+    /// import overload, reverse-power export overload and reactive overload
+    /// alike. `NaN` before the first completed step, without a declared main
+    /// breaker, or on non-finite inputs; exactly `0.0` during a raw utility
+    /// outage.
+    #[getter]
+    pub fn panel_headroom_va(&self) -> f64 {
+        self.inner.panel_headroom_va
+    }
+
     /// Load [W] the island sources failed to cover during islanded
     /// operation (would-be phantom grid import). 0.0 when not islanded.
     #[getter]

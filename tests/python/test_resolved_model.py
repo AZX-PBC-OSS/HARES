@@ -15,7 +15,12 @@ from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER, make_dwelli
 
 from hares import Dwelling, DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
 from hares._hares import HaresConfigError
-from hares._hares_types import ResolvedOverhangDict, ResolvedZoneDict, TelemetryZoneDict
+from hares._hares_types import (
+    ResolvedElectricalServiceDict,
+    ResolvedOverhangDict,
+    ResolvedZoneDict,
+    TelemetryZoneDict,
+)
 
 
 def _csv_row_prefix(boundary_name: str, boundary_type: str) -> str:
@@ -1142,3 +1147,85 @@ def test_an_unconditioned_foundation_reports_an_unconditioned_zone(tmp_path: Pat
             (3, "Zone3", "Foundation", False),
         ],
     )
+
+
+def _resstock_dwelling(config: SimulationConfig) -> Dwelling:
+    return Dwelling.from_hpxml(
+        str(ROOT / "tests/fixtures/resstock/2025.1/bldg0176227/home.xml"),
+        str(ROOT / "tests/fixtures/resstock/2025.1/bldg0176227/in.schedules.csv"),
+        str(ROOT / "tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv"),
+        config=config,
+        bldg_id=176227,
+    )
+
+
+def test_resolved_electrical_service_reads_the_resstock_hpxml_panel():
+    """The HPXML <ElectricPanel> ampacity reaches the read-back as the
+    uniform seven-key table, with ``busbar_rating_a`` left unset because
+    HPXML declares no busbar rating."""
+    dwelling = _resstock_dwelling(
+        SimulationConfig(start_time="2019-01-01T00:00:00", duration=300, time_res=60)
+    )
+    service = dwelling.resolved_model()["electrical_service"]
+    assert set(service) == set(get_type_hints(ResolvedElectricalServiceDict))
+    assert service == {
+        "phase": "split_phase",
+        "line_to_neutral_v": 120.0,
+        "line_to_line_v": 240.0,
+        "standard": "nec",
+        "busbar_rule": "nec120_percent_opposite_ends",
+        "main_breaker_a": 200,
+        "busbar_rating_a": None,
+    }
+
+
+def test_validate_and_resolved_model_share_the_uniform_electrical_service_shape():
+    """A preset-matching service is still emitted as the full seven-key
+    table, never collapsed to a bare preset string, and both read-backs
+    agree entry for entry."""
+    blueprint = DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+    )
+    validated = blueprint.validate()["electrical_service"]
+    built = blueprint.build().resolved_model()["electrical_service"]
+    expected_keys = set(get_type_hints(ResolvedElectricalServiceDict))
+    assert set(validated) == expected_keys
+    assert validated == built
+    assert validated["phase"] == "split_phase"
+    assert validated["line_to_neutral_v"] == 120.0
+    assert validated["line_to_line_v"] == 240.0
+    assert validated["standard"] == "nec"
+    assert validated["busbar_rule"] == "nec120_percent_opposite_ends"
+    assert validated["main_breaker_a"] is None
+    assert validated["busbar_rating_a"] is None
+
+
+def test_resolved_electrical_service_updates_live_after_mutations():
+    dwelling = _resstock_dwelling(
+        SimulationConfig(start_time="2019-01-01T00:00:00", duration=300, time_res=60)
+    )
+    dwelling.upgrade_panel(300, busbar_rating_a=325)
+    upgraded = dwelling.resolved_model()["electrical_service"]
+    assert upgraded["main_breaker_a"] == 300
+    assert upgraded["busbar_rating_a"] == 325
+    assert upgraded["phase"] == "split_phase"
+
+    dwelling.set_electrical_service("iec_three_phase_400v")
+    replaced = dwelling.resolved_model()["electrical_service"]
+    assert replaced == {
+        "phase": "three_phase_wye",
+        "line_to_neutral_v": 230.0,
+        "line_to_line_v": 400.0,
+        "standard": "iec",
+        "busbar_rule": "service_rated",
+        "main_breaker_a": None,
+        "busbar_rating_a": None,
+    }
+    assert set(replaced) == set(get_type_hints(ResolvedElectricalServiceDict))

@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import pytest
 
-from hares import SimulationConfig
+from hares import ElectricalService, SimulationConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
@@ -519,3 +519,208 @@ class TestDurationValidation:
                 ),
             )
 
+
+def _panel_service(
+    main_breaker_a: int, busbar_rating_a: int | None = None
+) -> ElectricalService:
+    service: ElectricalService = {
+        "phase": "split_phase",
+        "line_to_neutral_v": 120.0,
+        "line_to_line_v": 240.0,
+        "standard": "nec",
+        "busbar_rule": "nec120_percent_opposite_ends",
+        "main_breaker_a": main_breaker_a,
+    }
+    if busbar_rating_a is not None:
+        service["busbar_rating_a"] = busbar_rating_a
+    return service
+
+
+def _panel_dwelling(main_breaker_a: int, busbar_rating_a: int | None = None):
+    from conftest import make_resstock_dwelling
+
+    from hares import GridServiceConfig
+
+    return make_resstock_dwelling(
+        SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=600,
+            time_res=60,
+            grid=GridServiceConfig(service=_panel_service(main_breaker_a, busbar_rating_a)),
+        )
+    )
+
+
+class TestPanelHeadroom:
+    def test_headroom_is_nan_before_step_and_matches_observation_bits(self):
+        import struct
+        from array import array
+
+        dw = _panel_dwelling(100, 100)
+        dw.initialize()
+        before = dw.telemetry()
+        assert math.isnan(before.panel_headroom_w)
+        assert math.isnan(before.panel_headroom_va)
+
+        dw.step()
+        telemetry = dw.telemetry()
+        plan = dw.observation_plan(["panel_headroom_w", "panel_headroom_va"])
+        assert plan.field_units == ["W", "VA"]
+        observed = array("d", [0.0, 0.0])
+        dw.observe_into(plan, observed)
+        assert struct.pack("<d", observed[0]) == struct.pack(
+            "<d", telemetry.panel_headroom_w
+        )
+        assert struct.pack("<d", observed[1]) == struct.pack(
+            "<d", telemetry.panel_headroom_va
+        )
+        assert math.isfinite(telemetry.panel_headroom_w)
+        assert math.isfinite(telemetry.panel_headroom_va)
+
+    def test_headroom_zeroes_during_a_utility_outage(self):
+        import struct
+        from array import array
+
+        dw = _panel_dwelling(100, 100)
+        dw.initialize()
+        dw.set_grid_voltage(0.0)
+        dw.step()
+        telemetry = dw.telemetry()
+        assert telemetry.panel_headroom_w == 0.0
+        assert telemetry.panel_headroom_va == 0.0
+        plan = dw.observation_plan(["panel_headroom_w", "panel_headroom_va"])
+        observed = array("d", [0.0, 0.0])
+        dw.observe_into(plan, observed)
+        assert struct.pack("<d", observed[0]) == struct.pack("<d", 0.0)
+        assert struct.pack("<d", observed[1]) == struct.pack("<d", 0.0)
+
+
+class TestPanelUpgrades:
+    def test_upgrade_panel_rejects_bool_arguments(self):
+        dw = _panel_dwelling(100)
+        dw.initialize()
+        before = dw.resolved_model()["electrical_service"]
+        for bad in (True, False):
+            with pytest.raises(TypeError, match="bool"):
+                dw.upgrade_panel(bad)
+            with pytest.raises(TypeError, match="bool"):
+                dw.upgrade_panel(100, busbar_rating_a=bad)
+        assert dw.resolved_model()["electrical_service"] == before
+
+    def test_set_electrical_service_rejects_bool_ampacities_atomically(self):
+        dw = _panel_dwelling(100, 150)
+        dw.initialize()
+        before = dw.resolved_model()["electrical_service"]
+
+        for field in ("main_breaker_a", "busbar_rating_a"):
+            for bad in (True, False):
+                candidate = cast(
+                    "ElectricalService", {**_panel_service(100, 150), field: bad}
+                )
+                with pytest.raises(ValueError, match="boolean"):
+                    dw.set_electrical_service(candidate)
+
+        assert dw.resolved_model()["electrical_service"] == before
+
+    def test_invalid_panel_upgrade_rolls_back_atomically(self):
+        import struct
+
+        dw = _panel_dwelling(100, 150)
+        dw.initialize()
+        dw.step()
+        before_service = dw.resolved_model()["electrical_service"]
+        before_headroom = dw.telemetry()
+        before_bits = (
+            struct.pack("<d", before_headroom.panel_headroom_w),
+            struct.pack("<d", before_headroom.panel_headroom_va),
+        )
+
+        with pytest.raises(ValueError, match="main_breaker_a"):
+            dw.upgrade_panel(0)
+        with pytest.raises(ValueError, match="busbar_rating_a"):
+            dw.upgrade_panel(200)
+        with pytest.raises(ValueError, match="busbar_rating_a"):
+            dw.upgrade_panel(200, busbar_rating_a=150)
+
+        assert dw.resolved_model()["electrical_service"] == before_service
+        after = dw.telemetry()
+        assert (
+            struct.pack("<d", after.panel_headroom_w),
+            struct.pack("<d", after.panel_headroom_va),
+        ) == before_bits
+
+        dw.upgrade_panel(150)
+        upgraded = dw.resolved_model()["electrical_service"]
+        assert upgraded["main_breaker_a"] == 150
+        assert upgraded["busbar_rating_a"] == 150
+
+    def test_upgrade_panel_updates_headroom_immediately_by_exact_delta(self):
+        import struct
+        from array import array
+
+        dw = _panel_dwelling(100)
+        dw.initialize()
+        dw.clear_equipment()
+        dw.step()
+        before = dw.telemetry()
+        assert before.total_power_w == 0.0
+        assert before.reactive_power_var == 0.0
+        assert before.panel_headroom_w == 24_000.0
+        assert before.panel_headroom_va == 24_000.0
+        plan = dw.observation_plan(["panel_headroom_w", "panel_headroom_va"])
+
+        dw.upgrade_panel(200)
+        assert dw.resolved_model()["electrical_service"] == {
+            "phase": "split_phase",
+            "line_to_neutral_v": 120.0,
+            "line_to_line_v": 240.0,
+            "standard": "nec",
+            "busbar_rule": "nec120_percent_opposite_ends",
+            "main_breaker_a": 200,
+            "busbar_rating_a": None,
+        }
+        after = dw.telemetry()
+        assert after.panel_headroom_w == before.panel_headroom_w + 24_000.0
+        assert after.panel_headroom_va == before.panel_headroom_va + 24_000.0
+        assert after.panel_headroom_w == 48_000.0
+        assert after.panel_headroom_va == 48_000.0
+        assert after.total_power_w == before.total_power_w
+        assert after.reactive_power_var == before.reactive_power_var
+        assert after.timestep_index == before.timestep_index
+
+        observed = array("d", [0.0, 0.0])
+        dw.observe_into(plan, observed)
+        assert struct.pack("<d", observed[0]) == struct.pack("<d", 48_000.0)
+        assert struct.pack("<d", observed[1]) == struct.pack("<d", 48_000.0)
+
+    def test_set_electrical_service_validates_atomically_and_updates_live_reads(self):
+        dw = _panel_dwelling(200)
+        dw.initialize()
+        dw.clear_equipment()
+        dw.step()
+        before_service = dw.resolved_model()["electrical_service"]
+        assert before_service["main_breaker_a"] == 200
+        assert dw.telemetry().panel_headroom_w == 48_000.0
+
+        invalid: ElectricalService = {
+            "phase": "single_phase",
+            "line_to_neutral_v": 0.0,
+            "standard": "iec",
+        }
+        with pytest.raises(ValueError, match="line_to_neutral_v"):
+            dw.set_electrical_service(invalid)
+        assert dw.resolved_model()["electrical_service"] == before_service
+        assert dw.telemetry().panel_headroom_w == 48_000.0
+
+        dw.set_electrical_service("iec_single_phase_230v")
+        assert dw.resolved_model()["electrical_service"] == {
+            "phase": "single_phase",
+            "line_to_neutral_v": 230.0,
+            "line_to_line_v": None,
+            "standard": "iec",
+            "busbar_rule": "service_rated",
+            "main_breaker_a": None,
+            "busbar_rating_a": None,
+        }
+        assert math.isnan(dw.telemetry().panel_headroom_w)
+        assert math.isnan(dw.telemetry().panel_headroom_va)
