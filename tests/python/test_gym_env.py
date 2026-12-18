@@ -4440,9 +4440,11 @@ def test_gym_reserved_target_vocabulary_matches_engine_action_plan_bidirectional
             reward_fn=None,
             episode_length=_timedelta(minutes=5),
         )
-        assert env.action_space.shape == (1,)
-        assert float(env.action_space.low[0]) == expected_bounds[0]
-        assert float(env.action_space.high[0]) == expected_bounds[1]
+        action_space = env.action_space
+        assert isinstance(action_space, spaces.Box)
+        assert action_space.shape == (1,)
+        assert float(action_space.low[0]) == expected_bounds[0]
+        assert float(action_space.high[0]) == expected_bounds[1]
         assert env._signal_type_by_equipment == {target: signal_type}
 
         vec = VecDwellingGymEnv(
@@ -4452,9 +4454,11 @@ def test_gym_reserved_target_vocabulary_matches_engine_action_plan_bidirectional
             reward_fn=None,
             episode_length=_timedelta(minutes=5),
         )
-        assert vec.single_action_space.shape == (1,)
-        assert float(vec.single_action_space.low[0]) == expected_bounds[0]
-        assert float(vec.single_action_space.high[0]) == expected_bounds[1]
+        single_action_space = vec.single_action_space
+        assert isinstance(single_action_space, spaces.Box)
+        assert single_action_space.shape == (1,)
+        assert float(single_action_space.low[0]) == expected_bounds[0]
+        assert float(single_action_space.high[0]) == expected_bounds[1]
 
     # Verify both Gym environments fail closed on unknown reserved targets and
     # invalid fields symmetrically with ActionPlan.
