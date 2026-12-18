@@ -1758,6 +1758,19 @@ def test_step_into_buffers_rejects_overlapping_buffers() -> None:
     )
 
 
+def test_step_into_buffers_accepts_disjoint_views_of_one_allocation() -> None:
+    """The alias guard compares each view's byte range, not its base owner."""
+    fleet, plan = _guard_fleet()
+    backing = np.zeros(8, dtype=np.float64)
+    first = backing[:4]
+    second = backing[4:]
+
+    assert fleet.step_into_buffers([(plan, first), (plan, second)]) == []
+
+    assert np.isfinite(backing).all()
+    assert np.array_equal(first, second), "both outputs observe the same step"
+
+
 def test_step_into_buffers_validates_input_pairing_and_buffer_shapes() -> None:
     fleet, plan = _guard_fleet()
     single_plan = fleet.observation_plan(["total_power_w"])
@@ -1832,6 +1845,27 @@ def test_step_into_buffers_validates_input_pairing_and_buffer_shapes() -> None:
         == []
     )
     assert all(math.isfinite(value) for value in output.tolist())
+
+
+def test_step_into_buffers_accepts_explicit_native_float64() -> None:
+    """An explicit native-endian marker is as valid as the bare ``d`` format."""
+    fleet, plan = _guard_fleet()
+    single_plan = fleet.observation_plan(["total_power_w"])
+    native_dtype = np.dtype("<f8" if sys.byteorder == "little" else ">f8")
+    output = np.zeros(2, dtype=native_dtype)
+    actions = np.array([21.0, 21.0], dtype=native_dtype)
+    voltages = np.array([1.0, 1.0], dtype=native_dtype)
+
+    assert (
+        fleet.step_into_buffers(
+            [(single_plan, output)],
+            actions=actions,
+            action_plan=_SETPOINT_PLAN,
+            voltages_pu=voltages,
+        )
+        == []
+    )
+    assert np.isfinite(output).all()
 
 
 def test_step_into_buffers_late_invalid_inputs_leave_fleet_and_outputs_unchanged() -> None:

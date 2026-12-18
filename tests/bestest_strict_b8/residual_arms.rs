@@ -69,33 +69,38 @@ const T_REF_K: f64 = 293.15;
 /// - 900FF: `(0, 0, 45.52845274667295, 2.3798816266459015)` ->
 ///   `(0, 0, 46.998742894712514, 2.764613023165971)`.
 ///
-/// The windowless 195 and 395 controls are bitwise unchanged.
+/// The windowless 195 and 395 controls were bitwise unchanged at that
+/// re-base. They and every other case were re-based again on 2026-12-17 on
+/// the base tree carrying the deterministic libm, inter-zone LWR, and
+/// setpoint-reconciliation physics changes; the deltas stayed small
+/// (all under 0.06 kWh / 0.002 K except case 395's cooling 11.988883 ->
+/// 11.081156 kWh and peak 28.286296 -> 28.927717 C).
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (
-            4004.540334238629,
-            5708.166273850323,
-            37.297376448573196,
-            20.079235047172308,
+            4004.5406230879553,
+            5708.166646931237,
+            37.29738276014007,
+            20.07923509273938,
         ),
         "900" => (
-            1255.4087980416132,
-            2621.722660192439,
-            31.449746135835735,
-            19.996422928972333,
+            1255.4087980112388,
+            2621.7226587241084,
+            31.449746134170105,
+            19.996422928968837,
         ),
-        "600FF" => (0.0, 0.0, 73.2550654238394, -11.946045786503719),
-        "900FF" => (0.0, 0.0, 46.998742894712514, 2.764613023165971),
+        "600FF" => (0.0, 0.0, 73.25508374440518, -11.946047049729971),
+        "900FF" => (0.0, 0.0, 46.99874288564926, 2.7646129949898675),
         "195" => (
-            3979.9672483804015,
-            601.8190946633296,
-            20.000000000000007,
+            3979.9672635606526,
+            601.8191099227885,
+            20.00000000000001,
             19.99999999999999,
         ),
         "395" => (
-            4385.626147743442,
-            11.988882528098072,
-            28.28629643979463,
+            4385.568650904416,
+            11.081155743159256,
+            28.927716546822673,
             19.99999999999999,
         ),
         _ => panic!("no control pin for case {case_id}"),
@@ -145,6 +150,19 @@ struct ArmRecord {
     /// energy-closure account.
     closure_residual_max_abs_w: f64,
     closure_residual_sum_abs_w: f64,
+    /// Independent discrete-operator zone-air energy balance error (W):
+    /// `C_zone/dt` times the difference between the observed air-node
+    /// temperature change and the exposed `A_d` row, full `B_eff` input
+    /// row (every injection column, zone and surface included), and the
+    /// step's exact coupling contribution. This accounts for every
+    /// injection term rather than reading the reduced production
+    /// diagnostic.
+    closure_operator_max_abs_w: f64,
+    /// Difference (W) between the production diagnostic residual and its
+    /// documented closed-form reporting term
+    /// `(C_zone/dt · B_eff[zone, zone_col] - 1) · u[zone_col]`, proving
+    /// no injection term outside that port-discretization account remains.
+    closure_reporting_identity_max_abs_w: f64,
     /// Arm b's post-processed linearization delta (ScriptF runs only):
     /// the exact T⁴ radiosity and the linearized star form at the same
     /// observed surface temperatures, as annual exchange-activity
@@ -216,6 +234,31 @@ fn run_arm(case: &BestestCase, method: InteriorLwrMethod) -> (ArmRecord, Resolve
     );
     let resolved = dwelling.resolved_model().clone();
 
+    let (zone_row, zone_col, _) = dwelling.thermal_solver().zone_wiring_debug();
+    let a_row = dwelling
+        .thermal_solver()
+        .a_d_zone_row_debug()
+        .expect("zone air A_d row is exposed for the study's balance oracle");
+    let b_row = dwelling
+        .thermal_solver()
+        .b_d_zone_row_debug()
+        .expect("zone air B_eff row is exposed for the study's balance oracle");
+    let b_c_row = dwelling
+        .thermal_solver()
+        .b_c_zone_row_debug()
+        .expect("zone air continuous B_c row is exposed for the study's balance oracle");
+    let dt_s = case.timestep_seconds as f64;
+    // Continuous direct zone injection D_zone = Q/C_zone, so
+    // C_zone/dt = 1 / (dt · B_c[zone, zone_col]) without re-deriving the
+    // fixture's zone capacitance or mass multiplier.
+    let zone_scale_w_k = 1.0 / (dt_s * b_c_row[zone_col]);
+    assert!(
+        zone_scale_w_k.is_finite() && zone_scale_w_k > 0.0,
+        "case {}: the continuous zone input row must give a positive C_zone/dt, got {zone_scale_w_k}",
+        case.id
+    );
+    let mut x_prev = vec![0.0_f64; a_row.len()];
+
     let dt_hours = case.timestep_seconds as f64 / 3600.0;
     let mut record = ArmRecord {
         case_id: case.id,
@@ -240,6 +283,8 @@ fn run_arm(case: &BestestCase, method: InteriorLwrMethod) -> (ArmRecord, Resolve
         film_model: dwelling.thermal_solver().config().film_coefficient_model,
         closure_residual_max_abs_w: 0.0,
         closure_residual_sum_abs_w: 0.0,
+        closure_operator_max_abs_w: 0.0,
+        closure_reporting_identity_max_abs_w: 0.0,
         lwr_exact_activity_kwh: 0.0,
         lwr_linear_activity_kwh: 0.0,
         lwr_delta_max_abs_w: 0.0,
@@ -259,6 +304,7 @@ fn run_arm(case: &BestestCase, method: InteriorLwrMethod) -> (ArmRecord, Resolve
 
     let total_steps = dwelling.clock.total_steps();
     for _ in 0..total_steps {
+        x_prev.copy_from_slice(dwelling.thermal_solver().state_vector());
         let step = dwelling
             .step()
             .unwrap_or_else(|err| panic!("case {} ({method:?}) steps: {err}", case.id));
@@ -284,6 +330,43 @@ fn run_arm(case: &BestestCase, method: InteriorLwrMethod) -> (ArmRecord, Resolve
             .closure_residual_max_abs_w
             .max(gains.zone_air_balance_residual_w.abs());
         record.closure_residual_sum_abs_w += gains.zone_air_balance_residual_w.abs();
+
+        let solver = dwelling.thermal_solver();
+        let snapshot = solver.snapshot_state();
+        assert!(
+            snapshot.active_flow_model.is_none(),
+            "case {} ({method:?}): the study's BESTEST fixtures carry no \
+             scheduled flow variant; the independent operator balance reads \
+             the base A_d and B_eff rows",
+            case.id
+        );
+        let t_prev = x_prev[zone_row];
+        let t_next = snapshot.x[zone_row];
+        let delta_t_k = t_next - t_prev;
+        let mut operator_rhs_k = a_row
+            .iter()
+            .zip(x_prev.iter())
+            .enumerate()
+            .map(|(j, (&a, &x))| (a - if j == zone_row { 1.0 } else { 0.0 }) * x)
+            .sum::<f64>();
+        operator_rhs_k += b_row
+            .iter()
+            .zip(snapshot.last_u.iter())
+            .map(|(&b, &u)| b * u)
+            .sum::<f64>();
+        operator_rhs_k += snapshot
+            .last_coupling
+            .iter()
+            .filter(|&&(idx, _, _)| idx == zone_row)
+            .map(|&(_, d, f)| f - d * (t_prev + t_next))
+            .sum::<f64>();
+        let operator_error_w = zone_scale_w_k * (delta_t_k - operator_rhs_k).abs();
+        record.closure_operator_max_abs_w = record.closure_operator_max_abs_w.max(operator_error_w);
+        let reporting_identity_w =
+            (zone_scale_w_k * b_row[zone_col] - 1.0) * snapshot.last_u[zone_col];
+        record.closure_reporting_identity_max_abs_w = record
+            .closure_reporting_identity_max_abs_w
+            .max((gains.zone_air_balance_residual_w - reporting_identity_w).abs());
 
         let month = step.timestamp.month() as usize - 1;
         ground_month_sums[month] += gains.driving_ground_temp_c;
@@ -417,6 +500,15 @@ fn print_arm_delta(control: &ArmRecord, arm: &ArmRecord) {
         arm.closure_residual_max_abs_w,
         control.steps,
         arm.steps,
+    );
+    eprintln!(
+        "[arm-a] case={} independent balance: operator max control={:.3e} arm={:.3e} W; \
+         reporting-identity max control={:.3e} arm={:.3e} W",
+        control.case_id,
+        control.closure_operator_max_abs_w,
+        arm.closure_operator_max_abs_w,
+        control.closure_reporting_identity_max_abs_w,
+        arm.closure_reporting_identity_max_abs_w,
     );
     eprintln!(
         "[arm-b] case={} linearization delta: exact activity={:.6} kWh, linearized \
@@ -615,23 +707,44 @@ fn run_case_arms(case_id: &str) {
         case_id
     );
 
-    // The arm's energy closure on the free-float cases stays inside the
-    // documented reconciliation envelope the 600FF residual test pins
-    // (max 1500 W, mean 600 W): the post-processed accounts ride runs
-    // that close to the same tolerance the production runs close to.
+    // The ScriptF arm's generic diagnostic residual is not an energy
+    // residual: it is exactly the zone-column within-step discretization
+    // term `(C_zone/dt·B_eff[zone, zone_col] - 1)·u[zone]`, which grows
+    // with ScriptF's direct-to-air LWR share. Assert the full
+    // discrete-operator balance including every injection column (surface
+    // and zone) and the closed form of that reporting term for both runs.
+    for (label, record) in [("control", &control), ("arm", &arm)] {
+        assert!(
+            record.closure_operator_max_abs_w < 1e-6,
+            "case {}: the {} run's independent discrete-operator zone-air \
+             energy balance error {:.3e} W exceeds the float64 closure \
+             tolerance",
+            case_id,
+            label,
+            record.closure_operator_max_abs_w
+        );
+        assert!(
+            record.closure_reporting_identity_max_abs_w < 1e-6,
+            "case {}: the {} run's production residual departs from its \
+             documented zone-column reporting term by {:.3e} W: an \
+             unaccounted injection term remains",
+            case_id,
+            label,
+            record.closure_reporting_identity_max_abs_w
+        );
+    }
+    // The production control stays inside the documented reconciliation
+    // envelope the 600FF residual test pins (max 1500 W, mean 600 W).
     if matches!(case_id, "600FF" | "900FF") {
-        for (label, record) in [("control", &control), ("arm", &arm)] {
-            let mean = record.closure_residual_sum_abs_w / record.steps as f64;
-            assert!(
-                record.closure_residual_max_abs_w < 1500.0 && mean < 600.0,
-                "case {}: the {} run's zone-air balance residual (max {:.3} W, \
-                 mean {:.3} W) leaves the documented closure envelope",
-                case_id,
-                label,
-                record.closure_residual_max_abs_w,
-                mean
-            );
-        }
+        let control_mean = control.closure_residual_sum_abs_w / control.steps as f64;
+        assert!(
+            control.closure_residual_max_abs_w < 1500.0 && control_mean < 600.0,
+            "case {}: the control run's zone-air balance residual (max {:.3} W, \
+             mean {:.3} W) leaves the documented closure envelope",
+            case_id,
+            control.closure_residual_max_abs_w,
+            control_mean
+        );
     }
 
     print_arm_delta(&control, &arm);

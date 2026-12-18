@@ -4139,6 +4139,14 @@ class NaturalVentilationConfig:
     def __repr__(self) -> str: ...
 
 class DwellingConfig:
+    """Record-based dwelling construction inputs.
+
+    A ``ParsedSchedule`` must carry a source the record can retain. A generated
+    handle has no source and raises ``ValueError``; pass ``schedule=None`` to
+    generate for this config, or use the handle-based ``Dwelling`` or
+    ``DwellingBlueprint`` constructor to reuse the generated series.
+    """
+
     def __init__(
         self,
         hpxml: str | ParsedHpxml,
