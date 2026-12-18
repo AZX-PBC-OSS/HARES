@@ -505,11 +505,13 @@ fn py_any_to_equipment_spec(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::Equ
 /// The resolved model as the dict `DwellingBlueprint.validate()` returns:
 /// the site with its per-field sources, the clock, every boundary's layers,
 /// every zone's canonical identity and classification, each equipment's typed
-/// parameters, the active setpoint sources and the
-/// assembly's construction-time warnings. `Dwelling.resolved_model()` is
-/// the fuller read-back: the same equipment names, ids, end uses and
-/// parameters, with each entry's setpoint labels, plus the windows, the
-/// infiltration block and the resolved natural-ventilation openings.
+/// parameters, the active setpoint sources, the live ``electrical_service``
+/// (the uniform seven-key ``ResolvedElectricalServiceDict`` both read-backs
+/// share) and the assembly's construction-time warnings.
+/// `Dwelling.resolved_model()` is the fuller read-back: the same equipment
+/// names, ids, end uses and parameters, with each entry's setpoint labels,
+/// plus the windows, the infiltration block and the resolved
+/// natural-ventilation openings.
 pub(crate) fn resolved_model_to_py(
     py: Python<'_>,
     model: &hares_core::ResolvedModel,
@@ -635,6 +637,10 @@ pub(crate) fn resolved_model_to_py(
     out.set_item("site", site)?;
     out.set_item("clock", clock)?;
     out.set_item("zones", resolved_zones_to_py(py, &model.zones)?)?;
+    out.set_item(
+        "electrical_service",
+        crate::utils::resolved_electrical_service_to_py(py, &model.electrical_service)?,
+    )?;
     out.set_item("boundaries", boundaries)?;
     out.set_item("equipment", equipment)?;
     out.set_item("setpoints", setpoints)?;

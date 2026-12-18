@@ -192,6 +192,7 @@ from ._hares_types import (
     NaturalVentilationModeName,
     NaturalVentilationSchedule,
     NaturalVentilationScheduleKindName,
+    ResolvedElectricalServiceDict,
     SecondaryMotorPf,
     ServicePhaseName,
     SpeedControlModeName,
@@ -333,6 +334,7 @@ __all__ = [
     "ReportResult",
     "ReportSpec",
     "ResStockVersion",
+    "ResolvedElectricalServiceDict",
     "RollingPeakKw",
     # PV sizing
     "RoofPlane",

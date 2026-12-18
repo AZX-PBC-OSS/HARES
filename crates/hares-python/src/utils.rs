@@ -203,6 +203,42 @@ pub(crate) fn python_to_json_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     )))
 }
 
+/// The resolved electrical service as the uniform seven-key dict both
+/// `Dwelling.resolved_model()` and `DwellingBlueprint.validate()` return:
+/// `phase`, `line_to_neutral_v`, `line_to_line_v`, `standard`,
+/// `busbar_rule`, `main_breaker_a`, and `busbar_rating_a`, with absent
+/// optionals as `None`. The key set is never collapsed to a preset string,
+/// so every read-back has one stable shape.
+pub(crate) fn resolved_electrical_service_to_py<'py>(
+    py: Python<'py>,
+    service: &ElectricalService,
+) -> PyResult<Bound<'py, PyDict>> {
+    fn enum_label<T: serde::Serialize>(value: &T, field: &str) -> PyResult<String> {
+        match serde_json::to_value(value) {
+            Ok(Value::String(label)) => Ok(label),
+            Ok(other) => Err(PyValueError::new_err(format!(
+                "electrical service {field} serialized to an unexpected value: {other}"
+            ))),
+            Err(err) => Err(PyValueError::new_err(format!(
+                "electrical service {field} could not be serialized: {err}"
+            ))),
+        }
+    }
+
+    let dict = PyDict::new(py);
+    dict.set_item("phase", enum_label(&service.phase, "phase")?)?;
+    dict.set_item("line_to_neutral_v", service.line_to_neutral_v)?;
+    dict.set_item("line_to_line_v", service.line_to_line_v)?;
+    dict.set_item("standard", enum_label(&service.standard, "standard")?)?;
+    dict.set_item(
+        "busbar_rule",
+        enum_label(&service.busbar_rule, "busbar_rule")?,
+    )?;
+    dict.set_item("main_breaker_a", service.main_breaker_a)?;
+    dict.set_item("busbar_rating_a", service.busbar_rating_a)?;
+    Ok(dict)
+}
+
 /// Convert a Python electrical service value (a preset name string or an
 /// explicit table dict) into the domain type. An unknown preset, an unknown
 /// table key, or a wrong-typed field fails with `ValueError`; the owning

@@ -675,6 +675,28 @@ class ElectricalService(TypedDict):
     busbar_rating_a: NotRequired[int]
 
 
+class ResolvedElectricalServiceDict(TypedDict):
+    """The dwelling's live electrical service as both read-backs return it.
+
+    Read from ``Dwelling.resolved_model()["electrical_service"]`` and
+    ``DwellingBlueprint.validate()["electrical_service"]``, and refreshed by
+    ``Dwelling.upgrade_panel`` and ``Dwelling.set_electrical_service``. Every
+    key is always present: ``line_to_line_v`` is ``None`` for a two-wire
+    single-phase service, ``main_breaker_a`` and ``busbar_rating_a`` are
+    ``None`` when undeclared, and the preset shape is never collapsed to a
+    bare string. ``phase``, ``standard`` and ``busbar_rule`` use the same
+    snake_case spellings as ``ElectricalService``.
+    """
+
+    phase: ServicePhaseName
+    line_to_neutral_v: float
+    line_to_line_v: float | None
+    standard: ElectricalStandardName
+    busbar_rule: BusbarRuleName
+    main_breaker_a: int | None
+    busbar_rating_a: int | None
+
+
 class BranchCircuit(TypedDict):
     """A resistance water heater's dedicated branch circuit.
 

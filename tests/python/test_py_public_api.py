@@ -183,6 +183,36 @@ class TestTypedHandles:
             case _:
                 pytest.fail("the PowerSetpoint variant must match")
 
+    def test_resolved_electrical_service_typed_dict_handle(self) -> None:
+        service: hares.ResolvedElectricalServiceDict = {
+            "phase": "split_phase",
+            "line_to_neutral_v": 120.0,
+            "line_to_line_v": 240.0,
+            "standard": "nec",
+            "busbar_rule": "service_rated",
+            "main_breaker_a": 100,
+            "busbar_rating_a": 100,
+        }
+        assert_type(service["phase"], hares.ServicePhaseName)
+        assert_type(service["line_to_neutral_v"], float)
+        assert_type(service["line_to_line_v"], float | None)
+        assert_type(service["standard"], hares.ElectricalStandardName)
+        assert_type(service["busbar_rule"], hares.BusbarRuleName)
+        assert_type(service["main_breaker_a"], int | None)
+        assert_type(service["busbar_rating_a"], int | None)
+
+    def test_resolved_service_read_back_is_accepted_by_mutation(self) -> None:
+        from conftest import make_dwelling
+
+        dwelling = make_dwelling()
+        service: hares.ResolvedElectricalServiceDict = dwelling.resolved_model()[
+            "electrical_service"
+        ]
+
+        dwelling.set_electrical_service(service)
+
+        assert dwelling.resolved_model()["electrical_service"] == service
+
     def test_simulation_config_guard_handle(self) -> None:
         cfg = hares.SimulationConfig(start_time="2024-01-01T00:00:00Z", duration=3600)
         assert_type(cfg.metrics_min_hvac_runtime_fraction, float)
@@ -1473,6 +1503,7 @@ class TestInternationalSurface:
         "ZipOverride",
         "SecondaryMotorPf",
         "ElectricalService",
+        "ResolvedElectricalServiceDict",
         "BranchCircuit",
         "Der1547Settings",
         "Der1547Overrides",
@@ -1495,6 +1526,15 @@ class TestInternationalSurface:
             "standard",
             "phase",
             "line_to_line_v",
+            "busbar_rule",
+            "main_breaker_a",
+            "busbar_rating_a",
+        },
+        "ResolvedElectricalServiceDict": {
+            "phase",
+            "line_to_neutral_v",
+            "line_to_line_v",
+            "standard",
             "busbar_rule",
             "main_breaker_a",
             "busbar_rating_a",
@@ -1539,6 +1579,15 @@ class TestInternationalSurface:
 
     REQUIRED_TYPED_DICT_KEYS = {
         "ElectricalService": {"line_to_neutral_v", "standard"},
+        "ResolvedElectricalServiceDict": {
+            "phase",
+            "line_to_neutral_v",
+            "line_to_line_v",
+            "standard",
+            "busbar_rule",
+            "main_breaker_a",
+            "busbar_rating_a",
+        },
         "BranchCircuit": {"breaker_a"},
     }
 

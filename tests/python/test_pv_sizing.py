@@ -1062,3 +1062,37 @@ class TestEstimatePvCapacityService:
                 target_w=6000.0,
                 service=cast("ElectricalServiceName", "european_230v"),
             )
+
+    def test_live_panel_upgrade_changes_sizing_without_a_service_override(self):
+        from hares import Dwelling
+
+        service: ElectricalService = {
+            "phase": "split_phase",
+            "line_to_neutral_v": 120.0,
+            "line_to_line_v": 240.0,
+            "standard": "nec",
+            "busbar_rule": "nec120_percent_opposite_ends",
+            "main_breaker_a": 100,
+            "busbar_rating_a": 100,
+        }
+        resstock = REPO / "tests" / "fixtures" / "resstock" / "2025.1"
+        dw = Dwelling.from_hpxml(
+            str(resstock / "bldg0176227" / "home.xml"),
+            str(resstock / "bldg0176227" / "in.schedules.csv"),
+            str(resstock / "weather" / "G0600770_2018.csv"),
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=300,
+                time_res=60,
+                grid=GridServiceConfig(service=service),
+            ),
+            bldg_id=176227,
+        )
+        before = dw.estimate_pv_capacity(target_w=10000.0)
+        assert before.max_backfeed_amps == 16.0
+        assert before.max_ac_w == 3840.0
+
+        dw.upgrade_panel(200, busbar_rating_a=200)
+        after = dw.estimate_pv_capacity(target_w=10000.0)
+        assert after.max_backfeed_amps == 32.0
+        assert after.max_ac_w == 7680.0

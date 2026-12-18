@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import struct
 import sys
 import threading
 
@@ -13,6 +15,7 @@ from steppable_fleet_helpers import (
     DENVER_EPW,
     EXAMPLES,
     PACKAGED_DEFAULTS,
+    ROOT,
     step_keys,
 )
 
@@ -593,3 +596,54 @@ def test_snapshot_restore_preserves_the_battery_soc_bounds() -> None:
     )
     fleet.step()
     assert _battery_soc(fleet, 0) == ceiling
+
+
+def _resstock_panel_config(bldg_id: int) -> DwellingConfig:
+    resstock = ROOT / "tests" / "fixtures" / "resstock" / "2025.1"
+    return DwellingConfig(
+        hpxml=str(resstock / "bldg0176227" / "home.xml"),
+        schedule=str(resstock / "bldg0176227" / "in.schedules.csv"),
+        weather=str(resstock / "weather" / "G0600770_2018.csv"),
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=600, time_res=60
+        ),
+        bldg_id=bldg_id,
+    )
+
+
+def test_snapshot_restore_preserves_live_panel_headroom_bitwise() -> None:
+    """A fleet of HPXML-panel homes snapshots and restores its electrical
+    service: telemetry reads the same headroom bits immediately after
+    restore, and a diverged branch rewinds to the captured trajectory."""
+    fleet = SteppableFleet.from_configs(
+        [_resstock_panel_config(1), _resstock_panel_config(2)], n_threads=0
+    )
+    fleet.step()
+    initial = [fleet.telemetry(index) for index in range(len(fleet))]
+    assert all(
+        math.isfinite(telemetry.panel_headroom_w)
+        and math.isfinite(telemetry.panel_headroom_va)
+        for telemetry in initial
+    ), "the declared HPXML panel gives each home a finite headroom"
+    pre_headroom = [
+        (
+            struct.pack("<d", telemetry.panel_headroom_w),
+            struct.pack("<d", telemetry.panel_headroom_va),
+        )
+        for telemetry in initial
+    ]
+    state = fleet.snapshot_state()
+    forward = [step_keys(fleet) for _ in range(2)]
+
+    fleet.set_grid_voltage_all(0.95)
+    diverged = [step_keys(fleet) for _ in range(2)]
+    assert diverged != forward, "the divergent branch changes the trajectory"
+
+    fleet.restore_state(state)
+    for index, expected in enumerate(pre_headroom):
+        telemetry = fleet.telemetry(index)
+        assert (
+            struct.pack("<d", telemetry.panel_headroom_w),
+            struct.pack("<d", telemetry.panel_headroom_va),
+        ) == expected
+    assert [step_keys(fleet) for _ in range(2)] == forward

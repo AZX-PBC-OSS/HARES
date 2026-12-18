@@ -248,9 +248,10 @@ fn create_equipment_from_config(
 ///
 /// The service is handed over immediately before [`Equipment::init`] (the
 /// order is the contract: an equipment that reads it during initialization
-/// must see it), and it is resolved once from the simulation config's grid
-/// service and shared by every item. The service never reaches the shared
-/// grid state: it is a per-equipment input, not a runtime field.
+/// must see it), and it is resolved once on the blueprint (an explicit
+/// config service or the HPXML service panel) and shared by every item. The
+/// service never reaches the shared grid state: it is a per-equipment input,
+/// not grid state.
 fn initialize_equipment(
     eq: &mut dyn Equipment,
     service: ElectricalService,
@@ -1848,12 +1849,16 @@ pub struct Dwelling {
     /// The blueprint the dwelling was built from: the shared parsed-input
     /// handles and the frozen state every build of the blueprint clones.
     blueprint: Arc<DwellingBlueprint>,
-    /// The resolved-parameter read-back: the parameters the physics
-    /// actually uses, computed at assembly after defaults, autosizing and
-    /// overrides and before warm-up, and never mutated afterwards. Read
-    /// through [`Dwelling::resolved_model`] and returned by
+    /// The resolved-parameter read-back: the parameters the physics uses,
+    /// computed at assembly after defaults, autosizing and overrides and
+    /// before warm-up. Only its live electrical service changes afterwards.
+    /// Read through [`Dwelling::resolved_model`] and returned by
     /// `DwellingBlueprint::validate`.
     resolved: crate::resolved::ResolvedModel,
+    /// The live electrical service for core runtime consumers: resolved once
+    /// from the blueprint, refreshed atomically with the resolved model and
+    /// every installed equipment through `apply_electrical_service`.
+    electrical_service: ElectricalService,
     /// The post-autosize stage tables of the DX equipment, keyed by display
     /// name: the read-only inspection surface [`Dwelling::hvac_stage_table`]
     /// serves. Derived at assembly from the post-autosize specs, so it
@@ -3561,9 +3566,10 @@ fn assemble_from_blueprint_with_seed(
     let mut equipment: Vec<Box<dyn Equipment>> = Vec::new();
     let mut equipment_by_rng_stream: HashMap<u64, (String, &str)> = HashMap::new();
     // The service every assembled equipment receives immediately before its
-    // `init`: resolved once from the simulation config's grid service, so
-    // each item reads the same resolved value.
-    let resolved_service = config.sim_config.grid.resolved_service();
+    // `init`: the blueprint's single resolution (explicit config or HPXML
+    // service panel), so every item and the resolved model read the same
+    // value.
+    let electrical_service = bp.electrical_service;
     let mut hvac_stage_tables: HashMap<String, hares_input::HvacStageTable> = HashMap::new();
     for ((spec, rng_identity), &autosize) in equipment_specs
         .iter()
@@ -3665,7 +3671,7 @@ fn assemble_from_blueprint_with_seed(
             merged_cfg.zone_capacitance_j_per_k = cap;
         }
         let init_result =
-            initialize_equipment(eq.as_mut(), resolved_service, &merged_cfg, &initial_env);
+            initialize_equipment(eq.as_mut(), electrical_service, &merged_cfg, &initial_env);
         // Drain the equipment's init warnings whether init succeeded or not:
         // the warnings were raised before the failure and belong in the log.
         eq.drain_warnings(&mut init_warning_scratch);
@@ -3725,7 +3731,7 @@ fn assemble_from_blueprint_with_seed(
                 zone_map.clone(),
                 config.bldg_id,
                 rng.get_seed(),
-                resolved_service,
+                electrical_service,
                 &initial_env,
             );
             // As for built-ins, a failed init's warnings still belong in the
@@ -3851,6 +3857,7 @@ fn assemble_from_blueprint_with_seed(
         } = solvers.resolved_envelope;
         let step_secs = conversions::duration_to_u32_secs(config.sim_config.time_res)?;
         crate::resolved::ResolvedModel {
+            electrical_service,
             zones: resolved_zones(
                 &initial_env.zones,
                 environment.zone_types(),
@@ -3930,6 +3937,7 @@ fn assemble_from_blueprint_with_seed(
         bldg_id: config.bldg_id,
         blueprint: Arc::clone(bp),
         resolved,
+        electrical_service,
         hvac_stage_tables,
         failed: false,
         restored_from_checkpoint: false,
@@ -4734,6 +4742,76 @@ impl Dwelling {
         &self.setpoints_reconciled_by_equipment
     }
 
+    /// The dwelling's live electrical service: the blueprint's single
+    /// resolution at build, refreshed by [`Self::set_electrical_service`]
+    /// and [`Self::upgrade_panel`], and restored by [`Self::load_checkpoint`].
+    #[must_use]
+    pub fn electrical_service(&self) -> ElectricalService {
+        self.electrical_service
+    }
+
+    /// Replace the dwelling's electrical service mid-run.
+    ///
+    /// The candidate is validated in full before any state changes, so an
+    /// invalid service leaves the dwelling, its resolved model and every
+    /// equipment untouched. A candidate equal to the live service is a no-op
+    /// and records no replay blocker; an effective change updates the dwelling,
+    /// the resolved model and every installed equipment atomically and records
+    /// [`hares_types::ReplayBlocker::EquipmentChanged`]. Thermal, electrical,
+    /// RNG, clock and equipment dynamic state are not perturbed.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::InvalidState`] naming the field and rule when the
+    /// candidate fails [`ElectricalService::validate`].
+    pub fn set_electrical_service(&mut self, service: ElectricalService) -> Result<()> {
+        service.validate()?;
+        if service == self.electrical_service {
+            return Ok(());
+        }
+        self.apply_electrical_service(service);
+        self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
+        Ok(())
+    }
+
+    /// Upgrade the service panel's main breaker, optionally setting a busbar
+    /// rating, through the same validated, atomic funnel as
+    /// [`Self::set_electrical_service`].
+    ///
+    /// `busbar_rating_a: None` leaves an existing busbar rating untouched, so
+    /// a panel whose existing busbar is below the requested breaker fails
+    /// closed instead of fabricating a larger busbar; pass `Some` to raise it
+    /// explicitly. A no-op upgrade records no replay blocker.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::InvalidState`] naming the field and rule when the
+    /// candidate fails [`ElectricalService::validate`] (a zero breaker,
+    /// zero busbar, or a busbar below the main breaker).
+    pub fn upgrade_panel(
+        &mut self,
+        main_breaker_a: u32,
+        busbar_rating_a: Option<u32>,
+    ) -> Result<()> {
+        let mut candidate = self.electrical_service;
+        candidate.main_breaker_a = Some(main_breaker_a);
+        if let Some(busbar_rating_a) = busbar_rating_a {
+            candidate.busbar_rating_a = Some(busbar_rating_a);
+        }
+        self.set_electrical_service(candidate)
+    }
+
+    /// The one infallible funnel every electrical-service change goes through:
+    /// the live field, the resolved read-back and every installed equipment
+    /// receive the same service value.
+    fn apply_electrical_service(&mut self, service: ElectricalService) {
+        self.electrical_service = service;
+        self.resolved.electrical_service = service;
+        for equipment in &mut self.equipment {
+            equipment.set_electrical_service(service);
+        }
+    }
+
     /// The resolved-parameter read-back: the parameters the physics
     /// actually uses, computed at assembly, after defaults, autosizing and
     /// overrides and before warm-up. Per equipment its resolved values
@@ -4743,12 +4821,25 @@ impl Dwelling {
     /// infiltration inputs, the resolved AFN natural-ventilation openings
     /// and their geometry provenance, the resolved site, and the assembly's
     /// construction-time warnings as caller-readable values (the same
-    /// read-back `DwellingBlueprint::validate` returns). Immutable from
-    /// build on: the value before the first step is the value after a
-    /// full run, warnings included.
+    /// read-back `DwellingBlueprint::validate` returns). The live
+    /// `electrical_service` field is refreshed by electrical-service mutations;
+    /// every other field is immutable from build on: the value before the
+    /// first step is the value after a full run, warnings included.
     #[must_use]
     pub fn resolved_model(&self) -> &crate::resolved::ResolvedModel {
         &self.resolved
+    }
+
+    /// The live panel headroom from the current service, raw utility voltage,
+    /// initialization state and retained aggregate solved nets.
+    fn panel_headroom(&self) -> crate::panel_headroom::PanelHeadroom {
+        crate::panel_headroom::panel_headroom(
+            self.electrical_service,
+            self.clock.current_step() > 0,
+            self.latest_env.grid.voltage_pu,
+            self.electrical_solver.net_active_w(),
+            self.electrical_solver.net_reactive_var(),
+        )
     }
 
     /// Re-resolve actor equipment metadata after an in-place equipment
@@ -5500,6 +5591,7 @@ impl Dwelling {
             }
         }
         let heat_flow_w = HeatFlowChannel::values(self.thermal_solver.component_gains());
+        let panel_headroom = self.panel_headroom();
 
         let telem = DwellingTelemetry {
             timestep_index: self.clock.current_step(),
@@ -5533,6 +5625,8 @@ impl Dwelling {
             energy_balance_residuals,
             total_power_w: self.electrical_solver.net_active_w(),
             reactive_power_var: self.electrical_solver.net_reactive_var(),
+            panel_headroom_w: panel_headroom.headroom_w,
+            panel_headroom_va: panel_headroom.headroom_va,
             // The grid-facing publications (the co-simulation contract,
             // docs/cosim.md): the interchange is exactly 0.0 whenever the
             // utility is out (the breaker is open; the island's internal
@@ -5812,6 +5906,8 @@ impl Dwelling {
             ObservationKind::OutdoorHumidityRatio => self.latest_env.weather.outdoor_humidity_ratio,
             ObservationKind::TotalPowerW => self.electrical_solver.net_active_w(),
             ObservationKind::ReactivePowerVar => self.electrical_solver.net_reactive_var(),
+            ObservationKind::PanelHeadroomW => self.panel_headroom().headroom_w,
+            ObservationKind::PanelHeadroomVa => self.panel_headroom().headroom_va,
             ObservationKind::GridInterchangeW => {
                 if self.latest_env.grid.grid_outage() {
                     0.0
@@ -14335,6 +14431,7 @@ occupancy = 1.0
             cooling_weekend_setpoints_c: None,
             battery_round_trip_efficiency: None,
             pv_tilt_deg: None,
+            electric_panels: Vec::new(),
             conditioned_volume_m3: 400.0,
             ceiling_height_m: 2.5,
             infiltration_height_m: None,

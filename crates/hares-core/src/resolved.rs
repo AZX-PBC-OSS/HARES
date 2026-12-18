@@ -13,7 +13,9 @@ use hares_input::hpxml::BoundaryType;
 use hares_input::hpxml::ZoneType;
 use hares_input::{SetpointSource, SiteLocation};
 use hares_physics::natural_ventilation::OpeningSpec;
-use hares_types::{EndUse, EquipmentId, HaresError, ResolvedParameter, Warning, ZoneId};
+use hares_types::{
+    ElectricalService, EndUse, EquipmentId, HaresError, ResolvedParameter, Warning, ZoneId,
+};
 
 /// The envelope LUT provenance types a [`ResolvedBoundary::lut`] carries, so a
 /// caller reads a boundary's selected construction through [`crate::resolved`]
@@ -41,6 +43,12 @@ pub struct ResolvedEnvelope {
 /// the assembly's construction-time warnings as caller-readable values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedModel {
+    /// The live electrical service the dwelling and its equipment use. Set at
+    /// assembly from the blueprint's resolution and refreshed by
+    /// [`crate::Dwelling::set_electrical_service`] and
+    /// [`crate::Dwelling::upgrade_panel`], so it always matches
+    /// [`crate::Dwelling::electrical_service`].
+    pub electrical_service: ElectricalService,
     pub equipment: Vec<ResolvedEquipment>,
     /// The dwelling's thermal zones, sorted by ascending [`ZoneId`]: the
     /// canonical name, the conditioned classification, the assembled volume

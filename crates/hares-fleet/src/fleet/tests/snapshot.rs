@@ -930,6 +930,162 @@ fn counterfactual_twin_parity(n_threads: usize) {
     );
 }
 
+/// A mid-run panel upgrade on a twin fleet is rolled back by restoring the
+/// pre-upgrade snapshot: the restored dwellings hold the pre-upgrade service
+/// and headroom, and their future trajectory is bitwise the unmutated
+/// reference fleet's.
+#[test]
+fn counterfactual_rollback_after_mid_run_panel_upgrade_matches_unmutated_twin() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut reference = build_fleet(dir.path(), 2, 1);
+    let mut twin = build_fleet(dir.path(), 2, 1);
+
+    let snapshot_step = 3u64;
+    for _ in 0..snapshot_step {
+        reference.step().expect("the reference steps");
+        twin.step().expect("the twin steps");
+    }
+    let pre_upgrade_services: Vec<_> = twin
+        .dwellings
+        .iter()
+        .map(Dwelling::electrical_service)
+        .collect();
+    let headroom_fields = vec![
+        "panel_headroom_w".to_string(),
+        "panel_headroom_va".to_string(),
+    ];
+    let headroom_plans: Vec<_> = twin
+        .dwellings
+        .iter()
+        .map(|dwelling| {
+            dwelling
+                .observation_plan(&headroom_fields)
+                .expect("headroom observation plan")
+        })
+        .collect();
+    let observe_headroom = |fleet: &SteppableFleet, index: usize| {
+        let mut values = [0.0_f64; 2];
+        fleet.dwellings[index]
+            .observe_into(&headroom_plans[index], &mut values)
+            .expect("planned headroom observation");
+        (values[0].to_bits(), values[1].to_bits())
+    };
+    let telemetry_headroom = |fleet: &SteppableFleet, index| {
+        let telemetry = fleet.telemetry(index).expect("fleet telemetry");
+        (
+            telemetry.panel_headroom_w.to_bits(),
+            telemetry.panel_headroom_va.to_bits(),
+        )
+    };
+    let pre_upgrade_headroom: Vec<(u64, u64)> = (0..twin.len())
+        .map(|index| telemetry_headroom(&twin, index))
+        .collect();
+    for (index, expected) in pre_upgrade_headroom.iter().enumerate() {
+        assert_eq!(
+            observe_headroom(&twin, index),
+            *expected,
+            "the prebuilt plan agrees with telemetry before the snapshot"
+        );
+    }
+    let bytes = twin.snapshot_state(None).expect("the twin snapshots");
+
+    for dwelling in &mut twin.dwellings {
+        dwelling
+            .upgrade_panel(200, Some(225))
+            .expect("the mid-run panel upgrade applies");
+    }
+    for _ in 0..2 {
+        twin.step().expect("the upgraded branch steps");
+    }
+    assert!(
+        twin.dwellings
+            .iter()
+            .all(|dwelling| dwelling.electrical_service().main_breaker_a == Some(200)),
+        "the divergent branch carries the upgraded service"
+    );
+
+    let upgraded_headroom: Vec<(u64, u64)> = (0..twin.len())
+        .map(|index| telemetry_headroom(&twin, index))
+        .collect();
+    for (index, expected) in upgraded_headroom.iter().enumerate() {
+        assert_eq!(
+            observe_headroom(&twin, index),
+            *expected,
+            "the prebuilt plan reads the upgraded headroom before the snapshot"
+        );
+    }
+
+    // A snapshot taken after the upgrade carries the upgraded service too.
+    let upgraded_snapshot = twin
+        .snapshot_state(None)
+        .expect("the upgraded twin snapshots");
+    for dwelling in &mut twin.dwellings {
+        dwelling
+            .upgrade_panel(300, Some(325))
+            .expect("a second divergent upgrade applies");
+    }
+    twin.restore_state(&upgraded_snapshot, None)
+        .expect("the upgraded snapshot restores");
+    for (index, expected) in upgraded_headroom.iter().enumerate() {
+        assert_eq!(
+            twin.dwellings[index].electrical_service().main_breaker_a,
+            Some(200),
+            "restoring the post-upgrade snapshot keeps the upgraded service"
+        );
+        assert_eq!(
+            telemetry_headroom(&twin, index),
+            *expected,
+            "telemetry restores the upgraded headroom on bits"
+        );
+        assert_eq!(
+            observe_headroom(&twin, index),
+            *expected,
+            "the prebuilt plan restores the upgraded headroom on bits"
+        );
+    }
+
+    twin.restore_state(&bytes, None)
+        .expect("the pre-upgrade snapshot restores");
+    assert_eq!(twin.current_step(), snapshot_step);
+    for (index, service) in pre_upgrade_services.iter().enumerate() {
+        assert_eq!(
+            twin.dwellings[index].electrical_service(),
+            *service,
+            "dwelling {index} rewinds to its pre-upgrade electrical service"
+        );
+        assert_eq!(
+            twin.dwellings[index].resolved_model().electrical_service,
+            *service,
+            "dwelling {index}'s resolved model rewinds with it"
+        );
+        let telemetry = twin.telemetry(index).expect("twin telemetry");
+        assert_eq!(
+            (
+                telemetry.panel_headroom_w.to_bits(),
+                telemetry.panel_headroom_va.to_bits()
+            ),
+            pre_upgrade_headroom[index],
+            "dwelling {index}'s headroom matches the pre-upgrade snapshot on bits"
+        );
+        assert_eq!(
+            observe_headroom(&twin, index),
+            pre_upgrade_headroom[index],
+            "dwelling {index}'s prebuilt plan matches the pre-upgrade snapshot on bits"
+        );
+    }
+
+    for _ in snapshot_step..snapshot_step + 3 {
+        reference.step().expect("the reference steps");
+        twin.step().expect("the restored twin steps");
+    }
+    assert_eq!(
+        checkpoints(&twin),
+        checkpoints(&reference),
+        "the restored twin matches the unmutated reference bitwise"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Fail-closed wire and selection matrix.
 // ---------------------------------------------------------------------------
@@ -1503,6 +1659,18 @@ fn fleet_envelope_and_sidecar_schema() -> String {
     payload_tracer
         .trace_simple_type::<hares_types::FuelType>()
         .expect("trace FuelType");
+    // The payload wraps the full checkpoint, whose electrical service nests
+    // these classification enums; the tracer needs their variants to complete
+    // the registry even though only the payload container is hashed below.
+    payload_tracer
+        .trace_simple_type::<hares_types::ServicePhase>()
+        .expect("trace ServicePhase");
+    payload_tracer
+        .trace_simple_type::<hares_types::ElectricalStandard>()
+        .expect("trace ElectricalStandard");
+    payload_tracer
+        .trace_simple_type::<hares_types::BusbarRule>()
+        .expect("trace BusbarRule");
     trace_runtime_sidecar_enums(&mut payload_tracer).expect("trace runtime sidecar enums");
     payload_tracer
         .trace_simple_type::<crate::fleet::snapshot::FleetDwellingPayload>()

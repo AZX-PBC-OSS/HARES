@@ -1842,6 +1842,7 @@ pub(crate) fn build_synthetic_building(
         cooling_weekend_setpoints_c: cooling_weekday,
         battery_round_trip_efficiency: None,
         pv_tilt_deg: None,
+        electric_panels: Vec::new(),
         conditioned_volume_m3: config.geometry.zone_volume_m3,
         // The synthetic house is one conditioned zone on one storey.
         ceiling_height_m: config.geometry.zone_volume_m3 / config.geometry.floor_area_m2,

@@ -1078,7 +1078,7 @@ impl Dwelling {
             super::zone_role_map(&self.blueprint.building),
             self.bldg_id,
             self.rng.get_seed(),
-            self.sim_config.grid.resolved_service(),
+            self.electrical_service,
             &self.latest_env,
         )
     }

@@ -20,7 +20,7 @@ use hares_types::{
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyType};
+use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyList, PyType};
 use rand::SeedableRng;
 use std::sync::MutexGuard;
 
@@ -708,12 +708,11 @@ fn protocol_bridge_config_from_py(
     EquipmentConfig::from_typed(bridge.name.clone(), "ProtocolBridge".to_string(), cfg)
 }
 
-/// Initialize a dynamically added equipment with the dwelling's resolved
+/// Initialize a dynamically added equipment with the dwelling's live
 /// electrical service, in the same order the assembly uses: the service is
 /// handed over immediately before `init`, so an equipment that reads it
 /// during initialization (a water heater checking its branch circuit) sees
-/// it. The service is resolved from the dwelling's own simulation config
-/// and never reaches the shared grid state.
+/// it. The service never reaches the shared grid state.
 fn init_equipment_with_service(
     eq: &mut dyn hares_equipment::Equipment,
     config: &EquipmentConfig,
@@ -1635,6 +1634,52 @@ impl PyDwelling {
         Ok(())
     }
 
+    /// Upgrade the service panel's main breaker, optionally setting its
+    /// busbar rating, through the same validated, atomic funnel as
+    /// ``set_electrical_service``.
+    ///
+    /// ``busbar_rating_a=None`` leaves an existing busbar rating untouched,
+    /// so an existing busbar below the requested breaker fails closed
+    /// instead of fabricating a larger one. An invalid candidate leaves the
+    /// dwelling, its resolved model and every installed equipment untouched;
+    /// a no-op upgrade records no replay blocker. Python ``bool`` arguments
+    /// are rejected before integer extraction so ``True`` never coerces to
+    /// 1 A.
+    #[pyo3(signature = (main_breaker_a, *, busbar_rating_a = None))]
+    pub fn upgrade_panel(
+        &self,
+        main_breaker_a: &Bound<'_, PyAny>,
+        busbar_rating_a: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let main_breaker_a = panel_ampacity_from_py(main_breaker_a, "main_breaker_a")?;
+        let busbar_rating_a = match busbar_rating_a {
+            Some(value) if !value.is_none() => {
+                Some(panel_ampacity_from_py(value, "busbar_rating_a")?)
+            }
+            _ => None,
+        };
+        let mut dwelling = self.acquire()?;
+        dwelling
+            .upgrade_panel(main_breaker_a, busbar_rating_a)
+            .map_err(electrical_mutation_error)?;
+        Ok(())
+    }
+
+    /// Replace the dwelling's electrical service mid-run with a preset name
+    /// (``ElectricalServiceName``) or an explicit ``ElectricalService``
+    /// table. The candidate is validated in full before any state changes,
+    /// so an invalid service leaves the dwelling, its resolved model and
+    /// every installed equipment untouched; a candidate equal to the live
+    /// service is a no-op and records no replay blocker.
+    pub fn set_electrical_service(&self, service: &Bound<'_, PyAny>) -> PyResult<()> {
+        let service = crate::utils::electrical_service_from_py(service)?;
+        let mut dwelling = self.acquire()?;
+        dwelling
+            .set_electrical_service(service)
+            .map_err(electrical_mutation_error)?;
+        Ok(())
+    }
+
     #[cfg(feature = "observe")]
     pub fn enable_observer(&self, capacity: usize) -> PyResult<()> {
         let mut dwelling = self.acquire()?;
@@ -1698,9 +1743,11 @@ impl PyDwelling {
     /// layers, the assembled zones' identity, classification, volume and floor
     /// area, the resolved windows, the infiltration inputs, the resolved AFN
     /// natural-ventilation openings and their geometry provenance, the site,
-    /// the clock and the assembly's construction-time warnings (one
-    /// `"{source}: {message}"` string each, as `take_warnings()` returns
-    /// them).
+    /// the clock, the live ``electrical_service`` (the uniform seven-key
+    /// ``ResolvedElectricalServiceDict``, refreshed by ``upgrade_panel`` and
+    /// ``set_electrical_service``) and the assembly's construction-time
+    /// warnings (one `"{source}: {message}"` string each, as
+    /// `take_warnings()` returns them).
     pub fn resolved_model(&self) -> PyResult<Py<PyAny>> {
         let dwelling = self.acquire()?;
         Python::attach(|py| resolved_model_to_py(py, dwelling.resolved_model()))
@@ -2014,7 +2061,7 @@ impl PyDwelling {
             eq.as_mut(),
             &config,
             dwelling.latest_env(),
-            dwelling.sim_config().grid.resolved_service(),
+            dwelling.electrical_service(),
         )?;
 
         // The day-roll stream rides the reserved EV-driver stream nonce,
@@ -2699,9 +2746,10 @@ impl PyDwelling {
     ///         requires both ratings explicitly.
     ///     service: Optional electrical service override, as a preset name
     ///         (``ElectricalServiceName``) or an explicit ``ElectricalService``
-    ///         table. When ``None`` (default), the dwelling's resolved grid
-    ///         service (``sim_config().grid.resolved_service()``) supplies the
-    ///         busbar rule and declared ampacities.
+    ///         table. When ``None`` (default), the dwelling's live electrical
+    ///         service (``resolved_model()["electrical_service"]``) supplies the
+    ///         busbar rule and declared ampacities, including mid-run panel
+    ///         upgrades and whole-service replacements.
     ///     roof_shape: Optional roof shape classification override. When
     ///         ``Some``, the provided shape is used directly and inference
     ///         is skipped. When ``None`` (default), roof shape is inferred
@@ -2732,7 +2780,7 @@ impl PyDwelling {
         let mut dwelling = self.acquire()?;
         let service = match service {
             Some(obj) => crate::utils::electrical_service_from_py(obj)?,
-            None => dwelling.sim_config().grid.resolved_service(),
+            None => dwelling.electrical_service(),
         };
         let (roof_shape, user_override) = match roof_shape {
             Some(py_shape) => {
@@ -3213,7 +3261,7 @@ impl PyDwelling {
         let typed = config
             .require_typed::<BatteryConfig>("Battery")
             .map_err(to_py_err)?;
-        let service = dwelling.sim_config().grid.resolved_service();
+        let service = dwelling.electrical_service();
         match typed.dc_pv.as_ref() {
             Some(dc_pv) => {
                 let orientations = dc_pv
@@ -3273,7 +3321,7 @@ impl PyDwelling {
             eq.as_mut(),
             &config,
             &init_env,
-            dwelling.sim_config().grid.resolved_service(),
+            dwelling.electrical_service(),
         )?;
         Ok(eq)
     }
@@ -3296,7 +3344,7 @@ impl PyDwelling {
             eq.as_mut(),
             &config,
             dwelling.latest_env(),
-            dwelling.sim_config().grid.resolved_service(),
+            dwelling.electrical_service(),
         )?;
         if let Some(ref lut) = ev.charging_curve_lut {
             eq.set_charging_curve_lut(Some(lut.clone()))
@@ -3323,7 +3371,7 @@ impl PyDwelling {
             eq.as_mut(),
             &config,
             dwelling.latest_env(),
-            dwelling.sim_config().grid.resolved_service(),
+            dwelling.electrical_service(),
         )?;
         Ok(eq)
     }
@@ -3598,6 +3646,10 @@ fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> Py
     dict.set_item("equipment", equipment)?;
 
     dict.set_item("zones", resolved_zones_to_py(py, &model.zones)?)?;
+    dict.set_item(
+        "electrical_service",
+        crate::utils::resolved_electrical_service_to_py(py, &model.electrical_service)?,
+    )?;
 
     let boundaries = PyList::empty(py);
     for boundary in &model.boundaries {
@@ -3816,6 +3868,28 @@ impl PyDwelling {
             }
         });
         py_err
+    }
+}
+
+/// Extract an integer panel ampacity from Python, rejecting ``bool`` before
+/// integer extraction so ``True``/``False`` never coerce to 1/0 A.
+fn panel_ampacity_from_py(value: &Bound<'_, PyAny>, argument: &str) -> PyResult<u32> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "upgrade_panel {argument} must be an integer ampacity in amperes, not bool"
+        )));
+    }
+    value.extract::<u32>()
+}
+
+/// Map an electrical-service mutation failure to Python: an invalid
+/// candidate is the caller's input error (``ValueError``), matching
+/// ``GridServiceConfig``'s service validation, and any other engine error
+/// keeps its [`to_py_err`] class.
+fn electrical_mutation_error(err: HaresError) -> PyErr {
+    match err {
+        HaresError::InvalidState(message) => PyValueError::new_err(message),
+        other => to_py_err(other),
     }
 }
 

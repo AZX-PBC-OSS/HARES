@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset};
 use hares_equipment::Equipment;
+use hares_input::hpxml::ElectricPanel;
 use hares_input::{
     EquipmentSpec, HvacStageTable, InputRecords, InputSource, ParsedInputs, SiteLocation,
     WeatherDstDates, WeatherInput, epw::DesignConditions, hpxml::resolve_equipment,
     resolve_dx_spec_with_defaults, site_location::resolve_site_location,
 };
 use hares_output::Catalogue;
-use hares_types::{DstWindow, EndUse, HaresError, Warning};
+use hares_types::{DstWindow, ElectricalService, EndUse, HaresError, ServicePhase, Warning};
 
 use super::solver_builder::{WeatherAverages, compute_weather_averages};
 use crate::clock::DstRule;
@@ -38,6 +39,11 @@ pub struct DwellingBlueprint {
     pub(super) inputs: ParsedInputs,
     pub(super) settings: DwellingSettings,
     pub(super) building: Arc<hares_input::Building>,
+    /// The electrical service this blueprint's dwellings start with, resolved
+    /// once during blueprint construction: an explicit config service wins
+    /// wholesale, otherwise a single HPXML service panel supplies its ampacity
+    /// and topology.
+    pub(super) electrical_service: ElectricalService,
     pub(super) resampled_weather: Arc<hares_input::WeatherTimeSeries>,
     pub(super) resampled_schedule: Arc<hares_input::ScheduleTimeSeries>,
     pub(super) weather_avgs: WeatherAverages,
@@ -51,9 +57,10 @@ pub struct DwellingBlueprint {
     pub(super) custom_equipment_factories: Vec<CustomEquipmentFactory>,
     /// Warnings raised while building the blueprint, in the order they are
     /// reported: the HPXML parse warnings first, then the climate zone
-    /// resolution's, then the equipment resolution warnings. The dwelling
-    /// build moves these into its warning log before the
-    /// schedule-injection warnings and each equipment's `init` warnings.
+    /// resolution's, then any electrical-panel ambiguity warning, then the
+    /// equipment resolution warnings. The dwelling build moves these into its
+    /// warning log before the schedule-injection warnings and each equipment's
+    /// `init` warnings.
     pub(super) equipment_warnings: Vec<Warning>,
     pub(super) local_start: DateTime<FixedOffset>,
     pub(super) init_chrono: Duration,
@@ -91,6 +98,61 @@ fn hvac_stage_table_for(specs: &[EquipmentSpec], name: &str) -> Option<HvacStage
         .iter()
         .find(|spec| spec.instance_name.as_deref().unwrap_or(&spec.name) == name)?;
     HvacStageTable::from_spec(spec).ok().flatten()
+}
+
+/// Resolves the dwelling's electrical service from wholesale precedence: an
+/// explicit configured service wins without merging any HPXML panel field,
+/// otherwise a single HPXML service panel supplies its ampacity (and 120 V
+/// single-phase topology when declared), with `busbar_rating_a` always left
+/// unset because HPXML declares no busbar rating. An absent panel set is the
+/// North American split-phase default; multiple panels are ambiguous, warn,
+/// and leave the main breaker unset.
+fn resolve_electrical_service(
+    configured: Option<ElectricalService>,
+    panels: &[ElectricPanel],
+) -> (ElectricalService, Option<Warning>) {
+    if let Some(service) = configured {
+        return (service, None);
+    }
+    match panels {
+        [] => (ElectricalService::north_america_split_phase(), None),
+        [panel] => {
+            let mut service = ElectricalService::north_america_split_phase();
+            if panel.voltage_v == Some(120.0) {
+                service.phase = ServicePhase::SinglePhase;
+                service.line_to_line_v = None;
+            }
+            service.main_breaker_a = panel.max_current_rating_a;
+            service.busbar_rating_a = None;
+            (service, None)
+        }
+        _ => {
+            let ids: Vec<String> = panels
+                .iter()
+                .enumerate()
+                .map(|(index, panel)| {
+                    panel
+                        .system_id
+                        .clone()
+                        .unwrap_or_else(|| format!("panel {}", index + 1))
+                })
+                .collect();
+            let warning = Warning::new(
+                "hpxml",
+                format!(
+                    "building declares {} electric service panels ({}); the service panel \
+                     ampacity is ambiguous, so main_breaker_a is left unset; declare the \
+                     electrical service in [simulation.grid] to choose deliberately",
+                    panels.len(),
+                    ids.join(", "),
+                ),
+            );
+            (
+                ElectricalService::north_america_split_phase(),
+                Some(warning),
+            )
+        }
+    }
 }
 
 impl DwellingBlueprint {
@@ -278,6 +340,7 @@ impl DwellingBlueprint {
             inputs: self.inputs.clone(),
             settings: self.settings.clone(),
             building: Arc::clone(&self.building),
+            electrical_service: self.electrical_service,
             site_location: self.site_location,
             equipment_specs: self.equipment_specs.clone(),
             custom_equipment_factories: self.custom_equipment_factories.clone(),
@@ -310,6 +373,7 @@ pub struct DwellingBlueprintBuilder {
     pub(super) inputs: ParsedInputs,
     pub(super) settings: DwellingSettings,
     pub(super) building: Arc<hares_input::Building>,
+    pub(super) electrical_service: ElectricalService,
     pub(super) site_location: SiteLocation,
     pub(super) equipment_specs: Vec<EquipmentSpec>,
     /// The host-equipment factories registered so far, in registration
@@ -382,12 +446,21 @@ impl DwellingBlueprintBuilder {
 
         // The blueprint's construction-time warnings, in report order: the
         // HPXML parse warnings first, then the climate zone resolution's,
-        // then the equipment resolution warnings. The parsed building's
-        // own warnings are the shared parse's; the zone warning is this
-        // blueprint's (it names the weather file's station).
+        // then any electrical-panel ambiguity warning, then the equipment
+        // resolution warnings. The parsed building's own warnings are the
+        // shared parse's; the zone warning is this blueprint's (it names the
+        // weather file's station).
         let mut equipment_warnings: Vec<Warning> = building.parse_warnings.clone();
         if let Some(warning) = &inputs.climate_zone_warning {
             equipment_warnings.push(warning.clone());
+        }
+        // The electrical service is resolved once from the explicit config or
+        // the HPXML service panels; an ambiguous multi-panel declaration warns
+        // and leaves the main breaker unset rather than guessing one panel.
+        let (electrical_service, panel_warning) =
+            resolve_electrical_service(settings.sim_config.grid.service, &building.electric_panels);
+        if let Some(warning) = panel_warning {
+            equipment_warnings.push(warning);
         }
         // A Building can attach an overhang to a skylight, a non-vertical
         // window, or a non-exterior window. The effective-overhang filter drops
@@ -480,6 +553,7 @@ impl DwellingBlueprintBuilder {
             inputs,
             settings,
             building,
+            electrical_service,
             site_location,
             equipment_specs,
             custom_equipment_factories: Vec::new(),
@@ -692,6 +766,7 @@ impl DwellingBlueprintBuilder {
             inputs,
             settings,
             building,
+            electrical_service,
             site_location,
             equipment_specs,
             custom_equipment_factories,
@@ -755,6 +830,7 @@ impl DwellingBlueprintBuilder {
             inputs,
             settings,
             building,
+            electrical_service,
             resampled_weather,
             resampled_schedule,
             weather_avgs,
@@ -1731,6 +1807,104 @@ mod tests {
             invocations.load(Ordering::SeqCst),
             1,
             "the refrozen assembly invokes the factory exactly once"
+        );
+    }
+
+    /// Every ResStock 2025.1 home resolves its HPXML service panel through
+    /// the real blueprint builder, yielding the corpus's exact ampacity
+    /// histogram with no fabricated busbar rating.
+    #[test]
+    fn blueprint_resolves_the_resstock_panel_ampacity_histogram() {
+        use hares_input::{
+            ParsedDefaults, ParsedHpxml, ParsedInputs, ParsedSchedule, ParsedWeather,
+        };
+        use std::collections::BTreeMap;
+
+        let resstock = fixture_root().join("tests/fixtures/resstock/2025.1");
+        fn collect_homes(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+                .expect("fixture directory reads")
+                .map(|entry| entry.expect("fixture entry reads").path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    collect_homes(&path, out);
+                } else if path.file_name().and_then(|name| name.to_str()) == Some("home.xml") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut homes = Vec::new();
+        collect_homes(&resstock, &mut homes);
+        assert_eq!(homes.len(), 24, "the ResStock 2025.1 corpus size is pinned");
+
+        let defaults = Arc::new(
+            ParsedDefaults::parse(&DefaultsSource::directory(
+                fixture_root().join("python/hares/defaults"),
+            ))
+            .expect("the defaults tree parses"),
+        );
+        let weather = Arc::new(
+            ParsedWeather::parse(&WeatherInput::Path(
+                resstock.join("weather/G0600770_2018.csv"),
+            ))
+            .expect("the shared weather parses"),
+        );
+        let schedule = Arc::new(
+            ParsedSchedule::parse(
+                &InputSource::Path(resstock.join("bldg0000007/in.schedules.csv")),
+                Some(weather.meta()),
+            )
+            .expect("the shared schedule parses"),
+        );
+        let sim_config = SimulationConfig::from_toml(
+            "start_time = \"2018-01-01T00:00:00-08:00\"\nduration = 600\n\
+             time_res = 60\nwarmup = \"disabled\"\n",
+        )
+        .expect("the sim config parses");
+
+        let mut histogram: BTreeMap<u32, usize> = BTreeMap::new();
+        for home in &homes {
+            let parsed = ParsedHpxml::parse(&InputSource::Path(home.clone()))
+                .unwrap_or_else(|err| panic!("{} parses: {err}", home.display()));
+            let expected_rating = parsed.building().electric_panels[0]
+                .max_current_rating_a
+                .unwrap_or_else(|| panic!("{} declares a panel rating", home.display()));
+            let inputs = ParsedInputs::from_handles(
+                Arc::new(parsed),
+                Some(Arc::clone(&schedule)),
+                Arc::clone(&weather),
+                Arc::clone(&defaults),
+                None,
+            )
+            .expect("the parsed handles assemble");
+            let builder = DwellingBlueprintBuilder::new(
+                inputs,
+                DwellingSettings::new(sim_config.clone(), None, 1, None),
+            )
+            .unwrap_or_else(|err| panic!("{} builds its blueprint: {err}", home.display()));
+            let service = builder.electrical_service;
+            assert_eq!(
+                service.main_breaker_a,
+                Some(expected_rating),
+                "{} resolves its panel rating",
+                home.display()
+            );
+            assert_eq!(service.busbar_rating_a, None, "{}", home.display());
+            assert_eq!(
+                service.phase,
+                ServicePhase::SplitPhase,
+                "{}",
+                home.display()
+            );
+            assert_eq!(service.line_to_neutral_v, 120.0, "{}", home.display());
+            assert_eq!(service.line_to_line_v, Some(240.0), "{}", home.display());
+            *histogram.entry(expected_rating).or_default() += 1;
+        }
+        assert_eq!(
+            histogram,
+            BTreeMap::from([(100, 11), (125, 7), (200, 5), (300, 1)])
         );
     }
 }

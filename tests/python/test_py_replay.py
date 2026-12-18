@@ -666,3 +666,57 @@ def test_assembled_50hz_workflow_through_python_equipment_classes(
     result = dwelling.finish()
     with pytest.raises(HaresConfigError, match="not replayable"):
         result.export_replay(str(tmp_path / "export"))
+
+
+def test_noop_electrical_service_mutation_does_not_block_replay(tmp_path: Path) -> None:
+    """Setting the dwelling's own resolved service again is a no-op: the run
+    stays exportable, while an effective panel upgrade records the equipment
+    change blocker and refuses the export."""
+    from hares._hares import HaresConfigError
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    dwelling = build_replayable(inputs)
+    initial = dwelling.resolved_model()["electrical_service"]
+    dwelling.set_electrical_service(initial)
+    result = dwelling.simulate()
+    result.export_replay(str(tmp_path / "export"))
+
+    inputs2 = tmp_path / "inputs2"
+    inputs2.mkdir()
+    upgraded = build_replayable(inputs2)
+    upgraded.upgrade_panel(200, busbar_rating_a=200)
+    upgraded_result = upgraded.simulate()
+    with pytest.raises(HaresConfigError, match="equipment changed"):
+        upgraded_result.export_replay(str(tmp_path / "export"))
+
+    # A no-op upgrade against the already-resolved panel records no blocker.
+    from hares import Dwelling, GridServiceConfig
+
+    inputs3 = tmp_path / "inputs3"
+    inputs3.mkdir()
+    for name in ("building.xml", "schedule.csv", "weather.epw"):
+        shutil.copy(FIXTURE / name, inputs3 / name)
+    service: ElectricalService = {
+        "phase": "split_phase",
+        "line_to_neutral_v": 120.0,
+        "line_to_line_v": 240.0,
+        "standard": "nec",
+        "busbar_rule": "nec120_percent_opposite_ends",
+        "main_breaker_a": 200,
+        "busbar_rating_a": 200,
+    }
+    config = replay_config()
+    config.grid = GridServiceConfig(service=service)
+    unchanged = Dwelling.from_hpxml(
+        str(inputs3 / "building.xml"),
+        str(inputs3 / "schedule.csv"),
+        str(inputs3 / "weather.epw"),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=config,
+    )
+    unchanged.initialize()
+    unchanged.upgrade_panel(200)
+    unchanged.upgrade_panel(200, busbar_rating_a=200)
+    unchanged.simulate().export_replay(str(tmp_path / "export-noop"))

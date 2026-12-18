@@ -13,6 +13,32 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: electrical service panel ampacity, instantaneous panel headroom
+  channels, and live mid-run panel upgrades. HPXML
+  `<ElectricPanels><ElectricPanel>` `<MaxCurrentRating>` (decimal strings
+  accepted) and `<Voltage>` (120 or 240) resolve onto the dwelling's live
+  service behind wholesale explicit-config precedence, with
+  `busbar_rating_a` left unset for an HPXML panel.
+  `Dwelling.resolved_model()` and
+  `DwellingBlueprint.validate()` return the uniform seven-key
+  `ResolvedElectricalServiceDict` for `electrical_service`.
+  `Telemetry.panel_headroom_w` [W] and `Telemetry.panel_headroom_va` [VA]
+  report the instantaneous margin below 100% of the declared main breaker
+  (NEC 2023 and UL 489 apply the 80% factor only to sustained three-hour
+  loads), with `NaN` before the first step or without a declared breaker
+  and exactly `0.0` during a raw utility outage; the same channels are
+  resolved on `ObservationPlan` as `panel_headroom_w` and
+  `panel_headroom_va`. `Dwelling.upgrade_panel(main_breaker_a, *,
+  busbar_rating_a=None)` and `Dwelling.set_electrical_service(service)`
+  validate the whole candidate before mutating, reject Python `bool`
+  ampacities (`TypeError` from `upgrade_panel`, `ValueError` from
+  `set_electrical_service` table validation), preserve an existing busbar
+  when `busbar_rating_a` is omitted, skip the replay blocker on no-op calls,
+  and update installed equipment, dynamically added or replaced equipment
+  and `estimate_pv_capacity` without a service override. Checkpoints and
+  `SteppableFleet` snapshots persist the live service:
+  `CHECKPOINT_VERSION` moves from `34` to `35`.
+
 - Added: `SteppableFleet` batch construction and zero-copy buffer stepping.
   `SteppableFleet.from_hpxml_batch(hpxml_paths, weather_paths, *,
   start_time=None, duration=None, dt_seconds=None, config=None,
@@ -124,9 +150,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   inverted), with `Mode.from_code`/`__int__` and the matching `DRLevel`
   accessors (`0` through `4`) agreeing with `ActionPlan` dispatch.
 
-  `CHECKPOINT_VERSION` stays `34` (no wire-format change), and every
-  golden manifest stays bitwise identical in the default and DST
-  comparisons.
+  This fix made no checkpoint schema change of its own, and every golden
+  manifest stays bitwise identical in the default and DST comparisons.
 
 - Fixed: thermostat setpoint handling for close and inverted heating/
   cooling pairs. The minimum cooling-minus-heating separation is now the

@@ -287,6 +287,67 @@ loads could not consume over the transfer delay. The outage accounting and
 the per-bus output columns are described in
 [outage-behavior.md](outage-behavior.md).
 
+## Electrical service and panel headroom
+
+The dwelling's electrical service is resolved once at assembly and then
+lives on the dwelling. `Dwelling.resolved_model()["electrical_service"]`
+and `DwellingBlueprint.validate()["electrical_service"]` both return the
+same uniform seven-key `ResolvedElectricalServiceDict`: `phase`,
+`line_to_neutral_v`, `line_to_line_v`, `standard`, `busbar_rule`,
+`main_breaker_a` and `busbar_rating_a`. The shape is always the full table
+(absent optionals are `None`), never collapsed to a preset string.
+
+The launch resolution follows wholesale precedence: an explicit
+`GridServiceConfig(service=...)` wins without merging any HPXML field;
+otherwise a single HPXML `<ElectricPanels><ElectricPanel>` supplies
+`<MaxCurrentRating>` (decimal integer strings such as `"200.0"` accepted)
+and `<Voltage>` (`120` selects a 120 V single-phase service, `240` or
+absent selects split phase), with `busbar_rating_a` always left `None`.
+An absent panel set keeps the North American split-phase default with no
+declared breaker; multiple panels leave `main_breaker_a` unset and record a
+structured warning.
+
+`Telemetry.panel_headroom_w` [W] and `Telemetry.panel_headroom_va` [VA]
+report the instantaneous margin below the declared main breaker at the
+current aggregate solved nets and raw utility voltage:
+
+- `panel_headroom_va` is `S_cap - hypot(P, Q)`, bidirectional and negative
+  on import, reverse-power export or reactive overload.
+- `panel_headroom_w` is the further active import at fixed reactive power
+  before the apparent-power circle, `NaN` when `|Q| > S_cap`.
+- Both are `NaN` before the first completed step, without a declared main
+  breaker, or on negative or non-finite inputs (taking precedence even during
+  a utility outage); otherwise both are exactly `0.0` during a raw utility
+  outage (`voltage_pu == 0.0`).
+
+The same values are available on `ObservationPlan` as `panel_headroom_w`
+and `panel_headroom_va` (units `"W"` and `"VA"`), readable immediately
+after checkpoint restore, fleet snapshot restore or a live service change
+between steps. The instantaneous reference is 100% of the declared main
+breaker rating; NEC 2023 and UL 489 apply the 80% factor only to sustained
+loads of three hours or longer, so the continuous planning margin is a
+caller's explicit decision rather than a hidden derate in these channels.
+SI-prefixed field hints (`panel_headroom_kw`, `panel_headroom_kva`) are
+rejected with the canonical field name and SI unit label.
+
+Two runtime mutation methods update the live service atomically:
+
+```python
+dw.upgrade_panel(200, busbar_rating_a=200)  # main breaker, optional busbar
+dw.set_electrical_service("iec_single_phase_230v")  # preset or full table
+```
+
+`upgrade_panel` leaves an existing busbar rating untouched when
+`busbar_rating_a=None`, so a smaller existing busbar fails closed instead
+of being silently raised; both methods validate the full candidate before
+any state changes. `upgrade_panel` rejects Python `bool` ampacities with
+`TypeError`; service-table validation rejects them in
+`set_electrical_service` with `ValueError`. A no-op mutation records no
+replay blocker. Effective changes reach installed
+equipment, dynamically added or replaced equipment, and
+`estimate_pv_capacity` without a `service` override, and are persisted in
+checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 35).
+
 ## Time
 
 Every output row's `Time` is an Arrow `Timestamp(Millisecond, None)`:
@@ -893,16 +954,19 @@ whole-home fuel power
 (`aux_strip_frac`), EV home-connection status and connected-only SOC
 (`ev_connected` / `ev_connected[Name]` and `ev_connected_soc` /
 `ev_connected_soc[Name]`), per-standard-end-use electric and fuel rollups
-(`end_use_electric_w[<end_use>]` / `end_use_fuel_w[<end_use>]`), and the
+(`end_use_electric_w[<end_use>]` / `end_use_fuel_w[<end_use>]`), the
 envelope heat-flow pathways (`heat_flow[<path>]`, one of
 `window_conduction`, `window_solar`, `wall`, `floor`, `roof`,
-`infiltration`, `ventilation`, `natural_ventilation`, `internal_gains`).
+`infiltration`, `ventilation`, `natural_ventilation`, `internal_gains`)
+and the instantaneous panel headroom margins (`panel_headroom_w`,
+`panel_headroom_va`).
 The step- and port-derived channels (`gas_power_w`, `aux_strip_frac`,
 `end_use_*`, `heat_flow[*]`) report NaN before the first step and after
 any restore, until the next completed step. State-backed channels
-(`zone_temp`, `conditioned_living_air_temp_c`, `mass_node_temp`) stay
-valid after a restore to an initialized step; the step-0 observation row
-is all NaN, including after a restore to step 0.
+(`zone_temp`, `conditioned_living_air_temp_c`, `mass_node_temp`,
+`panel_headroom_w`, `panel_headroom_va`) stay valid after a restore to an
+initialized step; the step-0 observation row is all NaN, including after
+a restore to step 0.
 `Telemetry.gas_power_w` exposes the same completed-step fuel power and
 the same validity guard.
 
@@ -1415,6 +1479,15 @@ Maturin builds against the Python in the active virtualenv. Verify with
 `uv run python --version`: it should be 3.12.x or 3.13.x.
 
 ## Numeric changes
+
+- 2026-12-18: Electrical service panel ampacity, instantaneous panel
+  headroom and live panel upgrades. HPXML `<ElectricPanels><ElectricPanel>`
+  ampacity resolves onto the dwelling's live service, and
+  `panel_headroom_w` / `panel_headroom_va` join `Telemetry` and
+  `ObservationPlan` without adding any default `hares-output` report
+  column. `CHECKPOINT_VERSION` moves from `34` to `35` so the live service
+  survives checkpoint resume and `SteppableFleet` snapshot restore. See
+  [docs/PHYSICS_DECISIONS.md](PHYSICS_DECISIONS.md).
 
 - 2026-12-17: ASHP ideal-mode defrost derate and the unified
   `<HeatingCapacityRetention>` 47 F capacity pivot. The ideal-mode

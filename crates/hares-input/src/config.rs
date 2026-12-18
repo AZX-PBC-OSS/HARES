@@ -350,12 +350,11 @@ impl GridServiceConfig {
         Ok(())
     }
 
-    /// The service the dwelling is connected to: the declared `service`
-    /// when present, else the North American `120/240 V` split-phase
-    /// default. This is the one resolution every consumer reads (the
-    /// equipment initialisation seam, service-aware PV sizing and the
-    /// Python sizing surface), so an undeclared service behaves exactly
-    /// like an explicitly declared split-phase one.
+    /// Config-level resolution helper returning the service declared directly
+    /// on this grid configuration: `service` when present, else the North
+    /// American `120/240 V` split-phase default. A built dwelling instead owns
+    /// a live service resolved from this declaration or its HPXML panel, and
+    /// later runtime mutations do not rewrite this configuration value.
     #[must_use]
     pub fn resolved_service(&self) -> ElectricalService {
         self.service

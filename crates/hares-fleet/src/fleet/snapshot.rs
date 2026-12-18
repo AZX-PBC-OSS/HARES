@@ -1008,9 +1008,10 @@ impl SteppableFleet {
             });
         }
 
-        // Phase 2: every target prepared, so commit infallibly in parallel.
-        // A commit panic (impossible by the commit's contract, but the fleet
-        // cannot trust a half-committed fleet) latches the fleet fatal.
+        // Phase 2: every target prepared, so commit in parallel. Core field
+        // swaps are infallible, but host/custom equipment callbacks during
+        // service propagation can still panic; any commit panic latches the
+        // fleet fatal rather than exposing a half-committed fleet.
         let commit_targets: Vec<usize> = prepared.iter().map(|(index, _)| *index).collect();
         let prepared: Vec<PreparedDwellingRestore> =
             prepared.into_iter().map(|(_, prepared)| prepared).collect();

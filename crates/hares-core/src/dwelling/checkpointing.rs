@@ -10,8 +10,8 @@ use hares_equipment::ComponentRollback;
 use hares_input::Destination;
 use hares_output::{MetricsCalculator, StreamingRecorder};
 use hares_types::{
-    BusId, CoreOutput, ElectricalSummary, EnvironmentState, EquipmentId, GridState, HaresError,
-    OperatingMode, PriceSignal, ReplayBlocker, Telemetry, ZoneId,
+    BusId, CoreOutput, ElectricalService, ElectricalSummary, EnvironmentState, EquipmentId,
+    GridState, HaresError, OperatingMode, PriceSignal, ReplayBlocker, Telemetry, ZoneId,
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -59,8 +59,8 @@ struct PreparedRuntimeState {
 /// for: [`Dwelling::rollback_prepared_restore`] reloads them and the saved
 /// RNG, leaving the dwelling exactly as it was. Every other staged value
 /// (the environment, the thermal and fluid solvers, the restored electrical
-/// solver and island imbalance, the metrics calculator and the recorders,
-/// the tariff and billing state, the roster-filtered telemetry snapshots,
+/// solver and service, the island imbalance, the metrics calculator and
+/// recorders, the tariff and billing state, the roster-filtered telemetry snapshots,
 /// and the runtime sidecar) is built off to the side, so an error in any of
 /// them leaves the live dwelling untouched.
 #[must_use = "a prepared restore must be committed or rolled back"]
@@ -79,6 +79,7 @@ pub struct PreparedDwellingRestore {
     recorders: Vec<StreamingRecorder>,
     consecutive_step_failures: Vec<u32>,
     electrical_solver: ElectricalSolver,
+    electrical_service: ElectricalService,
     island_unserved_w: f64,
     island_excess_w: f64,
     island_component_imbalance: Vec<(f64, f64)>,
@@ -272,6 +273,7 @@ impl Dwelling {
                     main_energized_fraction: self.latest_env.grid.main_energized_fraction,
                     sub_buses: self.latest_env.grid.sub_buses.clone(),
                 },
+                service: self.electrical_service.into(),
             },
             warnings: self.warnings.snapshot(),
         };
@@ -444,6 +446,10 @@ impl Dwelling {
         cp.validate_for_json()?;
         self.validate_building_state(cp)?;
         self.validate_electrical_checkpoint(cp)?;
+        // The checkpoint's electrical service is decoded and validated before
+        // any live state changes, so a malformed service leaves the dwelling,
+        // its resolved model and every installed equipment untouched.
+        let electrical_service = cp.electrical.service.to_service()?;
         self.validate_published_grid_matches_checkpoint(cp, &runtime.published_grid)?;
         // The run-surface sections validate against this dwelling before
         // anything changes: a report the dwelling cannot resume, a
@@ -663,6 +669,7 @@ impl Dwelling {
             recorders,
             consecutive_step_failures,
             electrical_solver,
+            electrical_service,
             island_unserved_w,
             island_excess_w,
             island_component_imbalance,
@@ -677,10 +684,12 @@ impl Dwelling {
         })
     }
 
-    /// Phase 2 of an atomic restore: installs the staged state. Strictly
-    /// infallible, and a move, swap or direct assignment per field (every
-    /// allocation and derivation happened in Phase 1), so a prepared restore
-    /// always commits cleanly once Phase 1 has returned it.
+    /// Phase 2 of an atomic restore: installs the staged state. Every core
+    /// allocation and derivation happened in Phase 1, so core dwelling fields
+    /// are installed by move, swap, or direct assignment before
+    /// `apply_electrical_service` pushes the restored service to installed
+    /// equipment (where host/custom equipment setters can still allocate or
+    /// panic).
     pub fn commit_prepared_restore(&mut self, prepared: PreparedDwellingRestore) {
         let PreparedDwellingRestore {
             env,
@@ -697,6 +706,7 @@ impl Dwelling {
             recorders,
             consecutive_step_failures,
             electrical_solver,
+            electrical_service,
             island_unserved_w,
             island_excess_w,
             island_component_imbalance,
@@ -735,6 +745,7 @@ impl Dwelling {
         // saved run's, not the rebuild's warm-up's. The solver and the
         // imbalance were staged in Phase 1.
         self.electrical_solver = electrical_solver;
+        self.apply_electrical_service(electrical_service);
         self.island_unserved_w = island_unserved_w;
         self.island_excess_w = island_excess_w;
         self.island_component_imbalance = island_component_imbalance;
@@ -858,12 +869,14 @@ impl Dwelling {
     /// the segment. The RNG, equipment and actor states are not restored:
     /// the current equipment set was freshly built by
     /// `DwellingBlueprint::build()` and already initialized via
-    /// `Equipment::init()`. The tariff evaluator's state is not restored
-    /// either (the clock resets to step 0; the segment attaches its own
-    /// tariff as assembly does). The checkpoint and recorder lifecycle
-    /// constraints are validated before anything changes, so on error the
-    /// dwelling is left as it was. The segment re-runs its steps from the
-    /// start, so a finished or started run's recorded result, `Memory`
+    /// `Equipment::init()`. The checkpoint's electrical service is validated
+    /// but the restoring dwelling's live service is kept, since the new
+    /// segment keeps its freshly built roster. The tariff evaluator's state
+    /// is not restored either (the clock resets to step 0; the segment
+    /// attaches its own tariff as assembly does). The checkpoint and recorder
+    /// lifecycle constraints are validated before anything changes, so on
+    /// error the dwelling is left as it was. The segment re-runs its steps
+    /// from the start, so a finished or started run's recorded result, `Memory`
     /// recorders, and metrics accumulator are reset cleanly for the rerun
     /// (already-started or published file/callback recorders fail closed
     /// without mutating dwelling state): the segment's own `finish()`
@@ -1214,9 +1227,9 @@ impl Dwelling {
             .map_err(|err| HaresError::Envelope(format!("restore fluid state failed: {err}")))
     }
 
-    /// Validates the checkpoint's electrical section against this dwelling's
-    /// topology and aggregate identities before anything mutates: the bus
-    /// ids must be exactly the topology's buses (main first, then ascending
+    /// Validates the checkpoint's electrical section before anything mutates:
+    /// the service record must satisfy [`ElectricalService::validate`], and the
+    /// bus ids must be exactly this dwelling's buses (main first, then ascending
     /// non-main), every value finite, every `component_idx` in bounds of the
     /// saved component array, and the per-bus and per-component sums must
     /// reproduce the section's aggregate fields. Restore derives the current
@@ -1244,6 +1257,10 @@ impl Dwelling {
             )));
         }
 
+        electrical
+            .service
+            .to_service()
+            .map_err(|err| HaresError::Io(format!("checkpoint electrical.service: {err}")))?;
         let check_finite = |section: &str, value: f64| -> Result<()> {
             if !value.is_finite() {
                 return Err(HaresError::Io(format!(

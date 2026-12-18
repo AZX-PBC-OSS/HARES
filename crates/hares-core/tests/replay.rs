@@ -1321,6 +1321,44 @@ fn replay_export_rejects_mutated_run() {
     reject_returns(&restored_result, &[ReplayBlocker::StateRestored]);
 }
 
+/// A no-op electrical-service mutation records no replay blocker, so an
+/// otherwise unmodified run still exports; an effective panel upgrade records
+/// `EquipmentChanged` and refuses the export.
+#[test]
+fn replay_records_equipment_changed_only_for_effective_service_mutations() {
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let config = consumer_shape_config(inputs.path(), 3600, false);
+    let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    assert_eq!(
+        dwelling.electrical_service().main_breaker_a,
+        Some(200),
+        "the ResStock fixture's HPXML panel supplies the initial breaker"
+    );
+    let service = dwelling.electrical_service();
+    dwelling
+        .set_electrical_service(service)
+        .expect("the identical service is a no-op");
+    dwelling
+        .upgrade_panel(200, None)
+        .expect("the same breaker and no busbar is a no-op");
+    dwelling.step().expect("the step runs");
+    let result = dwelling.finish().expect("the finish runs");
+    let export = tempfile::tempdir().expect("the export directory");
+    result
+        .export_replay(export.path())
+        .expect("a no-op mutation leaves the run exportable");
+
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let config = consumer_shape_config(inputs.path(), 3600, false);
+    let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    dwelling
+        .upgrade_panel(100, None)
+        .expect("the effective downgrade applies");
+    dwelling.step().expect("the step runs");
+    let result = dwelling.finish().expect("the finish runs");
+    reject_returns(&result, &[ReplayBlocker::EquipmentChanged]);
+}
+
 /// The shared rejection pin: the export returns `NotReplayable` naming
 /// exactly the given categories, and the directory holds nothing.
 fn reject_returns(result: &RunResult, expected: &[ReplayBlocker]) {

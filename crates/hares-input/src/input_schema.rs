@@ -229,6 +229,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn input_schema_hpxml_element_names_are_unique() {
+        let schemas = super::hpxml_element_schemas();
+        let mut names = std::collections::BTreeSet::new();
+        let duplicates: Vec<&str> = schemas
+            .iter()
+            .filter(|element| !names.insert(element.name.as_str()))
+            .map(|element| element.name.as_str())
+            .collect();
+        assert!(
+            duplicates.is_empty(),
+            "each HPXML element appears once in the published schema, got duplicates: {duplicates:?}"
+        );
+    }
+
     /// The schema's defaults files are the files a parse of the full
     /// shipped `defaults/` tree reads, in load order.
     #[test]

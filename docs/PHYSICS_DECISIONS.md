@@ -4642,3 +4642,82 @@ with the inverted-hour count and worst inversion, while no
 fleet-degrading warning is emitted. The pure arithmetic is IEEE-754
 adds, subtracts, multiplies and compares only, so `CHECKPOINT_VERSION`
 (`34`) and every per-equipment checkpoint version are unchanged.
+
+## Instantaneous panel capacity references 100% of the main breaker
+
+`ElectricalService::nominal_capacity_va(voltage_pu)` returns the
+instantaneous nominal apparent-power capacity
+`I_main * power_voltage_factor_v() * voltage_pu` in volt-amperes,
+referenced to 100% of the declared `main_breaker_a` with no hidden
+derate. NEC 2023 (Articles 100, 210.20(A), 215.2(A)(1), 215.3 and
+230.42(A)(1)) and UL 489 apply an 80% factor only to sustained loads of
+3 hours or longer; instantaneous whole-panel peaks are evaluated against
+the full breaker rating. Consumers that plan sustained loads apply the
+80% continuous planning margin explicitly at their own seam: the helper
+never bakes one into instantaneous capacity, so a hidden derate cannot
+double-apply downstream.
+
+The voltage factor is the service's own unity-power-factor voltage
+(line-to-line for split phase, line-to-neutral for single phase, and
+`sqrt(3) * V_LL` for a balanced three-phase wye), so a 100 A main
+breaker is 24 kVA instantaneous on a 120/240 V split-phase service and
+`100 * sqrt(3) * 400` VA on a 230/400 V three-phase wye. A service that
+declares no `main_breaker_a` has no capacity (`None`), not a default;
+zero per-unit voltage (a dead bus) is zero capacity, not a failure.
+
+## Instantaneous panel headroom is the full-rating margin on two SI channels
+
+The instantaneous panel headroom channels reference the same 100% main
+breaker basis as `ElectricalService::nominal_capacity_va`, not the 80%
+continuous planning margin. NEC 2023 (Articles 100, 210.20(A), 215.2(A)(1),
+215.3 and 230.42(A)(1)) and UL 489 apply the 80% factor only to sustained
+loads of three hours or longer; instantaneous whole-panel peaks are evaluated
+against the full breaker rating. The 80% planning margin is a separate
+sustained-load convention that downstream planners apply explicitly at their
+own seam, so it is documented here rather than baked into a hidden derate.
+
+For a declared `main_breaker_a`, a completed step (`initialized`), the raw
+utility voltage `v_pu = latest_env.grid.voltage_pu`, and the retained
+aggregate solved nets `(P, Q)` in watts and reactive volt-amperes
+(import-positive), the two channels are:
+
+```text
+S_cap        = main_breaker_a * power_voltage_factor_v() * v_pu   [VA]
+headroom_va  = S_cap - libm::hypot(P, Q)                          [VA]
+headroom_w   = sqrt((S_cap - |Q|) * (S_cap + |Q|)) - P            [W]
+```
+
+`headroom_w` is the further unity-power-factor active import available at the
+current reactive power before reaching the apparent-power circle. The
+radicand is factored so the exact boundary `|Q| == S_cap` yields zero rather
+than rounding-noise `NaN`, and so neither term squares into overflow near the
+circle. `headroom_va` is the bidirectional apparent-power thermal margin: it
+goes negative on import overload, reverse-power export overload, and reactive
+overload alike. `headroom_w` is `NaN` once `|Q| > S_cap` because no active
+power can satisfy the circle at that reactive power; the apparent margin is
+still finite negative.
+
+Both channels share one guard order:
+
+1. Before the first completed step, when no main breaker is declared, or when
+   `v_pu`, `P` or `Q` is non-finite or `v_pu` is negative, both channels are
+   `NaN`.
+2. When `v_pu == 0.0` (including `-0.0`), matching `GridState::grid_outage()`,
+   both channels are exactly `0.0`. This covers a dead bus and an islanded
+   bus alike because the utility service voltage is the reference, never the
+   island-formed bus voltage.
+3. Otherwise the formulas above apply, including the `NaN` active margin when
+   `|Q| > S_cap`.
+
+`panel_headroom_w` (`Unit::Watt`) and `panel_headroom_va` (`Unit::VoltAmpere`)
+are exposed on `DwellingTelemetry`, resolved in the zero-allocation
+`ObservationPlan` jump table, and computed by one pure helper shared by the
+telemetry snapshot and the live `Dwelling::observe_into` executor. They derive
+from live dwelling state (the retained solved electrical nets, the raw grid
+voltage and the live `electrical_service`) rather than completed-step
+diagnostics, so they are not step-derived and stay readable immediately after
+a restore or a live `upgrade_panel` call between steps. The raw
+`latest_env.grid.voltage_pu` is read, not the island-formed bus voltage, so an
+islanded outage reports the zeroed pair rather than island capacity. No
+default `hares-output` report column is added: existing runs keep their
+bitwise output parity.

@@ -248,6 +248,178 @@ fn checkpoint_path(name: &str) -> std::path::PathBuf {
     dir.join(format!("{name}-{}-{seq}.json", std::process::id()))
 }
 
+/// A canonical JSON digest whose float spellings preserve every finite
+/// value's bits, including the distinction between `0.0` and `-0.0`.
+fn checkpoint_digest(dwelling: &Dwelling) -> String {
+    let checkpoint = dwelling.save_checkpoint().expect("checkpoint saves");
+    #[cfg(feature = "observe")]
+    let value = {
+        let mut value = serde_json::to_value(checkpoint).expect("checkpoint converts to JSON");
+        // Under `observe`, `STARTUP_TIMER_RESET_COUNT` counts off-to-on starts
+        // since the equipment instance was constructed and is not persisted in
+        // HVAC state blobs; strip only that non-persisted diagnostic counter so
+        // every persisted state, report, metric, and telemetry field stays pinned.
+        if let Some(telemetry_map) = value
+            .get_mut("env_equipment_telemetry")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for entry in telemetry_map.values_mut() {
+                if let Some(fields) = entry
+                    .as_array_mut()
+                    .and_then(|pair| pair.first_mut())
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    fields.remove(hares_types::telemetry_keys::STARTUP_TIMER_RESET_COUNT);
+                }
+            }
+        }
+        value
+    };
+    #[cfg(not(feature = "observe"))]
+    let value = serde_json::to_value(checkpoint).expect("checkpoint converts to JSON");
+    serde_json::to_string(&value).expect("canonical JSON serializes")
+}
+
+/// Compares every observable step field without `PartialEq`'s signed-zero
+/// blindness or a dependency on the type's `Debug` representation.
+fn assert_step_bitwise(
+    actual: &hares_core::StepResult,
+    expected: &hares_core::StepResult,
+    context: &str,
+) {
+    assert_eq!(actual.timestamp, expected.timestamp, "{context}: timestamp");
+    for (field, actual, expected) in [
+        (
+            "net_electric_power_w",
+            actual.net_electric_power_w,
+            expected.net_electric_power_w,
+        ),
+        (
+            "hvac_heating_w",
+            actual.hvac_heating_w,
+            expected.hvac_heating_w,
+        ),
+        (
+            "hvac_cooling_w",
+            actual.hvac_cooling_w,
+            expected.hvac_cooling_w,
+        ),
+        ("gas_power_w", actual.gas_power_w, expected.gas_power_w),
+    ] {
+        assert_eq!(
+            actual.to_bits(),
+            expected.to_bits(),
+            "{context}: {field} differs on bits"
+        );
+    }
+    assert_eq!(
+        actual.zone_temperatures_c.len(),
+        expected.zone_temperatures_c.len(),
+        "{context}: zone count differs"
+    );
+    for ((actual_zone, actual_temp), (expected_zone, expected_temp)) in actual
+        .zone_temperatures_c
+        .iter()
+        .zip(&expected.zone_temperatures_c)
+    {
+        assert_eq!(actual_zone, expected_zone, "{context}: zone id differs");
+        assert_eq!(
+            actual_temp.to_bits(),
+            expected_temp.to_bits(),
+            "{context}: zone {actual_zone:?} temperature differs on bits"
+        );
+    }
+}
+
+/// A live panel upgrade applied mid-run survives both in-memory and
+/// file-backed checkpoint restores: the restored dwelling holds the upgraded
+/// service in its live field and resolved model, reads matching headroom
+/// immediately, and continues the uninterrupted run bitwise.
+#[test]
+fn mid_run_panel_upgrade_survives_in_memory_and_file_checkpoint_restore() {
+    let mut continuous = dwelling();
+    for _ in 0..4 {
+        continuous.step().expect("pre-upgrade step");
+    }
+    continuous
+        .upgrade_panel(200, Some(225))
+        .expect("panel upgrade applies");
+    let upgraded = continuous.electrical_service();
+    assert_eq!(upgraded.main_breaker_a, Some(200));
+    assert_eq!(upgraded.busbar_rating_a, Some(225));
+    for _ in 0..2 {
+        continuous.step().expect("post-upgrade step");
+    }
+    let pre_save_telemetry = continuous.telemetry().expect("telemetry builds");
+    let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
+
+    let target_initial = dwelling().electrical_service();
+    assert_ne!(
+        target_initial, upgraded,
+        "the restore target must start with a different service for the test to be non-vacuous"
+    );
+
+    let file = checkpoint_path("panel-upgrade");
+    checkpoint.save(&file).expect("checkpoint writes");
+    let file_loaded = hares_core::DwellingCheckpoint::load(&file).expect("checkpoint loads");
+    let _ = std::fs::remove_file(&file);
+
+    let mut restored_memory = dwelling();
+    restored_memory
+        .load_checkpoint(checkpoint)
+        .expect("in-memory checkpoint restores");
+    let mut restored_file = dwelling();
+    restored_file
+        .load_checkpoint(file_loaded)
+        .expect("file-backed checkpoint restores");
+
+    let mut expected_results = Vec::new();
+    for _ in 0..3 {
+        expected_results.push(continuous.step().expect("continuous run steps on"));
+    }
+    let expected_digest = checkpoint_digest(&continuous);
+
+    for (label, mut restored) in [
+        ("in-memory", restored_memory),
+        ("file-backed", restored_file),
+    ] {
+        assert_eq!(
+            restored.electrical_service(),
+            upgraded,
+            "{label}: the live electrical service is restored"
+        );
+        assert_eq!(
+            restored.resolved_model().electrical_service,
+            upgraded,
+            "{label}: the resolved model's service is restored"
+        );
+        let restored_telemetry = restored.telemetry().expect("telemetry builds");
+        assert_eq!(
+            restored_telemetry.panel_headroom_w.to_bits(),
+            pre_save_telemetry.panel_headroom_w.to_bits(),
+            "{label}: headroom_w matches the saved run immediately after restore"
+        );
+        assert_eq!(
+            restored_telemetry.panel_headroom_va.to_bits(),
+            pre_save_telemetry.panel_headroom_va.to_bits(),
+            "{label}: headroom_va matches the saved run immediately after restore"
+        );
+        for (step, expected_result) in expected_results.iter().enumerate() {
+            let restored_result = restored.step().expect("restored run steps on");
+            assert_step_bitwise(
+                &restored_result,
+                expected_result,
+                &format!("{label}: post-restore step {step}"),
+            );
+        }
+        assert_eq!(
+            checkpoint_digest(&restored),
+            expected_digest,
+            "{label}: the restored run's final state is bitwise the continuous run's"
+        );
+    }
+}
+
 /// The cz4a dwelling's heat pump water heater round-trips its own v6 state
 /// blob inside the current dwelling checkpoint: the saved blob carries the pinned
 /// v6 version token, and a restored twin's next step is bitwise the

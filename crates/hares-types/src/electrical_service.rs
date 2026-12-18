@@ -258,6 +258,34 @@ impl ElectricalService {
         }
     }
 
+    /// The service's instantaneous nominal apparent-power capacity at the
+    /// given per-unit grid voltage, in volt-amperes:
+    /// `main_breaker_a * power_voltage_factor_v() * voltage_pu`.
+    ///
+    /// The reference is 100% of the declared main breaker rating. NEC 2023
+    /// (Articles 100, 210.20(A), 215.2(A)(1), 215.3 and 230.42(A)(1)) and
+    /// UL 489 apply an 80% factor only to sustained loads of 3 hours or
+    /// longer; instantaneous whole-panel peaks are referenced to the full
+    /// rating. Consumers sizing sustained loads apply the 80% continuous
+    /// planning margin explicitly at their own seam: this helper never
+    /// bakes a hidden derate into instantaneous capacity.
+    ///
+    /// Returns `None` when the service declares no `main_breaker_a`, or
+    /// when `voltage_pu` is negative or non-finite. Zero per-unit voltage
+    /// (a dead bus) is `Some(0.0)`, not `None`, including its `-0.0`
+    /// spelling.
+    #[must_use]
+    pub fn nominal_capacity_va(&self, voltage_pu: f64) -> Option<f64> {
+        let main_breaker_a = f64::from(self.main_breaker_a?);
+        if !voltage_pu.is_finite() || voltage_pu < 0.0 {
+            return None;
+        }
+        if voltage_pu == 0.0 {
+            return Some(0.0);
+        }
+        Some(main_breaker_a * self.power_voltage_factor_v() * voltage_pu)
+    }
+
     /// Every check on the declared service: the line-to-neutral voltage is
     /// finite in `[50.0, 1000.0] V`, the line-to-line voltage is present
     /// exactly when the phase requires it and within the phase's tolerance
@@ -775,6 +803,80 @@ mod tests {
                 < 1e-9,
             "three-phase wye uses sqrt(3) times the line-to-line voltage"
         );
+    }
+
+    #[test]
+    fn nominal_capacity_is_the_breaker_rating_times_the_phase_voltage_factor() {
+        // Split phase 240 V: 100 A * 240 V = 24 kVA.
+        let split = ElectricalService {
+            main_breaker_a: Some(100),
+            ..ElectricalService::north_america_split_phase()
+        };
+        assert_eq!(split.nominal_capacity_va(1.0), Some(24_000.0));
+
+        // Single phase 230 V: 63 A * 230 V.
+        let single = ElectricalService {
+            main_breaker_a: Some(63),
+            ..ElectricalService::iec_single_phase_230v()
+        };
+        assert_eq!(single.nominal_capacity_va(1.0), Some(63.0 * 230.0));
+
+        // A 120 V single-phase service (not a preset) uses its
+        // line-to-neutral voltage: 100 A * 120 V.
+        let single_120 = ElectricalService {
+            phase: ServicePhase::SinglePhase,
+            line_to_neutral_v: 120.0,
+            line_to_line_v: None,
+            standard: ElectricalStandard::Nec,
+            busbar_rule: BusbarRule::ServiceRated,
+            main_breaker_a: Some(100),
+            busbar_rating_a: None,
+        };
+        assert_eq!(single_120.nominal_capacity_va(1.0), Some(12_000.0));
+
+        // Three-phase wye 400 V: 100 A * sqrt(3) * 400 V.
+        let wye = ElectricalService {
+            main_breaker_a: Some(100),
+            ..ElectricalService::iec_three_phase_400v()
+        };
+        assert_eq!(
+            wye.nominal_capacity_va(1.0),
+            Some(100.0 * 3.0_f64.sqrt() * 400.0)
+        );
+    }
+
+    #[test]
+    fn nominal_capacity_scales_with_per_unit_voltage() {
+        let split = ElectricalService {
+            main_breaker_a: Some(200),
+            ..ElectricalService::north_america_split_phase()
+        };
+        assert_eq!(split.nominal_capacity_va(0.9), Some(200.0 * 240.0 * 0.9));
+        assert_eq!(split.nominal_capacity_va(1.1), Some(200.0 * 240.0 * 1.1));
+    }
+
+    #[test]
+    fn nominal_capacity_is_none_without_a_breaker_or_at_a_degenerate_voltage() {
+        assert_eq!(
+            ElectricalService::north_america_split_phase().nominal_capacity_va(1.0),
+            None,
+            "a service with no declared main breaker has no capacity"
+        );
+        let split = ElectricalService {
+            main_breaker_a: Some(100),
+            ..ElectricalService::north_america_split_phase()
+        };
+        for voltage_pu in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5] {
+            assert_eq!(
+                split.nominal_capacity_va(voltage_pu),
+                None,
+                "non-finite or negative voltage has no capacity"
+            );
+        }
+        // A dead bus, including its -0.0 spelling, zeroes the capacity
+        // rather than failing it.
+        assert_eq!(split.nominal_capacity_va(0.0), Some(0.0));
+        assert_eq!(split.nominal_capacity_va(-0.0), Some(0.0));
     }
 
     #[test]
