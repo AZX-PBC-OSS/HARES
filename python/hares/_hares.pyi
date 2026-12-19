@@ -1975,6 +1975,15 @@ class CustomEquipment:
     def update_control(self, env: EnvironmentView) -> Mode: ...
     def apply_control(self, signal: Signal) -> None: ...
     def validate_control(self, signal: Signal) -> None: ...
+    def validate_electrical_service(
+        self, service: ResolvedElectricalServiceDict
+    ) -> None:
+        """Read-only pre-flight validation of a candidate electrical
+        service. Raise an exception to refuse the candidate; the original
+        type, arguments and traceback propagate to the caller and the
+        dwelling rolls back atomically. An unoverridden hook accepts every
+        service without being called."""
+        ...
     def save_state(self) -> bytes: ...
     def load_state(self, state: bytes) -> None: ...
     def checkpoint_version(self) -> int: ...
@@ -5195,10 +5204,14 @@ class Dwelling:
         """Upgrade the service panel's main breaker, optionally setting its
         busbar rating. ``busbar_rating_a=None`` leaves an existing busbar
         untouched, so a smaller existing busbar fails closed instead of
-        fabricating a larger one. An invalid candidate leaves the dwelling,
-        its resolved model and every installed equipment untouched; a no-op
-        upgrade records no replay blocker. Python ``bool`` arguments are
-        rejected with ``TypeError``."""
+        fabricating a larger one. The candidate is pre-flighted read-only
+        against every installed equipment, including a custom equipment's
+        ``validate_electrical_service`` hook: an invalid candidate, a hook
+        exception or a branch-circuit refusal leaves the dwelling, its
+        resolved model and every installed equipment untouched; a custom
+        hook's exception propagates verbatim and a built-in refusal raises
+        ``HaresEquipmentError``. A no-op upgrade records no replay blocker.
+        Python ``bool`` arguments are rejected with ``TypeError``."""
         ...
     def set_electrical_service(
         self,
@@ -5207,10 +5220,14 @@ class Dwelling:
         """Replace the dwelling's electrical service mid-run with a preset
         name, an explicit ``ElectricalService`` table, or the uniform
         ``ResolvedElectricalServiceDict`` read-back. The candidate is
-        validated in full before any state changes, so an invalid service
-        leaves the dwelling, its resolved model and every installed
-        equipment untouched; a candidate equal to the live service is a
-        no-op and records no replay blocker."""
+        validated in full and pre-flighted read-only against every installed
+        equipment, including a custom equipment's
+        ``validate_electrical_service`` hook, before any state changes: an
+        invalid service, a hook exception or a branch-circuit refusal leaves
+        the dwelling, its resolved model and every installed equipment
+        untouched. A custom hook's exception propagates verbatim and a
+        built-in refusal raises ``HaresEquipmentError``. A candidate equal to
+        the live service is a no-op and records no replay blocker."""
         ...
     @property
     def occupancy_multiplier(self) -> float:

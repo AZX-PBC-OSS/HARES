@@ -348,6 +348,24 @@ equipment, dynamically added or replaced equipment, and
 `estimate_pv_capacity` without a `service` override, and are persisted in
 checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 36).
 
+Both mutations pre-flight the candidate read-only against every installed
+unit before committing. A resistance water heater whose retained
+`branch_circuit` conflicts with the candidate's phase or voltage fails
+closed with `HaresEquipmentError`, and a branch-relevant change surfaces
+its branch adequacy warnings through `take_warnings()`. An ampacity-only
+change (`upgrade_panel`, or any service whose phase, voltages and standard
+are unchanged) runs the same compatibility check but emits no duplicate
+adequacy warnings. A custom equipment's read-only
+`validate_electrical_service` hook runs in the same pre-flight: raising an
+exception propagates its original type, arguments and traceback, and leaves
+the dwelling, installed equipment, warning log and replay blockers
+untouched. Restoring a full checkpoint with `load_state` (or a fleet
+snapshot restore) validates the checkpoint's service against the restored
+equipment state under the same rules and rolls back equipment and actors
+atomically on rejection; warnings produced during restore validation are
+discarded because the checkpoint's saved warning log is authoritative, so a
+resumed run's warnings match the continuous run's.
+
 ## Time
 
 Every output row's `Time` is an Arrow `Timestamp(Millisecond, None)`:
@@ -944,6 +962,24 @@ a simple model is not called twice per step. As for built-in equipment,
 `EvPlugIn` is applied eagerly and again when its queued request drains. A
 Python exception raised in a control hook propagates immediately with its
 type, arguments and full `__traceback__`.
+
+### Electrical service validation
+
+`Dwelling.set_electrical_service`, `Dwelling.upgrade_panel` and full
+dwelling checkpoint restore (`load_state`) call the optional read-only
+`validate_electrical_service(service)` hook on every installed custom
+equipment before committing a service change. The argument is the uniform
+seven-key `ResolvedElectricalServiceDict` (`phase`, `line_to_neutral_v`,
+`line_to_line_v`, `standard`, `busbar_rule`, `main_breaker_a`,
+`busbar_rating_a`), the same shape
+`resolved_model()["electrical_service"]` returns, never collapsed to a
+preset string. Raise an exception to refuse the candidate: the original
+exception type, arguments and traceback propagate to the caller and the
+dwelling, equipment state, warning log and replay state are left
+untouched. The hook is read-only and has no commit counterpart; an
+unoverridden hook is skipped entirely and accepts every service. Warnings
+produced during restore validation are discarded because the checkpoint's
+saved warning log is authoritative.
 
 ### Telemetry columns
 

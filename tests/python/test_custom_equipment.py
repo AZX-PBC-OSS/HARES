@@ -208,6 +208,10 @@ class Boom(RuntimeError):
     pass
 
 
+class ServiceRejection(RuntimeError):
+    """A custom equipment's electrical-service refusal with a distinctive type."""
+
+
 class LeakyEquipment(CustomEquipment):
     leaked = None
 
@@ -2155,3 +2159,143 @@ def test_update_der_on_custom_equipment_fails_closed_without_mutation():
         dwelling.update_der("PyHeater", der_1547={"category": "III"})
 
     assert dwelling.resolved_model() == before
+
+
+# ---------------------------------------------------------------------------
+# Electrical service validation
+# ---------------------------------------------------------------------------
+
+
+def _service_recorder():
+    captured: dict[str, Any] = {}
+
+    class ServiceRecorder(CustomEquipment):
+        def __init__(self):
+            super().__init__()
+            self.services: list[dict[str, Any]] = []
+
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name="PyServiceRecorder",
+                end_use=EndUse.OTHER,
+                equipment_type="PyServiceRecorder",
+            )
+
+        def validate_electrical_service(self, service):
+            self.services.append(dict(service))
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    def factory():
+        recorder = ServiceRecorder()
+        captured["recorder"] = recorder
+        return recorder
+
+    dw = build_with(factory)
+    return dw, captured["recorder"]
+
+
+def _rejecting_service_equipment():
+    captured: dict[str, Any] = {}
+
+    class RejectingServiceEquipment(CustomEquipment):
+        def __init__(self):
+            super().__init__()
+            self.marker = 0
+
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name="PyRejectingServiceEquipment",
+                end_use=EndUse.OTHER,
+                equipment_type="PyRejectingServiceEquipment",
+            )
+
+        def validate_electrical_service(self, service):
+            raise ServiceRejection("candidate rejected", 7)
+
+        def save_state(self):
+            return str(self.marker).encode()
+
+        def load_state(self, state):
+            self.marker = int(state.decode())
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    def factory():
+        equipment = RejectingServiceEquipment()
+        captured["equipment"] = equipment
+        return equipment
+
+    dw = build_with(factory)
+    return dw, captured["equipment"]
+
+
+def test_validate_electrical_service_receives_resolved_service_on_live_mutations():
+    dw, recorder = _service_recorder()
+    dw.take_warnings()
+
+    dw.set_electrical_service("iec_single_phase_230v")
+    after_set = {
+        "phase": "single_phase",
+        "line_to_neutral_v": 230.0,
+        "line_to_line_v": None,
+        "standard": "iec",
+        "busbar_rule": "service_rated",
+        "main_breaker_a": None,
+        "busbar_rating_a": None,
+    }
+    dw.upgrade_panel(200, busbar_rating_a=225)
+    after_upgrade = {
+        **after_set,
+        "main_breaker_a": 200,
+        "busbar_rating_a": 225,
+    }
+
+    assert recorder.services == [after_set, after_upgrade]
+    assert dw.resolved_model()["electrical_service"] == after_upgrade
+
+
+def test_set_electrical_service_propagates_hook_exception_and_rolls_back():
+    dw, equipment = _rejecting_service_equipment()
+    dw.step()
+    equipment.marker = 3
+    dw.take_warnings()
+    before_model = dw.resolved_model()
+    before_state = bytes(dw.save_state())
+
+    with pytest.raises(ServiceRejection, match="candidate rejected") as excinfo:
+        dw.set_electrical_service("iec_single_phase_230v")
+
+    assert type(excinfo.value) is ServiceRejection
+    assert excinfo.value.args == ("candidate rejected", 7)
+    frames = [frame.name for frame in __import__("traceback").extract_tb(excinfo.tb)]
+    assert "validate_electrical_service" in frames
+    assert dw.resolved_model() == before_model
+    assert dw.take_warnings() == []
+    assert bytes(dw.save_state()) == before_state
+    assert equipment.marker == 3
+    dw.step()
+
+
+def test_upgrade_panel_propagates_hook_exception_and_rolls_back():
+    dw, equipment = _rejecting_service_equipment()
+    dw.step()
+    equipment.marker = 4
+    dw.take_warnings()
+    before_model = dw.resolved_model()
+    before_state = bytes(dw.save_state())
+
+    with pytest.raises(ServiceRejection, match="candidate rejected") as excinfo:
+        dw.upgrade_panel(200)
+
+    assert type(excinfo.value) is ServiceRejection
+    assert excinfo.value.args == ("candidate rejected", 7)
+    frames = [frame.name for frame in __import__("traceback").extract_tb(excinfo.tb)]
+    assert "validate_electrical_service" in frames
+    assert dw.resolved_model() == before_model
+    assert dw.take_warnings() == []
+    assert bytes(dw.save_state()) == before_state
+    assert equipment.marker == 4
+    dw.step()

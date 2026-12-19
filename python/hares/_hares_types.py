@@ -809,8 +809,9 @@ class ResolvedElectricalServiceDict(TypedDict):
     """The dwelling's live electrical service as both read-backs return it.
 
     Read from ``Dwelling.resolved_model()["electrical_service"]`` and
-    ``DwellingBlueprint.validate()["electrical_service"]``, and refreshed by
-    ``Dwelling.upgrade_panel`` and ``Dwelling.set_electrical_service``. Every
+    ``DwellingBlueprint.validate()["electrical_service"]``, refreshed by
+    ``Dwelling.upgrade_panel`` and ``Dwelling.set_electrical_service``, and
+    passed to a custom equipment's ``validate_electrical_service`` hook. Every
     key is always present: ``line_to_line_v`` is ``None`` for a two-wire
     single-phase service, ``main_breaker_a`` and ``busbar_rating_a`` are
     ``None`` when undeclared, and the preset shape is never collapsed to a

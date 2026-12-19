@@ -1670,10 +1670,7 @@ impl PyDwelling {
             _ => None,
         };
         let mut dwelling = self.acquire()?;
-        dwelling
-            .upgrade_panel(main_breaker_a, busbar_rating_a)
-            .map_err(state_mutation_error)?;
-        Ok(())
+        self.map_electrical_mutation(|| dwelling.upgrade_panel(main_breaker_a, busbar_rating_a))
     }
 
     /// Replace the dwelling's electrical service mid-run with a preset name
@@ -1685,10 +1682,7 @@ impl PyDwelling {
     pub fn set_electrical_service(&self, service: &Bound<'_, PyAny>) -> PyResult<()> {
         let service = crate::utils::electrical_service_from_py(service)?;
         let mut dwelling = self.acquire()?;
-        dwelling
-            .set_electrical_service(service)
-            .map_err(state_mutation_error)?;
-        Ok(())
+        self.map_electrical_mutation(|| dwelling.set_electrical_service(service))
     }
 
     /// The runtime occupancy multiplier applied to the occupant count the
@@ -3681,6 +3675,19 @@ impl PyDwelling {
             crate::py_bridge::record_py_error(&self.equipment_errors, previous);
         }
         (result, recorded)
+    }
+
+    /// Maps one electrical-service mutation through the scoped equipment
+    /// error slot: a custom Python hook's exception is re-raised verbatim,
+    /// an invalid service candidate is a `ValueError`, and a built-in
+    /// equipment's compatibility refusal keeps its `HaresEquipmentError`
+    /// class.
+    fn map_electrical_mutation(&self, op: impl FnOnce() -> Result<(), HaresError>) -> PyResult<()> {
+        match self.scope_equipment_error(op) {
+            (Ok(()), _) => Ok(()),
+            (Err(_), Some(original)) => Err(original),
+            (Err(err), None) => Err(state_mutation_error(err)),
+        }
     }
 
     /// Maps a nonterminal equipment-invoking operation's failure through its

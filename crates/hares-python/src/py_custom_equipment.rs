@@ -228,6 +228,11 @@ impl PyCustomEquipment {
     /// (the engine's Rust capability check runs before it).
     fn validate_control(&self, _signal: &PySignal) {}
 
+    /// Read-only pre-flight check of a candidate electrical service. The
+    /// default accepts every service; the adapter skips the call entirely
+    /// when the subclass does not override it.
+    fn validate_electrical_service(&self, _service: &Bound<'_, PyDict>) {}
+
     /// The subclass's serialized state. The default holds none.
     fn save_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, &[])
@@ -1123,6 +1128,7 @@ pub struct PyEquipmentAdapter {
     has_prepare_control: bool,
     has_update_control: bool,
     has_validate_control: bool,
+    has_validate_electrical_service: bool,
     has_apply_control: bool,
     has_reset_stochastic_state: bool,
     uses_rng_stream: bool,
@@ -1359,6 +1365,23 @@ impl Equipment for PyEquipmentAdapter {
 
     fn set_electrical_service(&mut self, service: ElectricalService) {
         self.electrical_service = Some(service);
+    }
+
+    fn validate_electrical_service(
+        &self,
+        service: ElectricalService,
+    ) -> hares_equipment::Result<Vec<Warning>> {
+        if !self.has_validate_electrical_service {
+            return Ok(Vec::new());
+        }
+        self.call_python("validate_electrical_service", |py| {
+            let service_dict = crate::utils::resolved_electrical_service_to_py(py, &service)?;
+            self.obj
+                .bind(py)
+                .call_method1("validate_electrical_service", (service_dict,))
+                .map(|_| ())
+        })?;
+        Ok(Vec::new())
     }
 
     fn init(
@@ -2578,6 +2601,7 @@ pub(crate) fn build_adapter(
         has_prepare_control: is_overridden(py, obj, "prepare_control")?,
         has_update_control: is_overridden(py, obj, "update_control")?,
         has_validate_control: is_overridden(py, obj, "validate_control")?,
+        has_validate_electrical_service: is_overridden(py, obj, "validate_electrical_service")?,
         has_apply_control: is_overridden(py, obj, "apply_control")?,
         has_reset_stochastic_state: is_overridden(py, obj, "reset_stochastic_state")?,
         uses_rng_stream,
@@ -3680,6 +3704,249 @@ model = SlotsRollbackModel()
                 crate::py_bridge::take_py_error(&slot).is_some(),
                 "hook exception stays stashed in the error slot"
             );
+        });
+    }
+
+    /// Runs `source` (which must define a `model` instance of a
+    /// `CustomEquipment` subclass) in a fresh module carrying this test
+    /// binary's registered classes, and adapts the instance.
+    fn adapter_from_subclass(
+        py: Python<'_>,
+        module_name: &str,
+        source: &str,
+    ) -> (PyEquipmentAdapter, PyErrorSlot) {
+        let module = PyModule::new(py, module_name).expect("create the test's module");
+        crate::_hares(&module).expect("register the classes");
+        let globals = PyDict::new(py);
+        for name in [
+            "CustomEquipment",
+            "CoreOutput",
+            "EndUse",
+            "CoreCapabilities",
+            "EquipmentDescriptor",
+            "PortDeclaration",
+        ] {
+            globals
+                .set_item(name, module.getattr(name).expect("the class"))
+                .expect("globals");
+        }
+        let code = CString::new(source).expect("source has no interior NUL");
+        py.run(code.as_c_str(), Some(&globals), None)
+            .expect("run the test's subclass source");
+        let obj = globals
+            .get_item("model")
+            .expect("globals")
+            .expect("model is set");
+        let slot: PyErrorSlot = Arc::new(Mutex::new(None));
+        let adapter = build_adapter(py, &obj, &slot).expect("the test model adapts");
+        (adapter, slot)
+    }
+
+    #[test]
+    fn unoverridden_custom_equipment_skips_electrical_service_validation() {
+        Python::attach(|py| {
+            let source = "\
+class Unvalidated(CustomEquipment):
+    def descriptor(self):
+        return EquipmentDescriptor(
+            name=\"Unvalidated\",
+            end_use=EndUse.OTHER,
+            equipment_type=\"Unvalidated\",
+        )
+
+    def step(self, env, dt_s, ports):
+        return CoreOutput()
+
+model = Unvalidated()
+";
+            let (adapter, _slot) =
+                adapter_from_subclass(py, "electrical_service_noop_module", source);
+            assert!(
+                !adapter.has_validate_electrical_service,
+                "an unoverridden hook must be cached as absent"
+            );
+            // A later instance attribute must not be dispatched when the
+            // construction-time cache says the subclass has no hook.
+            adapter
+                .obj
+                .bind(py)
+                .setattr("validate_electrical_service", py.None())
+                .expect("install a non-callable instance attribute");
+            let warnings = adapter
+                .validate_electrical_service(ElectricalService::iec_single_phase_230v())
+                .expect("the default validation accepts every service");
+            assert!(warnings.is_empty());
+        });
+    }
+
+    #[test]
+    fn overridden_electrical_service_hook_receives_the_seven_key_table() {
+        Python::attach(|py| {
+            let source = "\
+class ServiceRecorder(CustomEquipment):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def descriptor(self):
+        return EquipmentDescriptor(
+            name=\"ServiceRecorder\",
+            end_use=EndUse.OTHER,
+            equipment_type=\"ServiceRecorder\",
+        )
+
+    def validate_electrical_service(self, service):
+        self.calls.append(service)
+
+    def step(self, env, dt_s, ports):
+        return CoreOutput()
+
+model = ServiceRecorder()
+";
+            let (adapter, _slot) =
+                adapter_from_subclass(py, "electrical_service_dict_module", source);
+            assert!(
+                adapter.has_validate_electrical_service,
+                "an overridden hook must be cached as present"
+            );
+            let service = ElectricalService {
+                phase: hares_types::ServicePhase::SplitPhase,
+                line_to_neutral_v: 120.0,
+                line_to_line_v: Some(240.0),
+                standard: hares_types::ElectricalStandard::Nec,
+                busbar_rule: hares_types::BusbarRule::ServiceRated,
+                main_breaker_a: Some(200),
+                busbar_rating_a: Some(225),
+            };
+            adapter
+                .validate_electrical_service(service)
+                .expect("the recorder accepts the service");
+
+            let calls = adapter
+                .obj
+                .bind(py)
+                .getattr("calls")
+                .expect("calls")
+                .cast_into::<PyList>()
+                .expect("a list");
+            assert_eq!(calls.len(), 1, "the hook ran once");
+            let dict = calls
+                .get_item(0)
+                .expect("the recorded call")
+                .cast_into::<PyDict>()
+                .expect("a dict");
+            assert_eq!(dict.len(), 7, "exactly the seven uniform keys");
+            assert_eq!(
+                dict.get_item("phase")
+                    .expect("phase")
+                    .expect("phase present")
+                    .extract::<String>()
+                    .expect("a string"),
+                "split_phase"
+            );
+            assert_eq!(
+                dict.get_item("line_to_neutral_v")
+                    .expect("line_to_neutral_v")
+                    .expect("line_to_neutral_v present")
+                    .extract::<f64>()
+                    .expect("a float"),
+                120.0
+            );
+            assert_eq!(
+                dict.get_item("line_to_line_v")
+                    .expect("line_to_line_v")
+                    .expect("line_to_line_v present")
+                    .extract::<f64>()
+                    .expect("a float"),
+                240.0
+            );
+            assert_eq!(
+                dict.get_item("standard")
+                    .expect("standard")
+                    .expect("standard present")
+                    .extract::<String>()
+                    .expect("a string"),
+                "nec"
+            );
+            assert_eq!(
+                dict.get_item("busbar_rule")
+                    .expect("busbar_rule")
+                    .expect("busbar_rule present")
+                    .extract::<String>()
+                    .expect("a string"),
+                "service_rated"
+            );
+            assert_eq!(
+                dict.get_item("main_breaker_a")
+                    .expect("main_breaker_a")
+                    .expect("main_breaker_a present")
+                    .extract::<u32>()
+                    .expect("an integer"),
+                200
+            );
+            assert_eq!(
+                dict.get_item("busbar_rating_a")
+                    .expect("busbar_rating_a")
+                    .expect("busbar_rating_a present")
+                    .extract::<u32>()
+                    .expect("an integer"),
+                225
+            );
+        });
+    }
+
+    #[test]
+    fn electrical_service_hook_exception_is_recorded_with_its_payload() {
+        Python::attach(|py| {
+            let source = "\
+class ServiceRejection(ValueError):
+    pass
+
+class RejectingService(CustomEquipment):
+    def descriptor(self):
+        return EquipmentDescriptor(
+            name=\"RejectingService\",
+            end_use=EndUse.OTHER,
+            equipment_type=\"RejectingService\",
+        )
+
+    def validate_electrical_service(self, service):
+        raise ServiceRejection(\"candidate rejected\", 7)
+
+    def step(self, env, dt_s, ports):
+        return CoreOutput()
+
+model = RejectingService()
+";
+            let (adapter, slot) =
+                adapter_from_subclass(py, "electrical_service_reject_module", source);
+            let err = adapter
+                .validate_electrical_service(ElectricalService::north_america_split_phase())
+                .expect_err("the hook rejection fails validation");
+            match &err {
+                HaresError::HostEquipment { operation, .. } => {
+                    assert_eq!(operation, "validate_electrical_service");
+                }
+                other => panic!("expected a host equipment error, got: {other:?}"),
+            }
+            let recorded =
+                crate::py_bridge::take_py_error(&slot).expect("the hook exception is recorded");
+            Python::attach(|py| {
+                let value = recorded.value(py);
+                assert_eq!(
+                    value.get_type().name().expect("type name").to_string(),
+                    "ServiceRejection"
+                );
+                assert!(value.is_instance_of::<PyValueError>());
+                assert_eq!(
+                    value
+                        .getattr("args")
+                        .expect("args")
+                        .extract::<(String, i64)>()
+                        .expect("the original args"),
+                    ("candidate rejected".to_string(), 7)
+                );
+            });
         });
     }
 }

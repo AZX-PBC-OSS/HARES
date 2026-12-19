@@ -1160,6 +1160,127 @@ def test_slots_only_custom_equipment_rollback_distinguishes_clean_from_corrupted
 
 
 # ---------------------------------------------------------------------------
+# Electrical service validation
+# ---------------------------------------------------------------------------
+
+
+def test_load_state_validates_custom_equipment_with_checkpoint_service():
+    calls: list[dict[str, Any]] = []
+
+    class ServiceRecorder(CustomEquipment):
+        def descriptor(self) -> EquipmentDescriptor:
+            return EquipmentDescriptor(
+                name="PyCheckpointServiceRecorder",
+                end_use=EndUse.OTHER,
+                equipment_type="PyCheckpointServiceRecorder",
+            )
+
+        def validate_electrical_service(self, service):
+            calls.append(dict(service))
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    donor_bp = _blueprint()
+    donor_bp.add_custom_equipment(ServiceRecorder)
+    donor = donor_bp.build()
+    donor.initialize()
+    donor.step()
+    snapshot = bytes(donor.save_state())
+
+    resumed_bp = _blueprint()
+    resumed_bp.add_custom_equipment(ServiceRecorder)
+    resumed = resumed_bp.build()
+    resumed.initialize()
+    resumed.load_state(snapshot)
+
+    expected = {
+        "phase": "split_phase",
+        "line_to_neutral_v": 120.0,
+        "line_to_line_v": 240.0,
+        "standard": "nec",
+        "busbar_rule": "nec120_percent_opposite_ends",
+        "main_breaker_a": None,
+        "busbar_rating_a": None,
+    }
+    assert calls == [expected]
+    assert resumed.resolved_model()["electrical_service"] == expected
+
+
+def test_load_state_propagates_service_hook_exception_and_rolls_back():
+    class ServiceRejection(RuntimeError):
+        pass
+
+    class RejectingServiceEquipment(CustomEquipment):
+        def __init__(self, reject: bool) -> None:
+            super().__init__()
+            self.reject = reject
+            self.marker = 0
+
+        def descriptor(self) -> EquipmentDescriptor:
+            return EquipmentDescriptor(
+                name="PyCheckpointRejectingServiceEquipment",
+                end_use=EndUse.OTHER,
+                equipment_type="PyCheckpointRejectingServiceEquipment",
+            )
+
+        def validate_electrical_service(self, service):
+            # Only the donor's restored marker rejects; validating before
+            # load_state would incorrectly accept the target's marker.
+            if self.reject and self.marker == 5:
+                raise ServiceRejection("checkpoint service rejected", 11)
+
+        def save_state(self) -> bytes:
+            return str(self.marker).encode()
+
+        def load_state(self, state: bytes) -> None:
+            self.marker = int(state.decode())
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    models: dict[str, RejectingServiceEquipment] = {}
+
+    def make_blueprint(reject: bool) -> DwellingBlueprint:
+        bp = _blueprint()
+
+        def factory() -> RejectingServiceEquipment:
+            model = RejectingServiceEquipment(reject)
+            models["resumed" if reject else "donor"] = model
+            return model
+
+        bp.add_custom_equipment(factory)
+        return bp
+
+    donor = make_blueprint(False).build()
+    donor.initialize()
+    models["donor"].marker = 5
+    donor.step()
+    snapshot = bytes(donor.save_state())
+
+    resumed = make_blueprint(True).build()
+    resumed.initialize()
+    models["resumed"].marker = 1
+    resumed.step()
+    resumed.take_warnings()
+    before_model = resumed.resolved_model()
+    before_state = bytes(resumed.save_state())
+
+    with pytest.raises(ServiceRejection, match="checkpoint service rejected") as excinfo:
+        resumed.load_state(snapshot)
+
+    assert type(excinfo.value) is ServiceRejection
+    assert excinfo.value.args == ("checkpoint service rejected", 11)
+    frames = [frame.name for frame in traceback.extract_tb(excinfo.tb)]
+    assert "validate_electrical_service" in frames
+    assert models["resumed"].marker == 1
+    assert resumed.resolved_model() == before_model
+    assert resumed.take_warnings() == []
+    assert bytes(resumed.save_state()) == before_state
+    resumed.step()
+
+
+# ---------------------------------------------------------------------------
 # Eager pickle refusal
 # ---------------------------------------------------------------------------
 
