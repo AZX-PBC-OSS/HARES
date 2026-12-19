@@ -334,8 +334,8 @@ and keeps the positive-capacity floor while runtime stays in `Standby`.
 
 For an opaque boundary matched to an envelope LUT row, the declared
 `AssemblyEffectiveRValue` (or the older `RValue`) sets the construction's
-resistance: the row selection is unchanged (the construction and finish
-filters, then the row whose `Assembly R Value` plus the computed
+resistance: the selection algorithm is unchanged (the construction and
+finish filters, then the row whose `Assembly R Value` plus the computed
 OpenStudio-HPXML v1.9 standard `AirFilm` sum is nearest the declared R),
 and every layer resistance of the matched row is then multiplied by
 `k = (declared R - standard films) / sum(row layer resistances)`, so the
@@ -364,13 +364,15 @@ declaration's convention plus the film-convention difference. The legacy
 `convention_films` two-constant OCHRE wrapper (0.1585 m²·K/W for walls and
 roofs, 0.2642 m²·K/W for floor/ceiling boundaries) remains only for the
 compatibility `lookup` and `lookup_with_policy` callers; production
-assembly uses `lookup_with_standard_films`.
+assembly uses `lookup_with_standard_films`. A `NominalRValue` layer sum is
+already material-only, so when no assembly R is declared it selects against
+the row's material `Assembly R Value` with no film adjustment.
 
 A declared R at or below the standard film sum leaves no material
 resistance: it is a construction error naming the boundary, the declared
-R and the film sum. The clamp the old code applied
-(`(r - r_film_int - r_film_ext).max(1e-6)`) would otherwise scale the LUT
-layers or the `FallbackR` resistor to almost no resistance without a word.
+R and the film sum. The old `FallbackR` clamp
+(`(r - r_film_int - r_film_ext).max(1e-6)`) hid a non-positive material
+remainder behind a near-zero resistance instead of rejecting it.
 Slab boundaries (the ISO 13370 ground model), boundaries with explicit
 material layers, fenestration, typed foundation walls and boundaries
 without a declared R are unchanged.
@@ -5268,9 +5270,12 @@ list. The IP constants are 0.197 (`Outside`), 0.68 (`Vertical`), 0.61
 exponential correlations `0.002 * exp(0.0398 * pitch_deg) + 0.608` and
 `0.32 * exp(-0.0154 * pitch_deg) + 0.6` in IP before conversion. Each IP
 quantity is converted to SI per face (`r_value_ip_to_si`) and the faces
-are then summed: vertical walls and windows get `Vertical` inside plus
-either `Outside` or `Vertical` outside; roofs and skylights get the
-averaged slope correlation inside plus `Outside` outside; `Floor` takes
+are then summed: vertical walls, rim joists, and doors get `Vertical`
+inside plus either `Outside` or `Vertical` outside (typed or ground
+foundation walls and fenestration have separate production paths);
+roofs get the averaged slope correlation inside plus `Outside` outside (the
+skylight variant shares that arithmetic but production fenestration bypasses
+it); `Floor` takes
 `FloorAverage` on both faces when `FloorOrCeiling::Ceiling` and
 `FlatReduced` plus `Outside` or `FlatReduced` when `FloorOrCeiling::Floor`;
 and a slab takes `FlatReduced` on the interior face only. The exponential
@@ -5280,15 +5285,17 @@ are 0.15445 for an exterior wall, 0.23951 for an inter-zone vertical wall,
 for a flat roof, and 0.160288 for a 6:12 sloped roof (m^2*K/W).
 
 Production boundary assembly (`crates/hares-core/src/dwelling/envelope_lut.rs`)
-computes this standard film sum once per boundary. Both LUT row selection
-and the layer scaling pass it explicitly through
-`EnvelopeLookup::lookup_with_standard_films`, so a declared assembly R
-selects the nearest row in the same standard-film convention and scales
-the matched row by `k = (declared R - standard_films) / sum(row layer
-resistances)`. The legacy `EnvelopeLookup::lookup`,
-`lookup_with_policy`, and `convention_films` entry points remain
-compatibility wrappers over the old OCHRE two-constant convention (0.1585
-m^2*K/W for walls and roofs, 0.2642 m^2*K/W for floor/ceiling names) for
+computes this standard film sum once per boundary. LUT row selection receives
+it through `EnvelopeLookup::lookup_with_standard_films`, and layer scaling
+uses the same sum directly, so a declared assembly R selects the nearest row
+in the same standard-film convention and scales the matched row by
+`k = (declared R - standard_films) / sum(row layer resistances)`. A
+`NominalRValue` layer sum is already material-only and
+selects against the row's material R with zero film adjustment. The legacy
+`EnvelopeLookup::lookup`, `lookup_with_policy`, and `convention_films` entry
+points remain compatibility wrappers over the old OCHRE two-constant
+convention (0.1585 m^2*K/W for walls and roofs, 0.2642 m^2*K/W for
+floor/ceiling names) for
 existing callers; production assembly never uses them. On `RCPath::FallbackR`
 the material-only resistance is `declared - standard_films` rather than
 the old runtime convection-only `declared - r_film_int - r_film_ext`, and
@@ -5305,4 +5312,9 @@ state changes. BESTEST boundaries carry explicit material layers, so all
 ten active BESTEST cases remain bitwise identical; `tests/bestest/mod.rs`
 pins every `run_case` metric's exact `f64::to_bits()` value as the
 explicit-material zero-ULP lock, to be re-measured deliberately whenever
-exterior or ground physics change.
+exterior or ground physics change. The `cz4a_ashp_hpwh` per-step
+diagnostics snapshot
+(`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+with the declared-R movement (first step `zone1_temp_c` 17.9885 to
+17.9886, `zone2_temp_c` -4.0957 to -4.0977, `opaque_solar_lwr_w`
+-10145.5 to -10145.9 W).

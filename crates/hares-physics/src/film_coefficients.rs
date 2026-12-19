@@ -582,18 +582,22 @@ fn air_film_roof(roof_pitch_deg: f64) -> f64 {
 }
 
 /// Combined standard air film resistance [m^2*K/W] for one boundary,
-/// summing its interior and exterior OpenStudio-HPXML v1.9 (`materials.rb`)
-/// standard `AirFilm` layers.
+/// using the OpenStudio-HPXML v1.9 (`materials.rb`) standard `AirFilm`
+/// correlations.
 ///
 /// The table is keyed by the actual boundary type, tilt, `FloorOrCeiling`,
 /// and exterior adjacency rather than a zone label:
 ///
-/// - Walls, rim joists, doors, foundation walls, and windows: `AirFilmVertical`
-///   on the interior face plus `AirFilmOutside` on an exterior face when
-///   `exterior_adjacent`, else `AirFilmVertical` on both.
-/// - Roofs and skylights: `AirFilmRoof(tilt)` on the interior face
-///   (`AirFilmSlopeEnhanced` and `AirFilmSlopeReduced` averaged) plus
-///   `AirFilmOutside` on the exterior face.
+/// - Walls, rim joists, and doors: `AirFilmVertical` on the interior face
+///   plus `AirFilmOutside` on an exterior face when `exterior_adjacent`,
+///   else `AirFilmVertical` on both. The foundation-wall and window variants
+///   use the same vertical arithmetic; production declared-R conversion
+///   excludes typed or ground foundation walls and all fenestration because
+///   those paths have separate film contracts.
+/// - Roofs: `AirFilmRoof(tilt)` on the interior face (`AirFilmSlopeEnhanced`
+///   and `AirFilmSlopeReduced` averaged) plus `AirFilmOutside` on the
+///   exterior face. The skylight variant uses the same arithmetic, but
+///   production fenestration bypasses declared-R film stripping.
 /// - Floors with `FloorOrCeiling::Ceiling`: `AirFilmFloorAverage` on both
 ///   faces (the average of `AirFilmFlatEnhanced` and `AirFilmFlatReduced`).
 /// - Floors with `FloorOrCeiling::Floor`: `AirFilmFlatReduced` on the
@@ -603,8 +607,8 @@ fn air_film_roof(roof_pitch_deg: f64) -> f64 {
 ///   face carries no air film.
 ///
 /// A `Floor` without an explicit `floor_or_ceiling` takes the ceiling branch
-/// on a tilt at or above horizontal (`tilt_deg <= 90`) and the floor branch
-/// otherwise.
+/// on a tilt up to vertical (`tilt_deg <= 90`) and the floor branch above
+/// vertical.
 #[must_use]
 pub fn standard_combined_air_film_r(boundary: StandardAirFilmBoundary) -> f64 {
     match boundary.boundary_type {

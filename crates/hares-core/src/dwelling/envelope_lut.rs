@@ -1165,6 +1165,13 @@ fn resolve_boundary_lut_layers(
         ));
     };
 
+    // Only a declared assembly R is film-inclusive. A NominalRValue layer
+    // sum is already material-only and selects against the row's material R.
+    let row_selection_films = if bd.assembly_r_value_m2_k_w.is_some() {
+        standard_films
+    } else {
+        0.0
+    };
     match lut.lookup_with_standard_films(
         boundary_name,
         EnvelopeLookupFilters {
@@ -1173,7 +1180,7 @@ fn resolve_boundary_lut_layers(
             insulation_details: bd.insulation_details.as_deref(),
         },
         r_value,
-        standard_films,
+        row_selection_films,
         policy,
     ) {
         Ok(result) => {
@@ -1631,6 +1638,56 @@ mod tests {
                 input.fallback_r_m2_k_w
             );
         }
+    }
+
+    /// Nominal layer R-values are material-only, so they select the LUT row
+    /// by its material assembly R without adding the standard film sum.
+    #[cfg(unix)]
+    #[test]
+    fn nominal_r_layers_select_lut_rows_without_adding_standard_films() {
+        let (_guard, store) = lut_store(
+            "Test Wall,TypeA,,,,1.0\nTest Wall,TypeB,,,,1.6\n",
+            "Test Wall,TypeA,1.0,10.0\nTest Wall,TypeB,1.6,20.0\n",
+        );
+        let mut boundary = lut_wall("nominal-r-wall", Some("Test Wall"));
+        boundary.r_value_layers_m2_k_w = vec![1.4];
+
+        let conversion = convert_single(boundary, &store, hares_input::LutFilterPolicy::FailClosed)
+            .expect("nominal layer R-values select a construction");
+
+        let provenance = conversion.lut_provenance[0]
+            .as_ref()
+            .expect("the nominal-R lookup selects a row");
+        assert_eq!(provenance.row.boundary_type, "TypeB");
+        assert_eq!(conversion.inputs[0].precomputed_rc.len(), 1);
+        assert_eq!(
+            conversion.inputs[0].precomputed_rc[0].resistance_m2_k_w,
+            1.6
+        );
+        assert_eq!(
+            conversion.inputs[0].precomputed_rc[0].capacitance_kj_m2_k,
+            20.0
+        );
+    }
+
+    /// Nominal layer R-values remain material-only on the single-resistance
+    /// fallback, with no standard-film subtraction or default resistance.
+    #[test]
+    fn nominal_r_layers_fallback_stays_material_only() {
+        let store = load_defaults_store();
+        let mut boundary = lut_wall("nominal-r-fallback", Some("No Such Wall"));
+        boundary.r_value_layers_m2_k_w = vec![0.6, 0.8];
+
+        let conversion =
+            convert_single(boundary, &store, hares_input::LutFilterPolicy::RelaxAndWarn)
+                .expect("nominal layer R-values supply the fallback resistance");
+
+        assert!(conversion.inputs[0].precomputed_rc.is_empty());
+        assert_eq!(
+            conversion.inputs[0].fallback_r_m2_k_w.to_bits(),
+            (0.6_f64 + 0.8).to_bits()
+        );
+        assert_ne!(conversion.inputs[0].fallback_r_m2_k_w, DEFAULT_R_M2_K_W);
     }
 
     /// A declared assembly R at or below the standard film sum leaves no

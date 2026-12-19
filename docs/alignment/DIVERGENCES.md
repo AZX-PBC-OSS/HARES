@@ -3362,10 +3362,13 @@ the references' differing scopes.
   `0.002 * exp(0.0398 * pitch_deg) + 0.608` and
   `0.32 * exp(-0.0154 * pitch_deg) + 0.6` averaged by `AirFilmRoof`, with
   `libm::exp` and per-face conversion to SI before summing. Production
-  boundary assembly computes the sum once per boundary and passes it into
-  both LUT row selection and layer scaling (`k = (declared R - standard
-  films) / sum(row layer resistances)`), and `RCPath::FallbackR` strips the
-  same sum (`declared - standard_films`). A non-finite declared R fails
+  boundary assembly computes the sum once per boundary and, for a declared
+  assembly R, passes it into both LUT row selection and layer scaling
+  (`k = (declared R - standard films) / sum(row layer resistances)`), and
+  `RCPath::FallbackR` strips the
+  same sum (`declared - standard_films`). A `NominalRValue` layer sum is
+  already material-only and selects against the row's material R with no
+  film adjustment. A non-finite declared R fails
   closed naming the boundary and value; a non-positive remainder fails
   closed with an error that also names the film sum. The legacy LUT
   `lookup`, `lookup_with_policy`, and `convention_films` wrappers keep the old
@@ -3422,7 +3425,11 @@ the references' differing scopes.
   bound (heating `24.4770` to `24.4715 kWh`, total `46.8344` to `46.8289
   kWh`, water heating `11.3668` unchanged). All 10 active BESTEST cases
   are 0-ULP bitwise unchanged (explicit material layers) and pinned in
-  `tests/bestest/mod.rs`; `CHECKPOINT_VERSION` stays at `36`.
+  `tests/bestest/mod.rs`; `CHECKPOINT_VERSION` stays at `36`. The
+  `cz4a_ashp_hpwh` pinned diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) re-captures
+  with the same declared-R movement (60 of 60 data rows move; first step
+  `zone1_temp_c` 17.9885 to 17.9886, `zone2_temp_c` -4.0957 to -4.0977).
 - **Pinning tests:** `crates/hares-physics/src/film_coefficients.rs`
   (`openstudio_hpxml_standard_air_film_oracles`,
   `standard_air_film_dispatches_by_boundary_type_and_exterior_adjacency`,

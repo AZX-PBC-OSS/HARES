@@ -19,7 +19,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `FloorOrCeiling`, and exterior adjacency before selecting or scaling LUT
   layers and before the single-resistance fallback, instead of the legacy
   two-constant 0.1585 / 0.2642 m²·K/W film convention or the runtime
-  convection-only films. A declared value at or below the standard film
+  convection-only films. `NominalRValue` layer sums remain material-only
+  during LUT row selection. A declared value at or below the standard film
   sum now fails closed naming the boundary, declared value, and film sum
   instead of clamping. Explicit material layers, fenestration, ISO 13370
   slabs, and typed foundation walls are unchanged. `CHECKPOINT_VERSION`

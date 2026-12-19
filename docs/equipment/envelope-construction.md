@@ -153,15 +153,17 @@ HPXML zone-pair adjacency maps to OCHRE boundary names:
 
 1. **Progressive filtering** by construction_type, finish_type, insulation_details
 2. **R-value matching** when multiple candidates remain:
-   - Adjusts assembly R-value by adding the boundary's single-source
-     OpenStudio-HPXML v1.9 combined standard `AirFilm` sum, keyed by boundary
-     type, tilt, `FloorOrCeiling`, and exterior adjacency (see
-     `docs/PHYSICS_DECISIONS.md`, "The standard AirFilm table is the single
-     source for declared assembly R stripping")
+   - For a declared assembly R-value, adjusts each row's material R by adding
+     the boundary's single-source OpenStudio-HPXML v1.9 combined standard
+     `AirFilm` sum, keyed by boundary type, tilt, `FloorOrCeiling`, and
+     exterior adjacency (see `docs/PHYSICS_DECISIONS.md`, "The standard
+     AirFilm table is the single source for declared assembly R stripping").
+     A `NominalRValue` layer sum is already material-only and selects against
+     the row's material R with no film adjustment.
    - Selects closest R-value match (clamped to ~88 m2*K/W for "Minimal" boundaries)
-   - Production assembly passes the same standard film sum into
-     `EnvelopeLookup::lookup_with_standard_films`; the legacy `lookup`,
-     `lookup_with_policy`, and `convention_films` wrappers retain OCHRE's
+   - For a declared assembly R, production assembly passes the same standard
+     film sum into `EnvelopeLookup::lookup_with_standard_films`; the legacy
+     `lookup`, `lookup_with_policy`, and `convention_films` wrappers retain OCHRE's
      two-constant films (`0.2642` floor/ceiling, `0.1585` wall/roof) for
      existing callers only
 3. **Returns** ordered list of `PrecomputedRCLayer` for the matched assembly

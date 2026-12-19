@@ -1689,7 +1689,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   boundary type, tilt, `FloorOrCeiling`, and exterior adjacency) instead of
   the legacy two-constant 0.1585 / 0.2642 m²·K/W convention, and
   `RCPath::FallbackR` strips that same standard sum
-  (`fallback_r = declared - standard_films`). A non-finite declared R
+  (`fallback_r = declared - standard_films`). A `NominalRValue` layer sum
+  remains material-only during row selection, with no film adjustment and
+  no additional golden movement. A non-finite declared R
   fails closed naming the boundary and value; a non-positive remainder
   fails closed with an error that also names the film sum. Explicit
   material layers, fenestration Step 1, ISO 13370 slabs, and typed
@@ -1734,6 +1736,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `46.8289 kWh`, water heating `11.3668` unchanged, all within the 2%
   records). All 10 active BESTEST cases are 0-ULP bitwise unchanged and
   pinned in `tests/bestest/mod.rs`; `CHECKPOINT_VERSION` stays at `36`.
+  The `cz4a_ashp_hpwh` pinned diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  with the same cause: all 60 data rows move (first step `zone1_temp_c`
+  `17.9885` to `17.9886`, `zone2_temp_c` `-4.0957` to `-4.0977`,
+  `opaque_solar_lwr_w` `-10145.5` to `-10145.9 W`; last step
+  `electrical_net_w` `3317.5862` to `3316.7209 W`).
   See `docs/PHYSICS_DECISIONS.md`, "The standard AirFilm table is the
   single source for declared assembly R stripping", and
   `docs/alignment/DIVERGENCES.md` D-059.
