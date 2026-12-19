@@ -1314,12 +1314,21 @@ pub(super) fn resolve_scheduled_loads(
                 Some(count) => count,
                 None => resolve_raw_bedroom_count(details)? + 1.0,
             };
+            let system_id = element_id(ceiling_fan).unwrap_or_else(|| "unknown".to_string());
+            if !n_fans.is_finite() || n_fans < 0.0 {
+                return Err(HpxmlError::InvalidField {
+                    path: "CeilingFan/Count",
+                    system_kind: "Ceiling Fan",
+                    system_id,
+                    value_received: n_fans.to_string(),
+                    reason: "the ceiling fan count must be non-negative".into(),
+                });
+            }
             let label_energy_use_w = child_f64(ceiling_fan, &LABEL_ENERGY_USE)?;
             let efficiency_cfm_per_w = ceiling_fan
                 .path(&[&AIRFLOW, &EFFICIENCY])
                 .map(XmlNode::text_as_f64)
                 .transpose()?;
-            let system_id = element_id(ceiling_fan).unwrap_or_else(|| "unknown".to_string());
             if let Some(efficiency) = efficiency_cfm_per_w
                 && !(efficiency.is_finite() && efficiency > 0.0)
             {
@@ -5220,6 +5229,39 @@ mod tests {
             .find(|s| s.name == "Ceiling Fan")
             .expect("Ceiling Fan spec");
         assert_eq!(param(fan, "annual_electric_j"), Some(0.0));
+    }
+
+    #[test]
+    fn ceiling_fan_negative_count_fails_closed() {
+        let summary =
+            "<BuildingConstruction><NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction>";
+        let details = ceiling_fan_details(
+            summary,
+            "<Count>-2</Count><LabelEnergyUse>50</LabelEnergyUse>",
+        );
+        let building = building_with_details(&details, vec![conditioned_zone()]);
+        let mut specs = Vec::new();
+
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err("a negative physical fan count must not become negative annual energy");
+
+        assert!(
+            matches!(
+                err,
+                HpxmlError::InvalidField {
+                    path: "CeilingFan/Count",
+                    system_kind: "Ceiling Fan",
+                    system_id: ref id,
+                    ..
+                } if id == "cf1"
+            ),
+            "the error must locate the invalid fan count: {err}"
+        );
     }
 
     #[test]

@@ -2379,18 +2379,17 @@ fn resolve_power_schedule_tier(
             mapping.equipment_name
         );
         let mut profile = profile.clone();
-        let explicit_months = twelve_month_multipliers(spec);
+        // Rated fan power bypasses climate scaling, not an explicit HPXML month shape.
         if spec.name == "Ceiling Fan"
-            && let Some(months) = explicit_months
+            && !climate_scaled_fan
+            && let Some(months) = twelve_month_multipliers(spec)
         {
             profile.month_multipliers = months;
         }
         let ceiling_fan_duty_factor = if climate_scaled_fan {
-            if explicit_months.is_none() {
-                profile.month_multipliers =
-                    ceiling_fan_months.ok_or_else(missing_ceiling_fan_climate_error)?;
-            }
-            Some(unweighted_duty_factor(&profile.month_multipliers))
+            let months = ceiling_fan_months.ok_or_else(missing_ceiling_fan_climate_error)?;
+            profile.month_multipliers = months;
+            Some(unweighted_duty_factor(&months))
         } else {
             None
         };
@@ -3743,7 +3742,8 @@ mod tests {
     }
 
     #[test]
-    fn ceiling_fan_explicit_months_shape_the_default_profile_without_weather() {
+    fn ceiling_fan_tier3_requires_climate_for_energy_but_keeps_rated_profile_months() {
+        let explicit = [0.5; 12];
         let mask = cooling_mask();
         let duty = 5.0 / 12.0;
         let base_j = 163.316_761_363_636_35 * 3.6e6;
@@ -3757,40 +3757,74 @@ mod tests {
         let mut profiles = DefaultProfiles::default();
         profiles.insert_for_test("Ceiling Fan", default_profile);
 
-        let mut spec = flat_fan_hpxml_spec(Some(mask));
+        let mut spec = flat_fan_hpxml_spec(Some(explicit));
         spec.parameters.remove("weekday_schedule_fractions");
         spec.parameters.remove("weekend_schedule_fractions");
-        let mut rated_spec = spec.clone();
+
+        let mut schedule = make_schedule_with_column("occupants", &[1.0]);
+        let mut specs = vec![spec.clone()];
+        let err = inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            Some(&profiles),
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect_err("the default tier must consult the climate mask despite explicit months");
+        let message = err.to_string();
+        assert!(
+            message.contains("Ceiling Fan")
+                && message.contains("full-year weather monthly averages"),
+            "the error names the fan and the missing weather averages: {message}"
+        );
+
+        let mut schedule = make_schedule_with_column("occupants", &[1.0]);
+        let mut specs = vec![spec];
+        inject_schedule_into_specs_with_pre_period(
+            &mut specs,
+            &mut schedule,
+            None,
+            1,
+            Some(&profiles),
+            &DefaultsStore::empty(),
+            ScheduleInjectionContext {
+                ceiling_fan_months: Some(mask),
+            },
+            &mut Vec::new(),
+        )
+        .expect("the default profile takes the climate mask");
+        assert_eq!(fan_month_multipliers(&specs[0]), mask.to_vec());
+        assert!(
+            (fan_profile_max_w(&specs[0]) - expected_w).abs() <= 1e-8,
+            "default-profile design level {} W, wanted {expected_w}",
+            fan_profile_max_w(&specs[0])
+        );
+
+        let mut rated_spec = flat_fan_hpxml_spec(Some(explicit));
+        rated_spec.parameters.remove("weekday_schedule_fractions");
+        rated_spec.parameters.remove("weekend_schedule_fractions");
         rated_spec
             .parameters
             .insert("max_electric_power_w".to_string(), Value::from(50.0));
-        let inject = |spec| {
-            let mut schedule = make_schedule_with_column("occupants", &[1.0]);
-            let mut specs = vec![spec];
-            inject_schedule_into_specs(
-                &mut specs,
-                &mut schedule,
-                Some(&profiles),
-                &DefaultsStore::empty(),
-                &mut Vec::new(),
-            )
-            .expect("explicit months need no weather with default daily fractions");
-            specs.remove(0)
-        };
-        let annual_spec = inject(spec);
-        let rated_spec = inject(rated_spec);
-
-        assert_eq!(fan_month_multipliers(&annual_spec), mask.to_vec());
-        assert!(
-            (fan_profile_max_w(&annual_spec) - expected_w).abs() <= 1e-8,
-            "month-only HPXML profile design level {} W, wanted {expected_w}",
-            fan_profile_max_w(&annual_spec)
-        );
-        assert_eq!(fan_month_multipliers(&rated_spec), mask.to_vec());
+        let mut schedule = make_schedule_with_column("occupants", &[1.0]);
+        let mut specs = vec![rated_spec];
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            Some(&profiles),
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("explicit rated power needs no weather");
         assert_eq!(
-            fan_profile_max_w(&rated_spec),
+            fan_profile_max_w(&specs[0]),
             50.0,
             "explicit rated power stays authoritative over annual-energy scaling"
+        );
+        assert_eq!(
+            fan_month_multipliers(&specs[0]),
+            explicit.to_vec(),
+            "rated power bypasses climate scaling, not the explicit HPXML month shape"
         );
     }
 

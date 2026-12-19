@@ -5204,9 +5204,9 @@ and Python `PV(...)` defaults untouched.
   (`P_dc0 = P_ac0 / nominal_efficiency`, `P_s0 = r0 * P_dc0`,
   `C0 = (nominal_efficiency / eta_ref) * A / P_dc0`), so runtime evaluation
   adds no curve variant or hot-loop branch and `dc_from_ac` stays an exact
-  allocation-free inverse. `nominal_efficiency` is bounded at 0.995 because
-  the curve's peak efficiency ratio exceeds unity above that bound, which
-  would violate the First Law.
+  allocation-free inverse. `nominal_efficiency` is bounded at 0.995,
+  conservatively below the approximately 0.997364 value whose peak efficiency
+  reaches unity, so every accepted curve satisfies the First Law.
 - **Rating and overrides:** the resolver keeps `inverter_capacity_w` as
   explicit `<Inverter><MaxPowerOutput>` or `None`, never pre-baking
   `capacity_w / 1.10`. `PvConfig::effective_inverter_capacity_w` resolves an
