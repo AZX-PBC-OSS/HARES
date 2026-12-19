@@ -106,17 +106,28 @@ fn unit_height_above_grade_m(details: &XmlNode) -> Result<f64, HpxmlError> {
     )
 }
 
-fn foundation_top_in(details: &XmlNode) -> Result<f64, HpxmlError> {
+fn foundation_top_in(details: &XmlNode, default_dimensions: bool) -> Result<f64, HpxmlError> {
     let mut top_m = unit_height_above_grade_m(details)?;
     for (location, wall) in surfaces(details, &FOUNDATION_WALLS, &FOUNDATION_WALL) {
-        let required = |name: &'static super::elements::HpxmlElement| -> Result<f64, HpxmlError> {
-            parse_value_with_units(wall.child(name), ValueKind::Length)?.ok_or_else(|| {
-                HpxmlError::Parse(
-                    format!("foundation wall in '{location}' has no {}", name.name).into(),
-                )
-            })
+        let wall_top_m = if default_dimensions {
+            let height_m = parse_value_with_units(wall.child(&HEIGHT), ValueKind::Length)?
+                .unwrap_or(conv::length_ft_to_m(1.0));
+            let depth_m =
+                parse_value_with_units(wall.child(&DEPTH_BELOW_GRADE), ValueKind::Length)?
+                    .unwrap_or(height_m);
+            height_m - depth_m
+        } else {
+            let required =
+                |name: &'static super::elements::HpxmlElement| -> Result<f64, HpxmlError> {
+                    parse_value_with_units(wall.child(name), ValueKind::Length)?.ok_or_else(|| {
+                        HpxmlError::Parse(
+                            format!("foundation wall in '{location}' has no {}", name.name).into(),
+                        )
+                    })
+                };
+            required(&HEIGHT)? - required(&DEPTH_BELOW_GRADE)?
         };
-        top_m = top_m.max(required(&HEIGHT)? - required(&DEPTH_BELOW_GRADE)?);
+        top_m = top_m.max(wall_top_m);
     }
     Ok(top_m)
 }
@@ -281,14 +292,22 @@ pub fn exterior_leakage_fraction(building: &Building) -> Result<f64, HpxmlError>
 /// to the top of any foundation wall (its `Height` less its
 /// `DepthBelowGrade`). A garage's leakage is driven at this height.
 pub fn foundation_top_m(building: &Building) -> Result<f64, HpxmlError> {
-    foundation_top_in(&building.details_xml)
+    foundation_top_in(&building.details_xml, false)
+}
+
+/// Top of the foundation above grade for exterior surface geometry. Unlike
+/// [`foundation_top_m`], optional foundation-wall dimensions take their
+/// OpenStudio-HPXML defaults: one foot for height and the height for burial
+/// depth. An explicitly raised unit remains the lower bound.
+pub fn foundation_top_with_defaults_m(building: &Building) -> Result<f64, HpxmlError> {
+    foundation_top_in(&building.details_xml, true)
 }
 
 /// Top of the conditioned walls above grade (geometry.rb:844-847,
 /// `walls_height_above_grade`): the foundation top plus OS-HPXML's average
 /// ceiling height per conditioned floor above grade. A vented attic's
 /// leakage is driven at this height.
-pub fn walls_top_m(building: &Building) -> Result<f64, HpxmlError> {
+fn walls_top_in(building: &Building, default_dimensions: bool) -> Result<f64, HpxmlError> {
     let details = &building.details_xml;
     let construction = details.path(&[&BUILDING_SUMMARY, &BUILDING_CONSTRUCTION]);
     let required = |name: &'static super::elements::HpxmlElement,
@@ -316,7 +335,18 @@ pub fn walls_top_m(building: &Building) -> Result<f64, HpxmlError> {
         conditioned_floor_area_m2,
         &mut Vec::new(),
     )?;
-    Ok(foundation_top_in(details)? + ceiling_m * floors)
+    Ok(foundation_top_in(details, default_dimensions)? + ceiling_m * floors)
+}
+
+/// Top of the conditioned walls above grade with strict foundation dimensions.
+pub fn walls_top_m(building: &Building) -> Result<f64, HpxmlError> {
+    walls_top_in(building, false)
+}
+
+/// Top of the conditioned walls above grade for exterior surface geometry,
+/// using OpenStudio-HPXML's defaults for optional foundation-wall dimensions.
+pub fn walls_top_with_defaults_m(building: &Building) -> Result<f64, HpxmlError> {
+    walls_top_in(building, true)
 }
 
 /// The infiltration height OS-HPXML defaults when the air infiltration

@@ -20,14 +20,15 @@ use hares_types::{HaresError, Warning};
 use super::Result;
 use super::conversions::{
     boundary_outside_roughness, derive_partition_finish_layers, find_zone_idx, interior_face_tilt,
-    resolve_exterior, zone_type_to_label,
+    resolve_exterior, site_type_to_terrain, zone_type_to_label,
 };
+use super::surface_geometry::{self, BoundaryExteriorConditions, BuildingHeights};
 
 const DEFAULT_R_M2_K_W: f64 = hares_envelope::boundary_rc::DEFAULT_R_M2_K_W;
 
 /// The result of converting a building's boundaries: the envelope-crate
-/// inputs, the LUT row provenance index-aligned with them, and the
-/// structured envelope warnings the conversion raised.
+/// inputs, their index-aligned LUT provenance and exterior conditions, and
+/// the structured envelope warnings the conversion raised.
 #[derive(Debug)]
 pub struct BoundaryConversion {
     /// The envelope-crate boundary inputs, one per `building.boundaries` entry.
@@ -41,15 +42,18 @@ pub struct BoundaryConversion {
     pub lut_provenance: Vec<Option<EnvelopeLutProvenance>>,
     /// The structured `envelope` warnings the conversion raised.
     pub warnings: Vec<Warning>,
+    /// Per-boundary exterior centroid height, terrain wind factor and
+    /// roughness, index-aligned with `inputs` and `building.boundaries`.
+    pub exterior_conditions: Vec<BoundaryExteriorConditions>,
 }
 
 /// Convert building boundaries to envelope-crate `BoundaryInput`, resolving
 /// each through the envelope LUT under the legacy relaxed policy.
 ///
 /// This is the compatibility wrapper for callers that do not need the LUT
-/// provenance or the structured warnings; production assembly calls
-/// [`convert_building_boundaries`] with the policy the run's
-/// `strict_envelope_lut` selects.
+/// provenance, exterior conditions, or structured warnings. Production
+/// assembly runs the same conversion with the policy the run's
+/// `strict_envelope_lut` selects and terrain resolved before the call.
 pub fn building_to_boundary_inputs(
     building: &Building,
     n_zones: usize,
@@ -92,15 +96,50 @@ pub fn convert_building_boundaries(
     avg_ground_c: f64,
     policy: LutFilterPolicy,
 ) -> Result<BoundaryConversion> {
+    let site = BoundaryConversionSite {
+        avg_wind_m_s,
+        avg_ambient_c,
+        avg_ground_c,
+        terrain: site_type_to_terrain(building.site.site_type.as_ref()),
+    };
+    convert_building_boundaries_with_site(building, n_zones, defaults, site, policy)
+}
+
+/// The site and annual weather inputs the static exterior film baseline reads.
+pub(crate) struct BoundaryConversionSite {
+    pub(crate) avg_wind_m_s: f64,
+    pub(crate) avg_ambient_c: f64,
+    pub(crate) avg_ground_c: f64,
+    pub(crate) terrain: hares_physics::infiltration::TerrainClass,
+}
+
+/// [`convert_building_boundaries`] with the site's terrain class resolved by
+/// the caller, so solver assembly resolves the site terrain once before both
+/// boundary conversion and infiltration.
+pub(crate) fn convert_building_boundaries_with_site(
+    building: &Building,
+    n_zones: usize,
+    defaults: &DefaultsStore,
+    site: BoundaryConversionSite,
+    policy: LutFilterPolicy,
+) -> Result<BoundaryConversion> {
+    let BoundaryConversionSite {
+        avg_wind_m_s,
+        avg_ambient_c,
+        avg_ground_c,
+        terrain,
+    } = site;
     use hares_input::hpxml::{BoundaryType, ZoneType};
     use hares_physics::film_coefficients::film_resistances;
     use hares_physics::solar::window_u_factor_decomposition;
 
     let envelope_lut = defaults.envelope_lut();
+    let heights = BuildingHeights::resolve(building)?;
 
     let mut inputs = Vec::with_capacity(building.boundaries.len());
     let mut lut_provenance = Vec::with_capacity(building.boundaries.len());
     let mut warnings = Vec::new();
+    let mut exterior_conditions = Vec::with_capacity(building.boundaries.len());
 
     // Resolve every slab and ground-coupled foundation wall's ISO 13370 model
     // once before the boundary loop, so a connected wall always receives its
@@ -138,15 +177,26 @@ pub fn convert_building_boundaries(
         };
         let interior_label = zone_type_to_label(&bd.id, bd.interior_zone.as_ref())?;
         let exterior_label = zone_type_to_label(&bd.id, bd.exterior_zone.as_ref())?;
+        let (roughness, _) = boundary_outside_roughness(bd, exterior_label)?;
+        let centroid_height_m =
+            surface_geometry::exterior_surface_centroid_height_m(building, bd, &heights);
+        let local_wind_factor = surface_geometry::local_wind_factor(terrain, centroid_height_m);
+        let local_wind_speed_m_s = avg_wind_m_s * local_wind_factor;
         let (r_film_int, r_film_ext) = film_resistances(
             tilt_deg,
             interior_label,
             exterior_label,
-            avg_wind_m_s,
+            local_wind_speed_m_s,
             avg_ground_c,
             avg_ambient_c,
-            boundary_outside_roughness(bd, exterior_label)?.0,
+            roughness,
         );
+        exterior_conditions.push(BoundaryExteriorConditions {
+            terrain,
+            centroid_height_m,
+            local_wind_factor,
+            roughness,
+        });
 
         // The envelope's own view of the material layers, mapped once so the
         // RC planner and this module's path ownership and fallback decisions
@@ -549,6 +599,7 @@ pub fn convert_building_boundaries(
         inputs,
         lut_provenance,
         warnings,
+        exterior_conditions,
     })
 }
 
@@ -2670,6 +2721,7 @@ mod tests {
         let wall_spec = FoundationWallThermalSpec {
             connected_space: None,
             depth_below_grade_m: 2.1336,
+            height_m: 2.4384,
             layers: vec![FoundationWallLayer {
                 resistance_m2_k_w: 1.5,
                 capacitance_kj_m2_k: 100.0,
@@ -2960,6 +3012,7 @@ mod tests {
         let spec = FoundationWallThermalSpec {
             connected_space: None,
             depth_below_grade_m: 2.1336,
+            height_m: 2.4384,
             layers: vec![FoundationWallLayer {
                 resistance_m2_k_w: 1.5,
                 capacitance_kj_m2_k: 100.0,
@@ -3024,6 +3077,7 @@ mod tests {
         let spec = FoundationWallThermalSpec {
             connected_space: None,
             depth_below_grade_m: 2.1336,
+            height_m: 2.4384,
             layers: vec![FoundationWallLayer {
                 resistance_m2_k_w: 1.5,
                 capacitance_kj_m2_k: 100.0,
@@ -3058,6 +3112,7 @@ mod tests {
         let spec = FoundationWallThermalSpec {
             connected_space: None,
             depth_below_grade_m: 2.1336,
+            height_m: 2.4384,
             layers: vec![FoundationWallLayer {
                 resistance_m2_k_w: 1.5,
                 capacitance_kj_m2_k: 100.0,
@@ -3133,6 +3188,7 @@ mod tests {
         let spec = FoundationWallThermalSpec {
             connected_space: None,
             depth_below_grade_m: 0.0,
+            height_m: 2.4384,
             layers: vec![FoundationWallLayer {
                 resistance_m2_k_w: 1.5,
                 capacitance_kj_m2_k: 100.0,
@@ -3166,6 +3222,7 @@ mod tests {
         let spec = || FoundationWallThermalSpec {
             connected_space: None,
             depth_below_grade_m: 2.1336,
+            height_m: 2.4384,
             layers: vec![FoundationWallLayer {
                 resistance_m2_k_w: 1.5,
                 capacitance_kj_m2_k: 100.0,
@@ -3227,6 +3284,7 @@ mod tests {
         let spec = |depth_below_grade_m, r_wall_m2_k_w| FoundationWallThermalSpec {
             connected_space: None,
             depth_below_grade_m,
+            height_m: 2.4384,
             layers: vec![FoundationWallLayer {
                 resistance_m2_k_w: r_wall_m2_k_w,
                 capacitance_kj_m2_k: 100.0,
@@ -3290,6 +3348,7 @@ mod tests {
         let spec = |depth_below_grade_m, r_wall_m2_k_w| FoundationWallThermalSpec {
             connected_space: None,
             depth_below_grade_m,
+            height_m: 2.4384,
             layers: vec![FoundationWallLayer {
                 resistance_m2_k_w: r_wall_m2_k_w,
                 capacitance_kj_m2_k: 100.0,
@@ -3522,5 +3581,702 @@ mod tests {
                 "the error must name the slab and {field}: {message}"
             );
         }
+    }
+
+    fn base_xml_building() -> hares_input::Building {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        hares_input::parse_hpxml(&path).expect("base.xml parses")
+    }
+
+    fn assert_close(actual: f64, expected: f64, tolerance: f64, label: &str) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{label}: expected {expected}, got {actual} (tolerance {tolerance})"
+        );
+    }
+
+    fn window_record(id: &str, attached_to_wall_id: Option<&str>) -> hares_input::hpxml::Window {
+        hares_input::hpxml::Window {
+            id: id.to_string(),
+            area_m2: 4.0,
+            azimuth_deg: Some(180.0),
+            u_factor_w_m2_k: Some(1.8),
+            shgc: Some(0.4),
+            interior_shading_fraction: 1.0,
+            winter_shading_fraction: 1.0,
+            fraction_operable: 0.0,
+            exterior_shading_summer: 1.0,
+            exterior_shading_winter: 1.0,
+            attached_to_wall_id: attached_to_wall_id.map(str::to_string),
+            height: None,
+            overhang: None,
+        }
+    }
+
+    fn envelope_conditions_building(
+        storeys_above_grade: f64,
+        ceiling_height_m: f64,
+    ) -> hares_input::Building {
+        let mut building = minimal_building(vec![conditioned_zone()], Vec::new());
+        building.site.site_type = Some(hares_input::hpxml::SiteType::Suburban);
+        building.floors_above_grade = storeys_above_grade;
+        building.ceiling_height_m = ceiling_height_m;
+
+        let mut wall = lut_wall("wall", None);
+        wall.finish_type = Some("wood siding".to_string());
+        wall.assembly_r_value_m2_k_w = Some(5.0);
+
+        let mut roof = lut_wall("roof", None);
+        roof.boundary_type = BoundaryType::Roof;
+        roof.tilt_deg = Some(0.0);
+        roof.area_m2 = 100.0;
+        roof.finish_type = Some("asphalt or fiberglass shingles".to_string());
+        roof.assembly_r_value_m2_k_w = Some(5.0);
+
+        let mut window = lut_wall("win", None);
+        window.boundary_type = BoundaryType::Window;
+        window.area_m2 = 4.0;
+        window.assembly_r_value_m2_k_w = None;
+
+        building.windows.push(window_record("win", Some("wall")));
+        building.boundaries = vec![
+            wall,
+            roof,
+            window,
+            slab_boundary("slab", concrete_slab_spec()),
+        ];
+        building
+    }
+
+    /// Centroid heights follow OpenStudio-HPXML `geometry.rb` surface placement
+    /// on a real parsed HPXML: wall height is 8 ft times conditioned storeys
+    /// above grade from the foundation top, roofs sit at the walls top plus
+    /// half their pitched rise, attic ceilings sit at the walls top, rim
+    /// joists and doors sit at their OpenStudio-HPXML heights, above-grade
+    /// foundation walls sit at half their exposed height, fenestration uses
+    /// its aperture height, and ground-contact surfaces take the 0.03 m grade
+    /// wind height.
+    #[test]
+    fn centroid_heights_follow_openstudio_hpxml_surface_geometry() {
+        use hares_physics::units::length_ft_to_m;
+
+        let building = base_xml_building();
+        let conversion = convert_building_boundaries(
+            &building,
+            building.zones.len().max(1),
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("base.xml converts");
+        assert_eq!(
+            conversion.exterior_conditions.len(),
+            building.boundaries.len(),
+            "conditions are index-aligned with the boundaries"
+        );
+        let condition = |id: &str| {
+            let index = building
+                .boundaries
+                .iter()
+                .position(|boundary| boundary.id == id)
+                .unwrap_or_else(|| panic!("base.xml has boundary '{id}'"));
+            &conversion.exterior_conditions[index]
+        };
+
+        let foundation_top = length_ft_to_m(1.0);
+        let walls_top = length_ft_to_m(9.0);
+        let wall_centroid = foundation_top + 0.5 * length_ft_to_m(8.0);
+        assert_close(
+            condition("Wall1").centroid_height_m,
+            wall_centroid,
+            1e-9,
+            "conditioned wall centroid",
+        );
+        assert_close(
+            condition("Wall2").centroid_height_m,
+            wall_centroid,
+            1e-9,
+            "attic gable wall centroid",
+        );
+        assert_close(
+            condition("RimJoist1").centroid_height_m,
+            foundation_top + 0.5 * length_ft_to_m(1.0),
+            1e-9,
+            "rim joist centroid",
+        );
+        assert_close(
+            condition("Floor1").centroid_height_m,
+            walls_top,
+            1e-9,
+            "attic ceiling centroid",
+        );
+        assert_close(
+            condition("Door1").centroid_height_m,
+            foundation_top + 0.5 * length_ft_to_m(6.67),
+            1e-9,
+            "door centroid",
+        );
+        assert_close(
+            condition("Window1").centroid_height_m,
+            foundation_top + 0.5 * length_ft_to_m(4.0),
+            1e-9,
+            "default-height window centroid",
+        );
+        assert_close(
+            condition("FoundationWall1").centroid_height_m,
+            0.03,
+            1e-12,
+            "ground-coupled foundation wall uses grade height",
+        );
+        assert_close(
+            condition("FoundationWall1__above_grade").centroid_height_m,
+            0.5 * (length_ft_to_m(8.0) - length_ft_to_m(7.0)),
+            1e-9,
+            "above-grade foundation strip centroid",
+        );
+        assert_close(
+            condition("Slab1").centroid_height_m,
+            0.03,
+            1e-12,
+            "slab uses grade height",
+        );
+
+        let roof = building
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == "Roof1")
+            .expect("Roof1 exists");
+        let roof_tilt_rad = roof.tilt_deg.expect("roof pitch parsed").to_radians();
+        let expected_roof =
+            walls_top + 0.5 * libm::sin(roof_tilt_rad) * roof.area_m2.max(0.0).sqrt();
+        assert_close(
+            condition("Roof1").centroid_height_m,
+            expected_roof,
+            1e-9,
+            "pitched roof centroid at z_origin",
+        );
+        assert!(
+            condition("Roof1").centroid_height_m > walls_top,
+            "a pitched roof centroid sits above the walls top"
+        );
+
+        // An exterior floor (as opposed to the attic ceiling) sits at the
+        // foundation top.
+        let mut exterior_floor_building = building.clone();
+        let floor = exterior_floor_building
+            .boundaries
+            .iter_mut()
+            .find(|boundary| boundary.id == "Floor1")
+            .expect("Floor1 exists");
+        floor.exterior_zone = Some(ZoneType::Outdoor);
+        floor.floor_or_ceiling = Some(hares_input::hpxml::building::FloorOrCeiling::Floor);
+        floor.tilt_deg = Some(180.0);
+        let floor_conversion = convert_building_boundaries(
+            &exterior_floor_building,
+            exterior_floor_building.zones.len().max(1),
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the exterior floor converts");
+        let floor_index = exterior_floor_building
+            .boundaries
+            .iter()
+            .position(|boundary| boundary.id == "Floor1")
+            .expect("Floor1 exists");
+        assert_close(
+            floor_conversion.exterior_conditions[floor_index].centroid_height_m,
+            foundation_top,
+            1e-9,
+            "exterior floor centroid",
+        );
+    }
+
+    /// A malformed declared foundation-top input fails conversion instead of
+    /// silently becoming a zero-height foundation.
+    #[test]
+    fn malformed_unit_height_above_grade_fails_boundary_conversion() {
+        let xml = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml").replace(
+            "<NumberofConditionedFloorsAboveGrade>1.0</NumberofConditionedFloorsAboveGrade>",
+            "<NumberofConditionedFloorsAboveGrade>1.0</NumberofConditionedFloorsAboveGrade>\
+                 <UnitHeightAboveGrade>not-a-height</UnitHeightAboveGrade>",
+        );
+        let building = hares_input::hpxml::parse_hpxml_str(&xml)
+            .expect("the document reaches boundary conversion");
+        let error = convert_building_boundaries(
+            &building,
+            building.zones.len().max(1),
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect_err("a malformed UnitHeightAboveGrade must fail closed");
+        assert!(
+            error.to_string().contains("UnitHeightAboveGrade"),
+            "the error names the malformed element: {error}"
+        );
+    }
+
+    /// Defaulted foundation-wall dimensions do not erase an explicitly raised
+    /// unit. OpenStudio-HPXML defaults the wall height and burial depth to one
+    /// foot while retaining UnitHeightAboveGrade as the foundation top.
+    #[test]
+    fn defaulted_foundation_dimensions_keep_unit_height_above_grade() {
+        use hares_physics::units::length_ft_to_m;
+
+        let xml = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml")
+            .replace(
+                "<NumberofConditionedFloorsAboveGrade>1.0</NumberofConditionedFloorsAboveGrade>",
+                "<NumberofConditionedFloorsAboveGrade>1.0</NumberofConditionedFloorsAboveGrade>\
+                 <UnitHeightAboveGrade>2.0</UnitHeightAboveGrade>",
+            )
+            .replace(
+                "<Height>8.0</Height>\n            <Area>1200.0</Area>",
+                "<Area>1200.0</Area>",
+            )
+            .replace("<DepthBelowGrade>7.0</DepthBelowGrade>\n", "")
+            .replace(
+                "<DistanceToBottomOfInsulation>8.0</DistanceToBottomOfInsulation>",
+                "",
+            );
+        let building = hares_input::hpxml::parse_hpxml_str(&xml)
+            .expect("defaulted foundation dimensions parse");
+        let conversion = convert_building_boundaries(
+            &building,
+            building.zones.len().max(1),
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("defaulted foundation dimensions convert");
+        let condition = |id: &str| {
+            let index = building
+                .boundaries
+                .iter()
+                .position(|boundary| boundary.id == id)
+                .unwrap_or_else(|| panic!("boundary '{id}' exists"));
+            &conversion.exterior_conditions[index]
+        };
+
+        assert_close(
+            condition("Wall1").centroid_height_m,
+            length_ft_to_m(6.0),
+            1e-9,
+            "wall centroid above the raised unit",
+        );
+        let roof = building
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == "Roof1")
+            .expect("Roof1 exists");
+        let expected_roof = length_ft_to_m(10.0)
+            + 0.5
+                * libm::sin(roof.tilt_deg.expect("roof pitch").to_radians())
+                * roof.area_m2.sqrt();
+        assert_close(
+            condition("Roof1").centroid_height_m,
+            expected_roof,
+            1e-9,
+            "roof centroid above the raised unit",
+        );
+    }
+
+    /// An above-grade foundation wall with an attached aperture uses the
+    /// notched polygon's EnergyPlus centroid, not the unnotched rectangle's
+    /// midpoint. EnergyPlus averages the vertices of a polygon with at least
+    /// five sides; OpenStudio-HPXML's notch adds two vertices at the aperture's
+    /// bottom edge.
+    #[test]
+    fn foundation_wall_centroid_includes_subsurface_notch_vertices() {
+        use hares_physics::units::length_ft_to_m;
+
+        let window = "<Window><SystemIdentifier id='BasementWindow'/><Area>10.0</Area>\
+                      <Azimuth>0</Azimuth><UFactor>0.33</UFactor><SHGC>0.45</SHGC>\
+                      <FractionOperable>0.5</FractionOperable>\
+                      <AttachedToWall idref='FoundationWall1'/></Window>";
+        let xml = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml")
+            .replace("</Windows>", &format!("{window}</Windows>"));
+        let building =
+            hares_input::hpxml::parse_hpxml_str(&xml).expect("the foundation window parses");
+        let conversion = convert_building_boundaries(
+            &building,
+            building.zones.len().max(1),
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the foundation window building converts");
+        let index = building
+            .boundaries
+            .iter()
+            .position(|boundary| boundary.id == "FoundationWall1__above_grade")
+            .expect("the above-grade foundation strip exists");
+        let boundary = &building.boundaries[index];
+        assert!(boundary.subsurface_area_m2 > 0.0);
+
+        // The source wall is 150 ft long above grade. OpenStudio-HPXML makes
+        // the notch 15 ft wide and 2/3 ft high. Its six vertices have relative
+        // heights [0, 1, 1, 1/3, 1/3, 0] ft, whose mean is 4/9 ft.
+        assert_close(
+            conversion.exterior_conditions[index].centroid_height_m,
+            length_ft_to_m(4.0 / 9.0),
+            1e-9,
+            "notched above-grade foundation wall centroid",
+        );
+    }
+
+    /// Skylights take the parent roof's pitch and their own area-derived width
+    /// for the OpenStudio-HPXML pitched-plane centroid; a window with an
+    /// overhang-derived aperture height takes half that height above the
+    /// foundation top.
+    #[test]
+    fn skylight_and_overhang_window_centroids_follow_declared_aperture() {
+        use hares_input::hpxml::WindowHeight;
+
+        let mut building = minimal_building(vec![conditioned_zone()], Vec::new());
+        building.site.site_type = Some(hares_input::hpxml::SiteType::Suburban);
+        building.ceiling_height_m = 2.4384;
+        building.floors_above_grade = 1.0;
+
+        let mut roof = lut_wall("roof", None);
+        roof.boundary_type = BoundaryType::Roof;
+        roof.tilt_deg = Some(libm::atan(6.0 / 12.0).to_degrees());
+        roof.area_m2 = 100.0;
+        roof.assembly_r_value_m2_k_w = Some(5.0);
+
+        let mut skylight = lut_wall("sky", None);
+        skylight.boundary_type = BoundaryType::Skylight;
+        skylight.area_m2 = 4.0;
+        skylight.tilt_deg = Some(0.0);
+        skylight.assembly_r_value_m2_k_w = None;
+        building.skylights.push(window_record("sky", Some("roof")));
+
+        let mut window = lut_wall("win", None);
+        window.boundary_type = BoundaryType::Window;
+        window.area_m2 = 3.0;
+        window.assembly_r_value_m2_k_w = None;
+        let mut window_meta = window_record("win", Some("roof"));
+        window_meta.height = Some(WindowHeight::Configured(1.5));
+        building.windows.push(window_meta);
+
+        building.boundaries = vec![roof, skylight, window];
+        let conversion = convert_building_boundaries(
+            &building,
+            building.zones.len().max(1),
+            &hares_input::DefaultsStore::empty(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("roof, skylight and window convert");
+        let condition = |id: &str| {
+            let index = building
+                .boundaries
+                .iter()
+                .position(|boundary| boundary.id == id)
+                .unwrap_or_else(|| panic!("boundary '{id}' exists"));
+            &conversion.exterior_conditions[index]
+        };
+
+        let expected_skylight = 2.4384 + 0.5 * libm::sin(libm::atan(6.0 / 12.0)) * 4.0_f64.sqrt();
+        assert_close(
+            condition("sky").centroid_height_m,
+            expected_skylight,
+            1e-9,
+            "skylight centroid uses parent roof pitch and skylight width",
+        );
+        assert_close(
+            condition("win").centroid_height_m,
+            0.5 * 1.5,
+            1e-12,
+            "window centroid uses its declared aperture height",
+        );
+    }
+
+    /// OpenStudio-HPXML uses overhang distances for EnergyPlus window geometry
+    /// only when the overhang depth is positive. A zero-depth declaration keeps
+    /// its aperture for natural ventilation but the window keeps the 4 ft
+    /// default; a positive depth still supplies the height even when another
+    /// field prevents construction of the shading geometry.
+    #[test]
+    fn window_centroid_uses_overhang_height_only_for_positive_depth() {
+        use hares_physics::units::length_ft_to_m;
+
+        for (depth, top, bottom, expected_height_ft) in
+            [(0.0, 1.0, 4.0, 4.0), (2.0, -1.0, 4.0, 5.0)]
+        {
+            let overhang = format!(
+                "<Overhangs><Depth>{depth}</Depth>\
+                 <DistanceToTopOfWindow>{top}</DistanceToTopOfWindow>\
+                 <DistanceToBottomOfWindow>{bottom}</DistanceToBottomOfWindow></Overhangs>"
+            );
+            let xml = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml")
+                .replacen(
+                    "<AttachedToWall idref='Wall1'/>\n          </Window>",
+                    &format!("<AttachedToWall idref='Wall1'/>{overhang}\n          </Window>"),
+                    1,
+                );
+            let building =
+                hares_input::hpxml::parse_hpxml_str(&xml).expect("the overhung window parses");
+            assert!(building.windows[0].overhang.is_none());
+            let conversion = convert_building_boundaries(
+                &building,
+                building.zones.len().max(1),
+                &load_defaults_store(),
+                2.0,
+                10.0,
+                10.0,
+                hares_input::LutFilterPolicy::RelaxAndWarn,
+            )
+            .expect("the overhung window building converts");
+            let index = building
+                .boundaries
+                .iter()
+                .position(|boundary| boundary.id == "Window1")
+                .expect("Window1 exists");
+            assert_close(
+                conversion.exterior_conditions[index].centroid_height_m,
+                length_ft_to_m(1.0 + 0.5 * expected_height_ft),
+                1e-9,
+                "window centroid with the declared overhang depth",
+            );
+        }
+    }
+
+    /// The pinned 1-storey 8 ft flat-roof, wall and grade centroids under
+    /// suburban terrain produce the 2.4384 m / 1.2192 m / 0.03 m heights and
+    /// 0.52547 / 0.45115 / 0.19969 local wind factors, and the local wind
+    /// speed is what the static exterior film baseline evaluates.
+    #[test]
+    fn suburban_terrain_wind_factors_match_surface_centroid_oracles() {
+        use hares_physics::film_coefficients::{SurfaceRoughness, ZoneLabel, film_resistances};
+
+        let mut building = minimal_building(vec![conditioned_zone()], Vec::new());
+        building.site.site_type = Some(hares_input::hpxml::SiteType::Suburban);
+        building.ceiling_height_m = 2.4384;
+        building.floors_above_grade = 1.0;
+
+        let mut wall = lut_wall("wall", None);
+        wall.finish_type = Some("wood siding".to_string());
+        wall.assembly_r_value_m2_k_w = Some(5.0);
+        let mut roof = lut_wall("roof", None);
+        roof.boundary_type = BoundaryType::Roof;
+        roof.tilt_deg = Some(0.0);
+        roof.area_m2 = 100.0;
+        roof.finish_type = Some("asphalt or fiberglass shingles".to_string());
+        roof.assembly_r_value_m2_k_w = Some(5.0);
+        building.boundaries = vec![wall, roof, slab_boundary("slab", concrete_slab_spec())];
+
+        let conversion = convert_building_boundaries(
+            &building,
+            building.zones.len().max(1),
+            &hares_input::DefaultsStore::empty(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the building converts");
+        let condition = |id: &str| {
+            let index = building
+                .boundaries
+                .iter()
+                .position(|boundary| boundary.id == id)
+                .unwrap_or_else(|| panic!("boundary '{id}' exists"));
+            &conversion.exterior_conditions[index]
+        };
+
+        let wall_conditions = condition("wall");
+        assert_close(
+            wall_conditions.centroid_height_m,
+            1.2192,
+            1e-9,
+            "1-storey 8 ft wall centroid",
+        );
+        assert_close(
+            wall_conditions.local_wind_factor,
+            0.45115,
+            5e-6,
+            "1-storey wall suburban wind factor",
+        );
+
+        let roof_conditions = condition("roof");
+        assert_close(
+            roof_conditions.centroid_height_m,
+            2.4384,
+            1e-9,
+            "1-storey 8 ft flat roof centroid",
+        );
+        assert_close(
+            roof_conditions.local_wind_factor,
+            0.52547,
+            5e-6,
+            "flat roof suburban wind factor",
+        );
+
+        let grade_conditions = condition("slab");
+        assert_close(
+            grade_conditions.centroid_height_m,
+            0.03,
+            1e-12,
+            "grade wind height",
+        );
+        assert_close(
+            grade_conditions.local_wind_factor,
+            0.19969,
+            5e-6,
+            "grade suburban wind factor",
+        );
+
+        // The wall's static exterior film baseline evaluates the local wind
+        // speed (mean wind times the local factor) with the stored roughness.
+        let wall_index = building
+            .boundaries
+            .iter()
+            .position(|boundary| boundary.id == "wall")
+            .expect("wall exists");
+        let local_wind = 2.0 * wall_conditions.local_wind_factor;
+        let (_, expected_r_ext) = film_resistances(
+            90.0,
+            ZoneLabel::Conditioned,
+            ZoneLabel::Outdoor,
+            local_wind,
+            10.0,
+            10.0,
+            SurfaceRoughness::Rough,
+        );
+        assert_eq!(
+            conversion.inputs[wall_index]
+                .r_film_exterior_m2_k_w
+                .to_bits(),
+            expected_r_ext.to_bits(),
+            "the conversion's static baseline film uses the local wind speed and roughness"
+        );
+    }
+
+    /// Changing the site terrain or the building's storey height moves the
+    /// static exterior film baseline for outdoor opaque surfaces (higher local
+    /// wind lowers R_ext), while the window Step-1 r_glass/r_film_ext
+    /// decomposition and ground-contact zero exterior film stay untouched.
+    #[test]
+    fn site_type_and_storey_height_move_opaque_baseline_only() {
+        use hares_physics::solar::window_u_factor_decomposition;
+
+        let (expected_r_glass, _expected_r_int, expected_window_r_ext) =
+            window_u_factor_decomposition(1.8).expect("1.8 W/(m2 K) is a valid U-factor");
+
+        let convert = |building: &hares_input::Building| {
+            convert_building_boundaries(
+                building,
+                building.zones.len().max(1),
+                &hares_input::DefaultsStore::empty(),
+                2.0,
+                10.0,
+                10.0,
+                hares_input::LutFilterPolicy::RelaxAndWarn,
+            )
+            .expect("the envelope converts")
+        };
+        let index = |building: &hares_input::Building, id: &str| {
+            building
+                .boundaries
+                .iter()
+                .position(|boundary| boundary.id == id)
+                .unwrap_or_else(|| panic!("boundary '{id}' exists"))
+        };
+
+        let terrains = [
+            hares_input::hpxml::SiteType::Rural,
+            hares_input::hpxml::SiteType::Suburban,
+            hares_input::hpxml::SiteType::Urban,
+        ];
+        let mut wall_r_ext = Vec::new();
+        let mut roof_r_ext = Vec::new();
+        for site_type in terrains {
+            let mut building = envelope_conditions_building(1.0, 2.4384);
+            building.site.site_type = Some(site_type);
+            let conversion = convert(&building);
+            let wall_index = index(&building, "wall");
+            let roof_index = index(&building, "roof");
+            let window_index = index(&building, "win");
+            let slab_index = index(&building, "slab");
+
+            wall_r_ext.push(conversion.inputs[wall_index].r_film_exterior_m2_k_w);
+            roof_r_ext.push(conversion.inputs[roof_index].r_film_exterior_m2_k_w);
+            assert_eq!(
+                conversion.inputs[window_index].fallback_r_m2_k_w.to_bits(),
+                expected_r_glass.to_bits(),
+                "{site_type:?}: window r_glass is the Step-1 decomposition"
+            );
+            assert_eq!(
+                conversion.inputs[window_index]
+                    .r_film_exterior_m2_k_w
+                    .to_bits(),
+                expected_window_r_ext.to_bits(),
+                "{site_type:?}: window exterior film is the Step-1 value"
+            );
+            assert_eq!(
+                conversion.inputs[slab_index].r_film_exterior_m2_k_w, 0.0,
+                "{site_type:?}: ground-side exterior film stays zero"
+            );
+        }
+        for pair in wall_r_ext.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "Rural to Suburban to Urban wind lowers local wind and raises R_ext: {wall_r_ext:?}"
+            );
+        }
+        for pair in roof_r_ext.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "Rural to Suburban to Urban wind raises roof R_ext: {roof_r_ext:?}"
+            );
+        }
+
+        let one_storey = convert(&envelope_conditions_building(1.0, 2.4384));
+        let two_storey = convert(&envelope_conditions_building(2.0, 2.4384));
+        for id in ["wall", "roof"] {
+            let building_one = envelope_conditions_building(1.0, 2.4384);
+            let building_two = envelope_conditions_building(2.0, 2.4384);
+            let one = &one_storey.inputs[index(&building_one, id)];
+            let two = &two_storey.inputs[index(&building_two, id)];
+            assert!(
+                two.r_film_exterior_m2_k_w < one.r_film_exterior_m2_k_w,
+                "{id}: a taller storey raises the local wind and lowers R_ext: two={} one={}",
+                two.r_film_exterior_m2_k_w,
+                one.r_film_exterior_m2_k_w
+            );
+        }
+        let building_one = envelope_conditions_building(1.0, 2.4384);
+        let building_two = envelope_conditions_building(2.0, 2.4384);
+        let window_one = &one_storey.inputs[index(&building_one, "win")];
+        let window_two = &two_storey.inputs[index(&building_two, "win")];
+        assert_eq!(
+            window_two.fallback_r_m2_k_w.to_bits(),
+            window_one.fallback_r_m2_k_w.to_bits(),
+            "storey height leaves window r_glass untouched"
+        );
+        assert_eq!(
+            window_two.r_film_exterior_m2_k_w.to_bits(),
+            window_one.r_film_exterior_m2_k_w.to_bits(),
+            "storey height leaves window Step-1 exterior film untouched"
+        );
+        assert_eq!(
+            one_storey.inputs[index(&building_one, "slab")].r_film_exterior_m2_k_w,
+            0.0,
+            "storey height leaves ground-side film zero"
+        );
     }
 }

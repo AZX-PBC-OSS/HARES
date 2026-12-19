@@ -226,9 +226,13 @@ pub struct FoundationWallThermalSpec {
     /// a programmatic spec, whose consumer falls back to its zone.
     pub connected_space: Option<String>,
     /// Source foundation wall's burial depth below grade `[m]`. Carried on
-    /// both strips from the source element and consumed only for below-grade
-    /// ground coupling.
+    /// both strips; below-grade ground coupling and above-grade centroid
+    /// geometry read it.
     pub depth_below_grade_m: f64,
+    /// Source foundation wall's total height `[m]` from its top to its base.
+    /// Carried on both strips; an above-grade strip's exposed height is
+    /// `height_m - depth_below_grade_m`.
+    pub height_m: f64,
     /// Exterior-to-interior material layers of the strip.
     pub layers: Vec<FoundationWallLayer>,
 }
@@ -567,6 +571,7 @@ fn build_spec(
     Ok(FoundationWallThermalSpec {
         connected_space: None,
         depth_below_grade_m,
+        height_m,
         layers: out,
     })
 }

@@ -775,9 +775,18 @@ mod tests {
 
         let n_zones = building.zones.len();
         let zone_inputs = building_to_zone_inputs(&building, n_zones);
-        let boundary_inputs =
-            building_to_boundary_inputs(&building, n_zones, &defaults, 2.0, 10.0, 10.0)
-                .expect("building_to_boundary_inputs");
+        let conversion = hares_core::dwelling::convert_building_boundaries(
+            &building,
+            n_zones,
+            &defaults,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("convert_building_boundaries");
+        let boundary_inputs = conversion.inputs;
+        let exterior_conditions = conversion.exterior_conditions;
         let zone_caps =
             derive_zone_capacitances(&zone_inputs, site_pressure_for_building(&building)).unwrap();
 
@@ -822,6 +831,54 @@ mod tests {
             any_declared_r: bool,
             expected_ua_w_k: f64,
         }
+        // Every outdoor opaque boundary's static baseline evaluates the
+        // terrain- and height-corrected annual-average local wind with its
+        // construction roughness; verify the wiring boundary by boundary.
+        for ((bd, conditions), input) in building
+            .boundaries
+            .iter()
+            .zip(&exterior_conditions)
+            .zip(&boundary_inputs)
+        {
+            if bd.exterior_zone.as_ref() != Some(&ZoneType::Outdoor)
+                || matches!(
+                    bd.boundary_type,
+                    BoundaryType::Window | BoundaryType::Skylight
+                )
+            {
+                continue;
+            }
+            use hares_physics::film_coefficients::{ZoneLabel, film_resistances};
+            let interior = match bd.interior_zone.as_ref() {
+                Some(ZoneType::Attic) => ZoneLabel::Attic,
+                Some(ZoneType::Garage) => ZoneLabel::Garage,
+                Some(ZoneType::Foundation) => ZoneLabel::Foundation,
+                Some(ZoneType::Ground) => ZoneLabel::Ground,
+                Some(ZoneType::Conditioned)
+                | Some(ZoneType::Outdoor)
+                | Some(ZoneType::Adjacent)
+                | Some(ZoneType::Other(_))
+                | None => ZoneLabel::Conditioned,
+            };
+            let tilt_deg = bd.tilt_deg.unwrap_or(90.0);
+            let local_wind_m_s = 2.0 * conditions.local_wind_factor;
+            let (_, expected_r_ext) = film_resistances(
+                tilt_deg,
+                interior,
+                ZoneLabel::Outdoor,
+                local_wind_m_s,
+                10.0,
+                10.0,
+                conditions.roughness,
+            );
+            assert_eq!(
+                input.r_film_exterior_m2_k_w.to_bits(),
+                expected_r_ext.to_bits(),
+                "{}: static baseline film uses the terrain/height-corrected local wind",
+                bd.id
+            );
+        }
+
         let mut hares_by_name: std::collections::HashMap<String, AggregatedBoundary> =
             std::collections::HashMap::new();
         for (bd, diag_bd) in building.boundaries.iter().zip(diag.boundaries.iter()) {
@@ -1021,9 +1078,17 @@ mod tests {
                     h_ri, o_ri, ri_pct
                 ));
             }
-            if o_re > 0.01 && re_pct.abs() > 100.0 && (h_re - o_re).abs() > 0.1 {
+            // The reference exterior film evaluates the meteorological wind
+            // unadjusted. The static baseline evaluates the terrain- and
+            // height-corrected local wind at the surface centroid, which at
+            // residential heights is no greater than the meteorological wind,
+            // so an outdoor exterior film can only be at least the reference.
+            // A film below the reference would mean the correction was dropped;
+            // the exact baseline value is pinned by the envelope conversion
+            // tests.
+            if o_re > 0.01 && o_ri - o_re > 1e-6 && h_re < o_re - 1e-6 {
                 failures.push(format!(
-                    "{name} R_film_ext: {:.4} vs {:.4} ({:+.1}%)",
+                    "{name} R_film_ext: {:.4} is below the unadjusted-wind reference {:.4} ({:+.1}%)",
                     h_re, o_re, re_pct
                 ));
             }

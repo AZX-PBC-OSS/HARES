@@ -289,9 +289,14 @@ pub struct Boundary {
 /// directly configured synthetic heights.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WindowHeight {
-    /// Derived from parsed HPXML `<Overhangs>` distances
-    /// (`DistanceToBottomOfWindow - DistanceToTopOfWindow`).
+    /// Derived from parsed HPXML `<Overhangs>` distances with a positive
+    /// depth (`DistanceToBottomOfWindow - DistanceToTopOfWindow`).
     Overhang(f64),
+    /// Derived from parsed HPXML `<Overhangs>` distances whose depth is
+    /// absent, zero, negative, or invalid. The aperture still feeds natural
+    /// ventilation, but OpenStudio-HPXML does not use it for EnergyPlus
+    /// window geometry.
+    NonPositiveOverhang(f64),
     /// Supplied directly by configuration (for example, a synthetic TOML
     /// window's `height_m`).
     Configured(f64),
@@ -302,7 +307,9 @@ impl WindowHeight {
     #[must_use]
     pub const fn metres(self) -> f64 {
         match self {
-            Self::Overhang(height_m) | Self::Configured(height_m) => height_m,
+            Self::Overhang(height_m)
+            | Self::NonPositiveOverhang(height_m)
+            | Self::Configured(height_m) => height_m,
         }
     }
 }
@@ -2369,7 +2376,8 @@ fn parse_windows(
             .child(&ATTACHED_TO_WALL)
             .and_then(|n| n.attrs.get("idref").cloned());
 
-        let (height_m, overhang) = parse_window_overhang(window, &id, ceiling_height_m, warnings)?;
+        let (height_m, overhang, overhang_depth_m) =
+            parse_window_overhang(window, &id, ceiling_height_m, warnings)?;
 
         let window_interior = parse_zone_ref(window.child(&INTERIOR_ADJACENT_TO));
         let window_exterior = parse_zone_ref(window.child(&EXTERIOR_ADJACENT_TO))
@@ -2453,7 +2461,13 @@ fn parse_windows(
             exterior_shading_summer,
             exterior_shading_winter,
             attached_to_wall_id,
-            height: height_m.map(WindowHeight::Overhang),
+            height: height_m.map(|height| {
+                if overhang_depth_m.is_some_and(|depth| depth > 0.0) {
+                    WindowHeight::Overhang(height)
+                } else {
+                    WindowHeight::NonPositiveOverhang(height)
+                }
+            }),
             overhang,
         });
 
@@ -2490,12 +2504,14 @@ fn parse_windows(
     Ok(windows)
 }
 
+type ParsedWindowOverhang = (Option<f64>, Option<OverhangGeometry>, Option<f64>);
+
 /// Parse a window's `<Overhangs>` into its AFN aperture height and its
 /// geometric overhang.
 ///
-/// Returns `(height_m, overhang)`. The aperture height feeds the AFN
-/// natural-ventilation model; the geometry feeds solar and longwave
-/// shading. A window with no `<Overhangs>` yields `(None, None)` with no
+/// Returns `(height_m, overhang, overhang_depth_m)`. The aperture height feeds
+/// the AFN natural-ventilation model; the geometry feeds solar and longwave
+/// shading. A window with no `<Overhangs>` yields `(None, None, None)` with no
 /// warning, and so does a zero-depth declaration (the OS-HPXML encoding for
 /// "no overhang") that carries no usable aperture.
 ///
@@ -2512,9 +2528,9 @@ fn parse_window_overhang(
     window_id: &str,
     ceiling_height_m: f64,
     warnings: &mut Vec<Warning>,
-) -> Result<(Option<f64>, Option<OverhangGeometry>), HpxmlError> {
+) -> Result<ParsedWindowOverhang, HpxmlError> {
     let Some(overhangs) = window.child(&OVERHANGS) else {
-        return Ok((None, None));
+        return Ok((None, None, None));
     };
     let top_node = overhangs.child(&DISTANCE_TO_TOP_OF_WINDOW);
     let bottom_node = overhangs.child(&DISTANCE_TO_BOTTOM_OF_WINDOW);
@@ -2536,7 +2552,7 @@ fn parse_window_overhang(
     // 0/0 pair carries no aperture either, so it resolves to no geometry with
     // no warning, short-circuiting before the positive-height check.
     if depth == Some(0.0) && matches!((top, bottom), (None, None) | (Some(0.0), Some(0.0))) {
-        return Ok((None, None));
+        return Ok((None, None, depth));
     }
 
     let (top, bottom) = match (top, bottom) {
@@ -2556,7 +2572,7 @@ fn parse_window_overhang(
                     ),
                 ));
             }
-            return Ok((None, None));
+            return Ok((None, None, depth));
         }
         (present, _) => {
             // One distance alone gives no aperture height: fail naming the
@@ -2616,19 +2632,19 @@ fn parse_window_overhang(
                  ({top}); the overhang geometry is ignored"
             ),
         ));
-        return Ok((Some(height_m), None));
+        return Ok((Some(height_m), None, depth));
     }
     // A zero-depth overhang keeps the aperture height but has no geometry.
     if depth == Some(0.0) {
-        return Ok((Some(height_m), None));
+        return Ok((Some(height_m), None, depth));
     }
     // A depth that degraded to `None` already warned and yields no geometry.
-    let Some(depth) = depth else {
-        return Ok((Some(height_m), None));
+    let Some(depth_value) = depth else {
+        return Ok((Some(height_m), None, depth));
     };
     let top_offset_m = convert_length_to_m(top, top_node.and_then(units_attr).as_deref())?;
-    match OverhangGeometry::new(depth, top_offset_m, height_m) {
-        Some(overhang) => Ok((Some(height_m), Some(overhang))),
+    match OverhangGeometry::new(depth_value, top_offset_m, height_m) {
+        Some(overhang) => Ok((Some(height_m), Some(overhang), depth)),
         None => {
             // Depth, top offset, and height are each finite and in range here,
             // so only a non-finite top-plus-height sum can reject the geometry.
@@ -2636,11 +2652,11 @@ fn parse_window_overhang(
                 "hpxml",
                 format!(
                     "window '{window_id}': its <Overhangs> dimensions do not form a \
-                     representable overhang (depth {depth} m, top offset {top_offset_m} m, \
+                     representable overhang (depth {depth_value} m, top offset {top_offset_m} m, \
                      height {height_m} m); the overhang geometry is ignored"
                 ),
             ));
-            Ok((Some(height_m), None))
+            Ok((Some(height_m), None, depth))
         }
     }
 }
@@ -10293,7 +10309,7 @@ mod tests {
         let building = parse_building(&xml).expect("a zero-depth overhang with an aperture parses");
         assert_eq!(
             building.windows[0].height,
-            Some(WindowHeight::Overhang(3.0 * 0.3048))
+            Some(WindowHeight::NonPositiveOverhang(3.0 * 0.3048))
         );
         assert_eq!(building.windows[0].overhang, None);
         assert!(overhang_warnings(&building).is_empty());
@@ -10355,7 +10371,7 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{label} depth must degrade, not fail: {err}"));
             assert_eq!(
                 building.windows[0].height,
-                Some(WindowHeight::Overhang(3.0 * 0.3048)),
+                Some(WindowHeight::NonPositiveOverhang(3.0 * 0.3048)),
                 "{label}"
             );
             assert_eq!(building.windows[0].overhang, None, "{label}");
@@ -10377,10 +10393,12 @@ mod tests {
             )));
             let building =
                 parse_building(&xml).expect("a negative top distance degrades, not fails");
-            assert_eq!(
-                building.windows[0].height,
-                Some(WindowHeight::Overhang(5.0 * 0.3048))
-            );
+            let expected = if depth == "0.0" {
+                WindowHeight::NonPositiveOverhang(5.0 * 0.3048)
+            } else {
+                WindowHeight::Overhang(5.0 * 0.3048)
+            };
+            assert_eq!(building.windows[0].height, Some(expected));
             assert_eq!(building.windows[0].overhang, None);
             let warnings = overhang_warnings(&building);
             assert_eq!(warnings.len(), 1, "depth {depth}: {warnings:?}");

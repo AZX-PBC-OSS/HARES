@@ -32,7 +32,7 @@ use super::conversions::{
     boundary_zone_index, building_to_zone_inputs, check_multi_unit_zones, has_vented_crawlspace,
     interior_face_tilt, shielding_to_class, site_type_to_terrain,
 };
-use super::envelope_lut::convert_building_boundaries;
+use super::envelope_lut::{BoundaryConversionSite, convert_building_boundaries_with_site};
 use crate::environment::effective_overhang;
 use crate::resolved::{AssembledOpening, SideRatioSource, WindowHeightSource};
 
@@ -852,9 +852,10 @@ fn build_natural_ventilation_openings(
             continue;
         }
         let (height_m, height_source) = match window.height {
-            Some(hares_input::hpxml::WindowHeight::Overhang(height_m)) => {
-                (height_m.min(ceiling_height_m), WindowHeightSource::Overhang)
-            }
+            Some(
+                hares_input::hpxml::WindowHeight::Overhang(height_m)
+                | hares_input::hpxml::WindowHeight::NonPositiveOverhang(height_m),
+            ) => (height_m.min(ceiling_height_m), WindowHeightSource::Overhang),
             Some(hares_input::hpxml::WindowHeight::Configured(height_m)) => (
                 height_m.min(ceiling_height_m),
                 WindowHeightSource::Configured,
@@ -1143,13 +1144,20 @@ pub(crate) fn build_default_solvers(
     } else {
         hares_input::LutFilterPolicy::RelaxAndWarn
     };
-    let boundary_conversion = convert_building_boundaries(
+    // Resolve the site terrain once, before boundary conversion: the static
+    // exterior film baseline and the infiltration wind coefficients read the
+    // same TerrainClass.
+    let terrain = site_type_to_terrain(building.site.site_type.as_ref());
+    let boundary_conversion = convert_building_boundaries_with_site(
         building,
         n_zones,
         defaults,
-        weather_avgs.avg_wind_m_s,
-        weather_avgs.avg_ambient_c,
-        weather_avgs.avg_ground_c,
+        BoundaryConversionSite {
+            avg_wind_m_s: weather_avgs.avg_wind_m_s,
+            avg_ambient_c: weather_avgs.avg_ambient_c,
+            avg_ground_c: weather_avgs.avg_ground_c,
+            terrain,
+        },
         lut_policy,
     )?;
     // The envelope warnings merge immediately so a later assembly failure
@@ -1908,7 +1916,6 @@ pub(crate) fn build_default_solvers(
     // record, a vented attic's ELA coefficients and a garage's ELA
     // coefficients; an unvented attic exchanges its 0.1 ACH and reads
     // neither the shielding nor the facility type its default reads.
-    let terrain = site_type_to_terrain(building.site.site_type.as_ref());
     let shielding_of = || {
         shielding_to_class(
             building.site.shielding_of_home.as_ref(),

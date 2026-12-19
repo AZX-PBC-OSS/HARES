@@ -18,6 +18,7 @@ mod roster;
 pub(crate) mod sequential_hvac;
 mod solver_builder;
 mod step_pipeline;
+mod surface_geometry;
 mod synthetic;
 #[cfg(test)]
 mod testing;
@@ -43,6 +44,7 @@ pub use conversions::{building_to_zone_inputs, stage_rank};
 pub use envelope_lut::{
     BoundaryConversion, building_to_boundary_inputs, convert_building_boundaries,
 };
+pub use surface_geometry::BoundaryExteriorConditions;
 
 /// The repo's shipped `defaults/` tree, carried inside the Python package
 /// at `python/hares/defaults/` (the packaged copy the wheel ships and the
