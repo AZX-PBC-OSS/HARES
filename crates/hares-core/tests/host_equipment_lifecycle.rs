@@ -900,6 +900,7 @@ fn resistance_wh_spec(
         typed_config: Some(typed),
         system_id: None,
         related_hvac_idref: None,
+        distribution_system_idref: None,
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
