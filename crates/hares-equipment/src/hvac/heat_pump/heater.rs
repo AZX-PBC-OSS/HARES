@@ -1931,19 +1931,16 @@ impl HeatPumpHeaterCore {
         // per step and only when the defrost model actually reads it. The
         // pre-step FSM check and compute_step share this one value; only their
         // DefrostResults differ, because their capacity and runtime inputs do.
-        let inlet_wb_c = if hp_on_control_pre
-            && self
-                .defrost_config
-                .uses_inlet_wet_bulb(env.weather.outdoor_temp_c)
-        {
-            let zone = lookup_zone(env, self.hvac.config.served_zone()?)?;
-            Some(hares_physics::psychrometrics::zone_wet_bulb_c(
-                zone,
-                env.weather.pressure_pa(),
-            ))
-        } else {
-            None
-        };
+        let inlet_wb_c =
+            if hp_on_control_pre && self.defrost_needs_inlet_wb(env.weather.outdoor_temp_c) {
+                let zone = lookup_zone(env, self.hvac.config.served_zone()?)?;
+                Some(hares_physics::psychrometrics::zone_wet_bulb_c(
+                    zone,
+                    env.weather.pressure_pa(),
+                ))
+            } else {
+                None
+            };
 
         // The discrete defrost FSM resolves its event only at steps at or
         // below the cycle duration; a longer step cannot, and the continuous
@@ -3052,11 +3049,7 @@ impl HeatPumpHeaterCore {
                 // `ideal_post_defrost_steady_w`; only its input-power
                 // multiplier is applied here. The non-ideal OCHRE cycling path
                 // derates the delivered capacity in place.
-                let power_multiplier = if self.use_ideal {
-                    self.ideal_defrost_power_multiplier(discrete_cycle, &defrost)
-                } else {
-                    defrost.power_multiplier
-                };
+                let power_multiplier = self.defrost_power_multiplier(discrete_cycle, &defrost);
                 if discrete_cycle {
                     // Discrete Accumulating phase: the bare frost derate and
                     // the melt term, without the continuous model's duty
@@ -6307,7 +6300,7 @@ mod tests {
                         0x4048_0b0f_255a_da55,
                         0x3fe1_153b_b37c_1acf,
                         0x0000_0000_0000_0000,
-                        0x40a2_04a2_6210_caf3,
+                        0x40a2_d8d0_a2d7_948b,
                         0x40b0_7ea6_2efc_7c79,
                         0x0000_0000_0000_0000,
                         0x4008_0000_0000_0000,
@@ -6340,7 +6333,7 @@ mod tests {
                         0x4068_b99c_212c_222e,
                         0x3fec_0000_0000_0000,
                         0x0000_0000_0000_0000,
-                        0x40a8_c1e8_f83f_bd59,
+                        0x40a5_f252_4ba1_c046,
                         0x40ba_9233_1ef6_9eef,
                         0x0000_0000_0000_0000,
                         0x4028_ae3c_b20a_8d41,
@@ -6353,7 +6346,7 @@ mod tests {
                         0x4068_b99c_212c_222e,
                         0x3fe6_3dbe_a341_cdf9,
                         0x406e_e94e_9c01_0d47,
-                        0x40aa_b07d_e1ff_ce2d,
+                        0x40a3_d4e8_e36b_c02a,
                         0x40b4_f27f_4a64_e214,
                         0x0000_0000_0000_0000,
                         0x0000_0000_0000_0000,

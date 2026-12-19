@@ -3,8 +3,19 @@
 //! commit agreement, and fine-vs-coarse timed defrost convergence.
 
 use super::*;
-use crate::hvac::heat_pump::defrost::{DefrostControl, DefrostCycleState, DefrostStrategy};
+use crate::hvac::heat_pump::constants::{
+    DEFAULT_DEFROST_TIME_FRACTION, DEFROST_CAPACITY_UNIT_FACTOR, DEFROST_COIL_TEMP_OFFSET_C,
+    DEFROST_COIL_TEMP_SLOPE, DEFROST_EIR_CURVE_TEMP_MIN_C, DEFROST_EIR_TEMP_MODIFIER,
+    DEFROST_MIN_DELTA_HUMIDITY_RATIO, DEFROST_Q_MULTIPLIER, DEFROST_REFERENCE_TEMP_C,
+    TIMED_DEFROST_CAP_MULT_BASE, TIMED_DEFROST_CAP_MULT_SLOPE, TIMED_DEFROST_PWR_MULT_BASE,
+    TIMED_DEFROST_PWR_MULT_SLOPE,
+};
+use crate::hvac::heat_pump::defrost::{
+    DefrostControl, DefrostCycleState, DefrostInputs, DefrostResult, DefrostStrategy,
+    evaluate_defrost,
+};
 use crate::hvac::heat_pump::heater::defrost_availability::HpCurveSelection;
+use hares_physics::psychrometrics::humidity_ratio_from_twb;
 
 /// Build an ideal-mode ASHP heater config using the shared typed builder.
 fn ideal_heater_config(mutate: impl FnOnce(&mut HeatPumpHeaterConfig)) -> EquipmentConfig {
@@ -20,6 +31,33 @@ fn thermal_ports() -> PortSlots {
         thermal: vec![ThermalAccumulator::new(ZoneId(1))],
         ..PortSlots::default()
     }
+}
+
+/// Predict compressor motor power at the current single-speed operating point.
+fn preview_compressor_w(eq: &ASHPHeater, env: &EnvironmentState, request_w: f64) -> f64 {
+    let use_ideal = eq.core.use_ideal;
+    let zone_temp_c = env.zones[0].temperature_c;
+    let speed_index = eq.core.hvac.runtime.last_speed_index;
+    let speed_frac = eq.core.hvac.runtime.last_speed_frac;
+    let selection = HpCurveSelection {
+        curve_capacity_w: eq.core.stage_curve_corrected_capacity_w(
+            env,
+            zone_temp_c,
+            speed_index,
+            speed_frac,
+        ),
+        stage_capacity_w: eq.core.stage_nominal_capacity_w(speed_index, speed_frac),
+        speed_index,
+        speed_frac,
+        zone_temp_c,
+        selected_plr: (!use_ideal).then_some(eq.core.hvac.runtime.duty_cycle),
+        discrete_ideal_bracket: false,
+    };
+    let gross_request_w = eq.core.hvac.pre_dse_capacity_w(request_w);
+    let point =
+        eq.core
+            .hp_available_operating_point(env, selection, use_ideal.then_some(gross_request_w));
+    eq.core.step_defrost_delivery(&point).motor_electric_w
 }
 
 /// Frost loss reduces the ideal compressor's available capacity below the
@@ -666,14 +704,17 @@ fn continuous_resistive_defrost_heat_suppresses_unneeded_backup_call() {
         eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0),
     );
     // The element's zone share scales with the solved compressor runtime
-    // fraction (`PLR / PLF`), so it reports just below its full 29 W while
-    // still covering the coil's shortfall.
+    // fraction (`PLR / PLF`), so it reports just below its full
+    // `1000 * DEFAULT_DEFROST_TIME_FRACTION * 0.5` while covering the coil's
+    // shortfall.
     let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
     let element_share_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+    let full_element_share_w =
+        1_000.0 * crate::hvac::heat_pump::constants::DEFAULT_DEFROST_TIME_FRACTION * 0.5;
     assert!(
-        element_share_w > 0.0 && element_share_w < 29.0,
+        element_share_w > 0.0 && element_share_w < full_element_share_w,
         "the continuous element's runtime-scaled zone share must be present and below \
-         its full 29 W: got {element_share_w} W"
+         its full {full_element_share_w} W: got {element_share_w} W"
     );
     assert!(
         hp_w < 3_050.0,
@@ -1229,5 +1270,787 @@ fn timed_discrete_defrost_integrated_delivery_converges_to_continuous_model() {
          ({continuous_avg_w:.2} W), relative diff {:.2}% (double-applying time_fraction would \
          depress by ~5.8%)",
         rel_diff * 100.0
+    );
+}
+
+/// Time-averaged step outputs over a settled defrost integration window.
+#[derive(Clone, Copy, Debug)]
+struct DefrostIntegral {
+    compressor_w: f64,
+    thermal_w: f64,
+    defrost_extra_w: f64,
+}
+
+fn relative_error(actual: f64, expected: f64) -> f64 {
+    (actual - expected).abs() / expected.abs().max(f64::MIN_POSITIVE)
+}
+
+/// A saturated single-speed ASHP configured for the discrete/continuous
+/// defrost comparison. The `use_ideal` flag selects the ideal or cycling path;
+/// fan and backup are zero so delivered heat and compressor power are directly
+/// attributable to the compressor and defrost terms.
+fn saturated_defrost_config(
+    control: DefrostControl,
+    strategy: DefrostStrategy,
+    use_ideal: bool,
+    timed_fraction: Option<f64>,
+) -> EquipmentConfig {
+    let mut cfg = heater_config_with(|typed| {
+        typed.common.heating_capacity_w = Some(10_000.0);
+        typed.common.backup_capacity_w = Some(0.0);
+        typed.common.fan_power_w = Some(0.0);
+        typed.defrost.control = control;
+        typed.defrost.strategy = strategy;
+        typed.defrost.defrost_discrete_cycle = true;
+        if let Some(tf) = timed_fraction {
+            typed.defrost.defrost_time_fraction = tf;
+        }
+        if strategy == DefrostStrategy::Resistive {
+            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+            typed.defrost.resistive_defrost_zone_fraction = 0.5;
+        }
+    });
+    if use_ideal {
+        cfg.test_extras_mut()
+            .insert("use_ideal_capacity".to_string(), true.into());
+    }
+    cfg
+}
+
+/// The continuous defrost time fraction the configuration evaluates at `env`,
+/// used to seed the discrete FSM's EWMA at its steady periodic duty.
+fn steady_defrost_time_fraction(cfg: &EquipmentConfig, env: &EnvironmentState) -> f64 {
+    let typed = cfg
+        .typed::<HeatPumpHeaterConfig>()
+        .expect("heater config carries its typed parameters");
+    evaluate_defrost(
+        &typed.defrost,
+        DefrostInputs {
+            outdoor_db_c: env.weather.outdoor_temp_c,
+            outdoor_humidity_ratio: env.weather.outdoor_humidity_ratio,
+            pressure_pa: env.weather.pressure_pa(),
+            inlet_wb_c: None,
+            rated_capacity_w: 10_000.0,
+            current_capacity_w: 10_000.0,
+            runtime_fraction: 1.0,
+        },
+    )
+    .expect("the convergence fixtures configure no wet-bulb EIR curve")
+    .time_fraction
+}
+
+/// Run the fine-step discrete model and average the step outputs over exactly
+/// `cycles` complete FSM cycles, measured from one Accumulating-to-Defrosting
+/// transition to the same transition `cycles` periods later. Integrating whole
+/// cycles removes partial-cycle boundary phase from the comparison.
+fn integrate_discrete_defrost(
+    cfg: &EquipmentConfig,
+    base_env: &EnvironmentState,
+    dt_s: i64,
+    cycles: usize,
+    ideal_request_w: Option<f64>,
+) -> DefrostIntegral {
+    let mut env = base_env.clone();
+    env.time_res = chrono::Duration::seconds(dt_s);
+    let dt = Duration::from_secs(dt_s as u64);
+    let tf = steady_defrost_time_fraction(cfg, &env);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(cfg, &env).unwrap();
+    eq.core.defrost_cycle_tracker.ewma_time_fraction = tf;
+    eq.core.defrost_cycle_tracker.state = DefrostCycleState::Accumulating;
+    eq.core.defrost_cycle_tracker.accumulated_frost_s = 0.0;
+    eq.core.defrost_cycle_tracker.defrost_elapsed_s = 0.0;
+
+    let mut ports = thermal_ports();
+    let mut transitions = 0usize;
+    let mut started = false;
+    let mut integrated_steps = 0usize;
+    let mut compressor_sum = 0.0;
+    let mut thermal_sum = 0.0;
+    let mut extra_sum = 0.0;
+    for _ in 0..200_000 {
+        ports.zero();
+        if let Some(request_w) = ideal_request_w {
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+        }
+        eq.update_control(&env);
+        let before = eq.telemetry().get(tk::DEFROST_CYCLE_STATE) == Some(1.0);
+        eq.step(&env, dt, &mut ports).unwrap();
+        let after = eq.telemetry().get(tk::DEFROST_CYCLE_STATE) == Some(1.0);
+        if !before && after {
+            transitions += 1;
+            if transitions == 1 {
+                started = true;
+            } else if transitions == cycles + 1 {
+                break;
+            }
+        }
+        if started {
+            integrated_steps += 1;
+            compressor_sum += compressor_w(&eq);
+            thermal_sum += eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0);
+            extra_sum += eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W).unwrap_or(0.0);
+        }
+    }
+    assert_eq!(
+        transitions,
+        cycles + 1,
+        "the fine-step run must traverse {cycles} complete discrete defrost cycles"
+    );
+    assert!(integrated_steps > 0);
+    let count = integrated_steps as f64;
+    DefrostIntegral {
+        compressor_w: compressor_sum / count,
+        thermal_w: thermal_sum / count,
+        defrost_extra_w: extra_sum / count,
+    }
+}
+
+/// Run the coarse 900 s step where the step exceeds the discrete event
+/// duration and the continuous defrost model owns the multipliers.
+fn integrate_continuous_defrost(
+    cfg: &EquipmentConfig,
+    base_env: &EnvironmentState,
+    ideal_request_w: Option<f64>,
+) -> DefrostIntegral {
+    let mut env = base_env.clone();
+    env.time_res = chrono::Duration::seconds(900);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(cfg, &env).unwrap();
+    let mut ports = thermal_ports();
+    let mut compressor_sum = 0.0;
+    let mut thermal_sum = 0.0;
+    let mut extra_sum = 0.0;
+    // The first step settles startup/thermostat transients; the remaining
+    // static two steps publish the continuous model's steady multipliers.
+    for step_index in 0..3 {
+        ports.zero();
+        if let Some(request_w) = ideal_request_w {
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+        }
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        if step_index == 0 {
+            continue;
+        }
+        compressor_sum += compressor_w(&eq);
+        thermal_sum += eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0);
+        extra_sum += eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W).unwrap_or(0.0);
+    }
+    DefrostIntegral {
+        compressor_w: compressor_sum / 2.0,
+        thermal_w: thermal_sum / 2.0,
+        defrost_extra_w: extra_sum / 2.0,
+    }
+}
+
+/// Fine-step discrete defrost must integrate to the same compressor
+/// electricity, delivered heat, and defrost extra power as the coarse-step
+/// continuous model across both control modes, both strategies, and both ideal
+/// and non-ideal paths.
+#[test]
+fn discrete_and_continuous_defrost_integrals_converge_across_modes_and_strategies() {
+    for control in [DefrostControl::Timed, DefrostControl::OnDemand] {
+        for strategy in [DefrostStrategy::Resistive, DefrostStrategy::ReverseCycle] {
+            for use_ideal in [false, true] {
+                let cfg = saturated_defrost_config(control, strategy, use_ideal, None);
+                // Zone far below setpoint and request above rated capacity keep
+                // the compressor saturated so the comparison isolates
+                // discretization from part-load allocation.
+                let env = env(15.0, 0.0, 0.004);
+                let ideal_request_w = use_ideal.then_some(20_000.0);
+                let fine = integrate_discrete_defrost(&cfg, &env, 1, 2, ideal_request_w);
+                let coarse = integrate_continuous_defrost(&cfg, &env, ideal_request_w);
+
+                let label = format!("{control:?}/{strategy:?}/ideal={use_ideal}");
+                assert!(
+                    coarse.compressor_w > 0.0
+                        && coarse.thermal_w > 0.0
+                        && coarse.defrost_extra_w > 0.0,
+                    "{label}: continuous fixture must draw compressor and defrost power \
+                     and deliver heat: {coarse:?}"
+                );
+                let compressor_rel = relative_error(fine.compressor_w, coarse.compressor_w);
+                let thermal_rel = relative_error(fine.thermal_w, coarse.thermal_w);
+                let extra_rel = relative_error(fine.defrost_extra_w, coarse.defrost_extra_w);
+                assert!(
+                    compressor_rel < 0.005,
+                    "{label}: fine discrete compressor electricity ({:.3} W) must converge \
+                     to continuous ({:.3} W) within 0.5%, got {:.3}%",
+                    fine.compressor_w,
+                    coarse.compressor_w,
+                    compressor_rel * 100.0
+                );
+                assert!(
+                    thermal_rel < 0.01,
+                    "{label}: fine discrete delivered heat ({:.3} W) must converge to \
+                     continuous ({:.3} W) within 1.0%, got {:.3}%",
+                    fine.thermal_w,
+                    coarse.thermal_w,
+                    thermal_rel * 100.0
+                );
+                assert!(
+                    extra_rel < 0.01,
+                    "{label}: fine discrete defrost extra power ({:.3} W) must converge to \
+                     continuous ({:.3} W) within 1.0%, got {:.3}%",
+                    fine.defrost_extra_w,
+                    coarse.defrost_extra_w,
+                    extra_rel * 100.0
+                );
+            }
+        }
+    }
+}
+
+/// High-duty Timed defrost (`tf = 0.166667`): the discrete accumulating power
+/// multiplier divides the continuous Timed multiplier by `1 - tf` and stays
+/// unclamped above 1.0, so energy still converges against the continuous model.
+#[test]
+fn high_duty_timed_discrete_power_deaverages_above_one_and_converges() {
+    let tf = 0.166_667_f64;
+    let target_accumulating_multiplier = 1.046_451_838_580_735_5_f64;
+    let delta_omega = (TIMED_DEFROST_PWR_MULT_BASE - target_accumulating_multiplier * (1.0 - tf))
+        / TIMED_DEFROST_PWR_MULT_SLOPE;
+    let outdoor_db_c = -5.0;
+    let coil_out_c = DEFROST_COIL_TEMP_SLOPE * outdoor_db_c + DEFROST_COIL_TEMP_OFFSET_C;
+    let omega_sat = humidity_ratio_from_twb(coil_out_c, coil_out_c, 101_325.0);
+    let outdoor_humidity_ratio = omega_sat + delta_omega;
+
+    let cfg = saturated_defrost_config(
+        DefrostControl::Timed,
+        DefrostStrategy::ReverseCycle,
+        true,
+        Some(tf),
+    );
+    let env = env(15.0, outdoor_db_c, outdoor_humidity_ratio);
+
+    let typed = cfg.typed::<HeatPumpHeaterConfig>().unwrap();
+    let continuous = evaluate_defrost(
+        &typed.defrost,
+        DefrostInputs {
+            outdoor_db_c,
+            outdoor_humidity_ratio,
+            pressure_pa: env.weather.pressure_pa(),
+            inlet_wb_c: None,
+            rated_capacity_w: 10_000.0,
+            current_capacity_w: 10_000.0,
+            runtime_fraction: 1.0,
+        },
+    )
+    .unwrap();
+    let expected_accumulating_multiplier = continuous.power_multiplier / (1.0 - tf);
+    assert!(continuous.power_multiplier < 1.0);
+    assert!(expected_accumulating_multiplier > 1.0);
+    assert!(
+        (expected_accumulating_multiplier - target_accumulating_multiplier).abs() < 1e-9,
+        "fixture must land on the anchor multiplier: got {expected_accumulating_multiplier}"
+    );
+
+    // One discrete accumulating step exposes the unclamped de-averaged power.
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 20_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    eq.update_control(&env);
+    let mut ports = thermal_ports();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(
+        eq.telemetry().get(tk::DEFROST_CYCLE_STATE),
+        Some(0.0),
+        "the first discrete step must be in the accumulating phase"
+    );
+    let pre_defrost_power_w = 10_000.0 * 0.33;
+    let expected_compressor_w = pre_defrost_power_w * expected_accumulating_multiplier;
+    let committed_compressor_w = compressor_w(&eq);
+    assert!(
+        (committed_compressor_w - expected_compressor_w).abs() < 1e-6,
+        "discrete accumulating power must retain the unclamped multiplier \
+         {expected_accumulating_multiplier}: got {committed_compressor_w} W, \
+         expected {expected_compressor_w} W"
+    );
+
+    for use_ideal in [false, true] {
+        let cfg = saturated_defrost_config(
+            DefrostControl::Timed,
+            DefrostStrategy::ReverseCycle,
+            use_ideal,
+            Some(tf),
+        );
+        let ideal_request_w = use_ideal.then_some(20_000.0);
+        let fine = integrate_discrete_defrost(&cfg, &env, 1, 2, ideal_request_w);
+        let coarse = integrate_continuous_defrost(&cfg, &env, ideal_request_w);
+        let compressor_rel = relative_error(fine.compressor_w, coarse.compressor_w);
+        let thermal_rel = relative_error(fine.thermal_w, coarse.thermal_w);
+        let extra_rel = relative_error(fine.defrost_extra_w, coarse.defrost_extra_w);
+        assert!(
+            compressor_rel < 0.005 && thermal_rel < 0.01 && extra_rel < 0.01,
+            "high-duty Timed ideal={use_ideal}: fine ({fine:?}) must converge to \
+             continuous ({coarse:?}) within 0.5% compressor, 1% heat, and 1% defrost \
+             extra: compressor {:.3}%, heat {:.3}%, extra {:.3}%",
+            compressor_rel * 100.0,
+            thermal_rel * 100.0,
+            extra_rel * 100.0
+        );
+    }
+}
+
+/// Boundary contracts of the discrete power de-averaging: a degenerate
+/// `tf == 1.0` has no accumulating window and yields 0.0, `tf -> 0` approaches
+/// the continuous multiplier, and `Disabled` applies no defrost penalty.
+#[test]
+fn discrete_power_multiplier_boundaries_hold() {
+    let env = env(18.0, 0.0, 0.004);
+    let cfg = heater_config_with(|typed| {
+        typed.defrost.control = DefrostControl::Timed;
+        typed.defrost.defrost_time_fraction = 0.5;
+    });
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+    let active = DefrostResult {
+        active: true,
+        time_fraction: 0.5,
+        capacity_multiplier: 0.9,
+        power_multiplier: 0.9,
+        q_defrost_w: 0.0,
+        extra_power_w: 0.0,
+    };
+    let deaveraged = eq.core.defrost_power_multiplier(true, &active);
+    assert!((deaveraged - 1.8).abs() < 1e-12);
+    assert!(
+        deaveraged > 1.0,
+        "Timed discrete de-averaging must not clamp above 1.0"
+    );
+    let full_defrost = DefrostResult {
+        time_fraction: 1.0,
+        ..active
+    };
+    assert_eq!(eq.core.defrost_power_multiplier(true, &full_defrost), 0.0);
+
+    let near_zero = DefrostResult {
+        time_fraction: 1e-9,
+        ..active
+    };
+    let continuous = eq.core.defrost_power_multiplier(false, &near_zero);
+    let discrete = eq.core.defrost_power_multiplier(true, &near_zero);
+    assert_eq!(continuous, 0.9);
+    assert!(
+        (discrete - continuous).abs() < 1e-8,
+        "tf -> 0 must approach the continuous multiplier: discrete {discrete} vs {continuous}"
+    );
+
+    let disabled_cfg = heater_config_with(|typed| typed.defrost.control = DefrostControl::Disabled);
+    let mut disabled = ASHPHeater::new(disabled_cfg.clone());
+    disabled.init(&disabled_cfg, &env).unwrap();
+    assert_eq!(disabled.core.defrost_power_multiplier(true, &active), 1.0);
+    assert_eq!(disabled.core.defrost_power_multiplier(false, &active), 1.0);
+
+    let on_demand_cfg =
+        heater_config_with(|typed| typed.defrost.control = DefrostControl::OnDemand);
+    let mut on_demand = ASHPHeater::new(on_demand_cfg.clone());
+    on_demand.init(&on_demand_cfg, &env).unwrap();
+    assert_eq!(
+        on_demand.core.defrost_power_multiplier(true, &active),
+        0.954
+    );
+    assert_eq!(
+        on_demand.core.defrost_power_multiplier(false, &active),
+        active.power_multiplier
+    );
+}
+
+/// Preview `motor_electric_w` must equal the committed compressor watts
+/// bit-for-bit across every defrost control mode and both ideal and non-ideal
+/// paths, in both the discrete accumulating and continuous defrost regimes.
+#[test]
+fn preview_motor_electric_matches_committed_compressor_watts_bit_for_bit() {
+    for control in [
+        DefrostControl::Timed,
+        DefrostControl::OnDemand,
+        DefrostControl::Disabled,
+    ] {
+        for strategy in [DefrostStrategy::ReverseCycle, DefrostStrategy::Resistive] {
+            for use_ideal in [false, true] {
+                for (regime, dt_s) in [("discrete accumulating", 60_i64), ("continuous", 900_i64)] {
+                    let mut cfg = heater_config_with(|typed| {
+                        typed.common.heating_capacity_w = Some(6_000.0);
+                        typed.common.backup_capacity_w = Some(0.0);
+                        typed.common.fan_power_w = Some(0.0);
+                        typed.defrost.control = control;
+                        typed.defrost.strategy = strategy;
+                        typed.defrost.defrost_discrete_cycle = true;
+                        if strategy == DefrostStrategy::Resistive {
+                            typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+                            typed.defrost.resistive_defrost_zone_fraction = 0.5;
+                        }
+                    });
+                    if use_ideal {
+                        cfg.test_extras_mut()
+                            .insert("use_ideal_capacity".to_string(), true.into());
+                    }
+                    let mut env = env(18.0, -5.0, 0.005);
+                    env.time_res = chrono::Duration::seconds(dt_s);
+                    let mut eq = ASHPHeater::new(cfg.clone());
+                    eq.init(&cfg, &env).unwrap();
+                    let request_w = 12_000.0;
+                    if use_ideal {
+                        eq.apply_control(&ControlSignal::IdealCapacity {
+                            capacity_w: request_w,
+                            degraded: false,
+                        })
+                        .unwrap();
+                    }
+                    eq.update_control(&env);
+
+                    let preview_motor_w = preview_compressor_w(&eq, &env, request_w);
+
+                    let mut ports = thermal_ports();
+                    eq.step(&env, Duration::from_secs(dt_s as u64), &mut ports)
+                        .unwrap();
+                    let committed = compressor_w(&eq);
+                    assert!(
+                        committed > 0.0,
+                        "{control:?}/{strategy:?}/ideal={use_ideal}/{regime}: \
+                         fixture must draw compressor power"
+                    );
+                    assert_eq!(
+                        preview_motor_w.to_bits(),
+                        committed.to_bits(),
+                        "{control:?}/{strategy:?}/ideal={use_ideal}/{regime}: preview \
+                         {:.9} W must match committed {:.9} W bit-for-bit",
+                        preview_motor_w,
+                        committed
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// With defrost inactive, preview still prices the real part-load compressor
+/// operating point rather than substituting neutral EIR and PLF values.
+#[test]
+fn inactive_defrost_preview_matches_part_load_commit() {
+    for control in [
+        DefrostControl::Timed,
+        DefrostControl::OnDemand,
+        DefrostControl::Disabled,
+    ] {
+        for use_ideal in [false, true] {
+            let mut cfg = heater_config_with(|typed| {
+                typed.common.heating_capacity_w = Some(6_000.0);
+                typed.common.backup_capacity_w = Some(0.0);
+                typed.common.fan_power_w = Some(0.0);
+                typed.defrost.control = control;
+            });
+            if use_ideal {
+                cfg.test_extras_mut()
+                    .insert("use_ideal_capacity".to_string(), true.into());
+            }
+            let mut initial = env(18.0, 8.0, 0.004);
+            initial.time_res = chrono::Duration::seconds(60);
+            let mut part_load = env(20.8, 8.0, 0.004);
+            part_load.time_res = chrono::Duration::seconds(60);
+            let mut eq = ASHPHeater::new(cfg.clone());
+            eq.init(&cfg, &initial).unwrap();
+            eq.update_control(&initial);
+            let request_w = 3_000.0;
+            if use_ideal {
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: request_w,
+                    degraded: false,
+                })
+                .unwrap();
+            }
+            assert_eq!(eq.update_control(&part_load), OperatingMode::HeatingHP);
+            if !use_ideal {
+                let duty = eq.core.hvac.runtime.duty_cycle;
+                assert!(
+                    duty > 0.0 && duty < 1.0,
+                    "{control:?}: the cycling fixture must exercise part load, got {duty}"
+                );
+            }
+
+            let preview_w = preview_compressor_w(&eq, &part_load, request_w);
+            let mut ports = thermal_ports();
+            eq.step(&part_load, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            let committed_w = compressor_w(&eq);
+            assert!(committed_w > 0.0);
+            assert!(
+                eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap() < 1.0,
+                "{control:?}/ideal={use_ideal}: the committed step must remain at part load"
+            );
+            assert_eq!(
+                preview_w.to_bits(),
+                committed_w.to_bits(),
+                "{control:?}/ideal={use_ideal}: inactive-defrost preview {preview_w:.9} W \
+                 must match committed {committed_w:.9} W bit-for-bit"
+            );
+        }
+    }
+}
+
+/// The OnDemand heater path supplies the zone wet-bulb to its configured EIR
+/// curve, and preview matches commit in continuous and discrete-event regimes.
+#[test]
+fn on_demand_wet_bulb_curve_matches_continuous_and_discrete_commit() {
+    for use_ideal in [false, true] {
+        for (regime, dt_s, discrete_event) in [("continuous", 900_i64, false), ("event", 60, true)]
+        {
+            let mut cfg = heater_config_with(|typed| {
+                typed.common.heating_capacity_w = Some(6_000.0);
+                typed.common.backup_capacity_w = Some(0.0);
+                typed.common.fan_power_w = Some(0.0);
+                typed.defrost.control = DefrostControl::OnDemand;
+                typed.defrost.strategy = DefrostStrategy::ReverseCycle;
+                typed.defrost.defrost_eir_coeffs = Some([0.1, 0.01, 0.0, 0.0, 0.0, 0.0]);
+            });
+            if use_ideal {
+                cfg.test_extras_mut()
+                    .insert("use_ideal_capacity".to_string(), true.into());
+            }
+            let mut environment = env(18.0, -5.0, 0.005);
+            environment.time_res = chrono::Duration::seconds(dt_s);
+            let mut eq = ASHPHeater::new(cfg.clone());
+            eq.init(&cfg, &environment).unwrap();
+            if discrete_event {
+                eq.core.defrost_cycle_tracker.state = DefrostCycleState::Defrosting;
+                eq.core.defrost_cycle_tracker.defrost_elapsed_s = 0.0;
+            }
+            let request_w = 5_000.0;
+            if use_ideal {
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: request_w,
+                    degraded: false,
+                })
+                .unwrap();
+            }
+            eq.update_control(&environment);
+            let preview_w = preview_compressor_w(&eq, &environment, request_w);
+            let mut ports = thermal_ports();
+            eq.step(&environment, Duration::from_secs(dt_s as u64), &mut ports)
+                .unwrap();
+            let committed_w = compressor_w(&eq);
+            assert_eq!(
+                preview_w.to_bits(),
+                committed_w.to_bits(),
+                "ideal={use_ideal}/{regime}: preview {preview_w:.9} W must match \
+                 committed {committed_w:.9} W bit-for-bit"
+            );
+
+            let inlet_wb_c = hares_physics::psychrometrics::zone_wet_bulb_c(
+                &environment.zones[0],
+                environment.weather.pressure_pa(),
+            )
+            .max(DEFROST_EIR_CURVE_TEMP_MIN_C);
+            let expected_eir = 0.1 + 0.01 * inlet_wb_c;
+            let rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap();
+            let tf = eq.telemetry().get(tk::DEFROST_TIME_FRACTION).unwrap();
+            let expected_extra_w = if discrete_event {
+                assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+                expected_eir * (6_000.0 / DEFROST_CAPACITY_UNIT_FACTOR) * rtf
+            } else {
+                expected_eir * (6_000.0 / DEFROST_CAPACITY_UNIT_FACTOR) * tf * rtf
+            };
+            let committed_extra_w = eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W).unwrap();
+            assert!(
+                (committed_extra_w - expected_extra_w).abs() < 1e-9,
+                "ideal={use_ideal}/{regime}: configured OnDemand curve must drive defrost \
+                 power: got {committed_extra_w:.9} W, expected {expected_extra_w:.9} W"
+            );
+        }
+    }
+}
+
+/// A continuing discrete defrost event crossing above `max_oat_defrost_c`
+/// with a wet-bulb-dependent EIR curve must keep supplying the inlet wet-bulb
+/// to both the preview and committing paths instead of failing closed or
+/// degrading the preview.
+#[test]
+fn continuing_defrost_event_crossing_warm_weather_keeps_the_wet_bulb_curve() {
+    let cfg = ideal_heater_config(|typed| {
+        typed.common.heating_capacity_w = Some(6_000.0);
+        typed.common.backup_capacity_w = Some(8_000.0);
+        typed.common.backup_eir = Some(1.0);
+        typed.common.fan_power_w = Some(0.0);
+        typed.er_lockout_temp_c = Some(100.0);
+        typed.defrost.control = DefrostControl::Timed;
+        typed.defrost.strategy = DefrostStrategy::ReverseCycle;
+        typed.defrost.defrost_eir_coeffs = Some([0.0, 0.01, 0.0, 0.0, 0.0, 0.0]);
+    });
+    let mut env = env(18.0, -5.0, 0.005);
+    env.time_res = chrono::Duration::seconds(60);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+
+    let mut entered = false;
+    let mut ports = thermal_ports();
+    for _ in 0..200 {
+        ports.zero();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        if eq.telemetry().get(tk::DEFROST_CYCLE_STATE) == Some(1.0) {
+            entered = true;
+            break;
+        }
+        env.current_time += chrono::Duration::seconds(60);
+    }
+    assert!(
+        entered,
+        "the fixture must enter a discrete defrost event before the warm transition"
+    );
+
+    env.current_time += chrono::Duration::seconds(60);
+    env.weather.outdoor_temp_c = 8.0;
+    eq.prepare_control(&env);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    assert!(eq.preview_hvac_call(&env));
+    assert!(eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0));
+    assert_eq!(
+        eq.update_control(&env),
+        OperatingMode::HeatingHPAndER,
+        "the continuing event leaves no compressor heat, so backup must engage"
+    );
+    let preview_w = preview_compressor_w(&eq, &env, 5_000.0);
+    let mut ports = thermal_ports();
+    eq.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("the continuing event must evaluate its wet-bulb EIR curve");
+    assert_eq!(eq.telemetry().get(tk::DEFROST_CYCLE_STATE), Some(1.0));
+    assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+    assert_eq!(
+        preview_w.to_bits(),
+        compressor_w(&eq).to_bits(),
+        "the warm-transition preview must match the committed event draw bit-for-bit"
+    );
+    assert!(
+        eq.telemetry().get(tk::DEFROST_EXTRA_POWER_W).unwrap_or(0.0) > 0.0,
+        "the continuing reverse-cycle event must meter its compressor draw"
+    );
+    assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W), Some(5_000.0));
+}
+
+/// Component-by-component scalar breakdown of a continuous Timed reverse-cycle
+/// defrost step at full compressor runtime fraction. Every term is asserted
+/// individually: pre-defrost capacity and power (Q0, P0), the configured
+/// multipliers (M_cap, M_pwr), the melt term (q_defrost), raw coil heat,
+/// post-melt heat, ordinary compressor power, defrost power, total power, and
+/// COP. The raw coil heat deliberately differs from HARES's post-melt heat by
+/// q_defrost: EnergyPlus reports `Q0 * M_cap` once PLR caps at 1.0, while HARES
+/// subtracts the indoor reverse-cycle melt load for First-Law conservation.
+#[test]
+fn defrost_step_scalar_breakdown_pins_each_energy_term() {
+    const Q0_W: f64 = 10_000.0;
+    const EIR: f64 = 0.35;
+    const OUTDOOR_DB_C: f64 = 0.0;
+    const OUTDOOR_HR: f64 = 0.004;
+    const PRESSURE_PA: f64 = 101_325.0;
+
+    let cfg = ideal_heater_config(|typed| {
+        typed.common.heating_capacity_w = Some(Q0_W);
+        typed.common.heating_eir = Some(EIR);
+        typed.common.backup_capacity_w = Some(0.0);
+        typed.common.fan_power_w = Some(0.0);
+        typed.defrost.control = DefrostControl::Timed;
+        typed.defrost.strategy = DefrostStrategy::ReverseCycle;
+        typed.defrost.defrost_discrete_cycle = true;
+        typed.defrost.defrost_eir_coeffs = None;
+    });
+    let env = env(15.0, OUTDOOR_DB_C, OUTDOOR_HR);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 20_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    eq.update_control(&env);
+    let mut ports = thermal_ports();
+    eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+    let coil_out_c = DEFROST_COIL_TEMP_SLOPE * OUTDOOR_DB_C + DEFROST_COIL_TEMP_OFFSET_C;
+    let omega_sat = humidity_ratio_from_twb(coil_out_c, coil_out_c, PRESSURE_PA);
+    let delta_omega = (OUTDOOR_HR - omega_sat).max(DEFROST_MIN_DELTA_HUMIDITY_RATIO);
+    let m_cap =
+        (TIMED_DEFROST_CAP_MULT_BASE - TIMED_DEFROST_CAP_MULT_SLOPE * delta_omega).clamp(0.0, 1.0);
+    let m_pwr =
+        (TIMED_DEFROST_PWR_MULT_BASE - TIMED_DEFROST_PWR_MULT_SLOPE * delta_omega).clamp(0.0, 1.0);
+    let tf = DEFAULT_DEFROST_TIME_FRACTION;
+    let q_defrost_w = DEFROST_Q_MULTIPLIER
+        * tf
+        * (DEFROST_REFERENCE_TEMP_C - OUTDOOR_DB_C)
+        * (Q0_W / DEFROST_CAPACITY_UNIT_FACTOR);
+    let raw_coil_heat_w = Q0_W * m_cap;
+    let post_melt_heat_w = raw_coil_heat_w - q_defrost_w;
+    let p0_w = Q0_W * EIR;
+    let ordinary_compressor_power_w = p0_w * m_pwr;
+    let defrost_power_w = DEFROST_EIR_TEMP_MODIFIER * (Q0_W / DEFROST_CAPACITY_UNIT_FACTOR) * tf;
+    let total_power_w = ordinary_compressor_power_w + defrost_power_w;
+    let cop = post_melt_heat_w / total_power_w;
+
+    let tel = eq.telemetry();
+    let committed_tf = tel.get(tk::DEFROST_TIME_FRACTION).unwrap();
+    let committed_cap_mult = tel.get(tk::DEFROST_CAPACITY_MULTIPLIER).unwrap();
+    let committed_q = tel.get(tk::DEFROST_Q_W).unwrap();
+    let committed_hp_heat = tel.get(tk::HP_CAPACITY_W).unwrap();
+    let committed_thermal = tel.get(tk::THERMAL_OUTPUT_W).unwrap();
+    let committed_compressor = compressor_w(&eq);
+    let committed_extra = tel.get(tk::DEFROST_EXTRA_POWER_W).unwrap();
+    let committed_electric = electric_w(&eq);
+    let committed_cop = eq
+        .core_output()
+        .performance
+        .cop
+        .expect("the compressor-running step publishes its coefficient of performance");
+
+    assert!((committed_tf - tf).abs() < 1e-12);
+    assert!((committed_cap_mult - m_cap).abs() < 1e-12);
+    assert!((committed_q - q_defrost_w).abs() < 1e-9);
+    assert!(
+        (committed_hp_heat - post_melt_heat_w).abs() < 1e-6,
+        "post-melt heat must equal raw coil heat minus q_defrost: got \
+         {committed_hp_heat} W, expected {post_melt_heat_w} W"
+    );
+    assert!((committed_thermal - post_melt_heat_w).abs() < 1e-6);
+    assert!(raw_coil_heat_w > post_melt_heat_w);
+    assert!(
+        (committed_extra - defrost_power_w).abs() < 1e-9,
+        "defrost power must follow the 0.1528 DefrostEIR draw: got \
+         {committed_extra} W, expected {defrost_power_w} W"
+    );
+    let observed_m_pwr = (committed_compressor - committed_extra) / p0_w;
+    assert!(
+        (observed_m_pwr - m_pwr).abs() < 1e-12,
+        "ordinary compressor power must equal P0 * M_pwr: got M_pwr {observed_m_pwr}, \
+         expected {m_pwr}"
+    );
+    assert!(
+        (committed_compressor - total_power_w).abs() < 1e-6,
+        "total compressor power must equal ordinary plus defrost: got \
+         {committed_compressor} W, expected {total_power_w} W"
+    );
+    assert!((committed_electric - total_power_w).abs() < 1e-6);
+    assert!(
+        (committed_cop - cop).abs() < 1e-9,
+        "COP must be post-melt heat over total power: got {committed_cop}, expected {cop}"
     );
 }
