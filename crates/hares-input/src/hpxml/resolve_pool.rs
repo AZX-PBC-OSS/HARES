@@ -420,10 +420,21 @@ fn resolve_permanent_spas(
                     .into(),
             });
         }
+        let Some(attached_el) = attached else {
+            return Err(HpxmlError::InvalidField {
+                path: "PermanentSpa",
+                system_kind: "PermanentSpa",
+                system_id: element_id(spa).unwrap_or_else(|| "unknown".to_string()),
+                value_received: "<absent>".to_string(),
+                reason: "a PermanentSpa declares no load source; declare AttachedToPool or \
+                         direct Pumps or Heater loads"
+                    .into(),
+            });
+        };
         let Some(loads) = resolve_local_ref(spa, &ATTACHED_TO_POOL, pool_equipment) else {
-            let idref = spa
-                .child(&ATTACHED_TO_POOL)
-                .and_then(|a| a.attrs.get("idref"))
+            let idref = attached_el
+                .attrs
+                .get("idref")
                 .map(|s| s.as_str())
                 .unwrap_or("<absent>")
                 .to_string();
@@ -1187,8 +1198,8 @@ mod tests {
             assert!(
                 matches!(err, HpxmlError::InvalidField { .. })
                     && !message.contains("AttachedToPool")
-                    && (message.contains(expected_id) || message.contains("PermanentSpa")),
-                "{label}: error must report the unresolved direct load without blaming AttachedToPool, got: {message}"
+                    && message.contains(expected_id),
+                "{label}: error must report the unresolved direct load naming {expected_id} without blaming AttachedToPool, got: {message}"
             );
             assert!(
                 specs.is_empty(),
@@ -1226,11 +1237,80 @@ mod tests {
             "standalone direct-load failure must not blame absent AttachedToPool, got: {message}"
         );
         assert!(
-            message.contains("Pump")
-                && (message.contains("PermanentSpa1Pump") || message.contains("PermanentSpa1")),
-            "standalone direct-load failure must report the direct pump path and system id, got: {message}"
+            message.contains("Pump") && message.contains("PermanentSpa1Pump"),
+            "standalone direct-load failure must report the direct pump path and pump id, got: {message}"
         );
         assert!(specs.is_empty());
+    }
+
+    #[test]
+    fn permanent_spa_with_no_load_source_reports_distinct_error_through_public_resolver() {
+        let empty_spa = parse_building(&pool_document(
+            "<Spas><PermanentSpa><SystemIdentifier id=\"EmptySpa1\"/></PermanentSpa></Spas>",
+        ))
+        .expect("parse building");
+        let err = super::super::equipment::resolve_equipment(
+            &empty_spa,
+            None,
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut Vec::new(),
+        )
+        .expect_err("an empty PermanentSpa must fail closed without blaming AttachedToPool");
+        assert!(
+            matches!(
+                err,
+                HpxmlError::InvalidField {
+                    path: "PermanentSpa",
+                    system_kind: "PermanentSpa",
+                    ..
+                }
+            ),
+            "expected InvalidField on PermanentSpa, got: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("EmptySpa1") && message.contains("declares no load source"),
+            "error must name EmptySpa1 and report no load source, got: {message}"
+        );
+        assert!(
+            !message.contains("PermanentSpa/AttachedToPool"),
+            "empty spa error must not report the AttachedToPool path, got: {message}"
+        );
+
+        let missing_ref = parse_building(&pool_document(
+            "<Spas><PermanentSpa><SystemIdentifier id=\"AttachedSpa1\"/>\
+             <AttachedToPool idref=\"MissingPool\"/></PermanentSpa></Spas>",
+        ))
+        .expect("parse building");
+        let ref_err = super::super::equipment::resolve_equipment(
+            &missing_ref,
+            None,
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut Vec::new(),
+        )
+        .expect_err("an unresolved AttachedToPool idref must fail closed");
+        assert!(
+            matches!(
+                ref_err,
+                HpxmlError::InvalidField {
+                    path: "PermanentSpa/AttachedToPool",
+                    system_kind: "PermanentSpa",
+                    ..
+                }
+            ),
+            "expected InvalidField on PermanentSpa/AttachedToPool, got: {ref_err:?}"
+        );
+        let ref_message = ref_err.to_string();
+        assert!(
+            ref_message.contains("AttachedSpa1")
+                && ref_message.contains("MissingPool")
+                && ref_message.contains("AttachedToPool"),
+            "unresolved attachment error must name spa, idref, and AttachedToPool, got: {ref_message}"
+        );
     }
 
     #[test]
@@ -1732,6 +1812,7 @@ mod tests {
                     <ConditionedFloorArea units="m2">200</ConditionedFloorArea>
                     <ConditionedBuildingVolume units="m3">500</ConditionedBuildingVolume>
                     <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                    <NumberofBedrooms>3</NumberofBedrooms>
                   </BuildingConstruction>
                 </BuildingSummary>
                 <Enclosure><Walls /></Enclosure>

@@ -743,8 +743,32 @@ impl IdealHvac {
         self.last_delivered_capacity_w = capacity_w;
         self.last_fan_heat_w = fan_power_w;
         self.last_operating_mode = operating_mode;
+        self.publish_telemetry_and_core_output(IdealHvacPublishedStep {
+            capacity_w,
+            fan_heat_w: fan_power_w,
+            fan_w,
+            reactive_power_var,
+            operating_mode,
+            cap_ratio,
+            eir_ratio,
+        });
+
+        #[cfg(feature = "observe")]
+        {
+            tracing::debug!(
+                end_use_after_step = self.descriptor.end_use.as_str(),
+                capacity_w = capacity_w,
+                fsm_mode = ?self.thermostat_fsm.mode,
+                "IdealHvac::step() end-use after step"
+            );
+        }
+
+        Ok(())
+    }
+
+    fn publish_telemetry_and_core_output(&mut self, step: IdealHvacPublishedStep) {
         let (thermal_w, sensible_cooling_w, latent_cooling_w) =
-            Self::thermal_flows_for_delivered(capacity_w, self.shr, fan_power_w);
+            Self::thermal_flows_for_delivered(step.capacity_w, self.shr, step.fan_heat_w);
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.thermal_output_w,
             tk::THERMAL_OUTPUT_W,
@@ -754,28 +778,25 @@ impl IdealHvac {
         // AirConditioner) so cross-equipment diagnostics can sum without sign
         // correction. THERMAL_OUTPUT_W carries the signed value for callers that
         // need sign-aware net output.
-        if capacity_w < 0.0 {
-            self.telemetry.set_existing_cached(
-                &mut self.telemetry_caches.coil_sensible_cooling_w,
-                tk::COIL_SENSIBLE_COOLING_W,
-                (capacity_w * self.shr).abs(),
-            );
+        let coil_sensible_cooling_w = if step.capacity_w < 0.0 {
+            (step.capacity_w * self.shr).abs()
         } else {
-            self.telemetry.set_existing_cached(
-                &mut self.telemetry_caches.coil_sensible_cooling_w,
-                tk::COIL_SENSIBLE_COOLING_W,
-                0.0,
-            );
-        }
+            0.0
+        };
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.coil_sensible_cooling_w,
+            tk::COIL_SENSIBLE_COOLING_W,
+            coil_sensible_cooling_w,
+        );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.fan_heat_w,
             tk::FAN_HEAT_W,
-            fan_power_w,
+            step.fan_heat_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.operating_mode,
             tk::OPERATING_MODE,
-            operating_mode.as_code(),
+            step.operating_mode.as_code(),
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.ideal_capacity_w,
@@ -796,12 +817,15 @@ impl IdealHvac {
             tk::CURRENT_TARGET_C,
             self.current_target_c,
         );
-        self.telemetry
-            .set_existing_cached(&mut self.telemetry_caches.fan_kw, tk::FAN_KW, fan_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fan_kw,
+            tk::FAN_KW,
+            step.fan_w,
+        );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.reactive_power_kvar,
             tk::REACTIVE_POWER_KVAR,
-            reactive_power_var,
+            step.reactive_power_var,
         );
         let sp = self.thermostat_fsm.effective_setpoints();
         self.telemetry.set_existing_cached(
@@ -828,18 +852,23 @@ impl IdealHvac {
             tk::SCHEDULE_COOLING_SETPOINT_C,
             schedule_stage.cooling_c,
         );
-        if let Some(ref rt) = self.thermostat_fsm.runtime_setpoints {
-            self.telemetry.set_existing_cached(
-                &mut self.telemetry_caches.runtime_heating_setpoint_c,
-                tk::RUNTIME_HEATING_SETPOINT_C,
-                rt.heating_c.unwrap_or(0.0),
-            );
-            self.telemetry.set_existing_cached(
-                &mut self.telemetry_caches.runtime_cooling_setpoint_c,
-                tk::RUNTIME_COOLING_SETPOINT_C,
-                rt.cooling_c.unwrap_or(0.0),
-            );
-        }
+        let (rt_heat_c, rt_cool_c) = self
+            .thermostat_fsm
+            .runtime_setpoints
+            .as_ref()
+            .map_or((0.0, 0.0), |rt| {
+                (rt.heating_c.unwrap_or(0.0), rt.cooling_c.unwrap_or(0.0))
+            });
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.runtime_heating_setpoint_c,
+            tk::RUNTIME_HEATING_SETPOINT_C,
+            rt_heat_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.runtime_cooling_setpoint_c,
+            tk::RUNTIME_COOLING_SETPOINT_C,
+            rt_cool_c,
+        );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.hvac_heating_capacity_w,
             tk::HVAC_HEATING_CAPACITY_W,
@@ -853,45 +882,33 @@ impl IdealHvac {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.cap_ratio,
             tk::CAP_RATIO,
-            cap_ratio,
+            step.cap_ratio,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.eir_ratio,
             tk::EIR_RATIO,
-            eir_ratio,
+            step.eir_ratio,
         );
         // Ideal HVAC tracks a single active target temperature; always populate
         // setpoint_c from current_target_c (HAS_SETPOINT requires Some per contract).
         let active_setpoint_c = self.current_target_c;
         self.core_output = CoreOutput {
             flows: CoreFlows {
-                electric_w: Some(ElectricPower::Consumption(fan_w)),
-                reactive_power_var: Some(reactive_power_var),
+                electric_w: Some(ElectricPower::Consumption(step.fan_w)),
+                reactive_power_var: Some(step.reactive_power_var),
                 fuel_w: None,
                 thermal_output_w: Some(thermal_w),
                 sensible_cooling_w,
                 latent_cooling_w,
             },
             state: CoreState {
-                operating_mode: Some(operating_mode),
+                operating_mode: Some(step.operating_mode),
                 soc: None,
                 speed_index: None,
                 setpoint_c: Some(active_setpoint_c),
             },
             performance: CorePerformance::default(),
         };
-
-        #[cfg(feature = "observe")]
-        {
-            tracing::debug!(
-                end_use_after_step = self.descriptor.end_use.as_str(),
-                capacity_w = capacity_w,
-                fsm_mode = ?self.thermostat_fsm.mode,
-                "IdealHvac::step() end-use after step"
-            );
-        }
-
-        Ok(())
     }
 
     /// Restrict a signed ideal request to the direction allowed by the cached
@@ -1560,35 +1577,27 @@ impl Equipment for IdealHvac {
         let _ = self.control_error.take();
         self.thermostat_fsm
             .restore_hysteresis(decoded.thermostat_hysteresis_c)?;
-        // Rebuild the restore-instant output from the source step's persisted
-        // delivered capacity, fan heat, and operating mode. Persisting the
-        // final served values instead of re-deriving them from
-        // `ideal_capacity_w` keeps both ideal and curve-corrected non-ideal
-        // steps (and partial bus availability) bit-for-bit without assuming
-        // which path the source step took. Electric fan power is transient and
-        // publishes as 0; the restored output satisfies `validate_core_contract`.
-        let (thermal_w, sensible_cooling_w, latent_cooling_w) = Self::thermal_flows_for_delivered(
-            decoded.delivered_capacity_w,
-            self.shr,
-            decoded.fan_heat_w,
-        );
-        self.core_output = CoreOutput {
-            flows: CoreFlows {
-                electric_w: Some(ElectricPower::Consumption(0.0)),
-                reactive_power_var: Some(0.0),
-                fuel_w: None,
-                thermal_output_w: Some(thermal_w),
-                sensible_cooling_w,
-                latent_cooling_w,
-            },
-            state: CoreState {
-                operating_mode: Some(decoded.operating_mode),
-                soc: None,
-                speed_index: None,
-                setpoint_c: Some(decoded.current_target_c),
-            },
-            performance: CorePerformance::default(),
+        // Rebuild both `core_output` and `telemetry` from the source step's
+        // persisted delivered capacity, fan heat, operating mode, and target
+        // so both published surfaces agree immediately at the restore boundary.
+        // Electric fan power and reactive power are transient and publish as 0;
+        // the restored output satisfies `validate_core_contract`.
+        self.descriptor.end_use = if decoded.delivered_capacity_w > 0.0 {
+            EndUse::HVAC_HEATING
+        } else if decoded.delivered_capacity_w < 0.0 {
+            EndUse::HVAC_COOLING
+        } else {
+            self.descriptor.end_use.clone()
         };
+        self.publish_telemetry_and_core_output(IdealHvacPublishedStep {
+            capacity_w: decoded.delivered_capacity_w,
+            fan_heat_w: decoded.fan_heat_w,
+            fan_w: 0.0,
+            reactive_power_var: 0.0,
+            operating_mode: decoded.operating_mode,
+            cap_ratio: 1.0,
+            eir_ratio: 1.0,
+        });
         Ok(())
     }
 
@@ -1722,6 +1731,16 @@ pub fn register_with_registry(registry: &mut EquipmentRegistry) {
         "Ideal HVAC",
         Box::new(|config| Box::new(IdealHvac::new(config))),
     );
+}
+
+struct IdealHvacPublishedStep {
+    capacity_w: f64,
+    fan_heat_w: f64,
+    fan_w: f64,
+    reactive_power_var: f64,
+    operating_mode: OperatingMode,
+    cap_ratio: f64,
+    eir_ratio: f64,
 }
 
 fn ideal_hvac_default_telemetry() -> Telemetry {
@@ -2262,11 +2281,11 @@ mod tests {
         assert_eq!(ports.thermal[0].sensible_gain_w, 2_500.0);
     }
 
-    /// The v2 checkpoint gate refuses the former payload rather than
-    /// reinterpreting its conflated load-fraction field as the new runtime
+    /// The v3 checkpoint gate refuses the legacy v1 payload rather than
+    /// reinterpreting its conflated load-fraction field as the runtime
     /// control fraction.
     #[test]
-    fn checkpoint_gate_refuses_the_previous_version() {
+    fn checkpoint_gate_refuses_v1_payload() {
         let mut cfg = config("IH");
         cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
         let environment = env(18.0, 300, 0);
@@ -2548,6 +2567,7 @@ mod tests {
                 .unwrap();
             let expected = eq.core_output().flows.clone();
             let expected_mode = eq.core_output().state.operating_mode;
+            let expected_telemetry = eq.telemetry().clone();
             let state = eq.save_state().unwrap();
 
             let mut restored = IdealHvac::new(cfg.clone());
@@ -2586,6 +2606,46 @@ mod tests {
                 restored.core_output().state.operating_mode,
                 expected_mode,
                 "restore must preserve the operating mode published by the source step"
+            );
+            // Telemetry must agree with core_output immediately after restore
+            // across persisted source-step fields while holding transient
+            // electrical draw and reactive power at 0.
+            for (key, label) in [
+                (super::tk::THERMAL_OUTPUT_W, "THERMAL_OUTPUT_W"),
+                (
+                    super::tk::COIL_SENSIBLE_COOLING_W,
+                    "COIL_SENSIBLE_COOLING_W",
+                ),
+                (super::tk::FAN_HEAT_W, "FAN_HEAT_W"),
+                (super::tk::OPERATING_MODE, "OPERATING_MODE"),
+                (super::tk::IDEAL_CAPACITY_W, "IDEAL_CAPACITY_W"),
+                (super::tk::CURRENT_TARGET_C, "CURRENT_TARGET_C"),
+                (super::tk::HEATING_SETPOINT_C, "HEATING_SETPOINT_C"),
+                (super::tk::COOLING_SETPOINT_C, "COOLING_SETPOINT_C"),
+                (
+                    super::tk::HVAC_HEATING_CAPACITY_W,
+                    "HVAC_HEATING_CAPACITY_W",
+                ),
+                (
+                    super::tk::HVAC_COOLING_CAPACITY_W,
+                    "HVAC_COOLING_CAPACITY_W",
+                ),
+            ] {
+                assert_opt_f64_bits_eq(
+                    restored.telemetry().get(key),
+                    expected_telemetry.get(key),
+                    label,
+                );
+            }
+            assert_eq!(
+                restored.telemetry().get(super::tk::FAN_KW),
+                Some(0.0),
+                "transient electric fan power publishes as 0 on restore"
+            );
+            assert_eq!(
+                restored.telemetry().get(super::tk::REACTIVE_POWER_KVAR),
+                Some(0.0),
+                "transient reactive power publishes as 0 on restore"
             );
             if capacity_w < 0.0 {
                 // The inversion actually fired: the restored fan-inclusive net

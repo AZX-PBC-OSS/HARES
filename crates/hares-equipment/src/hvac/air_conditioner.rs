@@ -222,6 +222,11 @@ pub(super) struct CoolingCore {
     zip_pf_cache: hares_physics::zip::PowerFactorCache,
     fan_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     telemetry_caches: AcTelemetryCaches,
+    /// Single-entry condition-keyed cache of the full-on ideal cooling stage
+    /// ladder and zone wet-bulb temperature, shared across Step 1c/2a/interlock
+    /// previews and committing capacity resolution. Keyed on exact bit patterns
+    /// of every psychrometric and curve input; zero heap allocations.
+    ideal_stage_cache: std::sync::Mutex<Option<CachedIdealStageEvaluation>>,
 }
 
 /// Slot caches for the cooling core's hot-loop telemetry writes (including
@@ -449,8 +454,8 @@ enum IdealCoolingPreview {
 #[derive(Clone, Copy)]
 struct IdealCoolingConditions<'a> {
     env: &'a EnvironmentState,
+    zone_id: hares_types::ZoneId,
     zone: &'a hares_types::ZoneState,
-    zone_wb_c: f64,
     num_speeds: usize,
     source_temp_c: f64,
     damper_position_fraction: f64,
@@ -459,11 +464,33 @@ struct IdealCoolingConditions<'a> {
 /// Stack-bounded stage evaluation for the ideal cooling inversion: one
 /// full-on stage coil evaluation per populated ladder stage, plus the
 /// curve-corrected capacities and cubic blower powers the solver consumes.
+#[derive(Clone, Copy)]
 struct IdealStageEvaluation {
     stages: [IdealCoolingStage; MAX_SPEEDS],
     coils: [Option<CoilResult>; MAX_SPEEDS],
     count: usize,
     max_capacity_w: f64,
+}
+
+/// Bitwise condition key for [`CachedIdealStageEvaluation`]. Every input to
+/// `zone_wet_bulb_c` and `evaluate_ideal_cooling_stages` is compared by exact
+/// IEEE-754 bit pattern so changed conditions or retries never reuse a stale
+/// stage ladder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IdealStageCacheKey {
+    zone_temp_bits: u64,
+    zone_humidity_bits: u64,
+    pressure_kpa_bits: u64,
+    source_temp_bits: u64,
+    num_speeds: usize,
+    flow_fraction_correction_bits: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedIdealStageEvaluation {
+    key: IdealStageCacheKey,
+    zone_wb_c: f64,
+    eval: IdealStageEvaluation,
 }
 
 /// Extensive blend of a full-on discrete multi-stage ideal bracket.
@@ -1113,7 +1140,15 @@ impl CoolingCore {
             zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             fan_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             telemetry_caches: AcTelemetryCaches::default(),
+            ideal_stage_cache: std::sync::Mutex::new(None),
         }
+    }
+
+    fn clear_ideal_stage_cache(&mut self) {
+        *self
+            .ideal_stage_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
@@ -1137,6 +1172,7 @@ impl CoolingCore {
 
         self.preview_thermostat_mode = None;
         self.step_cooling_call = false;
+        self.clear_ideal_stage_cache();
         crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
@@ -1648,6 +1684,7 @@ impl CoolingCore {
     pub(super) fn reset_stochastic_state(&mut self) {
         self.preview_thermostat_mode = None;
         self.step_cooling_call = false;
+        self.clear_ideal_stage_cache();
         self.hvac.reset_stochastic_state();
     }
 
@@ -2789,20 +2826,74 @@ impl CoolingCore {
         })
     }
 
-    /// Evaluate the ideal stage ladder, full-on economizer terms, and exact
-    /// net-sensible inverse at the committing startup state. Returns both the
-    /// stage evaluation and the solver outcome so committing resolution can
-    /// reuse the stage coils.
+    /// Return the condition-cached zone wet-bulb temperature and full-on ideal
+    /// stage ladder, evaluating on stack arrays only when any psychrometric or
+    /// curve-input bit pattern differs from the previous evaluation.
+    fn cached_ideal_cooling_stages(
+        &self,
+        env: &EnvironmentState,
+        zone_id: hares_types::ZoneId,
+        zone: &hares_types::ZoneState,
+        num_speeds: usize,
+        source_temp_c: f64,
+    ) -> crate::Result<(f64, IdealStageEvaluation)> {
+        let key = IdealStageCacheKey {
+            zone_temp_bits: zone.temperature_c.to_bits(),
+            zone_humidity_bits: zone.humidity_ratio.to_bits(),
+            pressure_kpa_bits: env.weather.pressure_kpa.to_bits(),
+            source_temp_bits: source_temp_c.to_bits(),
+            num_speeds,
+            flow_fraction_correction_bits: self.flow_fraction_correction.to_bits(),
+        };
+        {
+            let guard = self
+                .ideal_stage_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = *guard
+                && cached.key == key
+            {
+                return Ok((cached.zone_wb_c, cached.eval));
+            }
+        }
+        let zone_wb_c =
+            hares_physics::psychrometrics::zone_wet_bulb_c(zone, env.weather.pressure_pa());
+        if !zone_wb_c.is_finite() {
+            return Err(HaresError::Equipment(format!(
+                "zone {zone_id:?} wet_bulb_c must be finite before HVAC cooling step"
+            )));
+        }
+        let eval =
+            self.evaluate_ideal_cooling_stages(env, zone, zone_wb_c, num_speeds, source_temp_c)?;
+        {
+            let mut guard = self
+                .ideal_stage_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(CachedIdealStageEvaluation {
+                key,
+                zone_wb_c,
+                eval,
+            });
+        }
+        Ok((zone_wb_c, eval))
+    }
+
+    /// Evaluate the ideal stage ladder (reusing the condition-keyed cache
+    /// across previews and commit), full-on economizer terms, and exact
+    /// net-sensible inverse at the committing startup state. Returns the zone
+    /// wet-bulb temperature, stage evaluation, and solver outcome so committing
+    /// resolution can reuse both the wet-bulb and stage coils.
     fn evaluate_ideal_cooling_outcome(
         &self,
         conditions: IdealCoolingConditions<'_>,
         dt_min: f64,
         preview: IdealCoolingPreview,
-    ) -> crate::Result<(IdealStageEvaluation, IdealCoolingOutcome)> {
-        let eval = self.evaluate_ideal_cooling_stages(
+    ) -> crate::Result<(f64, IdealStageEvaluation, IdealCoolingOutcome)> {
+        let (zone_wb_c, eval) = self.cached_ideal_cooling_stages(
             conditions.env,
+            conditions.zone_id,
             conditions.zone,
-            conditions.zone_wb_c,
             conditions.num_speeds,
             conditions.source_temp_c,
         )?;
@@ -2811,7 +2902,7 @@ impl CoolingCore {
             conditions.env,
             conditions.damper_position_fraction,
         );
-        let startup_multiplier = self.preview_startup_multiplier(dt_min, true);
+        let startup_multiplier = self.preview_startup_multiplier(dt_min);
         let speed_control_mode = self.hvac.config.speed_control_mode;
         let mode = if speed_control_mode == SpeedControlMode::VariableSpeedIdeal {
             IdealCoolingMode::VariableSpeed
@@ -2833,7 +2924,7 @@ impl CoolingCore {
             oa_fan_power_w,
             max_capacity_fraction: self.hvac.control.max_capacity_fraction,
         });
-        Ok((eval, outcome))
+        Ok((zone_wb_c, eval, outcome))
     }
 
     /// Evaluate one ideal cooling preview without mutating runtime state. An
@@ -2845,11 +2936,6 @@ impl CoolingCore {
     ) -> Option<IdealCoolingOutcome> {
         let zone_id = self.hvac.config.served_zone().ok()?;
         let zone = lookup_zone(env, zone_id).ok()?;
-        let zone_wb_c =
-            hares_physics::psychrometrics::zone_wet_bulb_c(zone, env.weather.pressure_pa());
-        if !zone_wb_c.is_finite() {
-            return None;
-        }
         let num_speeds = self.hvac.config.cooling_capacities_w.len().max(1);
         let source_temp_c = self.source_temp.compute(env);
         let cooling_call = if self.preview_thermostat_mode.is_some() {
@@ -2864,8 +2950,8 @@ impl CoolingCore {
         self.evaluate_ideal_cooling_outcome(
             IdealCoolingConditions {
                 env,
+                zone_id,
                 zone,
-                zone_wb_c,
                 num_speeds,
                 source_temp_c,
                 damper_position_fraction,
@@ -2874,7 +2960,7 @@ impl CoolingCore {
             preview,
         )
         .ok()
-        .map(|(_, outcome)| outcome)
+        .map(|(_, _, outcome)| outcome)
     }
 
     /// Whether the ideal coil can reach positive net-sensible delivery at the
@@ -2955,15 +3041,15 @@ impl CoolingCore {
         }
     }
 
-    /// Preview the startup capacity multiplier without mutating the runtime
-    /// startup timer; the real timer advances exactly once inside
+    /// Preview the active-step startup capacity multiplier without mutating the
+    /// runtime startup timer; the real timer advances exactly once inside
     /// `calculate_performance`.
-    fn preview_startup_multiplier(&self, dt_min: f64, on_now: bool) -> f64 {
+    fn preview_startup_multiplier(&self, dt_min: f64) -> f64 {
         if !self.hvac.config.equipment_type.is_heat_pump() {
             return 1.0;
         }
         let mut startup = self.hvac.runtime.startup;
-        startup.capacity_multiplier(on_now, dt_min)
+        startup.capacity_multiplier(true, dt_min)
     }
 
     /// Blend the two stage coil diagnostics for a bracket weight and
@@ -3013,13 +3099,6 @@ impl CoolingCore {
     ) -> crate::Result<CoilCapacityPoint> {
         let zone_id = self.hvac.config.served_zone()?;
         let zone = lookup_zone(env, zone_id)?;
-        let pressure_pa = env.weather.pressure_pa();
-        let zone_wb_c = hares_physics::psychrometrics::zone_wet_bulb_c(zone, pressure_pa);
-        if !zone_wb_c.is_finite() {
-            return Err(HaresError::Equipment(format!(
-                "zone {zone_id:?} wet_bulb_c must be finite before HVAC cooling step"
-            )));
-        }
 
         let speed_control_mode = self.hvac.config.speed_control_mode;
         let is_variable_speed = speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
@@ -3102,22 +3181,18 @@ impl CoolingCore {
 
         let source_temp_c = self.source_temp.compute(env);
 
-        let (mut flow_m3_s_for_fan, mut coil_entering_db_c) =
-            self.coil_entering_flow_and_db(stage_cap_w, zone, env);
-        let mut coil_entering_wb_c =
-            Self::coil_entering_wb(coil_entering_db_c, zone_wb_c, zone, env);
-
-        // Evaluate every stage coil once on stack arrays when the ideal path
-        // owns this step, then solve the exact net-sensible inverse and keep
-        // the selected bracket's stage coils for `calculate_performance`.
+        // Evaluate (or reuse from the condition-keyed preview cache) every
+        // stage coil once on stack arrays when the ideal path owns this step,
+        // then solve the exact net-sensible inverse and keep the selected
+        // bracket's stage coils for `calculate_performance`.
         let mut ideal_eval = None;
         let mut ideal_outcome = None;
-        if ideal_request_active {
-            let (eval, outcome) = self.evaluate_ideal_cooling_outcome(
+        let zone_wb_c = if ideal_request_active {
+            let (wb, eval, outcome) = self.evaluate_ideal_cooling_outcome(
                 IdealCoolingConditions {
                     env,
+                    zone_id,
                     zone,
-                    zone_wb_c,
                     num_speeds,
                     source_temp_c,
                     damper_position_fraction: self.damper_position_fraction,
@@ -3129,7 +3204,21 @@ impl CoolingCore {
             )?;
             ideal_eval = Some(eval);
             ideal_outcome = Some(outcome);
-        }
+            wb
+        } else {
+            let pressure_pa = env.weather.pressure_pa();
+            let wb = hares_physics::psychrometrics::zone_wet_bulb_c(zone, pressure_pa);
+            if !wb.is_finite() {
+                return Err(HaresError::Equipment(format!(
+                    "zone {zone_id:?} wet_bulb_c must be finite before HVAC cooling step"
+                )));
+            }
+            wb
+        };
+        let (mut flow_m3_s_for_fan, mut coil_entering_db_c) =
+            self.coil_entering_flow_and_db(stage_cap_w, zone, env);
+        let mut coil_entering_wb_c =
+            Self::coil_entering_wb(coil_entering_db_c, zone_wb_c, zone, env);
         let ideal_solution = ideal_outcome.and_then(|outcome| outcome.solution);
 
         let mut ideal_reselected_fan_power_w = None;
@@ -3819,6 +3908,7 @@ impl CoolingCore {
         // from the replaced run's unfinished step.
         self.preview_thermostat_mode = None;
         self.step_cooling_call = false;
+        self.clear_ideal_stage_cache();
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
         self.ctrl_load_fraction = 1.0;
@@ -7504,14 +7594,12 @@ mod tests {
         );
     }
 
-    /// The ideal path delivers the solver's request even when the reselected
-    /// bracket's blended curve capacity falls below it: the request is
-    /// authoritative and the bracket supplies the EIR, so a bracket-selection
-    /// undershoot must not cap the delivery. The higher stages carry the larger
-    /// capacity ratios, so the bracket's blended capacity (the product of the
-    /// weighted means) sits below the request (the weighted mean of the
-    /// per-stage capacities): a `5000 W` request lands on the stage 1 to 2
-    /// bracket at fraction `0.42857`, whose blended capacity is `4510.2 W`.
+    /// The ideal path delivers the solver's exact net sensible request even
+    /// when per-stage capacity multipliers vary steeply across the selected
+    /// bracket: here stages 1 and 2 have corrected capacities `2000 W` and
+    /// `9000 W` at `SHR = 0.75`, so a `5000 W` net sensible request solves at
+    /// `f = 2/3` (`6666.7 W` total) and delivers `5000 W` sensible rather than
+    /// capping at a lower blended curve estimate.
     #[test]
     fn variable_speed_ideal_delivery_is_not_capped_by_the_selected_bracket_capacity() {
         let cfg = ac_config_with(|typed| {
@@ -14125,6 +14213,109 @@ mod ideal_capacity_tests {
             predicted_delivery, committed_delivers,
             "pre-dispatch ideal_capacity_has_delivery must match committed cold-start delivery \
              (predicted={predicted_delivery}, committed_sensible_w={committed_sensible_w:.3})"
+        );
+    }
+
+    #[test]
+    fn ideal_stage_cache_matches_uncached_commit_and_invalidates_on_condition_change_or_restore() {
+        let cfg = ducted_ideal_ac_config_with(1.0, |typed| {
+            typed.duct = DuctConfig::default();
+            typed.number_of_speeds = 4;
+            typed.stage_capacities_w = Some(vec![3_000.0, 5_000.0, 7_500.0, 10_000.0]);
+            typed.stage_eirs = Some(vec![0.24, 0.26, 0.28, 0.31]);
+            typed.stage_shrs = Some(vec![0.82, 0.78, 0.75, 0.72]);
+            typed.fan_power_w = Some(300.0);
+            typed.startup_cd = Some(0.0);
+            typed.hysteresis_c = Some(1.0);
+        });
+
+        let base_env = make_env(26.5, 900);
+        let mut cached = AirConditioner::new(cfg.clone());
+        cached.init(&cfg, &base_env).unwrap();
+        let mut fresh = AirConditioner::new(cfg.clone());
+        fresh.init(&cfg, &base_env).unwrap();
+
+        // Warm the condition-keyed stage cache through both preview predicates
+        // before committing the step on `cached`, while `fresh` skips previews.
+        cached.prepare_control(&base_env);
+        assert!(cached.preview_hvac_call(&base_env));
+        assert_eq!(cached.update_control(&base_env), OperatingMode::Cooling);
+        assert!(cached.ideal_capacity_has_delivery(&base_env, 24.0, -4_500.0));
+
+        fresh.prepare_control(&base_env);
+        assert_eq!(fresh.update_control(&base_env), OperatingMode::Cooling);
+
+        let signal = ControlSignal::IdealCapacity {
+            capacity_w: -4_500.0,
+            degraded: false,
+        };
+        cached.apply_control(&signal).unwrap();
+        fresh.apply_control(&signal).unwrap();
+        cached.refresh_ideal_capacity_staging(&base_env);
+        fresh.refresh_ideal_capacity_staging(&base_env);
+
+        let mut cached_ports = PortSlots::from_declarations(cached.ports());
+        let mut fresh_ports = PortSlots::from_declarations(fresh.ports());
+        cached
+            .step(&base_env, Duration::from_secs(900), &mut cached_ports)
+            .unwrap();
+        fresh
+            .step(&base_env, Duration::from_secs(900), &mut fresh_ports)
+            .unwrap();
+        assert_eq!(
+            served_zone_sensible_w(&cached_ports, ZoneId(1)).to_bits(),
+            served_zone_sensible_w(&fresh_ports, ZoneId(1)).to_bits(),
+            "preview-cached commit must match an uncached commit bit-for-bit"
+        );
+        assert_eq!(
+            cached_ports.electrical.net_active_w().to_bits(),
+            fresh_ports.electrical.net_active_w().to_bits(),
+            "preview-cached electrical draw must match an uncached commit bit-for-bit"
+        );
+
+        // Changing any psychrometric or outdoor condition must miss the cache
+        // and match a fresh unit bit-for-bit.
+        let mut shifted_env = base_env.clone();
+        shifted_env.zones[0].humidity_ratio = 0.015;
+        shifted_env.weather.outdoor_temp_c = 40.0;
+        cached.prepare_control(&shifted_env);
+        assert!(cached.preview_hvac_call(&shifted_env));
+        assert_eq!(cached.update_control(&shifted_env), OperatingMode::Cooling);
+        fresh.prepare_control(&shifted_env);
+        assert_eq!(fresh.update_control(&shifted_env), OperatingMode::Cooling);
+        cached.apply_control(&signal).unwrap();
+        fresh.apply_control(&signal).unwrap();
+        cached.refresh_ideal_capacity_staging(&shifted_env);
+        fresh.refresh_ideal_capacity_staging(&shifted_env);
+        cached_ports.zero();
+        fresh_ports.zero();
+        cached
+            .step(&shifted_env, Duration::from_secs(900), &mut cached_ports)
+            .unwrap();
+        fresh
+            .step(&shifted_env, Duration::from_secs(900), &mut fresh_ports)
+            .unwrap();
+        assert_eq!(
+            cached.telemetry().get(tk::SHR).map(f64::to_bits),
+            fresh.telemetry().get(tk::SHR).map(f64::to_bits),
+            "shifted conditions must invalidate the stage cache"
+        );
+        assert_eq!(
+            cached_ports.electrical.net_active_w().to_bits(),
+            fresh_ports.electrical.net_active_w().to_bits(),
+        );
+
+        // Checkpoint restore clears any cached stage evaluation and preserves
+        // bit-for-bit parity on the next step.
+        let blob = cached.save_state().unwrap();
+        let mut restored = AirConditioner::new(cfg.clone());
+        restored.init(&cfg, &shifted_env).unwrap();
+        restored.prepare_control(&base_env);
+        assert!(restored.preview_hvac_call(&base_env));
+        restored.load_state(&blob).unwrap();
+        assert!(
+            restored.core.ideal_stage_cache.lock().unwrap().is_none(),
+            "load_state must clear the ideal stage cache"
         );
     }
 

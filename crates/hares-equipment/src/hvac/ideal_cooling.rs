@@ -160,180 +160,112 @@ pub(super) fn solve_ideal_cooling(inputs: &IdealCoolingInputs<'_>) -> IdealCooli
                 max_net_sensible_w: cycle.max_net_sensible_w,
             }
         }
-        IdealCoolingMode::VariableSpeed => {
-            let stage0 = stages[0];
-            let cycle_ceiling = inputs.startup_multiplier * cap_pre_startup;
-            let cycle = solve_cycling(stage0, inputs, cycle_ceiling, request_w);
-            let mut max_net = cycle.max_net_sensible_w;
-            let mut saturated_best = cycle
-                .solution
-                .filter(|solution| solution.net_sensible_w > 0.0);
+        IdealCoolingMode::VariableSpeed => solve_multi_stage_ideal(
+            BracketBlend::IntensiveShr,
+            stages,
+            cap_pre_startup,
+            inputs,
+            request_w,
+        ),
+        IdealCoolingMode::Discrete => solve_multi_stage_ideal(
+            BracketBlend::CapacityWeightedShr,
+            stages,
+            cap_pre_startup,
+            inputs,
+            request_w,
+        ),
+    }
+}
 
-            if stages.len() > 1 {
-                let mut best_bracket_max: Option<(f64, f64, usize)> = None;
-                for lo in 0..stages.len() - 1 {
-                    let bracket = (stages[lo], stages[lo + 1]);
-                    let (bracket_max, f_at_max) =
-                        variable_bracket_max_net(bracket, cap_pre_startup, inputs);
-                    if bracket_max > max_net {
-                        max_net = bracket_max;
-                    }
-                    if bracket_max > 0.0
-                        && best_bracket_max.is_none_or(|(best, _, _)| bracket_max > best)
-                    {
-                        best_bracket_max = Some((bracket_max, f_at_max, lo));
-                    }
-                }
+/// How an adjacent-stage bracket blends coil SHR across the stage weight `f`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BracketBlend {
+    /// Variable-speed ideal: intensive linear SHR interpolation
+    /// `s(f) = (1 - f) * s_lo + f * s_hi`.
+    IntensiveShr,
+    /// Discrete multi-stage ideal: capacity-weighted extensive SHR
+    /// `s(f) = ((1 - f) * s_lo * C_lo + f * s_hi * C_hi) / ((1 - f) * C_lo + f * C_hi)`.
+    CapacityWeightedShr,
+}
 
-                if let Some(request_w) = request_w {
-                    if cycle.solution.is_some_and(|solution| {
-                        solution.net_sensible_w + tolerance(request_w) >= request_w
-                    }) {
-                        let solution = cycle.solution;
-                        return IdealCoolingOutcome {
-                            solution,
-                            max_net_sensible_w: max_net.max(0.0),
-                        };
-                    }
-                    // Scan brackets from the lowest stage upward and return
-                    // the first exact root of the piecewise delivery equation
-                    // N(f) = request, with T(f) = startup * min(b(f), cap).
-                    // A bracket can cross the request twice (non-monotonic),
-                    // and the ascending piece and root scans keep the
-                    // lowest-stage crossing.
-                    for lo in 0..stages.len() - 1 {
-                        let bracket = (stages[lo], stages[lo + 1]);
-                        if let Some(frac) = solve_variable_delivery_bracket(
-                            bracket,
-                            cap_pre_startup,
-                            inputs,
-                            request_w,
-                        ) {
-                            let solution = variable_solution(
-                                bracket,
-                                lo,
-                                lo + 1,
-                                frac,
-                                inputs,
-                                cap_pre_startup,
-                            );
-                            return IdealCoolingOutcome {
-                                solution: Some(solution),
-                                max_net_sensible_w: max_net.max(0.0),
-                            };
-                        }
-                    }
-                    // Saturation at the highest reachable point on any bracket.
-                    if let Some((bracket_max, f_at_max, lo)) = best_bracket_max
-                        && saved_better(bracket_max, saturated_best)
-                    {
-                        saturated_best = Some(variable_solution(
-                            (stages[lo], stages[lo + 1]),
-                            lo,
-                            lo + 1,
-                            f_at_max,
-                            inputs,
-                            cap_pre_startup,
-                        ));
-                    }
-                }
+fn solve_multi_stage_ideal(
+    blend: BracketBlend,
+    stages: &[IdealCoolingStage],
+    cap_pre_startup: f64,
+    inputs: &IdealCoolingInputs<'_>,
+    request_w: Option<f64>,
+) -> IdealCoolingOutcome {
+    let stage0 = stages[0];
+    let cycle_ceiling = inputs.startup_multiplier * cap_pre_startup;
+    let cycle = solve_cycling(stage0, inputs, cycle_ceiling, request_w);
+    let mut max_net = cycle.max_net_sensible_w;
+    let mut saturated_best = cycle
+        .solution
+        .filter(|solution| solution.net_sensible_w > 0.0);
+
+    if stages.len() > 1 {
+        let mut best_bracket_max: Option<(f64, f64, usize)> = None;
+        for lo in 0..stages.len() - 1 {
+            let bracket = (stages[lo], stages[lo + 1]);
+            let (bracket_max, f_at_max) = bracket_max_net(blend, bracket, cap_pre_startup, inputs);
+            if bracket_max > max_net {
+                max_net = bracket_max;
             }
-            IdealCoolingOutcome {
-                solution: if request_w.is_some() {
-                    saturated_best
-                } else {
-                    None
-                },
-                max_net_sensible_w: max_net.max(0.0),
+            if bracket_max > 0.0 && best_bracket_max.is_none_or(|(best, _, _)| bracket_max > best) {
+                best_bracket_max = Some((bracket_max, f_at_max, lo));
             }
         }
-        IdealCoolingMode::Discrete => {
-            let stage0 = stages[0];
-            let cycle_ceiling = inputs.startup_multiplier * cap_pre_startup;
-            let cycle = solve_cycling(stage0, inputs, cycle_ceiling, request_w);
-            let mut max_net = cycle.max_net_sensible_w;
-            let mut saturated_best = cycle
-                .solution
-                .filter(|solution| solution.net_sensible_w > 0.0);
 
-            if stages.len() > 1 {
-                let mut best_bracket_max: Option<(f64, f64, usize)> = None;
-                for lo in 0..stages.len() - 1 {
-                    let bracket = (stages[lo], stages[lo + 1]);
-                    let (bracket_max, f_at_max) = bracket_max_net(
-                        bracket,
-                        cap_pre_startup,
-                        inputs,
-                        inputs.economizer_credit_w,
-                    );
-                    if bracket_max > max_net {
-                        max_net = bracket_max;
-                    }
-                    if bracket_max > 0.0
-                        && best_bracket_max.is_none_or(|(best, _, _)| bracket_max > best)
-                    {
-                        best_bracket_max = Some((bracket_max, f_at_max, lo));
-                    }
-                }
-                if let Some(request_w) = request_w
-                    && cycle.solution.is_some_and(|solution| {
-                        solution.net_sensible_w + tolerance(request_w) >= request_w
-                    })
+        if let Some(request_w) = request_w {
+            if cycle
+                .solution
+                .is_some_and(|solution| solution.net_sensible_w + tolerance(request_w) >= request_w)
+            {
+                return IdealCoolingOutcome {
+                    solution: cycle.solution,
+                    max_net_sensible_w: max_net.max(0.0),
+                };
+            }
+            // Scan brackets from the lowest stage upward and return the first
+            // exact root of the piecewise delivery equation `N(f) = request`
+            // with `T(f) = startup * min(b(f), cap)`. On a non-monotonic
+            // bracket the ascending piece and root scans keep the lowest-stage
+            // crossing.
+            for lo in 0..stages.len() - 1 {
+                let bracket = (stages[lo], stages[lo + 1]);
+                if let Some(frac) =
+                    solve_delivery_bracket(blend, bracket, cap_pre_startup, inputs, request_w)
                 {
-                    let solution = cycle.solution;
+                    let solution =
+                        bracket_solution(blend, bracket, lo, lo + 1, frac, inputs, cap_pre_startup);
                     return IdealCoolingOutcome {
-                        solution,
+                        solution: Some(solution),
                         max_net_sensible_w: max_net.max(0.0),
                     };
                 }
-                if let Some(request_w) = request_w {
-                    for lo in 0..stages.len() - 1 {
-                        let bracket = (stages[lo], stages[lo + 1]);
-                        if let Some(frac) = solve_discrete_bracket(
-                            bracket,
-                            cap_pre_startup,
-                            inputs,
-                            inputs.economizer_credit_w,
-                            request_w,
-                        ) {
-                            let solution = discrete_solution(
-                                bracket,
-                                lo,
-                                lo + 1,
-                                frac,
-                                inputs,
-                                cap_pre_startup,
-                            );
-                            return IdealCoolingOutcome {
-                                solution: Some(solution),
-                                max_net_sensible_w: max_net.max(0.0),
-                            };
-                        }
-                    }
-                    if let Some((bracket_max, f_at_max, lo)) = best_bracket_max
-                        && saved_better(bracket_max, saturated_best)
-                    {
-                        let bracket = (stages[lo], stages[lo + 1]);
-                        saturated_best = Some(discrete_solution(
-                            bracket,
-                            lo,
-                            lo + 1,
-                            f_at_max,
-                            inputs,
-                            cap_pre_startup,
-                        ));
-                    }
-                }
             }
-            IdealCoolingOutcome {
-                solution: if request_w.is_some() {
-                    saturated_best
-                } else {
-                    None
-                },
-                max_net_sensible_w: max_net.max(0.0),
+            if let Some((bracket_max, f_at_max, lo)) = best_bracket_max
+                && saved_better(bracket_max, saturated_best)
+            {
+                saturated_best = Some(bracket_solution(
+                    blend,
+                    (stages[lo], stages[lo + 1]),
+                    lo,
+                    lo + 1,
+                    f_at_max,
+                    inputs,
+                    cap_pre_startup,
+                ));
             }
         }
+    }
+    IdealCoolingOutcome {
+        solution: if request_w.is_some() {
+            saturated_best
+        } else {
+            None
+        },
+        max_net_sensible_w: max_net.max(0.0),
     }
 }
 
@@ -490,23 +422,33 @@ fn sorted_unique(points: &mut [f64]) -> ([f64; 4], usize) {
     (unique, count)
 }
 
-fn variable_delivery(
+fn bracket_delivery(
+    blend: BracketBlend,
     bracket: (IdealCoolingStage, IdealCoolingStage),
     cap_pre_startup: f64,
-    startup: f64,
-    econ: f64,
-    oa_fan: f64,
+    inputs: &IdealCoolingInputs<'_>,
     frac: f64,
 ) -> f64 {
     let (low, high) = bracket;
     let b = (1.0 - frac) * low.capacity_w + frac * high.capacity_w;
-    let shr = (1.0 - frac) * low.shr + frac * high.shr;
-    let fan = (1.0 - frac) * low.blower_fan_w + frac * high.blower_fan_w + oa_fan;
-    let total = startup * b.min(cap_pre_startup).max(0.0);
-    delivery_w(total, shr, econ, fan)
+    let fan = (1.0 - frac) * low.blower_fan_w + frac * high.blower_fan_w + inputs.oa_fan_power_w;
+    let shr = match blend {
+        BracketBlend::IntensiveShr => (1.0 - frac) * low.shr + frac * high.shr,
+        BracketBlend::CapacityWeightedShr => {
+            if b <= 0.0 {
+                return -fan;
+            }
+            let sensible_ext =
+                (1.0 - frac) * low.shr * low.capacity_w + frac * high.shr * high.capacity_w;
+            sensible_ext / b
+        }
+    };
+    let total = inputs.startup_multiplier * b.min(cap_pre_startup).max(0.0);
+    delivery_w(total, shr, inputs.economizer_credit_w, fan)
 }
 
-fn variable_solution(
+fn bracket_solution(
+    blend: BracketBlend,
     bracket: (IdealCoolingStage, IdealCoolingStage),
     lo: usize,
     hi: usize,
@@ -517,16 +459,13 @@ fn variable_solution(
     let (low, high) = bracket;
     let f = frac.clamp(0.0, 1.0);
     let blower_full = (1.0 - f) * low.blower_fan_w + f * high.blower_fan_w;
-    let net = variable_delivery(
-        bracket,
-        cap_pre_startup,
-        inputs.startup_multiplier,
-        inputs.economizer_credit_w,
-        inputs.oa_fan_power_w,
-        f,
-    );
+    let net = bracket_delivery(blend, bracket, cap_pre_startup, inputs, f);
     let b = (1.0 - f) * low.capacity_w + f * high.capacity_w;
-    let total_before_startup = b.min(cap_pre_startup).max(0.0);
+    let total_before_startup = if inputs.startup_multiplier > 0.0 {
+        b.min(cap_pre_startup).max(0.0)
+    } else {
+        0.0
+    };
     let (speed_index, speed_frac) = canonicalize_bracket(lo, hi, f);
     IdealCoolingSolution {
         speed_index,
@@ -538,183 +477,6 @@ fn variable_solution(
     }
 }
 
-/// Maximum net sensible delivery on one continuous variable-speed bracket.
-/// Delivery is linear on free-cooling and capped pieces and quadratic on an
-/// uncapped DX+economizer piece, so endpoints, branch crossings, and the
-/// quadratic's stationary point are the only possible maxima.
-fn variable_bracket_max_net(
-    bracket: (IdealCoolingStage, IdealCoolingStage),
-    cap_pre_startup: f64,
-    inputs: &IdealCoolingInputs<'_>,
-) -> (f64, f64) {
-    let (low, high) = bracket;
-    let b0 = low.capacity_w;
-    let b1 = high.capacity_w - low.capacity_w;
-    let s0 = low.shr;
-    let s1 = high.shr - low.shr;
-    let h_slope = high.blower_fan_w - low.blower_fan_w;
-    let startup = inputs.startup_multiplier;
-    let econ = inputs.economizer_credit_w;
-    let (points, count) = bracket_breakpoints(bracket, cap_pre_startup, startup, econ);
-
-    let evaluate = |frac: f64| {
-        variable_delivery(
-            bracket,
-            cap_pre_startup,
-            startup,
-            econ,
-            inputs.oa_fan_power_w,
-            frac.clamp(0.0, 1.0),
-        )
-    };
-    let mut best = f64::NEG_INFINITY;
-    let mut best_f = 0.0_f64;
-    let consider = |frac: f64, best: &mut f64, best_f: &mut f64| {
-        let value = evaluate(frac);
-        if value > *best + ROOT_TOLERANCE {
-            *best = value;
-            *best_f = frac;
-        }
-    };
-
-    for &point in points.iter().take(count) {
-        consider(point, &mut best, &mut best_f);
-    }
-    for pair in points[..count].windows(2) {
-        let lo = pair[0];
-        let hi = pair[1];
-        if hi <= lo {
-            continue;
-        }
-        let mid = 0.5 * (lo + hi);
-        let b_mid = b0 + b1 * mid;
-        let total_mid = startup * b_mid.min(cap_pre_startup).max(0.0);
-        if total_mid <= econ || b_mid > cap_pre_startup {
-            // Free-cooling and capped pieces are linear.
-            continue;
-        }
-        let t0 = startup * b0;
-        let t1 = startup * b1;
-        let quadratic = s1 * t1;
-        if quadratic.abs() <= LINEAR_EPSILON {
-            continue;
-        }
-        let linear = s1 * (t0 - econ) + s0 * t1 - h_slope;
-        let frac = -linear / (2.0 * quadratic);
-        if frac.is_finite() && frac > lo && frac < hi {
-            consider(frac, &mut best, &mut best_f);
-        }
-    }
-    if best.is_finite() && best > 0.0 {
-        (best, best_f)
-    } else {
-        (0.0, 0.0)
-    }
-}
-
-/// Solve `N(f) = request` on one variable-speed bracket when the signed
-/// endpoints do not select a closing bracket. Each free-cooling or capped
-/// piece is linear; each uncapped DX+economizer piece is quadratic.
-fn solve_variable_delivery_bracket(
-    bracket: (IdealCoolingStage, IdealCoolingStage),
-    cap_pre_startup: f64,
-    inputs: &IdealCoolingInputs<'_>,
-    request_w: f64,
-) -> Option<f64> {
-    let (low, high) = bracket;
-    let b0 = low.capacity_w;
-    let b1 = high.capacity_w - low.capacity_w;
-    let s0 = low.shr;
-    let s1 = high.shr - low.shr;
-    let h0 = low.blower_fan_w + inputs.oa_fan_power_w;
-    let h1 = high.blower_fan_w - low.blower_fan_w;
-    let startup = inputs.startup_multiplier;
-    let econ = inputs.economizer_credit_w;
-    let (points, count) = bracket_breakpoints(bracket, cap_pre_startup, startup, econ);
-    let tol = tolerance(request_w);
-
-    for pair in points[..count].windows(2) {
-        let lo = pair[0];
-        let hi = pair[1];
-        if hi <= lo {
-            continue;
-        }
-        let mid = 0.5 * (lo + hi);
-        let b_mid = b0 + b1 * mid;
-        let u_is_b = b_mid <= cap_pre_startup;
-        let (u0, u1) = if u_is_b {
-            (b0, b1)
-        } else {
-            (cap_pre_startup, 0.0)
-        };
-        let t0 = startup * u0;
-        let t1 = startup * u1;
-        let total_mid = startup * b_mid.min(cap_pre_startup).max(0.0);
-
-        if total_mid <= econ {
-            if let Some(frac) = linear_root_in(t1 - h1, t0 - h0, request_w, lo, hi)
-                && variable_root_is_physical(bracket, cap_pre_startup, inputs, frac, request_w, tol)
-            {
-                return Some(frac);
-            }
-            continue;
-        }
-        if !u_is_b {
-            let slope = s1 * (t0 - econ) - h1;
-            let intercept = s0 * (t0 - econ) + econ - h0;
-            if let Some(frac) = linear_root_in(slope, intercept, request_w, lo, hi)
-                && variable_root_is_physical(bracket, cap_pre_startup, inputs, frac, request_w, tol)
-            {
-                return Some(frac);
-            }
-            continue;
-        }
-
-        let a2 = s1 * t1;
-        let a1 = s1 * (t0 - econ) + s0 * t1 - h1;
-        let const_term = s0 * (t0 - econ) + econ - h0;
-        if a2.abs() <= LINEAR_EPSILON {
-            if let Some(frac) = linear_root_in(a1, const_term, request_w, lo, hi)
-                && variable_root_is_physical(bracket, cap_pre_startup, inputs, frac, request_w, tol)
-            {
-                return Some(frac);
-            }
-            continue;
-        }
-        let a0 = const_term - request_w;
-        let (roots, root_count) = quadratic_roots(a2, a1, a0);
-        for root in roots[..root_count].iter().copied() {
-            if root < lo - ROOT_TOLERANCE || root > hi + ROOT_TOLERANCE {
-                continue;
-            }
-            let frac = root.clamp(lo, hi);
-            if variable_root_is_physical(bracket, cap_pre_startup, inputs, frac, request_w, tol) {
-                return Some(frac);
-            }
-        }
-    }
-    None
-}
-
-fn variable_root_is_physical(
-    bracket: (IdealCoolingStage, IdealCoolingStage),
-    cap_pre_startup: f64,
-    inputs: &IdealCoolingInputs<'_>,
-    frac: f64,
-    request_w: f64,
-    tol: f64,
-) -> bool {
-    let net = variable_delivery(
-        bracket,
-        cap_pre_startup,
-        inputs.startup_multiplier,
-        inputs.economizer_credit_w,
-        inputs.oa_fan_power_w,
-        frac,
-    );
-    net.is_finite() && (net - request_w).abs() <= 1e-6 * request_w.max(1.0) + tol
-}
-
 fn canonicalize_bracket(lo: usize, hi: usize, frac: f64) -> (usize, f64) {
     if frac >= 1.0 - ROOT_TOLERANCE {
         (hi, 0.0)
@@ -723,63 +485,6 @@ fn canonicalize_bracket(lo: usize, hi: usize, frac: f64) -> (usize, f64) {
     } else {
         (lo, frac)
     }
-}
-
-fn discrete_solution(
-    bracket: (IdealCoolingStage, IdealCoolingStage),
-    lo: usize,
-    hi: usize,
-    frac: f64,
-    inputs: &IdealCoolingInputs<'_>,
-    cap_pre_startup: f64,
-) -> IdealCoolingSolution {
-    let (low, high) = bracket;
-    let f = frac.clamp(0.0, 1.0);
-    let blender = (1.0 - f) * low.blower_fan_w + f * high.blower_fan_w;
-    let net = bracket_delivery(
-        bracket,
-        cap_pre_startup,
-        inputs.startup_multiplier,
-        inputs.economizer_credit_w,
-        inputs.oa_fan_power_w,
-        f,
-    );
-    let b = (1.0 - f) * low.capacity_w + f * high.capacity_w;
-    let u = b.min(cap_pre_startup).max(0.0);
-    let total_actual = inputs.startup_multiplier * u;
-    let (speed_index, speed_frac) = canonicalize_bracket(lo, hi, f);
-    IdealCoolingSolution {
-        speed_index,
-        speed_frac,
-        part_load_ratio: 1.0,
-        total_before_startup_w: if inputs.startup_multiplier > 0.0 {
-            total_actual / inputs.startup_multiplier
-        } else {
-            0.0
-        },
-        blower_full_on_w: blender,
-        net_sensible_w: net,
-    }
-}
-
-fn bracket_delivery(
-    bracket: (IdealCoolingStage, IdealCoolingStage),
-    cap_pre_startup: f64,
-    startup: f64,
-    econ: f64,
-    oa_fan: f64,
-    frac: f64,
-) -> f64 {
-    let (low, high) = bracket;
-    let b = (1.0 - frac) * low.capacity_w + frac * high.capacity_w;
-    let h = (1.0 - frac) * low.blower_fan_w + frac * high.blower_fan_w + oa_fan;
-    if b <= 0.0 {
-        return -h;
-    }
-    let sensible_ext = (1.0 - frac) * low.shr * low.capacity_w + frac * high.shr * high.capacity_w;
-    let shr = sensible_ext / b;
-    let total = startup * b.min(cap_pre_startup).max(0.0);
-    delivery_w(total, shr, econ, h)
 }
 
 fn bracket_breakpoints(
@@ -811,25 +516,62 @@ fn bracket_breakpoints(
             count += 1;
         }
     }
-    let (unique, unique_count) = sorted_unique(&mut points[..count]);
-    (unique, unique_count)
+    sorted_unique(&mut points[..count])
 }
 
-fn solve_discrete_bracket(
+/// Segment geometry evaluated at the midpoint of one breakpoint sub-interval.
+#[derive(Clone, Copy)]
+struct BracketPiece {
+    u_is_b: bool,
+    t0: f64,
+    t1: f64,
+    free_branch: bool,
+}
+
+fn classify_bracket_piece(
+    b0: f64,
+    b1: f64,
+    cap_pre_startup: f64,
+    startup: f64,
+    econ: f64,
+    lo: f64,
+    hi: f64,
+) -> BracketPiece {
+    let mid = 0.5 * (lo + hi);
+    let b_mid = b0 + b1 * mid;
+    let u_is_b = b_mid <= cap_pre_startup;
+    let (u0, u1) = if u_is_b {
+        (b0, b1)
+    } else {
+        (cap_pre_startup, 0.0)
+    };
+    let total_mid = startup * b_mid.min(cap_pre_startup).max(0.0);
+    BracketPiece {
+        u_is_b,
+        t0: startup * u0,
+        t1: startup * u1,
+        free_branch: total_mid <= econ,
+    }
+}
+
+/// Solve `N(f) = request` on one adjacent-stage bracket under the selected
+/// SHR blend. Free-cooling pieces are linear for both modes; DX pieces use the
+/// exact intensive-SHR linear/quadratic form for variable-speed ideal control
+/// and the exact capacity-weighted rational quadratic for discrete control.
+fn solve_delivery_bracket(
+    blend: BracketBlend,
     bracket: (IdealCoolingStage, IdealCoolingStage),
     cap_pre_startup: f64,
     inputs: &IdealCoolingInputs<'_>,
-    econ: f64,
     request_w: f64,
 ) -> Option<f64> {
     let (low, high) = bracket;
     let b0 = low.capacity_w;
     let b1 = high.capacity_w - low.capacity_w;
-    let s0 = low.shr * low.capacity_w;
-    let s1 = high.shr * high.capacity_w - s0;
-    let h_slope = high.blower_fan_w - low.blower_fan_w;
     let h0 = low.blower_fan_w + inputs.oa_fan_power_w;
+    let h1 = high.blower_fan_w - low.blower_fan_w;
     let startup = inputs.startup_multiplier;
+    let econ = inputs.economizer_credit_w;
     let (points, count) = bracket_breakpoints(bracket, cap_pre_startup, startup, econ);
     let tol = tolerance(request_w);
 
@@ -839,57 +581,138 @@ fn solve_discrete_bracket(
         if hi <= lo {
             continue;
         }
-        let mid = 0.5 * (lo + hi);
-        let b_mid = b0 + b1 * mid;
-        let u_is_b = b_mid <= cap_pre_startup;
-        let (u1, u0) = if u_is_b {
-            (b1, b0)
-        } else {
-            (0.0, cap_pre_startup)
-        };
-        let t1 = startup * u1;
-        let t0 = startup * u0;
-        let total_mid = startup * (b_mid.min(cap_pre_startup)).max(0.0);
-        let free_branch = total_mid <= econ;
-
-        if free_branch || (econ == 0.0 && u_is_b) {
-            let (n_slope, n_const) = if free_branch {
-                (t1 - h_slope, t0 - h0)
-            } else {
-                (startup * s1 - h_slope, startup * s0 - h0)
-            };
-            if let Some(frac) = linear_root_in(n_slope, n_const, request_w, lo, hi)
-                && root_is_physical(bracket, cap_pre_startup, inputs, frac, request_w, tol)
+        let piece = classify_bracket_piece(b0, b1, cap_pre_startup, startup, econ, lo, hi);
+        if piece.free_branch {
+            if let Some(frac) = linear_root_in(piece.t1 - h1, piece.t0 - h0, request_w, lo, hi)
+                && bracket_root_is_physical(
+                    blend,
+                    bracket,
+                    cap_pre_startup,
+                    inputs,
+                    frac,
+                    request_w,
+                    tol,
+                )
             {
                 return Some(frac);
             }
             continue;
         }
 
-        let q1 = -h_slope;
-        let q0 = econ - h0 - request_w;
-        let a2 = s1 * t1 + q1 * b1;
-        let a1 = s1 * (t0 - econ) + s0 * t1 + q1 * b0 + q0 * b1;
-        let a0 = s0 * (t0 - econ) + q0 * b0;
-        let (roots, root_count) = quadratic_roots(a2, a1, a0);
-        for root in roots[..root_count].iter().copied() {
-            if root < lo - ROOT_TOLERANCE || root > hi + ROOT_TOLERANCE {
-                continue;
+        match blend {
+            BracketBlend::IntensiveShr => {
+                let s0 = low.shr;
+                let s1 = high.shr - low.shr;
+                if !piece.u_is_b {
+                    let slope = s1 * (piece.t0 - econ) - h1;
+                    let intercept = s0 * (piece.t0 - econ) + econ - h0;
+                    if let Some(frac) = linear_root_in(slope, intercept, request_w, lo, hi)
+                        && bracket_root_is_physical(
+                            blend,
+                            bracket,
+                            cap_pre_startup,
+                            inputs,
+                            frac,
+                            request_w,
+                            tol,
+                        )
+                    {
+                        return Some(frac);
+                    }
+                    continue;
+                }
+                let a2 = s1 * piece.t1;
+                let a1 = s1 * (piece.t0 - econ) + s0 * piece.t1 - h1;
+                let const_term = s0 * (piece.t0 - econ) + econ - h0;
+                if a2.abs() <= LINEAR_EPSILON {
+                    if let Some(frac) = linear_root_in(a1, const_term, request_w, lo, hi)
+                        && bracket_root_is_physical(
+                            blend,
+                            bracket,
+                            cap_pre_startup,
+                            inputs,
+                            frac,
+                            request_w,
+                            tol,
+                        )
+                    {
+                        return Some(frac);
+                    }
+                    continue;
+                }
+                let (roots, root_count) = quadratic_roots(a2, a1, const_term - request_w);
+                for root in roots[..root_count].iter().copied() {
+                    if root < lo - ROOT_TOLERANCE || root > hi + ROOT_TOLERANCE {
+                        continue;
+                    }
+                    let frac = root.clamp(lo, hi);
+                    if bracket_root_is_physical(
+                        blend,
+                        bracket,
+                        cap_pre_startup,
+                        inputs,
+                        frac,
+                        request_w,
+                        tol,
+                    ) {
+                        return Some(frac);
+                    }
+                }
             }
-            let frac = root.clamp(lo, hi);
-            let b_at = b0 + b1 * frac;
-            if b_at <= 0.0 {
-                continue;
-            }
-            if root_is_physical(bracket, cap_pre_startup, inputs, frac, request_w, tol) {
-                return Some(frac);
+            BracketBlend::CapacityWeightedShr => {
+                let s0 = low.shr * low.capacity_w;
+                let s1 = high.shr * high.capacity_w - s0;
+                if econ == 0.0 && piece.u_is_b {
+                    if let Some(frac) =
+                        linear_root_in(startup * s1 - h1, startup * s0 - h0, request_w, lo, hi)
+                        && bracket_root_is_physical(
+                            blend,
+                            bracket,
+                            cap_pre_startup,
+                            inputs,
+                            frac,
+                            request_w,
+                            tol,
+                        )
+                    {
+                        return Some(frac);
+                    }
+                    continue;
+                }
+                let q1 = -h1;
+                let q0 = econ - h0 - request_w;
+                let a2 = s1 * piece.t1 + q1 * b1;
+                let a1 = s1 * (piece.t0 - econ) + s0 * piece.t1 + q1 * b0 + q0 * b1;
+                let a0 = s0 * (piece.t0 - econ) + q0 * b0;
+                let (roots, root_count) = quadratic_roots(a2, a1, a0);
+                for root in roots[..root_count].iter().copied() {
+                    if root < lo - ROOT_TOLERANCE || root > hi + ROOT_TOLERANCE {
+                        continue;
+                    }
+                    let frac = root.clamp(lo, hi);
+                    if b0 + b1 * frac <= 0.0 {
+                        continue;
+                    }
+                    if bracket_root_is_physical(
+                        blend,
+                        bracket,
+                        cap_pre_startup,
+                        inputs,
+                        frac,
+                        request_w,
+                        tol,
+                    ) {
+                        return Some(frac);
+                    }
+                }
             }
         }
     }
     None
 }
 
-fn root_is_physical(
+fn bracket_root_is_physical(
+    blend: BracketBlend,
     bracket: (IdealCoolingStage, IdealCoolingStage),
     cap_pre_startup: f64,
     inputs: &IdealCoolingInputs<'_>,
@@ -897,14 +720,7 @@ fn root_is_physical(
     request_w: f64,
     tol: f64,
 ) -> bool {
-    let net = bracket_delivery(
-        bracket,
-        cap_pre_startup,
-        inputs.startup_multiplier,
-        inputs.economizer_credit_w,
-        inputs.oa_fan_power_w,
-        frac,
-    );
+    let net = bracket_delivery(blend, bracket, cap_pre_startup, inputs, frac);
     net.is_finite() && (net - request_w).abs() <= 1e-6 * request_w.max(1.0) + tol
 }
 
@@ -974,28 +790,29 @@ fn quadratic_roots(a2: f64, a1: f64, a0: f64) -> ([f64; 2], usize) {
     (roots, count)
 }
 
+/// Maximum net sensible delivery on one adjacent-stage bracket: endpoints,
+/// branch crossings, and any interior stationary point on a non-linear DX
+/// piece are the only possible maxima.
 fn bracket_max_net(
+    blend: BracketBlend,
     bracket: (IdealCoolingStage, IdealCoolingStage),
     cap_pre_startup: f64,
     inputs: &IdealCoolingInputs<'_>,
-    econ: f64,
 ) -> (f64, f64) {
     let (low, high) = bracket;
     let b0 = low.capacity_w;
     let b1 = high.capacity_w - low.capacity_w;
-    let s0 = low.shr * low.capacity_w;
-    let s1 = high.shr * high.capacity_w - s0;
     let h_slope = high.blower_fan_w - low.blower_fan_w;
     let startup = inputs.startup_multiplier;
+    let econ = inputs.economizer_credit_w;
     let (points, count) = bracket_breakpoints(bracket, cap_pre_startup, startup, econ);
 
     let evaluate = |frac: f64| -> f64 {
         bracket_delivery(
+            blend,
             bracket,
             cap_pre_startup,
-            startup,
-            econ,
-            inputs.oa_fan_power_w,
+            inputs,
             frac.clamp(0.0, 1.0),
         )
     };
@@ -1018,31 +835,45 @@ fn bracket_max_net(
         if hi <= lo {
             continue;
         }
-        let mid = 0.5 * (lo + hi);
-        let b_mid = b0 + b1 * mid;
-        let u_is_b = b_mid <= cap_pre_startup;
-        let (u1, u0) = if u_is_b {
-            (b1, b0)
-        } else {
-            (0.0, cap_pre_startup)
-        };
-        let t1 = startup * u1;
-        let t0 = startup * u0;
-        let total_mid = startup * (b_mid.min(cap_pre_startup)).max(0.0);
-        let free_branch = total_mid <= econ;
-        if free_branch || (econ == 0.0 && u_is_b) {
+        let piece = classify_bracket_piece(b0, b1, cap_pre_startup, startup, econ, lo, hi);
+        if piece.free_branch {
             continue;
         }
-        let qa = s1 * t1;
-        let qb = s1 * (t0 - econ) + s0 * t1;
-        let qc = s0 * (t0 - econ);
-        let d2 = qa * b1 - h_slope * b1 * b1;
-        let d1 = 2.0 * qa * b0 - 2.0 * h_slope * b1 * b0;
-        let d0 = qb * b0 - qc * b1 - h_slope * b0 * b0;
-        let (roots, root_count) = quadratic_roots(d2, d1, d0);
-        for root in roots[..root_count].iter().copied() {
-            if root > lo && root < hi && b0 + b1 * root > 0.0 {
-                consider(root, &mut best, &mut best_f);
+        match blend {
+            BracketBlend::IntensiveShr => {
+                if !piece.u_is_b {
+                    continue;
+                }
+                let s0 = low.shr;
+                let s1 = high.shr - low.shr;
+                let quadratic = s1 * piece.t1;
+                if quadratic.abs() <= LINEAR_EPSILON {
+                    continue;
+                }
+                let linear = s1 * (piece.t0 - econ) + s0 * piece.t1 - h_slope;
+                let frac = -linear / (2.0 * quadratic);
+                if frac.is_finite() && frac > lo && frac < hi {
+                    consider(frac, &mut best, &mut best_f);
+                }
+            }
+            BracketBlend::CapacityWeightedShr => {
+                if econ == 0.0 && piece.u_is_b {
+                    continue;
+                }
+                let s0 = low.shr * low.capacity_w;
+                let s1 = high.shr * high.capacity_w - s0;
+                let qa = s1 * piece.t1;
+                let qb = s1 * (piece.t0 - econ) + s0 * piece.t1;
+                let qc = s0 * (piece.t0 - econ);
+                let d2 = qa * b1 - h_slope * b1 * b1;
+                let d1 = 2.0 * qa * b0 - 2.0 * h_slope * b1 * b0;
+                let d0 = qb * b0 - qc * b1 - h_slope * b0 * b0;
+                let (roots, root_count) = quadratic_roots(d2, d1, d0);
+                for root in roots[..root_count].iter().copied() {
+                    if root > lo && root < hi && b0 + b1 * root > 0.0 {
+                        consider(root, &mut best, &mut best_f);
+                    }
+                }
             }
         }
     }
