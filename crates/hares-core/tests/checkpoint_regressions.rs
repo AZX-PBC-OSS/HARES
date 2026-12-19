@@ -2140,6 +2140,14 @@ struct ServiceRecorder {
     core_output: hares_types::CoreOutput,
     observed: Arc<Mutex<Option<hares_types::ElectricalService>>>,
     initialized: bool,
+    /// When restored from a checkpoint, the service voltage this recorder
+    /// requires: `validate_electrical_service` rejects any candidate whose
+    /// line-to-neutral voltage differs, so a restore proves validation reads
+    /// restored component state rather than pre-load state.
+    required_line_to_neutral_v: Option<f64>,
+    /// A warning `validate_electrical_service` returns for an accepted
+    /// service, proving restores discard staged warnings.
+    validation_warning: Option<String>,
 }
 
 impl ServiceRecorder {
@@ -2162,7 +2170,19 @@ impl ServiceRecorder {
             core_output: hares_types::CoreOutput::default(),
             observed,
             initialized: false,
+            required_line_to_neutral_v: None,
+            validation_warning: None,
         }
+    }
+
+    fn requiring_line_to_neutral_v(mut self, voltage_v: f64) -> Self {
+        self.required_line_to_neutral_v = Some(voltage_v);
+        self
+    }
+
+    fn warning_on_validation(mut self, message: &str) -> Self {
+        self.validation_warning = Some(message.to_string());
+        self
     }
 }
 
@@ -2189,6 +2209,27 @@ impl Equipment for ServiceRecorder {
 
     fn set_electrical_service(&mut self, service: hares_types::ElectricalService) {
         *self.observed.lock().expect("recorder observation lock") = Some(service);
+    }
+
+    fn validate_electrical_service(
+        &self,
+        service: hares_types::ElectricalService,
+    ) -> Result<Vec<hares_types::Warning>, hares_types::HaresError> {
+        if let Some(required) = self.required_line_to_neutral_v
+            && service.line_to_neutral_v != required
+        {
+            return Err(hares_types::HaresError::Equipment(format!(
+                "ServiceRecorder requires {required} V, got {} V",
+                service.line_to_neutral_v
+            )));
+        }
+        Ok(self
+            .validation_warning
+            .iter()
+            .map(|message| {
+                hares_types::Warning::new(self.descriptor.name.as_str(), message.clone())
+            })
+            .collect())
     }
 
     fn init(
@@ -2231,10 +2272,23 @@ impl Equipment for ServiceRecorder {
     }
 
     fn save_state(&self) -> Result<Vec<u8>, hares_types::HaresError> {
-        Ok(Vec::new())
+        Ok(self
+            .required_line_to_neutral_v
+            .map(|voltage| voltage.to_bits().to_le_bytes().to_vec())
+            .unwrap_or_default())
     }
 
-    fn load_state(&mut self, _state: &[u8]) -> Result<(), hares_types::HaresError> {
+    fn load_state(&mut self, state: &[u8]) -> Result<(), hares_types::HaresError> {
+        if state.is_empty() {
+            self.required_line_to_neutral_v = None;
+            return Ok(());
+        }
+        let bytes: [u8; 8] = state.try_into().map_err(|_| {
+            hares_types::HaresError::Equipment(
+                "ServiceRecorder state must be empty or 8 bytes".to_string(),
+            )
+        })?;
+        self.required_line_to_neutral_v = Some(f64::from_bits(u64::from_le_bytes(bytes)));
         Ok(())
     }
 
@@ -2429,6 +2483,122 @@ fn restore_building_state_preserves_the_restoring_dwellings_electrical_service()
         restored.resolved_model().electrical_service,
         target_service,
         "the resolved model keeps the restoring dwelling's service"
+    );
+}
+
+/// A checkpoint whose electrical service conflicts with restored equipment
+/// state is rejected after the component blobs load, and the dwelling is
+/// rolled back bit-for-bit. The target starts with no voltage requirement, so
+/// the rejection is only possible if validation reads the restored state.
+#[test]
+fn checkpoint_restore_rejects_service_conflicting_with_restored_equipment_state() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_toml, mut donor) = build_dwelling_with_base_load(dir.path());
+    let donor_observed = Arc::new(Mutex::new(None));
+    donor
+        .add_uninitialized_equipment(Box::new(
+            ServiceRecorder::new("Service Gate", Arc::clone(&donor_observed))
+                .requiring_line_to_neutral_v(230.0),
+        ))
+        .expect("gate joins donor");
+    donor
+        .set_electrical_service(hares_types::ElectricalService::iec_single_phase_230v())
+        .expect("donor moves to the 230 V service its gate requires");
+    donor.step().expect("donor step");
+    let mut conflicting = donor.save_checkpoint().expect("save donor checkpoint");
+    conflicting.electrical.service =
+        hares_types::ElectricalService::north_america_split_phase().into();
+
+    let (_target_toml, mut target) = build_dwelling_with_base_load(dir.path());
+    let target_observed = Arc::new(Mutex::new(None));
+    target
+        .add_uninitialized_equipment(Box::new(ServiceRecorder::new(
+            "Service Gate",
+            Arc::clone(&target_observed),
+        )))
+        .expect("gate joins target");
+    target
+        .set_electrical_service(hares_types::ElectricalService::iec_three_phase_400v())
+        .expect("target moves to a distinct service");
+    target.step().expect("target step");
+    let before = target.save_checkpoint().expect("save target baseline");
+    let before_service = target.electrical_service();
+
+    let err = target
+        .load_checkpoint(conflicting)
+        .expect_err("restored 230 V requirement rejects the 120 V service");
+    assert!(
+        err.to_string().contains("requires 230 V"),
+        "the rejection carries the equipment's restored-state cause: {err}"
+    );
+    assert_eq!(target.electrical_service(), before_service);
+    assert_eq!(target.resolved_model().electrical_service, before_service);
+    assert_eq!(
+        *target_observed.lock().expect("target observation"),
+        Some(before_service),
+        "the rejected restore leaves installed equipment on its live service"
+    );
+    assert_eq!(
+        target.save_checkpoint().expect("save after rejection"),
+        before,
+        "the rejected restore rolls equipment and actors back bit-for-bit"
+    );
+}
+
+/// A restore's pre-flight validation discards staged warnings so the restored
+/// warning log is the checkpoint's saved log, with no duplicated adequacy
+/// warning on resume.
+#[test]
+fn checkpoint_restore_discards_staged_validation_warnings() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_toml, mut donor) = build_dwelling_with_base_load(dir.path());
+    let _ = donor.take_warnings();
+    let donor_observed = Arc::new(Mutex::new(None));
+    donor
+        .add_uninitialized_equipment(Box::new(
+            ServiceRecorder::new("Service Warden", Arc::clone(&donor_observed))
+                .warning_on_validation("branch adequacy warning"),
+        ))
+        .expect("warden joins donor");
+    donor
+        .upgrade_panel(150, Some(200))
+        .expect("donor upgrade surfaces the adequacy warning");
+    let checkpoint = donor.save_checkpoint().expect("save donor checkpoint");
+    assert_eq!(
+        checkpoint.warnings.pending.len(),
+        1,
+        "the live mutation staged one warning into the donor log"
+    );
+
+    let (_target_toml, mut target) = build_dwelling_with_base_load(dir.path());
+    let _ = target.take_warnings();
+    let target_observed = Arc::new(Mutex::new(None));
+    target
+        .add_uninitialized_equipment(Box::new(
+            ServiceRecorder::new("Service Warden", Arc::clone(&target_observed))
+                .warning_on_validation("staged restore warning must be discarded"),
+        ))
+        .expect("warden joins target");
+    target.step().expect("target step");
+
+    target
+        .load_checkpoint(checkpoint.clone())
+        .expect("the warning-only validator accepts the restore");
+    assert_eq!(
+        target.save_checkpoint().expect("save restored").warnings,
+        checkpoint.warnings,
+        "restored warning log matches the checkpoint snapshot exactly"
+    );
+    let warnings = target.take_warnings();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "the restore surfaces the saved warning once, not the staged validation warning again"
+    );
+    assert!(
+        warnings[0].message.contains("branch adequacy warning"),
+        "the saved warning is the one retained: {:?}",
+        warnings[0].message
     );
 }
 

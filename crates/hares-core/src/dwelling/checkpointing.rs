@@ -635,7 +635,17 @@ impl Dwelling {
             &actor_blobs,
             &saved_equipment,
             &saved_actors,
-            |dwelling| dwelling.check_ev_driver_cursor(cp.next_ev_driver_stream),
+            |dwelling| {
+                dwelling.check_ev_driver_cursor(cp.next_ev_driver_stream)?;
+                // Validate the checkpoint's service against the restored
+                // component state. Warnings are discarded: the checkpoint's
+                // saved warning log is authoritative, so a resumed run's
+                // warnings match the continuous run's.
+                for equipment in &dwelling.equipment {
+                    let _staged = equipment.validate_electrical_service(electrical_service)?;
+                }
+                Ok(())
+            },
         )?;
         // A reseed re-derives the restored streams from the given seed; a
         // failure rolls the component state and the RNG back to the pre-call

@@ -157,6 +157,10 @@ pub struct ResistanceWH {
     /// [`Equipment::init`] and refreshed after each live service mutation.
     /// Runtime-only: never part of the checkpoint.
     electrical_service: Option<ElectricalService>,
+    /// The declared branch circuit, retained from the typed config at init so
+    /// live service mutations and checkpoint restores can validate against it.
+    /// Immutable init-time configuration: never part of the checkpoint.
+    branch_circuit: Option<BranchCircuitConfig>,
     /// Warnings raised at init (branch-circuit adequacy), cleared at the
     /// start of [`ResistanceWH::init_typed`] and drained by
     /// [`Equipment::drain_warnings`]. Runtime-only: never checkpointed.
@@ -310,6 +314,7 @@ impl ResistanceWH {
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
             electrical_service: None,
+            branch_circuit: None,
             warnings: Vec::new(),
             telemetry_caches: ResistanceWhTelemetryCaches::default(),
         }
@@ -522,7 +527,20 @@ impl ResistanceWH {
         self.mode_override = None;
         self.element_priority = parse_element_priority_mode(c.element_priority_mode.as_deref())?;
         self.max_combined_power_w = c.max_combined_power_w;
-        self.check_branch_circuit_adequacy(&c)?;
+        self.branch_circuit = c.branch_circuit;
+        let service = self
+            .electrical_service
+            .unwrap_or_else(ElectricalService::north_america_split_phase);
+        let branch_warnings = self.assess_branch_circuit(service, true)?;
+        for warning in &branch_warnings {
+            warn!(
+                equipment_id = self.descriptor.id.0,
+                equipment_name = %self.descriptor.name,
+                warning = %warning.message,
+                "resistance water heater branch-circuit warning"
+            );
+        }
+        self.warnings.extend(branch_warnings);
         self.upper_element_on = false;
         self.lower_element_on = false;
 
@@ -572,33 +590,33 @@ impl ResistanceWH {
         Ok(())
     }
 
-    /// Evaluate the branch-circuit adequacy at init.
+    /// Assess the branch circuit against `service`.
     ///
-    /// An explicit circuit is always resolved against the dwelling's service,
-    /// so an incompatible phase count or an out-of-tolerance voltage fails
-    /// whatever the element priority. The overload warning itself is
-    /// simultaneous-only: master-slave operation interlocks the elements, so
-    /// their draws cannot combine on one branch. An absent NEC circuit falls
-    /// back to the residential default; absent on an IEC service it raises an
+    /// An explicit circuit is always resolved against the service, so an
+    /// incompatible phase count or an out-of-tolerance voltage fails whatever
+    /// the element priority. The overload warning itself is simultaneous-only:
+    /// master-slave operation interlocks the elements, so their draws cannot
+    /// combine on one branch. An absent NEC circuit falls back to the
+    /// residential default; absent on an IEC service it raises an
     /// unverified-adequacy warning rather than inventing a breaker rating.
-    fn check_branch_circuit_adequacy(
-        &mut self,
-        c: &ElectricResistanceWaterHeaterConfig,
-    ) -> crate::Result<()> {
-        let service = self
-            .electrical_service
-            .unwrap_or_else(ElectricalService::north_america_split_phase);
+    ///
+    /// `collect_warnings` gates the adequacy warnings so a pre-flight that only
+    /// checks compatibility allocates no warning text; compatibility is always
+    /// checked. The helper is pure: it neither mutates the heater nor logs.
+    fn assess_branch_circuit(
+        &self,
+        service: ElectricalService,
+        collect_warnings: bool,
+    ) -> crate::Result<Vec<Warning>> {
         let simultaneous = self.element_priority == ElementPriorityMode::Simultaneous;
         let effective_combined_w = (self.upper_element_power_w + self.lower_element_power_w)
             .min(self.max_combined_power_w.unwrap_or(f64::INFINITY));
-        match c.branch_circuit {
+        let mut warnings = Vec::new();
+        match self.branch_circuit {
             Some(bc) => {
-                // An explicit circuit is always checked against the service:
-                // an incompatible phase count or an out-of-tolerance voltage
-                // is a configuration error whatever the element priority.
                 let branch = self.resolve_branch(&service, &bc)?;
-                if simultaneous && effective_combined_w > branch.limit_w {
-                    self.warn_branch_overload(effective_combined_w, &branch);
+                if collect_warnings && simultaneous && effective_combined_w > branch.limit_w {
+                    warnings.push(self.branch_overload_warning(effective_combined_w, &branch));
                 }
             }
             None if !simultaneous => {}
@@ -615,31 +633,40 @@ impl ResistanceWH {
                         continuous_derate: Some(0.80),
                     };
                     let branch = self.resolve_branch(&service, &default)?;
-                    if effective_combined_w > branch.limit_w {
-                        self.warn_branch_overload(effective_combined_w, &branch);
+                    if collect_warnings && effective_combined_w > branch.limit_w {
+                        warnings.push(self.branch_overload_warning(effective_combined_w, &branch));
                     }
                 }
                 ElectricalStandard::Iec => {
-                    warn!(
-                        equipment_id = self.descriptor.id.0,
-                        equipment_name = %self.descriptor.name,
-                        combined_w = effective_combined_w,
-                        "simultaneous-element branch-circuit adequacy is unverified: \
-                         no branch_circuit is configured on an IEC service"
-                    );
-                    self.warnings.push(Warning::new(
-                        self.descriptor.name.as_str(),
-                        format!(
-                            "simultaneous-element branch-circuit adequacy is unverified: no \
-                             branch_circuit is configured and an IEC service has no default \
-                             breaker rating to check {effective_combined_w:.0} W of combined \
-                             element draw against; configure branch_circuit to enable the check"
-                        ),
-                    ));
+                    if collect_warnings {
+                        warnings.push(Warning::new(
+                            self.descriptor.name.as_str(),
+                            format!(
+                                "simultaneous-element branch-circuit adequacy is unverified: no \
+                                 branch_circuit is configured and an IEC service has no default \
+                                 breaker rating to check {effective_combined_w:.0} W of combined \
+                                 element draw against; configure branch_circuit to enable the check"
+                            ),
+                        ));
+                    }
                 }
             },
         }
-        Ok(())
+        Ok(warnings)
+    }
+
+    /// Whether the candidate service changes any branch-relevant field
+    /// (`phase`, `line_to_neutral_v`, `line_to_line_v`, `standard`) relative to
+    /// the service this heater was last handed. Ampacity-only changes leave
+    /// branch adequacy untouched, so pre-flight suppresses their warnings.
+    fn branch_relevant_service_changed(&self, candidate: ElectricalService) -> bool {
+        let Some(current) = self.electrical_service else {
+            return true;
+        };
+        current.phase != candidate.phase
+            || current.line_to_neutral_v != candidate.line_to_neutral_v
+            || current.line_to_line_v != candidate.line_to_line_v
+            || current.standard != candidate.standard
     }
 
     /// Resolve `bc` against `service` into the phase-appropriate branch
@@ -735,19 +762,14 @@ impl ResistanceWH {
         })
     }
 
-    /// Warn through both channels that the combined element draw exceeds
-    /// the resolved branch-circuit limit.
-    fn warn_branch_overload(&mut self, effective_combined_w: f64, branch: &ResolvedBranch) {
-        warn!(
-            equipment_id = self.descriptor.id.0,
-            equipment_name = %self.descriptor.name,
-            combined_w = effective_combined_w,
-            branch_limit_w = branch.limit_w,
-            branch_voltage_v = branch.voltage_v,
-            branch_breaker_a = branch.breaker_a,
-            "simultaneous-element draw exceeds the branch-circuit limit"
-        );
-        self.warnings.push(Warning::new(
+    /// Build the warning that the combined element draw exceeds the resolved
+    /// branch-circuit limit.
+    fn branch_overload_warning(
+        &self,
+        effective_combined_w: f64,
+        branch: &ResolvedBranch,
+    ) -> Warning {
+        Warning::new(
             self.descriptor.name.as_str(),
             format!(
                 "simultaneous elements draw {effective_combined_w:.0} W, above the \
@@ -760,7 +782,7 @@ impl ResistanceWH {
                 derate = branch.derate * 100.0,
                 limit = branch.limit_w,
             ),
-        ));
+        )
     }
 
     /// Override the runtime max_tank_temp_c safety limit.
@@ -848,6 +870,14 @@ impl Equipment for ResistanceWH {
 
     fn set_electrical_service(&mut self, service: ElectricalService) {
         self.electrical_service = Some(service);
+    }
+
+    fn validate_electrical_service(
+        &self,
+        service: ElectricalService,
+    ) -> crate::Result<Vec<Warning>> {
+        let collect_warnings = self.branch_relevant_service_changed(service);
+        self.assess_branch_circuit(service, collect_warnings)
     }
 
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
@@ -4673,9 +4703,6 @@ mod branch_circuit_tests {
         service: ElectricalService,
         per_element_w: Option<(f64, f64)>,
     ) -> crate::Result<Vec<Warning>> {
-        let typed = cfg
-            .typed::<ElectricResistanceWaterHeaterConfig>()
-            .expect("the config is typed");
         let mut wh = ResistanceWH::new(cfg.clone());
         wh.set_electrical_service(service);
         wh.init(cfg, &env())?;
@@ -4683,7 +4710,10 @@ mod branch_circuit_tests {
             wh.upper_element_power_w = upper;
             wh.lower_element_power_w = lower;
             wh.warnings.clear();
-            wh.check_branch_circuit_adequacy(&typed)?;
+            let current = wh
+                .electrical_service
+                .unwrap_or_else(ElectricalService::north_america_split_phase);
+            wh.warnings.extend(wh.assess_branch_circuit(current, true)?);
         }
         let mut out = Vec::new();
         wh.drain_warnings(&mut out);
@@ -5005,6 +5035,147 @@ mod branch_circuit_tests {
         assert!(
             msg.contains("voltage_v") && msg.contains("120") && msg.contains("208"),
             "error must name voltage_v and both valid single-phase service voltages (120 V, 208 V), got: {msg}"
+        );
+    }
+
+    fn initialized_heater(cfg: &EquipmentConfig, service: ElectricalService) -> ResistanceWH {
+        let mut wh = ResistanceWH::new(cfg.clone());
+        wh.set_electrical_service(service);
+        wh.init(cfg, &env()).expect("the heater initializes");
+        wh
+    }
+
+    #[test]
+    fn validate_rejects_incompatible_live_service_for_any_priority() {
+        let split_phase = ElectricalService::north_america_split_phase();
+        let branch_240v = BranchCircuitConfig {
+            voltage_v: Some(240.0),
+            breaker_a: 30,
+            phase_count: Some(1),
+            continuous_derate: Some(0.80),
+        };
+        for priority in ["MasterSlave", "Simultaneous"] {
+            let cfg = config(4_500.0, priority, None, Some(branch_240v));
+            let wh = initialized_heater(&cfg, split_phase);
+            let incompatible_voltage = ElectricalService::north_america_three_phase_208v();
+            let err = wh
+                .validate_electrical_service(incompatible_voltage)
+                .expect_err("a 240 V single-phase branch fails on a 208Y/120 V service");
+            assert!(
+                err.to_string().contains("voltage_v"),
+                "{priority}: the error names voltage_v: {err}"
+            );
+        }
+
+        let branch_three_phase = BranchCircuitConfig {
+            voltage_v: None,
+            breaker_a: 16,
+            phase_count: Some(3),
+            continuous_derate: None,
+        };
+        let cfg = config(4_500.0, "MasterSlave", None, Some(branch_three_phase));
+        let wh = initialized_heater(&cfg, ElectricalService::iec_three_phase_400v());
+        let err = wh
+            .validate_electrical_service(ElectricalService::iec_single_phase_230v())
+            .expect_err("a three-phase branch fails on a single-phase service");
+        assert!(
+            err.to_string().contains("phase_count"),
+            "the error names phase_count: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_exact_voltage_tolerance_boundaries() {
+        let branch_at_boundary = BranchCircuitConfig {
+            voltage_v: Some(250.0 * 0.95),
+            breaker_a: 30,
+            phase_count: Some(1),
+            continuous_derate: None,
+        };
+        let cfg = config(4_500.0, "MasterSlave", None, Some(branch_at_boundary));
+        let wh = initialized_heater(&cfg, ElectricalService::north_america_split_phase());
+        let candidate = ElectricalService {
+            line_to_neutral_v: 125.0,
+            line_to_line_v: Some(250.0),
+            ..ElectricalService::north_america_split_phase()
+        };
+        wh.validate_electrical_service(candidate)
+            .expect("exactly 5% below the 250 V phase voltage is accepted");
+
+        let mut branch_below = branch_at_boundary;
+        branch_below.voltage_v = Some(250.0 * 0.95 - 0.1);
+        let cfg = config(4_500.0, "MasterSlave", None, Some(branch_below));
+        let wh = initialized_heater(&cfg, ElectricalService::north_america_split_phase());
+        let err = wh
+            .validate_electrical_service(candidate)
+            .expect_err("0.1 V below the 5% boundary must fail closed");
+        assert!(err.to_string().contains("voltage_v"), "{err}");
+    }
+
+    #[test]
+    fn validate_returns_adequacy_warnings_only_on_branch_relevant_changes() {
+        let split_phase = ElectricalService::north_america_split_phase();
+        let branch = BranchCircuitConfig {
+            voltage_v: None,
+            breaker_a: 30,
+            phase_count: Some(1),
+            continuous_derate: Some(0.80),
+        };
+        let cfg = config(4_500.0, "Simultaneous", None, Some(branch));
+        let wh = initialized_heater(&cfg, split_phase);
+
+        let ampacity_only = ElectricalService {
+            main_breaker_a: Some(150),
+            busbar_rating_a: Some(200),
+            ..split_phase
+        };
+        assert!(
+            wh.validate_electrical_service(ampacity_only)
+                .expect("ampacity-only change is compatible")
+                .is_empty(),
+            "ampacity-only changes must emit zero duplicate adequacy warnings"
+        );
+
+        let branch_changed = ElectricalService::north_america_three_phase_208v();
+        let warnings = wh
+            .validate_electrical_service(branch_changed)
+            .expect("a 208Y/120 V service accepts the single-phase branch");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "a branch-relevant service change reports its adequacy warning"
+        );
+        assert!(
+            warnings[0].message.contains("2880"),
+            "warning states the 120 V / 30 A / 80% limit: {}",
+            warnings[0].message
+        );
+    }
+
+    #[test]
+    fn validate_suppresses_iec_unverified_warning_on_ampacity_only_change() {
+        let iec = ElectricalService::iec_single_phase_230v();
+        let cfg = config(4_500.0, "Simultaneous", None, None);
+        let wh = initialized_heater(&cfg, iec);
+
+        let ampacity_only = ElectricalService {
+            main_breaker_a: Some(40),
+            ..iec
+        };
+        assert!(
+            wh.validate_electrical_service(ampacity_only)
+                .expect("ampacity-only change is compatible")
+                .is_empty(),
+            "an ampacity-only change on an absent IEC branch must not re-warn"
+        );
+        let warnings = wh
+            .validate_electrical_service(ElectricalService::north_america_split_phase())
+            .expect("changing the standard to NEC resolves a default branch");
+        assert_eq!(warnings.len(), 1, "the default NEC branch overloads");
+        assert!(
+            warnings[0].message.contains("5760") || warnings[0].message.contains("5,760"),
+            "warning states the NEC default limit: {}",
+            warnings[0].message
         );
     }
 }

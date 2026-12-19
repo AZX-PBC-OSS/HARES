@@ -65,6 +65,8 @@ struct HostEquipment {
     prepare_control_error: Option<String>,
     reset_error: Option<String>,
     validate_error: Option<String>,
+    electrical_service_rejection: Option<String>,
+    electrical_service_warning: Option<String>,
     /// Declare `ELECTRIC` but leave `core_output` empty, so the post-step
     /// core contract validation fails.
     violate_core_contract: bool,
@@ -112,6 +114,8 @@ impl HostEquipment {
             prepare_control_error: None,
             reset_error: None,
             validate_error: None,
+            electrical_service_rejection: None,
+            electrical_service_warning: None,
             violate_core_contract: false,
             uses_rng: false,
             step_electrical_write_w: None,
@@ -158,6 +162,16 @@ impl HostEquipment {
 
     fn with_validate_error(mut self, message: &str) -> Self {
         self.validate_error = Some(message.to_string());
+        self
+    }
+
+    fn rejecting_electrical_service(mut self, message: &str) -> Self {
+        self.electrical_service_rejection = Some(message.to_string());
+        self
+    }
+
+    fn warning_on_electrical_service(mut self, message: &str) -> Self {
+        self.electrical_service_warning = Some(message.to_string());
         self
     }
 
@@ -316,6 +330,20 @@ impl Equipment for HostEquipment {
             return Err(self.host_error("validate_control", message));
         }
         Ok(())
+    }
+
+    fn validate_electrical_service(
+        &self,
+        _service: ElectricalService,
+    ) -> Result<Vec<Warning>, HaresError> {
+        if let Some(message) = &self.electrical_service_rejection {
+            return Err(self.host_error("validate_electrical_service", message));
+        }
+        Ok(self
+            .electrical_service_warning
+            .iter()
+            .map(|message| Warning::new(self.descriptor.name.as_str(), message.clone()))
+            .collect())
     }
 
     fn take_pending_error(&mut self) -> Option<HaresError> {
@@ -689,6 +717,171 @@ fn set_electrical_service_propagates_the_whole_candidate() {
         dwelling.sim_config().grid.service,
         None,
         "the launch config remains untouched"
+    );
+}
+
+/// A later roster item rejecting the candidate service aborts the whole
+/// mutation before any state, warning, or replay blocker changes, even though
+/// an earlier roster item would have staged an adequacy warning.
+#[test]
+fn electrical_service_preflight_rejects_atomically_across_the_roster() {
+    let mut dwelling = synthetic_dwelling(4106, 600);
+    let warmer_observation = Arc::new(Mutex::new(InitObservation::default()));
+    dwelling
+        .add_uninitialized_equipment(Box::new(
+            HostEquipment::new("Early Warmer")
+                .observing(Arc::clone(&warmer_observation))
+                .warning_on_electrical_service("early adequacy warning"),
+        ))
+        .expect("the early equipment joins");
+    let rejecter_observation = Arc::new(Mutex::new(InitObservation::default()));
+    dwelling
+        .add_uninitialized_equipment(Box::new(
+            HostEquipment::new("Late Rejecter")
+                .observing(Arc::clone(&rejecter_observation))
+                .rejecting_electrical_service("incompatible branch circuit"),
+        ))
+        .expect("the rejecter joins");
+    let _ = dwelling.take_warnings();
+    let initial = dwelling.electrical_service();
+    let before = dwelling
+        .save_checkpoint()
+        .expect("save baseline checkpoint");
+    let before_blockers = dwelling.save_runtime_state().replay_blockers.clone();
+    let candidate = ElectricalService {
+        main_breaker_a: Some(150),
+        ..ElectricalService::iec_single_phase_230v()
+    };
+
+    let err = dwelling
+        .set_electrical_service(candidate)
+        .expect_err("the later roster item rejects the candidate service");
+    assert!(
+        err.to_string().contains("incompatible branch circuit"),
+        "the rejection carries the rejecting equipment's cause: {err}"
+    );
+    assert_eq!(dwelling.electrical_service(), initial);
+    assert_eq!(dwelling.resolved_model().electrical_service, initial);
+    assert_eq!(
+        warmer_observation
+            .lock()
+            .expect("warmer observation")
+            .current_service,
+        Some(initial),
+        "the early equipment keeps its live service"
+    );
+    assert_eq!(
+        rejecter_observation
+            .lock()
+            .expect("rejecter observation")
+            .current_service,
+        Some(initial)
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("save after rejection"),
+        before,
+        "the rejected mutation changes no state or warning"
+    );
+    assert_eq!(
+        dwelling.save_runtime_state().replay_blockers,
+        before_blockers,
+        "the rejected mutation records no replay blocker"
+    );
+    assert!(
+        dwelling.take_warnings().is_empty(),
+        "the early equipment's staged warning never reaches the warning log"
+    );
+}
+
+/// An equal-service mutation is a true no-op: it does not invoke equipment
+/// pre-flight, even when an installed item would reject every candidate.
+#[test]
+fn electrical_service_equal_candidate_skips_equipment_preflight() {
+    let mut dwelling = synthetic_dwelling(4108, 600);
+    dwelling
+        .add_uninitialized_equipment(Box::new(
+            HostEquipment::new("No-op Guard").rejecting_electrical_service("must not be called"),
+        ))
+        .expect("the guard joins");
+    let _ = dwelling.take_warnings();
+    let service = dwelling.electrical_service();
+    let before = dwelling
+        .save_checkpoint()
+        .expect("save baseline checkpoint");
+    let before_blockers = dwelling.save_runtime_state().replay_blockers.clone();
+
+    dwelling
+        .set_electrical_service(service)
+        .expect("an equal service is a no-op, not an equipment validation request");
+
+    assert_eq!(dwelling.electrical_service(), service);
+    assert_eq!(
+        dwelling.save_checkpoint().expect("save after no-op"),
+        before,
+        "the no-op leaves all checkpointed state unchanged"
+    );
+    assert_eq!(
+        dwelling.save_runtime_state().replay_blockers,
+        before_blockers,
+        "the no-op records no replay blocker"
+    );
+    assert!(dwelling.take_warnings().is_empty());
+}
+
+/// A committed electrical-service mutation surfaces staged equipment warnings
+/// in roster order through both `take_warnings` and `tracing::warn!`, and
+/// leaves the assembly-time resolved-model warnings untouched.
+#[test]
+fn electrical_service_commit_surfaces_staged_warnings_without_rewriting_resolved_model() {
+    let mut dwelling = synthetic_dwelling(4107, 600);
+    for (name, message) in [
+        ("First Warmer", "first adequacy warning"),
+        ("Second Warmer", "second adequacy warning"),
+    ] {
+        dwelling
+            .add_uninitialized_equipment(Box::new(
+                HostEquipment::new(name).warning_on_electrical_service(message),
+            ))
+            .expect("the warming equipment joins");
+    }
+    let _ = dwelling.take_warnings();
+    let resolved_warnings_before = dwelling.resolved_model().warnings.clone();
+    let subscriber = tracing_capture::WarningCapture::new(
+        "electrical service change raised an equipment warning",
+    );
+    let _guard = subscriber.install();
+    let candidate = ElectricalService {
+        main_breaker_a: Some(150),
+        ..ElectricalService::iec_single_phase_230v()
+    };
+
+    dwelling
+        .set_electrical_service(candidate)
+        .expect("the valid service applies");
+
+    let warnings = dwelling.take_warnings();
+    assert_eq!(warnings.len(), 2, "both staged warnings surface");
+    assert_eq!(warnings[0].source.as_ref(), "First Warmer");
+    assert_eq!(warnings[0].message, "first adequacy warning");
+    assert_eq!(warnings[1].source.as_ref(), "Second Warmer");
+    assert_eq!(warnings[1].message, "second adequacy warning");
+    assert_eq!(
+        subscriber.count(),
+        2,
+        "each committed warning emits one structured tracing warn"
+    );
+    assert_eq!(
+        dwelling.resolved_model().warnings,
+        resolved_warnings_before,
+        "the assembly-time resolved-model warnings stay untouched"
+    );
+    assert_eq!(dwelling.resolved_model().electrical_service, candidate);
+    assert!(
+        dwelling
+            .save_runtime_state()
+            .replay_blockers
+            .contains(&hares_types::ReplayBlocker::EquipmentChanged),
+        "the committed mutation records EquipmentChanged"
     );
 }
 

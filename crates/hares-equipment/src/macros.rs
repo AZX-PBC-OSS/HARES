@@ -38,6 +38,13 @@ macro_rules! delegate_equipment {
                 self.$inner.set_electrical_service(service)
             }
 
+            fn validate_electrical_service(
+                &self,
+                service: hares_types::ElectricalService,
+            ) -> $crate::Result<Vec<hares_types::Warning>> {
+                self.$inner.validate_electrical_service(service)
+            }
+
             fn prepare_control(&mut self, env: &hares_types::EnvironmentState) {
                 self.$inner.prepare_control(env)
             }

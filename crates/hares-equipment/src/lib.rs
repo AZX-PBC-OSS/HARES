@@ -426,7 +426,28 @@ pub trait Equipment: Send + Sync {
     /// state. Implementations update their service-dependent state without
     /// resetting dynamic simulation state. The default is a no-op for
     /// equipment that does not model the service.
+    ///
+    /// During live mutations and checkpoint restores, this is the infallible
+    /// Phase-2 commit setter: the caller has already validated the candidate
+    /// through [`Equipment::validate_electrical_service`], so implementations
+    /// stay silent and allocation-free on that commit path.
     fn set_electrical_service(&mut self, _service: ElectricalService) {}
+
+    /// Read-only pre-flight for a candidate electrical service, run before the
+    /// Phase-2 [`Equipment::set_electrical_service`] commit on both live
+    /// mutations and checkpoint restores.
+    ///
+    /// An equipment whose branch circuit or restored state conflicts with the
+    /// candidate returns an error, aborting the whole mutation with no state
+    /// change. Returned warnings describe adequacy consequences of an accepted
+    /// change and are staged by the caller: live mutations surface them
+    /// through the dwelling's warning log, while restores discard them in
+    /// favour of the checkpoint's saved warning log. The default accepts every
+    /// valid service and warns about nothing, for equipment that does not
+    /// model the service.
+    fn validate_electrical_service(&self, _service: ElectricalService) -> Result<Vec<Warning>> {
+        Ok(Vec::new())
+    }
 
     /// Pre-solver preparation for the current timestep.
     ///
@@ -1555,6 +1576,16 @@ mod tests {
             self.electrical_service = Some(service);
         }
 
+        fn validate_electrical_service(
+            &self,
+            service: ElectricalService,
+        ) -> crate::Result<Vec<hares_types::Warning>> {
+            Ok(vec![hares_types::Warning::new(
+                self.descriptor.name.as_str(),
+                format!("mock validated {} V", service.line_to_neutral_v),
+            )])
+        }
+
         fn prepare_control(&mut self, _env: &EnvironmentState) {
             self.prepare_control_calls += 1;
         }
@@ -1981,6 +2012,29 @@ mod tests {
         wrapper.set_electrical_service(service);
 
         assert_eq!(wrapper.inner.electrical_service, Some(service));
+    }
+
+    #[test]
+    fn delegate_equipment_forwards_electrical_service_validation_to_inner() {
+        let wrapper = WrappedMock {
+            inner: MockEquipment::new(ControlCapabilities::empty()),
+        };
+        let service = ElectricalService::iec_three_phase_400v();
+
+        let warnings = wrapper
+            .validate_electrical_service(service)
+            .expect("the inner mock accepts the service");
+
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the wrapper must forward validation to the inner equipment, not return the default"
+        );
+        assert!(
+            warnings[0].message.contains("230"),
+            "the inner mock's validation warning travels back through the wrapper: {}",
+            warnings[0].message
+        );
     }
 
     #[test]
