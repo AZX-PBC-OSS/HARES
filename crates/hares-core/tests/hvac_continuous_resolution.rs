@@ -23,7 +23,8 @@ use hares_types::telemetry_keys as tk;
 mod hvac_assembled;
 
 use hvac_assembled::{
-    build, build_with_overrides, hpxml_warnings, hpxml_with_hvac, hvac, parameter,
+    build, build_with_overrides, build_with_overrides_at, hpxml_warnings, hpxml_with_hvac, hvac,
+    parameter,
 };
 
 /// The 2-speed `Air Conditioner` CSV anchors bracket the in-range rating.
@@ -328,22 +329,26 @@ struct DefrostStep {
     extra_power_w: f64,
 }
 
+fn current_defrost_step(dwelling: &Dwelling) -> DefrostStep {
+    DefrostStep {
+        hp_capacity_w: ashp_telemetry(dwelling, tk::HP_CAPACITY_W),
+        er_capacity_w: ashp_telemetry(dwelling, tk::ER_CAPACITY_W),
+        part_load_ratio: ashp_telemetry(dwelling, tk::PART_LOAD_RATIO),
+        runtime_fraction: ashp_telemetry(dwelling, tk::RUNTIME_FRACTION),
+        defrost_active: ashp_telemetry(dwelling, tk::DEFROST_ACTIVE) == 1.0,
+        time_fraction: ashp_telemetry(dwelling, tk::DEFROST_TIME_FRACTION),
+        capacity_multiplier: ashp_telemetry(dwelling, tk::DEFROST_CAPACITY_MULTIPLIER),
+        q_w: ashp_telemetry(dwelling, tk::DEFROST_Q_W),
+        extra_power_w: ashp_telemetry(dwelling, tk::DEFROST_EXTRA_POWER_W),
+    }
+}
+
 /// Runs the dwelling to completion, recording each step's ASHP defrost state.
 fn defrost_steps(dwelling: &mut Dwelling) -> Vec<DefrostStep> {
     let mut steps = Vec::new();
     for _ in 0..dwelling.clock.total_steps() {
         dwelling.step().expect("the assembled dwelling steps");
-        steps.push(DefrostStep {
-            hp_capacity_w: ashp_telemetry(dwelling, tk::HP_CAPACITY_W),
-            er_capacity_w: ashp_telemetry(dwelling, tk::ER_CAPACITY_W),
-            part_load_ratio: ashp_telemetry(dwelling, tk::PART_LOAD_RATIO),
-            runtime_fraction: ashp_telemetry(dwelling, tk::RUNTIME_FRACTION),
-            defrost_active: ashp_telemetry(dwelling, tk::DEFROST_ACTIVE) == 1.0,
-            time_fraction: ashp_telemetry(dwelling, tk::DEFROST_TIME_FRACTION),
-            capacity_multiplier: ashp_telemetry(dwelling, tk::DEFROST_CAPACITY_MULTIPLIER),
-            q_w: ashp_telemetry(dwelling, tk::DEFROST_Q_W),
-            extra_power_w: ashp_telemetry(dwelling, tk::DEFROST_EXTRA_POWER_W),
-        });
+        steps.push(current_defrost_step(dwelling));
     }
     steps
 }
@@ -391,6 +396,223 @@ fn hpxml_retention_pivots_the_assembled_capacity_curve() {
         "the assembled 17 F curve point must hit {FRACTION} of the rated \
          capacity: got {retained_w} W, expected {} W",
         FRACTION * nominal_w
+    );
+}
+
+/// A single-speed air-to-air heat pump whose HPXML omits `<HeatingCapacity>`
+/// (so `Dwelling::from_config` autosizes it) with electric-resistance backup.
+fn autosized_ashp_hpxml() -> String {
+    hpxml_with_hvac(&hvac(
+        r#"<PrimarySystems>
+             <PrimaryHeatingSystem idref="HeatPump1"/>
+             <PrimaryCoolingSystem idref="HeatPump1"/>
+           </PrimarySystems>
+           <HeatPump>
+             <SystemIdentifier id="HeatPump1"/>
+             <HeatPumpType>air-to-air</HeatPumpType>
+             <HeatPumpFuel>electricity</HeatPumpFuel>
+             <CoolingCapacity>12000.0</CoolingCapacity>
+             <AnnualHeatingEfficiency><Units>HSPF</Units><Value>9.0</Value></AnnualHeatingEfficiency>
+             <AnnualCoolingEfficiency><Units>SEER</Units><Value>14.0</Value></AnnualCoolingEfficiency>
+             <BackupType>integrated</BackupType>
+             <BackupSystemFuel>electricity</BackupSystemFuel>
+             <BackupAnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></BackupAnnualHeatingEfficiency>
+             <BackupHeatingCapacity>12000.0</BackupHeatingCapacity>
+           </HeatPump>"#,
+        SATURATING_HEATING_SETPOINT_F,
+        SATURATING_COOLING_SETPOINT_F,
+    ))
+}
+
+fn assert_defrost_steps_bit_identical(expected: &DefrostStep, actual: &DefrostStep, step: usize) {
+    let fields: [(&str, f64, f64); 8] = [
+        (
+            "hp_capacity_w",
+            expected.hp_capacity_w,
+            actual.hp_capacity_w,
+        ),
+        (
+            "er_capacity_w",
+            expected.er_capacity_w,
+            actual.er_capacity_w,
+        ),
+        (
+            "part_load_ratio",
+            expected.part_load_ratio,
+            actual.part_load_ratio,
+        ),
+        (
+            "runtime_fraction",
+            expected.runtime_fraction,
+            actual.runtime_fraction,
+        ),
+        (
+            "time_fraction",
+            expected.time_fraction,
+            actual.time_fraction,
+        ),
+        (
+            "capacity_multiplier",
+            expected.capacity_multiplier,
+            actual.capacity_multiplier,
+        ),
+        ("q_w", expected.q_w, actual.q_w),
+        (
+            "extra_power_w",
+            expected.extra_power_w,
+            actual.extra_power_w,
+        ),
+    ];
+    for (name, expected, actual) in fields {
+        assert_eq!(
+            expected.to_bits(),
+            actual.to_bits(),
+            "step {step}: restored {name} differs: {actual} vs {expected}"
+        );
+    }
+    assert_eq!(
+        expected.defrost_active, actual.defrost_active,
+        "step {step}: restored defrost_active differs"
+    );
+}
+
+/// An HPXML air-source heat pump with no declared heating capacity assembles
+/// through the real HPXML -> autosize -> `Dwelling` path: the resolved policy
+/// is timed reverse-cycle defrost at the 0.058333 IDD fraction, the
+/// reverse-cycle EIR falls back to the 0.1528 `Defrosteir` scalar, and a
+/// checkpoint taken mid-run resumes bit-identically.
+#[test]
+fn autosized_hpxml_ashp_resolves_timed_reverse_cycle_defrost_and_resumes_from_checkpoint() {
+    const OAT_C: f64 = -10.0;
+    const CHECKPOINT_STEP: usize = 8;
+    let hpxml = autosized_ashp_hpxml();
+
+    let (_dir, mut continuous) = build(&hpxml, OAT_C);
+    let rated_w = ashp_rated_capacity_w(&continuous);
+    assert!(
+        rated_w > 0.0,
+        "omitting <HeatingCapacity> must autosize a positive rated capacity"
+    );
+    let total_steps =
+        usize::try_from(continuous.clock.total_steps()).expect("the run horizon fits in memory");
+
+    let mut steps = Vec::with_capacity(total_steps);
+    for _ in 0..CHECKPOINT_STEP {
+        continuous.step().expect("the autosized dwelling steps");
+        steps.push(current_defrost_step(&continuous));
+    }
+    let checkpoint = continuous
+        .save_checkpoint()
+        .expect("the autosized mid-run checkpoint saves");
+
+    let (_resume_dir, mut resumed) = build(&hpxml, OAT_C);
+    resumed
+        .load_checkpoint(checkpoint)
+        .expect("the autosized checkpoint restores into a fresh dwelling");
+    assert_eq!(
+        resumed.clock.total_steps(),
+        total_steps as u64,
+        "the restored dwelling keeps the run horizon"
+    );
+
+    for step in CHECKPOINT_STEP..total_steps {
+        continuous
+            .step()
+            .expect("the continuous autosized run steps");
+        let expected = current_defrost_step(&continuous);
+        resumed.step().expect("the restored autosized run steps");
+        let actual = current_defrost_step(&resumed);
+        assert_defrost_steps_bit_identical(&expected, &actual, step);
+        steps.push(expected);
+    }
+
+    let defrost_step = steps
+        .iter()
+        .find(|step| step.defrost_active && step.hp_capacity_w > 0.0 && step.part_load_ratio >= 1.0)
+        .copied()
+        .unwrap_or_else(|| {
+            panic!(
+                "the sub-freezing autosized run must reach a saturated defrost step; \
+                 defrost-active steps: {}",
+                steps.iter().filter(|step| step.defrost_active).count()
+            )
+        });
+
+    assert!(
+        (defrost_step.time_fraction - 0.058_333).abs() <= 1e-12,
+        "the HPXML air-source heat pump must resolve the timed 0.058333 defrost fraction, \
+         got {}",
+        defrost_step.time_fraction
+    );
+    assert!(
+        defrost_step.capacity_multiplier > 0.0 && defrost_step.capacity_multiplier < 1.0,
+        "the timed defrost derate must bound capacity below the clear-sky value, got {}",
+        defrost_step.capacity_multiplier
+    );
+    assert!(
+        defrost_step.q_w > 0.0,
+        "reverse-cycle defrost must carry its positive melt term, got {}",
+        defrost_step.q_w
+    );
+    let expected_extra_w =
+        0.1528 * (rated_w / 1.01667) * defrost_step.time_fraction * defrost_step.runtime_fraction;
+    assert!(
+        (defrost_step.extra_power_w - expected_extra_w).abs()
+            <= 1e-6 * expected_extra_w.abs().max(1.0),
+        "the reverse-cycle defrost draw must use the 0.1528 Defrosteir scalar: \
+         got {} W, expected {} W",
+        defrost_step.extra_power_w,
+        expected_extra_w
+    );
+}
+
+/// Explicit defrost parameters override the HPXML timed policy and survive
+/// autosizing through the real dwelling assembly path. A constant EIR curve
+/// keeps the expected draw independent of the inlet wet-bulb, while disabling
+/// the discrete cycle makes the configured fraction and average draw visible
+/// on every saturated frost step at a fine timestep.
+#[test]
+fn autosized_hpxml_ashp_preserves_explicit_defrost_overrides() {
+    const TIME_FRACTION: f64 = 0.166_667;
+    const DEFROST_EIR: f64 = 0.25;
+    let overrides = serde_json::json!({
+        "ASHP Heater": {
+            "defrost_time_fraction": TIME_FRACTION,
+            "defrost_eir_coeffs": [DEFROST_EIR, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "defrost_discrete_cycle": false
+        }
+    });
+    let (_dir, mut dwelling) = build_with_overrides_at(
+        &autosized_ashp_hpxml(),
+        -10.0,
+        overrides,
+        chrono::Duration::seconds(60),
+    );
+    let rated_w = ashp_rated_capacity_w(&dwelling);
+    assert!(rated_w > 0.0, "the heat pump must autosize");
+
+    let steps = defrost_steps(&mut dwelling);
+    let step = steps
+        .iter()
+        .find(|step| step.defrost_active && step.hp_capacity_w > 0.0 && step.part_load_ratio >= 1.0)
+        .copied()
+        .expect("the fine-step run must reach a saturated frost step");
+
+    assert!(
+        (step.time_fraction - TIME_FRACTION).abs() <= 1e-12,
+        "the explicit high-duty fraction must win over the HPXML default, got {}",
+        step.time_fraction
+    );
+    assert!(step.q_w > 0.0, "reverse-cycle defrost must remain active");
+    let expected_extra_w =
+        DEFROST_EIR * (rated_w / 1.01667) * TIME_FRACTION * step.runtime_fraction;
+    assert!(
+        expected_extra_w > 0.0
+            && (step.extra_power_w - expected_extra_w).abs()
+                <= 1e-6 * expected_extra_w.abs().max(1.0),
+        "the explicit curve and continuous toggle must determine the draw: got {} W, expected {} W",
+        step.extra_power_w,
+        expected_extra_w
     );
 }
 

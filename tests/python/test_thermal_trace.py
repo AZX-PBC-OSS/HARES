@@ -455,7 +455,11 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # OnDemand defrost draw raise the 48 h heating draw 22.7786 to 23.3257 kWh
 # (the OCHRE side is the vendor's own, unmoved at 47.052 kWh; the
 # zone-temperature records held inside their 2 percent bounds).
-TRACE_HEATING_HARES_KWH = 23.3257
+# Re-captured 2026-12-18 for the unified defrost physics and the HPXML timed
+# reverse-cycle defrost policy: the lower heating draw moves the 48 h record
+# from 23.3257 to 22.4438 kWh (the OCHRE side is the vendor's own, unmoved at
+# 47.052 kWh; the zone-temperature records held inside their 2 percent bounds).
+TRACE_HEATING_HARES_KWH = 22.4438
 OVERNIGHT_WORST_C = 1.0704
 OVERNIGHT_MEAN_C = 0.4112
 SOLAR_MEAN_RATIO = 0.7393
@@ -483,7 +487,9 @@ ENVELOPE_RESPONSE = (
         f"heating also diverges ({TRACE_HEATING_HARES_KWH:.1f} kWh against OCHRE's "
         f"{TRACE_HEATING_OCHRE_KWH:.1f} kWh): HARES converts the single-speed HSPF "
         f"through the OpenStudio-HPXML 47 F gross COP regression while OCHRE keeps "
-        f"the seasonal HSPF/3.412141633 conversion."
+        f"the seasonal HSPF/3.412141633 conversion, and the HPXML timed "
+        f"reverse-cycle defrost policy with unified DefrostEIRFT evaluation widens "
+        f"the gap."
     ),
     raises=AssertionError,
     strict=True,

@@ -422,12 +422,14 @@ def test_parity_records(
 #   40.6 C delivery temperature is 8.1 kWh of delivered enthalpy, plus the
 #   tank's standby and the appliances' draws (whose daily volumes follow
 #   OpenStudio-HPXML's cycles rule, not OCHRE's older equations).
-# - HVAC Heating: HARES 24.384 kWh against OCHRE's 30.997 kWh (-21.3%).
+# - HVAC Heating: HARES 22.855 kWh against OCHRE's 30.997 kWh (-26.3%).
 #   HARES resolves the single-speed HSPF to its 47 F gross rated compressor
 #   COP through the OpenStudio-HPXML regression, while OCHRE 0.9.2 keeps the
 #   seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is
-#   higher and its heating draw lower. The defrost penalty is applied by one
-#   model (the discrete cycle resolves the continuous average into events,
+#   higher and its heating draw lower. The HPXML air-source heat pump
+#   resolves the timed reverse-cycle defrost policy with the unified
+#   reverse-cycle DefrostEIRFT evaluation, the defrost penalty is applied by
+#   one model (the discrete cycle resolves the continuous average into events,
 #   and the defrost draw replaces the heating draw during the events instead
 #   of stacking under it), the two envelope models put the same
 #   constructions' capacitance in different places (DIVERGENCES D-012's
@@ -508,26 +510,34 @@ def test_parity_records(
 # power, so the heating draw falls 24.4770 to 24.3841 kWh, the cooling
 # end-use draw falls 0.9500 to 0.0000 kWh, and the total falls 46.8344 to
 # 45.7915 kWh (the OCHRE side and the water heating record are unchanged).
+# Re-captured 2026-12-18 for the unified defrost physics and the HPXML timed
+# reverse-cycle defrost policy: the OnDemand pre-defrost power basis, the
+# 0.1528 reverse-cycle DefrostEIRFT fallback, and the de-averaged discrete
+# defrost power lower the heating draw 24.3841 to 22.8546 kWh and the total
+# 45.7915 to 44.2620 kWh (the OCHRE side and the water heating record are
+# unchanged).
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
-PARITY_24H_HEATING_HARES_KWH = 24.3841
+PARITY_24H_HEATING_HARES_KWH = 22.8546
 PARITY_24H_COOLING_OCHRE_KWH = 0.9500
 PARITY_24H_COOLING_HARES_KWH = 0.0000
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
 PARITY_24H_WATER_HEATING_HARES_KWH = 11.3668
 PARITY_24H_TOTAL_OCHRE_KWH = 43.0500
-PARITY_24H_TOTAL_HARES_KWH = 45.7915
+PARITY_24H_TOTAL_HARES_KWH = 44.2620
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 24.384 kWh over 24 h (-21.3%): HARES "
+        "OCHRE 30.997 kWh against HARES 22.855 kWh over 24 h (-26.3%): HARES "
         "converts the single-speed HSPF to its 47 F gross rated compressor COP "
         "through the OpenStudio-HPXML regression while OCHRE 0.9.2 keeps the "
         "seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is "
-        "higher and its heating draw lower; the defrost consolidation, the two "
-        "envelope models' capacitance placement (DIVERGENCES D-012's class), "
-        "the true HPXML Percent duct-leakage fraction, the slab floor's "
-        "ISO 13370 ground model (DIVERGENCES D-043), and the cubic blower "
-        "affinity law (DIVERGENCES D-056) widen the gap"
+        "higher and its heating draw lower; the HPXML timed reverse-cycle "
+        "defrost policy and unified DefrostEIRFT evaluation, the defrost "
+        "consolidation, the two envelope models' capacitance placement "
+        "(DIVERGENCES D-012's class), the true HPXML Percent duct-leakage "
+        "fraction, the slab floor's ISO 13370 ground model (DIVERGENCES "
+        "D-043), and the cubic blower affinity law (DIVERGENCES D-056) widen "
+        "the gap"
     ),
     "HVAC Cooling Electric Power (kW)": (
         "OCHRE 0.950 kWh against HARES 0.0 kWh over 24 h: OCHRE bills the "
@@ -549,7 +559,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 45.791 kWh over 24 h: the sum of the "
+        "OCHRE 43.050 kWh against HARES 44.262 kWh over 24 h: the sum of the "
         "four declared end-use divergences above"
     ),
 }

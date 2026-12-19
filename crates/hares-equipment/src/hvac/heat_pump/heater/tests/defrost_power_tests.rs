@@ -2012,6 +2012,7 @@ fn defrost_step_scalar_breakdown_pins_each_energy_term() {
     let committed_cap_mult = tel.get(tk::DEFROST_CAPACITY_MULTIPLIER).unwrap();
     let committed_q = tel.get(tk::DEFROST_Q_W).unwrap();
     let committed_hp_heat = tel.get(tk::HP_CAPACITY_W).unwrap();
+    let committed_fan = tel.get(tk::FAN_KW).unwrap();
     let committed_thermal = tel.get(tk::THERMAL_OUTPUT_W).unwrap();
     let committed_compressor = compressor_w(&eq);
     let committed_extra = tel.get(tk::DEFROST_EXTRA_POWER_W).unwrap();
@@ -2030,7 +2031,11 @@ fn defrost_step_scalar_breakdown_pins_each_energy_term() {
         "post-melt heat must equal raw coil heat minus q_defrost: got \
          {committed_hp_heat} W, expected {post_melt_heat_w} W"
     );
-    assert!((committed_thermal - post_melt_heat_w).abs() < 1e-6);
+    assert_eq!(
+        committed_fan, 0.0,
+        "the fixture disables fan power, so fan heat must not enter delivered heat"
+    );
+    assert!((committed_thermal - (post_melt_heat_w + committed_fan)).abs() < 1e-6);
     assert!(raw_coil_heat_w > post_melt_heat_w);
     assert!(
         (committed_extra - defrost_power_w).abs() < 1e-9,
