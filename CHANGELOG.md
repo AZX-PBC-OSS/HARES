@@ -13,6 +13,19 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: envelope boundaries that resolve a declared HPXML
+  `AssemblyEffectiveRValue` now strip the OpenStudio-HPXML v1.9 combined
+  standard `AirFilm` resistance for the boundary's actual type, tilt,
+  `FloorOrCeiling`, and exterior adjacency before selecting or scaling LUT
+  layers and before the single-resistance fallback, instead of the legacy
+  two-constant 0.1585 / 0.2642 m²·K/W film convention or the runtime
+  convection-only films. `NominalRValue` layer sums remain material-only
+  during LUT row selection. A declared value at or below the standard film
+  sum now fails closed naming the boundary, declared value, and film sum
+  instead of clamping. Usable explicit material layers, fenestration, ISO
+  13370 slabs, and typed foundation walls are unchanged. `CHECKPOINT_VERSION`
+  stays at `36`, and BESTEST remains bitwise identical.
+
 - Added: the `pv_watts` PV inverter model on the typed Rust configuration and
   `PV(...)` in Python. `inverter_model: {"model": "pv_watts", ...}` accepts
   optional `nominal_efficiency` (default 0.96, valid `(0, 0.995]`) and

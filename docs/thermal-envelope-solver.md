@@ -70,7 +70,9 @@ Zone air ──[R_film_int]── Layer 1 ──[R_12]── Layer 2 ──[R_23
 - **Same-zone boundaries** (party walls): Cut the stack at the EnergyPlus
   `Adiabatic` zero-flux plane and resolve each kept layer into the ISO 13786
   diurnal sub-layer count (the shared cut and subdivision rule)
-- **Fallback**: No layers → aggregate R-value: `R = fallback_r / area`
+- **Fallback**: No layers → material resistance plus runtime films:
+  `R = (fallback_r + r_film_int + r_film_ext) / area`; `fallback_r` is
+  material-only
 
 Every zone air node is guaranteed at least one resistance connection (falls back
 to outdoor if isolated).

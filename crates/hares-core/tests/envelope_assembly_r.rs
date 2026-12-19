@@ -1,13 +1,13 @@
 //! The opaque-R precedence's acceptance (the numeric-fixes ledger's
 //! opaque-R precedence entry): a declared `AssemblyEffectiveRValue` sets the resistance of the
 //! LUT layers it selects. Every layer resistance of the matched row is
-//! scaled by `k = (declared R - convention films) / sum(row layer
-//! resistances)` so the layers plus the convention films equal the
+//! scaled by `k = (declared R - standard films) / sum(row layer
+//! resistances)` so the layers plus the standard films equal the
 //! declared R in the convention the declaration and the row selection
 //! speak, the row's capacitances (its mass) are kept on bits, and the row
 //! selection is unchanged, so a declared R between rows moves the
 //! resolved resistance instead of stepping between rows. A declared R at
-//! or below the convention film sum leaves no material resistance and is
+//! or below the standard film sum leaves no material resistance and is
 //! a construction error. Slabs (ISO 13370), explicit material layers and
 //! boundaries without a declared R are unchanged. The read-back names the
 //! winning source.
@@ -123,12 +123,24 @@ const WALL1_FINISH: &str = "wood siding";
 
 /// The matched LUT row for Wall1's filters at a declared R: the row's
 /// boundary type string, its raw layers (resistance, capacitance) as the
-/// materials CSV carries them, and the row-selection convention's film
-/// sum the declared R is measured against.
+/// materials CSV carries them, and the OpenStudio-HPXML standard film sum
+/// the declared R is measured against.
 struct Wall1Row {
     matched_type: String,
     films_m2k_w: f64,
     layers: Vec<(f64, f64)>,
+}
+
+fn wall1_standard_films() -> f64 {
+    use hares_physics::film_coefficients::{
+        AirFilmBoundaryType, StandardAirFilmBoundary, standard_combined_air_film_r,
+    };
+    standard_combined_air_film_r(StandardAirFilmBoundary {
+        boundary_type: AirFilmBoundaryType::Wall,
+        tilt_deg: 90.0,
+        floor_or_ceiling: None,
+        exterior_adjacent: true,
+    })
 }
 
 fn wall1_row(r_ip: f64) -> Wall1Row {
@@ -146,14 +158,18 @@ fn wall1_row(r_ip: f64) -> Wall1Row {
             None,
         )
         .expect("the wall's LUT name resolves");
-    let films = lut.convention_films(name);
+    let films = wall1_standard_films();
     let result = lut
-        .lookup(
+        .lookup_with_standard_films(
             name,
-            Some(WALL1_CONSTRUCTION),
-            Some(WALL1_FINISH),
-            None,
+            hares_input::EnvelopeLookupFilters {
+                construction_type: Some(WALL1_CONSTRUCTION),
+                finish_type: Some(WALL1_FINISH),
+                insulation_details: None,
+            },
             Some(r_value_ip_to_si(r_ip)),
+            films,
+            hares_input::LutFilterPolicy::FailClosed,
         )
         .expect("Wall1's filters match a LUT row");
     Wall1Row {
@@ -196,8 +212,8 @@ fn config_with_wall1_r(r_ip: f64, duration_s: i64) -> (tempfile::TempDir, Dwelli
 }
 
 /// Every resolved layer resistance of Wall1 is the matched row's times
-/// `k = (declared R - convention films) / sum(row layer resistances)`, the
-/// layers plus the convention films equal the declared R in SI, and every
+/// `k = (declared R - standard films) / sum(row layer resistances)`, the
+/// layers plus the standard films equal the declared R in SI, and every
 /// capacitance equals the row's on bits. The read-back names the declared
 /// assembly R the winning source.
 #[test]
@@ -231,7 +247,7 @@ fn assembly_r_distributes_across_lut_layers_uniformly() {
     let relative = (total - declared).abs() / declared;
     assert!(
         relative < 1e-12,
-        "the layers plus the convention films equal the declared R: {total} vs {declared} (relative {relative:.3e})"
+        "the layers plus the standard films equal the declared R: {total} vs {declared} (relative {relative:.3e})"
     );
     assert_eq!(
         wall1.r_source,
@@ -282,7 +298,7 @@ fn declared_r_between_rows_moves_the_resolved_resistance() {
     }
 }
 
-/// A declared R at or below the convention film sum leaves no material
+/// A declared R at or below the standard film sum leaves no material
 /// resistance: construction fails naming the boundary, the declared R and
 /// the film sum, rather than clamping and scaling the LUT layers to
 /// almost no resistance without a word.

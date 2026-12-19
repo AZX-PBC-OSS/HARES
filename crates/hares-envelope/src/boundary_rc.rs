@@ -1956,10 +1956,11 @@ pub fn assemble_building_rc_with_schur_targets(
                 },
             });
         } else if !same_zone {
-            // Fallback: single lumped resistance. fallback_r_m2_k_w is typically
-            // from HPXML AssemblyEffectiveRValue which includes film resistances,
-            // but we add them explicitly for consistency with the other paths
-            // (the RC graph also doesn't add films separately here).
+            // Fallback: single lumped resistance. fallback_r_m2_k_w is
+            // material-only: the boundary conversion strips the standard film
+            // sum from a declared HPXML AssemblyEffectiveRValue (or carries a
+            // nominal/material resistance), so the runtime convection-only
+            // films are added exactly once here, matching the other paths.
             let r_total =
                 bd.fallback_r_m2_k_w + bd.r_film_interior_m2_k_w + bd.r_film_exterior_m2_k_w;
             assert!(

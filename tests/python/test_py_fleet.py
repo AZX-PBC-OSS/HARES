@@ -9,6 +9,7 @@ import pytest
 
 from hares import (
     Destination,
+    Dwelling,
     DwellingConfig,
     ParsedDefaults,
     ReportSpec,
@@ -563,13 +564,13 @@ def test_heterogeneous_equipment_aggregates_the_union_of_columns() -> None:
 # The two `Envelope Boundary Types.csv` rows that close the shipped table's
 # construction gaps for `base.xml` and the `bldg0176227` corpus home. Each
 # copies the boundary type and assembly R of the row the relaxed lookup
-# already selected, so the assembled RC is unchanged; the same rows close
-# the gaps in the Rust tests' `tests/support/lut_gap_defaults.rs` overlay.
+# already selected, so the assembled RC is unchanged; the Garage Roof row also
+# closes the corresponding gap in the Rust tests' `tests/support/lut_gap_defaults.rs` overlay.
 _CLOSED_GAP_BOUNDARY_ROWS = (
     'Garage Roof,"asphalt or fiberglass shingles, Unfinished, Uninsulated, '
-    'Pitched, Radiant Barrier",asphalt or fiberglass shingles,Flat,'
-    '"Unfinished, Uninsulated",Copied from the Pitched Radiant Barrier row,'
-    "0.2447154061\n"
+    'Pitched",asphalt or fiberglass shingles,Flat,'
+    '"Unfinished, Uninsulated",Copied from the Pitched row,'
+    "0.2447144981\n"
     'Foundation Wall,"FB, R5",,Finished Basement,R9,"Copied from FB, R5",'
     "1.2905439903\n"
 )
@@ -588,6 +589,41 @@ def _closed_gap_defaults() -> ParsedDefaults:
             "envelope/Envelope Boundary Types.csv": boundary + _CLOSED_GAP_BOUNDARY_ROWS
         },
     )
+
+
+def test_closed_gap_defaults_preserve_the_relaxed_fallback_layers() -> None:
+    """The overlay closes the roof filter gap without changing its RC stack."""
+    home = RESSTOCK_FIXTURES / "bldg0176227"
+    config = SimulationConfig(start_time="2018-01-01T00:00:00", duration=300, time_res=60)
+    relaxed = Dwelling.from_hpxml(
+        str(home / "home.xml"),
+        str(home / "in.schedules.csv"),
+        str(RESSTOCK_FIXTURE_WEATHER / "G0600770_2018.csv"),
+        config=config,
+        defaults=str(HARES_DEFAULTS),
+    )
+    closed = Dwelling.from_hpxml(
+        str(home / "home.xml"),
+        str(home / "in.schedules.csv"),
+        str(RESSTOCK_FIXTURE_WEATHER / "G0600770_2018.csv"),
+        config=config,
+        defaults=_closed_gap_defaults(),
+    )
+
+    def layers(model: dict) -> list[tuple[str, list[tuple[float, float]]]]:
+        return [
+            (
+                boundary["id"],
+                [(layer["r_m2k_w"], layer["c_j_m2k"]) for layer in boundary["layers"]],
+            )
+            for boundary in model["boundaries"]
+        ]
+
+    relaxed_model = relaxed.resolved_model()
+    closed_model = closed.resolved_model()
+    assert any("envelope_lut.unmatched_filter" in w for w in relaxed_model["warnings"])
+    assert closed_model["warnings"] == []
+    assert layers(closed_model) == layers(relaxed_model)
 
 
 def _schedule_with_unread_column(dest: Path) -> Path:

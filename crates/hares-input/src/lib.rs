@@ -53,9 +53,9 @@ pub use draw_profile::{
 };
 pub use dx_stage_table::{HvacStageTable, declares_autosize};
 pub use envelope_lut::{
-    EnvelopeLookup, EnvelopeLookupError, EnvelopeLookupResult, EnvelopeLutError,
-    EnvelopeLutProvenance, FilterOutcome, LutFilterColumn, LutFilterPolicy, LutRowRef,
-    PrecomputedLayer, RowSelection, resolve_boundary_name,
+    EnvelopeLookup, EnvelopeLookupError, EnvelopeLookupFilters, EnvelopeLookupResult,
+    EnvelopeLutError, EnvelopeLutProvenance, FilterOutcome, LutFilterColumn, LutFilterPolicy,
+    LutRowRef, PrecomputedLayer, RowSelection, resolve_boundary_name,
 };
 pub use envelope_scales::{ENVELOPE_OVERRIDE_KEY, EnvelopeScales};
 pub use epw::{

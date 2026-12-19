@@ -3336,3 +3336,117 @@ the references' differing scopes.
   `crates/hares-core/tests/pv_optics.rs`
   (`hpxml_pv_defaults_attenuate_a_nine_kw_horizontal_array_end_to_end`,
   `hpxml_idealized_inverter_efficiency_falls_back_with_a_dwelling_warning`).
+
+---
+
+## D-059: Declared assembly R-values strip the OpenStudio-HPXML standard AirFilm sum, not OCHRE's two-constant convention
+
+- **Quantity:** the combined standard air-film resistance subtracted from a
+  declared HPXML `AssemblyEffectiveRValue` for envelope LUT row selection
+  and layer scaling, and for `RCPath::FallbackR` material-R stripping.
+- **Reference behavior:** OCHRE reduces every boundary to two coarse
+  constants: 0.1585 m²·K/W for walls and roofs (the catch-all), and 0.2642
+  m²·K/W for a hardcoded floor/ceiling boundary-name list, ignoring actual
+  boundary type, tilt and roof pitch, `FloorOrCeiling`, and exterior versus
+  inter-zone adjacency. HARES previously inherited those two constants on
+  the LUT path, while the `FallbackR` path subtracted runtime
+  convection-only films (`r_film_int + r_film_ext`) from the
+  film-inclusive declared R and silently clamped non-positive remainders
+  to `1e-6`.
+- **HARES behavior (since this change):** a single-source OpenStudio-HPXML
+  v1.9 (`materials.rb`) combined standard `AirFilm` helper in
+  `crates/hares-physics/src/film_coefficients.rs` is keyed by boundary
+  type, tilt, `FloorOrCeiling`, and exterior adjacency. It uses
+  `Outside` 0.197, `Vertical` 0.68, `FlatEnhanced` 0.61, `FlatReduced`
+  0.92, and the exact exponential sloped-roof correlations
+  `0.002 * exp(0.0398 * pitch_deg) + 0.608` and
+  `0.32 * exp(-0.0154 * pitch_deg) + 0.6` averaged by `AirFilmRoof`, with
+  `libm::exp` and per-face conversion to SI before summing. Production
+  boundary assembly computes the sum once per boundary and, for a declared
+  assembly R, passes it into both LUT row selection and layer scaling
+  (`k = (declared R - standard films) / sum(row layer resistances)`), and
+  `RCPath::FallbackR` strips the
+  same sum (`declared - standard_films`). A `NominalRValue` layer sum is
+  already material-only and selects against the row's material R with no
+  film adjustment. A non-finite declared R fails
+  closed naming the boundary and value; a non-positive remainder fails
+  closed with an error that also names the film sum. The legacy LUT
+  `lookup`, `lookup_with_policy`, and `convention_films` wrappers keep the old
+  two-constant convention for existing callers only. Usable explicit material
+  layers, fenestration Step 1, ISO 13370 slabs, and typed or ground-coupled
+  foundation walls remain untouched; the stale `boundary_rc.rs` comment now
+  states `fallback_r_m2_k_w` is material-only with runtime films added
+  once.
+- **Justification:** class (a) against OCHRE with a class (b) component.
+  OpenStudio-HPXML is the authoritative HPXML assembly-R convention, and
+  OCHRE's two constants ignore the boundary geometry and adjacency that the
+  declared assembly R includes; HARES's `FallbackR` convention also
+  subtracted the wrong film basis and clamped a physically impossible
+  remainder instead of rejecting it. HARES follows the deeper reference.
+- **Measured impact:** all 12 committed golden manifests moved against
+  `11f7344a2` and were re-captured with `git_dirty: false` and no unchanged
+  manifest: the 11 default-selected
+  `consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`,
+  `resstock_2025_fleet`, and `weather_wrap_900s`, plus the `-F dst`
+  `full_year_900s_dst`. Representative movements: `full_year_hourly`
+  heating `8340.5386` to `8336.6529 kWh`, cooling `624.7902` to `624.3959
+  kWh`, opaque conduction `-3269.4690` to `-3266.6695 kWh`, and gross
+  consumption `9225.4731` to `9225.1502 kWh`; `full_year_900s_dst` heating
+  `10173.1431` to `10160.3584 kWh`, cooling `422.6149` to `411.7567 kWh`,
+  gross consumption `11165.6299` to `11159.1019 kWh`, cooling COP
+  `2.6779` to `2.6868`, comfort hours `8674.5` to `8671.5`, and unmet
+  load hours `85.5` to `88.5`; `consumer_shape_900s` heating `2245.4728`
+  to `2352.2412 kWh`, cooling `3358.0484` to `3299.0977 kWh`, gross
+  consumption `12158.8139` to `12140.6761 kWh`, comfort hours `8670.0` to
+  `8680.5`, and unmet load hours `90.0` to `79.5`;
+  `fleet_mixed_offset` home heating `925.5424` to `924.5449` (home 0),
+  `69.0156` to `69.2354` (home 1), and `84.5400` to `88.8350 kWh` (home 2);
+  `fleet_same_offset_300s` heating moved on all three homes (`49.2433` to
+  `49.1648`, `43.0216` to `42.9610`, `38.0917` to `38.0261 kWh`);
+  `economizer_shoulder_season` heating `226.5990` to `226.4815 kWh` and
+  cooling `21.8243` to `21.8329 kWh`; `der_pv_battery_900s` cooling
+  `2.5876` to `2.5873 kWh`; `der_pv_battery_ev_900s` heating `8.0770` to
+  `8.0734 kWh` and cooling `20.1884` to `20.1643 kWh`;
+  `leap_year_february_900s` heating `195.3672` to `195.2981 kWh`;
+  `month_boundary_billing_3600s` heating `679.6496` to `679.3453 kWh`;
+  `weather_wrap_900s` heating `287.7305` to `287.6099 kWh` and gross
+  consumption `232.4428` to `232.3767 kWh`; and `resstock_2025_fleet`
+  moved its aggregate product columns (indoor temperature, electric and
+  reactive power, cooling, water heating, and unmet load). All 13 Rust parity
+  fixtures pass their 70 derived checks with no tolerance or reference change;
+  the `resstock_bldg0112631_24h` recorded checks stay within their unchanged
+  2% records (`59.2372` to `59.3380 kWh` HVAC energy, `13.3640` to `13.5399
+  kWh` annual water-heater energy, peak HVAC power unchanged at `0.9210
+  kW`). Python OCHRE parity passes with 62 passed and the 10 existing
+  declared xfails; its 24 h HARES records stay within the unchanged 2%
+  bound (heating `24.3841` to `24.3788 kWh`, total `45.7915` to `45.7862
+  kWh`, water heating `11.3668` unchanged). All 10 active BESTEST cases
+  are 0-ULP bitwise unchanged (explicit material layers) and pinned in
+  `tests/bestest/mod.rs`; `CHECKPOINT_VERSION` stays at `36`. The
+  `cz4a_ashp_hpwh` pinned diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) re-captures
+  with the same declared-R movement (60 of 60 data rows move; first step
+  `zone1_temp_c` 17.9885 to 17.9886, `zone2_temp_c` -4.0957 to -4.0977,
+  last step `electrical_net_w` 3194.8876 to 3194.0698 W).
+- **Pinning tests:** `crates/hares-physics/src/film_coefficients.rs`
+  (`openstudio_hpxml_standard_air_film_oracles`,
+  `standard_air_film_dispatches_by_boundary_type_and_exterior_adjacency`,
+  `standard_air_film_dispatches_by_tilt_floor_or_ceiling_and_adjacency`),
+  `crates/hares-input/tests/envelope_lut_tests.rs`
+  (`standard_film_sum_drives_nearest_row_selection_and_wrappers_keep_the_legacy_convention`,
+  `standard_film_sum_drives_high_r_minimal_fallback`),
+  `crates/hares-core/src/dwelling/envelope_lut.rs`
+  (`standard_air_film_mapping_reaches_fallback_material_r`,
+  `declared_r_at_or_below_standard_films_fails_closed_on_both_paths`,
+  `fallback_r_with_unusable_material_layers_uses_standard_film_contract`,
+  `declared_r_below_standard_films_leaves_ground_foundation_wall_untouched`,
+  `non_finite_r_value_fails_closed_before_name_fallbacks`),
+  `crates/hares-core/src/dwelling/conversions.rs`
+  (`declared_r_below_standard_films_leaves_other_paths_untouched`,
+  `valid_assembly_r_value_produces_correct_fallback_r`),
+  `crates/hares-core/tests/envelope_assembly_r.rs` (the LUT scaling and
+  film-sum rejection tests), `tests/bestest/mod.rs` (`zero_ulp_pin`), and
+  `frame_golden compare-all` (default and `-F dst`).

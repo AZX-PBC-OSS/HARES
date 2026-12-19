@@ -255,7 +255,7 @@ fn bldg0176227_raises_one_envelope_warning_for_its_flat_garage_roof() {
         "{}",
         warning.message
     );
-    for needle in ["'Roof1'", "'Garage Roof'", "Flat", "selected CSV line 272"] {
+    for needle in ["'Roof1'", "'Garage Roof'", "Flat", "selected CSV line 271"] {
         assert!(
             warning.message.contains(needle),
             "the warning must name {needle}: {}",

@@ -1,16 +1,22 @@
-//! ASHRAE Simple interior + DOE-2 exterior film coefficient calculations.
+//! ASHRAE Simple interior, DOE-2 exterior, and OpenStudio-HPXML standard
+//! combined air-film resistance calculations.
 //!
-//! Interior convection uses the ASHRAE "Simple" algorithm — fixed h_conv
-//! values by surface orientation (convection-only, with radiative component
+//! Interior convection uses the ASHRAE "Simple" algorithm (fixed h_conv
+//! values by surface orientation, convection-only, with radiative component
 //! already subtracted per ASHRAE 1985 Table 1). Exterior forced convection
 //! follows the DOE-2 model with a surface-roughness correction factor.
+//! Declared HPXML assembly R-value stripping uses the OpenStudio-HPXML v1.9
+//! combined standard `AirFilm` table (`materials.rb`), keyed by boundary type,
+//! tilt, `FloorOrCeiling`, and exterior adjacency.
 //!
 //! All inputs and outputs are in SI units.
 //!
 //! # References
-//! - EnergyPlus ERM 26.1 — Inside Surface Heat Balance: TARP Algorithm.
+//! - EnergyPlus ERM 26.1: Inside Surface Heat Balance: TARP Algorithm.
 //! - EnergyPlus ConvectionCoefficients.cc `CalcASHRAESimpleIntConvCoeff`.
-//! - EnergyPlus ERM 26.1 — Outside Surface Heat Balance: DOE-2 Exterior Convection.
+//! - EnergyPlus ERM 26.1: Outside Surface Heat Balance: DOE-2 Exterior Convection.
+//! - OpenStudio-HPXML v1.9 `HPXMLtoOpenStudio/resources/materials.rb`
+//!   (`AirFilm` standard combined film constants and sloped-roof correlations).
 //! - OCHRE reference implementation `calculate_film_resistances`.
 //! - Walton, G. N. 1983. TARP Reference Manual, NBSSIR 83-2655, pp 79.
 //! - ASHRAE Handbook of Fundamentals 1985, p. 23.2, Table 1.
@@ -19,6 +25,8 @@
 //!   peak-load convention): 34.0 W/(m²·°C) winter, 22.7 W/(m²·°C) summer.
 
 use hares_types::HaresError;
+
+use crate::units::r_value_ip_to_si;
 
 /// Combined exterior film coefficient [W/(m²·K)] — ASHRAE conventional
 /// (convective + radiative) peak-load value at ~15 mph (6.7 m/s) wind for
@@ -499,6 +507,159 @@ pub fn ashrae_simple_interior_h_conv(tilt_deg: f64) -> f64 {
     }
 }
 
+// ── OpenStudio-HPXML v1.9 combined standard air films ───────────────────────
+
+/// The HPXML boundary type a standard combined air film is keyed by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AirFilmBoundaryType {
+    Wall,
+    RimJoist,
+    Door,
+    FoundationWall,
+    Roof,
+    Floor,
+    Slab,
+    Window,
+    Skylight,
+}
+
+/// Orientation of a horizontal `Floor` boundary in the OpenStudio-HPXML
+/// `FloorOrCeiling` sense.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AirFilmFloorOrCeiling {
+    Floor,
+    Ceiling,
+}
+
+/// The boundary key for the OpenStudio-HPXML v1.9 combined standard air film.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StandardAirFilmBoundary {
+    pub boundary_type: AirFilmBoundaryType,
+    /// Surface tilt in degrees from horizontal (0 horizontal, 90 vertical).
+    pub tilt_deg: f64,
+    /// `FloorOrCeiling` for a `Floor` boundary; ignored for other types.
+    pub floor_or_ceiling: Option<AirFilmFloorOrCeiling>,
+    /// Whether the boundary's exterior face is outdoors. An exterior wall or
+    /// floor takes `AirFilmOutside` on that face; an inter-zone boundary
+    /// takes an interior film on both faces.
+    pub exterior_adjacent: bool,
+}
+
+// OpenStudio-HPXML v1.9 `materials.rb` standard film resistances in
+// hr*ft^2*F/Btu. IP correlations and averages are evaluated before each
+// face's conversion to SI m^2*K/W; the converted face values are then summed.
+const AIR_FILM_OUTSIDE_IP: f64 = 0.197;
+const AIR_FILM_VERTICAL_IP: f64 = 0.68;
+const AIR_FILM_FLAT_ENHANCED_IP: f64 = 0.61;
+const AIR_FILM_FLAT_REDUCED_IP: f64 = 0.92;
+
+fn air_film_outside() -> f64 {
+    r_value_ip_to_si(AIR_FILM_OUTSIDE_IP)
+}
+
+fn air_film_vertical() -> f64 {
+    r_value_ip_to_si(AIR_FILM_VERTICAL_IP)
+}
+
+fn air_film_flat_reduced() -> f64 {
+    r_value_ip_to_si(AIR_FILM_FLAT_REDUCED_IP)
+}
+
+fn air_film_floor_average() -> f64 {
+    r_value_ip_to_si((AIR_FILM_FLAT_REDUCED_IP + AIR_FILM_FLAT_ENHANCED_IP) / 2.0)
+}
+
+/// `Material.AirFilmSlopeEnhanced(roof_pitch)` in hr*ft^2*F/Btu.
+fn air_film_slope_enhanced_ip(roof_pitch_deg: f64) -> f64 {
+    0.002 * libm::exp(0.0398 * roof_pitch_deg) + 0.608
+}
+
+/// `Material.AirFilmSlopeReduced(roof_pitch)` in hr*ft^2*F/Btu.
+fn air_film_slope_reduced_ip(roof_pitch_deg: f64) -> f64 {
+    0.32 * libm::exp(-0.0154 * roof_pitch_deg) + 0.6
+}
+
+/// `Material.AirFilmRoof(roof_pitch)` in m^2*K/W: the average of the
+/// enhanced and reduced slope correlations before the SI conversion.
+fn air_film_roof(roof_pitch_deg: f64) -> f64 {
+    let enhanced_ip = air_film_slope_enhanced_ip(roof_pitch_deg);
+    let reduced_ip = air_film_slope_reduced_ip(roof_pitch_deg);
+    r_value_ip_to_si((enhanced_ip + reduced_ip) / 2.0)
+}
+
+/// Combined standard air film resistance [m^2*K/W] for one boundary,
+/// using the OpenStudio-HPXML v1.9 (`materials.rb`) standard `AirFilm`
+/// correlations.
+///
+/// The table is keyed by the actual boundary type, tilt, `FloorOrCeiling`,
+/// and exterior adjacency rather than a zone label:
+///
+/// - Walls, rim joists, and doors: `AirFilmVertical` on the interior face
+///   plus `AirFilmOutside` on an exterior face when `exterior_adjacent`,
+///   else `AirFilmVertical` on both. The foundation-wall and window variants
+///   use the same vertical arithmetic; production declared-R conversion
+///   excludes typed or ground foundation walls and all fenestration because
+///   those paths have separate film contracts.
+/// - Roofs: `AirFilmRoof(tilt)` on the interior face (`AirFilmSlopeEnhanced`
+///   and `AirFilmSlopeReduced` averaged) plus `AirFilmOutside` on the
+///   exterior face. The skylight variant uses the same arithmetic, but
+///   production fenestration bypasses declared-R film stripping.
+/// - Floors with `FloorOrCeiling::Ceiling`: `AirFilmFloorAverage` on both
+///   faces (the average of `AirFilmFlatEnhanced` and `AirFilmFlatReduced`).
+/// - Floors with `FloorOrCeiling::Floor`: `AirFilmFlatReduced` on the
+///   interior face, and `AirFilmOutside` on an exterior face when
+///   `exterior_adjacent`, else `AirFilmFlatReduced`.
+/// - Slabs: `AirFilmFlatReduced` on the interior face only; the ground-side
+///   face carries no air film.
+///
+/// A `Floor` without an explicit `floor_or_ceiling` takes the ceiling branch
+/// on a tilt up to vertical (`tilt_deg <= 90`) and the floor branch above
+/// vertical.
+#[must_use]
+pub fn standard_combined_air_film_r(boundary: StandardAirFilmBoundary) -> f64 {
+    match boundary.boundary_type {
+        AirFilmBoundaryType::Wall
+        | AirFilmBoundaryType::RimJoist
+        | AirFilmBoundaryType::Door
+        | AirFilmBoundaryType::FoundationWall
+        | AirFilmBoundaryType::Window => {
+            let exterior = if boundary.exterior_adjacent {
+                air_film_outside()
+            } else {
+                air_film_vertical()
+            };
+            air_film_vertical() + exterior
+        }
+        AirFilmBoundaryType::Roof | AirFilmBoundaryType::Skylight => {
+            air_film_roof(boundary.tilt_deg) + air_film_outside()
+        }
+        AirFilmBoundaryType::Floor => {
+            let orientation = boundary.floor_or_ceiling.unwrap_or({
+                if boundary.tilt_deg <= 90.0 {
+                    AirFilmFloorOrCeiling::Ceiling
+                } else {
+                    AirFilmFloorOrCeiling::Floor
+                }
+            });
+            match orientation {
+                AirFilmFloorOrCeiling::Ceiling => {
+                    let average = air_film_floor_average();
+                    average + average
+                }
+                AirFilmFloorOrCeiling::Floor => {
+                    let exterior = if boundary.exterior_adjacent {
+                        air_film_outside()
+                    } else {
+                        air_film_flat_reduced()
+                    };
+                    air_film_flat_reduced() + exterior
+                }
+            }
+        }
+        AirFilmBoundaryType::Slab => air_film_flat_reduced(),
+    }
+}
+
 /// Film resistances for a building envelope boundary [m²·K/W].
 ///
 /// Returns `(r_interior, r_exterior)`.
@@ -622,6 +783,178 @@ mod tests {
 
     fn assert_approx(actual: f64, expected: f64, tol: f64) {
         approx_eq(actual, expected, tol);
+    }
+
+    fn standard_film(
+        boundary_type: AirFilmBoundaryType,
+        tilt_deg: f64,
+        floor_or_ceiling: Option<AirFilmFloorOrCeiling>,
+        exterior_adjacent: bool,
+    ) -> f64 {
+        standard_combined_air_film_r(StandardAirFilmBoundary {
+            boundary_type,
+            tilt_deg,
+            floor_or_ceiling,
+            exterior_adjacent,
+        })
+    }
+
+    /// The six verified OpenStudio-HPXML v1.9 combined standard air film SI
+    /// oracles, pinned to their stated precision.
+    #[test]
+    fn openstudio_hpxml_standard_air_film_oracles() {
+        let pitch_6_12 = libm::atan(6.0 / 12.0).to_degrees();
+        let cases = [
+            (
+                "exterior wall",
+                standard_film(AirFilmBoundaryType::Wall, 90.0, None, true),
+                0.15445,
+                5e-6,
+            ),
+            (
+                "inter-zone vertical wall",
+                standard_film(AirFilmBoundaryType::Wall, 90.0, None, false),
+                0.23951,
+                5e-6,
+            ),
+            (
+                "attic ceiling",
+                standard_film(
+                    AirFilmBoundaryType::Floor,
+                    0.0,
+                    Some(AirFilmFloorOrCeiling::Ceiling),
+                    false,
+                ),
+                0.26945,
+                5e-6,
+            ),
+            (
+                "floor over garage",
+                standard_film(
+                    AirFilmBoundaryType::Floor,
+                    180.0,
+                    Some(AirFilmFloorOrCeiling::Floor),
+                    false,
+                ),
+                0.32404,
+                5e-6,
+            ),
+            (
+                "flat roof",
+                standard_film(AirFilmBoundaryType::Roof, 0.0, None, true),
+                0.16942,
+                5e-6,
+            ),
+            (
+                "6:12 sloped roof",
+                standard_film(AirFilmBoundaryType::Roof, pitch_6_12, None, true),
+                0.160288,
+                5e-7,
+            ),
+        ];
+        for (label, actual, expected, tolerance) in cases {
+            assert!(
+                (actual - expected).abs() <= tolerance,
+                "{label}: expected {expected}, got {actual}"
+            );
+        }
+    }
+
+    /// Boundary type and exterior adjacency dispatch: the vertical opaque
+    /// boundary types share the wall films, while roofs and floors take their
+    /// own correlations and a slab has no exterior air film.
+    #[test]
+    fn standard_air_film_dispatches_by_boundary_type_and_exterior_adjacency() {
+        let wall_exterior = standard_film(AirFilmBoundaryType::Wall, 90.0, None, true);
+        for boundary_type in [
+            AirFilmBoundaryType::RimJoist,
+            AirFilmBoundaryType::Door,
+            AirFilmBoundaryType::FoundationWall,
+            AirFilmBoundaryType::Window,
+        ] {
+            assert_eq!(
+                standard_film(boundary_type, 90.0, None, true).to_bits(),
+                wall_exterior.to_bits(),
+                "{boundary_type:?} exterior face matches the exterior wall film"
+            );
+            assert_eq!(
+                standard_film(boundary_type, 90.0, None, false).to_bits(),
+                standard_film(AirFilmBoundaryType::Wall, 90.0, None, false).to_bits(),
+                "{boundary_type:?} inter-zone face matches the inter-zone wall film"
+            );
+        }
+        assert!(wall_exterior < standard_film(AirFilmBoundaryType::Wall, 90.0, None, false));
+
+        let flat_roof = standard_film(AirFilmBoundaryType::Roof, 0.0, None, true);
+        assert_ne!(flat_roof.to_bits(), wall_exterior.to_bits());
+        assert_eq!(
+            standard_film(AirFilmBoundaryType::Skylight, 0.0, None, true).to_bits(),
+            flat_roof.to_bits(),
+            "a skylight uses the roof correlation at its tilt"
+        );
+
+        let slab = standard_film(AirFilmBoundaryType::Slab, 180.0, None, false);
+        assert_approx(slab, r_value_ip_to_si(AIR_FILM_FLAT_REDUCED_IP), 1e-15);
+        assert!(slab < standard_film(AirFilmBoundaryType::Wall, 90.0, None, false));
+    }
+
+    /// Tilt selects the roof's flat and sloped exponential correlations and
+    /// the horizontal floor/ceiling branches; exterior adjacency selects the
+    /// outside film on a floor's exterior face.
+    #[test]
+    fn standard_air_film_dispatches_by_tilt_floor_or_ceiling_and_adjacency() {
+        let flat_roof = standard_film(AirFilmBoundaryType::Roof, 0.0, None, true);
+        let sloped_roof = standard_film(AirFilmBoundaryType::Roof, 26.565_051_177, None, true);
+        let vertical_roof = standard_film(AirFilmBoundaryType::Roof, 90.0, None, true);
+        assert!(flat_roof > sloped_roof);
+        assert!(sloped_roof > vertical_roof);
+        assert!(
+            (vertical_roof - standard_film(AirFilmBoundaryType::Wall, 90.0, None, true)).abs()
+                < 1e-4,
+            "the slope correlation meets the vertical film at 90 degrees"
+        );
+
+        let ceiling = standard_film(
+            AirFilmBoundaryType::Floor,
+            0.0,
+            Some(AirFilmFloorOrCeiling::Ceiling),
+            false,
+        );
+        assert_eq!(
+            ceiling.to_bits(),
+            standard_film(
+                AirFilmBoundaryType::Floor,
+                0.0,
+                Some(AirFilmFloorOrCeiling::Ceiling),
+                true,
+            )
+            .to_bits(),
+            "a ceiling takes the floor-average film on both faces regardless of adjacency"
+        );
+        let floor_interior = standard_film(
+            AirFilmBoundaryType::Floor,
+            180.0,
+            Some(AirFilmFloorOrCeiling::Floor),
+            false,
+        );
+        let floor_exterior = standard_film(
+            AirFilmBoundaryType::Floor,
+            180.0,
+            Some(AirFilmFloorOrCeiling::Floor),
+            true,
+        );
+        assert!(ceiling < floor_interior);
+        assert!(floor_exterior < floor_interior);
+        assert_eq!(
+            standard_film(AirFilmBoundaryType::Floor, 0.0, None, false).to_bits(),
+            ceiling.to_bits(),
+            "an unset FloorOrCeiling resolves to a ceiling at horizontal tilt 0"
+        );
+        assert_eq!(
+            standard_film(AirFilmBoundaryType::Floor, 180.0, None, false).to_bits(),
+            floor_interior.to_bits(),
+            "an unset FloorOrCeiling resolves to a floor at downward tilt 180"
+        );
     }
 
     #[test]

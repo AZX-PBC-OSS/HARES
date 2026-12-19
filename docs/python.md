@@ -1682,6 +1682,71 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-18: OpenStudio-HPXML v1.9 combined standard `AirFilm` stripping
+  for declared HPXML `AssemblyEffectiveRValue` boundaries, and `FallbackR`
+  material-R stripping. LUT row selection and layer scaling now use the
+  boundary's single-source combined standard `AirFilm` sum (keyed by
+  boundary type, tilt, `FloorOrCeiling`, and exterior adjacency) instead of
+  the legacy two-constant 0.1585 / 0.2642 m²·K/W convention, and
+  `RCPath::FallbackR` strips that same standard sum
+  (`fallback_r = declared - standard_films`). A `NominalRValue` layer sum
+  remains material-only during row selection, with no film adjustment and
+  no additional golden movement. A non-finite declared R
+  fails closed naming the boundary and value; a non-positive remainder
+  fails closed with an error that also names the film sum. Usable explicit
+  material layers, fenestration Step 1, ISO 13370 slabs, and typed
+  foundation walls are unchanged. All 12 committed golden manifests were
+  re-captured against `11f7344a2` with `git_dirty: false`; every manifest
+  moved, with no unchanged golden:
+  `consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`,
+  `resstock_2025_fleet`, and `weather_wrap_900s`. Representative
+  movements: `full_year_hourly` heating `8340.5386` to `8336.6529 kWh`,
+  cooling `624.7902` to `624.3959 kWh`, opaque conduction `-3269.4690` to
+  `-3266.6695 kWh`, and gross consumption `9225.4731` to `9225.1502 kWh`;
+  `full_year_900s_dst` heating `10173.1431` to `10160.3584 kWh`, cooling
+  `422.6149` to `411.7567 kWh`, gross consumption `11165.6299` to
+  `11159.1019 kWh`, cooling COP `2.6779` to `2.6868`, comfort hours
+  `8674.5` to `8671.5`, and unmet load hours `85.5` to `88.5`;
+  `consumer_shape_900s` heating `2245.4728` to `2352.2412 kWh`, cooling
+  `3358.0484` to `3299.0977 kWh`, gross consumption `12158.8139` to
+  `12140.6761 kWh`, comfort hours `8670.0` to `8680.5`, and
+  unmet load hours `90.0` to `79.5`; `fleet_mixed_offset` heating `925.5424`
+  to `924.5449` (home 0), `69.0156` to `69.2354` (home 1), and `84.5400` to
+  `88.8350 kWh` (home 2); `fleet_same_offset_300s` heating on all three homes
+  `49.2433` to `49.1648`, `43.0216` to `42.9610`, and `38.0917` to
+  `38.0261 kWh`; `economizer_shoulder_season` heating `226.5990` to
+  `226.4815 kWh` and cooling `21.8243` to `21.8329 kWh`;
+  `der_pv_battery_900s` cooling `2.5876` to `2.5873 kWh`;
+  `der_pv_battery_ev_900s` heating `8.0770` to `8.0734 kWh` and cooling
+  `20.1884` to `20.1643 kWh`; `leap_year_february_900s` heating
+  `195.3672` to `195.2981 kWh`; `month_boundary_billing_3600s` heating
+  `679.6496` to `679.3453 kWh`; `weather_wrap_900s` heating `287.7305`
+  to `287.6099 kWh` and gross consumption `232.4428` to `232.3767 kWh`;
+  and `resstock_2025_fleet` moved its aggregate product columns (indoor
+  temperature, electric and reactive power, cooling, water heating, and
+  unmet load). All 13 Rust parity fixtures pass their 70 derived checks with
+  no tolerance or reference change (the `resstock_bldg0112631_24h` recorded
+  checks stay within their unchanged 2% records: `59.2372` to `59.3380 kWh`
+  HVAC energy, `13.3640` to `13.5399 kWh` annual water-heater energy, and
+  peak HVAC power `0.9210 kW` unchanged), and Python OCHRE parity passes with
+  62 passed and the 10 existing declared xfails (24 h HARES heating `24.3841`
+  to `24.3788 kWh` and total `45.7915` to `45.7862 kWh`, water heating
+  `11.3668` unchanged, all within the 2% records). All 10 active BESTEST
+  cases are 0-ULP bitwise unchanged and pinned in `tests/bestest/mod.rs`;
+  `CHECKPOINT_VERSION` stays at `36`.
+  The `cz4a_ashp_hpwh` pinned diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  with the same cause: all 60 data rows move (first step `zone1_temp_c`
+  `17.9885` to `17.9886`, `zone2_temp_c` `-4.0957` to `-4.0977`,
+  `opaque_solar_lwr_w` `-10145.5` to `-10145.9 W`; last step
+  `electrical_net_w` `3194.8876` to `3194.0698 W`).
+  See `docs/PHYSICS_DECISIONS.md`, "The standard AirFilm table is the
+  single source for declared assembly R stripping", and
+  `docs/alignment/DIVERGENCES.md` D-059.
+
 - 2026-12-18: ceiling fan climate cooling-month duty scaling and HPXML
   resolver corrections, plus HPXML PV defaults and the `pv_watts` inverter
   model. Ceiling fan annual energy now resolves `<LabelEnergyUse>` ahead of

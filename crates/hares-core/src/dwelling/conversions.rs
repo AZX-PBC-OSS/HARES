@@ -5695,6 +5695,195 @@ pub(super) mod tests {
         }
     }
 
+    /// A declared assembly R at or below the standard film sum is rejected
+    /// only where the LUT or FallbackR path owns the resistance. Explicit
+    /// material layers, fenestration Step 1, ISO 13370 slabs, and typed
+    /// foundation walls keep their own paths untouched.
+    #[test]
+    fn declared_r_below_standard_films_leaves_other_paths_untouched() {
+        use hares_input::hpxml::{FoundationWallLayer, FoundationWallThermalSpec};
+
+        let declared = 0.01;
+        let store = load_defaults_store();
+
+        let plywood = hares_input::hpxml::MaterialLayer {
+            thickness_m: 0.02,
+            conductivity_w_m_k: 0.13,
+            density_kg_m3: 545.0,
+            specific_heat_j_kg_k: 1215.0,
+            area_m2: 20.0,
+        };
+        let material_building = hares_input::Building {
+            boundaries: vec![Boundary {
+                id: "material-wall".to_string(),
+                boundary_type: BoundaryType::Wall,
+                area_m2: 20.0,
+                azimuth_deg: Some(180.0),
+                assembly_r_value_m2_k_w: Some(declared),
+                exterior_zone: Some(ZoneType::Outdoor),
+                material_layers: vec![plywood.clone()],
+                tilt_deg: Some(90.0),
+                ..slab_boundary(None, None)
+            }],
+            ..minimal_building(
+                vec![Zone {
+                    zone_type: ZoneType::Conditioned,
+                    floor_area_m2: Some(100.0),
+                    volume_m3: Some(250.0),
+                    attached_wall_ids: Vec::new(),
+                    duct_systems: Vec::new(),
+                    vented: false,
+                    ventilation_ach: None,
+                    ventilation_sla: None,
+                    height_m: None,
+                    hpxml_location: None,
+                }],
+                Vec::new(),
+            )
+        };
+        let material_inputs =
+            building_to_boundary_inputs(&material_building, 1, &store, 2.0, 10.0, 10.0)
+                .expect("explicit material layers own the resistance and are not rejected");
+        assert!(material_inputs[0].precomputed_rc.is_empty());
+        assert_eq!(material_inputs[0].material_layers.len(), 1);
+        assert_eq!(
+            material_inputs[0].material_layers[0]
+                .conductivity_w_m_k
+                .to_bits(),
+            plywood.conductivity_w_m_k.to_bits()
+        );
+        assert_eq!(
+            material_inputs[0].fallback_r_m2_k_w, 1e-6,
+            "the explicit-material path keeps its legacy positive fallback clamp"
+        );
+
+        let window_building = hares_input::Building {
+            boundaries: vec![Boundary {
+                id: "Win1".to_string(),
+                boundary_type: BoundaryType::Window,
+                area_m2: 4.0,
+                azimuth_deg: Some(180.0),
+                assembly_r_value_m2_k_w: Some(declared),
+                exterior_zone: Some(ZoneType::Outdoor),
+                tilt_deg: Some(90.0),
+                ..slab_boundary(None, None)
+            }],
+            windows: vec![Window {
+                id: "Win1".to_string(),
+                area_m2: 4.0,
+                azimuth_deg: Some(180.0),
+                u_factor_w_m2_k: Some(1.8),
+                shgc: Some(0.4),
+                interior_shading_fraction: 1.0,
+                winter_shading_fraction: 1.0,
+                fraction_operable: 0.0,
+                exterior_shading_summer: 1.0,
+                exterior_shading_winter: 1.0,
+                attached_to_wall_id: None,
+                height: None,
+                overhang: None,
+            }],
+            ..minimal_building(
+                vec![Zone {
+                    zone_type: ZoneType::Conditioned,
+                    floor_area_m2: Some(100.0),
+                    volume_m3: Some(250.0),
+                    attached_wall_ids: Vec::new(),
+                    duct_systems: Vec::new(),
+                    vented: false,
+                    ventilation_ach: None,
+                    ventilation_sla: None,
+                    height_m: None,
+                    hpxml_location: None,
+                }],
+                Vec::new(),
+            )
+        };
+        let window_inputs =
+            building_to_boundary_inputs(&window_building, 1, &store, 2.0, 10.0, 10.0)
+                .expect("fenestration Step 1 owns the resistance and is not rejected");
+        let (expected_r_glass, expected_r_int, expected_r_ext) =
+            hares_physics::solar::window_u_factor_decomposition(1.8).expect("valid U-factor");
+        assert_eq!(
+            window_inputs[0].r_film_interior_m2_k_w.to_bits(),
+            expected_r_int.to_bits()
+        );
+        assert_eq!(
+            window_inputs[0].r_film_exterior_m2_k_w.to_bits(),
+            expected_r_ext.to_bits()
+        );
+        assert_eq!(
+            window_inputs[0].fallback_r_m2_k_w.to_bits(),
+            expected_r_glass.to_bits()
+        );
+
+        let mut slab = slab_boundary(None, None);
+        slab.assembly_r_value_m2_k_w = Some(declared);
+        let slab_building = hares_input::Building {
+            boundaries: vec![slab],
+            ..minimal_building(
+                vec![Zone {
+                    zone_type: ZoneType::Conditioned,
+                    floor_area_m2: Some(100.0),
+                    volume_m3: Some(250.0),
+                    attached_wall_ids: Vec::new(),
+                    duct_systems: Vec::new(),
+                    vented: false,
+                    ventilation_ach: None,
+                    ventilation_sla: None,
+                    height_m: None,
+                    hpxml_location: None,
+                }],
+                Vec::new(),
+            )
+        };
+        let slab_inputs = building_to_boundary_inputs(&slab_building, 1, &store, 2.0, 10.0, 10.0)
+            .expect("the ISO 13370 slab owns the resistance and is not rejected");
+        assert_eq!(slab_inputs[0].precomputed_rc.len(), 2);
+        assert_eq!(slab_inputs[0].r_film_exterior_m2_k_w, 0.0);
+
+        let typed_spec = FoundationWallThermalSpec {
+            connected_space: None,
+            depth_below_grade_m: 0.0,
+            layers: vec![FoundationWallLayer {
+                resistance_m2_k_w: 1.5,
+                capacitance_kj_m2_k: 100.0,
+            }],
+        };
+        let typed_building = hares_input::Building {
+            boundaries: vec![Boundary {
+                id: "typed-fw".to_string(),
+                boundary_type: BoundaryType::FoundationWall,
+                area_m2: 20.0,
+                azimuth_deg: Some(180.0),
+                assembly_r_value_m2_k_w: Some(declared),
+                exterior_zone: Some(ZoneType::Outdoor),
+                tilt_deg: Some(90.0),
+                foundation_wall_spec: Some(typed_spec),
+                ..slab_boundary(None, None)
+            }],
+            ..minimal_building(
+                vec![Zone {
+                    zone_type: ZoneType::Conditioned,
+                    floor_area_m2: Some(100.0),
+                    volume_m3: Some(250.0),
+                    attached_wall_ids: Vec::new(),
+                    duct_systems: Vec::new(),
+                    vented: false,
+                    ventilation_ach: None,
+                    ventilation_sla: None,
+                    height_m: None,
+                    hpxml_location: None,
+                }],
+                Vec::new(),
+            )
+        };
+        let typed_inputs = building_to_boundary_inputs(&typed_building, 1, &store, 2.0, 10.0, 10.0)
+            .expect("the typed foundation wall owns the resistance and is not rejected");
+        assert_eq!(typed_inputs[0].precomputed_rc.len(), 1);
+        assert_eq!(typed_inputs[0].precomputed_rc[0].resistance_m2_k_w, 1.5);
+    }
+
     /// SteelFrame without framing factor on the LUT-miss path must error.
     /// ASHRAE HoF 2021 Ch. 27 requires
     /// the zone method for metal framing. When no <StudSpacing>, <StudWidth>,
@@ -6865,8 +7054,8 @@ pub(super) mod tests {
         );
     }
 
-    /// Boundary with a valid AssemblyEffectiveRValue computes correct
-    /// material-only fallback R-value (assembly R minus film resistances)
+    /// Boundary with a valid AssemblyEffectiveRValue computes the exact
+    /// material-only fallback R-value (assembly R minus the standard films)
     /// without falling back to the default.
     #[test]
     fn valid_assembly_r_value_produces_correct_fallback_r() {
@@ -6920,17 +7109,21 @@ pub(super) mod tests {
         let inputs = building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
             .expect("building_to_boundary_inputs");
         assert_eq!(inputs.len(), 1);
-        // Assembly R-value 3.5 m²·K/W includes film; material-only R is lower.
-        // The fallback_r_m2_k_w must be less than the assembly R and greater
-        // than zero (film subtracted, clamped to 1e-6).
-        let fallback = inputs[0].fallback_r_m2_k_w;
-        assert!(
-            fallback < assembly_r,
-            "material-only fallback_r_m2_k_w ({fallback}) must be less than assembly R ({assembly_r}) because film resistances are subtracted"
+        // Assembly R-value 3.5 m²·K/W includes the standard films; the
+        // FallbackR material resistance is the declared value minus the
+        // OpenStudio-HPXML exterior-wall standard film sum.
+        let standard_films = hares_physics::film_coefficients::standard_combined_air_film_r(
+            hares_physics::film_coefficients::StandardAirFilmBoundary {
+                boundary_type: hares_physics::film_coefficients::AirFilmBoundaryType::Wall,
+                tilt_deg: 90.0,
+                floor_or_ceiling: None,
+                exterior_adjacent: true,
+            },
         );
-        assert!(
-            fallback > 0.0,
-            "material-only fallback_r_m2_k_w ({fallback}) must be positive"
+        assert_eq!(
+            inputs[0].fallback_r_m2_k_w.to_bits(),
+            (assembly_r - standard_films).to_bits(),
+            "the FallbackR material resistance is declared minus the standard films on bits"
         );
     }
 

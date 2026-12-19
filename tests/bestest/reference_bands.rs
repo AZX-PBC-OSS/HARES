@@ -31,9 +31,10 @@
 //! A3 verdicts never substitute for a B8 result or vice versa.
 //!
 //! The bands are the target, not the tests' whole pass condition:
-//! out-of-band metrics are drift-locked at measured baselines
-//! (`super::drift_baseline`), and the signed distance to the band prints
-//! on every run.
+//! every measured metric is bitwise locked at its measured baseline by
+//! `super::zero_ulp_pin` (with out-of-band baselines also recorded in
+//! `super::drift_baseline`), and the signed distance to the band prints on
+//! every run.
 
 use std::fmt;
 
