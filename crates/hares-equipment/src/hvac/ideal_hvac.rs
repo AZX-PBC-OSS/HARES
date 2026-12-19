@@ -77,7 +77,7 @@ impl BiquadraticCurveSet {
             x1_bounds: self.x1_bounds,
             x2_bounds: self.x2_bounds,
             warn_on_clamp: false,
-            // EnergyPlus CurveManager.cc:282–287: capacity output must be non-negative
+            // EnergyPlus CurveManager.cc:282-287: capacity output must be non-negative
             output_min: Some(0.0),
             output_max: None,
         }
@@ -597,6 +597,12 @@ impl IdealHvac {
             capacity_w = 0.0;
         }
 
+        // The solver's negative signal is net served-zone sensible cooling;
+        // the coil must deliver the matching gross capacity before the
+        // minimum-capacity clamp (and `load_state` applies the same
+        // inversion to restored checkpoints).
+        capacity_w = self.invert_ideal_cooling_capacity_w(capacity_w);
+
         // Minimum capacity.
         // OCHRE: clamps to capacity_min in ideal mode (never delivers less than
         // minimum compressor speed). Non-ideal mode forces Deadband (Off).
@@ -635,11 +641,7 @@ impl IdealHvac {
         } else {
             self.rated_eir
         };
-        let fan_power_w = if capacity_w.abs() > 0.0 {
-            capacity_w.abs() * effective_eir * self.fan_power_ratio
-        } else {
-            0.0
-        };
+        let fan_power_w = self.fan_power_w_for_capacity(capacity_w, effective_eir);
         // An immediate island transfer energizes the bus for only part of
         // the outage's first step: the delivered capacity and the fan draw
         // run for the energized fraction.
@@ -726,10 +728,15 @@ impl IdealHvac {
             }
         };
 
+        // The published net thermal output includes supply-fan waste heat,
+        // matching the HVAC port deposit validated by the dwelling step
+        // pipeline (`validate_port_core_thermal_consistency`).
+        let (thermal_w, sensible_cooling_w, latent_cooling_w) =
+            Self::thermal_flows_for_delivered(capacity_w, self.shr, fan_power_w);
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.thermal_output_w,
             tk::THERMAL_OUTPUT_W,
-            capacity_w,
+            thermal_w,
         );
         // COIL_SENSIBLE_COOLING_W is a positive magnitude (same convention as
         // AirConditioner) so cross-equipment diagnostics can sum without sign
@@ -844,14 +851,12 @@ impl IdealHvac {
         // Ideal HVAC tracks a single active target temperature; always populate
         // setpoint_c from current_target_c (HAS_SETPOINT requires Some per contract).
         let active_setpoint_c = self.current_target_c;
-        let (thermal_output_w, sensible_cooling_w, latent_cooling_w) =
-            Self::cooling_flows_for_delivered(capacity_w, self.shr);
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(fan_w)),
                 reactive_power_var: Some(reactive_power_var),
                 fuel_w: None,
-                thermal_output_w,
+                thermal_output_w: Some(thermal_w),
                 sensible_cooling_w,
                 latent_cooling_w,
             },
@@ -876,17 +881,65 @@ impl IdealHvac {
 
         Ok(())
     }
+
+    /// Converts a requested net served-zone sensible cooling signal into the
+    /// gross coil capacity that delivers it. In ideal-capacity mode the
+    /// solver's negative signal names the zone's net sensible gain, but the
+    /// coil's gross output splits into sensible cooling, latent cooling, and
+    /// supply-fan heat, so only the factor `shr - rated_eir * fan_power_ratio`
+    /// of the gross output reaches the zone as net sensible cooling. A
+    /// nonpositive or non-finite factor (latent load plus fan heat at least
+    /// matching the sensible fraction) cannot clear the request and fails
+    /// closed to zero delivery. Heating, non-ideal mode, and the default
+    /// `shr = 1.0, fan_power_ratio = 0.0` configuration (factor exactly 1.0)
+    /// pass through unchanged, bit-for-bit.
+    fn invert_ideal_cooling_capacity_w(&self, capacity_w: f64) -> f64 {
+        if self.use_ideal_cached && capacity_w < 0.0 {
+            let net_sensible_factor = self.shr - self.rated_eir * self.fan_power_ratio;
+            if !net_sensible_factor.is_finite() || net_sensible_factor <= 0.0 {
+                0.0
+            } else if net_sensible_factor != 1.0 {
+                capacity_w / net_sensible_factor
+            } else {
+                capacity_w
+            }
+        } else {
+            capacity_w
+        }
+    }
+
+    /// Supply-fan power and waste heat for a delivered coil capacity at the
+    /// given electrical input ratio (positive magnitude). Shared by `step_inner`
+    /// and `load_state` so the published fan-inclusive thermal output matches
+    /// the HVAC port deposit after a restore.
+    fn fan_power_w_for_capacity(&self, capacity_w: f64, eir: f64) -> f64 {
+        if capacity_w.abs() > 0.0 {
+            capacity_w.abs() * eir * self.fan_power_ratio
+        } else {
+            0.0
+        }
+    }
+
     /// Derives `(thermal_output_w, sensible_cooling_w, latent_cooling_w)` from
-    /// a delivered thermal output (`delivered_w`, negative = cooling) and the
-    /// already-clamped sensible heat ratio (`shr` in `[0.0, 1.0]`).
-    fn cooling_flows_for_delivered(
+    /// a delivered coil capacity (`delivered_w`, negative = cooling), the
+    /// already-clamped sensible heat ratio (`shr` in `[0.0, 1.0]`), and the
+    /// supply-fan waste heat (`fan_heat_w`, positive in both modes). The net
+    /// thermal output includes fan heat so it matches the HVAC port deposit;
+    /// the cooling flows stay the coil's sensible/latent split.
+    fn thermal_flows_for_delivered(
         delivered_w: f64,
         shr: f64,
-    ) -> (Option<f64>, Option<f64>, Option<f64>) {
-        let thermal_w = if delivered_w == 0.0 { 0.0 } else { delivered_w };
-        let sensible_cooling_w = (thermal_w < 0.0).then_some(thermal_w * shr);
-        let latent_cooling_w = (thermal_w < 0.0 && shr < 1.0).then_some(thermal_w * (1.0 - shr));
-        (Some(thermal_w), sensible_cooling_w, latent_cooling_w)
+        fan_heat_w: f64,
+    ) -> (f64, Option<f64>, Option<f64>) {
+        let coil_w = if delivered_w == 0.0 { 0.0 } else { delivered_w };
+        let thermal_w = if coil_w == 0.0 && fan_heat_w == 0.0 {
+            0.0
+        } else {
+            coil_w + fan_heat_w
+        };
+        let sensible_cooling_w = (coil_w < 0.0).then_some(coil_w * shr);
+        let latent_cooling_w = (coil_w < 0.0 && shr < 1.0).then_some(coil_w * (1.0 - shr));
+        (thermal_w, sensible_cooling_w, latent_cooling_w)
     }
 }
 
@@ -1244,8 +1297,8 @@ impl Equipment for IdealHvac {
         self.use_ideal_cached = self.use_ideal_capacity(env);
         self.last_sim_time = Some(env.current_time);
 
-        // Grid outage: a de-energized bus removes the unit's supply power —
-        // force off (FSM to Deadband, since step() delivers capacity from
+        // Grid outage: a de-energized bus removes the unit's supply power, so force
+        // off (FSM to Deadband, since step() delivers capacity from
         // the FSM mode) and clear any solver-driven ideal target so no
         // capacity is delivered (WH precedent). Islanded homes keep an
         // energized bus and are not affected. See docs/outage-behavior.md.
@@ -1459,21 +1512,32 @@ impl Equipment for IdealHvac {
         // persisted runtime `ctrl_load_fraction` (and gated by static
         // `space_fraction <= 0.0`) so `thermal_output_w`, `sensible_cooling_w`,
         // `latent_cooling_w`, and `operating_mode` match the delivered
-        // capacity of the step that produced this checkpoint. Electric fan
-        // power is not checkpointed and publishes as 0. The restored output
-        // satisfies `validate_core_contract`.
+        // capacity of the step that produced this checkpoint. Fan waste heat
+        // is recomputed from the restored coil capacity and config so the net
+        // thermal output matches the source step; electric fan power is not
+        // checkpointed and publishes as 0. The restored output satisfies
+        // `validate_core_contract`.
         let mut delivered_w = if self.space_fraction <= 0.0 || self.ctrl_load_fraction <= 0.0 {
             0.0
         } else {
             let scaled = decoded.ideal_capacity_w * self.ctrl_load_fraction;
             if scaled == 0.0 { 0.0 } else { scaled }
         };
+        // Same net-sensible inversion as `step_inner()`: the persisted signal
+        // is net served-zone sensible cooling, so the restored gross capacity
+        // (and the flows derived from it below) mirrors the step that saved
+        // this checkpoint.
+        delivered_w = self.invert_ideal_cooling_capacity_w(delivered_w);
         if self.use_ideal_cached
             && delivered_w.abs() > 0.0
             && delivered_w.abs() < self.capacity_min_w
         {
             delivered_w = delivered_w.signum() * self.capacity_min_w;
         }
+        // In ideal-capacity mode the step uses the rated EIR directly, so the
+        // restored fan heat mirrors the source step bit-for-bit without a
+        // schema change.
+        let restored_fan_heat_w = self.fan_power_w_for_capacity(delivered_w, self.rated_eir);
         let declared_standby = self.space_fraction <= 0.0 && self.ctrl_load_fraction > 0.0;
         let restored_mode = if declared_standby {
             OperatingMode::Standby
@@ -1492,14 +1556,14 @@ impl Equipment for IdealHvac {
                 (_, _) => OperatingMode::Standby,
             }
         };
-        let (thermal_output_w, sensible_cooling_w, latent_cooling_w) =
-            Self::cooling_flows_for_delivered(delivered_w, self.shr);
+        let (thermal_w, sensible_cooling_w, latent_cooling_w) =
+            Self::thermal_flows_for_delivered(delivered_w, self.shr, restored_fan_heat_w);
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(0.0)),
                 reactive_power_var: Some(0.0),
                 fuel_w: None,
-                thermal_output_w,
+                thermal_output_w: Some(thermal_w),
                 sensible_cooling_w,
                 latent_cooling_w,
             },
@@ -1610,6 +1674,12 @@ impl Equipment for IdealHvac {
             } else {
                 delivered.min(0.0)
             };
+        }
+        // Match `step_inner`'s fail-closed gate without changing the existing
+        // delivery threshold: the window interlock must not close windows for
+        // a solve whose net-sensible inversion suppresses all output.
+        if self.invert_ideal_cooling_capacity_w(delivered) == 0.0 {
+            return false;
         }
         if delivered.abs() > 0.0 && delivered.abs() < self.capacity_min_w {
             delivered = delivered.signum() * self.capacity_min_w;
@@ -1901,7 +1971,7 @@ mod tests {
     }
 
     /// Grid outage (de-energized bus): forced off with the solver ideal
-    /// target cleared — no capacity is delivered and no power drawn.
+    /// target cleared: no capacity is delivered and no power drawn.
     /// Islanded homes keep conditioning; control resumes on restoration.
     #[test]
     fn grid_outage_forces_ideal_hvac_off_and_islanded_home_keeps_heating() {
@@ -2206,10 +2276,9 @@ mod tests {
     }
 
     /// Checkpoint restore contract: a restored core output must satisfy the
-    /// workspace's own `validate_core_contract` (presence rules and the
-    /// mode/flow guard). Pre-fix, the restore published
-    /// `CoreOutput::default()` — all fields `None` against the declared
-    /// ELECTRIC/HAS_MODE/THERMAL/HAS_SETPOINT/REACTIVE capabilities.
+    /// workspace's own `validate_core_contract` presence rules and mode/flow
+    /// guard for the declared ELECTRIC, HAS_MODE, THERMAL, HAS_SETPOINT, and
+    /// REACTIVE capabilities.
     #[test]
     fn restored_checkpoint_output_satisfies_the_core_contract() {
         let mut cfg = config("IH");
@@ -2341,15 +2410,25 @@ mod tests {
     }
 
     /// A restored checkpoint republishes the same sensible/latent split the
-    /// step would have: the persisted `ideal_capacity_w` and the clamped
-    /// `shr` reproduce `step_inner()`'s cooling flows, while heating and
-    /// zero-capacity (sequential hold-off) restores publish neither.
+    /// step would have: the persisted `ideal_capacity_w` is net served-zone
+    /// sensible cooling, so both sides invert it to gross coil capacity with
+    /// the clamped `shr` before deriving flows, reproducing `step_inner()`'s
+    /// cooling flows bit-for-bit, while heating and zero-capacity (sequential
+    /// hold-off) restores publish neither.
     #[test]
     fn restored_checkpoint_flows_match_the_restored_capacity_and_shr() {
+        // factor = shr (zero fan power): gross = capacity / factor.
+        let factor = 0.75f64;
+        let gross = -5_000.0 / factor;
         assert_eq!(
-            restored_flows_after(-5_000.0, 0.75, None),
-            (Some(-5_000.0), Some(-3_750.0), Some(-1_250.0))
+            restored_flows_after(-5_000.0, factor, None),
+            (
+                Some(gross),
+                Some(gross * factor),
+                Some(gross * (1.0 - factor))
+            )
         );
+        // factor == 1.0 passes through 0-ULP.
         assert_eq!(
             restored_flows_after(-5_000.0, 1.0, None),
             (Some(-5_000.0), Some(-5_000.0), None)
@@ -2365,14 +2444,20 @@ mod tests {
     }
 
     /// A restored checkpoint scales armed `ideal_capacity_w` by the persisted
-    /// runtime `ctrl_load_fraction` before deriving thermal, sensible, and
-    /// latent flows so DR curtailment and occupant load limiting match the
-    /// source step bit-for-bit.
+    /// runtime `ctrl_load_fraction` before the net-sensible inversion derives
+    /// thermal, sensible, and latent flows so DR curtailment and occupant
+    /// load limiting match the source step bit-for-bit.
     #[test]
     fn restored_checkpoint_flows_scale_with_runtime_load_fraction() {
+        let factor = 0.75f64;
+        let gross = -5_000.0 * 0.5 / factor;
         assert_eq!(
-            restored_flows_after(-5_000.0, 0.75, Some(0.5)),
-            (Some(-2_500.0), Some(-1_875.0), Some(-625.0))
+            restored_flows_after(-5_000.0, factor, Some(0.5)),
+            (
+                Some(gross),
+                Some(gross * factor),
+                Some(gross * (1.0 - factor))
+            )
         );
         assert_eq!(
             restored_flows_after(-5_000.0, 1.0, Some(0.5)),
@@ -2386,6 +2471,85 @@ mod tests {
             restored_flows_after(-5_000.0, 0.75, Some(0.0)),
             (Some(0.0), None, None)
         );
+    }
+
+    /// A checkpoint saved from a step with `shr < 1.0`, fan power, and
+    /// non-unity EIR restores the exact restore-instant flows and operating
+    /// mode: `load_state` applies the same net-sensible inversion and fan-heat
+    /// derivation as `step_inner()` with zero checkpoint schema churn, in
+    /// cooling and heating alike.
+    #[test]
+    fn restored_checkpoint_matches_the_step_with_shr_and_fan_power() {
+        let rated_eir = 0.5;
+        let cfg = ideal_cooling_config(0.8, 200.0, rated_eir);
+        for (zone_temp_c, capacity_w) in [(30.0, -10_000.0), (10.0, 5_000.0)] {
+            let environment = env(zone_temp_c, 300, 0);
+            let mut eq = IdealHvac::new(cfg.clone());
+            eq.init(&cfg, &environment).unwrap();
+            eq.update_control(&environment);
+            eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
+                capacity_w,
+                degraded: false,
+            })
+            .unwrap();
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            let expected = eq.core_output().flows.clone();
+            let expected_mode = eq.core_output().state.operating_mode;
+            let state = eq.save_state().unwrap();
+
+            let mut restored = IdealHvac::new(cfg.clone());
+            restored.init(&cfg, &environment).unwrap();
+            restored.load_state(&state).unwrap();
+            let restored_flows = restored.core_output().flows.clone();
+            assert_opt_f64_bits_eq(
+                restored_flows.thermal_output_w,
+                expected.thermal_output_w,
+                "restore must preserve the fan-inclusive thermal_output_w bit-for-bit",
+            );
+            let fan_power_ratio = 200.0 / (10_000.0 * rated_eir);
+            let expected_thermal_w = if capacity_w < 0.0 {
+                let gross = capacity_w / (0.8 - rated_eir * fan_power_ratio);
+                gross + gross.abs() * rated_eir * fan_power_ratio
+            } else {
+                capacity_w + capacity_w * rated_eir * fan_power_ratio
+            };
+            let restored_thermal = restored_flows.thermal_output_w.unwrap();
+            assert!(
+                (restored_thermal - expected_thermal_w).abs() < 1e-9,
+                "restored thermal output at {capacity_w} W must include fan heat: \
+                 got {restored_thermal}, expected {expected_thermal_w}"
+            );
+            assert_opt_f64_bits_eq(
+                restored_flows.sensible_cooling_w,
+                expected.sensible_cooling_w,
+                "restore must preserve sensible_cooling_w bit-for-bit",
+            );
+            assert_opt_f64_bits_eq(
+                restored_flows.latent_cooling_w,
+                expected.latent_cooling_w,
+                "restore must preserve latent_cooling_w bit-for-bit",
+            );
+            assert_eq!(
+                restored.core_output().state.operating_mode,
+                expected_mode,
+                "restore must preserve the operating mode published by the source step"
+            );
+            if capacity_w < 0.0 {
+                // The inversion actually fired: the restored fan-inclusive net
+                // output differs from the persisted net request it came from.
+                assert_ne!(
+                    restored_flows.thermal_output_w,
+                    Some(-10_000.0),
+                    "the shr and fan power inversion must have reshaped the persisted signal"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3736,6 +3900,10 @@ mod tests {
         let env = env(28.0, 300, 0);
         eq.init(&cfg, &env).unwrap();
         eq.update_control(&env);
+        // The solver's -10 kW is net served-zone sensible cooling. With no
+        // fan power the inversion factor is the SHR itself, so the coil
+        // delivers a gross -12.5 kW that splits into -10 kW sensible and
+        // -2.5 kW latent.
         eq.ideal_capacity_w = -10_000.0;
 
         let mut ports = PortSlots {
@@ -3745,16 +3913,16 @@ mod tests {
         };
         eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
 
-        // sensible = -10000 * 0.8 = -8000
-        // latent = -10000 * 0.2 = -2000
+        // sensible = -10000 / 0.8 * 0.8 = -10000 (the requested net sensible)
+        // latent = -12500 * 0.2 = -2500
         assert!(
-            (ports.thermal[0].sensible_gain_w - (-8_000.0)).abs() < 1e-6,
-            "sensible should be -8kW, got {}",
+            (ports.thermal[0].sensible_gain_w - (-10_000.0)).abs() < 1e-6,
+            "sensible should be -10kW, got {}",
             ports.thermal[0].sensible_gain_w
         );
         assert!(
-            (ports.thermal[0].latent_gain_w - (-2_000.0)).abs() < 1e-6,
-            "latent should be -2kW, got {}",
+            (ports.thermal[0].latent_gain_w - (-2_500.0)).abs() < 1e-6,
+            "latent should be -2.5kW, got {}",
             ports.thermal[0].latent_gain_w
         );
     }
@@ -4146,10 +4314,10 @@ mod tests {
 
     #[test]
     fn ideal_hvac_fan_power_cooling_mode() {
-        // Cooling mode: ideal_capacity = -5000W, SHR=1.0, fan=200W, rated_eir=1.0, capacity=10kW.
-        // fan_power_ratio = 200 / (10000 * 1.0) = 0.02
-        // fan_power = 5000 * 1.0 * 0.02 = 100W
-        // sensible_gain = -5000 * 1.0 (SHR) + 100 (fan heat) = -4900W
+        // Cooling mode: the solver's -5000W is net served-zone sensible
+        // cooling. SHR=1.0, fan=200W, rated_eir=1.0, capacity=10kW, so the
+        // inversion factor is 1.0 - 0.02 = 0.98 and the coil must deliver a
+        // gross -5102.04W: -5000W sensible plus 102.04W of fan heat.
         let cfg = typed_config(crate::IdealHvacConfig {
             zone_id: Some(1),
             heating_capacity_w: Some(10_000.0),
@@ -4179,9 +4347,15 @@ mod tests {
         eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
 
         let fan_power_ratio = 200.0 / (10_000.0 * 1.0);
-        let expected_fan_w = 5_000.0 * 1.0 * fan_power_ratio;
-        let expected_sensible = -5_000.0 * 1.0 + expected_fan_w;
-
+        let net_sensible_factor = 1.0 - fan_power_ratio;
+        let gross_w: f64 = -5_000.0 / net_sensible_factor;
+        let expected_fan_w = gross_w.abs() * fan_power_ratio;
+        // The gross coil output plus fan heat nets back to the request.
+        let expected_sensible = gross_w + expected_fan_w;
+        assert!(
+            (expected_sensible - (-5_000.0)).abs() < 1e-6,
+            "net sensible must equal the requested -5000W, got {expected_sensible}"
+        );
         assert!(
             (ports.thermal[0].sensible_gain_w - expected_sensible).abs() < 1e-6,
             "sensible should be {expected_sensible}, got {}",
@@ -4203,6 +4377,273 @@ mod tests {
             ports.electrical.load_power_w > 0.0,
             "electrical consumption must be > 0, got {}",
             ports.electrical.load_power_w
+        );
+    }
+
+    /// Steps an ideal-cooling unit armed with `ideal_capacity_w` and returns
+    /// the stepped unit (for telemetry and `core_output`) with the zone's
+    /// thermal accumulator.
+    fn step_armed_ideal_cooling(
+        cfg: &EquipmentConfig,
+        capacity_w: f64,
+    ) -> (IdealHvac, ThermalAccumulator) {
+        let mut eq = IdealHvac::new(cfg.clone());
+        let env = env(30.0, 300, 0);
+        eq.init(cfg, &env).unwrap();
+        eq.update_control(&env);
+        eq.ideal_capacity_w = capacity_w;
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        (eq, ports.thermal.remove(0))
+    }
+
+    fn ideal_cooling_config(shr: f64, rated_fan_power_w: f64, rated_eir: f64) -> EquipmentConfig {
+        typed_config(crate::IdealHvacConfig {
+            zone_id: Some(1),
+            heating_capacity_w: Some(10_000.0),
+            cooling_capacity_w: Some(10_000.0),
+            setpoint: crate::hvac::heating_config::HvacSetpointConfig {
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: Some(26.0),
+                ..Default::default()
+            },
+            rated_fan_power_w: Some(rated_fan_power_w),
+            rated_eir: Some(rated_eir),
+            shr: Some(shr),
+            ideal_capacity_mode: Some(crate::hvac::heating_config::IdealCapacityModeConfig::On),
+            ..Default::default()
+        })
+    }
+
+    /// The requested `IdealCapacity` is net served-zone sensible cooling: with
+    /// SHR 0.8 and fan power the gross coil output inverts so the zone's net
+    /// sensible gain (coil sensible minus fan heat) equals the request, with
+    /// the matching latent removal and fan draw.
+    #[test]
+    fn ideal_hvac_cooling_delivers_requested_net_sensible_with_shr_and_fan() {
+        // factor = 0.8 - 1.0 * 0.02 = 0.78; gross = -10000 / 0.78.
+        let cfg = ideal_cooling_config(0.8, 200.0, 1.0);
+        let (eq, thermal) = step_armed_ideal_cooling(&cfg, -10_000.0);
+        let fan_heat_w = fan_heat_at(&eq);
+
+        let fan_power_ratio = 200.0 / (10_000.0 * 1.0);
+        let gross_w: f64 = -10_000.0 / (0.8 - fan_power_ratio);
+        let expected_fan_heat_w = gross_w.abs() * fan_power_ratio;
+        let net_sensible_w = thermal.sensible_gain_w;
+        assert!(
+            (net_sensible_w - (-10_000.0)).abs() < 1e-6,
+            "net sensible gain must equal the requested -10kW, got {net_sensible_w}"
+        );
+        assert!(
+            (fan_heat_w - expected_fan_heat_w).abs() < 1e-6,
+            "fan heat must be {expected_fan_heat_w}, got {fan_heat_w}"
+        );
+        // Latent scales with the gross coil output, not the net request.
+        let expected_latent_w = gross_w * (1.0 - 0.8);
+        assert!(
+            (thermal.latent_gain_w - expected_latent_w).abs() < 1e-6,
+            "latent must be {expected_latent_w}, got {}",
+            thermal.latent_gain_w
+        );
+    }
+
+    /// A combined low SHR with fan power inverts too: the request is net
+    /// sensible, so the gross coil output covers latent load plus fan heat.
+    #[test]
+    fn ideal_hvac_cooling_delivers_requested_net_sensible_at_combined_shr() {
+        // With EIR 0.5 the fan ratio doubles to 0.04, so the fan-heat term
+        // remains 0.02 and the net-sensible factor is 0.65 - 0.5 * 0.04 = 0.63.
+        let cfg = ideal_cooling_config(0.65, 200.0, 0.5);
+        let (eq, thermal) = step_armed_ideal_cooling(&cfg, -10_000.0);
+        let fan_heat_w = fan_heat_at(&eq);
+
+        let rated_eir = 0.5;
+        let fan_power_ratio = 200.0 / (10_000.0 * rated_eir);
+        let gross_w: f64 = -10_000.0 / (0.65 - rated_eir * fan_power_ratio);
+        assert!(
+            (thermal.sensible_gain_w - (-10_000.0)).abs() < 1e-6,
+            "net sensible gain must equal the requested -10kW, got {}",
+            thermal.sensible_gain_w
+        );
+        let expected_fan_heat_w = gross_w.abs() * rated_eir * fan_power_ratio;
+        assert!(
+            (fan_heat_w - expected_fan_heat_w).abs() < 1e-6,
+            "fan heat must be {expected_fan_heat_w}, got {fan_heat_w}"
+        );
+        let expected_latent_w = gross_w * (1.0 - 0.65);
+        assert!(
+            (thermal.latent_gain_w - expected_latent_w).abs() < 1e-6,
+            "latent must be {expected_latent_w}, got {}",
+            thermal.latent_gain_w
+        );
+    }
+
+    /// When fan heat plus latent load consume the whole coil output
+    /// (`shr - rated_eir * fan_power_ratio <= 0`) no gross capacity can
+    /// deliver the requested net sensible cooling, so delivery fails closed
+    /// to zero rather than over-cooling or heating the zone.
+    #[test]
+    fn ideal_hvac_cooling_fails_closed_when_fan_heat_exceeds_sensible_fraction() {
+        // factor = 0.5 - 1.0 * 0.6 = -0.1.
+        let cfg = ideal_cooling_config(0.5, 6_000.0, 1.0);
+        let (eq, thermal) = step_armed_ideal_cooling(&cfg, -10_000.0);
+        let fan_heat_w = fan_heat_at(&eq);
+
+        assert_eq!(
+            thermal.sensible_gain_w, 0.0,
+            "a nonpositive net-sensible factor must deliver zero sensible"
+        );
+        assert_eq!(
+            thermal.latent_gain_w, 0.0,
+            "a nonpositive net-sensible factor must deliver zero latent"
+        );
+        assert_eq!(
+            fan_heat_w, 0.0,
+            "a failed-closed delivery must draw no fan power"
+        );
+        assert_eq!(
+            eq.core_output().flows.thermal_output_w,
+            Some(0.0),
+            "a failed-closed delivery must publish zero thermal output"
+        );
+        assert!(
+            !eq.ideal_capacity_has_delivery(&env(30.0, 300, 0), 26.0, -10_000.0),
+            "the window interlock must not predict delivery that the step suppresses"
+        );
+    }
+
+    /// The dwelling step pipeline validates every HVAC equipment step with
+    /// `validate_port_core_thermal_consistency`: the published
+    /// `thermal_output_w` must equal the sensible plus latent heat deposited
+    /// into the HVAC port categories, which includes supply-fan heat. The DX
+    /// classes meet this by publishing their fan-inclusive net (see
+    /// `AirConditioner`'s `delivered_thermal_w`); a fan-powered ideal unit must
+    /// satisfy the same contract in cooling and heating.
+    #[test]
+    fn stepped_output_satisfies_port_core_thermal_consistency_with_fan_heat() {
+        for (capacity_w, zone_temp_c) in [(-5_000.0, 30.0), (5_000.0, 10.0)] {
+            let cfg = ideal_cooling_config(0.8, 200.0, 1.0);
+            let mut eq = IdealHvac::new(cfg.clone());
+            let env = env(zone_temp_c, 300, 0);
+            eq.init(&cfg, &env).unwrap();
+            eq.update_control(&env);
+            eq.ideal_capacity_w = capacity_w;
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            let pre = ports.clone();
+            eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+            hares_types::validate_port_core_thermal_consistency(
+                eq.descriptor(),
+                eq.core_output(),
+                &pre,
+                &ports,
+                None,
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "a fan-powered ideal step at {capacity_w} W must pass the \
+                     dwelling's port/core thermal consistency gate: {err}"
+                )
+            });
+        }
+    }
+
+    /// At the default `shr = 1.0, fan_power_ratio = 0.0` the inversion factor
+    /// is exactly 1.0 and the delivered capacity passes through 0-ULP: the
+    /// zone gain and published flows are bit-identical to the raw request.
+    #[test]
+    fn ideal_hvac_cooling_at_default_shr_and_fan_is_ulp_identical() {
+        let cfg = ideal_cooling_config(1.0, 0.0, 1.0);
+        let (eq, thermal) = step_armed_ideal_cooling(&cfg, -5_000.0);
+
+        assert_eq!(
+            thermal.sensible_gain_w.to_bits(),
+            (-5_000.0f64).to_bits(),
+            "default config must pass the request through 0-ULP"
+        );
+        assert_eq!(fan_heat_at(&eq), 0.0);
+        assert_eq!(
+            eq.core_output().flows.thermal_output_w.map(f64::to_bits),
+            Some((-5_000.0f64).to_bits())
+        );
+    }
+
+    /// Non-ideal cooling remains rated-capacity cycling: SHR splits that
+    /// rated coil output and fan heat is added without the ideal-request
+    /// inversion.
+    #[test]
+    fn non_ideal_cooling_keeps_rated_capacity_with_shr_and_fan() {
+        let cfg = typed_config(crate::IdealHvacConfig {
+            zone_id: Some(1),
+            heating_capacity_w: Some(10_000.0),
+            cooling_capacity_w: Some(10_000.0),
+            setpoint: crate::hvac::heating_config::HvacSetpointConfig {
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: Some(26.0),
+                ..Default::default()
+            },
+            rated_fan_power_w: Some(200.0),
+            rated_eir: Some(1.0),
+            shr: Some(0.8),
+            ideal_capacity_mode: Some(crate::hvac::heating_config::IdealCapacityModeConfig::Off),
+            ..Default::default()
+        });
+        let (eq, thermal) = step_armed_ideal_cooling(&cfg, -5_000.0);
+
+        assert!((thermal.sensible_gain_w - (-7_800.0)).abs() < 1e-9);
+        assert!((thermal.latent_gain_w - (-2_000.0)).abs() < 1e-9);
+        assert!((fan_heat_at(&eq) - 200.0).abs() < 1e-9);
+        // Non-ideal steps keep the rated coil capacity; the published net
+        // thermal output includes the 200 W fan waste heat.
+        assert_eq!(eq.core_output().flows.thermal_output_w, Some(-9_800.0));
+    }
+
+    /// The published `FAN_HEAT_W` telemetry of a stepped unit; a missing key
+    /// fails the test rather than reading as a published zero.
+    fn fan_heat_at(eq: &IdealHvac) -> f64 {
+        eq.telemetry()
+            .get(hares_types::telemetry_keys::FAN_HEAT_W)
+            .expect("FAN_HEAT_W telemetry must be published")
+    }
+
+    /// The inversion helper's fail-closed and pass-through branches that the
+    /// config-driven paths cannot reach: a non-finite factor, a zero factor,
+    /// and heating/zero pass-through.
+    #[test]
+    fn ideal_cooling_inversion_passes_through_heating_and_fails_closed_on_bad_factors() {
+        let cfg = ideal_cooling_config(0.8, 200.0, 1.0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        let env = env(30.0, 300, 0);
+        eq.init(&cfg, &env).unwrap();
+
+        // Heating and zero pass through regardless of the factor.
+        assert_eq!(eq.invert_ideal_cooling_capacity_w(5_000.0), 5_000.0);
+        assert_eq!(eq.invert_ideal_cooling_capacity_w(0.0), 0.0);
+        // Default factor = 0.8 - 1.0 * 0.02 = 0.78: cooling inverts.
+        assert_eq!(
+            eq.invert_ideal_cooling_capacity_w(-8_000.0),
+            -8_000.0 / 0.78
+        );
+
+        // A zero factor (shr = 0) cannot clear any cooling request.
+        eq.shr = 0.0;
+        assert_eq!(eq.invert_ideal_cooling_capacity_w(-8_000.0), 0.0);
+
+        // A non-finite factor (here NaN from an infinite EIR times a zero
+        // fan ratio) also fails closed.
+        eq.shr = 1.0;
+        eq.rated_eir = f64::INFINITY;
+        eq.fan_power_ratio = 0.0;
+        assert!(
+            eq.invert_ideal_cooling_capacity_w(-8_000.0) == 0.0,
+            "a non-finite net-sensible factor must fail closed to zero"
         );
     }
 
@@ -4258,14 +4699,14 @@ mod tests {
 
     // AHRI 210/240-2023 Table 9: H1 = 8.3°C (47°F), H3 = −8.3°C (17°F).
     // Empirical data (learnmetrics.com, NREL OCHRE studies) show typical ASHP heating
-    // capacity at H3 is ~60–70% of H1 rated capacity.
+    // capacity at H3 is roughly 60-70% of H1 rated capacity.
     #[test]
     fn non_ideal_heating_capacity_degrades_at_ahri_h3_condition() {
         const RATED_CAPACITY_W: f64 = 10_000.0;
         // Linearised ASHP capacity curve: CAP_FT = 0.834 + 0.02*T_outdoor.
         // At H1 (outdoor=8.3°C): 0.834 + 0.02*8.3 = 1.0 (rated)
         // At H3 (outdoor=−8.3°C): 0.834 + 0.02*(−8.3) = 0.668
-        // AHRI 210/240-2023 Table 9: typical ASHP at H3 delivers 60–70% of H1 rated.
+        // AHRI 210/240-2023 Table 9: typical ASHP at H3 delivers 60-70% of H1 rated.
 
         let mut cfg = config("IH-002");
         cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
@@ -4370,7 +4811,7 @@ mod tests {
         const RATED_COOLING_W: f64 = 10_000.0;
         // Simplified cooling capacity curve: CAP_FT = 1.3 − 0.01*T_outdoor.
         // At rated (35°C): 1.3 − 0.01*35 = 0.95 (near unity, typical).
-        // At 46°C: 1.3 − 0.01*46 = 0.84 — reduced capacity.
+        // At 46°C: 1.3 - 0.01*46 = 0.84, reduced capacity.
         let mut cfg = config("IH-002-cooling");
         cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
         cfg.test_extras_mut()
@@ -4549,11 +4990,11 @@ mod tests {
         use hares_types::ControlSignal;
 
         // The arm stores IdealCapacity raw and silently no-ops an invalid
-        // deadband (`if db.is_finite() && *db >= 0.0` — a negative deadband
+        // deadband (`if db.is_finite() && *db >= 0.0`: a negative deadband
         // is dropped without an error, and an over-range one is stored into
         // hysteresis). The central validator rejects non-finite capacity and
         // out-of-range deadbands on the checked path. Negative capacity is
-        // legitimate (cooling), so the capacity probe is non-finite only.
+        // legitimate (cooling), so the invalid capacity case is non-finite only.
         let cfg = ideal_config("IH-domain", 20.0, 26.0);
         let mut eq = IdealHvac::new(cfg.clone());
         let e = env(18.0, 300, 0);
@@ -5240,8 +5681,8 @@ mod tests {
     }
 
     /// Rule R1 regression: the unity pf affects only Q (which is zero either
-    /// way). Twin instances — one with the class pf 1.0, one with a
-    /// constant-power sidecar override (pf 0 sentinel) — must produce
+    /// way). Twin instances, one with the class pf 1.0 and one with a
+    /// constant-power sidecar override (pf 0 sentinel), must produce
     /// bit-identical real power at every step and voltage.
     #[test]
     fn ideal_hvac_real_power_bit_identical_with_and_without_reactive_zip() {
