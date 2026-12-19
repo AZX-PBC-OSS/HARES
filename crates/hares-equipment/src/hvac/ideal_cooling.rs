@@ -1596,6 +1596,52 @@ mod tests {
     }
 
     #[test]
+    fn discrete_nonmonotonic_economizer_bracket_inverts_and_saturates_at_its_interior_maximum() {
+        let stages = [stage(200.0, 0.8, 0.0), stage(800.0, 0.1, 100.0)];
+        let expected_frac = (libm::sqrt(14.0) - 3.0) / 9.0;
+        let capacity_w = 200.0 + 600.0 * expected_frac;
+        let sensible_ext_w = 160.0 - 80.0 * expected_frac;
+        let fan_w = 100.0 * expected_frac;
+        let expected_max_w = delivery_w(capacity_w, sensible_ext_w / capacity_w, 100.0, fan_w);
+        assert!(expected_max_w > 180.0);
+
+        let unsaturated_request_w = expected_max_w - 1.0;
+        let unsaturated = solution(solve(
+            &stages,
+            IdealCoolingMode::Discrete,
+            unsaturated_request_w,
+            1.0,
+            100.0,
+            0.0,
+            1.0,
+        ));
+        assert!((unsaturated.net_sensible_w - unsaturated_request_w).abs() < 1e-9);
+        assert!(
+            unsaturated.speed_frac > 0.0 && unsaturated.speed_frac < expected_frac,
+            "the request above both stage endpoints must use the lower physical root, got {}",
+            unsaturated.speed_frac
+        );
+
+        let saturated_outcome = solve(
+            &stages,
+            IdealCoolingMode::Discrete,
+            10_000.0,
+            1.0,
+            100.0,
+            0.0,
+            1.0,
+        );
+        let saturated = solution(saturated_outcome);
+        assert!(
+            (saturated.speed_frac - expected_frac).abs() < 1e-12,
+            "saturation must use the interior stationary point, got {}",
+            saturated.speed_frac
+        );
+        assert!((saturated.net_sensible_w - expected_max_w).abs() < 1e-9);
+        assert!((saturated_outcome.max_net_sensible_w - expected_max_w).abs() < 1e-9);
+    }
+
+    #[test]
     fn variable_saturation_stays_on_the_reachable_capped_bracket() {
         let stages = [stage(2_000.0, 1.0, 0.0), stage(8_000.0, 0.5, 1_000.0)];
         let outcome = solve(

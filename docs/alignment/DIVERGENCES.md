@@ -1804,11 +1804,15 @@ the references' differing scopes.
   `s_i = round5((f_i / R).min(1.0))` with `R` the remaining declared
   fraction, and the virtual residual `s_0 * Q` is injected onto the
   dedicated `ThermalCategory::ResidualIdealHvac` when the real systems
-  actually deliver and one sits on an energized, non-islanded bus. A unit
-  still delivers up to 100 percent of its own nameplate, so its meter and
-  its served delivery stay one First Law at the service boundary (the
-  property this entry originally recorded). A single full-fraction system
-  bypasses the plan and keeps the legacy path bit for bit.
+  actually deliver and one sits on an energized, non-islanded bus. A
+  cooling residual is split at the ideal coil's `10 C` supply air, so its
+  latent share condenses against the zone humidity and writes the matching
+  moisture mass flow to the humidity port; a heating residual remains
+  sensible-only (D-060). A unit still delivers up to 100 percent of its own
+  nameplate, so its meter and its served delivery stay one First Law at the
+  service boundary (the property this entry originally recorded). A single
+  full-fraction system bypasses the plan and keeps the legacy path bit for
+  bit.
 - **Justification:** a runtime `* sf` on the served delivery double-counts
   a fraction that OpenStudio-HPXML already applied once when it sized the
   nameplate to `f * Q_design` (`hvac_sizing.rb:1694-1711`): the old shape
@@ -1851,11 +1855,14 @@ the references' differing scopes.
 - **HARES behavior (since this fix):** every HVAC class shares one rule.
   The fraction is validated into the roster-frozen sequential plan and
   scaled into the autosized design load; no class multiplies its served
-  delivery or meter by it at runtime. `space_fraction <= 0.0` still fails
-  closed to `OperatingMode::Standby` with zero draw and delivery. The
-  earlier per-class split (symmetric heating units scaled delivery, the
-  compressor classes scaled only the meter) is retired together with the
-  unified scaling that replaced it.
+  delivery or meter by it at runtime. For cooling, the served share is a
+  signed net sensible demand inverted piecewise across the six DX classes
+  and `IdealHvac` (D-061), and the Room AC's zero separate blower default is
+  an initialization parameter rather than a fraction effect (D-062).
+  `space_fraction <= 0.0` still fails closed to `OperatingMode::Standby`
+  with zero draw and delivery. The earlier per-class split (symmetric
+  heating units scaled delivery, the compressor classes scaled only the
+  meter) is retired together with the unified scaling that replaced it.
 - **Justification:** one fraction, consumed once, keeps the served
   delivery and the meter one First Law and removes the `f^2` starvation
   and the `1 / f` COP inflation the old shapes produced.
@@ -3224,6 +3231,8 @@ the references' differing scopes.
 
 ---
 
+---
+
 ## D-057: Ceiling fan energy is scaled by the climate cooling-month duty factor
 
 - **Quantity:** how a ceiling fan's annual energy and design level respond to
@@ -3514,3 +3523,36 @@ the references' differing scopes.
   `crates/hares-core/tests/envelope_assembly_r.rs` (the LUT scaling and
   film-sum rejection tests), `tests/bestest/mod.rs` (`zero_ulp_pin`), and
   `frame_golden compare-all` (default and `-F dst`).
+
+---
+
+## D-060: Residual ideal cooling condenses against the 10 C ideal supply air
+
+- **Quantity:** whether the virtual residual that serves an unserved cooling load removes latent moisture or is sensible-only.
+- **Reference behavior:** OpenStudio-HPXML's ideal air system supplies air at 10 C (`hvac.rb:1445-1464`) and EnergyPlus suppresses ideal cooling flow when the zone is within `HVAC::SmallTempDiff` (`DataHVACGlobals.hh:86-89`, 1e-5 K) of it; OCHRE has no residual ideal load path and scales only its results by `space_fraction`.
+- **HARES behavior (since this change):** `residual_ideal_cooling_delivery` (`crates/hares-core/src/dwelling/sequential_hvac.rs`) derives the supply mass flow from the served sensible residual and the zone-to-10-C difference with HARES's canonical moist-air constants, then condenses the excess of the zone humidity ratio over the 10 C saturated humidity ratio at `LATENT_HEAT_VAPORISATION_0C_J_KG`. The step pipeline writes the latent share to the thermal port and the matching moisture mass flow to the zone humidity port before advancing the observer snapshot. Heating, dry air, and a zone within 1e-5 K of 10 C deliver no latent; non-finite or invalid state fails closed to zero delivery.
+- **Justification:** class (a). EnergyPlus and OpenStudio-HPXML are the authoritative ideal-supply references; a partial-fraction cooling residual that is sensible-only leaves the served moisture balance short and collapses the assembled Room AC's effective SHR.
+- **Measured impact:** the eight cooling-active golden manifests re-capture and the four zero-cooling manifests stay bitwise identical on default and `-F dst`; the exact movements are in `docs/python.md` under "Numeric changes". `DefaultsDigest` is unchanged and `CHECKPOINT_VERSION` stays `36`.
+- **Pinning tests:** the `sequential_hvac` unit tests (`residual_ideal_cooling_delivery` exact 10 C formula, dry and cutoff guards, fail-closed inputs), `crates/hares-core/tests/hvac_load_fraction_assembly.rs` (`partial_fraction_room_ac_conserves_served_cooling_and_moisture`, `partial_cooling_residual_conserves_moisture_in_both_humidity_solver_branches`, `cooling_residual_uses_served_zone_state_across_port_and_environment_ordering`, `cooling_residual_is_not_attributed_to_the_next_equipment_observation`, `committed_resstock_2025_partial_fraction_room_ac_homes_restore_shr_sensible_and_moisture`, and `cached_resstock_2025_room_ac_four_homes_900s`), and `frame_golden compare-all`.
+
+---
+
+## D-061: Cooling `IdealCapacity` is inverted as signed net sensible demand across every DX class and `IdealHvac`
+
+- **Quantity:** what `ControlSignal::IdealCapacity` means for cooling and how equipment converts it to coil capacity when coil SHR is below one or fan heat is nonzero.
+- **Reference behavior:** OCHRE solves ideal capacity across the duct split and inverts the served-zone demand with `shr - eir * fan_power_ratio` for cooling (`vendors/OCHRE/ochre/Equipment/HVAC.py:411-429`), reporting `delivered_heat = capacity * shr + fan_power` (`HVAC.py:543`). HARES's previous cooling ideal path treated the request as total coil capacity, so it over-sized latent and under-delivered net sensible whenever SHR was below one or fan heat was nonzero.
+- **HARES behavior (since this change):** `ControlSignal::IdealCapacity` remains signed post-DSE served-zone net sensible watts. `crates/hares-equipment/src/hvac/ideal_cooling.rs` solves the exact piecewise inverse of `D(T, s, E, H) = s * max(T - E, 0) + min(T, E) - H` across single-speed and below-low cycling, variable-speed ideal, and discrete multi-stage ideal modes (including economizer free-cooling and DX crossings and the distinct single-speed and multi-stage cap-versus-startup order) for all six DX cooling classes (`AirConditioner`, `RoomAC`, `ASHP Cooler`, `MSHP Cooler`, `GSHP Cooler`, `WSHP Cooler`), using stack-bounded stage `CoilResult`s, the cubic blower affinity law, a non-mutating startup preview, and the post-economizer compressor runtime fraction. `IdealHvac` applies the same `shr - rated_eir * fan_power_ratio` inversion in both `step_inner` and `load_state`, giving 0-ULP parity at the default `shr = 1.0, fan_power_ratio = 0.0` and identical restored checkpoint output.
+- **Justification:** class (b). HARES's cooling ideal-capacity path was defective relative to the net-sensible dispatch contract and the OCHRE and EnergyPlus delivery identity; the exact inversion restores served-zone closure without changing the signed `IdealCapacity` contract or any non-ideal cycling path.
+- **Measured impact:** the eight cooling-active golden manifests re-capture and the four zero-cooling manifests stay bitwise identical on default and `-F dst`; the exact movements are in `docs/python.md` under "Numeric changes". `AC_CHECKPOINT_VERSION` stays `7`, `IDEAL_HVAC_CHECKPOINT_VERSION` stays `2`, all 13 Rust OCHRE parity fixtures and the Python 48 h trace are unchanged, and `whole_step_allocation` stays at zero hot-step allocations.
+- **Pinning tests:** `crates/hares-equipment/src/hvac/ideal_cooling.rs` algebraic proofs, `crates/hares-equipment/src/hvac/air_conditioner.rs` and `ideal_hvac.rs` ideal-capacity and checkpoint-restore tests, `crates/hares-equipment/tests/hvac_tests.rs` six-class wrapper test, `crates/hares-core/tests/hvac_load_fraction_assembly.rs` committed and cached ResStock Room AC runs, `crates/hares-core/tests/whole_step_allocation.rs`, `cargo nextest run -p hares-core --test parity --locked`, and `frame_golden compare-all`.
+
+---
+
+## D-062: Room AC carries no separate blower draw by default
+
+- **Quantity:** whether a Room AC's electric input carries a separate blower draw in addition to the fans already included in its whole-unit EER/CEER rating.
+- **Reference behavior:** OCHRE's air-conditioner class reads `Rated Auxiliary Power (W)` into `fan_power_per_flow_rate` and reports a separate `fan_power` beside the compressor draw (`vendors/OCHRE/ochre/Equipment/HVAC.py:148-153`, `:514-520`, `:543-560`), including for `RoomAC` (`HVAC.py:1080-1089`).
+- **HARES behavior (since this change):** `RoomAcConfig.fan_power_w_per_m3_s` is optional; an absent value resolves to `0.0` in `CoolingCore::init_from_typed`, so the whole-unit EER/CEER rating carries the fans and `FAN_KW` and `FAN_HEAT_W` are zero. An explicit finite non-negative SI value is validated by the config and honored, and initialization assigns it unconditionally so re-initialization clears any prior override. Central air conditioners and heat pumps keep their configured fan power and design airflow.
+- **Justification:** class (b). The previous generic forced-air blower default double-counted fan power already included in the Room AC nameplate rating; the zero default matches the rating boundary while keeping an explicit SI override for callers that want a separate draw.
+- **Measured impact:** the eight cooling-active golden manifests re-capture and the four zero-cooling manifests stay bitwise identical on default and `-F dst`; the exact movements are in `docs/python.md` under "Numeric changes". No Python API or `.pyi` stub changes, `DefaultsDigest` is unchanged, and the 13 Rust OCHRE parity fixtures remain green.
+- **Pinning tests:** `crates/hares-equipment/src/hvac/cooling_config.rs` round-trip, schema, and validation tests, `crates/hares-equipment/src/hvac/air_conditioner.rs` default-zero and explicit-override tests, `crates/hares-equipment/tests/hvac_tests.rs` Room AC reactive-power and zero-fan invariant tests, `crates/hares-input/src/hpxml/resolve_hvac.rs` and `crates/hares-python/src/py_hvac.rs` producer tests, `crates/hares-core/tests/hvac_load_fraction_assembly.rs` committed and cached ResStock runs, and `frame_golden compare-all`.

@@ -1758,6 +1758,65 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-19: Room AC partial-fraction cooling, residual 10 C condensation,
+  and class-wide cooling ideal-capacity inversion. A virtual cooling residual
+  now condenses against a 10 C supply-air state (`hvac.rb:1445-1464`,
+  `HVAC::SmallTempDiff` 1e-5 K), writing the matching moisture mass flow to
+  the zone humidity port so both `HumiditySolver` branches conserve moisture
+  exactly; heating residuals remain sensible-only. `ControlSignal::IdealCapacity`
+  stays signed post-DSE served-zone net sensible watts, and all six DX cooling
+  classes plus `IdealHvac` invert it piecewise-analytically across
+  single-speed cycling, variable-speed ideal, and discrete multi-stage ideal
+  modes using the cubic blower affinity law and the post-economizer compressor
+  runtime fraction; `IdealHvac` applies the same `shr - rated_eir *
+  fan_power_ratio` inversion in `step_inner` and `load_state`. Room AC no
+  longer adds a phantom separate blower draw by default: absent
+  `RoomAcConfig.fan_power_w_per_m3_s` now initializes to `0.0`, while an
+  explicit validated SI override remains available. `CHECKPOINT_VERSION` stays
+  `36`, `AC_CHECKPOINT_VERSION` stays `7`,
+  `IDEAL_HVAC_CHECKPOINT_VERSION` stays `2`, `DefaultsDigest` is unchanged,
+  and the Python API and stubs are unchanged.
+
+  Eight golden manifests re-captured cleanly with `git_dirty=false`:
+  `consumer_shape_900s` (cooling 3358.0484 to 3383.1329 kWh, gross
+  12158.8139 to 12170.6918 kWh, cooling COP 2.3967 to 2.3943, seasonal EER
+  8.1779 to 8.1697, comfort 8670.0 to 8671.0 h, unmet 90.0 to 89.0 h),
+  `der_pv_battery_900s` (cooling 2.5876 to 2.5988 kWh, gross 159.2089 to
+  159.2126 kWh, cooling COP 2.7609 to 2.7620, seasonal EER 9.4204 to 9.4242),
+  `der_pv_battery_ev_900s` (cooling 20.1884 to 20.4990 kWh, heating 8.0770
+  to 8.0841 kWh, gross 231.3516 to 231.4907 kWh, cooling COP 2.6960 to
+  2.6892, comfort 162.0 to 162.25 h, unmet 6.0 to 5.75 h),
+  `economizer_shoulder_season` (cooling 21.8243 to 22.3264 kWh, heating
+  226.5990 to 226.8500 kWh, gross 344.8227 to 344.9034 kWh, cooling COP
+  1.5301 to 1.5579, seasonal EER 5.2209 to 5.3157),
+  `fleet_same_offset_300s` (home 0 cooling 3.9442 to 4.3886 kWh, cooling
+  COP 1.6639 to 1.8230; home 1 cooling 21.9423 to 23.2153 kWh, gross
+  48.3172 to 47.9289 kWh, cooling COP 1.5904 to 1.7315; home 2 cooling
+  8.7630 to 10.2981 kWh, gross 40.0369 to 40.3917 kWh, cooling COP 1.5749
+  to 1.7400; heating rises slightly on all three),
+  `full_year_900s_dst` under `-F dst` (heating 10173.1431 to 10172.4863
+  kWh, cooling 422.6149 to 422.3735 kWh, gross 11165.6299 to 11165.0801
+  kWh, cooling COP 2.6779 to 2.6820, comfort 8674.5 to 8676.0 h, unmet
+  85.5 to 84.0 h), `full_year_hourly` (cooling 624.7902 to 642.4214 kWh,
+  heating 8340.5386 to 8341.4475 kWh, duct loss 2057.3271 to 2053.4984
+  kWh, gross 9225.4731 to 9233.3976 kWh, cooling COP 1.3084 to 1.3238,
+  seasonal EER 4.4643 to 4.5171, comfort 8441.0 to 8551.0 h, unmet 319.0 to
+  209.0 h), and `resstock_2025_fleet` (aggregate `Room AC Electric Power
+  (kW)`, `HVAC Cooling End Use Electric Power (kW)`, `Temperature - Indoor
+  (C)`, `Unmet HVAC Load (C)`, `Total Electric Power (kW)`, `Total Reactive
+  Power (kVAR)`, and the coupled water-heating columns re-capture; the
+  `Time`, weather, and other end-use columns stay bitwise identical). The
+  four zero-cooling manifests (`fleet_mixed_offset`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`, and
+  `weather_wrap_900s`) stay bitwise identical on both default and `-F dst`.
+  On the OCHRE parity corpus all 13 Rust fixtures and the Python 48 h trace
+  pass unchanged, and the Rust `whole_step_allocation` test reports zero
+  hot-step allocations. See `docs/PHYSICS_DECISIONS.md`, "Cooling
+  ideal-capacity inversion closes net sensible demand across every DX
+  class" and "Room AC nameplate ratings include the fans, so the separate
+  blower defaults to zero", and `docs/alignment/DIVERGENCES.md` D-035,
+  D-036, D-060, D-061, and D-062.
+
 - 2026-12-18: Unified air-source heat pump defrost physics and the HPXML
   timed reverse-cycle defrost policy. Reverse-cycle defrost evaluates one
   shared EIR modifier for both `Timed` and `OnDemand`: `defrost_eir_coeffs:
@@ -2357,10 +2416,11 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `Standby` across `apply_control` and `refresh_ideal_capacity_staging`),
   and the unserved `1 - F` share is injected onto the dedicated
   `ResidualIdealHvac` category when the real systems deliver and at least
-  one sits on an energized, non-islanded bus. The residual is
-  sensible-only: there is no ideal moisture-demand solve, so each real
-  unit's latent delivery follows its own coil physics and the virtual
-  remainder carries no latent. A single full-fraction system keeps the
+  one sits on an energized, non-islanded bus. At that change the residual
+  was sensible-only: there was no ideal moisture-demand solve, so each
+  real unit's latent delivery followed its own coil physics and the
+  virtual remainder carried no latent (the 2026-12-19 entry above adds the
+  current 10 C residual condensation). A single full-fraction system keeps the
   untouched legacy path bit for bit. Fraction-aware autosizing now scales
   the raw zone design heating, cooling, and backup loads by the axis
   fraction before ACCA Manual S oversizing and `<AutosizingLimits>`

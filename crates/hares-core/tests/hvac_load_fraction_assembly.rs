@@ -28,7 +28,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{Duration, TimeZone};
+use chrono::{Duration, FixedOffset, TimeZone};
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_core::actor::Actor;
 use hares_core::{Dwelling, DwellingBlueprintBuilder, DwellingConfig, DwellingSettings};
@@ -45,8 +45,10 @@ use hares_physics::constants::{
     CP_DRY_AIR_KJ_KG_K, CP_WATER_VAPOUR_KJ_KG_K, KJ_TO_J, LATENT_HEAT_VAPORISATION_0C_J_KG,
 };
 use hares_physics::psychrometrics::humidity_ratio_from_tdp;
+use hares_types::telemetry_keys as tk;
 use hares_types::{
-    ControlSignal, CoreOutput, EnvironmentState, HaresError, TelemetryField, ZoneId, ZoneState,
+    ControlSignal, CoreOutput, EndUse, EnvironmentState, HaresError, TelemetryField, ZoneId,
+    ZoneState,
 };
 
 mod common;
@@ -479,6 +481,433 @@ fn synthetic_partial_room_ac_dwelling(infiltration_ach: f64) -> (tempfile::TempD
         .add_equipment(equipment)
         .expect("the Room AC joins the roster");
     (dir, dwelling)
+}
+
+/// One ResStock 2025.1 Room AC home whose HPXML declares the partial cooling
+/// load fraction `fraction`. The path fields point at the HPXML document, its
+/// optional schedule CSV, and its weather file.
+struct ResStockRoomAcHome<'a> {
+    label: &'a str,
+    hpxml: PathBuf,
+    schedule: Option<PathBuf>,
+    weather: PathBuf,
+    utc_offset_hours: i32,
+    fraction: f64,
+}
+
+/// Per-home result of the assembled partial-fraction Room AC run.
+struct RoomAcHomeObservation {
+    active_steps: usize,
+    condensing_residual_steps: usize,
+    closure_steps: usize,
+    total_sensible_cooling_w: f64,
+    total_cooling_w: f64,
+    max_without_residual_humidity_delta: f64,
+}
+
+impl RoomAcHomeObservation {
+    fn weighted_shr(&self) -> f64 {
+        assert!(
+            self.total_cooling_w > 0.0,
+            "a cooling run must deliver cooling before SHR is weighted"
+        );
+        self.total_sensible_cooling_w / self.total_cooling_w
+    }
+}
+
+/// The ResStock home's 900 s configuration for a two-day July window in 2018,
+/// the year the committed schedules and weather series cover.
+fn room_ac_900s_config(home: &ResStockRoomAcHome<'_>, hpxml: PathBuf) -> DwellingConfig {
+    let mut config = config(&hpxml, 7, 15, 0, 48, None);
+    config.schedule = home.schedule.clone().map(InputSource::Path);
+    config.weather = WeatherInput::Path(home.weather.clone());
+    config.settings.sim_config.time_res = Duration::seconds(900);
+    config.settings.sim_config.start_time = FixedOffset::west_opt(home.utc_offset_hours * 3600)
+        .expect("the fixture UTC offset is valid")
+        .with_ymd_and_hms(2018, 7, 15, 0, 0, 0)
+        .single()
+        .expect("the July window start time is valid");
+    config
+}
+
+/// A temporary copy of `home` whose declared cooling load fraction is raised
+/// to `1.0`, the full-fraction twin used to isolate the non-HVAC latent
+/// sources on a step.
+fn full_fraction_twin(home: &ResStockRoomAcHome<'_>) -> (tempfile::TempDir, PathBuf) {
+    let xml = std::fs::read_to_string(&home.hpxml).expect("the ResStock HPXML reads");
+    let anchor = format!(
+        "<FractionCoolLoadServed>{}</FractionCoolLoadServed>",
+        home.fraction
+    );
+    assert_eq!(
+        xml.matches(&anchor).count(),
+        1,
+        "{}: the cooling fraction anchor must be unique in the HPXML",
+        home.label
+    );
+    let dir = tempfile::tempdir().expect("the twin home directory creates");
+    let path = dir.path().join("home.xml");
+    std::fs::write(
+        &path,
+        xml.replacen(
+            &anchor,
+            "<FractionCoolLoadServed>1.0</FractionCoolLoadServed>",
+            1,
+        ),
+    )
+    .expect("the full-fraction twin HPXML writes");
+    (dir, path)
+}
+
+fn zone_state_by_id(dwelling: &Dwelling, zone: ZoneId) -> &ZoneState {
+    dwelling
+        .latest_env()
+        .zones
+        .iter()
+        .find(|state| state.id == zone)
+        .unwrap_or_else(|| panic!("the environment carries zone {}", zone.0))
+}
+
+fn cooling_equipment<'a>(
+    dwelling: &'a Dwelling,
+    label: &str,
+) -> &'a dyn hares_equipment::Equipment {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().end_use == EndUse::HVAC_COOLING)
+        .map(AsRef::as_ref)
+        .unwrap_or_else(|| panic!("{label}: the dwelling carries its cooling equipment"))
+}
+
+/// The total latent power the humidity solver received on a step, recovered
+/// from the committed humidity transition for either moisture-solver branch.
+fn total_latent_w_from_humidity_change(
+    pre_zone: &ZoneState,
+    post_zone: &ZoneState,
+    pressure_pa: f64,
+    dt_s: f64,
+    m_dot_inf_kg_s: f64,
+    w_outdoor: f64,
+) -> f64 {
+    let w_old = pre_zone.humidity_ratio;
+    let config = HumiditySolverConfig::default();
+    let rho_air = moist_air_density_kg_m3(pressure_pa, post_zone.temperature_c, w_old);
+    let m_eff = rho_air * pre_zone.volume_m3 * config.moisture_buffering_multiplier;
+    let c_eff = config.h_fg_j_kg * m_eff;
+    if m_dot_inf_kg_s > 0.0 {
+        let alpha = m_dot_inf_kg_s * dt_s / m_eff;
+        let q_inf_latent_w = m_dot_inf_kg_s * config.h_fg_j_kg * (w_outdoor - w_old);
+        ((post_zone.humidity_ratio * (1.0 + alpha) - w_old - alpha * w_outdoor) * c_eff / dt_s)
+            + q_inf_latent_w
+    } else {
+        (post_zone.humidity_ratio - w_old) * c_eff / dt_s
+    }
+}
+
+/// Run one partial-fraction ResStock Room AC home and its full-fraction twin
+/// through the real `Dwelling` entry point at 900 s for a July window, and
+/// assert the assembled Room AC and residual behaviour on every active
+/// cooling step.
+fn run_resstock_room_ac_home(home: &ResStockRoomAcHome<'_>) -> RoomAcHomeObservation {
+    let partial_config = room_ac_900s_config(home, home.hpxml.clone());
+    let (_twin_dir, twin_hpxml) = full_fraction_twin(home);
+    let twin_config = room_ac_900s_config(home, twin_hpxml);
+    let mut partial =
+        Dwelling::from_config(partial_config).expect("the partial-fraction dwelling builds");
+    let mut full = Dwelling::from_config(twin_config).expect("the full-fraction twin builds");
+
+    let zone = cooling_equipment(&partial, home.label)
+        .descriptor()
+        .zone
+        .unwrap_or_else(|| panic!("{}: the Room AC declares its served zone", home.label));
+
+    let mut stats = RoomAcHomeObservation {
+        active_steps: 0,
+        condensing_residual_steps: 0,
+        closure_steps: 0,
+        total_sensible_cooling_w: 0.0,
+        total_cooling_w: 0.0,
+        max_without_residual_humidity_delta: 0.0,
+    };
+
+    for step in 0..192 {
+        let pre_partial_zone = zone_state_by_id(&partial, zone).clone();
+        let pre_full_zone = zone_state_by_id(&full, zone).clone();
+        partial.step().expect("the partial-fraction dwelling steps");
+        full.step().expect("the full-fraction twin steps");
+
+        let ac = cooling_equipment(&partial, home.label);
+        let ac_output = ac.core_output();
+        let sensible_w = ac_output.flows.sensible_cooling_w.unwrap_or(0.0);
+        if sensible_w >= 0.0 {
+            continue;
+        }
+        stats.active_steps += 1;
+
+        let latent_w = ac_output.flows.latent_cooling_w.unwrap_or(0.0);
+        assert!(
+            latent_w <= 0.0,
+            "{} step {step}: Room AC latent cooling must not be a heat gain: {latent_w}",
+            home.label
+        );
+        assert_eq!(
+            ac.telemetry().get(tk::FAN_KW),
+            Some(0.0),
+            "{} step {step}: Room AC must carry zero separate blower power",
+            home.label
+        );
+        assert_eq!(
+            ac.telemetry().get(tk::FAN_HEAT_W),
+            Some(0.0),
+            "{} step {step}: Room AC must add zero separate blower heat",
+            home.label
+        );
+
+        let delivered_sensible_w = -sensible_w;
+        let delivered_cooling_w = -(sensible_w + latent_w);
+        assert!(
+            delivered_cooling_w > 0.0,
+            "{} step {step}: an active cooling step must deliver positive coil cooling",
+            home.label
+        );
+        stats.total_sensible_cooling_w += delivered_sensible_w;
+        stats.total_cooling_w += delivered_cooling_w;
+
+        let residual_sensible_w = partial
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w;
+        assert!(
+            residual_sensible_w < 0.0,
+            "{} step {step}: the unserved share must deliver sensible cooling:              residual={residual_sensible_w}",
+            home.label
+        );
+        let expected_served_sensible_w =
+            -residual_sensible_w * home.fraction / (1.0 - home.fraction);
+        let closure_tolerance = 1e-6 * expected_served_sensible_w.max(1.0);
+        assert!(
+            delivered_sensible_w <= expected_served_sensible_w + closure_tolerance,
+            "{} step {step}: the Room AC must not deliver more sensible cooling than its              served-fraction request: delivered={delivered_sensible_w},              expected={expected_served_sensible_w}",
+            home.label
+        );
+        if (delivered_sensible_w - expected_served_sensible_w).abs() <= closure_tolerance {
+            stats.closure_steps += 1;
+        }
+
+        let pressure_pa = partial.latest_env().weather.pressure_pa();
+        let w_sat_supply = humidity_ratio_from_tdp(RESIDUAL_IDEAL_SUPPLY_TEMP_C, pressure_pa);
+        let residual_latent_w = if pre_partial_zone.humidity_ratio > w_sat_supply {
+            let latent = expected_residual_latent_w(
+                residual_sensible_w,
+                pre_partial_zone.temperature_c,
+                pre_partial_zone.humidity_ratio,
+                pressure_pa,
+            );
+            assert!(
+                latent < 0.0,
+                "{} step {step}: the residual must condense moisture at the 10 C supply air:                  latent={latent}",
+                home.label
+            );
+            stats.condensing_residual_steps += 1;
+            latent
+        } else {
+            0.0
+        };
+
+        let full_ac_latent_w = cooling_equipment(&full, home.label)
+            .core_output()
+            .flows
+            .latent_cooling_w
+            .unwrap_or(0.0);
+        let dt_s = partial.latest_env().time_step_secs();
+        let (full_payload_latent_w, full_m_dot_inf, full_w_outdoor) =
+            thermal_moisture_coupling(&full, zone);
+        let full_total_latent_w = total_latent_w_from_humidity_change(
+            &pre_full_zone,
+            zone_state_by_id(&full, zone),
+            pressure_pa,
+            dt_s,
+            full_m_dot_inf,
+            full_w_outdoor,
+        );
+        let common_non_hvac_latent_w =
+            full_total_latent_w - full_ac_latent_w - full_payload_latent_w;
+
+        let (payload_latent_w, m_dot_inf_kg_s, w_outdoor) =
+            thermal_moisture_coupling(&partial, zone);
+        let total_latent_w =
+            latent_w + residual_latent_w + payload_latent_w + common_non_hvac_latent_w;
+        let post_partial_zone = zone_state_by_id(&partial, zone);
+        let expected_humidity_ratio = expected_zone_humidity_after_step(
+            &pre_partial_zone,
+            post_partial_zone.temperature_c,
+            pressure_pa,
+            dt_s,
+            total_latent_w,
+            m_dot_inf_kg_s,
+            w_outdoor,
+        );
+        let humidity_error = (post_partial_zone.humidity_ratio - expected_humidity_ratio).abs();
+        assert!(
+            humidity_error < 1e-11,
+            "{} step {step}: the zone moisture change must conserve the served and residual              latent removal: actual={}, expected={expected_humidity_ratio}, residual_latent={residual_latent_w},              error={humidity_error}",
+            home.label,
+            post_partial_zone.humidity_ratio,
+        );
+        let without_residual_ratio = expected_zone_humidity_after_step(
+            &pre_partial_zone,
+            post_partial_zone.temperature_c,
+            pressure_pa,
+            dt_s,
+            total_latent_w - residual_latent_w,
+            m_dot_inf_kg_s,
+            w_outdoor,
+        );
+        stats.max_without_residual_humidity_delta = stats
+            .max_without_residual_humidity_delta
+            .max((expected_humidity_ratio - without_residual_ratio).abs());
+    }
+
+    assert!(
+        stats.active_steps > 0,
+        "{}: the July window must run the Room AC",
+        home.label
+    );
+    assert!(
+        stats.condensing_residual_steps > 0,
+        "{}: the July window must produce active 10 C residual condensation",
+        home.label
+    );
+    assert!(
+        stats.closure_steps > 0,
+        "{}: the Room AC must close its served-fraction net-sensible request on at least one          unsaturated step without SHR or fan collapse",
+        home.label
+    );
+    assert!(
+        stats.max_without_residual_humidity_delta > 1e-6,
+        "{}: omitting the residual latent must materially change zone humidity on some step,          got max delta {}",
+        home.label,
+        stats.max_without_residual_humidity_delta
+    );
+    stats
+}
+
+/// The four committed partial-fraction ResStock 2025.1 Room AC fixtures run
+/// through the real `Dwelling` entry point at 900 s. Each home restores a
+/// realistic Room AC SHR, delivers its served fraction of net sensible
+/// cooling without fan power or SHR collapse, condenses the unserved residual
+/// at the 10 C supply air, and conserves zone moisture exactly.
+#[test]
+fn committed_resstock_2025_partial_fraction_room_ac_homes_restore_shr_sensible_and_moisture() {
+    let fixture_dir = project_root().join("tests/fixtures/resstock/2025.1");
+    let weather_dir = fixture_dir.join("weather");
+    let specs = [
+        (
+            "bldg0000002",
+            "G0900090_2018.csv",
+            Some("in.schedules.csv"),
+            -5,
+            0.4,
+        ),
+        (
+            "bldg0000003",
+            "G2500170_2018.csv",
+            Some("in.schedules.csv"),
+            -5,
+            0.6,
+        ),
+        (
+            "bldg0000017",
+            "G0900010_2018.csv",
+            Some("in.schedules.csv"),
+            -5,
+            0.4,
+        ),
+        ("bldg0527060", "G5300330_2018.csv", None, -8, 0.4),
+    ];
+    for (label, weather, schedule, utc_offset_hours, fraction) in specs {
+        let dir = fixture_dir.join(label);
+        let home = ResStockRoomAcHome {
+            label,
+            hpxml: dir.join("home.xml"),
+            schedule: schedule.map(|name| dir.join(name)),
+            weather: weather_dir.join(weather),
+            utc_offset_hours,
+            fraction,
+        };
+        let stats = run_resstock_room_ac_home(&home);
+        let shr = stats.weighted_shr();
+        assert!(
+            (0.60..=0.72).contains(&shr),
+            "{label}: energy-weighted Room AC SHR must sit in the physical band around the              0.65 nameplate rating, got {shr}"
+        );
+    }
+}
+
+fn cache_root() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg);
+    }
+    let home = std::env::var_os("HOME").unwrap_or_else(|| {
+        panic!("XDG_CACHE_HOME and HOME are both unset; cannot locate the hares cache")
+    });
+    PathBuf::from(home).join(".cache")
+}
+
+fn required_cache_file(path: PathBuf) -> PathBuf {
+    assert!(
+        path.is_file(),
+        "required cached ResStock input is missing: {}",
+        path.display()
+    );
+    path
+}
+
+/// The four cached ResStock 2025.1 Room AC homes run through the real
+/// `Dwelling` entry point at 900 s when the local hares ResStock and weather
+/// caches are present. A missing cache file panics with its path; nothing is
+/// silently skipped.
+#[test]
+#[ignore = "requires local hares ResStock and weather caches; run via --run-ignored ignored-only"]
+fn cached_resstock_2025_room_ac_four_homes_900s() {
+    let cache = cache_root().join("hares");
+    let resstock_dir = cache.join("resstock/2025.1");
+    let weather_dir = cache.join("weather/BuildStock_TMY3_FIPS");
+    let specs = [
+        ("bldg0000709", "G4802010.epw", -6, 0.2),
+        ("bldg0011620", "G2400050.epw", -5, 0.4),
+        ("bldg0012564", "G5300530.epw", -8, 0.4),
+        ("bldg0013532", "G5300530.epw", -8, 0.2),
+    ];
+    let mut total_sensible_cooling_w = 0.0;
+    let mut total_cooling_w = 0.0;
+    for (label, epw, utc_offset_hours, fraction) in specs {
+        let dir = resstock_dir.join(label);
+        let home = ResStockRoomAcHome {
+            label,
+            hpxml: required_cache_file(dir.join("home.xml")),
+            schedule: Some(required_cache_file(dir.join("in.schedules.csv"))),
+            weather: required_cache_file(weather_dir.join(epw)),
+            utc_offset_hours,
+            fraction,
+        };
+        let stats = run_resstock_room_ac_home(&home);
+        let shr = stats.weighted_shr();
+        assert!(
+            (0.55..=0.72).contains(&shr),
+            "{label}: energy-weighted Room AC SHR must sit in the physical band around the              0.65 nameplate rating, got {shr}"
+        );
+        total_sensible_cooling_w += stats.total_sensible_cooling_w;
+        total_cooling_w += stats.total_cooling_w;
+    }
+    let aggregate_shr = total_sensible_cooling_w / total_cooling_w;
+    assert!(
+        (0.62..=0.68).contains(&aggregate_shr),
+        "the four cached Room AC homes must restore an energy-weighted SHR in the 0.62..0.68          physical band, got {aggregate_shr}"
+    );
 }
 
 /// A January step built from a partial `FractionHeatLoadServed` delivers

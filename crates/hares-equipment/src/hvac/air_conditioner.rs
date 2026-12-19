@@ -3997,12 +3997,11 @@ impl CoolingCore {
             && self.coil_delivers_cooling(env)
     }
 
-    /// Whether the coil's curve-corrected capacity at the current conditions is
-    /// positive, resolved through the same [`CoilCapacityPoint`] the committing
-    /// `calculate_performance` uses. A single-stage or cycling unit needs its
-    /// selected stage to deliver; an active ideal multi-stage unit can use a
-    /// positive ladder maximum when its previous bracket is clamped to zero.
-    /// An unreadable served zone fails closed. Pure.
+    /// Whether the coil can deliver at the current conditions, resolved through
+    /// the same [`CoilCapacityPoint`] the committing `calculate_performance`
+    /// uses. Ideal mode requires positive reachable net sensible delivery;
+    /// non-ideal mode requires positive curve-corrected coil capacity. An
+    /// unreadable served zone fails closed. Pure.
     fn coil_delivers_cooling(&self, env: &EnvironmentState) -> bool {
         match self.resolve_coil_capacity_point(env, env.time_step_secs() / 60.0) {
             Ok(point) => {
@@ -13229,12 +13228,11 @@ mod ideal_capacity_tests {
             .unwrap_or(0.0)
     }
 
-    /// A ducted single-speed ideal request is inverted to pre-DSE terms, so
-    /// the coil carries the gross demand, the part-load ratio follows it, and
-    /// the reported post-DSE coil cooling matches the request.
+    /// A ducted single-speed ideal request is inverted from post-DSE net
+    /// sensible demand, so the coil covers its SHR split and fan heat while
+    /// the served zone receives the requested net sensible delivery.
     #[test]
     fn ducted_single_speed_ideal_cooling_delivers_the_post_dse_request() {
-        const RATED_W: f64 = 8_000.0;
         const DSE: f64 = 0.8;
         const REQUEST_W: f64 = 4_000.0;
         let cfg = ducted_ideal_ac_config(DSE);
@@ -13282,12 +13280,10 @@ mod ideal_capacity_tests {
             (zone_sensible_w - (-coil_sensible_pre_w + fan_heat_w) * DSE).abs() < 1e-6,
             "the zone sensible port must net coil sensible and fan heat before DSE routing"
         );
-        let _ = RATED_W;
     }
 
     /// A ducted variable-speed request selects its bracket against the pre-DSE
-    /// demand and delivers that demand, so the reported post-DSE coil cooling
-    /// matches the request.
+    /// net sensible demand and delivers that demand to the served zone.
     #[test]
     fn ducted_variable_speed_ideal_cooling_brackets_and_delivers_the_pre_dse_request() {
         const DSE: f64 = 0.8;

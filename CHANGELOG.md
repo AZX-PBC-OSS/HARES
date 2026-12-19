@@ -13,6 +13,26 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: partial-fraction Room AC cooling, cooling ideal-capacity
+  net-sensible delivery, and residual ideal cooling condensation. A virtual
+  cooling residual now condenses against its 10 C supply air with exact
+  moisture conservation, and all six DX cooling classes plus `IdealHvac`
+  invert signed post-DSE served-zone net sensible `IdealCapacity` demand
+  piecewise across single-speed, variable-speed, and discrete multi-stage
+  ideal modes with the cubic blower affinity law and the post-economizer
+  compressor runtime fraction preserved. Room AC no longer adds a phantom
+  separate blower draw by default: the typed config's optional SI
+  `fan_power_w_per_m3_s` defaults to zero because EER/CEER nameplate ratings
+  already include the fans, and an explicit validated override remains
+  available without Python API or stub changes. `CHECKPOINT_VERSION` stays
+  `36`, `AC_CHECKPOINT_VERSION` stays `7`, and
+  `IDEAL_HVAC_CHECKPOINT_VERSION` stays `2`; `DefaultsDigest` is unchanged,
+  all 13 Rust OCHRE parity fixtures and the Python 48 h trace are unchanged,
+  eight cooling-active `frame_golden` manifests are recaptured, and the four
+  zero-cooling manifests stay bitwise identical. The numeric log is in
+  [docs/python.md](docs/python.md) under "Numeric changes" and the physics
+  rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
+
 - Fixed: air-source heat pump defrost physics and the HPXML timed
   reverse-cycle defrost policy. `Timed` and `OnDemand` now share one
   reverse-cycle EIR evaluator: a missing `defrost_eir_coeffs` uses the

@@ -38,9 +38,10 @@ const VALID_POOL_TYPES: [&str; 6] = [
 
 /// Extracted pool equipment loads used for LocalReference resolution.
 ///
-/// Pool elements are keyed by `SystemIdentifier/@id`. `Spas/PermanentSpa`
-/// elements reference a Pool via `AttachedToPool/@idref` and inherit these
-/// loads as "Spa Pump" / "Spa Heater" specs.
+/// Pool elements are keyed by `SystemIdentifier/@id`. An attached permanent
+/// spa references a Pool via `AttachedToPool/@idref` and inherits these loads
+/// as "Spa Pump" / "Spa Heater" specs. A standalone permanent spa resolves
+/// its own direct pump and heater loads through the shared spa helpers.
 #[derive(Default)]
 pub(super) struct PoolEquipmentLoads {
     pub(super) pump_params: Option<Map<String, Value>>,
@@ -53,10 +54,8 @@ pub(super) struct PoolEquipmentLoads {
 // ---------------------------------------------------------------------------
 
 /// Resolve pool, hot tub, and spa equipment from `<BuildingDetails>`.
-///
-/// Returns a lookup of Pool `SystemIdentifier/@id → PoolEquipmentLoads` so
-/// that `resolve_spas` can resolve `PermanentSpa` LocalReferences against
-/// the already-parsed Pool data.
+/// Pools are resolved first so their equipment loads can be shared with
+/// attached permanent spas through `AttachedToPool` LocalReferences.
 pub(super) fn resolve_pool_and_spa_loads(
     details: &XmlNode,
     defaults: &DefaultsStore,
@@ -65,7 +64,7 @@ pub(super) fn resolve_pool_and_spa_loads(
 ) -> Result<(), HpxmlError> {
     let pool_equipment = resolve_pools(details, defaults, specs, warnings)?;
     resolve_hot_tubs(details, defaults, specs, warnings)?;
-    resolve_spas(details, defaults, specs, &pool_equipment)?;
+    resolve_spas(details, defaults, specs, &pool_equipment, warnings)?;
     Ok(())
 }
 
@@ -116,11 +115,11 @@ fn resolve_pool_pumps(
         .chain(pumps.children_named(&PUMP))
     {
         let extension_params = parse_schedule_extension_params(pump, "", "Pool Pump")?;
-        let Some(kwh) = child_annual_energy_j(pump)? else {
+        let Some(annual_j) = child_annual_energy_j(pump)? else {
             continue;
         };
         let mut params = Map::new();
-        params.insert("annual_electric_j".to_string(), json!(kwh));
+        params.insert("annual_electric_j".to_string(), json!(annual_j));
         for (k, v) in extension_params {
             params.insert(k, v);
         }
@@ -132,9 +131,9 @@ fn resolve_pool_pumps(
             defaults,
         ));
         tracing::info!(
-            load_kwh = kwh,
+            annual_j,
             pool_type = %pool_type,
-            "Pool pump load from HPXML <Pools>/<Pool> (annual_electric_kWh)"
+            "Pool pump load from HPXML <Pools>/<Pool> (annual_electric_J)"
         );
     }
     Ok(())
@@ -199,19 +198,26 @@ fn resolve_hot_tubs(
             tub_type = %tub_type,
             "Parsing hot tub equipment from HPXML <HotTubs>/<HotTub>"
         );
-        resolve_hot_tub_pumps(tub, &tub_type, defaults, specs)?;
-        resolve_hot_tub_heater(tub, &tub_type, defaults, specs)?;
+        resolve_spa_pumps(tub, "HotTub", &tub_type, defaults, specs)?;
+        resolve_spa_heater(tub, "HotTub", &tub_type, defaults, specs)?;
     }
     Ok(())
 }
 
-fn resolve_hot_tub_pumps(
-    tub: &XmlNode,
+/// Resolve a HotTub or PermanentSpa container's pump loads into `Spa Pump`
+/// specs. Both containers share the `Pumps/Pump` vocabulary; a HotTub also
+/// accepts the prefixed `HotTubPumps/HotTubPump` spelling.
+fn resolve_spa_pumps(
+    container: &XmlNode,
+    container_name: &str,
     tub_type: &str,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
 ) -> Result<(), HpxmlError> {
-    let Some(pumps) = tub.child(&HOT_TUB_PUMPS).or_else(|| tub.child(&PUMPS)) else {
+    let Some(pumps) = container
+        .child(&HOT_TUB_PUMPS)
+        .or_else(|| container.child(&PUMPS))
+    else {
         return Ok(());
     };
     for pump in pumps
@@ -219,11 +225,11 @@ fn resolve_hot_tub_pumps(
         .chain(pumps.children_named(&PUMP))
     {
         let extension_params = parse_schedule_extension_params(pump, "", "Spa Pump")?;
-        let Some(kwh) = child_annual_energy_j(pump)? else {
+        let Some(annual_j) = child_annual_energy_j(pump)? else {
             continue;
         };
         let mut params = Map::new();
-        params.insert("annual_electric_j".to_string(), json!(kwh));
+        params.insert("annual_electric_j".to_string(), json!(annual_j));
         for (k, v) in extension_params {
             params.insert(k, v);
         }
@@ -234,21 +240,23 @@ fn resolve_hot_tub_pumps(
             defaults,
         ));
         tracing::info!(
-            load_kwh = kwh,
+            annual_j,
             tub_type = %tub_type,
-            "Spa pump load from HPXML <HotTubs>/<HotTub> (annual_electric_kWh)"
+            container = container_name,
+            "Spa pump load from HPXML container (annual_electric_J)"
         );
     }
     Ok(())
 }
 
-fn resolve_hot_tub_heater(
-    tub: &XmlNode,
+fn resolve_spa_heater(
+    container: &XmlNode,
+    container_name: &str,
     tub_type: &str,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
 ) -> Result<(), HpxmlError> {
-    let Some(heater) = tub.child(&HEATER) else {
+    let Some(heater) = container.child(&HEATER) else {
         return Ok(());
     };
     let extension_params = parse_schedule_extension_params(heater, "", "Spa Heater")?;
@@ -265,8 +273,9 @@ fn resolve_hot_tub_heater(
     tracing::info!(
         annual_j,
         tub_type = %tub_type,
+        container = container_name,
         fuel = ?fuel,
-        "Spa heater load from HPXML <HotTubs>/<HotTub>"
+        "Spa heater load from HPXML container"
     );
     Ok(())
 }
@@ -280,11 +289,12 @@ fn resolve_spas(
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
     pool_equipment: &HashMap<String, PoolEquipmentLoads>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<(), HpxmlError> {
     let Some(spas) = details.child(&SPAS) else {
         return Ok(());
     };
-    resolve_permanent_spas(spas, defaults, specs, pool_equipment)?;
+    resolve_permanent_spas(spas, defaults, specs, pool_equipment, warnings)?;
     resolve_portable_electric_spas(spas, defaults, specs)?;
     Ok(())
 }
@@ -294,8 +304,26 @@ fn resolve_permanent_spas(
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
     pool_equipment: &HashMap<String, PoolEquipmentLoads>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<(), HpxmlError> {
     for spa in spas.children_named(&PERMANENT_SPA) {
+        let has_direct_loads = spa.child(&PUMPS).is_some() || spa.child(&HEATER).is_some();
+        if spa.child(&ATTACHED_TO_POOL).is_none() && has_direct_loads {
+            let spa_type = validate_pool_type(child_text(spa, &TYPE), "PermanentSpa", warnings);
+            tracing::info!(
+                spa_type = %spa_type,
+                "Parsing permanent spa equipment from HPXML <Spas>/<PermanentSpa>"
+            );
+            let prior_spec_count = specs.len();
+            resolve_spa_pumps(spa, "PermanentSpa", &spa_type, defaults, specs)?;
+            resolve_spa_heater(spa, "PermanentSpa", &spa_type, defaults, specs)?;
+            if specs.len() > prior_spec_count {
+                continue;
+            }
+            // An empty container or a pump without an annual load is not a
+            // resolved direct-load spa. Fall through to the same fail-closed
+            // missing-load error as a spa without an AttachedToPool reference.
+        }
         let Some(loads) = resolve_local_ref(spa, &ATTACHED_TO_POOL, pool_equipment) else {
             let idref = spa
                 .child(&ATTACHED_TO_POOL)
@@ -814,6 +842,113 @@ mod tests {
             .get("annual_gas_j")
             .and_then(|v| v.as_f64());
         assert_eq!(spa_heater_j, Some(400.0 * 105505600.0));
+    }
+
+    #[test]
+    fn permanent_spa_with_direct_pump_and_heater_loads() {
+        let xml = r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+          <Building>
+            <BuildingDetails>
+              <BuildingSummary>
+                <Site><SiteType>suburban</SiteType></Site>
+                <BuildingConstruction>
+                  <ConditionedFloorArea units="m2">200</ConditionedFloorArea>
+                  <ConditionedBuildingVolume units="m3">500</ConditionedBuildingVolume>
+                  <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                </BuildingConstruction>
+              </BuildingSummary>
+              <Enclosure><Walls /></Enclosure>
+              <Spas>
+                <PermanentSpa>
+                  <SystemIdentifier id="PermanentSpa1"/>
+                  <Type>unknown</Type>
+                  <Pumps>
+                    <Pump>
+                      <SystemIdentifier id="PermanentSpa1Pump"/>
+                      <Load>
+                        <Units>kWh/year</Units>
+                        <Value>1021.4481814971753</Value>
+                      </Load>
+                    </Pump>
+                  </Pumps>
+                  <Heater>
+                    <SystemIdentifier id="PermanentSpa1Heater"/>
+                    <Load>
+                      <Units>therm/year</Units>
+                      <Value>80.10838068181819</Value>
+                    </Load>
+                  </Heater>
+                </PermanentSpa>
+              </Spas>
+            </BuildingDetails>
+          </Building>
+        </HPXML>"#;
+
+        let building = parse_building(xml).expect("parse building");
+        let mut specs = Vec::new();
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("a permanent spa with its own pump and heater loads must resolve");
+
+        let pump = specs
+            .iter()
+            .find(|s| s.name == "Spa Pump")
+            .expect("Spa Pump spec should exist");
+        assert_eq!(pump.fuel_type, FuelType::Electric);
+        assert!(
+            (pump
+                .parameters
+                .get("annual_electric_j")
+                .and_then(|v| v.as_f64())
+                .expect("annual_electric_j")
+                - 1021.4481814971753 * 3.6e6)
+                .abs()
+                < 1.0
+        );
+        let heater = specs
+            .iter()
+            .find(|s| s.name == "Spa Heater")
+            .expect("Spa Heater spec should exist");
+        assert_eq!(heater.fuel_type, FuelType::Gas);
+        assert!(
+            (heater
+                .parameters
+                .get("annual_gas_j")
+                .and_then(|v| v.as_f64())
+                .expect("annual_gas_j")
+                - 80.10838068181819 * 105505600.0)
+                .abs()
+                < 1.0
+        );
+    }
+
+    #[test]
+    fn permanent_spa_without_resolvable_direct_loads_errors() {
+        let building = parse_building(&pool_document(
+            "<Spas><PermanentSpa><SystemIdentifier id=\"PermanentSpa1\"/>\
+             <Pumps><Pump><SystemIdentifier id=\"PermanentSpa1Pump\"/></Pump></Pumps>\
+             </PermanentSpa></Spas>",
+        ))
+        .expect("parse building");
+        let mut specs = Vec::new();
+
+        let err = resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err(
+            "a direct pump container without an annual load must not hide the missing spa loads",
+        );
+
+        assert!(matches!(err, HpxmlError::InvalidField { .. }));
+        assert!(err.to_string().contains("AttachedToPool"));
+        assert!(specs.is_empty());
     }
 
     #[test]
