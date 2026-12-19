@@ -175,9 +175,9 @@ define_standard_end_uses! {
      OTHER, "other", "Other"),
 }
 
-// Compile-time pins on the published table shape: an out-of-order row or
-// a deleted end use fails the build here instead of silently renumbering
-// the observation channels the indices are published for.
+// Compile-time pins on the published table shape: a deleted end use or a
+// battery/PV displacement fails the build here. The owning behavioral test
+// pins every row's canonical position, key, and display name.
 const _: () = {
     assert!(EndUse::STANDARD_COUNT == 21);
     assert!(EndUse::BATTERY_STANDARD_INDEX == 7);

@@ -877,7 +877,7 @@ def test_vec_gym_manual_ev_action_plan_controls_past_departure_time():
 
 def test_apply_action_clips_at_bounds():
     """_apply_action clips action values to action_space.low/high
-    before passing them to _build_control_signal."""
+    before passing them to build_control_signal."""
     env = _make_env()
     env.reset(seed=42)
     action_space = env.action_space
@@ -4300,6 +4300,90 @@ def test_cross_column_invalid_tuple_is_refused_atomically_across_dispatch_paths(
     assert dwelling.telemetry().timestep_index == 0
     assert dwelling.health().clamped_actions == 0
     assert bytes(dwelling.save_state()) == before_state
+
+
+def test_assembled_single_env_bounds_end_use_observations_and_service_mutations():
+    """The scalar gym drives the real extension with canonical ActionPlan
+    bounds, EndUse-backed observation channels, a ResistanceWH dwelling, live
+    electrical-service validation and cross-column action validation."""
+    action_config = {
+        "Electric Resistance Water Heater": ["setpoint_c"],
+        "Gas Furnace": ["cool_c", "deadband_c", "heat_c"],
+    }
+    observation_fields = [
+        "end_use_electric_w[water_heating]",
+        "end_use_fuel_w[hvac_heating]",
+        "total_power_w",
+    ]
+    env = DwellingGymEnv(
+        config=GymDwellingConfig(
+            hpxml=HPXML,
+            schedule=SCHEDULE,
+            weather=WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            sim_config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=60,
+                master_seed=0,
+            ),
+        ),
+        observation_fields=observation_fields,
+        action_space_config=action_config,
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    assert isinstance(env.action_space, spaces.Box)
+    # Sorted layout: the water heater then the furnace's cool_c, deadband_c,
+    # heat_c; the advertised bounds are the canonical engine table entries.
+    bounds = list(zip(env.action_space.low, env.action_space.high, strict=True))
+    assert bounds[0] == field_bounds("setpoint_c")
+    assert bounds[1] == field_bounds("cool_c") == (0.0, 60.0)
+    assert bounds[2][0] < bounds[2][1]
+    assert bounds[3] == field_bounds("heat_c")
+
+    env.reset(seed=0)
+    dwelling = env.dwelling
+    before_state = bytes(dwelling.save_state())
+    invalid = np.array([65.0, 23.0, 4.0, 21.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="deadband_c"):
+        env.step(invalid)
+    assert dwelling.telemetry().timestep_index == 0
+    assert dwelling.health().clamped_actions == 0
+    assert bytes(dwelling.save_state()) == before_state
+
+    valid = np.array([65.0, 23.0, 1.0, 21.0], dtype=np.float64)
+    obs, _reward, _terminated, _truncated, info = env.step(valid)
+    assert dwelling.telemetry().timestep_index == 1
+    assert dwelling.health().clamped_actions == 0
+    assert info["warning_count"] == 0
+    assert np.all(np.isfinite(obs))
+    assert env.observation_space.contains(obs)
+    assert obs[0] > 0.0, "the water-heating electric end use must be populated"
+    assert obs[1] >= 0.0, "the HVAC-heating fuel end use must be populated"
+
+    before_model = dwelling.resolved_model()
+    before_state = bytes(dwelling.save_state())
+    with pytest.raises(ValueError, match="line_to_neutral_v"):
+        dwelling.set_electrical_service(
+            {"phase": "single_phase", "line_to_neutral_v": 0.0, "standard": "iec"}
+        )
+    with pytest.raises(ValueError, match="busbar_rating_a"):
+        dwelling.upgrade_panel(200, busbar_rating_a=150)
+    assert dwelling.resolved_model() == before_model
+    assert bytes(dwelling.save_state()) == before_state
+    assert dwelling.telemetry().timestep_index == 1
+    assert dwelling.take_warnings() == []
+
+    dwelling.upgrade_panel(200, busbar_rating_a=225)
+    upgraded = dwelling.resolved_model()["electrical_service"]
+    assert upgraded["main_breaker_a"] == 200
+    assert upgraded["busbar_rating_a"] == 225
+    obs_after, _reward, _terminated, _truncated, info_after = env.step(valid)
+    assert dwelling.telemetry().timestep_index == 2
+    assert info_after["warning_count"] == 0
+    assert np.all(np.isfinite(obs_after))
+    assert env.observation_space.contains(obs_after)
 
 
 @pytest.mark.parametrize(

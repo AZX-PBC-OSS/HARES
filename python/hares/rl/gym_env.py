@@ -788,7 +788,7 @@ class DwellingGymEnv(_GYM_BASE):
         # Compile the same ActionPlan the vector environment compiles, so
         # scalar and vector constructors reject identical static layout and
         # bounds faults up front.
-        self._action_plan = ActionPlan(
+        ActionPlan(
             self._action_layout,
             self._signal_type_by_equipment,
             self._action_bounds,

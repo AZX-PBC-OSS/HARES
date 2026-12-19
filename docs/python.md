@@ -1086,8 +1086,9 @@ equipment names or the five reserved `@`-prefixed targets through the same
 action-field vocabulary as `ActionPlan`: `multiplier` / `usage_multiplier`
 (usage multiplier), `occupancy_multiplier` (occupancy multiplier), and
 `open_fraction` / `natural_ventilation_open_fraction` (operable-window
-override). `field_bounds` and `field_bounds_table` expose the engine's single
-canonical action-field bounds table (`action_field_bounds_entries` in
+override). `hares.rl.gym_env.field_bounds` and
+`hares._hares.field_bounds_table` expose the engine's single canonical
+action-field bounds table (`action_field_bounds_entries` in
 `hares-core::action_plan`): heating setpoints `[-50, 80]`, cooling setpoints
 `[0, 60]`, `active_power_w` and `reactive_power_var` `[-1.0e6, 1.0e6]`,
 `max_power_w`, `ramp_rate_w_per_s`, `period_s`, `multiplier`,
