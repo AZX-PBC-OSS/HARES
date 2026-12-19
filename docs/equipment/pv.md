@@ -128,7 +128,7 @@ T_cell = T_amb + (E_POA / 800) * (NOCT - 20) * (9.5 / (5.7 + 3.8 * wind_speed))
 - Default NOCT = 45C for the default open-rack array type (configurable per array); HPXML roof arrays resolve `RoofMounted` (49C) and ground or other mounts resolve `OpenRack` (45C) as described in [HPXML PV Defaults](#hpxml-pv-defaults)
 - At wind speed = 1.0 m/s, wind correction = 1.0 (baseline)
 - Higher wind reduces cell temperature, increasing efficiency
-- The expression is steady-state SAM-NOCT. PVWatts's transient cell-temperature filter is not modeled; that residual and the HPXML defaults above are recorded in [PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md) and D-056 in [DIVERGENCES.md](../alignment/DIVERGENCES.md).
+- The expression is steady-state SAM-NOCT. PVWatts's transient cell-temperature filter is not modeled; that residual and the HPXML defaults above are recorded in [PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md) and D-058 in [DIVERGENCES.md](../alignment/DIVERGENCES.md).
 
 ## DC Power Calculation
 

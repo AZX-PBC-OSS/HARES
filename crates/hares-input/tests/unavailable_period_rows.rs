@@ -164,6 +164,7 @@ fn ceiling_fan_design_level_keeps_pre_period_mean_and_climate_duty() {
         typed_config: None,
         system_id: None,
         related_hvac_idref: None,
+        distribution_system_idref: None,
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
