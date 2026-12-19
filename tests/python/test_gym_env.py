@@ -583,6 +583,76 @@ def test_python_vector_path_rejects_discrete_actions_before_clipping(
         assert dwelling.telemetry().timestep_index == 0
 
 
+@pytest.mark.parametrize(
+    ("equipment", "field", "signal_type", "low", "high", "raw", "reason"),
+    [
+        ("Gas Furnace", "mode", "ModeOverride", 0.0, 0.0, 1.0, "outside"),
+        (
+            "@natural_ventilation",
+            "open_fraction",
+            "NaturalVentilationOpenFraction",
+            0.0,
+            1.0,
+            -1.0,
+            "expected a finite value",
+        ),
+    ],
+    ids=["discrete-outside-custom-bounds", "release-disabled-by-custom-bounds"],
+)
+def test_python_action_preparation_enforces_declared_bounds(
+    equipment: str,
+    field: str,
+    signal_type: str,
+    low: float,
+    high: float,
+    raw: float,
+    reason: str,
+):
+    """Custom bounds are authoritative on the pure-Python dispatch path too."""
+    from hares.rl.gym_env import prepare_action_dispatch
+
+    dwelling = _make_dwelling()
+    dwelling.initialize()
+    before = bytes(dwelling.save_state())
+
+    with pytest.raises(ValueError, match=reason):
+        prepare_action_dispatch(
+            dwelling,
+            [(equipment, field)],
+            {equipment: signal_type},
+            np.array([low]),
+            np.array([high]),
+            [raw],
+        )
+    assert bytes(dwelling.save_state()) == before
+
+
+def test_discrete_action_custom_bounds_must_be_paired():
+    from hares._hares import validate_discrete_action
+
+    with pytest.raises(ValueError, match="supplied together"):
+        validate_discrete_action("ModeOverride", "mode", 1.0, low=0.0)
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "reason"),
+    [
+        (float("nan"), 1.0, "not finite"),
+        (0.0, float("inf"), "not finite"),
+        (1.0, 0.0, "low above high"),
+        (-10.0, 20.0, "outside the allowed domain"),
+    ],
+    ids=["nan-low", "infinite-high", "inverted", "outside-canonical-domain"],
+)
+def test_discrete_action_rejects_invalid_custom_bounds(
+    low: float, high: float, reason: str
+):
+    from hares._hares import validate_discrete_action
+
+    with pytest.raises(ValueError, match=reason):
+        validate_discrete_action("ModeOverride", "mode", 0.0, low=low, high=high)
+
+
 @pytest.mark.parametrize("vector", [False, True], ids=["single", "python-vector"])
 @pytest.mark.parametrize(
     ("field", "bad_value"),

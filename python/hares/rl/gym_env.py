@@ -568,19 +568,27 @@ def prepare_action_dispatch(
                 f"action value at index {index} for {equipment}.{field} "
                 f"is not finite: {value}"
             )
-        validate_discrete_action(
-            signal_type_by_equipment[equipment], field, value
+        _rust_validate_discrete_action(
+            signal_type_by_equipment[equipment],
+            field,
+            value,
+            low=float(action_low[index]),
+            high=float(action_high[index]),
         )
         if (
             equipment == _NAT_VENT_TARGET
             and field.lower() in _NAT_VENT_FIELDS
             and value < 0.0
-            and value != release
+            and (value != release or float(action_low[index]) != release)
         ):
+            detail = (
+                f"the only accepted negative value is {release} (release)"
+                if float(action_low[index]) == release
+                else "expected a finite value in [0, 1]"
+            )
             raise ValueError(
                 f"natural ventilation value at index {index} for {equipment}.{field} "
-                f"is negative ({value}): the only accepted negative value is "
-                f"{release} (release)"
+                f"is negative ({value}): {detail}"
             )
 
     clipped = np.clip(
@@ -782,16 +790,13 @@ class DwellingGymEnv(_GYM_BASE):
             low, high = action_bounds(self._dwelling, equipment, field)
             action_low.append(low)
             action_high.append(high)
-        self._action_bounds: list[tuple[float, float]] = list(
-            zip(action_low, action_high, strict=True)
-        )
         # Compile the same ActionPlan the vector environment compiles, so
         # scalar and vector constructors reject identical static layout and
         # bounds faults up front.
         ActionPlan(
             self._action_layout,
             self._signal_type_by_equipment,
-            self._action_bounds,
+            list(zip(action_low, action_high, strict=True)),
         )
         # Kept on the instance so _apply_action() does not reach through the
         # optional Gymnasium space object.

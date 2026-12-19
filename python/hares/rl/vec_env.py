@@ -567,7 +567,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
             _warned_initial_nan = True
             warnings.warn(
                 "Initial observation contains NaN for uninitialized fields "
-                "— replace with 0.0 or mask before training.",
+                "- replace with 0.0 or mask before training.",
                 stacklevel=2,
             )
 

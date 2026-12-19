@@ -1617,12 +1617,12 @@ for error in errors:
 ```
 
 The frame is the engine's own binary form: a `HARESFS` header at envelope
-version 2, a per-dwelling directory, each dwelling's checkpoint beside
+version 3, a per-dwelling directory, each dwelling's checkpoint beside
 its runtime sidecar (grid voltage and frequency overrides, price signal,
 queued controls, actor-interest history), and a trailing CRC-32/ISCSI.
-The envelope version covers the pending dispatch queue's
-`ReactiveModeRelease` signal, so a frame from an earlier build is refused
-rather than misread. The snapshot is a counterfactual twin: restore it
+The envelope version covers the pending dispatch queue's control-signal
+vocabulary, so a frame from an earlier build is refused rather than misread.
+The snapshot is a counterfactual twin: restore it
 and the fleet resumes the captured trajectory bitwise, including a
 control queued just before the capture and any override in effect, so a
 caller can branch from a state and return to it exactly. An observation

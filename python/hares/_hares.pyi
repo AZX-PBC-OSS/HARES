@@ -5666,8 +5666,17 @@ def infer_signal_type(fields: Sequence[str]) -> str: ...
 
 # validate_discrete_action: validate a raw discrete action column as an exact
 # integer code in its canonical vocabulary before continuous clipping, raising
-# ValueError when it is fractional or out of range.
-def validate_discrete_action(signal_type: str, field: str, value: float) -> None: ...
+# ValueError when it is fractional or out of range. Optional low/high bounds
+# must be supplied together and are validated against the canonical code domain
+# before the value is held to the declared column interval.
+def validate_discrete_action(
+    signal_type: str,
+    field: str,
+    value: float,
+    *,
+    low: float | None = ...,
+    high: float | None = ...,
+) -> None: ...
 
 # build_control_signal: build a typed ControlSignal from a signal type name and
 # field values through the engine's shared builder and strict schema, raising

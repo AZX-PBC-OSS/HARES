@@ -5178,4 +5178,65 @@ mod branch_circuit_tests {
             warnings[0].message
         );
     }
+
+    #[test]
+    fn validation_uses_restored_element_priority() {
+        let split_phase = ElectricalService::north_america_split_phase();
+        let branch = BranchCircuitConfig {
+            voltage_v: Some(240.0),
+            breaker_a: 30,
+            phase_count: Some(1),
+            continuous_derate: Some(0.80),
+        };
+        let donor = initialized_heater(
+            &config(4_500.0, "Simultaneous", None, Some(branch)),
+            split_phase,
+        );
+        let state = donor.save_state().expect("save simultaneous state");
+        let mut restored = initialized_heater(
+            &config(4_500.0, "MasterSlave", None, Some(branch)),
+            split_phase,
+        );
+        restored.load_state(&state).expect("restore donor state");
+
+        let warnings = restored
+            .validate_electrical_service(ElectricalService::iec_single_phase_230v())
+            .expect("the 240 V branch is compatible with a 230 V service");
+
+        assert_eq!(
+            warnings.len(),
+            1,
+            "restored simultaneous operation warns on both elements' combined draw"
+        );
+    }
+
+    #[test]
+    fn validation_uses_restored_combined_power_ceiling() {
+        let split_phase = ElectricalService::north_america_split_phase();
+        let branch = BranchCircuitConfig {
+            voltage_v: Some(240.0),
+            breaker_a: 30,
+            phase_count: Some(1),
+            continuous_derate: Some(0.80),
+        };
+        let donor = initialized_heater(
+            &config(4_500.0, "Simultaneous", Some(5_000.0), Some(branch)),
+            split_phase,
+        );
+        let state = donor.save_state().expect("save clamped state");
+        let mut restored = initialized_heater(
+            &config(4_500.0, "Simultaneous", None, Some(branch)),
+            split_phase,
+        );
+        restored.load_state(&state).expect("restore donor state");
+
+        let warnings = restored
+            .validate_electrical_service(ElectricalService::iec_single_phase_230v())
+            .expect("the 240 V branch is compatible with a 230 V service");
+
+        assert!(
+            warnings.is_empty(),
+            "the restored 5000 W ceiling is adequate; the destination's unclamped 9000 W draw is not used"
+        );
+    }
 }

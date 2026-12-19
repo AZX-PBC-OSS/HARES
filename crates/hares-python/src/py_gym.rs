@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 
 use hares_core::action_plan::{
     NAT_VENT_RELEASE, action_field_bounds, action_field_bounds_entries, build_control_signal,
-    infer_signal_type, validate_discrete_action,
+    infer_signal_type, validate_discrete_action, validate_discrete_action_with_bounds,
 };
 use hares_core::{ActionPlan, ActionRowError, PreparedActionRow};
 
@@ -1332,12 +1332,30 @@ pub fn infer_signal_type_py(fields: Vec<String>) -> PyResult<&'static str> {
     infer_signal_type(&fields).map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
-/// Validate a raw discrete action column before any continuous clipping.
+/// Validate a raw discrete action column before any continuous clipping,
+/// optionally against the declared bounds of its column.
 #[pyfunction(name = "validate_discrete_action")]
-#[pyo3(signature = (signal_type, field, value))]
-pub fn validate_discrete_action_py(signal_type: &str, field: &str, value: f64) -> PyResult<()> {
-    validate_discrete_action(signal_type, field, value)
-        .map_err(|err| PyValueError::new_err(err.to_string()))
+#[pyo3(signature = (signal_type, field, value, *, low = None, high = None))]
+pub fn validate_discrete_action_py(
+    signal_type: &str,
+    field: &str,
+    value: f64,
+    low: Option<f64>,
+    high: Option<f64>,
+) -> PyResult<()> {
+    if low.is_some() != high.is_some() {
+        return Err(PyValueError::new_err(
+            "low and high must be supplied together",
+        ));
+    }
+    match (low, high) {
+        (Some(low), Some(high)) => {
+            validate_discrete_action_with_bounds(signal_type, field, value, low, high)
+        }
+        (None, None) => validate_discrete_action(signal_type, field, value),
+        _ => unreachable!("the optional bounds were checked for pairing"),
+    }
+    .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
 /// Build a typed `ControlSignal` from a signal type name and field values
@@ -2275,7 +2293,8 @@ mod tests {
                 infer_signal_type_py(vec!["reactive_power_var".to_string()]).unwrap(),
                 "ReactiveSetpoint"
             );
-            let err = validate_discrete_action_py("ModeOverride", "mode", 2.5).unwrap_err();
+            let err =
+                validate_discrete_action_py("ModeOverride", "mode", 2.5, None, None).unwrap_err();
             assert!(err.is_instance_of::<PyValueError>(py));
             assert!(
                 err.value(py)

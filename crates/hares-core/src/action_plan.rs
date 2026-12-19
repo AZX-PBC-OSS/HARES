@@ -1581,6 +1581,30 @@ pub fn validate_discrete_action(
     field: &str,
     value: f64,
 ) -> Result<(), ActionPlanError> {
+    validate_discrete_action_with_optional_bounds(signal_type, field, value, None)
+}
+
+/// Validate a raw discrete action column against both its canonical code
+/// vocabulary and the declared `(low, high)` bounds of its column. Only the
+/// declared discrete columns of `signal_type` are checked; continuous columns
+/// pass through untouched.
+pub fn validate_discrete_action_with_bounds(
+    signal_type: &str,
+    field: &str,
+    value: f64,
+    low: f64,
+    high: f64,
+) -> Result<(), ActionPlanError> {
+    validate_bounds_pair("", field, low, high)?;
+    validate_discrete_action_with_optional_bounds(signal_type, field, value, Some((low, high)))
+}
+
+fn validate_discrete_action_with_optional_bounds(
+    signal_type: &str,
+    field: &str,
+    value: f64,
+    declared_bounds: Option<(f64, f64)>,
+) -> Result<(), ActionPlanError> {
     let kind = SignalKind::parse(signal_type)?;
     let field = field.to_lowercase();
     let Some(slot) = slot_for(kind, &field) else {
@@ -1592,14 +1616,25 @@ pub fn validate_discrete_action(
     if !value.is_finite() || value.fract() != 0.0 {
         return Err(ActionPlanError::DiscreteActionFractional { field, value });
     }
-    let (low, high) = discrete.outer_range();
-    if value < low || value > high {
+    let (canonical_low, canonical_high) = discrete.outer_range();
+    if value < canonical_low || value > canonical_high {
         return Err(ActionPlanError::DiscreteActionOutOfRange {
             field,
             value,
-            low,
-            high,
+            low: canonical_low,
+            high: canonical_high,
         });
+    }
+    if let Some((low, high)) = declared_bounds {
+        validate_discrete_bounds(discrete, "", &field, low, high)?;
+        if value < low || value > high {
+            return Err(ActionPlanError::DiscreteActionOutOfRange {
+                field,
+                value,
+                low,
+                high,
+            });
+        }
     }
     Ok(())
 }
@@ -1969,19 +2004,37 @@ impl fmt::Display for ActionPlanError {
                 field,
                 low,
                 high,
-            } => write!(
-                f,
-                "action_bounds for {equipment}.{field} are ({low}, {high}): not finite"
-            ),
+            } => {
+                if equipment.is_empty() {
+                    write!(
+                        f,
+                        "action_bounds for {field} are ({low}, {high}): not finite"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "action_bounds for {equipment}.{field} are ({low}, {high}): not finite"
+                    )
+                }
+            }
             Self::BoundsLowAboveHigh {
                 equipment,
                 field,
                 low,
                 high,
-            } => write!(
-                f,
-                "action_bounds for {equipment}.{field} are ({low}, {high}): low above high"
-            ),
+            } => {
+                if equipment.is_empty() {
+                    write!(
+                        f,
+                        "action_bounds for {field} are ({low}, {high}): low above high"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "action_bounds for {equipment}.{field} are ({low}, {high}): low above high"
+                    )
+                }
+            }
             Self::DuplicateFields { unique, total } => write!(
                 f,
                 "duplicate action layout entries: {unique} unique fields for {total} total dimensions"
@@ -2072,11 +2125,21 @@ impl fmt::Display for ActionPlanError {
                 low,
                 high,
                 domain,
-            } => write!(
-                f,
-                "action_bounds for {equipment}.{field} are ({low}, {high}): \
-                 outside the allowed domain {domain}"
-            ),
+            } => {
+                if equipment.is_empty() {
+                    write!(
+                        f,
+                        "action_bounds for {field} are ({low}, {high}): \
+                         outside the allowed domain {domain}"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "action_bounds for {equipment}.{field} are ({low}, {high}): \
+                         outside the allowed domain {domain}"
+                    )
+                }
+            }
             Self::UnsupportedActionFields { fields } => {
                 write!(f, "unsupported action field set: {fields:?}")
             }
@@ -2240,22 +2303,33 @@ fn validate_action_bounds(
         });
     }
     for ((equipment, field), &(low, high)) in action_layout.iter().zip(action_bounds) {
-        if !low.is_finite() || !high.is_finite() {
-            return Err(ActionPlanError::BoundsNotFinite {
-                equipment: equipment.clone(),
-                field: field.clone(),
-                low,
-                high,
-            });
-        }
-        if low > high {
-            return Err(ActionPlanError::BoundsLowAboveHigh {
-                equipment: equipment.clone(),
-                field: field.clone(),
-                low,
-                high,
-            });
-        }
+        validate_bounds_pair(equipment, field, low, high)?;
+    }
+    Ok(())
+}
+
+/// One `(low, high)` bounds pair: finite endpoints with `low <= high`.
+fn validate_bounds_pair(
+    equipment: &str,
+    field: &str,
+    low: f64,
+    high: f64,
+) -> Result<(), ActionPlanError> {
+    if !low.is_finite() || !high.is_finite() {
+        return Err(ActionPlanError::BoundsNotFinite {
+            equipment: equipment.to_string(),
+            field: field.to_string(),
+            low,
+            high,
+        });
+    }
+    if low > high {
+        return Err(ActionPlanError::BoundsLowAboveHigh {
+            equipment: equipment.to_string(),
+            field: field.to_string(),
+            low,
+            high,
+        });
     }
     Ok(())
 }
@@ -4636,6 +4710,29 @@ occupancy = 1.0
             err.to_string()
                 .contains("mode action 13 is outside [-1, 12]")
         );
+        validate_discrete_action_with_bounds("ModeOverride", "mode", 1.0, 0.0, 2.0).unwrap();
+        let err = validate_discrete_action_with_bounds("ModeOverride", "mode", 1.0, 0.0, 0.0)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ActionPlanError::DiscreteActionOutOfRange {
+                low: 0.0,
+                high: 0.0,
+                ..
+            }
+        ));
+        for (low, high) in [(f64::NAN, 1.0), (0.0, f64::INFINITY), (1.0, 0.0)] {
+            let err = validate_discrete_action_with_bounds("ModeOverride", "mode", 0.0, low, high)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                ActionPlanError::BoundsNotFinite { .. }
+                    | ActionPlanError::BoundsLowAboveHigh { .. }
+            ));
+        }
+        let err = validate_discrete_action_with_bounds("ModeOverride", "mode", 1.0, -10.0, 20.0)
+            .unwrap_err();
+        assert!(matches!(err, ActionPlanError::BoundsOutsideDomain { .. }));
         let err =
             validate_discrete_action("DemandResponse", "duration_s_present", 2.0).unwrap_err();
         assert!(
