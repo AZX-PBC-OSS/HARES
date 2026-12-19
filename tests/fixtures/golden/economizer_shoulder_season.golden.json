@@ -3,8 +3,8 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "7fb3bb068c63fad11825a784d8ab5092fe22daec",
-  "git_dirty": false,
+  "git_head": "622c8f1fad3881f084b2bdb655b9efa61f56f21e",
+  "git_dirty": true,
   "metrics": [
     {
       "comfort_hours": {
@@ -17,16 +17,16 @@
         "value": null
       },
       "efficiency.hvac_cooling_cop": {
-        "bits": "0x3ff8afa868eaf701",
-        "value": 1.542885217509536
+        "bits": "0x3ff87b371a78bd69",
+        "value": 1.5300818475769467
       },
       "efficiency.hvac_cooling_runtime_fraction": {
         "bits": "0x3fac30c30c30c30c",
         "value": 0.05505952380952381
       },
       "efficiency.hvac_cooling_seasonal_eer": {
-        "bits": "0x40150ee454883e78",
-        "value": 5.264542885604548
+        "bits": "0x4014e22811861488",
+        "value": 5.22085597401486
       },
       "efficiency.hvac_heating_cop": {
         "bits": "0x4035fd980505a4ed",
@@ -159,21 +159,21 @@
         "value": 336.0
       },
       "total_energy_kwh.gross_consumption_kwh": {
-        "bits": "0x40758b44cd4d58d8",
-        "value": 344.70429735387506
+        "bits": "0x40758d299e3a0f7d",
+        "value": 344.8226606624592
       },
       "total_energy_kwh.gross_pv_generation_kwh": {
         "bits": "0x0000000000000000",
         "value": 0.0
       },
       "total_energy_kwh.net_energy_kwh": {
-        "bits": "0x40758b44cd4d58d8",
-        "value": 344.70429735387506
+        "bits": "0x40758d299e3a0f7d",
+        "value": 344.8226606624592
       },
       "total_energy_kwh.per_end_use": {
         "hvac_cooling": {
-          "bits": "0x402c4a50b5621b54",
-          "value": 14.145147007203981
+          "bits": "0x402c86ead2f8f06f",
+          "value": 14.26351031578835
         },
         "hvac_heating": {
           "bits": "0x40249bd4737489fa",
@@ -1098,22 +1098,22 @@
         },
         {
           "name": "Total Electric Power (kW)",
-          "digest": "6665c15c7b746721e0670d2ed31b9393569556f61fd61dac680d74e5e9d49863",
+          "digest": "563a1ded8a7fde285f01442b8a942baa3590b0cd451aa32eca80814b21d07504",
           "blocks": [
-            "bf884a77868f41efd7e68a866da8157479c06d614b3008e9e2a7f748c701cdbf",
-            "abf94e5a4c691a76f19d06135b19941189a8243b978321cb4141974c434c6f4b",
-            "5a05551ff4aabd672a752b9cda734a6e68a761bd49e4f779d2278ddf44c067c6",
-            "601feaa61b9f2a2d972c92b707c948c5c5808df8ec281f2684aeb90825a59acd",
-            "22ccef6eb53b2e9d0a35f8085ec0e5ae6d62c1203e1aa64dd5ceaf86fe0a2d61",
-            "f05ad54200872713041e7a695bbfd7f60be91284639a759abf7704dad7f9c0e1",
-            "f6e1b8c3dbe666886c47974b5d1e10da5705c3621dc545a93edd2130d3b6d72d",
-            "1848c12c3efc0e4ba4a76534a0ce6c354f031a90e10257f6a47102e4cef33c87",
-            "6f726e22450c60025efd27f5b4221bea4d8e60c2b09f001000c739c3d64b0e10",
-            "055f509787cd02f9485dbd9ed38ebf4264ebf893bc1a2f5bdfb0329bbb5d6b02",
-            "32f7a3cdf2a881c182acdc39010dfcb1789ecc94d75e3de3d638083e86cca35b",
-            "60688b25f754d73f99c64e51d22c1b3a2a417662bb2bbbe60fc6bd7572f34bf8",
-            "2e7870489b500a13b2dce34df7bea4daa0ca2f53baa5fd2612b03e8d8dcb0453",
-            "ec5bbb85858b424a2e1f7c67bbf19ef33775876b029231e7473cf0595a90379e"
+            "4ae8dca15f4312df53ac0e406851132469053a78634edfba8f225f02c494b3cb",
+            "a1c618b3f1245db0ab965e5a351f385efc86bf18ecdb853b641d2d1aa6094891",
+            "5fa229e40fab9e6c4d04e9e42dd5e5aaba5f95436c922322da18329f0b27c574",
+            "aa2d4cb7dfcefff328f0c21d1ebd7c0c0993902d00cc504b75aa9426396487bc",
+            "68f40a6adfb1a64f8d430641524966b22c9b3b267adc7e0c4b1b90963523b2ec",
+            "5f72c3fc7e10bc8617fa5dcf68a5c6f5a1cb0316eacbba7311cd5468b921385e",
+            "7640cc25ee088babe95f6da04a9caa04d112edeca9f6fa2b37bf4d22a115084c",
+            "802f38bf7ef04f8eda33c5fcb7d64d8c779b0720a2e9033c1bf9623db582560f",
+            "4e6499fd4743731192576b84fb5a33eb7c7fa5b333ba0cd0ebb1dd09ef4559ae",
+            "b07ba1975f18ed1c15dba090f46426369fbc8fbefd31344a150ebcdbd8739e16",
+            "5748e1df1cd7eaa5d85eb019fa4bf4b474e1964fcb5d98ad11ba9a59af943712",
+            "5bbe821f71192188f96edc48c5b12c7236f1b0ec1da05322d51f0a911966c15c",
+            "93ceffb9fc2dff7995510fbb35a7bb99c3497626b1849fc86e2b2a7f8428db9f",
+            "1b06530311bc4fb6583b59ca232adae477e7139f7a672eeb86830a46a6af203c"
           ]
         },
         {
@@ -1238,22 +1238,22 @@
         },
         {
           "name": "Air Conditioner Electric Power (kW)",
-          "digest": "9cf522271b3f8e1022e26bb61e78ac03ec7b9e9102beae7f655f35385b93d4a3",
+          "digest": "6c30ecc538cfe958173ac68d20afe2c2960cfcbdd5227d65c0dda9cd61379064",
           "blocks": [
-            "05905b231d8feeedaefbe06ced9b104ac3dbb98cd061911181b18047256494db",
-            "541f2b2af1e6883e907dcb2a0d3f080d60e2fb6a7de26e8d6e80f630fd001d15",
-            "cf837072e6e290c90cbb6a357bf5241b92ab0ab24f88172dd04bfb84d50bc121",
-            "2e0c4278c1b635a88f98d7a11ae2d016434a06a635f49cd383107347bfed0966",
-            "ddc6e97d9a8118a1ef1ad72ae1cdcbf3009832f6e667327ec6e2b1bf9b020c9a",
-            "c00fdec905d49a36742b36e616f3a4d9fe12216326c4f68db3a2680c3f0ac561",
-            "85d6c2f603f2984b302b2385e0b4cd4ad2afb1a885bb9d7b983b23431e5b299c",
-            "66f50c258610975b6e5cc4491a52cb7b8c8d6ea3a55b2b6c90628808cac475f0",
-            "1e6fa1abf5630c6af579044a098c3ebcbffd9cd140ef444d3f136a0bf3b5f0ba",
-            "82ba884ab57f74341d9839c7ba3d83c6fde24f797d6c19fffa56ae75a323f60d",
-            "50c82e11b9fd602097492719bd9c137f95a698b8a6440e68f957126f409cf1d8",
-            "23c360a9e8d70e5c991fa12eeb46a54929a6f11aea8ee1123c216b081930c128",
-            "8b2ca849cdd329805820f1dd6823870ed38caae7c16f32dcd218630ff5a79c49",
-            "e8f805cb2d0e286cae1177cb03ed0534799e3f459dee095960cdcd678ab1d776"
+            "58876c774c5f7d0bcd5722b3127f5d6057ab44e4ee7822c88768a4c36ec6bb7c",
+            "105ca8874f8b512f44ddc778bc33cca5051eb98b3665d91efa6e3e431cc76078",
+            "79ab9deef5ce664c065d82fddbd01fd2045761efa286084cd12f12b4314428be",
+            "c846b2ae15c86ea1ad1141e969c66c08d4e18f867571d501e975bda51681024c",
+            "5a4505021c23a4fe14fd277d376be524d618e89789d60ad2dd9db7677e0ae7d0",
+            "cb363dc1a71659b28eba057ed7e3fa95282d4065a792f3da97ade5213d1508ed",
+            "57f110dc87c3193b0c32473ffd173ca6b658413d7e39868cfcb76fd6f518c13e",
+            "55e7b3edcdff59078317309e156bff36157036d55dfe6fe9822bc8ef02a1206c",
+            "9ce793ad55716b3395982a86b7abf3de81dee9d6b3338ad5a9592a696cde7d04",
+            "988e5b547fcd4f653ca6fe922df1bd73d2f480c5ee9f21af1015ef5725e1fde0",
+            "e014b6c63092e5b9c80b07fc86c0cad4182ef56edcca59a92e29df6fc7f8498b",
+            "1ba099a2ad8dd63525c85206e6d77d6ec3aef85fc6e738078c5cb2eecdbc4e36",
+            "e0d4f1e0d28217d7a53867df6bc49a9389ffa585a10bb078dd2b760467526854",
+            "b62ecc0f450ab39b1601ac11349f74a8ce586a05f92d6ac9faf40dd7dbb01bfc"
           ]
         },
         {
@@ -1498,22 +1498,22 @@
         },
         {
           "name": "HVAC Cooling End Use Electric Power (kW)",
-          "digest": "9cf522271b3f8e1022e26bb61e78ac03ec7b9e9102beae7f655f35385b93d4a3",
+          "digest": "6c30ecc538cfe958173ac68d20afe2c2960cfcbdd5227d65c0dda9cd61379064",
           "blocks": [
-            "05905b231d8feeedaefbe06ced9b104ac3dbb98cd061911181b18047256494db",
-            "541f2b2af1e6883e907dcb2a0d3f080d60e2fb6a7de26e8d6e80f630fd001d15",
-            "cf837072e6e290c90cbb6a357bf5241b92ab0ab24f88172dd04bfb84d50bc121",
-            "2e0c4278c1b635a88f98d7a11ae2d016434a06a635f49cd383107347bfed0966",
-            "ddc6e97d9a8118a1ef1ad72ae1cdcbf3009832f6e667327ec6e2b1bf9b020c9a",
-            "c00fdec905d49a36742b36e616f3a4d9fe12216326c4f68db3a2680c3f0ac561",
-            "85d6c2f603f2984b302b2385e0b4cd4ad2afb1a885bb9d7b983b23431e5b299c",
-            "66f50c258610975b6e5cc4491a52cb7b8c8d6ea3a55b2b6c90628808cac475f0",
-            "1e6fa1abf5630c6af579044a098c3ebcbffd9cd140ef444d3f136a0bf3b5f0ba",
-            "82ba884ab57f74341d9839c7ba3d83c6fde24f797d6c19fffa56ae75a323f60d",
-            "50c82e11b9fd602097492719bd9c137f95a698b8a6440e68f957126f409cf1d8",
-            "23c360a9e8d70e5c991fa12eeb46a54929a6f11aea8ee1123c216b081930c128",
-            "8b2ca849cdd329805820f1dd6823870ed38caae7c16f32dcd218630ff5a79c49",
-            "e8f805cb2d0e286cae1177cb03ed0534799e3f459dee095960cdcd678ab1d776"
+            "58876c774c5f7d0bcd5722b3127f5d6057ab44e4ee7822c88768a4c36ec6bb7c",
+            "105ca8874f8b512f44ddc778bc33cca5051eb98b3665d91efa6e3e431cc76078",
+            "79ab9deef5ce664c065d82fddbd01fd2045761efa286084cd12f12b4314428be",
+            "c846b2ae15c86ea1ad1141e969c66c08d4e18f867571d501e975bda51681024c",
+            "5a4505021c23a4fe14fd277d376be524d618e89789d60ad2dd9db7677e0ae7d0",
+            "cb363dc1a71659b28eba057ed7e3fa95282d4065a792f3da97ade5213d1508ed",
+            "57f110dc87c3193b0c32473ffd173ca6b658413d7e39868cfcb76fd6f518c13e",
+            "55e7b3edcdff59078317309e156bff36157036d55dfe6fe9822bc8ef02a1206c",
+            "9ce793ad55716b3395982a86b7abf3de81dee9d6b3338ad5a9592a696cde7d04",
+            "988e5b547fcd4f653ca6fe922df1bd73d2f480c5ee9f21af1015ef5725e1fde0",
+            "e014b6c63092e5b9c80b07fc86c0cad4182ef56edcca59a92e29df6fc7f8498b",
+            "1ba099a2ad8dd63525c85206e6d77d6ec3aef85fc6e738078c5cb2eecdbc4e36",
+            "e0d4f1e0d28217d7a53867df6bc49a9389ffa585a10bb078dd2b760467526854",
+            "b62ecc0f450ab39b1601ac11349f74a8ce586a05f92d6ac9faf40dd7dbb01bfc"
           ]
         },
         {
@@ -2038,22 +2038,22 @@
         },
         {
           "name": "Air Conditioner Energy (kWh)",
-          "digest": "a6bfc05d17fa757e1a98e3333845bab603cf2ee4a3d02b317481bd735eb3e676",
+          "digest": "2817000dc098ea758008d13391fc21124c6130339c98ced48ae9c24abcb34066",
           "blocks": [
-            "fa2d06eaed018ed8f62baa14e4af8c229151c5320fa980290879b53c1ac75751",
-            "3fc91a22b67666b5fab21449928c34368bdb73c09e1e66867da646a24bc15136",
-            "6aab2e225fbb96cd06baae82ce9998a66e8997683aaa1a7af08756b84361177e",
-            "9aad721f3b644dcef3a465b5c2624960e59007cc9ae6f992ee0dc97b1f7a5e61",
-            "5d953d7e69febb92b1bca6eec00c351deee94b0a8324850f87bbcfa914b6054a",
-            "899c18bf041b9ec1dc7fa16f0b31c1eb9c58e39c34be347a47ab4c079f219131",
-            "5fbc59c7fee04dfbba1bb09ff48199b2bcd1d5f1be990216ba05bd4d2749a2e6",
-            "37945421d7b4e79699133d8dc1b9fa29bd58569c90c6164e5520ec24977855ab",
-            "c225b7365e0633742ea9d6c2293a17101fd5ae14e40ee1287a0fbee26c7578ac",
-            "b038cb8bf4f54dfd6308ee8f37900e81e742042ff5f61d96901303d5d0d53241",
-            "c78cc2e7936fe5ca64522bedbc036e11b6a5bb42653ca34b7a65fd49b23bac51",
-            "66e4c612d2db5cbcd2fcfdc324df289da629e71cd20c5db4670bd8399f4549b0",
-            "fcce221bf5253b5310f022d2f0524b850768db1366d1e536a7f42ccff6457416",
-            "2dfb82eb7a03fe9f3fdb7d185f286d2c62d073588b0fe80ea3914177ffc9147c"
+            "fc242be5cf42bc7dce9f39a6b4272fc9139c2d543c24d7f85c73e812a11e4dbb",
+            "c25e255655444e7da40b3f68c8952648eb59b2abf4e4ea81fefc3fe323c7e019",
+            "b1c3f8e06b1ed5226985aca7502e902f19bc0a2231a2b8f6a6443870d8c7f7b3",
+            "2541946acf6f5dd408ef3bbf9a327f1d83c1ed3312153d4d1a8373042bfe4677",
+            "3edda03d9da8cea41888c63b58dae497930ea0e0dccc2019ea4cf62f289baf7a",
+            "f49bcfa806d53add7c530140e851bcb25fafbd27dd2055b9dc7b88e5ac582899",
+            "a25e31dde7d0739c1d99818b032c8ecbe7c948e4251075d19eb4ce3b3b6da9bf",
+            "b12e8ba52b02010d7ef1013295217761fe74da9732f865be07e1de451524959c",
+            "8a8e4291357f98038089ab889b4e59d52dd2d7c9a9a0735b71baa9af49d8897d",
+            "7039078b0e8cba2fa7fcd73390aa350a93c0c34b6ec389c228b9d1a2f1270e6b",
+            "8e6ea70e758a92652ce71c4d2638ada8bf98fc6a7f8192978fc2214b4a27b7fa",
+            "ff5279ace3364b3065bb5cde8d22ee3c1f195edd8ee3beb0f6feb219cb5abbdf",
+            "9a18d06381f603821db41974e763a65e4a791e7dbaad78b1fbe2f65d63c082d8",
+            "4bbfee7f0b479110fb7bbe82387692d2f121e37fb2fd4672fe5d7ca1d09a4cff"
           ]
         },
         {
@@ -2378,22 +2378,22 @@
         },
         {
           "name": "Air Conditioner Power Factor (-)",
-          "digest": "cbbb26e3903cf5514e9336f6140ae7115af663cd9722ab4b246aca7cd8b4b79a",
+          "digest": "a7788c443d040c630436e91328a2b1443c53673dc6107f6d968d3efaedaf2ab8",
           "blocks": [
-            "2aea7882ddedf15d1229bf4145a667744b2a11371d733b36024568380e241aca",
-            "49005817739f88358603956ffc574ca54a36e3b19cdea93db4415b4f85b37b0c",
-            "fa099b533534b5f7e065b1edfebd52cd5851c54ead6b204bd13dc41e270cc24d",
-            "b86cf2a6fa0c9cbe427bb54cad8f46d6e332f3784f15e34a42e7603c6502d9b9",
-            "e843f9b193e0761856af2bc3f23ea844c5da7c0ba1972a7cc0f352ddc6ba1917",
-            "a41b3cf2472cfc2c57b2340374acac4e333e0393b19003d210ba8b49f8c2979d",
-            "a683b50cd07df30c31c0fcf3723d33019ec21876869b083d83ab18f0f30500ae",
-            "5caed9e35eeb88c02208cfa144a6ede1e94d4ba08b453567518d06cc2c6f0f02",
-            "c5cc947ccd7cdb9458974b5f1737417baecbd3ead2dd03880e83fb033b0bcbad",
-            "f550f60e4f428bf84b92c1ad0ac1a6a2a22dfe6a9065d78f1bff5728c35bd64f",
-            "ebd8422700fb4d6da6fe41836b107f9cb960c33b8c925d103f612901466d242f",
-            "544b37f3ecf71f9f4af88d62170d5c8e001835c64b143b374b58439bdd0d359b",
-            "d08b200a3a67a6d1ca84584b2600a7ac4e4e2de0882aba47656fb2fe8c637a21",
-            "89f4231320c7f9f8d0b404b3a7464196857f3122b7f268901ad20ac10f0234e5"
+            "9d8c8099ca20102efb757b77db6a9360885a92ca5721ade29e1c81b770bf228c",
+            "ef498d189c21e61ffe1b29480e67ac66f7cfff07a8282b88826ebd64c8c362fe",
+            "203fea0cc73e672870725e7f07316b9d9b0e2a256767e2ca7f10b3832170202c",
+            "79e0cd3eed341314bd8b4ae5c1c1dd6a5441cb4172b468995b49ce53f7f4bbda",
+            "b64c6101d5a593f5c116d44eedd144bf37b26feacb0ac12aa0a673fd7c0a21bb",
+            "3700e44f45cbf62ec312337d9d325c35d62942aa28960463d427bf3cd47d9031",
+            "7af947d5fccfbe86556d39789d4c3ccdebf187db1c32589c8da8c05acf9f6457",
+            "259373983996f38d5ca4fb0a0ad181b0ab19eff17dc5739e1035248d4fefa88e",
+            "3cd2e06596c6ae17ba7d831a0229bc4d473c82d39f23eb6258181c9984422af6",
+            "67b390459f511ee94416e9104cc777bba65a2d7797e5b921d8010814d0450a13",
+            "3f173a86244481d39144c9b936953640544595aa30744381a06cbfb7b95c4e97",
+            "02b84c6671982cfced28112ec8e878000477977452e81ea5c9629ef98eb032b0",
+            "af73327ad80feaf5c19530a5779a6b82e19ebec3208006458b91fe0bcfc6b9b6",
+            "4d539d55dd514ef3bcce3ce1d688ef1787e86334b9c690e135f465824843aea4"
           ]
         },
         {
@@ -3538,22 +3538,22 @@
         },
         {
           "name": "Air Conditioner Runtime Fraction (-)",
-          "digest": "b952946ad00fc49d6bcf2e8a7da986cb8598b3edcddb7c7247073397805be856",
+          "digest": "92329a05a9c84fa010d2e27266d98e93e7132e6384bb12fe20d94cc7e5bef109",
           "blocks": [
-            "0b50231fadb443b946acca85e9cfd5fb57d9fe6104dcd92e39d6e806967c6ba3",
-            "e1e51e30d02ebd9345817ee4c25ceb3e936171f6f1afa8935bf22246ccb0be67",
-            "fc7d0542a2b31011885337ee47d79400d64d6e9193afe124bb861b9911a4ed75",
-            "9101a59d4ad2d9cd6ec708f60dfb395702aaf55fb097b78d38d4bb8481980f99",
-            "f38cfeaf2f96557facfa078869477388e7e1b3097a00cc10c72eb08aaca07af5",
-            "da5424e27d71754740e36a88dabd0744a33fd373ae62bd1a98e900366b7c83ea",
-            "b4de0d07a9cce02cd2110685c412f61da26b0b3168011f5e445e6cd36dd9c937",
-            "7fd0b4fd869b2578864423e3e489606518c002fd0b21ad3258298cc9dc61d42d",
-            "d7d956c5e55eceda3a4d7f7aa254897c0ac740ca59102f3eb9a6a23ad16a7826",
-            "590ff392d719880bb96c3198347bf87cd1307f09ab2947789a045b95b7429e0e",
-            "578d22633d98c0ca41e28b8b690729eb43ba8a214f47ffb8a2160bab40a044a3",
-            "1cf8ffb8ebb1fca3c481327764cd8dcbe37c9b468f666a5c23bc9ad148f41880",
-            "99c68e86250412aac42113d79a1e1741f2ec796415ef6d117aa30cdec54f06e9",
-            "55e4bfabb665b475924f0fc755b13d5cc8ade77a5aafb1e0d128d8120f99ed2f"
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "12653a633787dff3a82f2bd679049e637fb700039fe479aeb0c9c0a1cba99d1e",
+            "c4b0a31159fe4d760daae0a504de250134f20c2beb69464ccf09f5594dd13ace",
+            "888f7c1ca86def492d2d85280350fbac0a9fc851f77145b8d6f35e0cf3fc26fb",
+            "d825f0458b77755aba99aec99cbe2f2cdcafffe5d4c27fe2320eb4412ac09e8f",
+            "efcc2d741735b2195d39d3a97d01660443eca1925b3605cea9b89e882be1440d",
+            "82b12f7426e53f3ff76f74afdad77e3942e51d8a3cb41195c02505572e40835b",
+            "6a0dce7926bb52d67b0b4371699e1d5f3be5f6219714bf516e00ea3cccc22037",
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "368c6d15bb165d926f9e11fa3bc9d96a5fa6f58281114a41b0c8253ee805392c",
+            "e410b126b07a046e79c9121399673d0257e3abd80fb9bfbaaf50e7004260ea67",
+            "e6cc380c5859aa35e0cd8eabaca15cff5e67d1471f6674e5925b7551f764501a",
+            "9916ec81f44cc47a47c63cc41536a81cf85ed19733c6702ffc485e636da64064"
           ]
         },
         {

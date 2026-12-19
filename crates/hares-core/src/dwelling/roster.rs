@@ -203,12 +203,14 @@ pub(super) struct RosterCaches {
     pub(super) roster_epoch: u64,
     /// Per equipment index: for a crankcase-active heater with an explicit
     /// overlapping paired cooler, that cooler's index; `None` otherwise.
-    /// Rebuilt on every roster freeze and read on the step path to forward a
-    /// cooler's delivered compressor runtime fraction to its paired heater.
+    /// Rebuilt on every roster freeze. The step path reads the reverse map
+    /// `paired_hp_heater_for_cooler` to forward a cooler's delivered compressor
+    /// runtime fraction to its paired heater.
     pub(super) paired_hp_cooler_for_heater: Vec<Option<usize>>,
     /// Reverse of `paired_hp_cooler_for_heater`: per equipment index, the
     /// heater consuming this paired overlapping cooler's compressor runtime
-    /// fraction, when the cooler has one.
+    /// fraction, when the cooler has one. Read on the step path by
+    /// `forward_companion_compressor_rtf`.
     pub(super) paired_hp_heater_for_cooler: Vec<Option<usize>>,
 }
 

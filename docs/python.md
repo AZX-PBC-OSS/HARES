@@ -1691,7 +1691,10 @@ Maturin builds against the Python in the active virtualenv. Verify with
   the cooling end use, standalone central AC keeps 50 W with 12.8 C direct
   and 12.78 C HPXML thresholds, room AC defaults to 0 W, and GSHP/WSHP
   disable and reject explicit positive
-  crankcase watts. Forced-air blowers now follow the cubic affinity law
+  crankcase watts. Direct Python `ASHPCooler`/`MSHPCooler` construction
+  defaults `crankcase_heater_w` to 0 W so a paired heating-side heater owns
+  the load, while HPXML cooling-only resolution supplies its explicit watts.
+  Forced-air blowers now follow the cubic affinity law
   `(q / q_design)^2 * fan_power_w_per_m3_s * q` with a 0-ULP design-point
   short-circuit, one shared `Q_design = max(Q_heat_max, Q_cool_max)` per air
   handler resolved after autosizing and overrides from explicit heat-pump
@@ -1702,14 +1705,18 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `CHECKPOINT_VERSION` stays at `35`, `PINNED_SCHEMA_SHA256` and every
   per-equipment checkpoint version are unchanged, and the transient
   crankcase and companion runtime fractions reset on restore. Nine golden
-  manifests re-captured at `git_dirty=false` against `7fb3bb068`:
+  manifests re-captured against `7fb3bb068`:
   `consumer_shape_900s` (gross 12201.12 to 12158.81 kWh, heating COP 27.85
   to 58.51), `der_pv_battery_900s` (gross 159.29 to 159.21 kWh, cooling COP
   2.542 to 2.761, peak cooling 1.595 to 1.493 kW; the standalone central AC
   moves from cubic part-load fan power), `der_pv_battery_ev_900s` (gross
   231.49 to 231.35 kWh, heating COP 2.278 to 2.339, cooling COP 2.683 to
   2.696), `economizer_shoulder_season` (gross 345.24 to 344.70 kWh, cooling
-  COP 1.479 to 1.543), `fleet_mixed_offset` (home 1 gross 193.25 to 189.96
+  COP 1.479 to 1.543; the post-economizer compressor RTF and blower
+  affinity fixes re-captured it again to gross 344.70 to 344.82 kWh,
+  cooling COP 1.543 to 1.530, cooling seasonal EER 5.265 to 5.221, and
+  cooling end use 14.145 to 14.264 kWh while the other eight stay
+  identical), `fleet_mixed_offset` (home 1 gross 193.25 to 189.96
   kWh and heating COP 1.941 to 1.730; home 2 gross 239.00 to 237.41 kWh and
   heating COP 27.85 to 58.51; home 0 unchanged), `full_year_hourly` (gross
   9244.21 to 9225.47 kWh, cooling COP 1.254 to 1.308, comfort hours 8427 to

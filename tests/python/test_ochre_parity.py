@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from ochre_names import resolve_hares_kwh
+from ochre_records import check_record
 from ochre_units import register_removed_units
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -380,22 +381,6 @@ def test_parity(
     )
 
 
-def _assert_recorded_kwh(
-    name: str, measured: float, record: float, window: str
-) -> None:
-    if record == 0.0:
-        assert measured == 0.0, (
-            f"{name}: measured {measured:.6f} kWh against a recorded zero draw"
-        )
-        return
-    rel = abs(measured - record) / abs(record)
-    assert rel <= 0.02, (
-        f"{name}: measured {measured:.4f} kWh is {rel:.1%} off its "
-        f"record {record:.4f} kWh; re-capture the {window} record with "
-        "the delta and the cause"
-    )
-
-
 def test_parity_records(
     ochre_results: dict[str, float], hares_results: dict[str, float]
 ) -> None:
@@ -413,8 +398,8 @@ def test_parity_records(
         ),
     ]:
         o_val, h_val = _lookup(col, ochre_results, hares_results)
-        _assert_recorded_kwh(f"{col} OCHRE", o_val, o_record, "one-hour")
-        _assert_recorded_kwh(f"{col} HARES", h_val, h_record, "one-hour")
+        check_record(f"{col} OCHRE", o_val, o_record)
+        check_record(f"{col} HARES", h_val, h_record)
 
 
 # ---------------------------------------------------------------------------
@@ -640,5 +625,5 @@ def test_parity_24h_records(
         ),
     ]:
         o_val, h_val = _lookup(col, ochre_results_24h, hares_results_24h)
-        _assert_recorded_kwh(f"{col} OCHRE", o_val, o_record, "24 h")
-        _assert_recorded_kwh(f"{col} HARES", h_val, h_record, "24 h")
+        check_record(f"{col} OCHRE", o_val, o_record)
+        check_record(f"{col} HARES", h_val, h_record)

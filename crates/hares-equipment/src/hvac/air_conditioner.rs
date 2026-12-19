@@ -1255,19 +1255,18 @@ impl CoolingCore {
             };
             self.hvac.config.duct_zone_id = cfg.duct.duct_zone_id.map(hares_types::ZoneId);
 
-            // Fan-specific power is normalized to the TOP stage's airflow,
-            // sized after the stage table above is final: OCHRE's fan power
-            // per unit flow divides by `rated_flow_rate = max(flow_rate_list)`
-            // with the flow rates derived from the per-stage capacities
-            // (HVAC.py:126-150), so the declared fan power (HPXML
-            // FanPowerWatts, OCHRE's "Rated Auxiliary Power (W)") is the
-            // max-stage fan power. The heater's init applies the same rule
-            // to its side; without it the declared raw watts are dead input
-            // and the fan runs the per-m3s default.
+            // Fan-specific power is normalized to the primary-stage maximum
+            // airflow, sized after the stage table above is final: OCHRE's
+            // fan power per unit flow divides by
+            // `rated_flow_rate = max(flow_rate_list)` with the flow rates
+            // derived from the per-stage capacities (HVAC.py:126-150), so the
+            // declared fan power (HPXML FanPowerWatts, OCHRE's "Rated
+            // Auxiliary Power (W)") is the max-stage fan power. The heater's
+            // init applies the same rule to its side; without it the declared
+            // raw watts are dead input and the fan runs the per-m3s default.
             if let Some(fan_power_w) = cfg.fan_power_w {
-                let rated_airflow_m3_s = self.hvac.config.airflow_m3_s_per_w * rated_cap;
-                self.hvac.config.fan_power_w_per_m3_s = if rated_airflow_m3_s > 0.0 {
-                    fan_power_w.max(0.0) / rated_airflow_m3_s
+                self.hvac.config.fan_power_w_per_m3_s = if own_max_airflow_m3_s > 0.0 {
+                    fan_power_w.max(0.0) / own_max_airflow_m3_s
                 } else {
                     0.0
                 };
@@ -2612,12 +2611,30 @@ impl CoolingCore {
         env: &EnvironmentState,
     ) -> (f64, f64) {
         let flow_m3_s_for_fan = stage_capacity_w.max(0.0) * self.hvac.config.airflow_m3_s_per_w;
+        let fan_power_w = if flow_m3_s_for_fan > 0.0 {
+            self.hvac.fan_power_w(flow_m3_s_for_fan)
+        } else {
+            0.0
+        };
+        self.coil_entering_flow_and_db_with_fan_power(stage_capacity_w, fan_power_w, zone, env)
+    }
+
+    /// Entering air's flow and dry-bulb for one stage using an explicit fan
+    /// shaft power, so a caller that meters a blended fan draw heats the coil
+    /// with that same power.
+    fn coil_entering_flow_and_db_with_fan_power(
+        &self,
+        stage_capacity_w: f64,
+        fan_power_w: f64,
+        zone: &hares_types::ZoneState,
+        env: &EnvironmentState,
+    ) -> (f64, f64) {
+        let flow_m3_s_for_fan = stage_capacity_w.max(0.0) * self.hvac.config.airflow_m3_s_per_w;
         let fan_shaft_heat_correction_c = if flow_m3_s_for_fan > 0.0 {
             use hares_physics::{
                 air_properties::moist_air_density_kg_m3,
                 psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K,
             };
-            let fan_power_w = self.hvac.fan_power_w(flow_m3_s_for_fan);
             let rho = moist_air_density_kg_m3(
                 env.weather.pressure_kpa * 1000.0,
                 zone.temperature_c,
@@ -2628,7 +2645,7 @@ impl CoolingCore {
                 // The delta-K the fan's shaft heat adds to the entering
                 // air: W over (kg/s x J/(kg.K)); the specific heat in
                 // kJ carries its 1000 here.
-                (fan_power_w) / (mfr * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0)
+                fan_power_w / (mfr * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0)
             } else {
                 0.0
             }
@@ -2774,6 +2791,7 @@ impl CoolingCore {
             self.coil_entering_flow_and_db(stage_cap_w, zone, env);
         let mut coil_entering_wb_c =
             Self::coil_entering_wb(coil_entering_db_c, zone_wb_c, zone, env);
+        let mut ideal_discrete_fan_power_w = None;
         let reselected_speed = if is_ideal_bracket_reselected {
             let (selection, max_capacity_w) = self.hvac.curve_corrected_selection(
                 false,
@@ -2804,8 +2822,30 @@ impl CoolingCore {
             // moved; a bit-identical dry-bulb keeps the first selection's
             // wet-bulb (itself exact, by the same determinism the initial
             // reuse relies on).
-            let (new_flow_m3_s_for_fan, new_coil_db_c) =
-                self.coil_entering_flow_and_db(stage_cap_w, zone, env);
+            let blended_fan_power_w = if is_ideal_discrete {
+                let capacities = &self.hvac.config.cooling_capacities_w;
+                let low = variable_selection.speed_index.min(num_speeds - 1);
+                let high = (variable_selection.speed_index + 1).min(num_speeds - 1);
+                let cap_nom_low_w = capacities.get(low).copied().unwrap_or(0.0);
+                let cap_nom_high_w = capacities.get(high).copied().unwrap_or(0.0);
+                Some(self.hvac.blend_discrete_stage_fan_power_w(
+                    cap_nom_low_w,
+                    cap_nom_high_w,
+                    variable_selection.speed_frac,
+                ))
+            } else {
+                None
+            };
+            ideal_discrete_fan_power_w = blended_fan_power_w;
+            let (new_flow_m3_s_for_fan, new_coil_db_c) = match blended_fan_power_w {
+                Some(fan_power_w) => self.coil_entering_flow_and_db_with_fan_power(
+                    stage_cap_w,
+                    fan_power_w,
+                    zone,
+                    env,
+                ),
+                None => self.coil_entering_flow_and_db(stage_cap_w, zone, env),
+            };
             flow_m3_s_for_fan = new_flow_m3_s_for_fan;
             if new_coil_db_c.to_bits() != coil_entering_db_c.to_bits() {
                 coil_entering_db_c = new_coil_db_c;
@@ -2880,11 +2920,13 @@ impl CoolingCore {
                     low_corrected_capacity_w,
                     high_corrected_capacity_w,
                     effective_eir,
-                    fan_power_w: self.hvac.blend_discrete_stage_fan_power_w(
-                        cap_nom_low_w,
-                        cap_nom_high_w,
-                        eval_speed_frac,
-                    ),
+                    fan_power_w: ideal_discrete_fan_power_w.unwrap_or_else(|| {
+                        self.hvac.blend_discrete_stage_fan_power_w(
+                            cap_nom_low_w,
+                            cap_nom_high_w,
+                            eval_speed_frac,
+                        )
+                    }),
                 }
             });
             (steady_capacity_w, blend)
@@ -3118,11 +3160,20 @@ impl CoolingCore {
         let flow_m3_s = flow_m3_s_for_fan;
 
         // RTF = PLR / PLF, clamped to [0, 1]; a zero PLF falls back to 1.0
-        // rather than dividing by zero.
-        let rtf = if plf > 0.0 {
+        // rather than dividing by zero. When the economizer carries part of
+        // the stage load, the compressor runs only for the residual DX load
+        // fraction: a fully covered load reports 0.0 so crankcase, telemetry,
+        // and companion interlock see the compressor off. Non-economizer steps
+        // keep the exact pre-economizer formula bit for bit.
+        let base_rtf = if plf > 0.0 {
             (plr / plf).clamp(0.0, 1.0)
         } else {
             1.0
+        };
+        let rtf = if economizer_credit_applied_w > 0.0 {
+            (base_rtf * (total_capacity_w / total_capacity_pre_econ_w)).clamp(0.0, 1.0)
+        } else {
+            base_rtf
         };
 
         // The coil's steady full-on SHR is an intensive property: it is
@@ -10548,6 +10599,31 @@ mod tests {
     }
 
     #[test]
+    fn non_monotonic_cooling_ladder_anchors_fan_power_to_primary_max() {
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let cfg = ac_config_with(|typed| {
+            typed.number_of_speeds = 2;
+            typed.stage_capacities_w = Some(vec![9_000.0, 6_000.0]);
+            typed.stage_eirs = Some(vec![0.25, 0.25]);
+            typed.fan_power_w = Some(300.0);
+            typed.airflow_m3_s_per_w = Some(crate::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W);
+        });
+        let mut ac = AirConditioner::new(cfg.clone());
+        ac.init(&cfg, &environment)
+            .expect("non-monotonic cooling ladder initializes");
+        let own_max_airflow_m3_s = 9_000.0 * crate::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W;
+        assert!(
+            (ac.core.hvac.config.design_airflow_m3_s - own_max_airflow_m3_s).abs() < 1e-15,
+            "design airflow must anchor to the maximum stage (9 kW)"
+        );
+        let max_stage_fan_w = ac.core.hvac.fan_power_w(own_max_airflow_m3_s);
+        assert!(
+            (max_stage_fan_w - 300.0).abs() < 1e-9,
+            "declared fan power must anchor to the primary-stage maximum (9 kW), not the final stage (6 kW): got {max_stage_fan_w} W"
+        );
+    }
+
+    #[test]
     fn coil_entering_air_uses_the_cubic_fan_shaft_heat() {
         let own_max = 8_000.0 * crate::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W;
         let cfg = ac_config_with(|typed| typed.design_airflow_m3_s = Some(own_max * 2.0));
@@ -11747,6 +11823,111 @@ mod crankcase_tests {
             "electric total must include the crankcase draw above the capped components: electric={capped_electric}"
         );
         let _ = base_electric;
+    }
+
+    #[test]
+    fn economizer_free_cooling_reports_post_economizer_compressor_rtf_and_crankcase_draw() {
+        let make_econ_ac = |design_oa_flow_m3_s: f64| {
+            let typed: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+                "zone_id": 1,
+                "capacity_w": 8_000.0,
+                "eir": 0.33,
+                "shr": 0.75,
+                "number_of_speeds": 1,
+                "airflow_m3_s_per_w": crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W,
+                "setpoint": { "cooling_setpoint_c": 24.0, "heating_setpoint_c": 18.0 },
+                "hysteresis_c": 1.0,
+                "economizer": {
+                    "changeover_setpoint_c": 12.0,
+                    "damper": {
+                        "minimum_oa_flow_m3_s": 0.05,
+                        "design_oa_flow_m3_s": design_oa_flow_m3_s,
+                        "max_oa_dew_point_c": 30.0,
+                        "min_oa_temp_c": -20.0
+                    }
+                }
+            }))
+            .expect("typed central AC economizer config deserializes");
+            EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), typed)
+                .unwrap()
+        };
+
+        // OAT 9 C is below both the standalone central-AC crankcase threshold
+        // (12.8 C) and the economizer changeover (12 C).
+        let environment = env(26.0, 0.005, 6.0, 9.0);
+
+        // Full economizer coverage: compressor stays off, so delivered RTF
+        // must be 0 and the crankcase heater must draw its rated 50 W.
+        let full_cfg = make_econ_ac(0.5);
+        let mut full_eq = AirConditioner::new(full_cfg.clone());
+        full_eq.init(&full_cfg, &environment).unwrap();
+        assert_eq!(
+            full_eq.update_control(&environment),
+            hares_types::OperatingMode::Cooling,
+            "the zone must call for cooling"
+        );
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        full_eq
+            .step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        assert_eq!(
+            full_eq.telemetry().get(tk::COMPRESSOR_KW),
+            Some(0.0),
+            "full economizer coverage must leave the compressor off"
+        );
+        assert_eq!(
+            full_eq.last_cooling_rtf(),
+            0.0,
+            "delivered compressor RTF must be 0 when the economizer covers the entire DX load"
+        );
+        assert_eq!(
+            full_eq.telemetry().get(tk::RUNTIME_FRACTION),
+            Some(0.0),
+            "published runtime fraction must be 0 when the compressor is off"
+        );
+        assert_eq!(
+            full_eq.telemetry().get(tk::CRANKCASE_KW),
+            Some(50.0),
+            "with the compressor off below 12.8 C OAT, the crankcase heater must draw 50 W"
+        );
+
+        // Partial economizer coverage: compressor runs for only the residual
+        // DX fraction, so RTF is reduced and the crankcase heater draws the
+        // complementary off-time share.
+        let partial_cfg = make_econ_ac(0.1);
+        let mut partial_eq = AirConditioner::new(partial_cfg.clone());
+        partial_eq.init(&partial_cfg, &environment).unwrap();
+        assert_eq!(
+            partial_eq.update_control(&environment),
+            hares_types::OperatingMode::Cooling
+        );
+        let mut partial_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        partial_eq
+            .step(&environment, Duration::from_secs(60), &mut partial_ports)
+            .unwrap();
+        let partial_comp_w = partial_eq.telemetry().get(tk::COMPRESSOR_KW).unwrap_or(0.0);
+        let partial_rtf = partial_eq.last_cooling_rtf();
+        let partial_crankcase_w = partial_eq.telemetry().get(tk::CRANKCASE_KW).unwrap_or(0.0);
+        assert!(
+            partial_comp_w > 0.0,
+            "partial economizer coverage must still run the compressor"
+        );
+        assert!(
+            partial_rtf > 0.0 && partial_rtf < 0.99,
+            "partial economizer coverage must reduce delivered compressor RTF below 1.0: got {partial_rtf}"
+        );
+        assert!(
+            (partial_crankcase_w - 50.0 * (1.0 - partial_rtf)).abs() < 1e-6,
+            "partial economizer crankcase draw must match 50 * (1 - rtf): got {partial_crankcase_w} W for rtf={partial_rtf}"
+        );
     }
 
     #[test]
@@ -13281,9 +13462,10 @@ mod defaults_tests {
 
     /// A partial economizer credit reduces delivered DX capacity after SHR is
     /// evaluated. It must not feed that reduced capacity back into the coil
-    /// calculation or change any of the full-on coil diagnostics.
+    /// calculation, change any of the full-on coil diagnostics, or leave the
+    /// compressor runtime at its pre-economizer fraction.
     #[test]
-    fn partial_economizer_credit_does_not_change_steady_full_on_shr() {
+    fn partial_economizer_credit_preserves_coil_and_scales_compressor_runtime() {
         let baseline_cfg = three_ton_single_speed_ac();
         let economizer_cfg = typed_central_ac(serde_json::json!({
             "zone_id": 1,
@@ -13331,6 +13513,32 @@ mod defaults_tests {
         assert_eq!(with_credit.supply_temp_c, without_credit.supply_temp_c);
         assert_eq!(economizer.last_adp_c, baseline_adp_c);
         assert_eq!(economizer.last_bypass_factor, baseline_bypass_factor);
+        let expected_rtf = without_credit.rtf * economizer_capacity_w / baseline_capacity_w;
+        assert!(
+            (with_credit.rtf - expected_rtf).abs() < 1e-12,
+            "full-duty compressor RTF must scale by the residual DX fraction: expected \
+             {expected_rtf}, got {}",
+            with_credit.rtf
+        );
+
+        baseline.hvac.runtime.duty_cycle = 0.5;
+        economizer.hvac.runtime.duty_cycle = 0.5;
+        let part_load_without_credit = baseline.calculate_performance(&env, 1.0).unwrap();
+        let part_load_with_credit = economizer.calculate_performance(&env, 1.0).unwrap();
+        let part_load_baseline_w =
+            part_load_without_credit.sensible_cooling_w + part_load_without_credit.latent_cooling_w;
+        let part_load_economizer_w =
+            part_load_with_credit.sensible_cooling_w + part_load_with_credit.latent_cooling_w;
+        let expected_part_load_rtf =
+            part_load_without_credit.rtf * part_load_economizer_w / part_load_baseline_w;
+        assert!(part_load_with_credit.economizer_credit_w > 0.0);
+        assert!(part_load_economizer_w > 0.0);
+        assert!(
+            (part_load_with_credit.rtf - expected_part_load_rtf).abs() < 1e-12,
+            "cycling compressor RTF must scale by the residual DX fraction after PLF: \
+             expected {expected_part_load_rtf}, got {}",
+            part_load_with_credit.rtf
+        );
     }
 
     /// Dry entering air has no latent load, so the coil solver saturates: the

@@ -417,3 +417,42 @@ fn ground_and_water_source_heaters_reject_explicit_crankcase_heater() {
     assert_eq!(eq.crankcase_threshold_c(), None);
     assert_eq!(eq.telemetry().get(CRANKCASE_KEY), Some(0.0));
 }
+
+#[test]
+fn ashp_heater_with_is_mini_split_uses_minisplit_crankcase_defaults() {
+    let cfg = heater_config_with(|typed| {
+        typed.common.is_mini_split = true;
+        typed.common.backup_capacity_w = Some(0.0);
+        typed.common.fan_power_w = Some(0.0);
+        typed.crankcase_heater_w = None;
+        typed.crankcase_heater_threshold_c = None;
+    });
+
+    // At 5 C OAT (above the 0 C mini-split threshold, below the 10 C ASHP
+    // threshold), a flagged mini-split ASHP wrapper must draw 0 W.
+    let mild = env(23.0, 5.0, 0.003);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &mild).unwrap();
+    assert_eq!(
+        eq.crankcase_threshold_c(),
+        Some(0.0),
+        "ASHP wrapper with is_mini_split=true must default to the 0 C mini-split threshold"
+    );
+    step_once(&mut eq, &mild);
+    assert_eq!(
+        eq.telemetry().get(CRANKCASE_KEY),
+        Some(0.0),
+        "ASHP wrapper with is_mini_split=true must not energize crankcase at 5 C OAT"
+    );
+
+    // Below 0 C OAT, it must draw the 15 W mini-split default, not 50 W.
+    let cold = env(23.0, -5.0, 0.001);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &cold).unwrap();
+    step_once(&mut eq, &cold);
+    assert_eq!(
+        eq.telemetry().get(CRANKCASE_KEY),
+        Some(15.0),
+        "ASHP wrapper with is_mini_split=true must default to the 15 W mini-split rating"
+    );
+}

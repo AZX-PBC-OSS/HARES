@@ -145,6 +145,13 @@ pub struct DuctDseParams {
 }
 
 impl DuctDseParams {
+    /// Whether a duct zone type is configured, so a rebuild computes the
+    /// ASHRAE 152 duct DSE from the building and autosized capacity.
+    #[must_use]
+    pub fn has_duct_zone_type(&self) -> bool {
+        self.zone_type.is_some()
+    }
+
     fn insert_into_map(&self, params: &mut Map<String, Value>) {
         if self.zone_id.is_none() || self.zone_type.is_none() {
             return;
@@ -1176,58 +1183,127 @@ fn apply_fixed_speed_cspf_plf_cd(
     }
 }
 
-/// Rebuild only the fields DX resolution owns, retaining every unrelated
-/// typed field and the landed values of caller overrides.
-fn rebuild_dx_typed_config(
-    spec: &EquipmentSpec,
-) -> std::result::Result<EquipmentConfig, HpxmlError> {
-    const RESOLVED_FIELDS: &[&str] = &[
-        "capacity_w",
-        "eir",
+/// The top-level typed fields DX resolution owns. Shared by the deferred
+/// resolver rebuild and the autosize merge so caller-supplied fields outside
+/// this set survive both rebuilds.
+pub const DX_RESOLVED_FIELDS: &[&str] = &[
+    "capacity_w",
+    "eir",
+    "heating_capacity_w",
+    "heating_eir",
+    "cooling_capacity_w",
+    "cooling_eir",
+    "stage_capacities_w",
+    "stage_eirs",
+    "stage_shrs",
+    "stage_heating_capacities_w",
+    "stage_heating_eirs",
+    "stage_cooling_capacities_w",
+    "stage_cooling_eirs",
+    "number_of_speeds",
+    "speed_control_mode",
+    "min_compressor_fraction",
+    "curves",
+    "plf_cd",
+    "shr",
+    "biquadratic_x1_min",
+    "biquadratic_x1_max",
+    "biquadratic_x2_min",
+    "biquadratic_x2_max",
+    "ff_min",
+    "ff_max",
+    "plf_min",
+    "plf_max",
+    "capacity_biquadratic_coeffs",
+    "eir_biquadratic_coeffs",
+    "eir_plr_coefficients",
+    "cap_ff_coeffs",
+    "eir_ff_coeffs",
+];
+
+/// The DX resolved fields whose rebuild an autosized equipment class deferred
+/// until autosizing, restricted to the axis that class's resolver owns. Fields
+/// belonging only to the companion heat-pump axis remain on the previous config.
+#[must_use]
+pub fn deferred_dx_resolved_fields(
+    name: &str,
+    needs_heating: bool,
+    needs_cooling: bool,
+) -> Option<Vec<&'static str>> {
+    const HEATING_FIELDS: &[&str] = &[
         "heating_capacity_w",
         "heating_eir",
+        "stage_heating_capacities_w",
+        "stage_heating_eirs",
+    ];
+    const COOLING_FIELDS: &[&str] = &[
+        "capacity_w",
+        "eir",
         "cooling_capacity_w",
         "cooling_eir",
         "stage_capacities_w",
         "stage_eirs",
         "stage_shrs",
-        "stage_heating_capacities_w",
-        "stage_heating_eirs",
         "stage_cooling_capacities_w",
         "stage_cooling_eirs",
-        "number_of_speeds",
-        "speed_control_mode",
-        "min_compressor_fraction",
-        "curves",
-        "plf_cd",
         "shr",
-        "biquadratic_x1_min",
-        "biquadratic_x1_max",
-        "biquadratic_x2_min",
-        "biquadratic_x2_max",
-        "ff_min",
-        "ff_max",
-        "plf_min",
-        "plf_max",
-        "capacity_biquadratic_coeffs",
-        "eir_biquadratic_coeffs",
-        "eir_plr_coefficients",
-        "cap_ff_coeffs",
-        "eir_ff_coeffs",
     ];
-    let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
-    let mut rebuilt =
-        rebuild_hvac_typed_config(&spec.name, &spec.parameters, &DuctDseParams::default())?;
-    rebuilt.name = display.to_string();
-    let Some(previous_config) = spec.typed_config.as_ref() else {
-        return Ok(rebuilt);
+    let axis = match name {
+        "Air Conditioner" | "Room AC" | "ASHP Cooler" | "MSHP Cooler" if needs_cooling => {
+            DxAxis::Cooling
+        }
+        "ASHP Heater" | "MSHP Heater" if needs_heating => DxAxis::Heating,
+        _ => return None,
+    };
+    Some(
+        DX_RESOLVED_FIELDS
+            .iter()
+            .copied()
+            .filter(|field| {
+                if HEATING_FIELDS.contains(field) {
+                    axis == DxAxis::Heating
+                } else if COOLING_FIELDS.contains(field) {
+                    axis == DxAxis::Cooling
+                } else {
+                    true
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Merge resolver-owned fields from a rebuilt typed config onto a previous
+/// typed payload.
+///
+/// Top-level `resolved_fields` follow insert-or-remove: a key present in the
+/// rebuilt payload replaces the previous value and a key the rebuild omitted
+/// is removed, so no stale placeholder survives. Nested `duct_fields` overlay
+/// only when the rebuilt payload carries a present, non-null value, leaving
+/// unrelated caller-supplied duct fields intact. Metadata carried outside the
+/// typed payload (`setpoints_reconciled`, `zip`, `electrical_bus_id`) comes
+/// from `previous`; `rebuilt` supplies the name and payload envelope.
+///
+/// # Errors
+///
+/// The merged payload fails its registered typed schema validation.
+pub fn merge_rebuilt_typed_config(
+    previous: &EquipmentConfig,
+    rebuilt: &EquipmentConfig,
+    resolved_fields: &[&str],
+    duct_fields: &[&str],
+) -> std::result::Result<EquipmentConfig, HpxmlError> {
+    let with_previous_metadata = |mut config: EquipmentConfig| {
+        config.setpoints_reconciled = previous.setpoints_reconciled.clone();
+        config.zip = previous.zip;
+        config.electrical_bus_id = previous.electrical_bus_id;
+        config
     };
     let ConfigPayload::Typed {
-        data: Value::Object(previous),
+        data: Value::Object(previous_fields),
         ..
-    } = &previous_config.payload
+    } = &previous.payload
     else {
-        return Ok(rebuilt);
+        return Ok(with_previous_metadata(rebuilt.clone()));
     };
     let ConfigPayload::Typed {
         type_name,
@@ -1235,31 +1311,72 @@ fn rebuild_dx_typed_config(
         data: Value::Object(resolved),
     } = &rebuilt.payload
     else {
-        return Ok(rebuilt);
+        return Ok(with_previous_metadata(rebuilt.clone()));
     };
-    let mut merged = previous.clone();
-    for key in RESOLVED_FIELDS {
+    let mut merged = previous_fields.clone();
+    for key in resolved_fields {
         if let Some(value) = resolved.get(*key) {
             merged.insert((*key).to_string(), value.clone());
         } else {
             merged.remove(*key);
         }
     }
+    for container in ["duct", "ducts"] {
+        let Some(Value::Object(rebuilt_duct)) = resolved.get(container) else {
+            continue;
+        };
+        let has_update = duct_fields
+            .iter()
+            .any(|key| rebuilt_duct.get(*key).is_some_and(|value| !value.is_null()));
+        if !has_update {
+            continue;
+        }
+        if !merged.contains_key(container) {
+            merged.insert(container.to_string(), Value::Object(Map::new()));
+        }
+        let Some(Value::Object(previous_duct)) = merged.get_mut(container) else {
+            continue;
+        };
+        for key in duct_fields {
+            if let Some(value) = rebuilt_duct.get(*key)
+                && !value.is_null()
+            {
+                previous_duct.insert((*key).to_string(), value.clone());
+            }
+        }
+    }
     let data = Value::Object(merged);
     hares_equipment::validate_typed_payload_detailed(type_name, &data).map_err(|err| {
         HpxmlError::Parse(
-            format!("equipment '{display}': its resolved typed config is invalid: {err}").into(),
+            format!(
+                "equipment '{}': its resolved typed config is invalid: {err}",
+                rebuilt.name
+            )
+            .into(),
         )
     })?;
-    rebuilt.payload = ConfigPayload::Typed {
+    let mut merged_config = rebuilt.clone();
+    merged_config.payload = ConfigPayload::Typed {
         type_name: type_name.clone(),
         version: *version,
         data,
     };
-    rebuilt.setpoints_reconciled = previous_config.setpoints_reconciled.clone();
-    rebuilt.zip = previous_config.zip;
-    rebuilt.electrical_bus_id = previous_config.electrical_bus_id;
-    Ok(rebuilt)
+    Ok(with_previous_metadata(merged_config))
+}
+
+/// Rebuild only the fields DX resolution owns, retaining every unrelated
+/// typed field and the landed values of caller overrides.
+fn rebuild_dx_typed_config(
+    spec: &EquipmentSpec,
+) -> std::result::Result<EquipmentConfig, HpxmlError> {
+    let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
+    let mut rebuilt =
+        rebuild_hvac_typed_config(&spec.name, &spec.parameters, &DuctDseParams::default())?;
+    rebuilt.name = display.to_string();
+    let Some(previous_config) = spec.typed_config.as_ref() else {
+        return Ok(rebuilt);
+    };
+    merge_rebuilt_typed_config(previous_config, &rebuilt, DX_RESOLVED_FIELDS, &[])
 }
 
 /// Run the owning typed config's semantic validation after resolution. Serde

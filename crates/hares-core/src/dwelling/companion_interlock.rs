@@ -9,10 +9,11 @@
 //!
 //! Pairs are matched strictly by the explicit [`Equipment::compressor_pair_id`]
 //! identity the resolver or programmatic caller supplied, never by zone,
-//! name, rank, or roster adjacency. Duplicate identifiers on one axis and
-//! overlapping unidentified heat-pump units fail closed at roster freeze.
-//! The resulting dense maps and the execution-order constraints are rebuilt
-//! at every roster freeze; the step path only reads them.
+//! name, rank, or roster adjacency. Duplicate identifiers on one axis fail
+//! closed at roster freeze, as does an overlap between an unidentified
+//! opposite-axis unit and a unit with no matched counterpart; a matched pair
+//! is exempt. The resulting dense maps and the execution-order constraints are
+//! rebuilt at every roster freeze; the step path only reads them.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -96,7 +97,8 @@ fn reject_duplicate_pair_ids<'a>(
 ///
 /// `HaresError::Dwelling` when two heaters or two coolers share a non-empty
 /// `compressor_pair_id`, or when an overlapping heater/cooler threshold pair
-/// has no explicit identifier on at least one side.
+/// has no explicit identifier on at least one side and neither unit is already
+/// matched to a counterpart.
 pub(crate) fn build(equipment: &[&dyn Equipment]) -> Result<CompanionInterlockPlan> {
     let mut heater_identities = Vec::new();
     let mut heaters = Vec::new();
@@ -341,7 +343,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::dwelling::sequential_hvac::SequentialHvacPlan;
+    use crate::dwelling::sequential_hvac::{SequentialHvacPlan, build as build_sequential_plan};
 
     type Result<T> = std::result::Result<T, HaresError>;
 
@@ -359,6 +361,7 @@ mod tests {
         cooling_min_oat_c: Option<f64>,
         crankcase_threshold_c: Option<f64>,
         axes: Option<ThermostatAxes>,
+        load_fraction: Option<f64>,
     }
 
     impl PairUnit {
@@ -416,7 +419,39 @@ mod tests {
                 cooling_min_oat_c,
                 crankcase_threshold_c,
                 axes,
+                load_fraction: Some(1.0),
             }
+        }
+
+        fn dual_axis(name: &str, zone: ZoneId, fraction: f64) -> Box<Self> {
+            Box::new(Self {
+                descriptor: EquipmentDescriptor {
+                    id: next_id(),
+                    name: name.to_string(),
+                    end_use: EndUse::HVAC_HEATING,
+                    equipment_type: Cow::Borrowed("PairUnit"),
+                    zone: Some(zone),
+                    fuel: FuelType::Electric,
+                    stage: ExecutionStage::Thermal,
+                    control_capabilities: ControlCapabilities::empty(),
+                    core_capabilities: CoreCapabilities::empty(),
+                    telemetry_fields: Vec::new(),
+                    zone_type: None,
+                },
+                telemetry: Telemetry::default(),
+                core_output: CoreOutput::default(),
+                ports: Vec::new(),
+                pair_id: None,
+                cooling_min_oat_c: None,
+                crankcase_threshold_c: None,
+                axes: Some(ThermostatAxes::Both),
+                load_fraction: Some(fraction),
+            })
+        }
+
+        fn with_load_fraction(mut self: Box<Self>, fraction: f64) -> Box<Self> {
+            self.load_fraction = Some(fraction);
+            self
         }
     }
 
@@ -497,6 +532,10 @@ mod tests {
 
         fn thermostat_axes(&self) -> Option<ThermostatAxes> {
             self.axes
+        }
+
+        fn hvac_load_fraction(&self) -> Option<f64> {
+            self.load_fraction
         }
     }
 
@@ -759,6 +798,57 @@ mod tests {
         assert_eq!(
             names(&equipment),
             ["Heater A", "Heater B", "Cooler B", "Cooler A"]
+        );
+    }
+
+    #[test]
+    fn dual_axis_unit_with_overlapping_pair_remaps_memberships_and_orders_acyclically() {
+        let zone = ZoneId(1);
+        let heater =
+            PairUnit::heater("Paired Heater", zone, Some("pair-a"), 10.0).with_load_fraction(0.6);
+        let cooler =
+            PairUnit::cooler("Paired Cooler", zone, Some("pair-a"), 0.0).with_load_fraction(0.6);
+        let dual = PairUnit::dual_axis("Ideal Fallback", zone, 0.4);
+        let equipment: Vec<&dyn Equipment> = vec![dual.as_ref(), heater.as_ref(), cooler.as_ref()];
+
+        let interlock = build(&equipment).expect("the explicit overlapping pair builds");
+        assert_eq!(interlock.cooling_first_zones, vec![zone]);
+        let sequential = build_sequential_plan(&equipment, &interlock.cooling_first_zones)
+            .expect("the sequential plan builds");
+        assert_eq!(sequential.groups.len(), 2);
+        assert_eq!(
+            sequential.groups[0].axis_category,
+            ThermalCategory::HvacCooling,
+            "the cooling group precedes the heating group on the overlap zone"
+        );
+        assert_eq!(
+            sequential.groups[1].axis_category,
+            ThermalCategory::HvacHeating
+        );
+        let memberships = sequential.memberships(0);
+        assert_eq!(memberships.len(), 2);
+        assert_eq!(
+            memberships[0].group, 0,
+            "the dual-axis unit lists its cooling membership before its heating membership"
+        );
+        assert_eq!(memberships[1].group, 1);
+
+        let order = order_equipment(&equipment, &interlock, &sequential);
+        let mut permutation = order.clone();
+        permutation.sort_unstable();
+        assert_eq!(
+            permutation,
+            vec![0, 1, 2],
+            "the execution order is a complete permutation"
+        );
+        let position = |idx: usize| order.iter().position(|&entry| entry == idx).unwrap();
+        assert!(
+            position(2) < position(1),
+            "the paired cooler (2) must precede the paired heater (1): {order:?}"
+        );
+        assert!(
+            position(2) < position(0),
+            "the paired cooler (2) must precede the dual-axis heating member (0): {order:?}"
         );
     }
 }

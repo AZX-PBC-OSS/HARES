@@ -108,7 +108,7 @@ The real-power polynomial (`zp`, `ip`, `pp`) is also defined per class in the so
 
 | Equipment | PF | Controllable? | Notes |
 |-----------|----|---------------|-------|
-| ASHP/MSHP/GSHP/WSHP Heater | 0.84 compressor | No | Per-component: + fan 0.87, loop pump 0.84 (GSHP/WSHP); ER/pan/defrost resistive Q≡0. Compressor PF is physics, not a control surface |
+| ASHP/MSHP/GSHP/WSHP Heater | 0.84 compressor | No | Per-component: + fan 0.87, loop pump 0.84 (GSHP/WSHP); ER/pan/defrost/crankcase resistive Q≡0. Compressor PF is physics, not a control surface |
 | AC/ASHP/MSHP Cooler | 0.96 compressor | No | Per-component: + fan 0.87; crankcase resistive Q≡0 |
 | Room AC | 0.96 compressor | No | Per-component: + fan 0.87 |
 | GSHP/WSHP Cooler | 0.96 compressor | No | Per-component: + fan 0.87, loop pump 0.84 |

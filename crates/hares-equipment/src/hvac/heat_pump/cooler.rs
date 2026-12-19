@@ -150,7 +150,7 @@ impl HpCooler {
             fraction_load_served: hp_cfg.common.fraction_cooling_load_served,
             crankcase_heater_w: Some(hp_cfg.crankcase_heater_w.unwrap_or(0.0)),
             crankcase_heater_threshold_c: Some(hp_cfg.crankcase_heater_threshold_c.unwrap_or(
-                if is_mshp {
+                if is_mshp || hp_cfg.common.is_mini_split {
                     MSHP_CRANKCASE_HEATER_THRESHOLD_C
                 } else {
                     ASHP_CRANKCASE_HEATER_THRESHOLD_C

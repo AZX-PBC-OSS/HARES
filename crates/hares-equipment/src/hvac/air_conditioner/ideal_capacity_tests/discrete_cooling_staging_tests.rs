@@ -150,8 +150,9 @@ struct BracketAirflows {
 
 /// The capacity-weighted stage SHR the bracket must produce at its blended
 /// entering air. The cubic fan affinity law makes the fan shaft-heat rise
-/// depend on the bracket's airflow, so the two stage coils share the blended
-/// nominal stage's entering dry-bulb rather than the endpoint stages' own.
+/// depend on the metered stage-blended fan power at the bracket's blended
+/// airflow, so the two stage coils share that entering dry-bulb rather than
+/// the endpoint stages' own.
 fn expected_blended_shr(
     core: &CoolingCore,
     env: &EnvironmentState,
@@ -159,13 +160,34 @@ fn expected_blended_shr(
     flows: BracketAirflows,
     speed_frac: f64,
 ) -> f64 {
+    use hares_physics::{
+        air_properties::moist_air_density_kg_m3, psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K,
+    };
+
     let zone = &env.zones[0];
     let blended_nominal_w = if speed_frac > 0.0 {
         flows.nominal_low_w * (1.0 - speed_frac) + flows.nominal_high_w * speed_frac
     } else {
         flows.nominal_low_w
     };
-    let (_, entering_db_c) = core.coil_entering_flow_and_db(blended_nominal_w, zone, env);
+    let top_capacity_w = core
+        .hvac
+        .config
+        .cooling_capacities_w
+        .iter()
+        .copied()
+        .fold(0.0, f64::max);
+    let blended_fan_power_w = (1.0 - speed_frac)
+        * stage_fan_power_w(flows.nominal_low_w, top_capacity_w)
+        + speed_frac * stage_fan_power_w(flows.nominal_high_w, top_capacity_w);
+    let blended_flow_m3_s = core.hvac.airflow_m3_s_for_capacity_w(blended_nominal_w);
+    let rho = moist_air_density_kg_m3(
+        env.weather.pressure_kpa * 1000.0,
+        zone.temperature_c,
+        zone.humidity_ratio,
+    );
+    let entering_db_c = zone.temperature_c
+        + blended_fan_power_w / (blended_flow_m3_s * rho * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0);
     let stage_shr = |stage: usize, capacity_w: f64, nominal_w: f64| -> f64 {
         super::super::calculate_shr(
             entering_db_c,
@@ -1165,4 +1187,66 @@ fn discrete_ideal_cooling_checkpoint_restores_instant_speed_frac_and_plf() {
         "below-Stage-0 restore-instant PART_LOAD_FACTOR must match custom cycling PLF 0.75, got {:?}",
         low_post.get(tk::PART_LOAD_FACTOR)
     );
+}
+
+/// Ideal discrete mid-bracket cooling must use the same stage-blended fan
+/// shaft heat for coil entering air as it meters for fan electric power.
+#[test]
+fn discrete_mid_bracket_entering_air_uses_blended_stage_fan_shaft_heat() {
+    use hares_physics::{
+        air_properties::moist_air_density_kg_m3, psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K,
+    };
+
+    let env = make_env(26.0, 900);
+    let capacities_w = [4_000.0, 8_000.0];
+    let eirs = [0.25, 0.40];
+    let shrs = [0.80, 0.60];
+    let request_w = 6_000.0;
+    let zone = &env.zones[0];
+
+    let blended_fan_power_w = 0.5
+        * (stage_fan_power_w(capacities_w[0], capacities_w[1])
+            + stage_fan_power_w(capacities_w[1], capacities_w[1]));
+    let rho = moist_air_density_kg_m3(
+        env.weather.pressure_kpa * 1000.0,
+        zone.temperature_c,
+        zone.humidity_ratio,
+    );
+
+    for mode in DISCRETE_MODES {
+        let cfg = discrete_stage_config(mode, &capacities_w, &eirs, &shrs, None);
+        let (core, perf) = run_ideal_request(&cfg, &env, request_w, 15.0);
+        assert!(
+            (perf.fan_w - blended_fan_power_w).abs() < 1e-9,
+            "{mode:?}: metered fan power must match the stage-blended cubic draw"
+        );
+        let blended_flow_m3_s = core.hvac.airflow_m3_s_for_capacity_w(request_w);
+        let expected_entering_db_c = zone.temperature_c
+            + blended_fan_power_w
+                / (blended_flow_m3_s * rho * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0);
+
+        let stage_shr = |stage: usize, capacity_w: f64| -> f64 {
+            super::super::calculate_shr(
+                expected_entering_db_c,
+                zone.humidity_ratio,
+                env.weather.pressure_kpa,
+                capacity_w,
+                core.hvac.airflow_m3_s_for_capacity_w(capacity_w),
+                core.ao_for_speed(stage),
+            )
+            .expect("the stage coil solve succeeds")
+            .shr
+        };
+        let shr_lo = stage_shr(0, capacities_w[0]);
+        let shr_hi = stage_shr(1, capacities_w[1]);
+        let expected_shr =
+            (capacities_w[0] * 0.5 * shr_lo + capacities_w[1] * 0.5 * shr_hi) / request_w;
+
+        assert!(
+            (perf.shr - expected_shr).abs() < 1e-9,
+            "{mode:?}: entering-air shaft heat must use the metered stage-blended fan power \
+             ({blended_fan_power_w} W): expected SHR {expected_shr:.12}, got {:.12}",
+            perf.shr
+        );
+    }
 }

@@ -13,7 +13,7 @@ use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, FixedOffset, TimeZone};
+use chrono::{Duration, TimeZone};
 use hares_core::actors::{BatteryManagementActor, BmsParams};
 use hares_core::{Dwelling, DwellingConfig};
 use hares_types::{BmsMode, ControlSignal, GridExportRule, OperatingMode, telemetry_keys as tk};
@@ -33,8 +33,7 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn config(hpxml: &Path, overrides: Option<Value>, start_hour: u32) -> DwellingConfig {
-    let start_time = FixedOffset::west_opt(7 * 3600)
-        .expect("UTC-7 offset")
+    let start_time = hvac_assembled::fixture_start::denver_offset::denver_offset()
         .with_ymd_and_hms(2023, 1, 15, start_hour, 0, 0)
         .single()
         .expect("valid start time");

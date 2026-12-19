@@ -769,8 +769,9 @@ pub trait Equipment: Send + Sync {
         None
     }
 
-    /// The crankcase heater's outdoor activation threshold when this unit
-    /// owns an active crankcase heater, else `None`.
+    /// The crankcase heater's outdoor activation threshold when this unit is
+    /// the companion-interlock heater classifier, else `None`. Standalone
+    /// air conditioners and cooling-only heat-pump coolers return `None`.
     fn crankcase_threshold_c(&self) -> Option<f64> {
         None
     }

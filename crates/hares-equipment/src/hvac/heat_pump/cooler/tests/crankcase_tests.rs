@@ -180,3 +180,35 @@ fn hp_cooler_exposes_pair_identity_rtf_and_cooling_lockout_hooks() {
         "the cooler must expose the delivered compressor runtime fraction"
     );
 }
+
+#[test]
+fn ashp_cooler_with_is_mini_split_uses_minisplit_crankcase_threshold() {
+    let base = cooler_crankcase_config("ASHP Cooler", Some(15.0), None, None);
+    let mut typed = base
+        .typed::<crate::HeatPumpCoolerConfig>()
+        .expect("typed cooler config");
+    typed.common.is_mini_split = true;
+    let cfg =
+        EquipmentConfig::from_typed("HP Cooler".to_string(), "ASHP Cooler".to_string(), typed)
+            .expect("cooler config builds");
+
+    let mild = cooling_env(21.0, 5.0);
+    let mut eq = HpCooler::ashp_cooler(cfg.clone());
+    eq.init(&cfg, &mild).unwrap();
+    step_cooler(&mut eq, &mild);
+    assert_eq!(
+        eq.telemetry().get(tk::CRANKCASE_KW),
+        Some(0.0),
+        "ASHP cooler with is_mini_split=true must default to the 0 C mini-split threshold and stay off at 5 C"
+    );
+
+    let cold = cooling_env(21.0, -5.0);
+    let mut eq = HpCooler::ashp_cooler(cfg.clone());
+    eq.init(&cfg, &cold).unwrap();
+    step_cooler(&mut eq, &cold);
+    assert_eq!(
+        eq.telemetry().get(tk::CRANKCASE_KW),
+        Some(15.0),
+        "ASHP cooler with is_mini_split=true must energize below 0 C OAT"
+    );
+}

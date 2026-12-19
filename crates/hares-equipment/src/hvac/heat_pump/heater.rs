@@ -1121,17 +1121,20 @@ impl HeatPumpHeaterCore {
                 config.name
             )));
         }
-        let (default_crankcase_w, default_crankcase_threshold_c) = match self.variant {
-            HeaterVariant::Ashp => (
-                DEFAULT_CRANKCASE_HEATER_W,
-                ASHP_CRANKCASE_HEATER_THRESHOLD_C,
-            ),
-            HeaterVariant::Minisplit => (
-                DEFAULT_MSHP_CRANKCASE_HEATER_W,
-                MSHP_CRANKCASE_HEATER_THRESHOLD_C,
-            ),
-            HeaterVariant::Gshp | HeaterVariant::Wshp => (0.0, f64::NEG_INFINITY),
-        };
+        let is_mini_split =
+            cfg.common.is_mini_split || matches!(self.variant, HeaterVariant::Minisplit);
+        let (default_crankcase_w, default_crankcase_threshold_c) =
+            match (self.variant, is_mini_split) {
+                (HeaterVariant::Gshp | HeaterVariant::Wshp, _) => (0.0, f64::NEG_INFINITY),
+                (HeaterVariant::Minisplit, _) | (HeaterVariant::Ashp, true) => (
+                    DEFAULT_MSHP_CRANKCASE_HEATER_W,
+                    MSHP_CRANKCASE_HEATER_THRESHOLD_C,
+                ),
+                (HeaterVariant::Ashp, false) => (
+                    DEFAULT_CRANKCASE_HEATER_W,
+                    ASHP_CRANKCASE_HEATER_THRESHOLD_C,
+                ),
+            };
         self.crankcase_rated_w =
             if matches!(self.variant, HeaterVariant::Gshp | HeaterVariant::Wshp) {
                 0.0
@@ -1199,8 +1202,6 @@ impl HeatPumpHeaterCore {
                 ));
             };
 
-        let is_mini_split =
-            cfg.common.is_mini_split || matches!(self.variant, HeaterVariant::Minisplit);
         if !is_mini_split {
             let n_speeds = cfg.effective_number_of_speeds() as usize;
             if n_speeds >= 2 && self.hvac.config.heating_capacities_w.len() < n_speeds {
@@ -1243,7 +1244,7 @@ impl HeatPumpHeaterCore {
             );
         }
 
-        if cfg.common.is_mini_split || matches!(self.variant, HeaterVariant::Minisplit) {
+        if is_mini_split {
             // The declared control mode wins: a single- or two-stage mini-split
             // runs its declared ladder, and a mini-split whose mode fixes no
             // stage count (variable-speed, multi-speed, or unstated) expands a
@@ -1378,42 +1379,36 @@ impl HeatPumpHeaterCore {
             )));
         }
 
-        // Fan-specific power is normalized to the TOP stage's airflow, sized
-        // after the stage table above is final: OCHRE's fan power per unit
-        // flow divides by `rated_flow_rate = max(flow_rate_list)` with the
-        // flow rates derived from the per-stage capacities (HVAC.py:126-150),
-        // so the reference's declared fan power ("Rated Auxiliary Power (W)",
-        // fed by HPXML FanPowerWatts) is the max-stage fan power. Sizing
-        // before the stage expansion would overdraw the 1.2 top stage by 20%.
+        // Fan-specific power is normalized to the primary-stage maximum
+        // airflow, sized after the stage table above is final: OCHRE's fan
+        // power per unit flow divides by `rated_flow_rate =
+        // max(flow_rate_list)` with the flow rates derived from the per-stage
+        // capacities (HVAC.py:126-150), so the reference's declared fan power
+        // ("Rated Auxiliary Power (W)", fed by HPXML FanPowerWatts) is the
+        // max-stage fan power. Sizing before the stage expansion would overdraw
+        // the 1.2 top stage by 20%.
+        let own_max_capacity_w = self
+            .hvac
+            .config
+            .heating_capacities_w
+            .iter()
+            .copied()
+            .reduce(f64::max)
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    "HeatPumpHeater fan-power sizing: heating_capacities_w is empty; \
+                     falling back to DEFAULT_HEATING_CAPACITY_W = {DEFAULT_HEATING_CAPACITY_W} W"
+                );
+                DEFAULT_HEATING_CAPACITY_W
+            });
+        let own_max_airflow_m3_s = self.hvac.config.airflow_m3_s_per_w * own_max_capacity_w;
         if let Some(fan_power_w) = cfg.common.fan_power_w {
-            let rated_capacity_w = self
-                .hvac
-                .config
-                .heating_capacities_w
-                .last()
-                .copied()
-                .unwrap_or_else(|| {
-                    tracing::warn!(
-                        "HeatPumpHeater fan-power sizing: heating_capacities_w is empty; \
-                         falling back to DEFAULT_HEATING_CAPACITY_W = {DEFAULT_HEATING_CAPACITY_W} W"
-                    );
-                    DEFAULT_HEATING_CAPACITY_W
-                });
-            let rated_airflow_m3_s = self.hvac.config.airflow_m3_s_per_w * rated_capacity_w;
-            self.hvac.config.fan_power_w_per_m3_s = if rated_airflow_m3_s > 0.0 {
-                fan_power_w.max(0.0) / rated_airflow_m3_s
+            self.hvac.config.fan_power_w_per_m3_s = if own_max_airflow_m3_s > 0.0 {
+                fan_power_w.max(0.0) / own_max_airflow_m3_s
             } else {
                 0.0
             };
         }
-        let own_max_airflow_m3_s = self.hvac.config.airflow_m3_s_per_w
-            * self
-                .hvac
-                .config
-                .heating_capacities_w
-                .iter()
-                .copied()
-                .fold(0.0, f64::max);
         self.hvac.config.design_airflow_m3_s =
             super::super::core_config::resolve_design_airflow_m3_s(
                 config.name.as_str(),
@@ -4127,6 +4122,28 @@ impl HeatPumpHeaterCore {
         )
     }
 
+    /// Whether the backup composition survives intact, or blower heat remains
+    /// after the power limit sheds the on/off backup element. Once backup is
+    /// removed, a positive post-load, post-voltage blower draw either fits the
+    /// remaining cap or is scaled proportionally to it, so it still delivers
+    /// positive heat.
+    fn backup_or_fan_heat_survives_power_limit(
+        &self,
+        env: &EnvironmentState,
+        backup_thermal_w: f64,
+        fan_heat_w: f64,
+        defrost: StepDefrostDelivery,
+    ) -> bool {
+        if self.backup_survives_power_limit(env, backup_thermal_w, fan_heat_w, defrost) {
+            return true;
+        }
+        let (_, fan_multiplier, _) = self.voltage_response_multipliers(env);
+        fan_heat_w > 0.0
+            && self.compressor_load_fraction() > 0.0
+            && self.ctrl_power_limit_w > 0.0
+            && fan_multiplier > 0.0
+    }
+
     /// The indoor fan's electric draw (equal to its delivered heat) for a
     /// nominal stage capacity, matching `compute_step`'s fan composition.
     fn staged_indoor_fan_power_w(&self, stage_capacity_w: f64) -> f64 {
@@ -4148,22 +4165,29 @@ impl HeatPumpHeaterCore {
         self.hvac
             .config
             .heating_capacities_w
-            .last()
+            .iter()
             .copied()
+            .reduce(f64::max)
             .unwrap_or(stage_capacity_w)
     }
 
     /// The indoor fan's electric draw in the compressor-off (ER-only) branch,
     /// where the fan follows the delivered backup load at the full primary
-    /// heating design airflow. Mirrors the `compute_step` part-load ratio and
+    /// heating design airflow and scales by `plr`. Mirrors the `compute_step`
     /// fan composition for that case.
-    fn er_only_fan_draw_w(&self, requested_w: f64, stage_capacity_w: f64) -> f64 {
-        let plr = if self.backup_capacity_w > 0.0 {
+    fn er_only_fan_draw_w(&self, plr: f64, stage_capacity_w: f64) -> f64 {
+        self.staged_indoor_fan_power_w(self.er_only_fan_capacity_w(stage_capacity_w))
+            * plr.clamp(0.0, 1.0)
+    }
+
+    /// The part-load ratio an ideal ER-only request maps to against the rated
+    /// backup capacity.
+    fn ideal_er_fan_plr(&self, requested_w: f64) -> f64 {
+        if self.backup_capacity_w > 0.0 {
             (requested_w / self.backup_capacity_w).clamp(0.0, 1.0)
         } else {
             0.0
-        };
-        self.staged_indoor_fan_power_w(self.er_only_fan_capacity_w(stage_capacity_w)) * plr
+        }
     }
 
     /// Whether the step delivers any heat for the given ideal request (the
@@ -4341,7 +4365,10 @@ impl HeatPumpHeaterCore {
             } else {
                 (
                     0.0,
-                    self.er_only_fan_draw_w(gross_requested_w, selected_stage_capacity_w),
+                    self.er_only_fan_draw_w(
+                        self.ideal_er_fan_plr(gross_requested_w),
+                        selected_stage_capacity_w,
+                    ),
                 )
             };
             let backup_request_w =
@@ -4349,13 +4376,21 @@ impl HeatPumpHeaterCore {
                     .max(0.0)
                     .min(self.backup_capacity_w);
             return backup_request_w > 0.0
-                && self.backup_survives_power_limit(env, backup_request_w, fan_heat_w, defrost);
+                && self.backup_or_fan_heat_survives_power_limit(
+                    env,
+                    backup_request_w,
+                    fan_heat_w,
+                    defrost,
+                );
         }
         self.er_thermostat_call(zone_temp_c, setpoint)
-            && self.backup_survives_power_limit(
+            && self.backup_or_fan_heat_survives_power_limit(
                 env,
                 self.backup_capacity_w,
-                self.er_only_fan_draw_w(self.backup_capacity_w, selection.stage_capacity_w),
+                self.er_only_fan_draw_w(
+                    selection.selected_plr.unwrap_or(1.0),
+                    selection.stage_capacity_w,
+                ),
                 defrost,
             )
     }
@@ -4462,13 +4497,23 @@ impl HeatPumpHeaterCore {
                 - defrost.zone_heat_w)
                 .max(0.0);
         }
+        let er_fan_plr = if self.use_ideal {
+            self.ideal_er_fan_plr(backup_request_w)
+        } else {
+            control.duty_cycle
+        };
         let fan_heat_w = if control.hp_on {
             compressor_fan_heat_w
         } else {
-            self.er_only_fan_draw_w(backup_request_w, stage_capacity_w)
+            self.er_only_fan_draw_w(er_fan_plr, stage_capacity_w)
         };
         backup_request_w > 0.0
-            && self.backup_survives_power_limit(env, backup_request_w, fan_heat_w, defrost)
+            && self.backup_or_fan_heat_survives_power_limit(
+                env,
+                backup_request_w,
+                fan_heat_w,
+                defrost,
+            )
     }
 
     fn forced_control(&self, forced_mode: OperatingMode) -> HeaterControl {
@@ -14300,6 +14345,54 @@ mod tests {
     }
 
     #[test]
+    fn non_monotonic_heating_ladder_anchors_fan_power_and_er_airflow_to_primary_max() {
+        let cfg = heater_config_with(|typed| {
+            typed.common.heating_capacity_w = None;
+            typed.common.number_of_speeds = 2;
+            typed.common.stage_heating_capacities_w = Some(vec![9_000.0, 6_000.0]);
+            typed.common.stage_heating_eirs = Some(vec![0.33, 0.33]);
+            typed.common.backup_capacity_w = Some(4_000.0);
+            typed.common.backup_eir = Some(1.0);
+            typed.common.fan_power_w = Some(200.0);
+            typed.common.airflow_m3_s_per_w = Some(4.0e-5);
+            typed.hp_lockout_temp_c = Some(-20.0);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.er_setpoint_offset_c = Some(0.0);
+            typed.defrost = DefrostConfig {
+                control: crate::DefrostControl::Disabled,
+                ..DefrostConfig::default()
+            };
+        });
+        let environment = env(18.0, 5.0, 0.003);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+
+        let own_max_airflow_m3_s = 9_000.0 * 4.0e-5;
+        let max_stage_fan_w = eq.core.hvac.fan_power_w(own_max_airflow_m3_s);
+        assert!(
+            (max_stage_fan_w - 200.0).abs() < 1e-9,
+            "declared fan power must anchor to the primary-stage maximum (9 kW), not the final stage (6 kW): got {max_stage_fan_w} W"
+        );
+
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::HeatingER,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&environment), OperatingMode::HeatingER);
+        eq.step(
+            &environment,
+            Duration::from_secs(60),
+            &mut heater_test_ports(),
+        )
+        .unwrap();
+        let er_fan_w = eq.telemetry().get(tk::FAN_KW).unwrap_or(-1.0);
+        assert!(
+            (er_fan_w - 200.0).abs() < 1e-6,
+            "ER-only must run at the primary-stage maximum (9 kW) airflow and draw 200 W: got {er_fan_w} W"
+        );
+    }
+
+    #[test]
     fn er_only_uses_full_primary_heating_airflow_while_hp_and_er_uses_selected_stage() {
         let cfg = heater_config_with(|typed| {
             typed.common.heating_capacity_w = None;
@@ -14368,7 +14461,7 @@ mod tests {
     }
 
     #[test]
-    fn er_only_delivery_preview_uses_full_primary_fan_heat() {
+    fn er_only_previews_retain_full_primary_fan_heat_when_backup_sheds() {
         let cfg = heater_config_with(|typed| {
             typed.common.heating_capacity_w = None;
             typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
@@ -14392,10 +14485,28 @@ mod tests {
         let mut eq = ASHPHeater::new(cfg.clone());
         eq.init(&cfg, &environment).unwrap();
         eq.apply_control(&ControlSignal::PowerLimit {
-            max_power_w: 2_050.0,
+            max_power_w: 1_900.0,
             ramp_rate_w_per_s: None,
         })
         .unwrap();
+        eq.prepare_control(&environment);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 2_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        // The 2000 W request splits into 1900 W of backup and 100 W of
+        // blower heat. The 1900 W limit sheds the element and retains the
+        // blower, so both preview paths must report delivery.
+        assert!(
+            eq.preview_hvac_call(&environment),
+            "the thermostat ER-only preview must retain blower heat after the element sheds"
+        );
+        assert!(
+            eq.ideal_capacity_has_delivery(&environment, 21.0, 2_000.0),
+            "the solved-request predicate must retain the same post-shed fan heat"
+        );
+
         eq.apply_control(&ControlSignal::ModeOverride {
             mode: OperatingMode::HeatingER,
         })
@@ -14407,12 +14518,162 @@ mod tests {
         })
         .unwrap();
         assert!(
-            !eq.preview_hvac_call(&environment),
-            "the ER-only preview must charge the full primary fan heat against the power limit"
+            eq.preview_hvac_call(&environment),
+            "the forced ER-only preview must retain blower heat after the element sheds"
         );
         assert!(
-            !eq.ideal_capacity_has_delivery(&environment, 21.0, 2_000.0),
-            "the solved-request predicate must charge the same full primary fan heat"
+            eq.ideal_capacity_has_delivery(&environment, 21.0, 2_000.0),
+            "the forced solved-request predicate must retain the same post-shed fan heat"
+        );
+        assert_eq!(eq.update_control(&environment), OperatingMode::HeatingER);
+        let mut ports = heater_test_ports();
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        assert_eq!(eq.telemetry().get(tk::BACKUP_ER_KW), Some(0.0));
+        assert!(
+            (eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0) - 100.0).abs() < 1e-6,
+            "the committing step must retain the 100 W cycling blower after shedding backup"
+        );
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(100.0));
+        assert_eq!(ports.thermal[0].sensible_gain_w, 100.0);
+    }
+
+    #[test]
+    fn non_ideal_cycling_er_only_preview_matches_step_power_limit_delivery() {
+        let cfg = heater_config_with(|typed| {
+            typed.common.heating_capacity_w = Some(8_000.0);
+            typed.common.heating_eir = Some(0.33);
+            typed.common.backup_capacity_w = Some(4_000.0);
+            typed.common.backup_eir = Some(1.0);
+            typed.common.fan_power_w = Some(400.0);
+            typed.common.airflow_m3_s_per_w = Some(4.0e-5);
+            typed.common.hysteresis_c = Some(1.0);
+            typed.hp_lockout_temp_c = Some(10.0);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.er_setpoint_offset_c = Some(0.0);
+            typed.defrost = DefrostConfig {
+                control: crate::DefrostControl::Disabled,
+                ..DefrostConfig::default()
+            };
+        });
+        // Latch the thermostat into Heating on a cold step (18.0 C), then warm
+        // into the cycling band (20.6 C, halfway between heat_on=20.2 C and
+        // setpoint=21.0 C) while staying below the release edge. At OAT 0.0 C
+        // (HP locked out below 10.0 C), the thermostat stays in HeatingER with
+        // cycling duty 0.5: the committing step draws 4000 W backup + 200 W
+        // fan = 4200 W (surviving a 4300 W power limit), whereas charging full
+        // fan power would expect 4400 W and falsely shed the preview.
+        let cold_env = env(18.0, 0.0, 0.0);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &cold_env).unwrap();
+        assert_eq!(eq.update_control(&cold_env), OperatingMode::HeatingER);
+        eq.step(&cold_env, Duration::from_secs(60), &mut heater_test_ports())
+            .unwrap();
+
+        let cycling_env = env(20.6, 0.0, 0.0);
+        eq.apply_control(&ControlSignal::PowerLimit {
+            max_power_w: 4_300.0,
+            ramp_rate_w_per_s: None,
+        })
+        .unwrap();
+        eq.prepare_control(&cycling_env);
+        let preview = eq.preview_hvac_call(&cycling_env);
+
+        assert_eq!(eq.update_control(&cycling_env), OperatingMode::HeatingER);
+        let mut ports = heater_test_ports();
+        eq.step(&cycling_env, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        let delivered_heat_w = ports.thermal[0].sensible_gain_w;
+        assert!(
+            delivered_heat_w > 0.0,
+            "fixture: committing non-ideal ER-only step must survive the 4300 W power limit \
+             (fan_w={:?}, electric_w={:?})",
+            eq.telemetry().get(tk::FAN_KW),
+            eq.telemetry().get(tk::ELECTRIC_KW)
+        );
+        assert!(
+            preview,
+            "non-ideal ER-only preview must scale fan power by cycling duty to agree with the committing step"
+        );
+    }
+
+    #[test]
+    fn er_only_preview_retains_fan_heat_when_power_limit_sheds_backup() {
+        let cfg = heater_config_with(|typed| {
+            typed.common.heating_capacity_w = Some(8_000.0);
+            typed.common.heating_eir = Some(0.33);
+            typed.common.backup_capacity_w = Some(4_000.0);
+            typed.common.backup_eir = Some(1.0);
+            typed.common.fan_power_w = Some(400.0);
+            typed.common.airflow_m3_s_per_w = Some(4.0e-5);
+            typed.common.hysteresis_c = Some(1.0);
+            typed.hp_lockout_temp_c = Some(10.0);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.er_setpoint_offset_c = Some(0.0);
+            typed.defrost = DefrostConfig {
+                control: crate::DefrostControl::Disabled,
+                ..DefrostConfig::default()
+            };
+        });
+        let cold_env = env(18.0, 0.0, 0.0);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &cold_env).unwrap();
+        assert_eq!(eq.update_control(&cold_env), OperatingMode::HeatingER);
+        eq.step(&cold_env, Duration::from_secs(60), &mut heater_test_ports())
+            .unwrap();
+
+        // At half cycling duty the ER-only step requests 4000 W of backup
+        // plus 200 W of fan power. The 4100 W limit must shed the on/off
+        // element while retaining the 200 W blower and its delivered heat.
+        let cycling_env = env(20.6, 0.0, 0.0);
+        eq.apply_control(&ControlSignal::PowerLimit {
+            max_power_w: 4_100.0,
+            ramp_rate_w_per_s: None,
+        })
+        .unwrap();
+        eq.prepare_control(&cycling_env);
+        let preview = eq.preview_hvac_call(&cycling_env);
+
+        assert_eq!(eq.update_control(&cycling_env), OperatingMode::HeatingER);
+        let mut ports = heater_test_ports();
+        eq.step(&cycling_env, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        assert_eq!(eq.telemetry().get(tk::BACKUP_ER_KW), Some(0.0));
+        assert!(
+            (eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0) - 200.0).abs() < 1e-6,
+            "the fixture must retain the cycling blower after shedding backup"
+        );
+        assert!(
+            ports.thermal[0].sensible_gain_w > 0.0,
+            "the committing step must deliver blower heat after shedding backup"
+        );
+        assert!(
+            preview,
+            "the delivery preview must retain blower heat that survives after backup is shed"
+        );
+
+        // Below even the blower's uncapped draw, the committing step scales
+        // the remaining blower composition to the cap instead of dropping it.
+        eq.apply_control(&ControlSignal::PowerLimit {
+            max_power_w: 100.0,
+            ramp_rate_w_per_s: None,
+        })
+        .unwrap();
+        eq.prepare_control(&cycling_env);
+        let scaled_preview = eq.preview_hvac_call(&cycling_env);
+        assert_eq!(eq.update_control(&cycling_env), OperatingMode::HeatingER);
+        let mut scaled_ports = heater_test_ports();
+        eq.step(&cycling_env, Duration::from_secs(60), &mut scaled_ports)
+            .unwrap();
+        assert_eq!(eq.telemetry().get(tk::BACKUP_ER_KW), Some(0.0));
+        assert!(
+            (eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0) - 100.0).abs() < 1e-6,
+            "the remaining blower must scale to the 100 W cap"
+        );
+        assert!(scaled_ports.thermal[0].sensible_gain_w > 0.0);
+        assert!(
+            scaled_preview,
+            "the preview must retain blower heat scaled to the remaining cap"
         );
     }
 }

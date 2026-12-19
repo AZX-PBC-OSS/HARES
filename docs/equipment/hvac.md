@@ -189,8 +189,22 @@ and short-circuits to the exact linear product
 `fan_power_w_per_m3_s * q` when `q == q_design` or `q_design <= 0.0`, so
 the design point is bitwise identical (0 ULP) to the rated draw. Discrete
 multi-stage blending evaluates each bracketing stage's full-on fan power
-through the same law and blends linearly, which applies cubic scaling
-without Jensen bias.
+through the same law and blends linearly in ideal discrete multi-stage
+mode (`is_ideal_discrete`), which applies cubic scaling without Jensen
+bias. For that blend, the coil entering air's fan shaft heat uses the same
+stage-blended fan power the unit meters as electric fan draw.
+
+An absolute `fan_power_w` declaration is normalized at the unit's own
+maximum primary-stage airflow `Q_own_max = max(rated capacity, primary-stage
+capacities) * airflow_m3_s_per_w`: `fan_power_w_per_m3_s = P_abs / Q_own_max`. On a
+shared air handler whose resolved design airflow `Q_design` exceeds
+`Q_own_max`, the fan curve evaluates at the unit's own max stage as
+`P(Q_own_max) = P_abs * (Q_own_max / Q_design)^2`. Examples: a staged gas
+furnace rated at 8 kW with a 10 kW maximum stage and `P_abs = 400 W`
+normalizes to `400 / Q_own_max` and draws 400 W at 10 kW and
+`400 * 0.8^3 = 204.8 W` at 8 kW; on a shared air handler with
+`Q_design = 2 * Q_own_max` the same declaration draws
+`400 * (1/2)^2 = 100 W` at `Q_own_max`.
 
 Every forced-air typed configuration (`CentralAirConditionerConfig`,
 `RoomAcConfig`, `GasFurnaceConfig`, `ElectricFurnaceConfig`, and
@@ -227,9 +241,9 @@ Two mode-specific invariants hold across the step and both delivery
 previews:
 
 - **ER-only heating** uses the full primary heating design capacity
-  (`heating_capacities_w.last()`, never Stage 0 and never backup capacity)
-  multiplied by the part-load ratio for its airflow. `HeatingHPAndER`
-  keeps the selected compressor stage airflow.
+  (the primary-stage maximum `max(heating_capacities_w)`, never Stage 0
+  and never backup capacity) multiplied by the part-load ratio for its
+  airflow. `HeatingHPAndER` keeps the selected compressor stage airflow.
 - **Economizer and coil entering air:** the outdoor-air economizer damper
   penalty stays the linear incremental term
   `oa_flow * fan_power_w_per_m3_s` (`linear_fan_power_w`), while the
@@ -309,11 +323,16 @@ draw_w = 0                                           if rated_w <= 0 or OAT >= t
 non-negative. The runtime fractions are the final post-duty,
 post-demand-response, and post-`PowerLimit` values clamped to `[0, 1]`;
 ER-only operation has zero heating runtime fraction and therefore keeps
-the crankcase energized. The draw follows bus energization,
+the crankcase energized. During economizer free cooling, the delivered
+cooling runtime fraction scales by the residual DX load fraction, so a
+fully covered load reports zero compressor runtime fraction and keeps the
+crankcase energized. The draw follows bus energization,
 energized-fraction availability, nominal-draw accounting, and the
 resistive `(V / V0)^2` voltage response, produces zero reactive power and
 zero indoor sensible heat, and is not scaled by the served-zone
-`space_fraction`. It is reported under `CRANKCASE_KW` (SI watts) and the
+`space_fraction` while the unit is active (`space_fraction > 0.0`); a zero
+`space_fraction` holds the unit in `Standby` and draws 0 W. It is reported
+under `CRANKCASE_KW` (SI watts) and the
 verbosity-8 `Crankcase Power (kW)` column; `MAIN_POWER_KW` and COP remain
 compressor-only.
 
@@ -335,11 +354,16 @@ construction likewise defaults to 0 W because that config cannot know
 whether a paired heater owns the compressor; HPXML cooling-only resolution
 supplies the table's rated watts explicitly. A directly constructed
 cooling-only unit enables the draw with explicit `crankcase_heater_w`.
-GSHP and WSHP configurations stamp an explicit zero and reject explicit
-positive watts fail-closed at both resolution and initialization. HPXML
-`<HeatPump>` accepts both `<extension><CrankcaseHeaterPowerWatts>` and the direct
-`<CrankcaseHeaterWatts>` fallback, rejecting negative or non-finite values
-fail-closed.
+An air-source heat pump config marked `is_mini_split = true` takes the
+mini-split crankcase defaults: the 15 W / 0 C heater rating on the heating
+side, and the 0 C threshold on the cooler side. GSHP and WSHP
+configurations stamp an explicit zero and reject explicit positive watts
+fail-closed: HPXML resolution rejects at both resolution and
+initialization, while programmatic positive GSHP/WSHP watts are rejected at
+initialization. HPXML `<HeatPump>` accepts both
+`<extension><CrankcaseHeaterPowerWatts>` and the direct
+`<CrankcaseHeaterWatts>`; a present direct value takes precedence over the
+extension value, and negative or non-finite values are rejected fail-closed.
 
 `HeatPumpCommonConfig::compressor_pair_id` is the explicit physical
 compressor-pair identifier shared by a heater and cooler. HPXML resolution
@@ -349,14 +373,17 @@ is omitted), while heating-only and cooling-only heat pumps leave it
 unset. Programmatic non-overlapping defaults and single-mode units with no
 overlapping unidentified opposite-axis unit accept
 `compressor_pair_id = None`. When programmatic heat-pump heater and cooler
-thresholds overlap (`cooling_min_oat_c < crankcase_threshold_c`), both
-sides must carry explicit matching `compressor_pair_id` values: roster
-planning fails closed when a side omits the identifier or when two heaters
-or two coolers share the same identifier on the same axis. Distinct
-identifiers keep genuinely separate overlapping single-mode heat pumps
-unpaired, and an explicit half-pair (including after its partner is
-removed mid-run) remains safe. Same-zone co-location is never inferred as
-pairing; zone equality, names, ranks, and adjacency are ignored.
+thresholds overlap (`cooling_min_oat_c < crankcase_threshold_c`), an
+unmatched unit and an unidentified opposite-axis unit must carry explicit
+matching `compressor_pair_id` values to pair them, or distinct identifiers
+to declare separate physical compressors. Roster planning fails closed
+when such an overlap lacks those identifiers, or when two heaters or two
+coolers share the same identifier on the same axis. A matched pair is
+exempt from the unidentified-overlap check. Distinct identifiers keep
+genuinely separate overlapping single-mode heat pumps unpaired, and an
+explicit half-pair (including after its partner is removed mid-run) remains
+safe. Same-zone co-location is never inferred as pairing; zone equality,
+names, ranks, and adjacency are ignored.
 
 With default thresholds (cooling minimum outdoor air at or above the
 crankcase activation threshold), the companion map is empty, equipment

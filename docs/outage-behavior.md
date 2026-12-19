@@ -195,7 +195,7 @@ operation (the bus is at nominal voltage).
 | Gas / gas tankless WH | Burner + pilot keep firing; electric parasitics (draft fan, ignition controller) 0 W | Modelling simplification following OCHRE: gas water heating stays available |
 | Indirect tank | Unaffected directly | No electrical port, but its boiler force-offs (below), so loop heat stops |
 | Central AC / Room AC | Compressor + blower off; **crankcase heater 0 W** | Forced off before ModeOverride/DR handling; thermostat FSM resumes on restoration |
-| ASHP / MSHP / GSHP / WSHP heater | Compressor, ER backup, blower, defrost, pan heater off | ER off-timer bookkeeping advances as for any forced off |
+| ASHP / MSHP / GSHP / WSHP heater | Compressor, ER backup, blower, defrost, pan heater, crankcase heater off | ER off-timer bookkeeping advances as for any forced off |
 | ASHP / MSHP / GSHP cooler | As Central AC (shared cooling core); ground-loop pump off | Pump follows the compressor |
 | Electric furnace / baseboard / boiler | Elements + blower/circulator off | |
 | Gas furnace | **Off, no fuel burned** | The blower and burner controls are electric; unlike a gas WH, a forced-air furnace cannot deliver heat without power |

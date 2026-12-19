@@ -4978,17 +4978,28 @@ heat pumps disable the heater with an explicit zero and reject any explicit
 positive watts fail-closed at initialization and resolution. HPXML
 `<HeatPump>` accepts both the standard
 `<extension><CrankcaseHeaterPowerWatts>` and the direct
-`<CrankcaseHeaterWatts>` fallback, rejecting negative or non-finite values
-fail-closed.
+`<CrankcaseHeaterWatts>`; a present direct value takes precedence over the
+extension value, and negative or non-finite values are rejected
+fail-closed. HPXML rejects positive GSHP/WSHP watts at both resolution and
+initialization, while programmatic positive GSHP/WSHP watts are rejected at
+initialization. An air-source heat pump config marked `is_mini_split = true`
+takes the mini-split crankcase defaults (15 W / 0 C on the heating side and
+the 0 C threshold on the cooler side).
 
-`HeatPumpHeater` evaluates the draw with the final post-duty,
-post-demand-response and post-`PowerLimit` compressor runtime fraction
+During economizer free cooling, the delivered cooling runtime fraction
+scales by the residual DX load fraction (zero when the economizer covers
+the entire stage load), so a fully covered step reports the compressor off
+and keeps the crankcase energized. `HeatPumpHeater` evaluates the draw
+with the final post-duty, post-demand-response and post-`PowerLimit`
+compressor runtime fraction
 (ER-only operation has a zero heating runtime fraction, so the crankcase
 remains energized, matching the EnergyPlus compressor lockout). The draw
 follows bus energization, energized-fraction availability, nominal-draw
 accounting and the resistive `(V / V0)^2` voltage response, contributes
 zero reactive power and zero indoor sensible heat, and is not scaled by
-the served-zone `space_fraction`. It publishes `CRANKCASE_KW` telemetry in
+the served-zone `space_fraction` while the unit is active
+(`space_fraction > 0.0`); a zero `space_fraction` holds the unit in
+`Standby` and draws 0 W. It publishes `CRANKCASE_KW` telemetry in
 SI watts and a verbosity-8 `Crankcase Power (kW)` column; `MAIN_POWER_KW`
 and COP remain compressor-only.
 
@@ -5008,9 +5019,11 @@ start of `compute_step` so an early return cannot leak it into a later
 step. Pairing uses only the explicit `compressor_pair_id` hook; zone
 equality, names, ranks and adjacency are never inferred. Two same-axis
 units sharing one non-empty identifier fail closed, and an overlapping
-heater/cooler pair with an unidentified side fails closed naming the need
-for explicit matching identifiers or distinct identifiers for separate
-physical compressors. Non-overlapping defaults, single-mode units with no
+heater/cooler pair fails closed naming the need for explicit matching
+identifiers or distinct identifiers for separate physical compressors only
+when an unidentified opposite-axis unit has no matched counterpart. A
+matched pair is exempt from the unidentified-overlap failure. Non-overlapping
+defaults, single-mode units with no
 overlapping unidentified opposite-axis unit, and explicit half-pairs
 (including after a partner is removed mid-run) remain accepted without cost.
 
@@ -5032,9 +5045,11 @@ with explicit multiplication (no `powi`) and an exact bitwise linear
 short-circuit at `q == q_design` (and while `q_design <= 0.0`), so a
 single-speed unit or a paired unit at its shared design point keeps its
 rated draw at 0 ULP. Non-positive flow or specific fan power returns zero.
+In ideal discrete multi-stage mode (`is_ideal_discrete`),
 `blend_discrete_stage_fan_power_w` evaluates each bracketing stage's
-full-on fan power through the same law and blends linearly, so discrete
-multi-stage staging inherits cubic scaling without Jensen bias.
+full-on fan power through the same law and blends linearly, so that staged
+path inherits cubic scaling without Jensen bias; the coil entering air's
+fan shaft heat uses the same blended fan power the unit meters.
 
 Every forced-air typed config (`CentralAirConditionerConfig`,
 `RoomAcConfig`, `GasFurnaceConfig`, `ElectricFurnaceConfig` and
@@ -5061,13 +5076,23 @@ evidence. Missing, unpaired or ambiguous identities fall back to each
 unit's own maximum airflow, and an explicit
 caller `design_airflow_m3_s` always wins over the derived value.
 
+An absolute `fan_power_w` declaration is normalized at the unit's own
+maximum primary-stage airflow, `Q_own_max = max(rated capacity,
+primary-stage capacities) * airflow_m3_s_per_w`, as
+`fan_power_w_per_m3_s = P_abs / Q_own_max`. On a
+shared air handler with `Q_design > Q_own_max`, the fan curve evaluates at
+the unit's own max stage as `P(Q_own_max) = P_abs * (Q_own_max /
+Q_design)^2` (for example, a staged furnace rated 8 kW with a 10 kW top
+stage and `P_abs = 400 W` draws 400 W at 10 kW and 204.8 W at 8 kW; with
+`Q_design = 2 * Q_own_max` it draws 100 W at `Q_own_max`).
+
 During ER-only heating, the indoor fans size their airflow from the full
-primary heating design capacity
-(`heating_capacities_w.last()`, never Stage 0 and never backup capacity)
-multiplied by the part-load ratio, consistently in the step and in both
-delivery previews; during `HeatingHPAndER` the selected compressor stage
-airflow governs. The economizer outdoor-air damper penalty remains the
-linear incremental term `oa_flow * fan_power_w_per_m3_s`
+primary heating design capacity (`max(heating_capacities_w)`, never Stage 0
+and never backup capacity) multiplied by the part-load ratio, consistently
+in the step and in both delivery previews; during `HeatingHPAndER` the
+selected compressor stage airflow governs. The economizer outdoor-air
+damper penalty remains the linear incremental term
+`oa_flow * fan_power_w_per_m3_s`
 (`linear_fan_power_w`) so the cubic law is not applied across the combined
 coil and damper flow, while the cooling coil's entering-air shaft heat
 routes through the cubic `fan_power_w`. `design_airflow_m3_s` is immutable

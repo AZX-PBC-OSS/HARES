@@ -300,8 +300,9 @@ impl Equipment for ElectricFurnace {
             airflow_m3_s,
         )?;
         // The SI specific fan power wins over the absolute `fan_power_w`.
-        // Normalize an absolute-only declaration at the unit's own rated
-        // airflow so the shared design point follows the same cubic law.
+        // The single-stage unit's maximum primary-stage airflow is its rated
+        // airflow; normalize an absolute-only declaration there so the shared
+        // design point follows the same cubic law.
         if typed.fan_power_w_per_m3_s.is_none()
             && let Some(fan_power_w) = typed.fan_power_w
         {
@@ -1041,13 +1042,14 @@ impl Equipment for GasFurnace {
             own_max_airflow_m3_s,
         )?;
         // The SI specific fan power wins over the absolute `fan_power_w`.
-        // Normalize an absolute-only declaration at the unit's own rated
-        // airflow so the shared design point follows the same cubic law.
+        // Normalize an absolute-only declaration at the unit's own
+        // maximum primary-stage airflow so the shared design point follows
+        // the same cubic law.
         if typed.fan_power_w_per_m3_s.is_none()
             && let Some(fan_power_w) = typed.fan_power_w
         {
-            self.hvac.config.fan_power_w_per_m3_s = if rated_airflow_m3_s > 0.0 {
-                fan_power_w.max(0.0) / rated_airflow_m3_s
+            self.hvac.config.fan_power_w_per_m3_s = if own_max_airflow_m3_s > 0.0 {
+                fan_power_w.max(0.0) / own_max_airflow_m3_s
             } else {
                 0.0
             };
@@ -4792,8 +4794,8 @@ mod tests {
         let fan_w =
             fan_power_after_heating_step(GasFurnace::new(config.clone()), &config, &environment);
         assert!(
-            (fan_w - 256.0).abs() < 1e-6,
-            "400 W at 80% of the 10 kW top-stage design airflow must become 256 W, got {fan_w} W"
+            (fan_w - 400.0 * 0.8_f64.powi(3)).abs() < 1e-6,
+            "400 W at 80% of the 10 kW top-stage design airflow must become 204.8 W, got {fan_w} W"
         );
 
         let below_stage = GasFurnaceConfig {
@@ -4811,6 +4813,42 @@ mod tests {
             .init(&config, &environment)
             .expect_err("design airflow below the top primary stage must fail closed");
         assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+    }
+
+    #[test]
+    fn staged_gas_furnace_normalizes_absolute_fan_power_to_own_max_stage_airflow() {
+        let environment = env(18.0);
+        let typed = GasFurnaceConfig {
+            capacity_w: 8_000.0,
+            number_of_speeds: 2,
+            stage_heating_capacities_w: Some(vec![4_000.0, 10_000.0]),
+            stage_heating_eirs: Some(vec![1.25, 1.25]),
+            fan_power_w: Some(400.0),
+            ..gf_config(8_000.0, 0.8)
+                .typed::<GasFurnaceConfig>()
+                .expect("gas furnace config deserializes")
+        };
+        let config = EquipmentConfig::from_typed(
+            "GF-STAGED-NORM".to_string(),
+            "Gas Furnace".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut furnace = GasFurnace::new(config.clone());
+        furnace.init(&config, &environment).unwrap();
+
+        let own_max_airflow_m3_s = 10_000.0 * crate::hvac::AIRFLOW_HEATING_M3_S_PER_W;
+        let design_fan_w = furnace.hvac.fan_power_w(own_max_airflow_m3_s);
+        assert!(
+            (design_fan_w - 400.0).abs() < 1e-9,
+            "absolute fan_power_w must equal 400 W at own-maximum stage design airflow: got {design_fan_w} W"
+        );
+        let rated_fan_w = fan_power_after_heating_step(furnace, &config, &environment);
+        let expected_rated_w = 400.0 * 0.8_f64.powi(3);
+        assert!(
+            (rated_fan_w - expected_rated_w).abs() < 1e-6,
+            "8 kW rated airflow at 80% of 10 kW design airflow must follow the cubic law ({expected_rated_w} W): got {rated_fan_w} W"
+        );
     }
 
     #[test]

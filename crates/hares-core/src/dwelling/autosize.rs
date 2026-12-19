@@ -51,7 +51,10 @@ use hares_input::{
     Building, DesignConditions, EquipmentSpec,
     hpxml::{
         rebuild_wh_typed_config,
-        resolve_hvac::{DuctDseParams, rebuild_hvac_typed_config},
+        resolve_hvac::{
+            DuctDseParams, deferred_dx_resolved_fields, merge_rebuilt_typed_config,
+            rebuild_hvac_typed_config,
+        },
     },
 };
 use hares_physics::ashrae152::design_temperatures_f;
@@ -314,29 +317,6 @@ fn preserve_typed_config_field(spec: &mut EquipmentSpec, field: &str) {
         });
     if let Some(value) = value {
         spec.parameters.entry(field.to_string()).or_insert(value);
-    }
-}
-
-/// Carry a typed stage array into the indexed parameter spelling the furnace
-/// rebuild reads, replacing any stale indices from the prior ladder.
-fn preserve_typed_stage_array(spec: &mut EquipmentSpec, field: &str, raw_prefix: &str) {
-    preserve_typed_config_field(spec, field);
-    let Some(values) = spec
-        .parameters
-        .get(field)
-        .and_then(Value::as_array)
-        .cloned()
-    else {
-        return;
-    };
-    let indexed_prefix = format!("{raw_prefix}_");
-    spec.parameters.retain(|key, _| {
-        !key.strip_prefix(&indexed_prefix)
-            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-    });
-    for (index, value) in values.into_iter().enumerate() {
-        spec.parameters
-            .insert(format!("{raw_prefix}_{index}"), value);
     }
 }
 
@@ -821,21 +801,14 @@ pub(crate) fn autosize_equipment_capacities(
         // spec in place would run autosized parameters through
         // placeholder-capacity equipment.
         if had_typed_config || had_autosize_flags {
-            // The parameter bag normally carries this override from the Python
-            // constructor or typed-spec builder. A caller-supplied typed config
-            // is also a supported construction path, so retain its override when
-            // the bag does not duplicate it. `eir` is the resistance heater's
-            // direct energy input ratio, which the resolver reads ahead of the
-            // appliance efficiency, so a caller-declared value survives the
-            // capacity rebuild without an efficiency round-trip. It is carried
-            // only for the resistance classes; the DX classes resolve `eir`
-            // against their rating in the DX parameter materializer.
+            // Carry only the bag inputs the parameter-bag rebuild needs to
+            // compute autosized capacity, ratings, and airflow. Caller
+            // typed fields are merged onto the previous payload below
+            // instead of being round-tripped through the bag and a
+            // hand-maintained preserve list.
             if is_electric_resistance_heating(spec) {
                 preserve_typed_config_field(spec, "eir");
             }
-            preserve_typed_config_field(spec, "fan_power_w");
-            preserve_typed_config_field(spec, "fan_power_w_per_cfm");
-            preserve_typed_config_field(spec, "fan_power_w_per_m3_s");
             // A rated CFM declaration is normalized again after autosizing;
             // retaining the old specific airflow would freeze the placeholder
             // capacity into the rebuilt config. A direct typed override wins.
@@ -849,34 +822,7 @@ pub(crate) fn autosize_equipment_capacities(
                 preserve_typed_config_field(spec, "airflow_m3_s_per_w");
                 preserve_typed_config_field(spec, "duct_airflow_m3_s_per_w");
             }
-            preserve_typed_config_field(spec, "charge_defect_ratio");
             preserve_typed_config_field(spec, "number_of_speeds");
-            if spec.name == "Gas Furnace" {
-                // Ratio ladders also scale from the autosized rated capacity.
-                // Preserve absolute typed stages only when no ratio owns them.
-                if !spec
-                    .parameters
-                    .contains_key("heating_capacity_ratio_stage_0")
-                    || spec
-                        .typed_overrides
-                        .contains_key("stage_heating_capacities_w")
-                {
-                    preserve_typed_stage_array(
-                        spec,
-                        "stage_heating_capacities_w",
-                        "heating_capacity_w_stage",
-                    );
-                }
-                preserve_typed_stage_array(spec, "stage_heating_eirs", "heating_eir_stage");
-            }
-            preserve_typed_config_field(spec, "design_airflow_m3_s");
-            preserve_typed_config_field(spec, "compressor_pair_id");
-            preserve_typed_config_field(spec, "crankcase_heater_w");
-            preserve_typed_config_field(spec, "crankcase_heater_threshold_c");
-            preserve_typed_config_field(spec, "crankcase_capacity_curve_coeffs");
-            preserve_typed_config_field(spec, "min_oat_cooling_c");
-            preserve_typed_config_field(spec, "is_mini_split");
-            preserve_typed_config_field(spec, "secondary_pf");
             // A combustion furnace or boiler carries its fuel through the
             // capacity rebuild. Other typed configs also have fuel fields
             // with different rebuild semantics, so scope the carry to the
@@ -884,22 +830,84 @@ pub(crate) fn autosize_equipment_capacities(
             if matches!(spec.name.as_str(), "Gas Furnace" | "Gas Boiler") {
                 preserve_typed_config_field(spec, "fuel_type");
             }
-            let electrical_bus_id = spec
-                .typed_config
-                .as_ref()
-                .map(|config| config.electrical_bus_id);
+            let previous_config = spec.typed_config.clone();
             let mut rebuilt =
                 rebuild_hvac_typed_config(&spec.name, &spec.parameters, &ctx.duct_params).map_err(
                     |e| hares_types::HaresError::Dwelling(format!("autosize rebuild: {e}")),
                 )?;
-            if let Some(bus_id) = electrical_bus_id {
-                rebuilt.electrical_bus_id = bus_id;
-            }
             // Preserve the spec's canonical instance name: the rebuild is
             // keyed on the class name (`spec.name`), so without this a
             // multi-instance spec would lose its "#N" identity here.
             rebuilt.name = spec.effective_instance_name().to_string();
-            spec.typed_config = Some(rebuilt);
+            spec.typed_config = Some(if let Some(previous) = previous_config.as_ref() {
+                let mut resolved_keys: Vec<&str> = Vec::new();
+                if needs_heating || needs_cooling {
+                    resolved_keys.push("capacity_w");
+                }
+                if needs_heating {
+                    resolved_keys.push("heating_capacity_w");
+                }
+                if needs_cooling {
+                    resolved_keys.push("cooling_capacity_w");
+                }
+                if needs_backup {
+                    resolved_keys.push("backup_capacity_w");
+                }
+                resolved_keys.extend_from_slice(&[
+                    "fraction_load_served",
+                    "fraction_heating_load_served",
+                    "fraction_cooling_load_served",
+                ]);
+                if let Some(dx_fields) =
+                    deferred_dx_resolved_fields(&spec.name, needs_heating, needs_cooling)
+                {
+                    resolved_keys.extend(dx_fields);
+                }
+                if spec.name == "Gas Furnace"
+                    && spec
+                        .parameters
+                        .contains_key("heating_capacity_ratio_stage_0")
+                    && !spec
+                        .typed_overrides
+                        .contains_key("stage_heating_capacities_w")
+                {
+                    resolved_keys.push("stage_heating_capacities_w");
+                }
+                // Ground- and water-source classes do not use the
+                // programmatic DX resolver, but their HPXML ratio ladders
+                // still scale from the autosized scalar capacity.
+                let ratio_stage = match spec.name.as_str() {
+                    "GSHP Heater" | "WSHP Heater" if needs_heating => Some((
+                        "heating_capacity_ratio_stage_0",
+                        "stage_heating_capacities_w",
+                    )),
+                    "GSHP Cooler" | "WSHP Cooler" if needs_cooling => Some((
+                        "cooling_capacity_ratio_stage_0",
+                        "stage_cooling_capacities_w",
+                    )),
+                    _ => None,
+                };
+                if let Some((ratio_key, stage_key)) = ratio_stage
+                    && spec.parameters.contains_key(ratio_key)
+                {
+                    resolved_keys.push(stage_key);
+                }
+                if has_rated_cfm && !has_airflow_override {
+                    resolved_keys.push("airflow_m3_s_per_w");
+                }
+                let mut duct_keys: Vec<&str> = Vec::new();
+                if has_rated_cfm && !has_airflow_override {
+                    duct_keys.push("duct_airflow_m3_s_per_w");
+                }
+                if ctx.duct_params.has_duct_zone_type() {
+                    duct_keys.extend_from_slice(&["dse_cool", "dse_heat", "duct_zone_id"]);
+                }
+                merge_rebuilt_typed_config(previous, &rebuilt, &resolved_keys, &duct_keys).map_err(
+                    |e| hares_types::HaresError::Dwelling(format!("autosize rebuild: {e}")),
+                )?
+            } else {
+                rebuilt
+            });
         }
     }
 
@@ -2685,6 +2693,506 @@ mod tests {
             "rated CFM must be normalized against the autosized capacity: \
              expected {expected_airflow}, got {airflow}"
         );
+    }
+
+    #[test]
+    fn autosize_rebuild_preserves_unlisted_scalar_and_nested_typed_fields() {
+        let mut specs = vec![
+            typed_autosize_spec(
+                "Air Conditioner",
+                "autosize_cooling",
+                json!({
+                    "capacity_w": 12_000.0,
+                    "eir": 0.25,
+                    "zone_id": 1,
+                    "startup_cd": 0.12,
+                    "min_oat_compressor_cooling_c": 4.0,
+                    "duct": {
+                        "dse_cool": 0.82,
+                        "duct_zone_id": 2
+                    },
+                    "economizer": {
+                        "changeover_setpoint_c": 13.5,
+                        "damper": {
+                            "minimum_oa_flow_m3_s": 0.04,
+                            "design_oa_flow_m3_s": 0.35,
+                            "max_oa_dew_point_c": 28.0,
+                            "min_oa_temp_c": -15.0
+                        }
+                    }
+                }),
+            ),
+            typed_autosize_spec(
+                "Room AC",
+                "autosize_cooling",
+                json!({
+                    "capacity_w": 3_500.0,
+                    "eir": 0.30,
+                    "zone_id": 1,
+                    "startup_cd": 0.18,
+                    "min_oat_compressor_cooling_c": 2.5
+                }),
+            ),
+            typed_autosize_spec(
+                "ASHP Heater",
+                "autosize_heating",
+                json!({
+                    "heating_capacity_w": 10_000.0,
+                    "heating_eir": 0.33,
+                    "backup_capacity_w": 5_000.0,
+                    "zone_id": 1,
+                    "defrost_control": "Timed",
+                    "defrost_strategy": "Resistive",
+                    "defrost_power_w": 350.0,
+                    "duct": {
+                        "dse_heat": 0.85,
+                        "duct_zone_id": 2
+                    }
+                }),
+            ),
+        ];
+        specs[1].parameters.insert("eir".to_string(), json!(0.30));
+        let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
+            .expect("the shipped defaults tree loads");
+        for spec in &mut specs {
+            hares_input::resolve_dx_spec_with_defaults(spec, &defaults, &mut Vec::new())
+                .expect("the typed autosized spec resolves");
+        }
+
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+            .expect("the typed equipment autosizes");
+
+        fn payload_of(spec: &EquipmentSpec) -> &serde_json::Value {
+            match &spec
+                .typed_config
+                .as_ref()
+                .expect("autosizing produces a typed config")
+                .payload
+            {
+                hares_equipment::ConfigPayload::Typed { data, .. } => data,
+                _ => panic!("the autosized config must stay typed"),
+            }
+        }
+
+        let ac = payload_of(&specs[0]);
+        assert_eq!(
+            ac.get("startup_cd"),
+            Some(&json!(0.12)),
+            "Air Conditioner must retain startup_cd across autosize rebuild"
+        );
+        assert_eq!(
+            ac.get("min_oat_compressor_cooling_c"),
+            Some(&json!(4.0)),
+            "Air Conditioner must retain min_oat_compressor_cooling_c across autosize rebuild"
+        );
+        assert_eq!(
+            ac["economizer"].get("changeover_setpoint_c"),
+            Some(&json!(13.5)),
+            "Air Conditioner must retain nested economizer config across autosize rebuild"
+        );
+        assert_eq!(
+            ac["duct"].get("dse_cool"),
+            Some(&json!(0.82)),
+            "Air Conditioner must retain nested duct.dse_cool across autosize rebuild"
+        );
+        assert_eq!(
+            ac["duct"].get("duct_zone_id"),
+            Some(&json!(2)),
+            "Air Conditioner must retain nested duct.duct_zone_id across autosize rebuild"
+        );
+
+        let rac = payload_of(&specs[1]);
+        assert_eq!(
+            rac.get("startup_cd"),
+            Some(&json!(0.18)),
+            "Room AC must retain startup_cd across autosize rebuild"
+        );
+        assert_eq!(
+            rac.get("min_oat_compressor_cooling_c"),
+            Some(&json!(2.5)),
+            "Room AC must retain min_oat_compressor_cooling_c across autosize rebuild"
+        );
+
+        let hp = payload_of(&specs[2]);
+        assert_eq!(
+            hp.get("defrost_control"),
+            Some(&json!("Timed")),
+            "ASHP Heater must retain defrost_control across autosize rebuild"
+        );
+        assert_eq!(
+            hp.get("defrost_strategy"),
+            Some(&json!("Resistive")),
+            "ASHP Heater must retain defrost_strategy across autosize rebuild"
+        );
+        assert_eq!(
+            hp.get("defrost_power_w"),
+            Some(&json!(350.0)),
+            "ASHP Heater must retain defrost_power_w across autosize rebuild"
+        );
+        assert_eq!(
+            hp["duct"].get("dse_heat"),
+            Some(&json!(0.85)),
+            "ASHP Heater must retain nested duct.dse_heat across autosize rebuild"
+        );
+        assert_eq!(
+            hp["duct"].get("duct_zone_id"),
+            Some(&json!(2)),
+            "ASHP Heater must retain nested duct.duct_zone_id across autosize rebuild"
+        );
+    }
+
+    #[test]
+    fn autosize_rebuild_preserves_axis_outside_each_heat_pump_rebuild() {
+        let mut specs = vec![
+            typed_autosize_spec(
+                "ASHP Heater",
+                "autosize_heating",
+                json!({
+                    "heating_capacity_w": 10_000.0,
+                    "heating_eir": 0.33,
+                    "cooling_capacity_w": 9_000.0,
+                    "cooling_eir": 0.25,
+                    "stage_cooling_capacities_w": [4_500.0, 10_800.0],
+                    "stage_cooling_eirs": [0.30, 0.20],
+                    "zone_id": 1
+                }),
+            ),
+            typed_autosize_spec(
+                "ASHP Cooler",
+                "autosize_cooling",
+                json!({
+                    "cooling_capacity_w": 10_000.0,
+                    "cooling_eir": 0.25,
+                    "heating_capacity_w": 9_000.0,
+                    "heating_eir": 0.40,
+                    "stage_heating_capacities_w": [4_500.0, 10_800.0],
+                    "stage_heating_eirs": [0.50, 0.30],
+                    "zone_id": 1
+                }),
+            ),
+        ];
+        let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
+            .expect("the shipped defaults tree loads");
+        for spec in &mut specs {
+            let other_axis_flag = if spec.name == "ASHP Heater" {
+                "autosize_cooling"
+            } else {
+                "autosize_heating"
+            };
+            spec.parameters
+                .insert(other_axis_flag.to_string(), json!(true));
+            hares_input::resolve_dx_spec_with_defaults(spec, &defaults, &mut Vec::new())
+                .expect("the typed autosized spec resolves");
+        }
+
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+            .expect("the typed equipment autosizes");
+
+        for spec in &specs {
+            let hares_equipment::ConfigPayload::Typed { data, .. } = &spec
+                .typed_config
+                .as_ref()
+                .expect("autosizing produces a typed config")
+                .payload
+            else {
+                panic!("the autosized config stays typed")
+            };
+            if spec.name == "ASHP Heater" {
+                assert_eq!(
+                    data.get("cooling_capacity_w"),
+                    spec.parameters.get("cooling_capacity_w"),
+                    "the autosized cooling scalar must update"
+                );
+                assert_eq!(data.get("cooling_eir"), Some(&json!(0.25)));
+                assert_eq!(
+                    data.get("stage_cooling_capacities_w"),
+                    Some(&json!([4_500.0, 10_800.0]))
+                );
+                assert_eq!(data.get("stage_cooling_eirs"), Some(&json!([0.30, 0.20])));
+            } else {
+                assert_eq!(
+                    data.get("heating_capacity_w"),
+                    spec.parameters.get("heating_capacity_w"),
+                    "the autosized heating scalar must update"
+                );
+                assert_eq!(data.get("heating_eir"), Some(&json!(0.40)));
+                assert_eq!(
+                    data.get("stage_heating_capacities_w"),
+                    Some(&json!([4_500.0, 10_800.0]))
+                );
+                assert_eq!(data.get("stage_heating_eirs"), Some(&json!([0.50, 0.30])));
+            }
+        }
+    }
+
+    #[test]
+    fn autosize_rebuild_rescales_ground_and_water_source_ratio_ladders() {
+        let mut specs = vec![
+            typed_autosize_spec(
+                "GSHP Heater",
+                "autosize_heating",
+                json!({
+                    "heating_capacity_w": 8_000.0,
+                    "heating_eir": 0.33,
+                    "number_of_speeds": 2,
+                    "stage_heating_capacities_w": [4_000.0, 10_000.0],
+                    "stage_heating_eirs": [0.40, 0.25],
+                    "zone_id": 1
+                }),
+            ),
+            typed_autosize_spec(
+                "WSHP Cooler",
+                "autosize_cooling",
+                json!({
+                    "cooling_capacity_w": 8_000.0,
+                    "cooling_eir": 0.25,
+                    "number_of_speeds": 2,
+                    "stage_cooling_capacities_w": [4_000.0, 10_000.0],
+                    "stage_cooling_eirs": [0.30, 0.20],
+                    "zone_id": 1
+                }),
+            ),
+        ];
+        for spec in &mut specs {
+            let (capacity_key, ratio_prefix) = if spec.name == "GSHP Heater" {
+                ("heating_capacity_w", "heating_capacity_ratio_stage")
+            } else {
+                ("cooling_capacity_w", "cooling_capacity_ratio_stage")
+            };
+            spec.parameters
+                .insert(capacity_key.to_string(), json!(8_000.0));
+            spec.parameters
+                .insert(format!("{ratio_prefix}_0"), json!(0.5));
+            spec.parameters
+                .insert(format!("{ratio_prefix}_1"), json!(1.25));
+        }
+
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+            .expect("the typed equipment autosizes");
+
+        for spec in &specs {
+            let heating = spec.name == "GSHP Heater";
+            let capacity_key = if heating {
+                "heating_capacity_w"
+            } else {
+                "cooling_capacity_w"
+            };
+            let stage_key = if heating {
+                "stage_heating_capacities_w"
+            } else {
+                "stage_cooling_capacities_w"
+            };
+            let capacity_w = spec.parameters[capacity_key]
+                .as_f64()
+                .expect("autosized capacity");
+            assert_ne!(capacity_w, 8_000.0, "the fixture must change capacity");
+            let hares_equipment::ConfigPayload::Typed { data, .. } = &spec
+                .typed_config
+                .as_ref()
+                .expect("autosizing produces a typed config")
+                .payload
+            else {
+                panic!("the autosized config stays typed")
+            };
+            assert_eq!(
+                data.get(stage_key),
+                Some(&json!([capacity_w * 0.5, capacity_w * 1.25])),
+                "{} must rescale its ratio ladder to the autosized capacity",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn autosize_rebuild_merges_duct_updates_onto_previous_config_and_metadata() {
+        use hares_input::hpxml::building::{DuctLocation, DuctSystem, DuctType};
+        use hares_input::hpxml::resolve_hvac::compute_duct_dse_params;
+        use hares_input::hpxml::{Zone, ZoneType};
+
+        let mut spec = typed_autosize_spec(
+            "Air Conditioner",
+            "autosize_cooling",
+            json!({
+                "capacity_w": 12_000.0,
+                "eir": 0.25,
+                "zone_id": 1,
+                "duct": {
+                    "dse_cool": 0.82,
+                    "duct_zone_id": 2,
+                    "duct_supply_area_m2": 123.0
+                }
+            }),
+        );
+        let reconciliation = hares_equipment::SetpointReconciliation {
+            day: "weekday".to_string(),
+            original_heating_c: [21.0; 24],
+            original_cooling_c: [24.0; 24],
+            adjusted_heating_c: [20.5; 24],
+            adjusted_cooling_c: [24.5; 24],
+        };
+        let zip = hares_physics::zip::ZipLoad {
+            pf: 0.91,
+            ..hares_physics::zip::ZipLoad::constant_power()
+        };
+        {
+            let config = spec.typed_config.as_mut().expect("typed config");
+            config.setpoints_reconciled = Some(vec![reconciliation.clone()]);
+            config.zip = Some(zip);
+            config.electrical_bus_id = hares_types::BusId(7);
+        }
+        let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
+            .expect("the shipped defaults tree loads");
+        hares_input::resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+            .expect("the typed autosized spec resolves");
+
+        let mut building = minimal_building();
+        building.zones.push(Zone {
+            zone_type: ZoneType::Attic,
+            floor_area_m2: Some(100.0),
+            volume_m3: Some(250.0),
+            height_m: Some(2.5),
+            hpxml_location: None,
+            attached_wall_ids: Vec::new(),
+            duct_systems: vec![DuctSystem {
+                id: "supply".to_string(),
+                leakage_fraction: Some(0.1),
+                leakage_cfm25: None,
+                insulation_r_value_m2_k_w: Some(1.0),
+                surface_area_m2: Some(20.0),
+                location: DuctLocation::OutsideConditionedSpace,
+                duct_type: DuctType::Supply,
+            }],
+            vented: true,
+            ventilation_ach: None,
+            ventilation_sla: None,
+        });
+        let duct_params =
+            compute_duct_dse_params(&building, None).expect("the attic duct measurements resolve");
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 39.74,
+            weather_lon: -104.87,
+            weather_elevation_m: 0.0,
+            duct_params,
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        let mut raw_spec = typed_autosize_spec(
+            "Air Conditioner",
+            "autosize_cooling",
+            json!({"capacity_w": 12_000.0, "eir": 0.25, "zone_id": 1}),
+        );
+        raw_spec.instance_name = Some("Raw autosized AC".to_string());
+        raw_spec.parameters.insert("eir".to_string(), json!(0.25));
+        raw_spec.parameters.insert("zone_id".to_string(), json!(1));
+        {
+            let config = raw_spec.typed_config.as_mut().expect("raw config");
+            config.payload = hares_equipment::ConfigPayload::default();
+            config.setpoints_reconciled = Some(vec![reconciliation.clone()]);
+            config.zip = Some(zip);
+            config.electrical_bus_id = hares_types::BusId(9);
+        }
+        let mut specs = vec![spec, raw_spec];
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE)
+            .expect("the typed equipment autosizes");
+
+        let expected =
+            rebuild_hvac_typed_config(&specs[0].name, &specs[0].parameters, &ctx.duct_params)
+                .expect("the rebuilt config supplies the autosized duct result");
+        let hares_equipment::ConfigPayload::Typed {
+            data: expected_data,
+            ..
+        } = expected.payload
+        else {
+            panic!("the rebuilt config stays typed")
+        };
+        let config = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing produces a typed config");
+        let hares_equipment::ConfigPayload::Typed { data, .. } = &config.payload else {
+            panic!("the autosized config stays typed")
+        };
+        assert_eq!(
+            data["duct"].get("dse_cool"),
+            expected_data["duct"].get("dse_cool"),
+            "the autosized ASHRAE 152 DSE must replace the placeholder value"
+        );
+        assert_ne!(
+            data["duct"].get("dse_cool"),
+            Some(&json!(0.82)),
+            "the fixture must distinguish the recomputed DSE from its placeholder"
+        );
+        assert_eq!(
+            data["duct"].get("duct_zone_id"),
+            expected_data["duct"].get("duct_zone_id"),
+            "the rebuilt duct-loss zone must replace the placeholder zone"
+        );
+        assert_eq!(
+            data["duct"].get("duct_supply_area_m2"),
+            Some(&json!(123.0)),
+            "unrelated caller-supplied duct fields must survive the overlay"
+        );
+        assert_eq!(
+            config.setpoints_reconciled,
+            Some(vec![reconciliation.clone()])
+        );
+        assert_eq!(config.zip, Some(zip));
+        assert_eq!(config.electrical_bus_id, hares_types::BusId(7));
+        let raw_config = specs[1]
+            .typed_config
+            .as_ref()
+            .expect("the raw-payload spec rebuilds as typed");
+        assert_eq!(raw_config.setpoints_reconciled, Some(vec![reconciliation]));
+        assert_eq!(raw_config.zip, Some(zip));
+        assert_eq!(raw_config.electrical_bus_id, hares_types::BusId(9));
     }
 
     /// A direct `eir` carried only by a typed, autosized resistance-heating

@@ -3101,12 +3101,19 @@ the references' differing scopes.
   ambiguous or unpaired
   identities fall back to each unit's own maximum. An explicit
   `design_airflow_m3_s` override wins and is validated fail-closed against
-  the unit's own maximum primary airflow. ER-only heating uses the full
-  primary heating design airflow across the step and both delivery
-  previews, while `HeatingHPAndER` keeps the selected compressor stage
-  airflow. The economizer OA damper penalty keeps its linear incremental
-  form, the cooling coil's entering-air shaft heat uses the cubic law, and
-  discrete multi-stage fan blending evaluates each stage through the cubic
+  the unit's own maximum primary airflow. An absolute `fan_power_w` is
+  normalized at that maximum primary-stage airflow as
+  `fan_power_w_per_m3_s = P_abs / Q_own_max`; on a shared air handler with
+  `Q_design > Q_own_max`, `P(Q_own_max) = P_abs * (Q_own_max / Q_design)^2`
+  (for example, 400 W on a 10 kW top-stage furnace with an 8 kW rated
+  stage draws 400 W at 10 kW and 204.8 W at 8 kW; with
+  `Q_design = 2 * Q_own_max` it draws 100 W at `Q_own_max`). ER-only heating
+  uses the full primary heating design airflow (`max(heating_capacities_w)`
+  across the step and both delivery previews), while `HeatingHPAndER` keeps
+  the selected compressor stage airflow. The economizer OA damper penalty
+  keeps its linear incremental form, the cooling coil's entering-air shaft
+  heat uses the cubic law, and ideal discrete multi-stage
+  (`is_ideal_discrete`) fan blending evaluates each stage through the cubic
   law before blending.
 - **Justification:** class (a). EnergyPlus and OpenStudio-HPXML are the
   authoritative fan and unitary-system references: a centrifugal blower's
@@ -3131,6 +3138,10 @@ the references' differing scopes.
   power from 1.0702 to 0.9210 kW and actual HVAC energy from 59.3228 to
   59.2372 kWh against the unchanged OCHRE reference. On the Python OCHRE
   parity run the 24 h HARES heating record moves 24.4770 to 24.3841 kWh.
+  The economizer post-DX runtime-fraction fix re-captured
+  `economizer_shoulder_season` again (gross 344.82 kWh, cooling COP
+  1.530, cooling seasonal EER 5.221), leaving the other manifests
+  identical.
 - **Pinning tests:** `crates/hares-equipment/src/hvac/staging.rs` (cubic
   scaling, 0-ULP design identity, zero guards, discrete blending),
   `crates/hares-equipment/src/hvac/air_conditioner.rs` (fail-closed
