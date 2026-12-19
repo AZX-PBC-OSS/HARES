@@ -1837,7 +1837,7 @@ mod tests {
         }
         let mut homes = Vec::new();
         collect_homes(&resstock, &mut homes);
-        assert_eq!(homes.len(), 24, "the ResStock 2025.1 corpus size is pinned");
+        assert_eq!(homes.len(), 20, "the ResStock 2025.1 corpus size is pinned");
 
         let defaults = Arc::new(
             ParsedDefaults::parse(&DefaultsSource::directory(
@@ -1904,7 +1904,7 @@ mod tests {
         }
         assert_eq!(
             histogram,
-            BTreeMap::from([(100, 11), (125, 7), (200, 5), (300, 1)])
+            BTreeMap::from([(100, 10), (125, 4), (200, 5), (300, 1)])
         );
     }
 }

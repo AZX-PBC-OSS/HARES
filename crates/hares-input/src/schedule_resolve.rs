@@ -2330,15 +2330,18 @@ fn resolve_power_schedule_tier(
 ///   above, and its `ochre/defaults/Default Schedule Parameters.csv` is
 ///   the tier-3 data file (sha256 and sources on
 ///   [`DEFAULT_SCHEDULES_CSV`]).
-/// - The four OS-HPXML v1.12.0 reference sources vendored byte-identical
-///   at the repo root (sha256): `hotwater_appliances.rb`
-///   6e1eff6f0e58cd02818e00b29b88dd99a4900ed86bc3933905bd1ca0caa0cfc5,
-///   `hvac.rb`
-///   2365b4181cfd88561f4647ee20e18557c7aaf72251ef925b2535123757f93e5b,
-///   `misc_loads.rb`
-///   65da7711923555d973248daafa5cadcc37818682d7354452b0419d428184e777,
-///   `model.rb`
-///   3f3e46fe81e924969fd4b9a0246b5ef45c630093f42203f8cfd956151f343bd7.
+/// - The four OS-HPXML v1.12.0 reference sources, cited by upstream URL and
+///   sha256 as documentation only (not vendored in tree; the upstream files
+///   live under
+///   https://raw.githubusercontent.com/NREL/OpenStudio-HPXML/v1.12.0/HPXMLtoOpenStudio/resources/):
+///   `hotwater_appliances.rb` (sha256
+///   6e1eff6f0e58cd02818e00b29b88dd99a4900ed86bc3933905bd1ca0caa0cfc5),
+///   `hvac.rb` (sha256
+///   2365b4181cfd88561f4647ee20e18557c7aaf72251ef925b2535123757f93e5b),
+///   `misc_loads.rb` (sha256
+///   65da7711923555d973248daafa5cadcc37818682d7354452b0419d428184e777),
+///   `model.rb` (sha256
+///   3f3e46fe81e924969fd4b9a0246b5ef45c630093f42203f8cfd956151f343bd7).
 /// - The OS-HPXML `BuildResidentialScheduleFile` Markov data at the
 ///   v1.12.0 tag, hash-pinned as DOCUMENTATION ONLY (not vendored; the
 ///   raw files live under
@@ -8088,51 +8091,6 @@ mod tests {
             uncited, expected,
             "the uncited rows moved: every row without a citation is named here"
         );
-    }
-
-    /// The four OS-HPXML v1.12.0 reference sources vendored at the repo
-    /// root are the upstream witness the occupancy provenance contract
-    /// pins (the contract on [`inject_occupancy_schedule`] carries their
-    /// sha256 constants): this test re-hashes the vendored bytes against
-    /// those constants, so a root file that stops byte-matching the
-    /// v1.12.0 tag fails here. The six `BuildResidentialScheduleFile`
-    /// Markov CSVs stay documentation-only pins in the same contract:
-    /// they are not vendored, there are no in-tree bytes to hash, and the
-    /// pin tests do not fetch.
-    #[test]
-    fn vendored_os_hpxml_ruby_sources_match_the_doc_pinned_sha256s() {
-        use sha2::{Digest, Sha256};
-
-        let pinned: [(&str, &str); 4] = [
-            (
-                "hotwater_appliances.rb",
-                "6e1eff6f0e58cd02818e00b29b88dd99a4900ed86bc3933905bd1ca0caa0cfc5",
-            ),
-            (
-                "hvac.rb",
-                "2365b4181cfd88561f4647ee20e18557c7aaf72251ef925b2535123757f93e5b",
-            ),
-            (
-                "misc_loads.rb",
-                "65da7711923555d973248daafa5cadcc37818682d7354452b0419d428184e777",
-            ),
-            (
-                "model.rb",
-                "3f3e46fe81e924969fd4b9a0246b5ef45c630093f42203f8cfd956151f343bd7",
-            ),
-        ];
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        for (name, expected) in pinned {
-            let bytes = std::fs::read(root.join(name)).unwrap_or_else(|err| {
-                panic!("the vendored OS-HPXML source {name} is unreadable: {err}")
-            });
-            let digest = Sha256::digest(&bytes);
-            let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            assert_eq!(
-                actual, expected,
-                "{name} no longer byte-matches the OS-HPXML v1.12.0 tag the contract pins"
-            );
-        }
     }
 
     /// Combining a normalized-to-zero appliance with a positive one keeps the

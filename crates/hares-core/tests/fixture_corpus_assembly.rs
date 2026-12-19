@@ -184,7 +184,7 @@ fn committed_corpus_raises_only_the_documented_envelope_lut_warnings() {
         }
     }
 
-    assert_eq!(accepted, 68, "the accepted corpus size is pinned");
+    assert_eq!(accepted, 64, "the accepted corpus size is pinned");
     assert_eq!(parity_fixtures, 13, "the parity fixture count is pinned");
     assert_eq!(
         unmatched_filter, 3,

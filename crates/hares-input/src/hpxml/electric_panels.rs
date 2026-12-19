@@ -329,7 +329,7 @@ mod tests {
         collect_hpxml(&fixture_root, &mut fixtures);
         assert_eq!(
             fixtures.len(),
-            24,
+            20,
             "the corpus size moves with a fixture update"
         );
 
@@ -355,7 +355,7 @@ mod tests {
         }
         assert_eq!(
             histogram,
-            std::collections::BTreeMap::from([(100, 11), (125, 7), (200, 5), (300, 1)])
+            std::collections::BTreeMap::from([(100, 10), (125, 4), (200, 5), (300, 1)])
         );
     }
 
