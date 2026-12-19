@@ -32,7 +32,10 @@ pub use config::{
 };
 pub use harvest::{HarvestOutput, PvHarvestModel, PvHarvestSpec};
 pub use iam::{PvIamConfig, ResolvedIam};
-pub use inverter::{PvInverterModelConfig, ResolvedInverterModel};
+pub use inverter::{
+    PVWATTS_DEFAULT_DC_AC_RATIO, PVWATTS_DEFAULT_NOMINAL_EFFICIENCY,
+    PVWATTS_MAX_NOMINAL_EFFICIENCY, PvInverterModelConfig, ResolvedInverterModel,
+};
 pub use shading::{PvShadingConfig, ResolvedShading, ShadingFactors, tilted_sky_view_ratio};
 
 use std::borrow::Cow;
@@ -258,9 +261,10 @@ pub struct PV {
     /// [`Equipment::update_der`].
     inverter_capacity_va: f64,
     /// The active-power base the grid-code response ramps against, resolved
-    /// once at init before the inverter-capacity default so the legacy scalar
-    /// path keeps its nameplate-times-efficiency base. A live DER
-    /// reconfiguration scales by this same rating.
+    /// once at init: the effective active-power rating whenever the active
+    /// electrical path or an explicit inverter rating is configured, and the
+    /// legacy nameplate-times-efficiency base on the inactive scalar path. A
+    /// live DER reconfiguration scales by this same rating.
     der_active_rating_w: f64,
     /// The nominal frequency of the service the dwelling is connected to:
     /// the profile a live [`Equipment::update_der`] installs must match it,
@@ -760,20 +764,13 @@ impl PV {
         )?;
         self.warnings = warnings;
 
-        self.inverter_capacity_w = c.inverter_capacity_w;
-        // The part-load inverter model, resolved against the AC rating
-        // `inverter_capacity_w` (the single source of the rating, which
-        // `PvConfig::validate` requires alongside the model).
+        // The single active-power rating every inverter quantity resolves
+        // against: the explicit `inverter_capacity_w`, else total DC divided
+        // by a configured `pv_watts` dc_ac_ratio, else total DC at 1:1.
+        let effective_inverter_capacity_w = c.effective_inverter_capacity_w();
+        self.inverter_capacity_w = Some(effective_inverter_capacity_w);
         self.inverter_model = match &c.inverter_model {
-            Some(model) => {
-                let p_ac0_w = self.inverter_capacity_w.ok_or_else(|| {
-                    HaresError::Equipment(
-                        "PV inverter_model requires inverter_capacity_w as the AC rating"
-                            .to_string(),
-                    )
-                })?;
-                Some(model.resolve(p_ac0_w)?)
-            }
+            Some(model) => Some(model.resolve(effective_inverter_capacity_w)?),
             None => None,
         };
         self.export_limit_w = c.export_limit_w;
@@ -792,22 +789,23 @@ impl PV {
         // `PvConfig::validate` rejects a supplied rating below that floor.
         self.inverter_capacity_va = c
             .inverter_capacity_va
-            .unwrap_or_else(|| c.effective_inverter_capacity_w());
+            .unwrap_or(effective_inverter_capacity_w);
         self.service_nominal_freq_hz = env.grid.nominal_frequency_hz;
         // The grid-code layer: built from the config's `der_1547` block.
-        // The active electrical path's droop base is the same hardware
-        // rating the conversion and apparent-power limit use: the explicit
-        // inverter capacity, else total DC capacity. Preserve the legacy
-        // nameplate-times-efficiency base only when that path is inactive.
-        // Resolved before the inverter-capacity default below so that base
-        // keeps its legacy value, and retained for live reconfiguration.
-        self.der_active_rating_w = self.inverter_capacity_w.unwrap_or_else(|| {
-            if self.inverter_model.is_some() || self.export_limit_w.is_some() {
-                self.total_dc_capacity()
-            } else {
-                self.capacity_w * self.inverter_efficiency
-            }
-        });
+        // Whenever the active electrical path or an explicit inverter rating
+        // is configured, the droop base is the effective active-power rating
+        // so Volt-Watt and frequency-Watt targets never exceed `p_ac0`.
+        // Volt-VAR separately uses the apparent-power rating. The inactive
+        // legacy scalar path keeps its nameplate-times-efficiency base.
+        // Retained for live reconfiguration.
+        let legacy_scalar_der_base = c.inverter_capacity_w.is_none()
+            && c.inverter_model.is_none()
+            && c.export_limit_w.is_none();
+        self.der_active_rating_w = if legacy_scalar_der_base {
+            self.capacity_w * self.inverter_efficiency
+        } else {
+            effective_inverter_capacity_w
+        };
         self.der1547 = match &c.der_1547 {
             Some(settings) => Some(Der1547Controller::new(
                 settings,
@@ -819,17 +817,11 @@ impl PV {
             None => None,
         };
 
-        // Resolve inverter capacity default.
-        // OCHRE PV.py:122 defaults inverter_capacity to capacity (1:1 DC/AC
-        // ratio). HARES follows this to avoid unrealistic zero-clipping
-        // behaviour when the user omits inverter_capacity_w. NREL SAM
-        // documentation notes typical residential DC-to-AC ratios of 1.0–1.5;
-        // EnergyPlus PVWatts v8 default is 1.1 (PVWatts.cc:88).
+        // The effective capacity already resolved the default: 1:1 DC/AC for
+        // the direct API (OCHRE PV.py:122), or total DC divided by the
+        // `pv_watts` dc_ac_ratio when that model is configured.
         let total_dc = self.total_dc_capacity();
-        if self.inverter_capacity_w.is_none() {
-            self.inverter_capacity_w = Some(total_dc);
-        }
-        let inv_cap = self.inverter_capacity_w.unwrap_or(total_dc);
+        let inv_cap = effective_inverter_capacity_w;
         let dc_ac_ratio = total_dc / inv_cap;
 
         tracing::info!(
@@ -1682,11 +1674,11 @@ impl Equipment for PV {
 
     fn checkpoint_version() -> u32 {
         // v3: added q_setpoint_active flag for mutual exclusivity between
-        //     explicit Q commands and the PF baseline (T-0424).
+        //     explicit Q commands and the PF baseline.
         // v4: added q_setpoint_source so the derived Q-source telemetry field
-        //     survives a checkpoint restore onto already-stepped equipment
-        //     (T-0424 review). Persisting q_setpoint_active without its source
-        //     left a stale live source after load_state.
+        //     survives a checkpoint restore onto already-stepped equipment.
+        //     Persisting q_setpoint_active without its source left a stale
+        //     live source after load_state.
         // v5: added the IEEE 1547 layer's run state (der_1547 trip timers,
         //     trip latch, enter-service accumulation, frequency-droop
         //     latch) and the unconfigured layer's excursion counter and
@@ -3523,15 +3515,12 @@ mod tests {
         assert_eq!(state, state2);
     }
 
-    /// T-0424 regression: `q_setpoint_source` must survive a checkpoint
-    /// round-trip so `q_source` telemetry reflects the *checkpointed* source
-    /// after a restore, not a stale live value. `load_state` runs on
-    /// already-stepped equipment (Dwelling::load_checkpoint), so a checkpoint
-    /// whose active source is PowerSetpoint (3) restored onto a PV whose live
-    /// source is ReactiveSetpoint (1) must report `power_setpoint` after step,
-    /// not the stale `reactive_setpoint`. Before persisting `q_setpoint_source`
-    /// the restore skipped the source reset whenever `q_setpoint_active` was
-    /// true, leaving the wrong live value in place.
+    /// `q_setpoint_source` survives a checkpoint round-trip so `q_source`
+    /// telemetry reflects the checkpointed source after a restore, not a stale
+    /// live value. `load_state` runs on already-stepped equipment, so a
+    /// checkpoint whose active source is PowerSetpoint (3) restored onto a PV
+    /// whose live source is ReactiveSetpoint (1) must report `power_setpoint`
+    /// after step, not the stale `reactive_setpoint`.
     #[test]
     fn q_setpoint_source_survives_checkpoint_round_trip() {
         let sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
@@ -3953,9 +3942,9 @@ mod tests {
         approx_eq(q, 0.0);
     }
 
-    /// T-0424: A PV with power_factor=0.95 and no explicit Q setpoint must
-    /// derive Q from PF (non-zero). Default q_setpoint_var=None falls
-    /// through to the PF baseline path.
+    /// A PV with power_factor=0.95 and no explicit Q setpoint must derive Q
+    /// from PF (non-zero). Default q_setpoint_var=None falls through to the
+    /// PF baseline path.
     #[test]
     fn pf_fallback_when_no_q_setpoint() {
         let sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
@@ -3978,15 +3967,15 @@ mod tests {
         let mut ports = PortSlots::default();
         pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
         let q = pv.telemetry().get(tk::REACTIVE_POWER_KVAR).unwrap();
-        // Must produce PF-derived Q with no explicit setpoint — non-zero.
+        // Must produce PF-derived Q with no explicit setpoint (non-zero).
         assert!(
             q.abs() > 1e-9,
             "expected PF-derived Q (non-zero) but got {q}"
         );
     }
 
-    /// T-0424: Applying PowerFactorSetpoint after ReactiveSetpoint must clear
-    /// the explicit Q override and re-engage the PF baseline.
+    /// Applying PowerFactorSetpoint after ReactiveSetpoint must clear the
+    /// explicit Q override and re-engage the PF baseline.
     #[test]
     fn power_factor_setpoint_clears_q_active_flag() {
         let sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
@@ -4023,8 +4012,8 @@ mod tests {
         );
     }
 
-    /// T-0424: PowerSetpoint with reactive_power_var=Some(0.0) must force Q=0
-    /// even when the PF baseline would otherwise produce non-zero Q.
+    /// PowerSetpoint with reactive_power_var=Some(0.0) must force Q=0 even
+    /// when the PF baseline would otherwise produce non-zero Q.
     #[test]
     fn power_setpoint_with_q_zero() {
         let sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();

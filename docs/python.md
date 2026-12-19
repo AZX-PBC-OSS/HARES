@@ -1682,6 +1682,60 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-18: ceiling fan climate cooling-month duty scaling and HPXML
+  resolver corrections, plus HPXML PV defaults and the `pv_watts` inverter
+  model. Ceiling fan annual energy now resolves `<LabelEnergyUse>` ahead of
+  `<Airflow><Efficiency>` (42.6 W default), defaults an omitted `<Count>` to
+  raw `NumberofBedrooms + 1.0`, emits zero energy when `NumberofResidents`
+  is zero, and omits an absent `month_multipliers` array. Dwelling assembly
+  derives the twelve-month strict `> 63.0 F` cooling mask from full-year
+  weather and scales the ceiling fan once by the unweighted
+  `sum(months) / 12.0` duty factor across the CSV column, HPXML profile, and
+  default profile tiers without mutating shared defaults; missing full-year
+  monthly averages fail closed for a climate-dependent fan, while an
+  explicit `max_electric_power_w` stays authoritative. HPXML PV systems now
+  resolve roof or omitted location to `RoofMounted` (NOCT 49 C) and ground or
+  other to `OpenRack` (NOCT 45 C), enable De Soto `Physical` IAM (`n = 1.526`
+  for Standard, ThinFilm, or omitted, `n = 1.3` for Premium), and emit the
+  NREL PVWatts part-load inverter with 1.10 DC:AC for efficiencies at or
+  below 0.995, falling back to flat scalar efficiency with a structured
+  warning above 0.995. Direct `PvConfig`, `DcPvConfig`, and Python `PV(...)`
+  defaults are unchanged, and `CHECKPOINT_VERSION` stays at `36`. See
+  `docs/PHYSICS_DECISIONS.md`, "Ceiling fans follow the OpenStudio-HPXML
+  cooling-month duty rule" and "HPXML PV systems resolve to roof or ground
+  NOCT, physical IAM, and the PVWatts part-load inverter", and
+  `docs/alignment/DIVERGENCES.md` D-057 and D-058.
+
+  Five moved manifests re-capture against `7d8c68b5a` with `git_dirty: false`.
+  `consumer_shape_900s`: PV generation moves 10492.8616 to 9938.3143 kWh
+  (`-554.5473 kWh`), net energy 1665.9524 to 2220.4996 kWh, peak export
+  4.8326 to 4.7676 kW, and renewable fraction 0.8630 to 0.8174.
+  `der_pv_battery_900s`: PV generation 214.8801 to 206.8020 kWh, net energy
+  -55.6711 to -47.4386 kWh, net battery end-use energy (positive net charging,
+  `total_energy_kwh.per_end_use.battery`) 2.4544 to 2.6089 kWh, round-trip
+  efficiency 0.94984 to 0.94855, and peak export 3.5693 to 3.4602 kW.
+  `der_pv_battery_ev_900s`: PV generation 155.0391 to 148.7685 kWh, net energy
+  76.3125 to 82.7286 kWh, net battery end-use energy 2.4677 to 2.6132 kWh, and
+  round-trip efficiency 0.93348 to 0.93257.
+  `fleet_mixed_offset`: home 0 ceiling fan 2.5193 to 0.8398 kWh, gross
+  consumption 138.3199 to 136.6543 kWh, and heating 8.8039 to 8.8178 kWh;
+  home 1 ceiling fan 2.4260 to 1.0109 kWh, gross consumption 189.9632 to
+  189.0304 kWh, ceiling fan peak 0.02083 to 0.00868 kW, comfort hours 164 to
+  165, and unmet load hours 4 to 3; home 2 PV generation 63.7838 to 56.9125
+  kWh and net energy 173.6220 to 180.4933 kWh. `fleet_same_offset_300s`:
+  ceiling fan moves 0.7384 to 0.3692, 0.3077, and 0.1231 kWh on homes 0, 1,
+  and 2, with gross consumption 36.9501 to 36.5652, 48.3172 to 47.8446, and
+  40.0369 to 39.3769 kWh plus second-order heating, cooling, and peak
+  movement. The other seven manifests, `economizer_shoulder_season`,
+  `full_year_900s_dst`, `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet` (whose affected home's
+  pre-existing attic-geometry warning marks it degraded and excludes the whole
+  home from the aggregate fold), and `weather_wrap_900s`, stay 0-ULP unchanged
+  in their `frame_golden compare-all` runs: the six default-feature manifests
+  under the default build and `full_year_900s_dst` under `-F dst`.
+  All 13 Rust OCHRE parity fixtures and the Python OCHRE parity suite pass
+  with zero regressions and no tolerance widening.
+
 - 2026-12-18: air-source heat pump crankcase heater ownership and thresholds,
   and the HVAC blower cubic affinity law with shared design airflow. Paired
   and heating-only ASHP/MSHP crankcase heating now bills on the heating end

@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use hares_equipment::ev::parse_charging_level;
 use hares_equipment::{
-    BatteryConfig, EV_AC_MAX_CHARGING_POWER_W, EvConfig, GeneratorConfig, PvConfig, PvMountLocation,
+    BatteryConfig, EV_AC_MAX_CHARGING_POWER_W, EvConfig, GeneratorConfig,
+    PVWATTS_DEFAULT_DC_AC_RATIO, PVWATTS_MAX_NOMINAL_EFFICIENCY, PvConfig, PvIamConfig,
+    PvInverterModelConfig, PvMountLocation,
 };
 use hares_types::{FuelType, IslandTransfer, Warning, parse_trimmed_f64};
 
@@ -19,6 +21,19 @@ use crate::defaults::DefaultsStore;
 
 /// kBtu → kWh: 1 kBtu(IT) = 0.293_071_07 kWh exactly.
 const KBTU_TO_KWH: f64 = 0.293_071_07;
+
+/// OS-HPXML default inverter efficiency when `<InverterEfficiency>` is omitted
+/// or the PV system references no inverter.
+const HPXML_DEFAULT_INVERTER_EFFICIENCY: f64 = 0.96;
+
+/// De Soto physical IAM cover parameters for HPXML arrays: glass extinction
+/// and cover thickness, with the ordinary-glass refractive index for
+/// Standard, ThinFilm and omitted module types and the Sjerps-Koomen
+/// effective antireflective index for Premium modules.
+const HPXML_PV_IAM_N_STANDARD: f64 = 1.526;
+const HPXML_PV_IAM_N_PREMIUM: f64 = 1.3;
+const HPXML_PV_IAM_EXTINCTION_PER_M: f64 = 4.0;
+const HPXML_PV_IAM_THICKNESS_M: f64 = 0.002;
 
 /// The array azimuth: `ArrayAzimuth`, or else the azimuth OS-HPXML derives
 /// from `ArrayOrientation` (`defaults.rb` `apply_pv_systems` through
@@ -94,6 +109,30 @@ fn pv_mount_location(
     }
 }
 
+/// Read and validate an inverter's `<InverterEfficiency>`.
+///
+/// Absent is `Ok(None)`; a present value must be a finite number in `(0, 1]`,
+/// otherwise the resolve fails closed with a located `InvalidField`.
+fn pv_inverter_efficiency(
+    inverter: &XmlNode,
+    inverter_id: &str,
+) -> std::result::Result<Option<f64>, HpxmlError> {
+    let Some(node) = inverter.child(&INVERTER_EFFICIENCY) else {
+        return Ok(None);
+    };
+    let raw = node.text.trim();
+    parse_trimmed_f64(raw)
+        .filter(|eff| *eff > 0.0 && *eff <= 1.0)
+        .map(Some)
+        .ok_or_else(|| HpxmlError::InvalidField {
+            path: "Inverter/InverterEfficiency",
+            system_kind: "PV",
+            system_id: inverter_id.to_string(),
+            value_received: raw.to_string(),
+            reason: "inverter efficiency must be finite and within (0, 1]".into(),
+        })
+}
+
 pub(super) fn resolve_pv(
     details: &XmlNode,
     defaults: &DefaultsStore,
@@ -104,15 +143,20 @@ pub(super) fn resolve_pv(
         return Ok(());
     };
 
+    let mut inverter_ids: HashSet<String> = HashSet::new();
     let mut inverter_eff_by_id: HashMap<String, f64> = HashMap::new();
     let mut inverter_cap_w_by_id: HashMap<String, f64> = HashMap::new();
     for inverter in photovoltaics.children_named(&INVERTER) {
-        let Some(id) = element_id(inverter) else {
-            continue;
-        };
-        if let Some(eff) = child_f64(inverter, &INVERTER_EFFICIENCY)? {
+        let id = element_id(inverter);
+        if let Some(eff) = pv_inverter_efficiency(inverter, id.as_deref().unwrap_or("unknown"))?
+            && let Some(id) = &id
+        {
             inverter_eff_by_id.insert(id.clone(), eff);
         }
+        let Some(id) = id else {
+            continue;
+        };
+        inverter_ids.insert(id.clone());
         // The inverter's MaxPowerOutput enters in W, stored in W: no
         // conversion on either side.
         if let Some(max_power_w) = child_f64(inverter, &MAX_POWER_OUTPUT)? {
@@ -132,15 +176,54 @@ pub(super) fn resolve_pv(
                 ).into()));
         }
 
-        let inverter_id = pv
-            .child(&ATTACHED_TO_INVERTER)
-            .and_then(|n| n.attrs.get("idref"));
-        let inverter_eff = inverter_id
+        let inverter_id = if let Some(attached) = pv.child(&ATTACHED_TO_INVERTER) {
+            let idref = attached.attrs.get("idref");
+            let Some(resolved) = idref
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && inverter_ids.contains(*id))
+            else {
+                return Err(HpxmlError::InvalidField {
+                    path: "PVSystem/AttachedToInverter",
+                    system_kind: "PV",
+                    system_id: pv_id,
+                    value_received: idref.cloned().unwrap_or_default(),
+                    reason: "the AttachedToInverter idref must name a declared Inverter".into(),
+                });
+            };
+            Some(resolved)
+        } else {
+            None
+        };
+        let explicit_inverter_eff = inverter_id
             .and_then(|id| inverter_eff_by_id.get(id))
             .copied();
         let inverter_capacity_w = inverter_id
             .and_then(|id| inverter_cap_w_by_id.get(id))
             .copied();
+        let resolved_inverter_eff =
+            explicit_inverter_eff.unwrap_or(HPXML_DEFAULT_INVERTER_EFFICIENCY);
+        let (inverter_efficiency, inverter_model) =
+            if resolved_inverter_eff <= PVWATTS_MAX_NOMINAL_EFFICIENCY {
+                (
+                    None,
+                    Some(PvInverterModelConfig::PvWatts {
+                        nominal_efficiency: resolved_inverter_eff,
+                        dc_ac_ratio: PVWATTS_DEFAULT_DC_AC_RATIO,
+                    }),
+                )
+            } else {
+                warnings.push(Warning::new(
+                    "hpxml",
+                    format!(
+                        "PV system '{pv_id}' declares InverterEfficiency {resolved_inverter_eff}, \
+                         above the PVWatts part-load limit {PVWATTS_MAX_NOMINAL_EFFICIENCY}; the \
+                         PVWatts curve is bounded there to satisfy the First Law, so the flat \
+                         scalar inverter efficiency is used instead"
+                    ),
+                ));
+                (Some(resolved_inverter_eff), None)
+            };
 
         // The array's MaxPowerOutput enters in W and is stored in W: no
         // conversion on either side.
@@ -160,6 +243,18 @@ pub(super) fn resolve_pv(
         })?;
         let azimuth_deg = pv_array_azimuth_deg(pv, &pv_id, warnings)?;
         let mount_location = pv_mount_location(pv, &pv_id)?;
+        let module_type = child_text(pv, &MODULE_TYPE);
+        // Roof arrays take the roof-mounted NOCT; ground and other mounts take
+        // the open-rack NOCT, because OS-HPXML branches only on roof versus
+        // ground. The derived NOCT stays authoritative (`noct_c: None`).
+        let array_type = match mount_location {
+            PvMountLocation::Roof => "RoofMounted",
+            PvMountLocation::Ground | PvMountLocation::Other => "OpenRack",
+        };
+        let iam_n = match module_type.as_deref().map(str::trim) {
+            Some(module) if module.eq_ignore_ascii_case("premium") => HPXML_PV_IAM_N_PREMIUM,
+            _ => HPXML_PV_IAM_N_STANDARD,
+        };
 
         let cfg = PvConfig {
             equipment_id: None,
@@ -169,11 +264,11 @@ pub(super) fn resolve_pv(
             azimuth_deg: Some(azimuth_deg),
             mount_location,
             attached_boundary_id: None,
-            module_type: child_text(pv, &MODULE_TYPE),
+            module_type,
             noct_c: None,
-            array_type: None,
+            array_type: Some(array_type.to_string()),
             system_losses_fraction: child_f64(pv, &SYSTEM_LOSSES_FRACTION)?,
-            inverter_efficiency: inverter_eff,
+            inverter_efficiency,
             inverter_capacity_w,
             // HPXML declares an inverter's maximum active output only, so an
             // omitted apparent-power rating resolves to that rating.
@@ -183,8 +278,12 @@ pub(super) fn resolve_pv(
             sam_lut_path: None,
             soiling: None,
             shading: None,
-            iam: None,
-            inverter_model: None,
+            iam: Some(PvIamConfig::Physical {
+                n: iam_n,
+                k_per_m: HPXML_PV_IAM_EXTINCTION_PER_M,
+                thickness_m: HPXML_PV_IAM_THICKNESS_M,
+            }),
+            inverter_model,
             bifacial: None,
             export_limit_w: None,
             arrays: None,
@@ -2435,15 +2534,26 @@ mod tests {
         }
     }
 
-    /// Resolve one published `PVSystem` with an optional `Location` element.
-    fn resolve_pv_systems(
+    /// Resolve one published `PVSystem` with optional extra PV-system children
+    /// and an optional linked `Inverter` block.
+    fn resolve_pv_system_with(
         location: Option<&str>,
+        extra_pv_elements: &str,
+        inverter_elements: Option<&str>,
     ) -> (
         std::result::Result<Vec<EquipmentSpec>, HpxmlError>,
         Vec<Warning>,
     ) {
         let location_xml = location
             .map(|location| format!("<Location>{location}</Location>"))
+            .unwrap_or_default();
+        let attached = inverter_elements
+            .map(|_| "<AttachedToInverter idref=\"Inverter1\"/>")
+            .unwrap_or_default();
+        let inverter_xml = inverter_elements
+            .map(|elements| {
+                format!("<Inverter><SystemIdentifier id=\"Inverter1\"/>{elements}</Inverter>")
+            })
             .unwrap_or_default();
         let xml = format!(
             "<HPXML><Building><BuildingDetails><Systems><Photovoltaics>\
@@ -2453,7 +2563,10 @@ mod tests {
                <ArrayTilt>30</ArrayTilt>\
                <ArrayAzimuth>180</ArrayAzimuth>\
                {location_xml}\
+               {extra_pv_elements}\
+               {attached}\
              </PVSystem>\
+             {inverter_xml}\
              </Photovoltaics></Systems></BuildingDetails></Building></HPXML>"
         );
         let root = parse_xml_document(&xml).expect("XML must parse");
@@ -2466,14 +2579,27 @@ mod tests {
         (result.map(|()| specs), warnings)
     }
 
-    fn resolved_mount_location(specs: &[EquipmentSpec]) -> PvMountLocation {
-        let cfg: PvConfig = specs[0]
+    /// Resolve one published `PVSystem` with an optional `Location` element.
+    fn resolve_pv_systems(
+        location: Option<&str>,
+    ) -> (
+        std::result::Result<Vec<EquipmentSpec>, HpxmlError>,
+        Vec<Warning>,
+    ) {
+        resolve_pv_system_with(location, "", None)
+    }
+
+    fn resolved_pv_config(specs: &[EquipmentSpec]) -> PvConfig {
+        specs[0]
             .typed_config
             .as_ref()
             .expect("typed_config must be present")
             .typed()
-            .expect("must deserialize to PvConfig");
-        cfg.mount_location
+            .expect("must deserialize to PvConfig")
+    }
+
+    fn resolved_mount_location(specs: &[EquipmentSpec]) -> PvMountLocation {
+        resolved_pv_config(specs).mount_location
     }
 
     /// An omitted `Location` defaults to `Roof` with zero warnings, matching
@@ -2540,20 +2666,271 @@ mod tests {
         }
     }
 
-    /// The mount location governs roof attachment only: it must not alter
-    /// the array type or NOCT resolution.
+    /// The mount location selects the HPXML array type while the derived
+    /// NOCT stays authoritative: roof (explicit or omitted) maps to
+    /// `RoofMounted` (49 C), and ground or other maps to `OpenRack` (45 C).
     #[test]
-    fn pv_location_leaves_array_type_and_noct_unchanged() {
-        for location in [None, Some("roof"), Some("ground"), Some("other")] {
-            let (specs, _) = resolve_pv_systems(location);
-            let cfg: PvConfig = specs.expect("resolves")[0]
-                .typed_config
-                .as_ref()
-                .expect("typed_config")
-                .typed()
-                .expect("PvConfig");
-            assert_eq!(cfg.array_type, None, "Location {location:?}");
+    fn pv_location_maps_to_hpxml_array_type_and_noct() {
+        for (location, expected_array_type) in [
+            (None, "RoofMounted"),
+            (Some("roof"), "RoofMounted"),
+            (Some("ground"), "OpenRack"),
+            (Some("other"), "OpenRack"),
+        ] {
+            let (specs, warnings) = resolve_pv_systems(location);
+            let cfg = resolved_pv_config(&specs.expect("resolves"));
+            assert_eq!(
+                cfg.array_type.as_deref(),
+                Some(expected_array_type),
+                "Location {location:?}"
+            );
             assert_eq!(cfg.noct_c, None, "Location {location:?}");
+            assert!(warnings.is_empty(), "Location {location:?}: {warnings:?}");
+        }
+    }
+
+    /// HPXML module types enable the physical De Soto IAM with the ordinary
+    /// glass index for Standard, ThinFilm and omitted modules and the
+    /// antireflective Premium index for Premium modules.
+    #[test]
+    fn pv_module_type_selects_physical_iam_refractive_index() {
+        for (module_type, expected_n) in [
+            (None, 1.526),
+            (Some("Standard"), 1.526),
+            (Some("thin film"), 1.526),
+            (Some("ThinFilm"), 1.526),
+            (Some("Premium"), 1.3),
+            (Some("premium"), 1.3),
+            (Some(" PREMIUM "), 1.3),
+        ] {
+            let module_xml = module_type
+                .map(|value| format!("<ModuleType>{value}</ModuleType>"))
+                .unwrap_or_default();
+            let (specs, warnings) = resolve_pv_system_with(None, &module_xml, None);
+            let cfg = resolved_pv_config(&specs.expect("resolves"));
+            assert_eq!(
+                cfg.iam,
+                Some(PvIamConfig::Physical {
+                    n: expected_n,
+                    k_per_m: 4.0,
+                    thickness_m: 0.002,
+                }),
+                "ModuleType {module_type:?}"
+            );
+            assert!(
+                warnings.is_empty(),
+                "ModuleType {module_type:?}: {warnings:?}"
+            );
+        }
+    }
+
+    /// An omitted inverter or efficiency defaults to 0.96 on the PVWatts
+    /// part-load model with the 1.10 DC:AC ratio, leaving
+    /// `inverter_capacity_w` unset so dwelling overrides derive it.
+    #[test]
+    fn pv_inverter_defaults_to_pvwatts_with_derived_capacity() {
+        for inverter in [None, Some("")] {
+            let (specs, warnings) = resolve_pv_system_with(None, "", inverter);
+            let cfg = resolved_pv_config(&specs.expect("resolves"));
+            assert_eq!(cfg.inverter_efficiency, None);
+            assert_eq!(cfg.inverter_capacity_w, None);
+            assert_eq!(
+                cfg.inverter_model,
+                Some(PvInverterModelConfig::PvWatts {
+                    nominal_efficiency: 0.96,
+                    dc_ac_ratio: 1.10,
+                }),
+                "inverter {inverter:?}"
+            );
+            assert!(warnings.is_empty(), "inverter {inverter:?}: {warnings:?}");
+        }
+    }
+
+    /// Omitting InverterEfficiency does not discard an explicit inverter
+    /// rating: the default PVWatts curve uses that rating instead of deriving
+    /// a replacement from the array capacity.
+    #[test]
+    fn pv_default_efficiency_preserves_explicit_inverter_capacity() {
+        let (specs, warnings) =
+            resolve_pv_system_with(None, "", Some("<MaxPowerOutput>4000</MaxPowerOutput>"));
+        let cfg = resolved_pv_config(&specs.expect("resolves"));
+        assert_eq!(cfg.inverter_capacity_w, Some(4000.0));
+        assert_eq!(cfg.inverter_efficiency, None);
+        assert_eq!(
+            cfg.inverter_model,
+            Some(PvInverterModelConfig::PvWatts {
+                nominal_efficiency: 0.96,
+                dc_ac_ratio: 1.10,
+            })
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// A present `AttachedToInverter` whose `idref` is missing, empty, or does
+    /// not match any declared `<Inverter>` fails closed with `InvalidField`
+    /// instead of silently falling back to the 0.96 default and dropping a
+    /// declared `MaxPowerOutput`.
+    #[test]
+    fn pv_dangling_attached_to_inverter_fails_closed() {
+        for (attached_xml, expected_received) in [
+            (
+                "<AttachedToInverter idref=\"MissingInverter\"/>",
+                "MissingInverter",
+            ),
+            ("<AttachedToInverter idref=\"\"/>", ""),
+            ("<AttachedToInverter/>", ""),
+        ] {
+            let xml = format!(
+                "<HPXML><Building><BuildingDetails><Systems><Photovoltaics>\
+                 <PVSystem>\
+                   <SystemIdentifier id=\"PVSystem1\"/>\
+                   <MaxPowerOutput>5000</MaxPowerOutput>\
+                   <ArrayTilt>30</ArrayTilt>\
+                   <ArrayAzimuth>180</ArrayAzimuth>\
+                   {attached_xml}\
+                 </PVSystem>\
+                 <Inverter>\
+                   <SystemIdentifier id=\"Inverter1\"/>\
+                   <InverterEfficiency>0.98</InverterEfficiency>\
+                   <MaxPowerOutput>4000</MaxPowerOutput>\
+                 </Inverter>\
+                 </Photovoltaics></Systems></BuildingDetails></Building></HPXML>"
+            );
+            let root = parse_xml_document(&xml).expect("XML must parse");
+            let details = root
+                .path(&[&BUILDING, &BUILDING_DETAILS])
+                .expect("details must exist");
+            let mut specs = Vec::new();
+            let mut warnings = Vec::new();
+            let err = resolve_pv(details, &DefaultsStore::empty(), &mut specs, &mut warnings)
+                .expect_err("a dangling AttachedToInverter must fail closed");
+            match err {
+                HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    system_id,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, "PVSystem/AttachedToInverter");
+                    assert_eq!(system_kind, "PV");
+                    assert_eq!(system_id, "PVSystem1");
+                    assert_eq!(value_received, expected_received);
+                }
+                other => panic!(
+                    "{attached_xml}: expected InvalidField for dangling AttachedToInverter, got {other:?}"
+                ),
+            }
+        }
+    }
+
+    /// An explicit HPXML inverter keeps its MaxPowerOutput as
+    /// `inverter_capacity_w` while a nominal efficiency at or below the
+    /// PVWatts limit configures the part-load model with the 1.10 DC:AC default.
+    #[test]
+    fn pv_explicit_inverter_capacity_and_efficiency_use_pvwatts() {
+        for efficiency in [0.97, 0.995] {
+            let inverter = format!(
+                "<InverterEfficiency>{efficiency}</InverterEfficiency>\
+                 <MaxPowerOutput>4000</MaxPowerOutput>"
+            );
+            let (specs, warnings) = resolve_pv_system_with(None, "", Some(&inverter));
+            let cfg = resolved_pv_config(&specs.expect("resolves"));
+            assert_eq!(cfg.inverter_capacity_w, Some(4000.0));
+            assert_eq!(cfg.inverter_efficiency, None);
+            assert_eq!(
+                cfg.inverter_model,
+                Some(PvInverterModelConfig::PvWatts {
+                    nominal_efficiency: efficiency,
+                    dc_ac_ratio: 1.10,
+                })
+            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+    }
+
+    /// A synthetic HPXML inverter efficiency in `(0.995, 1.0]` cannot feed the
+    /// First-Law-bounded PVWatts curve, so the resolver falls back to the flat
+    /// scalar efficiency with a structured warning.
+    #[test]
+    fn pv_idealized_inverter_efficiency_falls_back_to_scalar_with_warning() {
+        for efficiency in [0.996, 1.0] {
+            let inverter = format!("<InverterEfficiency>{efficiency}</InverterEfficiency>");
+            let (specs, warnings) = resolve_pv_system_with(None, "", Some(&inverter));
+            let cfg = resolved_pv_config(&specs.expect("resolves"));
+            assert_eq!(cfg.inverter_efficiency, Some(efficiency));
+            assert_eq!(cfg.inverter_model, None);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            let warning = &warnings[0];
+            assert_eq!(warning.source.as_ref(), "hpxml");
+            assert!(
+                warning.message.contains("PVSystem1")
+                    && warning.message.contains("InverterEfficiency")
+                    && warning.message.contains("0.995")
+                    && warning.message.contains("First Law"),
+                "warning must explain the bounded PVWatts curve and fallback: {}",
+                warning.message
+            );
+        }
+    }
+
+    /// An explicit inverter efficiency is validated even when the inverter
+    /// carries no SystemIdentifier, so a malformed boundary value is never
+    /// silently ignored.
+    #[test]
+    fn pv_invalid_inverter_efficiency_without_an_id_fails_closed() {
+        let xml = r#"<HPXML><Building><BuildingDetails><Systems><Photovoltaics>
+            <Inverter><InverterEfficiency>1.2</InverterEfficiency></Inverter>
+        </Photovoltaics></Systems></BuildingDetails></Building></HPXML>"#;
+        let root = parse_xml_document(xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details must exist");
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let err = resolve_pv(details, &DefaultsStore::empty(), &mut specs, &mut warnings)
+            .expect_err("an invalid inverter efficiency must fail closed without an id");
+        match err {
+            HpxmlError::InvalidField {
+                path,
+                system_kind,
+                system_id,
+                value_received,
+                ..
+            } => {
+                assert_eq!(path, "Inverter/InverterEfficiency");
+                assert_eq!(system_kind, "PV");
+                assert_eq!(system_id, "unknown");
+                assert_eq!(value_received, "1.2");
+            }
+            other => panic!("expected InvalidField, got {other:?}"),
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// An explicit inverter efficiency outside `(0, 1]`, non-finite, or
+    /// unparseable fails closed with a located `InvalidField`.
+    #[test]
+    fn pv_invalid_inverter_efficiency_fails_closed() {
+        for raw in ["0", "-0.1", "1.01", "1.5", "NaN", "inf", "-inf", "abc", ""] {
+            let inverter = format!("<InverterEfficiency>{raw}</InverterEfficiency>");
+            let (result, warnings) = resolve_pv_system_with(None, "", Some(&inverter));
+            match result.expect_err("an invalid inverter efficiency must fail closed") {
+                HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    system_id,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, "Inverter/InverterEfficiency");
+                    assert_eq!(system_kind, "PV");
+                    assert_eq!(system_id, "Inverter1");
+                    assert_eq!(value_received, raw.trim());
+                }
+                other => panic!("expected InvalidField for {raw:?}, got {other:?}"),
+            }
+            assert!(warnings.is_empty(), "{warnings:?}");
         }
     }
 }

@@ -1009,6 +1009,7 @@ mod tests {
             wf_allows_leap_years: true,
             source_step_secs: 3600,
             record_label: crate::weather::RecordLabel::IntervalEnd,
+            stamp_convention: crate::weather::StampConvention::Standard,
             data_period: crate::weather::DataPeriod::complete_year(),
             has_embedded_location,
             station_wmo: None,

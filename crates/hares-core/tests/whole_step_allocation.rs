@@ -360,9 +360,9 @@ fn the_active_dst_step_allocates_nothing_in_steady_state() {
 /// The June `SelfConsumption` window: after the warm-in, which runs
 /// 480 steps so the cooling run's first step (its SHR registration)
 /// stays behind it, the window's 96 steps
-/// allocate exactly twelve, and each one is named.
+/// allocate exactly eight, and each one is named.
 ///
-/// The twelve are the BMS's `SelfConsumption` decision transitions across
+/// The eight are the BMS's `SelfConsumption` decision transitions across
 /// the window (the decide/re-evaluation content-change writes; the
 /// count is value-dependent on the June load trajectory and re-pinned
 /// when physics changes move the transitions, never loosened). The
@@ -381,7 +381,7 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     let after = thread_allocations().expect("the counting allocator is installed");
     assert_eq!(
         after - before,
-        12,
+        8,
         "the June SelfConsumption window allocated {} times over the 96 \
          steps after the warm-in: the named events are the BMS's decision \
          transitions (the window's decide/re-evaluation content-change \
@@ -512,6 +512,31 @@ fn assert_optics_window_allocates_nothing(bifacial: serde_json::Value) {
         0,
         "the active-PV-optics step allocated {} times over the 96 steps after \
          the warm-in; every precomputation belongs to init",
+        after - before,
+    );
+}
+
+/// The HPXML resolver's own PV defaults (RoofMounted NOCT, Physical IAM and
+/// the PVWatts part-load inverter with its derived 1.10 DC:AC rating) run a
+/// sunlit summer window with zero steady-state allocations.
+#[test]
+fn the_hpxml_default_pv_step_allocates_nothing_in_steady_state() {
+    let mut dwelling = window_dwelling(
+        "cz6b_pv_battery_ev",
+        Some("2023-06-01T00:00:00-07:00"),
+        None,
+        192,
+    );
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 96, "hpxml-pv warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(&mut dwelling, &mut step_result, 96, "hpxml-pv asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "the HPXML default PV step allocated {} times over the 96 steps after \
+         the warm-in; its optics and inverter are resolved at init",
         after - before,
     );
 }

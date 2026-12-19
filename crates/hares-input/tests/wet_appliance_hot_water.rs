@@ -940,6 +940,7 @@ fn half_year_vacancy_removes_volume_instead_of_redistributing_it() {
                 .expect("the profiles load"),
         ),
         &defaults,
+        hares_input::ScheduleInjectionContext::default(),
         &mut Vec::new(),
     )
     .expect("injection succeeds");

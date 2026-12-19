@@ -2070,6 +2070,14 @@ pub static LABEL_ELECTRIC_RATE: HpxmlElement = HpxmlElement {
     description: "the <LabelElectricRate> element the parser reads under its parent",
 };
 
+/// the `<LabelEnergyUse>` element the parser reads under its parent
+pub static LABEL_ENERGY_USE: HpxmlElement = HpxmlElement {
+    name: "LabelEnergyUse",
+    context: "BuildingDetails/Lighting/CeilingFan/LabelEnergyUse",
+    unit: None,
+    description: "the label's ceiling fan energy use (W)",
+};
+
 /// the `<LabelGasRate>` element the parser reads under its parent
 pub static LABEL_GAS_RATE: HpxmlElement = HpxmlElement {
     name: "LabelGasRate",
@@ -3721,6 +3729,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &JACKET_R_VALUE,
     &LABEL_ANNUAL_GAS_COST,
     &LABEL_ELECTRIC_RATE,
+    &LABEL_ENERGY_USE,
     &LABEL_GAS_RATE,
     &LABEL_USAGE,
     &LATENT_GAIN_FRACTION,

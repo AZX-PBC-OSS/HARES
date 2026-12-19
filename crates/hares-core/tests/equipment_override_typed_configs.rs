@@ -166,6 +166,78 @@ fn pv_dc_ac_ratio_warning_reaches_the_dwelling_drain_and_resolved_model() {
     assert_eq!(drained[0], snapshot[0]);
 }
 
+/// The HPXML PV defaults leave the inverter capacity unset so every
+/// dwelling-level override recomputes the effective active rating: a
+/// `capacity_w` override scales the derived `pv_watts` rating, an explicit
+/// `inverter_capacity_w` overrides it, and an `inverter_model` override
+/// changes the DC:AC ratio the rating derives from.
+#[test]
+fn hpxml_pv_overrides_recompute_the_effective_inverter_rating() {
+    let rating = |dwelling: &Dwelling, name: &str| {
+        resolved_equipment(dwelling, name)
+            .inverter_capacity_va
+            .unwrap_or_else(|| panic!("{name} reports its effective active rating"))
+    };
+    let close = |actual: f64, expected: f64, label: &str| {
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "{label}: expected {expected} W, got {actual} W"
+        );
+    };
+
+    let baseline =
+        Dwelling::from_config(config(&fixture("base-pv.xml"), None, 10)).expect("baseline builds");
+    close(rating(&baseline, "PV #1"), 4000.0 / 1.10, "baseline PV #1");
+    close(rating(&baseline, "PV #2"), 1500.0 / 1.10, "baseline PV #2");
+
+    let capacity_scaled = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV #1": {"capacity_w": 9000.0}})),
+        10,
+    ))
+    .expect("capacity override builds");
+    close(
+        rating(&capacity_scaled, "PV #1"),
+        9000.0 / 1.10,
+        "capacity override PV #1",
+    );
+    close(
+        rating(&capacity_scaled, "PV #2"),
+        1500.0 / 1.10,
+        "capacity override preserves PV #2",
+    );
+
+    let explicit_inverter = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV #1": {"inverter_capacity_w": 3000.0}})),
+        10,
+    ))
+    .expect("inverter capacity override builds");
+    close(
+        rating(&explicit_inverter, "PV #1"),
+        3000.0,
+        "explicit inverter capacity PV #1",
+    );
+
+    let model_overridden = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV #1": {
+            "inverter_model": {
+                "model": "pv_watts",
+                "nominal_efficiency": 0.95,
+                "dc_ac_ratio": 1.25
+            }
+        }})),
+        10,
+    ))
+    .expect("inverter model override builds");
+    close(
+        rating(&model_overridden, "PV #1"),
+        4000.0 / 1.25,
+        "inverter model override PV #1",
+    );
+}
+
 #[test]
 fn pv_shading_override_reduces_generation_through_the_dwelling() {
     let baseline = net_electric_for(None, "base-pv.xml", 4);

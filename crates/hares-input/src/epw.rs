@@ -21,8 +21,8 @@ use hares_types::parse_trimmed_f64;
 use tracing::{debug, warn};
 
 use crate::weather::{
-    DataPeriod, PressureSource, RecordLabel, RecordStamp, WeatherDstDates, WeatherError,
-    WeatherMeta, WeatherTimeSeries,
+    DataPeriod, PressureSource, RecordLabel, RecordStamp, StampConvention, WeatherDstDates,
+    WeatherError, WeatherMeta, WeatherTimeSeries,
 };
 
 const EXPECTED_RECORDS_STANDARD: usize = 8760;
@@ -564,8 +564,10 @@ fn parse_location_header(line: &str) -> Result<WeatherMeta, WeatherError> {
         wf_allows_leap_years: true,
         source_step_secs: 3600,
         // EPW uses hour-ending convention: a record stamped "12" covers
-        // 11:00-12:00.
+        // 11:00-12:00, and sub-hourly closing minutes 1..=59 fall inside
+        // hour - 1.
         record_label: RecordLabel::IntervalEnd,
+        stamp_convention: StampConvention::EpwClosingMinute,
         // The full parse writes the header's own DATA PERIODS; the
         // header-only read assumes the format's complete year.
         data_period: crate::weather::DataPeriod::complete_year(),
@@ -1932,6 +1934,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Sub-hourly 900-second EPW records tag `StampConvention::EpwClosingMinute`
+    /// at parse time so `record_stamp_datetime`, `record_interval_start`,
+    /// `find_stamp`, `file_year`, and `WeatherYear::Actual` addressing resolve
+    /// closing minutes 15/30/45 inside `hour - 1` and minute 60 at `hour`.
+    #[test]
+    fn subhourly_900s_epw_resolves_closing_minutes_through_public_api() {
+        let epw = hold_epw_records(&build_synthetic_epw(8760, |_, _| {}), 4);
+        let series = parse_epw_str(&epw).expect("900 s EPW parses");
+        assert_eq!(series.meta.source_step_secs, 900);
+        assert_eq!(
+            series.meta.stamp_convention,
+            crate::weather::StampConvention::EpwClosingMinute
+        );
+        assert_eq!((series.stamps[0].hour, series.stamps[0].minute), (1, 15));
+        assert_eq!((series.stamps[3].hour, series.stamps[3].minute), (1, 60));
+
+        let y = series.stamps[0].year;
+        let dt = |m, d, h, min| {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .expect("valid date")
+                .and_hms_opt(h, min, 0)
+                .expect("valid time")
+        };
+        assert_eq!(
+            series.record_stamp_datetime(&series.stamps[0]),
+            Some(dt(1, 1, 0, 15))
+        );
+        assert_eq!(
+            series.record_stamp_datetime(&series.stamps[3]),
+            Some(dt(1, 1, 1, 0))
+        );
+        assert_eq!(
+            series.record_interval_start(&series.stamps[0]),
+            Some(dt(1, 1, 0, 0))
+        );
+        assert_eq!(series.find_stamp(dt(1, 1, 0, 15)), Some(0));
+        assert_eq!(series.find_stamp(dt(1, 1, 1, 0)), Some(3));
+        assert_eq!(series.file_year(), Some(y));
+
+        let addr =
+            crate::weather::WeatherAddressing::new(&series, crate::weather::WeatherYear::Actual)
+                .expect("actual addressing succeeds for 900 s EPW");
+        assert_eq!(addr.record_at(dt(1, 1, 0, 0)).expect("first step"), 0);
+        assert_eq!(addr.record_at(dt(1, 1, 0, 45)).expect("fourth step"), 3);
+        assert_eq!(
+            addr.record_at(dt(12, 31, 23, 45)).expect("final step"),
+            series.len() - 1
+        );
     }
 
     #[test]

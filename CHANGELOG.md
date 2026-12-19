@@ -13,6 +13,42 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: the `pv_watts` PV inverter model on the typed Rust configuration and
+  `PV(...)` in Python. `inverter_model: {"model": "pv_watts", ...}` accepts
+  optional `nominal_efficiency` (default 0.96, valid `(0, 0.995]`) and
+  `dc_ac_ratio` (default 1.10, valid `[0.25, 2.5]`); omitting
+  `inverter_capacity_w` derives the AC rating as total DC capacity divided by
+  `dc_ac_ratio`. The model is lowered at initialization into the existing
+  Sandia curve, so runtime evaluation and `dc_from_ac` add no curve variant or
+  branch. On the active electrical path and whenever an explicit inverter
+  rating is configured, the effective active-power rating is the single basis
+  for the part-load curve, stored `inverter_capacity_w`, omitted
+  `inverter_capacity_va`, and IEEE 1547 Volt-Watt and frequency-Watt droop
+  targets. The inactive legacy scalar path with no explicit rating retains
+  its nameplate-times-efficiency droop base, preserving direct API behavior.
+
+- Changed: HPXML PV systems resolve to OpenStudio-HPXML / EnergyPlus PVWatts
+  defaults. `<Location>roof</Location>` or an omitted location resolves to
+  `RoofMounted` (NOCT 49 C) and `ground` or `other` to `OpenRack` (NOCT 45 C);
+  every HPXML array enables De Soto `Physical` incidence-angle attenuation
+  (`n = 1.526` for Standard, ThinFilm, or omitted, `n = 1.3` for Premium) and
+  a resolved efficiency at or below 0.995 emits the `pv_watts` inverter with
+  1.10 DC:AC. Explicit `<InverterEfficiency>` values in `(0.995, 1.0]` fall
+  back to the flat scalar efficiency with a structured warning, and invalid
+  values fail resolution. Direct Rust `PvConfig`, `DcPvConfig`, and Python
+  `PV(...)` defaults are unchanged, and no checkpoint format version changes.
+
+- Changed: ceiling fan energy scales with climate cooling months. HPXML
+  resolution now honors `<LabelEnergyUse>` ahead of `<Airflow><Efficiency>`
+  (default 42.6 W), defaults an omitted `<Count>` to raw bedrooms plus one,
+  emits zero energy when the home has no residents, and omits an absent
+  `month_multipliers` array. Dwelling assembly derives the strict above 63 F
+  monthly mask from full-year weather and applies the unweighted
+  `sum(months) / 12.0` duty factor once across the CSV column, HPXML profile,
+  and default profile schedule tiers; a climate-dependent fan without
+  full-year monthly weather averages fails assembly, and an explicit
+  `max_electric_power_w` remains authoritative.
+
 - Fixed: air-source heat pump crankcase heater ownership, defaults, and
   thresholds, and the HVAC blower cubic affinity law. Paired and
   heating-only ASHP/MSHP units now own the crankcase heater on

@@ -4,15 +4,17 @@
 //! [`ResolvedInverterModel`] is the curve resolved once at initialisation.
 //! Both evaluation methods are allocation-free.
 //!
-//! Two models are offered:
+//! Three models are offered:
 //!
 //! - [`PvInverterModelConfig::Sandia`]: the nominal-voltage Sandia Inverter
 //!   Performance Model (King, Gonzalez, Galbraith & Boyson 2007,
-//!   SAND2007-5036). The rated AC power `P_ac0` is sourced from
-//!   [`PvConfig::inverter_capacity_w`](crate::pv::PvConfig::inverter_capacity_w)
-//!   as the single source of truth.
+//!   SAND2007-5036). The rated AC power `P_ac0` comes from the effective
+//!   inverter capacity as the single source of truth.
 //! - [`PvInverterModelConfig::Tabulated`]: a piecewise-linear efficiency
 //!   curve keyed on the normalized DC load fraction `P_dc / P_dc_rated`.
+//! - [`PvInverterModelConfig::PvWatts`]: the NREL PVWatts part-load efficiency
+//!   curve, lowered algebraically at init into the Sandia quadratic so runtime
+//!   evaluation has no extra variant or branch.
 //!
 //! The DC-to-AC direction clips the aggregate DC power at the inverter's AC
 //! rating and reports the clipped energy; the AC-to-DC direction is the exact
@@ -22,9 +24,40 @@
 use hares_types::HaresError;
 use serde::{Deserialize, Serialize};
 
+use crate::pv::config::{PV_DC_AC_RATIO_MAX, PV_DC_AC_RATIO_MIN};
+
 /// A tolerance on the first-law (`eta <= 1`) interior-vertex check, so a
 /// curve that is exactly at unity is accepted.
 const FIRST_LAW_TOLERANCE_W: f64 = 1e-9;
+
+/// Default nominal full-load efficiency for the `pv_watts` inverter model.
+pub const PVWATTS_DEFAULT_NOMINAL_EFFICIENCY: f64 = 0.96;
+
+/// Upper bound on the `pv_watts` nominal efficiency. Limits the curve's peak
+/// efficiency to the First Law (`eta <= 1`); matching the NREL PVWatts input
+/// window.
+pub const PVWATTS_MAX_NOMINAL_EFFICIENCY: f64 = 0.995;
+
+/// Default DC-to-AC size ratio for the `pv_watts` inverter model when
+/// `inverter_capacity_w` is omitted (EnergyPlus
+/// `ElectricLoadCenter:Inverter:PVWatts` default).
+pub const PVWATTS_DEFAULT_DC_AC_RATIO: f64 = 1.10;
+
+/// NREL PVWatts inverter efficiency polynomial coefficients and reference
+/// efficiency (`cmod_pvwattsv5.cpp`):
+/// `eta = (A * plr + B / plr + C) * eta_nom / eta_ref`.
+const PVWATTS_INVERTER_A: f64 = -0.0162;
+const PVWATTS_INVERTER_B: f64 = -0.0059;
+const PVWATTS_INVERTER_C: f64 = 0.9858;
+const PVWATTS_INVERTER_ETA_REF: f64 = 0.9637;
+
+fn default_pvwatts_nominal_efficiency() -> f64 {
+    PVWATTS_DEFAULT_NOMINAL_EFFICIENCY
+}
+
+fn default_pvwatts_dc_ac_ratio() -> f64 {
+    PVWATTS_DEFAULT_DC_AC_RATIO
+}
 
 /// Typed part-load inverter-model configuration.
 ///
@@ -57,15 +90,35 @@ pub enum PvInverterModelConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         p_dc_rated_w: Option<f64>,
     },
+    /// The NREL PVWatts part-load efficiency curve, lowered at init into the
+    /// Sandia quadratic. When `inverter_capacity_w` is omitted the AC rating is
+    /// derived from the DC capacity and `dc_ac_ratio`.
+    PvWatts {
+        /// Nominal full-load efficiency in `(0.0, 0.995]`. Defaults to 0.96.
+        #[serde(default = "default_pvwatts_nominal_efficiency")]
+        nominal_efficiency: f64,
+        /// Default DC-to-AC size ratio when `inverter_capacity_w` is omitted.
+        /// Defaults to 1.10. Ignored when `inverter_capacity_w` is explicit.
+        #[serde(default = "default_pvwatts_dc_ac_ratio")]
+        dc_ac_ratio: f64,
+    },
 }
 
 impl PvInverterModelConfig {
     /// Resolve the curve against the inverter's rated AC power `[W]`.
     ///
-    /// `p_ac0_w` is [`PvConfig::inverter_capacity_w`](crate::pv::PvConfig::inverter_capacity_w):
+    /// `p_ac0_w` is
+    /// [`PvConfig::effective_inverter_capacity_w`](crate::pv::PvConfig::effective_inverter_capacity_w):
     /// the one place the AC rating is declared, so the curve and the
     /// hardware ceiling cannot disagree.
     pub fn resolve(&self, p_ac0_w: f64) -> Result<ResolvedInverterModel, HaresError> {
+        if let Self::PvWatts {
+            nominal_efficiency,
+            dc_ac_ratio,
+        } = self
+        {
+            validate_pvwatts_parameters(*nominal_efficiency, *dc_ac_ratio)?;
+        }
         if !p_ac0_w.is_finite() || p_ac0_w <= 0.0 {
             return Err(HaresError::Equipment(format!(
                 "PV inverter_model requires a finite inverter_capacity_w > 0, got {p_ac0_w}"
@@ -82,9 +135,56 @@ impl PvInverterModelConfig {
                 p_s0_w,
                 p_dc_rated_w,
             } => resolve_tabulated(points, *p_s0_w, *p_dc_rated_w, p_ac0_w)?,
+            Self::PvWatts {
+                nominal_efficiency, ..
+            } => resolve_pvwatts(*nominal_efficiency, p_ac0_w)?,
         };
         Ok(ResolvedInverterModel { p_ac0_w, curve })
     }
+}
+
+fn validate_pvwatts_parameters(
+    nominal_efficiency: f64,
+    dc_ac_ratio: f64,
+) -> Result<(), HaresError> {
+    if !nominal_efficiency.is_finite()
+        || nominal_efficiency <= 0.0
+        || nominal_efficiency > PVWATTS_MAX_NOMINAL_EFFICIENCY
+    {
+        return Err(HaresError::Equipment(format!(
+            "PV inverter_model pv_watts nominal_efficiency must be finite and within (0, \
+             {PVWATTS_MAX_NOMINAL_EFFICIENCY}], got {nominal_efficiency}"
+        )));
+    }
+    if !dc_ac_ratio.is_finite() || !(PV_DC_AC_RATIO_MIN..=PV_DC_AC_RATIO_MAX).contains(&dc_ac_ratio)
+    {
+        return Err(HaresError::Equipment(format!(
+            "PV inverter_model pv_watts dc_ac_ratio must be finite and within \
+             [{PV_DC_AC_RATIO_MIN}, {PV_DC_AC_RATIO_MAX}], got {dc_ac_ratio}"
+        )));
+    }
+    Ok(())
+}
+
+/// Lower the PVWatts efficiency curve exactly into the Sandia quadratic.
+///
+/// With `p_dc0 = p_ac0 / eta_nom` and `plr = P_dc / p_dc0`, PVWatts delivers
+/// `P_ac = p_ac0 * (A * plr^2 + C * plr + B) / eta_ref`. The quadratic's zero
+/// is `r0 = (-C + sqrt(C^2 - 4AB)) / (2A)` and its leading coefficient is
+/// `A / eta_ref`; anchoring the Sandia curve at that zero (`p_s0 = r0 p_dc0`)
+/// with `c0 = (eta_nom / eta_ref) * A / p_dc0` reproduces the same quadratic.
+/// For `plr` in `[0, 1.5]`, delivered AC matches PVWatts,
+/// including clipping at `p_ac0` above `p_dc0`. Immediately above `p_dc0`, the
+/// Sandia curve's rated-efficiency linear extension computes the raw pre-clip
+/// AC rather than evaluating the PVWatts polynomial.
+fn resolve_pvwatts(nominal_efficiency: f64, p_ac0_w: f64) -> Result<InverterCurve, HaresError> {
+    let p_dc0_w = p_ac0_w / nominal_efficiency;
+    let discriminant =
+        PVWATTS_INVERTER_C * PVWATTS_INVERTER_C - 4.0 * PVWATTS_INVERTER_A * PVWATTS_INVERTER_B;
+    let r0 = (-PVWATTS_INVERTER_C + discriminant.sqrt()) / (2.0 * PVWATTS_INVERTER_A);
+    let p_s0_w = r0 * p_dc0_w;
+    let c0_per_w = (nominal_efficiency / PVWATTS_INVERTER_ETA_REF) * PVWATTS_INVERTER_A / p_dc0_w;
+    resolve_sandia(p_dc0_w, p_s0_w, c0_per_w, p_ac0_w)
 }
 
 fn resolve_sandia(
@@ -666,9 +766,188 @@ mod tests {
         }
     }
 
+    fn pvwatts() -> ResolvedInverterModel {
+        PvInverterModelConfig::PvWatts {
+            nominal_efficiency: PVWATTS_DEFAULT_NOMINAL_EFFICIENCY,
+            dc_ac_ratio: PVWATTS_DEFAULT_DC_AC_RATIO,
+        }
+        .resolve(4400.0)
+        .unwrap()
+    }
+
+    /// The EnergyPlus/NREL PVWatts v5 inverter equation
+    /// (`cmod_pvwattsv5.cpp`): `eta = (A * plr + B / plr + C) * eta_nom /
+    /// eta_ref`, with delivered AC clipped at the nameplate and floored at
+    /// zero. The coefficients are written out here independently of the
+    /// production constants.
+    fn pvwatts_energyplus_ac(dc_w: f64, p_ac0_w: f64, nominal_efficiency: f64) -> f64 {
+        let p_dc0 = p_ac0_w / nominal_efficiency;
+        let plr = dc_w / p_dc0;
+        let eta = if plr > 0.0 {
+            (-0.0162 * plr - 0.0059 / plr + 0.9858) * nominal_efficiency / 0.9637
+        } else {
+            0.0
+        };
+        (dc_w * eta).clamp(0.0, p_ac0_w)
+    }
+
+    /// The PVWatts lower bound `r0` of the efficiency curve, where AC first
+    /// rises above zero.
+    fn pvwatts_onset_fraction() -> f64 {
+        let a: f64 = -0.0162;
+        let b: f64 = -0.0059;
+        let c: f64 = 0.9858;
+        (-c + (c * c - 4.0 * a * b).sqrt()) / (2.0 * a)
+    }
+
+    #[test]
+    fn pvwatts_matches_the_energyplus_inverter_equation_on_delivered_ac() {
+        let r0 = pvwatts_onset_fraction();
+        for (nominal_efficiency, p_ac0_w) in [(0.96, 4400.0), (0.95, 5000.0), (0.995, 4000.0)] {
+            let model = PvInverterModelConfig::PvWatts {
+                nominal_efficiency,
+                dc_ac_ratio: 1.10,
+            }
+            .resolve(p_ac0_w)
+            .unwrap();
+            let p_dc0 = p_ac0_w / nominal_efficiency;
+            let onset_w = r0 * p_dc0;
+            assert_eq!(model.ac_from_dc(onset_w), (0.0, 0.0));
+            assert_eq!(model.ac_from_dc(0.0), (0.0, 0.0));
+            for plr in [
+                0.5 * r0,
+                r0,
+                1.2 * r0,
+                0.01,
+                0.05,
+                0.2,
+                0.5,
+                0.8,
+                1.0,
+                1.1,
+                1.5,
+            ] {
+                let p_dc = plr * p_dc0;
+                let (ac, clipping) = model.ac_from_dc(p_dc);
+                let expected = pvwatts_energyplus_ac(p_dc, p_ac0_w, nominal_efficiency);
+                approx(ac, expected, 1e-6);
+                if plr > 1.0 {
+                    assert!(clipping > 0.0, "plr {plr} must clip: {clipping}");
+                } else {
+                    approx(clipping, 0.0, 1e-9);
+                }
+            }
+            // At the rated DC power the inverter delivers its full AC rating.
+            approx(model.ac_from_dc(p_dc0).0, p_ac0_w, 1e-6);
+        }
+    }
+
+    #[test]
+    fn pvwatts_dc_from_ac_round_trips_across_the_curve() {
+        let model = pvwatts();
+        let p_ac0_w = model.p_ac0_w;
+        for fraction in [1e-9, 1e-6, 0.001, 0.01, 0.1, 0.5, 0.9, 1.0] {
+            let target = p_ac0_w * fraction;
+            let dc = model.dc_from_ac(target).unwrap();
+            let (ac, clipping) = model.ac_from_dc(dc);
+            approx(ac, target, 1e-6 * target.max(1.0));
+            approx(clipping, 0.0, 1e-9);
+        }
+        assert_eq!(model.dc_from_ac(0.0).unwrap(), 0.0);
+        assert!(model.dc_from_ac(p_ac0_w * 1.0001).is_err());
+    }
+
+    #[test]
+    fn pvwatts_rejects_out_of_range_parameters() {
+        for nominal_efficiency in [0.0, -0.01, 0.9951, 1.0, f64::NAN, f64::INFINITY] {
+            let err = PvInverterModelConfig::PvWatts {
+                nominal_efficiency,
+                dc_ac_ratio: 1.10,
+            }
+            .resolve(4000.0)
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("nominal_efficiency"),
+                "{nominal_efficiency}: {err}"
+            );
+        }
+        for dc_ac_ratio in [0.0, -1.0, 0.2, 2.5001, f64::NAN, f64::INFINITY] {
+            let err = PvInverterModelConfig::PvWatts {
+                nominal_efficiency: 0.96,
+                dc_ac_ratio,
+            }
+            .resolve(4000.0)
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("dc_ac_ratio"),
+                "{dc_ac_ratio}: {err}"
+            );
+        }
+        // The inclusive bounds are accepted.
+        for nominal_efficiency in [0.96, PVWATTS_MAX_NOMINAL_EFFICIENCY] {
+            assert!(
+                PvInverterModelConfig::PvWatts {
+                    nominal_efficiency,
+                    dc_ac_ratio: 1.10,
+                }
+                .resolve(4000.0)
+                .is_ok()
+            );
+        }
+        for dc_ac_ratio in [
+            crate::pv::config::PV_DC_AC_RATIO_MIN,
+            crate::pv::config::PV_DC_AC_RATIO_MAX,
+        ] {
+            assert!(
+                PvInverterModelConfig::PvWatts {
+                    nominal_efficiency: 0.96,
+                    dc_ac_ratio,
+                }
+                .resolve(4000.0)
+                .is_ok()
+            );
+        }
+        // Parameter errors surface even when the AC rating is missing.
+        let err = PvInverterModelConfig::PvWatts {
+            nominal_efficiency: 0.96,
+            dc_ac_ratio: 0.0,
+        }
+        .resolve(f64::INFINITY)
+        .unwrap_err();
+        assert!(err.to_string().contains("dc_ac_ratio"), "{err}");
+    }
+
+    #[test]
+    fn pvwatts_serde_defaults_round_trip_and_reject_unknown_fields() {
+        let parsed: PvInverterModelConfig =
+            serde_json::from_value(serde_json::json!({"model": "pv_watts"})).unwrap();
+        assert_eq!(
+            parsed,
+            PvInverterModelConfig::PvWatts {
+                nominal_efficiency: PVWATTS_DEFAULT_NOMINAL_EFFICIENCY,
+                dc_ac_ratio: PVWATTS_DEFAULT_DC_AC_RATIO,
+            }
+        );
+        let value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(value["model"], "pv_watts");
+        assert_eq!(value["nominal_efficiency"], 0.96);
+        assert_eq!(value["dc_ac_ratio"], 1.10);
+        let recovered: PvInverterModelConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(recovered, parsed);
+        assert!(
+            serde_json::from_value::<PvInverterModelConfig>(serde_json::json!({
+                "model": "pv_watts",
+                "nominal_efficiency": 0.96,
+                "dc_ac_ratio": 1.10,
+                "extra": 1
+            }))
+            .is_err()
+        );
+    }
+
     #[test]
     fn resolved_models_evaluate_without_allocating() {
-        let models = [sandia(), tabulated()];
+        let models = [sandia(), tabulated(), pvwatts()];
         let before = hares_types::alloc_count::thread_allocations()
             .expect("the equipment test binary installs the counting allocator");
         for model in &models {
@@ -698,6 +977,10 @@ mod tests {
                 points: vec![(0.2, 0.94), (1.0, 0.96)],
                 p_s0_w: Some(20.0),
                 p_dc_rated_w: Some(5000.0),
+            },
+            PvInverterModelConfig::PvWatts {
+                nominal_efficiency: 0.95,
+                dc_ac_ratio: 1.25,
             },
         ];
         for config in configs {

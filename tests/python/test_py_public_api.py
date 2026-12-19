@@ -966,14 +966,94 @@ class TestPvInterface:
             "rear_obstruction_factor": 1.0,
         }
 
-    def test_inverter_model_without_capacity_raises_at_construction(self) -> None:
+    @pytest.mark.parametrize(
+        "inverter_model",
+        [
+            {"model": "sandia", "p_dc0_w": 4200.0, "p_s0_w": 50.0},
+            {"model": "tabulated", "points": [[0.2, 0.94], [1.0, 0.96]]},
+        ],
+        ids=["sandia", "tabulated"],
+    )
+    def test_inverter_model_without_capacity_raises_at_construction(
+        self, inverter_model: dict[str, object]
+    ) -> None:
         with pytest.raises(ValueError, match="inverter_capacity_w"):
             hares.PV(
                 name="pv",
                 capacity_w=4000,
                 tilt=30.0,
                 azimuth=180.0,
-                inverter_model={"model": "sandia", "p_dc0_w": 4200.0, "p_s0_w": 50.0},
+                inverter_model=inverter_model,
+            )
+
+    def test_pv_watts_constructs_with_and_without_explicit_inverter_capacity(self) -> None:
+        default_model = {
+            "model": "pv_watts",
+            "nominal_efficiency": 0.96,
+            "dc_ac_ratio": 1.10,
+        }
+        pv = hares.PV(
+            name="pv",
+            capacity_w=5500.0,
+            tilt=30.0,
+            azimuth=180.0,
+            inverter_model={"model": "pv_watts"},
+        )
+        assert pv.inverter_capacity_w is None
+        assert pv.inverter_model == default_model
+
+        explicit = hares.PV(
+            name="pv",
+            capacity_w=5500.0,
+            tilt=30.0,
+            azimuth=180.0,
+            inverter_capacity_w=4000.0,
+            inverter_model={"model": "pv_watts", "nominal_efficiency": 0.95, "dc_ac_ratio": 1.25},
+        )
+        assert explicit.inverter_capacity_w == 4000.0
+        assert explicit.inverter_model == {
+            "model": "pv_watts",
+            "nominal_efficiency": 0.95,
+            "dc_ac_ratio": 1.25,
+        }
+
+    @pytest.mark.parametrize(
+        ("field", "value", "match"),
+        [
+            ("nominal_efficiency", 0.0, "nominal_efficiency"),
+            ("nominal_efficiency", -0.1, "nominal_efficiency"),
+            ("nominal_efficiency", 0.9951, "nominal_efficiency"),
+            ("nominal_efficiency", float("nan"), "nominal_efficiency"),
+            ("nominal_efficiency", float("inf"), "nominal_efficiency"),
+            ("dc_ac_ratio", 0.0, "dc_ac_ratio"),
+            ("dc_ac_ratio", 0.2, "dc_ac_ratio"),
+            ("dc_ac_ratio", 2.6, "dc_ac_ratio"),
+            ("dc_ac_ratio", float("nan"), "dc_ac_ratio"),
+            ("dc_ac_ratio", float("inf"), "dc_ac_ratio"),
+        ],
+        ids=[
+            "efficiency-zero",
+            "efficiency-negative",
+            "efficiency-above-first-law-bound",
+            "efficiency-nan",
+            "efficiency-infinite",
+            "ratio-zero",
+            "ratio-below-window",
+            "ratio-above-window",
+            "ratio-nan",
+            "ratio-infinite",
+        ],
+    )
+    def test_pv_watts_rejects_invalid_parameters_at_construction(
+        self, field: str, value: float, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            hares.PV(
+                name="pv",
+                capacity_w=5500.0,
+                tilt=30.0,
+                azimuth=180.0,
+                inverter_model={"model": "pv_watts", field: value},
             )
 
     @pytest.mark.parametrize(

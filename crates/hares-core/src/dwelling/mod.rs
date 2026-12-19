@@ -72,8 +72,8 @@ use hares_equipment::{
     RegularGridInterpolator, SetpointReconciliation, UNegTable,
 };
 use hares_input::{
-    Building, DefaultsSource, Destination, InputSource, PvPanelDefaults, SetpointSource,
-    SimulationConfig, WeatherInput,
+    Building, DefaultsSource, Destination, InputSource, PvPanelDefaults, ScheduleInjectionContext,
+    SetpointSource, SimulationConfig, WeatherInput, ceiling_fan_months_from_monthly_dry_bulb,
 };
 use hares_output::DEFAULT_SETPOINT_DEADBAND_C;
 use hares_output::callback::{BatchCallback, CallbackAttachment};
@@ -3394,6 +3394,17 @@ fn assemble_from_blueprint_with_seed(
     )?;
     let schedule_upsample_factor = environment.schedule_upsample_factor();
     let pre_injection_len = equipment_specs.len();
+    let needs_ceiling_fan_climate = equipment_specs.iter().any(|spec| {
+        spec.name == "Ceiling Fan" && !spec.parameters.contains_key("max_electric_power_w")
+    });
+    let ceiling_fan_months = needs_ceiling_fan_climate
+        .then(|| {
+            bp.inputs
+                .weather
+                .monthly_avg_dry_bulb_c()
+                .map(|monthly_c| ceiling_fan_months_from_monthly_dry_bulb(&monthly_c))
+        })
+        .flatten();
     hares_input::inject_schedule_into_specs_with_pre_period(
         &mut equipment_specs,
         environment.schedule_mut(),
@@ -3401,6 +3412,7 @@ fn assemble_from_blueprint_with_seed(
         schedule_upsample_factor,
         Some(&bp.inputs.defaults.profiles()),
         &defaults,
+        ScheduleInjectionContext { ceiling_fan_months },
         &mut schedule_warnings,
     )?;
     // Schedule injection appends a spec (for example a Microwave column on a
@@ -25585,6 +25597,192 @@ destination = "memory"
                 None,
             ),
         }
+    }
+
+    fn cz4a_with_ceiling_fan() -> InputSource {
+        let path = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
+        let xml = fs::read_to_string(&path).expect("fixture readable");
+        let fan = "<CeilingFan>\
+                     <SystemIdentifier id='CeilingFan1'/>\
+                     <Count>1</Count>\
+                     <Airflow><Efficiency>70.4</Efficiency></Airflow>\
+                   </CeilingFan>\
+      </Lighting>";
+        let xml = xml.replacen("</Lighting>", fan, 1);
+        assert!(xml.contains("CeilingFan1"), "the fan is inserted");
+        InputSource::Text(xml.into())
+    }
+
+    fn cz4a_schedule_with_ceiling_fan() -> InputSource {
+        let path = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/schedule.csv");
+        let csv = fs::read_to_string(&path).expect("schedule readable");
+        let mut out = String::with_capacity(csv.len() + csv.lines().count() * 6);
+        for (i, line) in csv.lines().enumerate() {
+            out.push_str(line);
+            out.push_str(if i == 0 { ",ceiling_fan\n" } else { ",1.0\n" });
+        }
+        InputSource::Text(out.into())
+    }
+
+    fn cz4a_summer_settings() -> DwellingSettings {
+        let sim_toml = r#"
+start_time = "2023-06-01T00:00:00-07:00"
+duration = 3600
+time_res = 3600
+warmup = "disabled"
+
+[[reports]]
+name = "frame"
+selection = { verbosity = 2 }
+destination = "memory"
+"#;
+        DwellingSettings::new(
+            SimulationConfig::from_toml(sim_toml).expect("sim config parses"),
+            None,
+            1,
+            None,
+        )
+    }
+
+    fn fan_power_w(dwelling: &super::Dwelling) -> f64 {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name.as_str() == "Ceiling Fan")
+            .expect("the dwelling has a ceiling fan")
+            .core_output()
+            .flows
+            .electric_w
+            .map_or(0.0, |e| e.net_consumption_w())
+    }
+
+    #[test]
+    fn dwelling_assembly_scales_the_ceiling_fan_by_the_weather_cooling_months() {
+        let root = repo_root();
+        let weather_path = root.join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw");
+        let config = DwellingConfig {
+            hpxml: cz4a_with_ceiling_fan(),
+            schedule: Some(cz4a_schedule_with_ceiling_fan()),
+            weather: WeatherInput::Path(weather_path.clone()),
+            defaults: DefaultsSource::directory(shipped_defaults_dir()),
+            settings: cz4a_summer_settings(),
+        };
+        let blueprint = DwellingBlueprint::from_config(config).expect("the blueprint builds");
+        let shared_profile_before = blueprint
+            .inputs()
+            .defaults
+            .profiles()
+            .get("Ceiling Fan")
+            .expect("the shipped Ceiling Fan profile")
+            .month_multipliers;
+        let mut first = blueprint.build().expect("the first dwelling builds");
+        let mut second = blueprint.build().expect("the second dwelling builds");
+        assert!(
+            Arc::ptr_eq(
+                &first.blueprint().inputs().defaults,
+                &second.blueprint().inputs().defaults
+            ),
+            "builds share the parsed defaults handle"
+        );
+        assert_eq!(
+            blueprint
+                .inputs()
+                .defaults
+                .profiles()
+                .get("Ceiling Fan")
+                .expect("the shipped Ceiling Fan profile")
+                .month_multipliers,
+            shared_profile_before,
+            "assembly must not mutate the shared defaults profiles"
+        );
+
+        let weather = hares_input::parse_weather(&weather_path).expect("weather parses");
+        let monthly = weather
+            .monthly_avg_dry_bulb_c()
+            .expect("the weather file covers all twelve months");
+        let months = hares_input::ceiling_fan_months_from_monthly_dry_bulb(&monthly);
+        let duty = months.iter().sum::<f64>() / 12.0;
+        assert!(
+            duty > 0.0 && duty < 1.0,
+            "the summer climate mask gives a partial duty factor, got {duty}"
+        );
+        let base_kwh = 3000.0 / 70.4 * 10.5 * 365.0 / 1000.0;
+        let expected_w = base_kwh * 3.6e6 * duty / hares_physics::constants::SECONDS_PER_YEAR;
+        for dwelling in [&mut first, &mut second] {
+            dwelling.step().expect("the first step runs");
+            let power = fan_power_w(dwelling);
+            assert!(
+                (power - expected_w).abs() <= 1e-6 * expected_w.max(1.0),
+                "the assembled fan draws {power} W, wanted {expected_w} W for duty {duty}"
+            );
+        }
+    }
+
+    #[test]
+    fn dwelling_assembly_fails_closed_without_full_year_weather_months() {
+        let root = repo_root();
+        let weather_path = root.join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw");
+        let mut partial = hares_input::parse_weather(&weather_path).expect("weather parses");
+        let keep = 8000;
+        partial.stamps.truncate(keep);
+        partial.dry_bulb_c.truncate(keep);
+        partial.dew_point_c.truncate(keep);
+        partial.rel_humidity_pct.truncate(keep);
+        partial.pressure_kpa.truncate(keep);
+        partial.ghi_w_m2.truncate(keep);
+        partial.dni_w_m2.truncate(keep);
+        partial.dhi_w_m2.truncate(keep);
+        partial.wind_speed_m_s.truncate(keep);
+        partial.wind_dir_deg.truncate(keep);
+        partial.opaque_sky_cover.truncate(keep);
+        partial.horizontal_infrared_w_m2.truncate(keep);
+        partial.sky_temp_c.truncate(keep);
+        partial.ground_temp_c.truncate(keep);
+        partial.liquid_precip_m.truncate(keep);
+        assert!(
+            partial.monthly_avg_dry_bulb_c().is_none(),
+            "the truncated weather has fewer than twelve months"
+        );
+
+        let hpxml_text = match cz4a_with_ceiling_fan() {
+            InputSource::Text(text) => text,
+            _ => unreachable!("the helper builds text"),
+        };
+        let schedule_text = match cz4a_schedule_with_ceiling_fan() {
+            InputSource::Text(text) => text,
+            _ => unreachable!("the helper builds text"),
+        };
+        let hpxml = Arc::new(
+            hares_input::ParsedHpxml::parse(&InputSource::Text(hpxml_text))
+                .expect("the modified HPXML parses"),
+        );
+        let schedule = Arc::new(
+            hares_input::ParsedSchedule::parse(
+                &InputSource::Text(schedule_text),
+                Some(&partial.meta),
+            )
+            .expect("the modified schedule parses"),
+        );
+        let weather = Arc::new(hares_input::ParsedWeather::from_series(partial));
+        let defaults = Arc::new(
+            hares_input::ParsedDefaults::parse(&DefaultsSource::directory(shipped_defaults_dir()))
+                .expect("the defaults load"),
+        );
+        let inputs =
+            hares_input::ParsedInputs::from_handles(hpxml, Some(schedule), weather, defaults, None)
+                .expect("the parsed inputs assemble");
+        let builder = DwellingBlueprintBuilder::new(inputs, cz4a_summer_settings())
+            .expect("the blueprint builder builds");
+        let err = match builder.build() {
+            Ok(_) => panic!("a climate-dependent fan without full-year weather must fail closed"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("Ceiling Fan")
+                && message.contains("full-year weather monthly averages"),
+            "the error names the fan and the missing weather averages: {message}"
+        );
     }
 
     /// The fixture's `<Slabs>` container emptied: the same document minus

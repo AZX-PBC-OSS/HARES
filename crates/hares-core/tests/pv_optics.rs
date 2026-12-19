@@ -45,6 +45,69 @@ fn base_pv_dwelling(overrides: serde_json::Value) -> Dwelling {
     .expect("the base-pv dwelling builds")
 }
 
+/// Build a dwelling from the given HPXML text with the sample schedule,
+/// weather, defaults and typed overrides.
+fn dwelling_from_hpxml(xml: &str, overrides: serde_json::Value) -> Dwelling {
+    let root = repo_root();
+    Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Text(xml.into()),
+        schedule: Some(InputSource::Path(
+            root.join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config(), Some(overrides), 1, None),
+    })
+    .expect("the HPXML dwelling builds")
+}
+
+/// Every warning the build raised, construction-time warnings included.
+fn build_warnings(dwelling: &mut Dwelling) -> Vec<String> {
+    let mut messages: Vec<String> = dwelling
+        .warnings
+        .run_record()
+        .0
+        .iter()
+        .map(|w| w.message.clone())
+        .collect();
+    messages.extend(dwelling.take_warnings().into_iter().map(|w| w.message));
+    messages
+}
+
+/// The base-pv sample rewritten to one 9 kW horizontal south-facing array.
+fn nine_kw_horizontal_hpxml() -> String {
+    let root = repo_root();
+    let base = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
+        .expect("base-pv.xml reads");
+    let start = base
+        .find("<Photovoltaics>")
+        .expect("base-pv.xml carries PV");
+    let end = base
+        .find("</Photovoltaics>")
+        .expect("base-pv.xml closes PV")
+        + "</Photovoltaics>".len();
+    let photovoltaics = r#"<Photovoltaics>
+          <PVSystem>
+            <SystemIdentifier id='PVSystem1'/>
+            <Location>roof</Location>
+            <ModuleType>standard</ModuleType>
+            <Tracking>fixed</Tracking>
+            <ArrayAzimuth>180</ArrayAzimuth>
+            <ArrayTilt>0.0</ArrayTilt>
+            <MaxPowerOutput>9000.0</MaxPowerOutput>
+            <SystemLossesFraction>0.14</SystemLossesFraction>
+            <AttachedToInverter idref='Inverter1'/>
+          </PVSystem>
+          <Inverter>
+            <SystemIdentifier id='Inverter1'/>
+            <InverterEfficiency>0.96</InverterEfficiency>
+          </Inverter>
+        </Photovoltaics>"#;
+    format!("{}{}{}", &base[..start], photovoltaics, &base[end..])
+}
+
 /// The PV equipment named `name`.
 fn pv<'a>(dwelling: &'a Dwelling, name: &str) -> &'a dyn Equipment {
     dwelling
@@ -394,5 +457,88 @@ fn hybrid_and_standalone_pv_build_one_catalogue_without_conflict() {
     assert!(
         battery.telemetry().get(tk::CELL_TEMP_C).is_some(),
         "the hybrid keeps its own CELL_TEMP_C channel"
+    );
+}
+
+/// The HPXML PV defaults attenuate a 9 kW horizontal south-facing array end
+/// to end through the real assembly: the resolved `Physical` IAM publishes a
+/// sub-unity `iam_factor` and delivers less AC than the same dwelling with an
+/// explicit `iam: {"model": "none"}` override.
+#[test]
+fn hpxml_pv_defaults_attenuate_a_nine_kw_horizontal_array_end_to_end() {
+    let xml = nine_kw_horizontal_hpxml();
+    let mut attenuated = dwelling_from_hpxml(&xml, json!({}));
+    let mut unattenuated = dwelling_from_hpxml(&xml, json!({"PV": {"iam": {"model": "none"}}}));
+    for step in 0..4 {
+        attenuated
+            .step()
+            .unwrap_or_else(|err| panic!("default HPXML PV step {step}: {err:?}"));
+        unattenuated
+            .step()
+            .unwrap_or_else(|err| panic!("no-IAM override step {step}: {err:?}"));
+    }
+
+    let attenuated_pv = pv(&attenuated, "PV");
+    let unattenuated_pv = pv(&unattenuated, "PV");
+    let iam_factor = attenuated_pv
+        .telemetry()
+        .get(tk::IAM_FACTOR)
+        .expect("the HPXML default physical IAM publishes IAM_FACTOR");
+    assert!(
+        iam_factor > 0.0 && iam_factor < 1.0,
+        "HPXML default physical IAM must attenuate the array: {iam_factor}"
+    );
+    assert_eq!(
+        unattenuated_pv.telemetry().get(tk::IAM_FACTOR),
+        None,
+        "an explicit iam none override disables the default modifier"
+    );
+
+    let attenuated_ac = attenuated_pv
+        .telemetry()
+        .get(tk::AC_POWER_KW)
+        .expect("PV AC telemetry");
+    let unattenuated_ac = unattenuated_pv
+        .telemetry()
+        .get(tk::AC_POWER_KW)
+        .expect("PV AC telemetry");
+    assert!(unattenuated_ac > 0.0, "midday PV must generate");
+    assert!(
+        attenuated_ac < unattenuated_ac,
+        "the HPXML default physical IAM must deliver less AC: {attenuated_ac} kW vs {unattenuated_ac} kW"
+    );
+}
+
+/// An HPXML inverter efficiency in `(0.995, 1.0]` falls back to the flat
+/// scalar efficiency with a structured warning that reaches the assembled
+/// dwelling, and the stepped PV reports that scalar efficiency.
+#[test]
+fn hpxml_idealized_inverter_efficiency_falls_back_with_a_dwelling_warning() {
+    let root = repo_root();
+    let base = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
+        .expect("base-pv.xml reads");
+    let xml = base.replace(
+        "<InverterEfficiency>0.96</InverterEfficiency>",
+        "<InverterEfficiency>0.997</InverterEfficiency>",
+    );
+    assert_ne!(xml, base, "base-pv.xml declares an inverter efficiency");
+    let mut dwelling = dwelling_from_hpxml(&xml, json!({}));
+    let warnings = build_warnings(&mut dwelling);
+    assert!(
+        warnings.iter().any(|message| {
+            message.contains("PVSystem1")
+                && message.contains("InverterEfficiency")
+                && message.contains("0.997")
+                && message.contains("0.995")
+        }),
+        "the idealized inverter efficiency must warn through the dwelling: {warnings:?}"
+    );
+
+    dwelling.step().expect("the fallback dwelling steps");
+    let pv = pv(&dwelling, "PV #1");
+    assert_eq!(
+        pv.telemetry().get(tk::INVERTER_EFFICIENCY),
+        Some(0.997),
+        "the scalar fallback reports the flat inverter efficiency"
     );
 }

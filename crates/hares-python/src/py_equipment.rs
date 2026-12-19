@@ -1152,8 +1152,8 @@ pub struct PyPv {
     pub sam_lut_path: Option<String>,
     #[pyo3(get)]
     pub soiling: Option<PyPvSoilingConfig>,
-    /// The inverter's AC rating [W]; `None` leaves the inverter at the
-    /// array's DC capacity (1:1 DC/AC ratio).
+    /// The inverter's AC rating [W]; `None` derives it from the `pv_watts`
+    /// `dc_ac_ratio` when configured, else the array's DC capacity (1:1).
     #[pyo3(get)]
     pub inverter_capacity_w: Option<f64>,
     /// The inverter's apparent-power rating [VA]; `None` (the default)
@@ -1169,7 +1169,8 @@ pub struct PyPv {
     /// `PV(...)`.
     pub iam: Option<hares_equipment::pv::PvIamConfig>,
     /// The typed part-load inverter model, validated at construction against
-    /// `inverter_capacity_w` (the AC rating) so a malformed or incompatible
+    /// the AC rating (explicit `inverter_capacity_w`, or the DC capacity
+    /// divided by `dc_ac_ratio` for `pv_watts`) so a malformed or incompatible
     /// curve fails at `PV(...)` rather than at `add_pv`.
     pub inverter_model: Option<hares_equipment::pv::PvInverterModelConfig>,
     /// A device-terminal AC export ceiling `[W]`; `None` leaves the inverter's
@@ -1260,20 +1261,28 @@ impl PyPv {
             }
             None => None,
         };
-        // The part-load model is resolved against `inverter_capacity_w` (the
-        // single source of the AC rating), so a missing rating or a curve the
-        // Sandia / tabulated rules reject fails at construction.
+        // The part-load model is resolved against the AC rating, matching
+        // `PvConfig::validate`: `sandia` and `tabulated` require an explicit
+        // `inverter_capacity_w`, while `pv_watts` derives it from the DC
+        // capacity and `dc_ac_ratio` when omitted.
         let inverter_model = match inverter_model {
             Some(obj) => {
                 let value = crate::utils::python_to_json_value(obj)?;
                 let config =
                     serde_json::from_value::<hares_equipment::pv::PvInverterModelConfig>(value)
                         .map_err(crate::py_dwelling::to_py_err_display)?;
-                let p_ac0_w = inverter_capacity_w.ok_or_else(|| {
-                    PyValueError::new_err(
-                        "PV inverter_model requires inverter_capacity_w as the AC rating",
-                    )
-                })?;
+                let p_ac0_w = match (inverter_capacity_w, &config) {
+                    (Some(capacity_w), _) => capacity_w,
+                    (
+                        None,
+                        hares_equipment::pv::PvInverterModelConfig::PvWatts { dc_ac_ratio, .. },
+                    ) => capacity_w / dc_ac_ratio,
+                    (None, _) => {
+                        return Err(PyValueError::new_err(
+                            "PV inverter_model requires inverter_capacity_w as the AC rating",
+                        ));
+                    }
+                };
                 config
                     .resolve(p_ac0_w)
                     .map_err(crate::py_dwelling::to_py_err_display)?;

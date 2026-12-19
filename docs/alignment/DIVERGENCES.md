@@ -3157,3 +3157,182 @@ the references' differing scopes.
   `crates/hares-core/tests/ducted_ideal_capacity.rs` and the assembled
   design-airflow integration tests, `tests/parity`, and
   `frame_golden compare-all` (default and `-F dst`).
+
+---
+
+## D-057: Ceiling fan energy is scaled by the climate cooling-month duty factor
+
+- **Quantity:** how a ceiling fan's annual energy and design level respond to
+  climate, and which HPXML ceiling fan inputs set its nominal draw.
+- **Reference behavior:** OpenStudio-HPXML resolves a ceiling fan's annual
+  energy from its count and either `<LabelEnergyUse>` or `<Airflow><Efficiency>`
+  (`hvac.rb` ceiling fan defaults), emits a zero-energy fan when the home has
+  no residents, defaults an omitted count to raw bedrooms plus one, and scales
+  the fan's monthly schedule by the weather's cooling months (monthly mean
+  dry-bulb strictly above 63.0 F) with the unweighted annual duty factor
+  `sum(months) / 12.0`. OCHRE reads a scheduled load's month multipliers only
+  to zero a month (`ScheduledLoad.py`), the behavior recorded in D-013.
+- **HARES behavior (since this change):** `WeatherTimeSeries::monthly_avg_dry_bulb_c`
+  returns the twelve calendar-month mean dry-bulb temperatures from the
+  dwelling's full-year weather series. Unstamped full-year native-step series
+  use the shared monthly aggregator; stamped series group each record by the
+  calendar month of the interval it covers, handling leap years, sub-hourly
+  records, and interval-end stamps. An incomplete series returns `None` rather
+  than substituting an annual mean. `ceiling_fan_months_from_monthly_dry_bulb`
+  maps each month through `temperature_c_to_f(t_c) > 63.0` to a 12-element
+  `1.0`/`0.0` mask, and the unweighted duty factor is `sum(months) / 12.0`.
+  Dwelling assembly passes the mask through a schedule-injection context
+  without mutating the shared `Arc<ParsedDefaults>`, and the duty factor is
+  applied once across all three schedule tiers: the CSV column, the HPXML
+  simple profile (explicit twelve month multipliers otherwise the climate
+  mask), and a cloned default profile carrying the climate mask. Explicit
+  `max_electric_power_w` stays authoritative, `UsageMultiplier` stays
+  runtime-only, and the `ScheduledLoad` runtime month controls of D-013 are
+  unchanged. A climate-dependent ceiling fan without full-year monthly
+  averages fails closed with an equipment error naming `Ceiling Fan`.
+  HPXML resolution honors `<LabelEnergyUse>` ahead of `<Airflow><Efficiency>`
+  (default 42.6 W, or 3000.0 / 42.6 cfm/W), emits a zero-energy spec when
+  `NumberofResidents == 0`, defaults an omitted `<Count>` to raw
+  `NumberofBedrooms + 1.0`, and inserts `month_multipliers` only when the
+  extension array is non-empty.
+- **Justification:** class (a). OpenStudio-HPXML's cooling-month rule is the
+  upstream residential load default and keeps the fan on in the cooling season
+  instead of charging full annual energy in every month; OCHRE keeps the
+  zero-only multiplier reading captured in D-013. HARES follows the deeper
+  upstream climate rule while preserving its existing explicit-power and
+  runtime month-control semantics.
+- **Measured impact:** the 2/12, 5/12, and 9/12 cooling-month regimes
+  reproduce the OpenStudio-HPXML design levels (27.22, 68.05, and 122.49
+  kWh/yr at 70.4 cfm/W), and a 0/12 climate emits a clean 0.0 W design level.
+  Two golden manifests move: `fleet_mixed_offset` home 0 ceiling fan
+  2.5193 to 0.8398 kWh and home 1 2.4260 to 1.0109 kWh (with second-order
+  heating, internal-gain, comfort, and unmet-hour coupling); and
+  `fleet_same_offset_300s` ceiling fan 0.7384 to 0.3692, 0.3077, and 0.1231
+  kWh on homes 0, 1, and 2 respectively (with cooling, heating, and peak
+  coupling). `resstock_2025_fleet` stays bitwise identical and untouched: the
+  affected home's pre-existing attic-geometry warning marks it degraded, so
+  the fleet excludes the whole home from the aggregate fold. The other
+  unchanged manifests remain bitwise identical, including
+  `full_year_900s_dst` under the `dst` feature. All 13 Rust OCHRE parity
+  fixtures and the Python OCHRE parity suite pass with zero regressions and
+  no tolerance widening; `CHECKPOINT_VERSION` stays at `36`.
+- **Pinning tests:** `crates/hares-input/src/weather.rs`
+  (`monthly_average_dry_bulb_unstamped_native_steps_cover_standard_and_leap_years`,
+  `monthly_average_dry_bulb_stamped_series_reads_the_covered_interval_month`,
+  `monthly_average_dry_bulb_incomplete_or_non_native_series_is_none`,
+  `monthly_average_dry_bulb_rejects_a_truncated_final_month`,
+  `monthly_average_dry_bulb_reads_epw_minute_sixty_as_the_hour_end`,
+  `monthly_average_dry_bulb_reads_epw_subhourly_closing_minutes`,
+  `ceiling_fan_months_use_the_strict_63f_threshold`),
+  `crates/hares-input/src/hpxml/resolve_loads.rs`
+  (`ceiling_fan_label_energy_use_precedes_efficiency_and_defaults_to_42_6_w`,
+  `ceiling_fan_omitted_count_uses_raw_bedrooms_plus_one`,
+  `ceiling_fan_with_zero_residents_emits_a_zero_energy_spec`,
+  `ceiling_fan_omits_month_multipliers_when_no_extension_array_is_declared`,
+  `ceiling_fan_reads_its_extension_and_rejects_invalid_multipliers`),
+  `crates/hares-input/src/schedule_resolve.rs`
+  (`ceiling_fan_tier1_reproduces_the_cooling_month_design_levels`,
+  `ceiling_fan_tier2_uses_explicit_months_then_the_climate_mask`,
+  `ceiling_fan_tier3_default_profile_takes_the_climate_mask_without_mutating_it`,
+  `ceiling_fan_explicit_power_override_stays_authoritative_without_weather`,
+  `ceiling_fan_missing_weather_fails_closed_on_the_column_tier`,
+  `non_fan_loads_ignore_the_ceiling_fan_climate_context`),
+  `crates/hares-core/src/dwelling/mod.rs`
+  (`dwelling_assembly_scales_the_ceiling_fan_by_the_weather_cooling_months`),
+  `crates/hares-core/tests/unavailable_periods.rs`
+  (`power_outage_stops_the_ceiling_fan`), and
+  `crates/hares-input/tests/unavailable_period_rows.rs`
+  (`ceiling_fan_design_level_keeps_pre_period_mean_and_climate_duty`).
+
+---
+
+## D-058: HPXML PV systems default to roof/ground NOCT, physical IAM, and the PVWatts inverter
+
+- **Quantity:** the optical, thermal, and inverter defaults an HPXML
+  `<PVSystem>` resolves to when optional fields are omitted.
+- **Reference behavior:** OpenStudio-HPXML / EnergyPlus PVWatts defaults a
+  roof array to `RoofMounted` (NOCT 49 C) and a ground array to `OpenRack`
+  (NOCT 45 C), applies incidence-angle attenuation to beam, sky-diffuse, and
+  ground-reflected irradiance, and converts DC to AC through the NREL PVWatts
+  part-load efficiency curve with a 1.10 DC:AC ratio when no inverter rating
+  is declared. OCHRE's `PV` model uses a flat 0.96 scalar efficiency and a
+  1:1 DC/AC default.
+- **HARES behavior (since this change):** HPXML `Roof` or omitted `<Location>`
+  resolves to `array_type: "RoofMounted"` and `Ground` or `Other` to
+  `array_type: "OpenRack"`, with `noct_c: None` so the array type derives the
+  NOCT (49 C and 45 C). `Other` maps to open rack because OpenStudio-HPXML
+  branches only on roof versus ground. Every HPXML array resolves to the
+  existing `PvIamConfig::Physical` with `n = 1.526` for `Standard`,
+  `ThinFilm`, or omitted `<ModuleType>` and `n = 1.3` for `Premium`,
+  `k_per_m = 4.0`, `thickness_m = 0.002`. That De Soto Fresnel beam curve
+  paired with the Brandemuehl-Beckman effective diffuse and ground angles
+  follows the PVWatts v7/v8 optical approach; its diffuse and ground IAM is
+  about 0.5 % below the 2014 PVWatts v5 diffuse modifier. The cell
+  temperature remains the steady-state SAM-NOCT model rather than PVWatts's
+  transient cell-temperature filter, which is a documented residual. A
+  resolved inverter efficiency at or below 0.995 (including the omitted
+  default 0.96) resolves to `inverter_model: PvWatts { nominal_efficiency,
+  dc_ac_ratio: 1.10 }` with `inverter_efficiency: None`; the 0.995 bound
+  keeps the curve's peak efficiency at or below unity (First Law). The
+  inverter AC rating stays the explicit `<MaxPowerOutput>` when present and
+  otherwise derives `total_dc / dc_ac_ratio` through
+  `PvConfig::effective_inverter_capacity_w`, keeping dwelling overrides safe.
+  An explicit HPXML efficiency in `(0.995, 1.0]` falls back to the flat scalar
+  `inverter_efficiency` with a structured warning naming the PV system and
+  the First-Law bound; non-finite, non-positive, above-one, or unparseable
+  values fail closed. Direct `PvConfig`, `DcPvConfig`, and Python `PV(...)`
+  defaults stay 0-ULP unchanged. Where one HPXML `<Inverter>` is shared by
+  multiple `<PVSystem>` entries (`base-pv-battery.xml`), HARES resolves each
+  system as its own typed PV equipment with its own derived inverter rating,
+  so a shared multi-PV-system inverter residual remains.
+- **Justification:** class (a). OpenStudio-HPXML / EnergyPlus PVWatts is the
+  authoritative residential PV reference and its roof/ground NOCT, physical
+  incidence-angle attenuation, and part-load inverter curve are physically
+  deeper than OCHRE's flat scalar path. HARES reuses its existing physical
+  IAM and lowers the PVWatts curve algebraically into the existing Sandia
+  quadratic, so no new runtime curve variant or hot-loop branch is added.
+- **Measured impact:** `consumer_shape_900s` PV generation 10492.8616 to
+  9938.3143 kWh, net energy 1665.9524 to 2220.4996 kWh, peak export 4.8326
+  to 4.7676 kW, and renewable fraction 0.8630 to 0.8174.
+  `der_pv_battery_900s` PV generation 214.8801 to 206.8020 kWh, net energy
+  -55.6711 to -47.4386 kWh, net battery end-use energy (positive net charging,
+  `total_energy_kwh.per_end_use.battery`) 2.4544 to 2.6089 kWh, and round-trip
+  efficiency 0.94984 to 0.94855. `der_pv_battery_ev_900s` PV generation
+  155.0391 to 148.7685 kWh, net energy 76.3125 to 82.7286 kWh, and net battery
+  end-use energy 2.4677 to 2.6132 kWh. `fleet_mixed_offset` home 2
+  PV generation 63.7838 to 56.9125 kWh and net energy 173.6220 to 180.4933
+  kWh. `resstock_2025_fleet` stays bitwise identical and untouched: its
+  affected home is excluded from the aggregate fold because a pre-existing
+  attic-geometry warning marks it degraded. Five moved manifests
+  (`consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `fleet_mixed_offset`, and `fleet_same_offset_300s`) are re-captured with
+  `git_dirty: false`; the other seven, including `resstock_2025_fleet` and
+  `full_year_900s_dst` under the `dst` feature, are 0-ULP unchanged. All 13
+  Rust OCHRE parity fixtures and the Python OCHRE parity suite pass with zero
+  regressions and no tolerance widening; `CHECKPOINT_VERSION` stays at `36`.
+- **Pinning tests:** `crates/hares-input/src/hpxml/resolve_der.rs`
+  (`pv_location_maps_to_hpxml_array_type_and_noct`,
+  `pv_module_type_selects_physical_iam_refractive_index`,
+  `pv_inverter_defaults_to_pvwatts_with_derived_capacity`,
+  `pv_explicit_inverter_capacity_and_efficiency_use_pvwatts`,
+  `pv_idealized_inverter_efficiency_falls_back_to_scalar_with_warning`,
+  `pv_invalid_inverter_efficiency_fails_closed`),
+  `crates/hares-equipment/src/pv/inverter.rs`
+  (`pvwatts_matches_the_energyplus_inverter_equation_on_delivered_ac`,
+  `pvwatts_dc_from_ac_round_trips_across_the_curve`,
+  `pvwatts_rejects_out_of_range_parameters`,
+  `pvwatts_serde_defaults_round_trip_and_reject_unknown_fields`,
+  `resolved_models_evaluate_without_allocating`),
+  `crates/hares-equipment/src/pv/config.rs`
+  (`the_effective_active_rating_uses_the_pvwatts_dc_ac_ratio_when_capacity_is_omitted`,
+  `pvwatts_derives_the_active_rating_from_the_summed_array_capacity`,
+  `validate_enforces_the_pvwatts_va_floor_for_derived_and_explicit_ratings`,
+  `validate_rejects_invalid_pvwatts_parameters`,
+  `pv_config_round_trips_a_pvwatts_inverter_model`),
+  `crates/hares-equipment/src/pv/tests/electrical_pipeline.rs`
+  (`pvwatts_rating_unifies_ac_curve_va_and_droop_base`,
+  `pvwatts_omitted_apparent_rating_follows_the_effective_active_rating`,
+  `pvwatts_checkpoint_restore_keeps_the_derived_rating`), and
+  `crates/hares-core/tests/pv_optics.rs`
+  (`hpxml_pv_defaults_attenuate_a_nine_kw_horizontal_array_end_to_end`,
+  `hpxml_idealized_inverter_efficiency_falls_back_with_a_dwelling_warning`).

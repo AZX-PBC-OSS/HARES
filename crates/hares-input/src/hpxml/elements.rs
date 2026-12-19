@@ -202,6 +202,10 @@ mod tests {
                 "a foundation wall's insulation width; no fixture declares one",
             ),
             (
+                "LabelEnergyUse",
+                "a ceiling fan's label power; no checked-in fixture declares one",
+            ),
+            (
                 "Length",
                 "a duct's or geometry element's length; the fixtures give areas and heights",
             ),

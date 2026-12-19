@@ -9,12 +9,112 @@ use super::super::{
 use super::as_nzs_settings;
 use super::fixtures::{
     dim_front, front_surface_id, initialized_pv, initialized_pv_on_service, part_load_config,
-    sandia_model, step_once, sunny_front, tabulated_model, very_sunny_front,
+    pvwatts_model, sandia_model, step_once, sunny_front, tabulated_model, very_sunny_front,
 };
 use super::{
     approx_eq, base_pv_typed_config, cat2_settings, en50549_1_settings, env_with_surfaces,
 };
 use crate::der1547_voltage::{VoltVarSettings, VoltWattSettings};
+
+/// The `pv_watts` AC rating, part-load curve, apparent-power rating, and
+/// grid-code active-power base all resolve to one value: the explicit
+/// `inverter_capacity_w`, or the DC capacity divided by `dc_ac_ratio` when
+/// omitted. A clipped sunny step and an over-frequency droop observe that
+/// single rating end to end.
+#[test]
+fn pvwatts_rating_unifies_ac_curve_va_and_droop_base() {
+    // Explicit capacity wins even when dc_ac_ratio would derive another
+    // rating (5000 / 1.10 != 4000).
+    for (inverter_capacity_w, dc_ac_ratio, expected_ac_w) in
+        [(None, 1.10, 5000.0 / 1.10), (Some(4000.0), 1.10, 4000.0)]
+    {
+        let mut cfg = base_pv_typed_config();
+        cfg.inverter_efficiency = None;
+        cfg.inverter_capacity_w = inverter_capacity_w;
+        cfg.system_losses_fraction = Some(0.0);
+        cfg.inverter_model = Some(PvInverterModelConfig::PvWatts {
+            nominal_efficiency: 0.96,
+            dc_ac_ratio,
+        });
+        cfg.der_1547 = Some(cat2_settings());
+        let sid = front_surface_id(&cfg);
+        let sunny = very_sunny_front(sid);
+        let (mut pv, nominal) = initialized_pv(cfg, vec![sunny.clone()]);
+
+        step_once(&mut pv, &nominal);
+        approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), expected_ac_w);
+        assert!(
+            pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap() > 0.0,
+            "the sunny fixture clips at the {expected_ac_w} W AC rating"
+        );
+
+        let mut high_frequency = nominal.clone();
+        high_frequency.grid.frequency_hz = 60.536;
+        step_once(&mut pv, &high_frequency);
+        // Category II sheds 1/6 pu of the active-power rating at 60.536 Hz.
+        approx_eq(
+            pv.telemetry().get(tk::AC_POWER_KW).unwrap(),
+            expected_ac_w * 5.0 / 6.0,
+        );
+    }
+}
+
+/// An omitted `inverter_capacity_va` follows the effective `pv_watts` rating:
+/// the autonomous Volt-VAR request is 0.44 pu of it, whether the active-power
+/// rating is derived or explicit.
+#[test]
+fn pvwatts_omitted_apparent_rating_follows_the_effective_active_rating() {
+    for (inverter_capacity_w, expected_rating_w) in [(None, 5000.0 / 1.10), (Some(4000.0), 4000.0)]
+    {
+        let mut cfg = base_pv_typed_config();
+        cfg.inverter_efficiency = None;
+        cfg.inverter_capacity_w = inverter_capacity_w;
+        cfg.inverter_model = Some(pvwatts_model());
+        let mut der_1547 = cat2_settings();
+        der_1547.volt_var = Some(VoltVarSettings {
+            open_loop_response_time_s: Some(0.0),
+            q_at_night: Some(true),
+            ..Default::default()
+        });
+        cfg.der_1547 = Some(der_1547);
+        let sid = front_surface_id(&cfg);
+        let (mut pv, mut env) = initialized_pv(cfg, vec![dim_front(sid)]);
+        env.grid.voltage_pu = 1.08;
+
+        step_once(&mut pv, &env);
+
+        approx_eq(
+            pv.telemetry().get(tk::REACTIVE_POWER_KVAR).unwrap(),
+            0.44 * expected_rating_w,
+        );
+    }
+}
+
+#[test]
+fn pvwatts_checkpoint_restore_keeps_the_derived_rating() {
+    let mut cfg = base_pv_typed_config();
+    cfg.inverter_efficiency = None;
+    cfg.inverter_capacity_w = None;
+    cfg.inverter_model = Some(pvwatts_model());
+    let sid = front_surface_id(&cfg);
+    let sunny = very_sunny_front(sid);
+    let (mut original, env) = initialized_pv(cfg.clone(), vec![sunny.clone()]);
+    step_once(&mut original, &env);
+    let state = original.save_state().expect("the PV state saves");
+
+    let (mut restored, restored_env) = initialized_pv(cfg, vec![sunny]);
+    restored.load_state(&state).expect("the PV state restores");
+
+    step_once(&mut original, &env);
+    step_once(&mut restored, &restored_env);
+    for key in [tk::DC_POWER_KW, tk::AC_POWER_KW, tk::INVERTER_CLIPPING_KW] {
+        assert_eq!(
+            restored.telemetry().get(key).map(f64::to_bits),
+            original.telemetry().get(key).map(f64::to_bits),
+            "{key} must resume from the same derived inverter rating"
+        );
+    }
+}
 
 #[test]
 fn a_part_load_inverter_is_dark_below_the_self_consumption_onset() {

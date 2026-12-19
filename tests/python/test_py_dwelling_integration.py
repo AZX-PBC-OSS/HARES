@@ -1014,6 +1014,30 @@ class TestPvActiveOptics:
         )
         assert part_load["inverter_efficiency"] < 0.96
 
+    def test_pvwatts_derives_the_ac_rating_through_add_pv(self):
+        from hares import PV
+
+        dw = _init_dwelling(duration_s=3600, time_res_s=3600)
+        envelope = set(dw.surface_ids())
+        dw.add_pv(
+            PV(
+                "PV Watts",
+                capacity_w=5500.0,
+                tilt=30.0,
+                azimuth=180.0,
+                inverter_model={"model": "pv_watts"},
+            )
+        )
+        front_ids = [sid for sid in dw.surface_ids() if sid not in envelope]
+        assert len(front_ids) == 1, f"expected one front surface, got {front_ids}"
+        front = front_ids[0]
+        dw.set_solar_override(self._override(dw, {front: (1600.0, 150.0, 50.0, 0.5)}))
+        dw.step()
+
+        telemetry = self._telemetry(dw, "PV Watts")
+        assert telemetry["ac_power_kw"] == pytest.approx(5000.0)
+        assert telemetry["inverter_clipping_kw"] > 0.0
+
     @pytest.mark.parametrize(
         "inverter_capacity_w",
         [4000.0, None],
