@@ -127,6 +127,7 @@ fn cfg(name: &str, class: &str, pairs: &[(&str, f64)]) -> EquipmentConfig {
             name.to_string(),
             class.to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -181,6 +182,7 @@ fn cfg(name: &str, class: &str, pairs: &[(&str, f64)]) -> EquipmentConfig {
             HeatPumpHeaterConfig {
                 reject_unknown_keys: RejectUnknownKeys,
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
@@ -236,6 +238,9 @@ fn cfg(name: &str, class: &str, pairs: &[(&str, f64)]) -> EquipmentConfig {
                 heating_capacity_retention_fraction: None,
                 heating_capacity_retention_temp_c: None,
                 defrost: DefrostConfig::default(),
+                crankcase_capacity_curve_coeffs: None,
+                crankcase_heater_threshold_c: None,
+                crankcase_heater_w: None,
             },
         )
         .unwrap(),
@@ -288,6 +293,7 @@ fn hp_cooler_cfg(
         HeatPumpCoolerConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -336,6 +342,7 @@ fn hp_cooler_cfg(
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
             min_oat_cooling_c: 10.0,
+            crankcase_capacity_curve_coeffs: None,
         },
     )
     .unwrap()
@@ -362,6 +369,7 @@ fn gas_furnace_energy_balance() {
         "furnace".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             afue: FUEL_EFFICIENCY,
@@ -443,6 +451,7 @@ fn gas_furnace_fuel_independent_of_duct_dse() {
             "furnace".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 afue: 0.80,
@@ -1021,6 +1030,7 @@ fn furnace_thermostat_off_above_setpoint() {
         "furnace".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
@@ -1120,6 +1130,7 @@ fn two_speed_ac_config() -> EquipmentConfig {
         "two-speed-ac".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -1575,6 +1586,7 @@ fn gas_furnace_first_law_thermal_less_than_fuel() {
         "furnace".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
@@ -1646,6 +1658,7 @@ fn gas_furnace_dse_multi_zone_energy_conservation() {
         "furnace".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
@@ -1713,6 +1726,7 @@ fn gas_furnace_zone_2_routes_heat_to_zone_2_not_zone_1() {
         "furnace".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(2),
             afue: 0.80,
@@ -1784,6 +1798,7 @@ fn hvac_default_deadband_matrix_matches_ochre_thresholds() {
         "furnace".to_string(),
         "Gas Furnace".to_string(),
         GasFurnaceConfig {
+            design_airflow_m3_s: None,
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
@@ -2019,6 +2034,7 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -2074,6 +2090,9 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
             heating_capacity_retention_fraction: None,
             heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
+            crankcase_capacity_curve_coeffs: None,
+            crankcase_heater_threshold_c: None,
+            crankcase_heater_w: None,
         },
     )
     .unwrap();
@@ -2100,7 +2119,11 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
         OperatingMode::Off,
         "between the ER and HP lockouts neither heat source should be available"
     );
-    assert!(shoulder_step.electric_w.abs() < 1e-6);
+    assert!(
+        (shoulder_step.electric_w - 50.0).abs() < 1e-6,
+        "only the 50 W crankcase standby heater draws between the lockouts; got {:.3} W",
+        shoulder_step.electric_w
+    );
     assert!(shoulder_step.sensible_w.abs() < 1e-6);
 
     let mut cold = registry.create("ASHP Heater", cfg.clone()).unwrap();
@@ -2150,6 +2173,7 @@ fn defrost_probe_config(defrost: DefrostConfig) -> EquipmentConfig {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,

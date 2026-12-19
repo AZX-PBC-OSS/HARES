@@ -468,6 +468,7 @@ pub fn gas_furnace_spec_from_py(gf: &PyGasFurnace) -> PyResult<EquipmentSpec> {
         None
     } else {
         let cfg = GasFurnaceConfig {
+            design_airflow_m3_s: None,
             capacity_w: gf.capacity_w.unwrap(),
             afue: gf.afue.unwrap_or(0.80),
             fuel_type,
@@ -729,6 +730,7 @@ pub fn ac_spec_from_py(ac: &PyAirConditioner) -> PyResult<EquipmentSpec> {
         None
     } else {
         let cfg = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             capacity_w: ac.capacity_w.unwrap(),
@@ -970,6 +972,7 @@ pub fn room_ac_spec_from_py(ac: &PyRoomAC) -> PyResult<EquipmentSpec> {
             None
         } else {
             let cfg = RoomAcConfig {
+                design_airflow_m3_s: None,
                 equipment_id: None,
                 zone_id: ac.zone_id,
                 capacity_w: ac.capacity_w.unwrap(),
@@ -1270,6 +1273,7 @@ fn heat_pump_heater_spec(
         None
     } else {
         let common = HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             heating_capacity_w: capacity_w,
@@ -1545,6 +1549,7 @@ fn heat_pump_cooler_spec(
         None
     } else {
         let common = HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             cooling_capacity_w: capacity_w,
@@ -2634,6 +2639,7 @@ pub fn electric_furnace_spec_from_py(ef: &PyElectricFurnace) -> PyResult<Equipme
         None
     } else {
         let cfg = ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
             capacity_w: ef.capacity_w.unwrap(),
             eir,
             zone_id: ef.zone_id,

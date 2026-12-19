@@ -2857,12 +2857,14 @@ the references' differing scopes.
   `resstock_bldg0112631_24h` parity fixture (inverted `72 F / 68 F`),
   HARES reconciles to the midpoint `21.111 / 21.111 C` while OCHRE
   separates to `20.611 / 21.611 C`, so the two sides' 24-hour HVAC energy
-  and peak HVAC power genuinely diverge: HARES `59.32282534280194` kWh
-  against OCHRE `44.64926103842584` kWh (`+32.9 %` of the reference) and
-  HARES `1.0702430745103206` kW against OCHRE `0.5146640625000001` kW
-  (`+107.9 %` of the reference). Zone temperatures stay inside the
-  fixture's `0.63 C` MAE band (`0.528 C`). The divergence is locked
-  two-sided (`ToleranceBand::RecordedDivergence`, `2 %` drift on each side
+  and peak HVAC power genuinely diverge: HARES `59.23717834884073` kWh
+  against OCHRE `44.64926103842584` kWh (`+32.7 %` of the reference) and
+  HARES `0.9209748183961054` kW against OCHRE `0.5146640625000001` kW
+  (`+78.9 %` of the reference; the cubic blower affinity law of D-056
+  moves the HARES side from 59.3228 kWh and 1.0702 kW with the OCHRE side
+  unchanged). Zone temperatures stay inside the fixture's `0.63 C` MAE
+  band (`0.528 C`). The divergence is locked two-sided
+  (`ToleranceBand::RecordedDivergence`, `2 %` drift on each side
   independently) rather than tuned away.
 - **Pinning tests:** `tests/parity/metrics.rs`
   (`fixture_rule` locks for
@@ -3011,3 +3013,147 @@ the references' differing scopes.
   ideal heating and cooling allocation witnesses),
   `tests/python/test_py_hvac_curves.py`, and
   `tests/python/test_checkpoint_resume.py`.
+
+---
+
+## D-055: Air-source heat pump crankcase heating is owned by the heating side and activates at the EnergyPlus threshold
+
+- **Quantity:** which end-use bills an air-source heat pump's crankcase
+  heater and the outdoor temperature at which it activates.
+- **Reference behavior:** OCHRE 0.9.2 attaches the crankcase heater to the
+  cooling class (`Equipment/HVAC.py:1057-1109`), bills the draw under the
+  cooling end-use, and activates it at the central-AC 12.78 C threshold for
+  air-source heat pumps. Its mini-split class reads its own 0 C threshold,
+  but still on the cooling side.
+- **HARES behavior (since this change):** HARES follows EnergyPlus and
+  OpenStudio-HPXML (`DXCoils.cc:5753-5769, 6906-6954, 11181-11189`,
+  `hvac.rb:1857-1883`): paired and heating-only ASHP units own 50 W at
+  10.0 C on `HeatPumpHeater` (`EndUse::HVAC_HEATING`), paired and
+  heating-only MSHP units own 15 W at 0.0 C on the heater, and cooling-only
+  ASHP/MSHP units own the heater on `HpCooler` (`EndUse::HVAC_COOLING`).
+  The shared-compressor runtime fraction is the final post-`PowerLimit`
+  heating or cooling runtime fraction, from an overlap-only companion
+  interlock keyed by explicit `compressor_pair_id`. Standalone central AC
+  keeps its 50 W / 12.78 C HPXML default on the cooling side, room AC
+  defaults to 0 W, and ground- and water-source heat pumps disable the
+  heater and reject explicit positive watts fail-closed.
+- **Justification:** class (a). EnergyPlus and OpenStudio-HPXML are the
+  authoritative DX and HPXML references and treat the crankcase heater as a
+  compressor sump load on the heating side with the 50 F / 10 C air-source
+  threshold; OCHRE's class layout puts the resistance on its cooling class
+  for convenience. The physical compressor is shared, so the heater must be
+  billed once on the owning heating axis and suppressed whenever that
+  compressor runs in either mode.
+- **Measured impact:** the air-source heat pump golden manifests
+  re-captured (`consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `full_year_hourly`, `leap_year_february_900s`,
+  `weather_wrap_900s`, and `full_year_900s_dst` under `-F dst`; the
+  movements combine this change with D-056 and are recorded in
+  `docs/python.md` under "Numeric changes"). On the OCHRE parity fixtures
+  the 1 h cooling end-use moves 0.025 kWh (OCHRE) to 0.0 kWh (HARES) and
+  the 24 h cooling end-use moves 0.950 kWh (OCHRE) to 0.0 kWh (HARES),
+  while the 24 h heating and total HARES records move 24.4770 to 24.3841
+  kWh and 46.8344 to 45.7915 kWh. The dedicated cold-weather smoke test
+  still pins the 50 W standby draw on the standalone central-AC fixture.
+  The three unaffected golden manifests (`fleet_same_offset_300s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`) stay bitwise
+  identical.
+- **Pinning tests:** `crates/hares-equipment/src/hvac/crankcase.rs` (the
+  equation and threshold tests),
+  `crates/hares-equipment/src/hvac/heat_pump/heater/tests/crankcase_tests.rs`,
+  `crates/hares-equipment/src/hvac/heat_pump/cooler/tests/crankcase_tests.rs`,
+  `crates/hares-equipment/src/hvac/air_conditioner.rs` (the standalone and
+  cooling-only battery),
+  `crates/hares-input/src/hpxml/resolve_hvac/tests/crankcase_tests.rs`,
+  `crates/hares-core/tests/common/companion_interlock.rs` (the assembled
+  Dwelling interlock and fail-closed planning cases),
+  `tests/resstock_smoke.rs` (`winter_cooling_energy_is_the_crankcase_heater`),
+  `tests/python/test_py_hvac_curves.py`,
+  `tests/python/test_ochre_parity.py`, and `frame_golden compare-all`
+  (default and `-F dst`).
+
+---
+
+## D-056: HVAC blowers follow the cubic affinity law with a shared design airflow; OCHRE scales fan power linearly
+
+- **Quantity:** how forced-air indoor blower electric power scales below a
+  unit's design airflow, which design airflow a paired heating and cooling
+  unit shares, and how much airflow an ER-only heat pump blower uses.
+- **Reference behavior:** OCHRE's HVAC fan power scales linearly with the
+  delivered airflow fraction (`vendors/OCHRE/ochre/Equipment/HVAC.py`,
+  the same linear specific fan power HARES previously applied), and its
+  cooling-side ER/backup airflow sizing does not share a design point
+  between heating and cooling modes. EnergyPlus scales fan power by the
+  fan affinity law (`Fans.cc:2628-2675, 3017-3056`) and sizes a unitary
+  system's shared air handler from the larger heating or cooling design
+  airflow (`UnitarySystem.cc:2244-2251, 6782-6788`), with ER-only operation
+  delivered at the full primary heating design airflow.
+- **HARES behavior (since this change):** `HvacEquipment::fan_power_w`
+  evaluates `(q / q_design)^2 * fan_power_w_per_m3_s * q` with explicit
+  multiplication and a 0-ULP linear short-circuit at `q == q_design`.
+  `Dwelling` resolves one shared `Q_design = max(Q_heat_max, Q_cool_max)`
+  across primary heating and cooling stages after autosizing and overrides,
+  pairing only explicit heat-pump system identifiers (or their deterministic
+  element token), programmatic `compressor_pair_id` values, and one-to-one
+  furnace plus central AC pairs sharing `DistributionSystem/@idref`; backup
+  capacity, backup furnaces and economizer OA flow are excluded, and
+  ambiguous or unpaired
+  identities fall back to each unit's own maximum. An explicit
+  `design_airflow_m3_s` override wins and is validated fail-closed against
+  the unit's own maximum primary airflow. An absolute `fan_power_w` is
+  normalized at that maximum primary-stage airflow as
+  `fan_power_w_per_m3_s = P_abs / Q_own_max`; on a shared air handler with
+  `Q_design > Q_own_max`, `P(Q_own_max) = P_abs * (Q_own_max / Q_design)^2`
+  (for example, 400 W on a 10 kW top-stage furnace with an 8 kW rated
+  stage draws 400 W at 10 kW and 204.8 W at 8 kW; with
+  `Q_design = 2 * Q_own_max` it draws 100 W at `Q_own_max`). ER-only heating
+  uses the full primary heating design airflow (`max(heating_capacities_w)`
+  across the step and both delivery previews), while `HeatingHPAndER` keeps
+  the selected compressor stage airflow. The economizer OA damper penalty
+  keeps its linear incremental form, the cooling coil's entering-air shaft
+  heat uses the cubic law, and ideal discrete multi-stage
+  (`is_ideal_discrete`) fan blending evaluates each stage through the cubic
+  law before blending.
+- **Justification:** class (a). EnergyPlus and OpenStudio-HPXML are the
+  authoritative fan and unitary-system references: a centrifugal blower's
+  shaft power falls with the cube of flow at fixed system geometry, paired
+  heating and cooling modes share one blower design point, and ER-only
+  mode still moves full heating design airflow. OCHRE keeps a linear fan
+  factor for its controls-first scope.
+- **Measured impact:** the nine empirically re-captured golden manifests
+  from this change and D-055 are `consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`, `full_year_hourly`,
+  `leap_year_february_900s`, `weather_wrap_900s`, and
+  `full_year_900s_dst`; `fleet_same_offset_300s`,
+  `month_boundary_billing_3600s`, and `resstock_2025_fleet` stay bitwise
+  identical. The standalone central-AC `der_pv_battery_900s` manifest moves
+  cooling energy 1.0146 to 0.9372 kWh, cooling COP 2.5419 to 2.7609, and
+  peak cooling 1.5955 to 1.4935 kW from cubic part-load fan scaling. On the
+  Rust OCHRE parity corpus all 13 fixtures pass; the paired electric
+  furnace and central-AC `cz6b_resistance_res_wh` fixture carries the
+  1050/800 CFM fan shift inside its recorded bands, and
+  `resstock_bldg0112631_24h` re-captures its recorded actual peak HVAC
+  power from 1.0702 to 0.9210 kW and actual HVAC energy from 59.3228 to
+  59.2372 kWh against the unchanged OCHRE reference. On the Python OCHRE
+  parity run the 24 h HARES heating record moves 24.4770 to 24.3841 kWh.
+  The economizer post-DX runtime-fraction fix re-captured
+  `economizer_shoulder_season` again (gross 344.82 kWh, cooling COP
+  1.530, cooling seasonal EER 5.221), leaving the other manifests
+  identical.
+- **Pinning tests:** `crates/hares-equipment/src/hvac/staging.rs` (cubic
+  scaling, 0-ULP design identity, zero guards, discrete blending),
+  `crates/hares-equipment/src/hvac/air_conditioner.rs` (fail-closed
+  `design_airflow_m3_s`, cubic coil entering air, linear economizer
+  penalty), `crates/hares-equipment/src/hvac/furnace.rs`,
+  `crates/hares-equipment/src/hvac/heat_pump/heater.rs` (ER-only full
+  airflow step and previews), `crates/hares-equipment/src/hvac/heat_pump/cooler.rs`,
+  `crates/hares-core/src/dwelling/design_airflow.rs` (pairing, ambiguity,
+  explicit overrides, backup and economizer exclusion),
+  `crates/hares-input/src/hpxml/resolve_hvac.rs` (`DistributionSystem/@idref`
+  propagation), `crates/hares-equipment/src/hvac/air_conditioner/ideal_capacity_tests/discrete_cooling_staging_tests.rs`,
+  `crates/hares-equipment/src/hvac/heat_pump/heater/ideal_capacity_tests/discrete_heating_staging_tests.rs`,
+  `crates/hares-core/tests/ducted_ideal_capacity.rs` and the assembled
+  design-airflow integration tests, `tests/parity`, and
+  `frame_golden compare-all` (default and `-F dst`).

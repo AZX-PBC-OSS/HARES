@@ -3228,6 +3228,7 @@ mod tests {
             Value::from(annual_kwh * 3.6e6),
         );
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: name.to_string(),
             fuel_type: FuelType::Electric,
@@ -3260,6 +3261,7 @@ mod tests {
             parameters.insert("max_electric_power_w".to_string(), Value::from(max_w));
         }
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: name.to_string(),
             fuel_type: FuelType::Electric,
@@ -3294,6 +3296,7 @@ mod tests {
             parameters.insert("annual_gas_j".to_string(), Value::from(j));
         }
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: name.to_string(),
             fuel_type: FuelType::Gas,
@@ -3927,6 +3930,7 @@ mod tests {
         config: T,
     ) -> EquipmentSpec {
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: name.to_string(),
             fuel_type: FuelType::Electric,
@@ -3966,6 +3970,7 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
@@ -3980,6 +3985,7 @@ mod tests {
                 HeatPumpCoolerConfig {
                     reject_unknown_keys: hares_equipment::RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         equipment_id: None,
@@ -4024,6 +4030,7 @@ mod tests {
                     crankcase_heater_w: None,
                     crankcase_heater_threshold_c: None,
                     min_oat_cooling_c: 10.0,
+                    crankcase_capacity_curve_coeffs: None,
                 },
             ),
         ];
@@ -4267,6 +4274,7 @@ mod tests {
         }
         .unwrap();
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: name.to_string(),
             fuel_type: if name == "Gas Water Heater" {
@@ -4319,6 +4327,7 @@ mod tests {
         )
         .unwrap();
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Tankless Water Heater".to_string(),
             fuel_type: FuelType::Electric,
@@ -4592,6 +4601,7 @@ mod tests {
             typed.hot_draw_temp_c = hot_draw_temp_c;
             typed.setpoint_c = setpoint_c;
             let spec = EquipmentSpec {
+                distribution_system_idref: None,
                 typed_config: Some(
                     EquipmentConfig::from_typed(
                         "gas".to_string(),
@@ -4680,6 +4690,7 @@ mod tests {
         )
         .unwrap();
         let spec = EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Electric Resistance Water Heater".to_string(),
             fuel_type: FuelType::Electric,
@@ -4727,6 +4738,7 @@ mod tests {
         // not handled by water_heater_avg_daily_draw_l triggers the 'other' arm.
         // Since all current entries are handled, test the defensive arm directly.
         let spec = EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Fusion Water Heater".to_string(),
             fuel_type: FuelType::Electric,
@@ -4825,6 +4837,7 @@ mod tests {
             ),
         );
         let spec = EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Gas Dryer".to_string(),
             fuel_type: FuelType::Gas,
@@ -5680,6 +5693,7 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
@@ -5695,6 +5709,7 @@ mod tests {
                 HeatPumpCoolerConfig {
                     reject_unknown_keys: hares_equipment::RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         equipment_id: None,
@@ -5739,6 +5754,7 @@ mod tests {
                     crankcase_heater_w: None,
                     crankcase_heater_threshold_c: None,
                     min_oat_cooling_c: 10.0,
+                    crankcase_capacity_curve_coeffs: None,
                 },
             ),
         ];
@@ -5842,6 +5858,7 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
@@ -5861,6 +5878,7 @@ mod tests {
                 HeatPumpCoolerConfig {
                     reject_unknown_keys: hares_equipment::RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         equipment_id: None,
@@ -5909,6 +5927,7 @@ mod tests {
                     crankcase_heater_w: None,
                     crankcase_heater_threshold_c: None,
                     min_oat_cooling_c: 10.0,
+                    crankcase_capacity_curve_coeffs: None,
                 },
             ),
         ];
@@ -5973,6 +5992,7 @@ mod tests {
             "ASHP Heater",
             HeatPumpHeaterConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -6016,6 +6036,7 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
@@ -6033,6 +6054,7 @@ mod tests {
                 "ASHP Cooler",
                 HeatPumpCoolerConfig {
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
@@ -6068,6 +6090,7 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
@@ -6085,6 +6108,7 @@ mod tests {
                 "ASHP Cooler",
                 HeatPumpCoolerConfig {
                     common: HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
@@ -6119,6 +6143,7 @@ mod tests {
             "ASHP Heater",
             HeatPumpHeaterConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -6275,6 +6300,7 @@ mod tests {
         );
         parameters.insert("number_of_occupants".to_string(), Value::from(n_occupants));
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Occupancy".to_string(),
             fuel_type: FuelType::Electric,
@@ -6479,6 +6505,7 @@ mod tests {
         let mut parameters = Map::new();
         parameters.insert("number_of_occupants".to_string(), Value::from(2.0));
         let spec = EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Occupancy".to_string(),
             fuel_type: FuelType::Electric,
@@ -6580,6 +6607,7 @@ mod tests {
         // No number_of_occupants key
 
         let spec = EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Occupancy".to_string(),
             fuel_type: FuelType::Electric,
@@ -6713,6 +6741,7 @@ mod tests {
         params.insert("sensible_gain_fraction".to_string(), Value::from(0.855));
         params.insert("latent_gain_fraction".to_string(), Value::from(0.045));
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "MELs".to_string(),
             fuel_type: FuelType::Electric,
@@ -7167,6 +7196,7 @@ mod tests {
         let mut params = Map::new();
         params.insert("annual_electric_kwh".to_string(), Value::from(600.0));
         let mut specs: Vec<EquipmentSpec> = vec![EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "Cooking Range".to_string(),
             fuel_type: FuelType::Electric,

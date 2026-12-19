@@ -30,6 +30,7 @@ pub(super) fn default_heater_telemetry() -> Telemetry {
     telemetry.insert(tk::FAN_KW, 0.0);
     telemetry.insert(tk::BACKUP_ER_KW, 0.0);
     telemetry.insert(tk::PAN_HEATER_KW, 0.0);
+    telemetry.insert(tk::CRANKCASE_KW, 0.0);
     telemetry.insert(tk::PUMP_POWER_KW, 0.0);
     telemetry.insert(tk::HP_CAPACITY_W, 0.0);
     telemetry.insert(tk::ER_CAPACITY_W, 0.0);
@@ -151,7 +152,11 @@ pub(super) fn heater_telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::power_kw(tk::FAN_KW, "Fan/blower electric power").not_nullable(),
         TelemetryField::power_kw(tk::BACKUP_ER_KW, "Electric resistance backup heater power")
             .not_nullable(),
-        TelemetryField::power_kw(tk::PAN_HEATER_KW, "Minisplit pan/crankcase heater power"),
+        TelemetryField::power_kw(tk::PAN_HEATER_KW, "Minisplit base-pan heater power"),
+        TelemetryField::power_kw(
+            tk::CRANKCASE_KW,
+            "Crankcase heater electric power (resistive Q=0)",
+        ),
         TelemetryField::power_kw(
             tk::PUMP_POWER_KW,
             "Ground-loop circulation pump electrical power (GSHP only; zero for air-source)",

@@ -208,6 +208,7 @@ fn rules() -> Vec<Rule> {
                 "hvac/cooling_config.rs",
                 "hvac/default_curves.rs",
                 "hvac/heat_pump/heater.rs",
+                "hvac/heat_pump/heater/tests/crankcase_tests.rs",
                 "hvac/heat_pump/heater_config.rs",
                 "hvac/heat_pump_config.rs",
                 "hvac/heating_config.rs",
@@ -650,6 +651,8 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     "crates/hares-equipment/src/hvac/heat_pump/heater.rs",
     // Reads the telemetry key reporting names (COMPRESSOR_KW, FAN_KW).
     "crates/hares-equipment/src/hvac/heat_pump/heater/ideal_capacity_tests/discrete_heating_staging_tests.rs",
+    // Reads telemetry key reporting names (CRANKCASE_KW, ELECTRIC_KW, MAIN_POWER_KW, COMPRESSOR_KW, FAN_KW).
+    "crates/hares-equipment/src/hvac/heat_pump/heater/tests/crankcase_tests.rs",
     "crates/hares-equipment/src/hvac/heat_pump/heater_config.rs",
     "crates/hares-equipment/src/hvac/helpers.rs",
     "crates/hares-equipment/src/hvac/ideal_hvac.rs",

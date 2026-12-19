@@ -294,13 +294,25 @@ impl Equipment for ElectricFurnace {
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.eir = typed.eir;
         let airflow_m3_s = self.hvac.config.airflow_m3_s_per_w * self.rated_capacity_w;
+        self.hvac.config.design_airflow_m3_s = super::core_config::resolve_design_airflow_m3_s(
+            config.name.as_str(),
+            typed.design_airflow_m3_s,
+            airflow_m3_s,
+        )?;
         // The SI specific fan power wins over the absolute `fan_power_w`.
-        // The core carries that specific value, or its default when neither
-        // channel is set; only an absolute-only config bypasses the core here.
-        self.fan_power_w = match (typed.fan_power_w_per_m3_s, typed.fan_power_w) {
-            (Some(_), _) | (None, None) => self.hvac.fan_power_w(airflow_m3_s),
-            (None, Some(w)) => w,
-        };
+        // The single-stage unit's maximum primary-stage airflow is its rated
+        // airflow; normalize an absolute-only declaration there so the shared
+        // design point follows the same cubic law.
+        if typed.fan_power_w_per_m3_s.is_none()
+            && let Some(fan_power_w) = typed.fan_power_w
+        {
+            self.hvac.config.fan_power_w_per_m3_s = if airflow_m3_s > 0.0 {
+                fan_power_w.max(0.0) / airflow_m3_s
+            } else {
+                0.0
+            };
+        }
+        self.fan_power_w = self.hvac.fan_power_w(airflow_m3_s);
         typed.ducts.validate("Electric Furnace")?;
         self.hvac.config.duct_dse = typed.ducts.dse_heat.unwrap_or(1.0).clamp(0.0, 1.0);
         self.hvac.config.duct_zone_id = typed.ducts.duct_zone_id.map(ZoneId);
@@ -1015,14 +1027,34 @@ impl Equipment for GasFurnace {
         self.fuel_efficiency = typed.afue;
         self.fuel_type = typed.fuel_type;
         self.descriptor.fuel = self.fuel_type;
-        let airflow_m3_s = self.rated_capacity_w * self.hvac.config.airflow_m3_s_per_w;
+        let rated_airflow_m3_s = self.rated_capacity_w * self.hvac.config.airflow_m3_s_per_w;
+        let own_max_capacity_w = typed
+            .stage_heating_capacities_w
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .fold(self.rated_capacity_w, f64::max);
+        let own_max_airflow_m3_s = own_max_capacity_w * self.hvac.config.airflow_m3_s_per_w;
+        self.hvac.config.design_airflow_m3_s = super::core_config::resolve_design_airflow_m3_s(
+            config.name.as_str(),
+            typed.design_airflow_m3_s,
+            own_max_airflow_m3_s,
+        )?;
         // The SI specific fan power wins over the absolute `fan_power_w`.
-        // The core carries that specific value, or its default when neither
-        // channel is set; only an absolute-only config bypasses the core here.
-        self.fan_power_w = match (typed.fan_power_w_per_m3_s, typed.fan_power_w) {
-            (Some(_), _) | (None, None) => self.hvac.fan_power_w(airflow_m3_s),
-            (None, Some(w)) => w,
-        };
+        // Normalize an absolute-only declaration at the unit's own
+        // maximum primary-stage airflow so the shared design point follows
+        // the same cubic law.
+        if typed.fan_power_w_per_m3_s.is_none()
+            && let Some(fan_power_w) = typed.fan_power_w
+        {
+            self.hvac.config.fan_power_w_per_m3_s = if own_max_airflow_m3_s > 0.0 {
+                fan_power_w.max(0.0) / own_max_airflow_m3_s
+            } else {
+                0.0
+            };
+        }
+        self.fan_power_w = self.hvac.fan_power_w(rated_airflow_m3_s);
         self.hvac.config.duct_dse = typed.ducts.dse_heat.unwrap_or(1.0).clamp(0.0, 1.0);
         self.hvac.config.duct_zone_id = typed.ducts.duct_zone_id.map(ZoneId);
         self.hvac.update_zone_heat_fractions()?;
@@ -1964,6 +1996,7 @@ mod tests {
             "EF".to_string(),
             "Electric Furnace".to_string(),
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 eir,
                 capacity_w,
                 fan_power_w: Some(0.0),
@@ -1979,6 +2012,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue,
                 capacity_w,
                 fan_power_w: Some(0.0),
@@ -2053,6 +2087,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.80,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(200.0),
@@ -2083,6 +2118,7 @@ mod tests {
             "EF".to_string(),
             "Electric Furnace".to_string(),
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 eir: 1.0,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(200.0),
@@ -2208,6 +2244,7 @@ mod tests {
             "EF".to_string(),
             "Electric Furnace".to_string(),
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 eir: 1.0,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(200.0),
@@ -2262,6 +2299,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(200.0),
@@ -2333,6 +2371,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: AFUE,
                 capacity_w: RATED_CAPACITY_W,
                 fan_power_w: Some(FAN_POWER_W),
@@ -2449,6 +2488,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w,
                 zone_id: Some(1),
@@ -2472,6 +2512,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 3.0 * W_PER_TON,
                 fan_power_w: Some(500.0),
@@ -2497,6 +2538,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: CAPACITY_W,
                 fan_power_w: Some(500.0),
@@ -2527,6 +2569,7 @@ mod tests {
             "EF".to_string(),
             "Electric Furnace".to_string(),
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 eir: 1.0,
                 capacity_w: CAPACITY_W,
                 fan_power_w: Some(400.0),
@@ -2556,6 +2599,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 10_000.0,
                 fan_power_w_per_m3_s: Some(0.0),
@@ -2599,6 +2643,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w,
                 fan_power_w_per_m3_s: Some(1_000.0),
@@ -2611,6 +2656,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w,
                 zone_id: Some(1),
@@ -2646,6 +2692,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 10_000.0,
                 fan_power_w_per_m3_s: Some(-0.5),
@@ -2673,6 +2720,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(0.0),
@@ -2757,6 +2805,7 @@ mod tests {
                 "GF".to_string(),
                 "Gas Furnace".to_string(),
                 GasFurnaceConfig {
+                    design_airflow_m3_s: None,
                     afue: 0.8,
                     capacity_w: 10_000.0,
                     fan_power_w: Some(0.0),
@@ -2780,6 +2829,7 @@ mod tests {
                 "GF".to_string(),
                 "Gas Furnace".to_string(),
                 GasFurnaceConfig {
+                    design_airflow_m3_s: None,
                     afue: 0.8,
                     capacity_w: 10_000.0,
                     fan_power_w: Some(0.0),
@@ -2830,6 +2880,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(0.0),
@@ -2865,6 +2916,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(0.0),
@@ -2899,6 +2951,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(0.0),
@@ -2997,6 +3050,7 @@ mod tests {
             "EF".to_string(),
             "Electric Furnace".to_string(),
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 eir: 1.0,
                 capacity_w: 5_000.0,
                 fan_power_w: Some(0.0),
@@ -3059,6 +3113,7 @@ mod tests {
                 "GF".to_string(),
                 "Gas Furnace".to_string(),
                 GasFurnaceConfig {
+                    design_airflow_m3_s: None,
                     afue: 0.8,
                     capacity_w,
                     fan_power_w: Some(0.0),
@@ -3073,6 +3128,7 @@ mod tests {
                 "EF".to_string(),
                 "Electric Furnace".to_string(),
                 ElectricFurnaceConfig {
+                    design_airflow_m3_s: None,
                     eir: 1.0,
                     capacity_w,
                     fan_power_w: Some(0.0),
@@ -3366,6 +3422,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(0.0),
@@ -3385,6 +3442,7 @@ mod tests {
             "EF".to_string(),
             "Electric Furnace".to_string(),
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 eir: 1.0,
                 capacity_w: 8_000.0,
                 fan_power_w: Some(0.0),
@@ -3411,6 +3469,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.80,
                 capacity_w: high_cap_w,
                 fan_power_w: Some(0.0),
@@ -3468,6 +3527,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: AFUE,
                 capacity_w: RATED_CAPACITY_W,
                 fan_power_w: Some(0.0),
@@ -3513,6 +3573,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.80,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(0.0),
@@ -3576,6 +3637,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.80,
                 capacity_w: CAP_W,
                 fan_power_w: Some(0.0),
@@ -3618,6 +3680,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: AFUE,
                 capacity_w: CAP_W,
                 fan_power_w: Some(0.0),
@@ -3679,6 +3742,7 @@ mod tests {
             "EF".to_string(),
             "Electric Furnace".to_string(),
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 eir: EIR,
                 capacity_w: CAP_W,
                 fan_power_w: Some(FAN_W),
@@ -3878,6 +3942,7 @@ mod tests {
             "EF".to_string(),
             "Electric Furnace".to_string(),
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 eir: 1.05,
                 capacity_w: 8_000.0,
                 fan_power_w: Some(300.0),
@@ -3993,6 +4058,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(100.0),
@@ -4051,6 +4117,7 @@ mod tests {
             "GF-off".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(100.0),
@@ -4082,6 +4149,7 @@ mod tests {
     #[test]
     fn gas_furnace_blower_follows_the_fan_row_and_reactive_follows_pf() {
         let base_cfg = GasFurnaceConfig {
+            design_airflow_m3_s: None,
             afue: 0.8,
             capacity_w: 10_000.0,
             fan_power_w: Some(100.0),
@@ -4169,6 +4237,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue: 0.8,
                 capacity_w: 10_000.0,
                 fan_power_w: Some(0.0),
@@ -4238,6 +4307,7 @@ mod tests {
                 "GF".to_string(),
                 "Gas Furnace".to_string(),
                 GasFurnaceConfig {
+                    design_airflow_m3_s: None,
                     afue: 0.8,
                     capacity_w: 10_000.0,
                     fuel_type: fuel,
@@ -4266,6 +4336,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(1),
                 capacity_w: 10_000.0,
                 afue: 0.80,
@@ -4284,6 +4355,7 @@ mod tests {
             "EF".to_string(),
             "Electric Furnace".to_string(),
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(1),
                 capacity_w: 10_000.0,
                 eir: 1.0,
@@ -4302,6 +4374,7 @@ mod tests {
             "GF0".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(1),
                 capacity_w: 10_000.0,
                 afue: 0.80,
@@ -4677,5 +4750,248 @@ mod tests {
         }
         assert_restore_drops_error!("electric", ElectricFurnace::new, ef_config(10_000.0, 1.0));
         assert_restore_drops_error!("gas", GasFurnace::new, gf_config(10_000.0, 0.8));
+    }
+
+    fn fan_power_after_heating_step<E: Equipment>(
+        mut equipment: E,
+        config: &EquipmentConfig,
+        environment: &EnvironmentState,
+    ) -> f64 {
+        equipment.init(config, environment).expect("furnace inits");
+        assert_eq!(
+            equipment.update_control(environment),
+            OperatingMode::Heating
+        );
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        equipment
+            .step(environment, Duration::from_secs(60), &mut ports)
+            .expect("furnace steps");
+        equipment.telemetry().get(tk::FAN_KW).unwrap()
+    }
+
+    #[test]
+    fn gas_furnace_design_airflow_covers_rated_and_stage_capacities() {
+        let environment = env(18.0);
+        let typed = GasFurnaceConfig {
+            capacity_w: 8_000.0,
+            number_of_speeds: 2,
+            stage_heating_capacities_w: Some(vec![4_000.0, 10_000.0]),
+            stage_heating_eirs: Some(vec![1.25, 1.25]),
+            fan_power_w: Some(400.0),
+            ..gf_config(8_000.0, 0.8)
+                .typed::<GasFurnaceConfig>()
+                .expect("gas furnace config deserializes")
+        };
+        let config = EquipmentConfig::from_typed(
+            "GF-STAGED".to_string(),
+            "Gas Furnace".to_string(),
+            typed.clone(),
+        )
+        .unwrap();
+        let fan_w =
+            fan_power_after_heating_step(GasFurnace::new(config.clone()), &config, &environment);
+        assert!(
+            (fan_w - 400.0 * 0.8_f64.powi(3)).abs() < 1e-6,
+            "400 W at 80% of the 10 kW top-stage design airflow must become 204.8 W, got {fan_w} W"
+        );
+
+        let below_stage = GasFurnaceConfig {
+            design_airflow_m3_s: Some(9_000.0 * crate::hvac::AIRFLOW_HEATING_M3_S_PER_W),
+            ..typed
+        };
+        let config = EquipmentConfig::from_typed(
+            "GF-STAGED-BAD".to_string(),
+            "Gas Furnace".to_string(),
+            below_stage,
+        )
+        .unwrap();
+        let mut furnace = GasFurnace::new(config.clone());
+        let err = furnace
+            .init(&config, &environment)
+            .expect_err("design airflow below the top primary stage must fail closed");
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+    }
+
+    #[test]
+    fn staged_gas_furnace_normalizes_absolute_fan_power_to_own_max_stage_airflow() {
+        let environment = env(18.0);
+        let typed = GasFurnaceConfig {
+            capacity_w: 8_000.0,
+            number_of_speeds: 2,
+            stage_heating_capacities_w: Some(vec![4_000.0, 10_000.0]),
+            stage_heating_eirs: Some(vec![1.25, 1.25]),
+            fan_power_w: Some(400.0),
+            ..gf_config(8_000.0, 0.8)
+                .typed::<GasFurnaceConfig>()
+                .expect("gas furnace config deserializes")
+        };
+        let config = EquipmentConfig::from_typed(
+            "GF-STAGED-NORM".to_string(),
+            "Gas Furnace".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut furnace = GasFurnace::new(config.clone());
+        furnace.init(&config, &environment).unwrap();
+
+        let own_max_airflow_m3_s = 10_000.0 * crate::hvac::AIRFLOW_HEATING_M3_S_PER_W;
+        let design_fan_w = furnace.hvac.fan_power_w(own_max_airflow_m3_s);
+        assert!(
+            (design_fan_w - 400.0).abs() < 1e-9,
+            "absolute fan_power_w must equal 400 W at own-maximum stage design airflow: got {design_fan_w} W"
+        );
+        let rated_fan_w = fan_power_after_heating_step(furnace, &config, &environment);
+        let expected_rated_w = 400.0 * 0.8_f64.powi(3);
+        assert!(
+            (rated_fan_w - expected_rated_w).abs() < 1e-6,
+            "8 kW rated airflow at 80% of 10 kW design airflow must follow the cubic law ({expected_rated_w} W): got {rated_fan_w} W"
+        );
+    }
+
+    #[test]
+    fn absolute_fan_power_follows_the_cubic_law_above_own_design_airflow() {
+        let environment = env(18.0);
+        let own_max = 10_000.0 * crate::hvac::AIRFLOW_HEATING_M3_S_PER_W;
+        let gas_typed = GasFurnaceConfig {
+            design_airflow_m3_s: Some(2.0 * own_max),
+            fan_power_w: Some(400.0),
+            ..gf_config(10_000.0, 0.8)
+                .typed::<GasFurnaceConfig>()
+                .expect("gas furnace config deserializes")
+        };
+        let gas_config = EquipmentConfig::from_typed(
+            "GF-SHARED".to_string(),
+            "Gas Furnace".to_string(),
+            gas_typed,
+        )
+        .unwrap();
+        let fan_w = fan_power_after_heating_step(
+            GasFurnace::new(gas_config.clone()),
+            &gas_config,
+            &environment,
+        );
+        assert!(
+            (fan_w - 100.0).abs() < 1e-6,
+            "400 W at own airflow must become 100 W against twice that design airflow, got {fan_w} W"
+        );
+
+        let electric_typed = ElectricFurnaceConfig {
+            design_airflow_m3_s: Some(2.0 * own_max),
+            fan_power_w: Some(400.0),
+            ..ef_config(10_000.0, 1.0)
+                .typed::<ElectricFurnaceConfig>()
+                .expect("electric furnace config deserializes")
+        };
+        let electric_config = EquipmentConfig::from_typed(
+            "EF-SHARED".to_string(),
+            "Electric Furnace".to_string(),
+            electric_typed,
+        )
+        .unwrap();
+        let fan_w = fan_power_after_heating_step(
+            ElectricFurnace::new(electric_config.clone()),
+            &electric_config,
+            &environment,
+        );
+        assert!(
+            (fan_w - 100.0).abs() < 1e-6,
+            "400 W at own airflow must become 100 W against twice that design airflow, got {fan_w} W"
+        );
+    }
+
+    #[test]
+    fn furnace_design_airflow_defaults_to_own_max_and_rejects_invalid_explicit_values() {
+        let expected_own_max = 10_000.0 * crate::hvac::AIRFLOW_HEATING_M3_S_PER_W;
+        let environment = env(18.0);
+
+        let ef_cfg = ef_config(10_000.0, 1.0);
+        let mut ef = ElectricFurnace::new(ef_cfg.clone());
+        ef.init(&ef_cfg, &environment)
+            .expect("electric furnace inits");
+        assert!(
+            (ef.hvac.config.design_airflow_m3_s - expected_own_max).abs() < 1e-15,
+            "an absent design airflow must default to own max: expected {expected_own_max},              got {}",
+            ef.hvac.config.design_airflow_m3_s
+        );
+        let gf_cfg = gf_config(10_000.0, 0.8);
+        let mut gf = GasFurnace::new(gf_cfg.clone());
+        gf.init(&gf_cfg, &environment).expect("gas furnace inits");
+        assert!(
+            (gf.hvac.config.design_airflow_m3_s - expected_own_max).abs() < 1e-15,
+            "the gas furnace's absent design airflow must default to own max"
+        );
+
+        for bad in [0.0, -0.5, expected_own_max * 0.5] {
+            let mut typed = ef_cfg
+                .typed::<ElectricFurnaceConfig>()
+                .expect("electric furnace config deserializes");
+            typed.design_airflow_m3_s = Some(bad);
+            let cfg = EquipmentConfig::from_typed(
+                "EF-BAD".to_string(),
+                "Electric Furnace".to_string(),
+                typed,
+            )
+            .expect("finite invalid values deserialize");
+            let mut eq = ElectricFurnace::new(cfg.clone());
+            let err = eq
+                .init(&cfg, &environment)
+                .expect_err("an invalid electric furnace design airflow must fail closed");
+            assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+
+            let mut typed = gf_cfg
+                .typed::<GasFurnaceConfig>()
+                .expect("gas furnace config deserializes");
+            typed.design_airflow_m3_s = Some(bad);
+            let cfg =
+                EquipmentConfig::from_typed("GF-BAD".to_string(), "Gas Furnace".to_string(), typed)
+                    .expect("finite invalid values deserialize");
+            let mut eq = GasFurnace::new(cfg.clone());
+            let err = eq
+                .init(&cfg, &environment)
+                .expect_err("an invalid gas furnace design airflow must fail closed");
+            assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+        }
+
+        let mut gas_typed = GasFurnaceConfig {
+            design_airflow_m3_s: Some(f64::NAN),
+            ..GasFurnaceConfig::default()
+        };
+        let err = gas_typed
+            .validate()
+            .expect_err("a non-finite gas furnace design airflow must fail validation");
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+        gas_typed.design_airflow_m3_s = Some(f64::INFINITY);
+        let err = gas_typed
+            .validate()
+            .expect_err("an infinite gas furnace design airflow must fail validation");
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+
+        let mut typed = ef_cfg
+            .typed::<ElectricFurnaceConfig>()
+            .expect("electric furnace config deserializes");
+        typed.design_airflow_m3_s = Some(f64::INFINITY);
+        let err = typed
+            .validate()
+            .expect_err("a non-finite electric furnace design airflow must fail validation");
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+
+        let explicit = expected_own_max * 1.5;
+        let mut typed = gf_cfg
+            .typed::<GasFurnaceConfig>()
+            .expect("gas furnace config deserializes");
+        typed.design_airflow_m3_s = Some(explicit);
+        let cfg = EquipmentConfig::from_typed(
+            "GF-EXPLICIT".to_string(),
+            "Gas Furnace".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut gf = GasFurnace::new(cfg.clone());
+        gf.init(&cfg, &environment)
+            .expect("an explicit design airflow above own max is accepted");
+        assert_eq!(gf.hvac.config.design_airflow_m3_s, explicit);
     }
 }

@@ -25,7 +25,7 @@ use hares_types::{ResolvedParameter, Warning};
 mod day_schedule_csv;
 
 #[path = "fixture_start.rs"]
-mod fixture_start;
+pub mod fixture_start;
 
 /// The shipped defaults directory, resolved from this test crate.
 pub fn shipped_defaults_dir() -> PathBuf {

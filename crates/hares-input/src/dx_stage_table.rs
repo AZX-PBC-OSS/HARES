@@ -246,6 +246,7 @@ fn overlay_effective_dx_fields(
         "speed_control_mode",
         "min_compressor_fraction",
         "system_type",
+        "is_mini_split",
     ] {
         if field_changed(key) {
             match merged.get(key) {
@@ -425,6 +426,7 @@ mod tests {
 
     fn spec(name: &str, params: Map<String, Value>) -> crate::EquipmentSpec {
         crate::EquipmentSpec {
+            distribution_system_idref: None,
             name: name.to_string(),
             instance_name: None,
             fuel_type: FuelType::Electric,
@@ -683,6 +685,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ashp_wrapper_with_mini_split_flag_reports_the_runtime_fallback_ladder() {
+        let mut sp = spec("ASHP Heater", Map::new());
+        let typed = hares_equipment::HeatPumpHeaterConfig {
+            common: hares_equipment::HeatPumpCommonConfig {
+                heating_capacity_w: Some(10_000.0),
+                heating_eir: Some(0.35),
+                backup_capacity_w: Some(5_000.0),
+                is_mini_split: true,
+                speed_control_mode: Some(SpeedControlMode::VariableSpeedIdeal),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        sp.typed_config = Some(
+            EquipmentConfig::from_typed("ASHP".to_string(), "ASHP Heater".to_string(), typed)
+                .expect("typed ASHP config"),
+        );
+        let mut warnings = Vec::new();
+        crate::resolve_dx_spec_with_defaults(
+            &mut sp,
+            &crate::defaults::DefaultsStore::empty(),
+            &mut warnings,
+        )
+        .expect("typed mini-split wrapper resolves");
+
+        assert!(
+            sp.typed_config
+                .as_ref()
+                .expect("resolved typed config")
+                .require_typed::<hares_equipment::HeatPumpHeaterConfig>("ASHP Heater")
+                .expect("typed heater config")
+                .common
+                .is_mini_split,
+            "the variable-speed rebuild must preserve the wrapper's mini-split flag"
+        );
+        let table = HvacStageTable::from_spec(&sp)
+            .expect("extraction succeeds")
+            .expect("a mini-split wrapper has a stage table");
+        let ratios = hares_equipment::hvac::heat_pump::constants::MSHP_DEFAULT_STAGE_RATIOS;
+        assert_eq!(table.stage_capacity_ratios, Some(ratios.to_vec()));
+        assert_eq!(
+            table.stage_capacities_w,
+            Some(ratios.iter().map(|ratio| 10_000.0 * ratio).collect())
+        );
+    }
+
     /// A measured absolute stage table is authoritative: the fallback does
     /// not replace it, and no ratio channel is fabricated.
     #[test]
@@ -741,6 +790,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn effective_mini_split_override_expands_the_stage_ladder() {
+        let typed = |is_mini_split| hares_equipment::HeatPumpHeaterConfig {
+            common: hares_equipment::HeatPumpCommonConfig {
+                heating_capacity_w: Some(10_000.0),
+                heating_eir: Some(0.35),
+                backup_capacity_w: Some(5_000.0),
+                is_mini_split,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut sp = spec("ASHP Heater", Map::new());
+        sp.parameters
+            .insert("heating_capacity_w".to_string(), json!(10_000.0));
+        sp.parameters.insert("heating_eir".to_string(), json!(0.35));
+        sp.typed_config = Some(
+            EquipmentConfig::from_typed(
+                "ASHP".to_string(),
+                "ASHP Heater".to_string(),
+                typed(false),
+            )
+            .expect("base typed config"),
+        );
+        let effective =
+            EquipmentConfig::from_typed("ASHP".to_string(), "ASHP Heater".to_string(), typed(true))
+                .expect("effective typed config");
+
+        let table = HvacStageTable::from_spec_and_effective_config(&sp, &effective, false)
+            .expect("extraction succeeds")
+            .expect("a mini-split override has a stage table");
+        let ratios = hares_equipment::hvac::heat_pump::constants::MSHP_DEFAULT_STAGE_RATIOS;
+        assert_eq!(table.stage_capacity_ratios, Some(ratios.to_vec()));
+        assert_eq!(
+            table.stage_capacities_w,
+            Some(ratios.iter().map(|ratio| 10_000.0 * ratio).collect())
+        );
+    }
+
     /// `from_spec_and_effective_config` reflects overridden curves, stage
     /// ladders, and speed-control mode from the merged runtime config.
     #[test]
@@ -749,6 +837,7 @@ mod tests {
         params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
         params.insert("eir".to_string(), json!(0.3));
         let base_cfg = hares_equipment::hvac::cooling_config::CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             capacity_w: 24_000.0,
             eir: 0.3,
             ..serde_json::from_value(json!({"capacity_w": 24_000.0, "eir": 0.3}))

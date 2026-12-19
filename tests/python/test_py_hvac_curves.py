@@ -388,9 +388,10 @@ class TestMiniSplitRouting:
         dw.step()
         descriptor = next(d for d in dw.equipment_descriptors() if d.name == "MiniC")
         assert descriptor.equipment_type == "MSHP Cooler"
-        # The mini-split build branch sets the MSHP crankcase default (0.015
-        # kW); the ASHP branch would leave the 50 W central-AC default.
-        assert _cooler_crankcase_kw(dw, "MiniC") == pytest.approx(0.015)
+        # A directly constructed cooler cannot know whether a paired heater owns
+        # the crankcase load, so it defaults to 0 W to avoid double-counting;
+        # cooling-only direct configs enable it explicitly with crankcase_heater_w.
+        assert _cooler_crankcase_kw(dw, "MiniC") == pytest.approx(0.0)
 
     @pytest.mark.parametrize("autosize", [True, False], ids=["autosized", "fixed-capacity"])
     def test_ashp_heater_with_is_mini_split_routes_to_mshp_without_backup(

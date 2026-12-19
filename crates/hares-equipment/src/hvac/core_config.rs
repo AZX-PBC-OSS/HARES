@@ -563,6 +563,55 @@ pub(crate) fn validate_fan_power_w(
     validate_non_negative_opt(owner, field, value)
 }
 
+/// Fail-closed validation of an explicit blower design airflow [m^3/s].
+///
+/// An explicit design airflow must be finite and strictly positive; the
+/// equipment init separately checks that it covers the unit's own maximum
+/// airflow.
+pub(crate) fn validate_design_airflow_m3_s(owner: &str, value: Option<f64>) -> crate::Result<()> {
+    if let Some(v) = value
+        && (!v.is_finite() || v <= 0.0)
+    {
+        return Err(HaresError::Equipment(format!(
+            "{owner}: design_airflow_m3_s must be finite and positive, got {v}"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve the blower's design airflow [m^3/s] from an optional explicit
+/// override and the unit's own maximum primary-stage airflow.
+///
+/// An explicit value below the unit's own maximum airflow by more than a
+/// small relative tolerance would push a primary stage past the design point
+/// in the cubic affinity law, so it fails closed. An absent value defaults to
+/// the unit's own maximum airflow, keeping a standalone unit's rated point
+/// linear.
+pub(crate) fn resolve_design_airflow_m3_s(
+    owner: &str,
+    explicit: Option<f64>,
+    own_max_airflow_m3_s: f64,
+) -> crate::Result<f64> {
+    match explicit {
+        Some(v) => {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(HaresError::Equipment(format!(
+                    "{owner}: design_airflow_m3_s must be finite and positive, got {v}"
+                )));
+            }
+            if v < own_max_airflow_m3_s * (1.0 - 1e-6) {
+                return Err(HaresError::Equipment(format!(
+                    "{owner}: design_airflow_m3_s {v} is below the unit's own maximum \
+                     primary-stage airflow {own_max_airflow_m3_s} m3/s; the shared \
+                     design airflow must cover every primary stage"
+                )));
+            }
+            Ok(v)
+        }
+        None => Ok(own_max_airflow_m3_s),
+    }
+}
+
 /// Fail-closed validation that an explicit `speed_control_mode` agrees with
 /// the declared stage count and any per-stage tables.
 ///

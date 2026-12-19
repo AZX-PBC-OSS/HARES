@@ -116,7 +116,9 @@ impl SequentialDeliveryScales {
 /// The roster-frozen sequential-allocation plan.
 #[derive(Debug, Default)]
 pub(crate) struct SequentialHvacPlan {
-    /// The sequential groups, in first-seen `(zone, axis)` order.
+    /// The sequential groups, in first-seen `(zone, axis)` order except that
+    /// cooling precedes heating on zones with an overlapping crankcase
+    /// companion pair.
     pub groups: Vec<SequentialHvacGroup>,
     /// Per equipment index: the memberships (one for a single-axis unit, up
     /// to two for a unit serving both axes), empty for a unit outside the plan (the
@@ -194,8 +196,14 @@ struct Candidate {
 ///
 /// A unit serving both axes (the ideal fallback) is a candidate of both the
 /// heating and the cooling grouping. Its share in each non-bypassed group is
-/// computed from that group's own composition.
-pub(crate) fn build(equipment: &[&dyn Equipment]) -> Result<SequentialHvacPlan> {
+/// computed from that group's own composition. On `cooling_first_zones`, a
+/// zone carrying an overlapping crankcase companion pair, the cooling group
+/// precedes the heating group in the plan and in each dual-axis member's
+/// membership order.
+pub(crate) fn build(
+    equipment: &[&dyn Equipment],
+    cooling_first_zones: &[ZoneId],
+) -> Result<SequentialHvacPlan> {
     let mut heating: Vec<Candidate> = Vec::new();
     let mut cooling: Vec<Candidate> = Vec::new();
     for (idx, eq) in equipment.iter().enumerate() {
@@ -246,7 +254,58 @@ pub(crate) fn build(equipment: &[&dyn Equipment]) -> Result<SequentialHvacPlan> 
     };
     add_axis_groups(&mut plan, heating, Axis::Heating, equipment)?;
     add_axis_groups(&mut plan, cooling, Axis::Cooling, equipment)?;
+    reorder_cooling_first(&mut plan, cooling_first_zones);
     Ok(plan)
+}
+
+/// Moves a cooling group ahead of its zone's heating group on each zone that
+/// carries an overlapping crankcase companion pair, updating every
+/// membership's group index and per-equipment membership order. Zones with no
+/// overlapping pair keep the original group order exactly.
+fn reorder_cooling_first(plan: &mut SequentialHvacPlan, cooling_first_zones: &[ZoneId]) {
+    if cooling_first_zones.is_empty() || plan.groups.is_empty() {
+        return;
+    }
+    let old_groups = std::mem::take(&mut plan.groups);
+    let mut order = Vec::with_capacity(old_groups.len());
+    let mut placed = vec![false; old_groups.len()];
+    let mut old_to_new = vec![usize::MAX; old_groups.len()];
+    for (old_idx, group) in old_groups.iter().enumerate() {
+        if placed[old_idx] {
+            continue;
+        }
+        if group.axis_category == ThermalCategory::HvacHeating
+            && cooling_first_zones.contains(&group.zone)
+            && let Some(cooling_idx) = old_groups.iter().position(|candidate| {
+                candidate.axis_category == ThermalCategory::HvacCooling
+                    && candidate.zone == group.zone
+            })
+            && !placed[cooling_idx]
+        {
+            placed[cooling_idx] = true;
+            old_to_new[cooling_idx] = order.len();
+            order.push(cooling_idx);
+        }
+        placed[old_idx] = true;
+        old_to_new[old_idx] = order.len();
+        order.push(old_idx);
+    }
+    let mut old_groups: Vec<Option<SequentialHvacGroup>> =
+        old_groups.into_iter().map(Some).collect();
+    plan.groups = order
+        .into_iter()
+        .map(|old_idx| {
+            old_groups[old_idx]
+                .take()
+                .expect("each old group is placed exactly once")
+        })
+        .collect();
+    for memberships in &mut plan.membership {
+        for membership in memberships.iter_mut() {
+            membership.group = old_to_new[membership.group];
+        }
+        memberships.sort_by_key(|membership| membership.group);
+    }
 }
 
 /// Group one axis's candidates by zone, validate each zone's aggregate, and
@@ -368,7 +427,7 @@ mod tests {
     fn two_full_fraction_systems_form_a_group_ordered_by_rank() {
         let a = baseboard("BB-A", 0.6, Some(0));
         let b = baseboard("BB-B", 0.4, Some(1));
-        let plan = build(&[a.as_ref(), b.as_ref()]).expect("the plan builds");
+        let plan = build(&[a.as_ref(), b.as_ref()], &[]).expect("the plan builds");
         assert_eq!(plan.groups.len(), 1);
         let group = &plan.groups[0];
         assert_eq!(group.members, vec![0, 1]);
@@ -382,7 +441,7 @@ mod tests {
     fn a_partial_group_carries_a_residual_and_orders_by_rank() {
         let a = baseboard("BB-A", 0.4, Some(2));
         let b = baseboard("BB-B", 0.2, Some(1));
-        let plan = build(&[a.as_ref(), b.as_ref()]).expect("the plan builds");
+        let plan = build(&[a.as_ref(), b.as_ref()], &[]).expect("the plan builds");
         let group = &plan.groups[0];
         assert_eq!(
             group.members,
@@ -399,7 +458,7 @@ mod tests {
     #[test]
     fn a_single_full_fraction_system_bypasses_the_plan() {
         let a = baseboard("BB-A", 1.0, Some(0));
-        let plan = build(&[a.as_ref()]).expect("the plan builds");
+        let plan = build(&[a.as_ref()], &[]).expect("the plan builds");
         assert!(
             plan.groups.is_empty(),
             "a single full-fraction system keeps the legacy fast path"
@@ -411,7 +470,7 @@ mod tests {
     #[test]
     fn a_single_partial_system_forms_a_residual_group() {
         let a = baseboard("BB-A", 0.4, Some(0));
-        let plan = build(&[a.as_ref()]).expect("the plan builds");
+        let plan = build(&[a.as_ref()], &[]).expect("the plan builds");
         let group = &plan.groups[0];
         assert_eq!(group.members, vec![0]);
         assert_eq!(group.real_load_scale, 0.4);
@@ -428,7 +487,7 @@ mod tests {
         // backup is held at a zero share so it never runs alongside it.
         let primary = baseboard_with_backup("HP", 1.0, Some(0), false);
         let backup = baseboard_with_backup("Backup", 1.0, Some(1), true);
-        let plan = build(&[primary.as_ref(), backup.as_ref()])
+        let plan = build(&[primary.as_ref(), backup.as_ref()], &[])
             .expect("a heat pump and its separate backup form a valid plan");
         assert_eq!(plan.groups.len(), 1);
         let group = &plan.groups[0];
@@ -483,6 +542,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             hares_equipment::HeatPumpCoolerConfig {
                 common: hares_equipment::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(5_000.0),
                     cooling_eir: Some(0.3),
@@ -507,8 +567,8 @@ mod tests {
         // rank 0. Heating must order [ideal, heater]; cooling must order [cooler, ideal].
         let dual = ideal_with_ranks("Ideal", 0.4, Some(0), Some(1));
         let heater = baseboard("BB", 0.6, Some(1));
-        let plan =
-            build(&[dual.as_ref(), cooler.as_ref(), heater.as_ref()]).expect("the plan builds");
+        let plan = build(&[dual.as_ref(), cooler.as_ref(), heater.as_ref()], &[])
+            .expect("the plan builds");
         assert_eq!(plan.groups.len(), 2);
         assert_eq!(plan.groups[0].axis_category, ThermalCategory::HvacHeating);
         assert_eq!(plan.groups[0].members, vec![0, 2]);
@@ -525,7 +585,7 @@ mod tests {
         // group on its own, with a per-group share.
         let host = baseboard("BB", 0.0, Some(0));
         let dual = ideal("Ideal", 0.4);
-        let plan = build(&[host.as_ref(), dual.as_ref()]).expect("the plan builds");
+        let plan = build(&[host.as_ref(), dual.as_ref()], &[]).expect("the plan builds");
         assert_eq!(plan.groups.len(), 2, "one group per served axis");
         assert_eq!(plan.memberships(0).len(), 1);
         let heating = plan.group_of(1).expect("the ideal unit is planned");
@@ -545,7 +605,7 @@ mod tests {
     #[test]
     fn a_full_fraction_ideal_unit_alone_bypasses_both_axis_groups() {
         let dual = ideal("Ideal", 1.0);
-        let plan = build(&[dual.as_ref()]).expect("the plan builds");
+        let plan = build(&[dual.as_ref()], &[]).expect("the plan builds");
         assert!(
             plan.groups.is_empty(),
             "a lone full-fraction both-axis unit keeps the legacy fast path"
@@ -560,7 +620,7 @@ mod tests {
         let a = baseboard("BB-A", 0.33, Some(0));
         let b = baseboard("BB-B", 0.33, Some(1));
         let c = baseboard("BB-C", 0.35, Some(2));
-        let plan = build(&[a.as_ref(), b.as_ref(), c.as_ref()])
+        let plan = build(&[a.as_ref(), b.as_ref(), c.as_ref()], &[])
             .expect("a 1.01 aggregate is accepted as rounding tolerance");
 
         let group = &plan.groups[0];
@@ -579,11 +639,69 @@ mod tests {
         );
     }
 
+    /// A single-zone part-fraction heat-pump cooler serving the cooling axis.
+    fn cooler(name: &str, fraction: f64) -> Box<dyn Equipment> {
+        let cfg = EquipmentConfig::from_typed(
+            name.to_string(),
+            "ASHP Cooler".to_string(),
+            hares_equipment::HeatPumpCoolerConfig {
+                common: hares_equipment::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
+                    zone_id: Some(1),
+                    cooling_capacity_w: Some(5_000.0),
+                    cooling_eir: Some(0.3),
+                    fraction_cooling_load_served: Some(fraction),
+                    ..hares_equipment::HeatPumpCommonConfig::default()
+                },
+                ..hares_equipment::HeatPumpCoolerConfig::default()
+            },
+        )
+        .expect("the cooler config builds");
+        let mut eq = EquipmentRegistry::new()
+            .create("ASHP Cooler", cfg.clone())
+            .expect("the cooler creates");
+        let env = crate::actor::testing::test_env().build();
+        eq.init(&cfg, &env).expect("the cooler initializes");
+        eq
+    }
+
+    #[test]
+    fn cooling_first_zones_reorder_cooling_groups_ahead_of_heating_groups() {
+        let heater = baseboard("Heater", 0.6, Some(0));
+        let cooler = cooler("Cooler", 0.6);
+        let equipment: Vec<&dyn Equipment> = vec![heater.as_ref(), cooler.as_ref()];
+
+        let default_order = build(&equipment, &[]).expect("the default plan builds");
+        assert_eq!(default_order.groups.len(), 2);
+        assert_eq!(
+            default_order.groups[0].axis_category,
+            ThermalCategory::HvacHeating
+        );
+        assert_eq!(
+            default_order.groups[1].axis_category,
+            ThermalCategory::HvacCooling
+        );
+
+        let cooling_first = build(&equipment, &[ZoneId(1)]).expect("the cooling-first plan builds");
+        assert_eq!(
+            cooling_first.groups[0].axis_category,
+            ThermalCategory::HvacCooling
+        );
+        assert_eq!(
+            cooling_first.groups[1].axis_category,
+            ThermalCategory::HvacHeating
+        );
+        assert_eq!(cooling_first.group_of(1), Some(0));
+        assert_eq!(cooling_first.group_of(0), Some(1));
+        assert_eq!(cooling_first.share_in(1, 0), 1.0);
+        assert_eq!(cooling_first.share_in(0, 1), 1.0);
+    }
+
     #[test]
     fn an_over_served_axis_is_rejected() {
         let a = baseboard("BB-A", 1.0, Some(0));
         let b = baseboard("BB-B", 0.5, Some(1));
-        let err = build(&[a.as_ref(), b.as_ref()]).expect_err("the aggregate over-serves");
+        let err = build(&[a.as_ref(), b.as_ref()], &[]).expect_err("the aggregate over-serves");
         let message = err.to_string();
         assert!(
             message.contains("aggregate declared load fraction")

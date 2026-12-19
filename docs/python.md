@@ -1682,6 +1682,70 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-18: air-source heat pump crankcase heater ownership and thresholds,
+  and the HVAC blower cubic affinity law with shared design airflow. Paired
+  and heating-only ASHP/MSHP crankcase heating now bills on the heating end
+  use at the EnergyPlus/OpenStudio-HPXML thresholds (ASHP 50 W at 10.0 C,
+  MSHP 15 W at 0.0 C) with an overlap-only `compressor_pair_id` companion
+  interlock, cooling-only air-source heat pumps keep crankcase heating on
+  the cooling end use, standalone central AC keeps 50 W with 12.8 C direct
+  and 12.78 C HPXML thresholds, room AC defaults to 0 W, and GSHP/WSHP
+  disable and reject explicit positive
+  crankcase watts. Direct Python `ASHPCooler`/`MSHPCooler` construction
+  defaults `crankcase_heater_w` to 0 W because a directly constructed cooler
+  cannot know whether a paired heating-side heater owns the load; cooling-only
+  direct configs enable crankcase draw explicitly with `crankcase_heater_w`
+  (for example via typed equipment config or dwelling equipment overrides),
+  while HPXML cooling-only resolution supplies the explicit default watts.
+  Forced-air blowers now follow the cubic affinity law
+  `(q / q_design)^2 * fan_power_w_per_m3_s * q` with a 0-ULP design-point
+  short-circuit, one shared `Q_design = max(Q_heat_max, Q_cool_max)` per air
+  handler resolved after autosizing and overrides from explicit heat-pump
+  system IDs, programmatic `compressor_pair_id` values, or furnace plus
+  central-AC `DistributionSystem/@idref` pairs, ER-only full primary heating
+  design airflow, a linear incremental economizer damper penalty, and cubic
+  coil entering-air shaft heat.
+  `CHECKPOINT_VERSION` stays at `36`, `PINNED_SCHEMA_SHA256` and every
+  per-equipment checkpoint version are unchanged, and the transient
+  crankcase and companion runtime fractions reset on restore. Nine golden
+  manifests re-captured cleanly with `git_dirty=false`:
+  `consumer_shape_900s` (gross 12201.12 to 12158.81 kWh, heating COP 27.85
+  to 58.51), `der_pv_battery_900s` (gross 159.29 to 159.21 kWh, cooling COP
+  2.542 to 2.761, peak cooling 1.595 to 1.493 kW; the standalone central AC
+  moves from cubic part-load fan power), `der_pv_battery_ev_900s` (gross
+  231.49 to 231.35 kWh, heating COP 2.278 to 2.339, cooling COP 2.683 to
+  2.696), `economizer_shoulder_season` (gross 345.24 to 344.70 kWh, cooling
+  COP 1.479 to 1.543; the post-economizer compressor RTF and blower
+  affinity fixes re-captured it again to gross 344.70 to 344.82 kWh,
+  cooling COP 1.543 to 1.530, cooling seasonal EER 5.265 to 5.221, and
+  cooling end use 14.145 to 14.264 kWh while the other eight stay
+  identical), `fleet_mixed_offset` (home 1 gross 193.25 to 189.96
+  kWh and heating COP 1.941 to 1.730; home 2 gross 239.00 to 237.41 kWh and
+  heating COP 27.85 to 58.51; home 0 unchanged), `full_year_hourly` (gross
+  9244.21 to 9225.47 kWh, cooling COP 1.254 to 1.308, comfort hours 8427 to
+  8441), `leap_year_february_900s` (gross 167.39 to 162.88 kWh, heating COP
+  2.043 to 2.044), `weather_wrap_900s` (gross 239.59 to 232.44 kWh, heating
+  COP 1.693 to 1.713), and `full_year_900s_dst` under `-F dst` (gross
+  11413.99 to 11165.63 kWh, heating COP 1.975 to 1.977, cooling COP 1.046
+  to 2.678). The three unaffected manifests (`fleet_same_offset_300s`,
+  `month_boundary_billing_3600s`, and `resstock_2025_fleet`) stay bitwise
+  identical. On the OCHRE parity runs the 1 h cooling end-use moves 0.025
+  to 0.0 kWh and total 0.402 to 0.377 kWh, the 24 h cooling end-use moves
+  0.950 to 0.0 kWh, heating 24.477 to 24.384 kWh, and total 46.834 to
+  45.791 kWh; the Rust `resstock_bldg0112631_24h` recorded actual peak HVAC
+  power moves 1.0702 to 0.9210 kW and actual HVAC energy 59.3228 to
+  59.2372 kWh, and the other twelve Rust parity fixtures pass within their
+  bands. The cz4a diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  with the same physics: zone 1 temperature moves by up to 0.016 C and the
+  largest heating-step sensible gain falls by 293.3 W as part-load blower
+  heat falls; the 1 h ASHP alignment timing center moves from step 35 to
+  31 for the same reason. See `docs/PHYSICS_DECISIONS.md`, "Air-source heat
+  pump crankcase heating is owned by the heating side with an overlap-only
+  companion interlock" and "HVAC blower electric power follows the cubic
+  affinity law with one shared design airflow", and
+  `docs/alignment/DIVERGENCES.md` D-055 and D-056.
+
 - 2026-12-18: Runtime multipliers for loads, DHW draws, occupancy, and
   operable windows. `ControlSignal::UsageMultiplier` (appended as the last
   signal variant), `Dwelling` occupancy multiplier, and the operable-window

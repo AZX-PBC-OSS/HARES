@@ -86,6 +86,7 @@ fn probe_spec(class: &str) -> hares_input::EquipmentSpec {
         "sensible_gain_fraction": 0.0,
     });
     hares_input::EquipmentSpec {
+        distribution_system_idref: None,
         name: class.to_string(),
         instance_name: None,
         fuel_type: FuelType::Electric,
@@ -130,6 +131,7 @@ fn build(classes: &[&str]) -> Dwelling {
 
 fn named_probe(class: &str, instance_name: &str) -> hares_input::EquipmentSpec {
     hares_input::EquipmentSpec {
+        distribution_system_idref: None,
         instance_name: Some(instance_name.to_string()),
         ..probe_spec(class)
     }

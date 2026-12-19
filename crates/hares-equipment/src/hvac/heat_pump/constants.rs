@@ -97,7 +97,7 @@ pub const MSHP_DEFAULT_STAGE_RATIOS: [f64; 4] = [0.4, 0.6, 0.8, 1.2];
 /// rated capacity.
 pub const MSHP_COOLING_DEFAULT_STAGE_RATIOS: [f64; 4] = [0.48889, 0.66667, 0.84444, 1.2];
 
-pub const HEATER_TELEMETRY_CAPACITY: usize = 58;
+pub const HEATER_TELEMETRY_CAPACITY: usize = 59;
 
 // Discrete defrost cycle parameters (HARES-specific enhancement, not from EnergyPlus)
 /// Default defrost cycle duration (s). 3.5 min ≈ typical residential ASHP reverse-cycle

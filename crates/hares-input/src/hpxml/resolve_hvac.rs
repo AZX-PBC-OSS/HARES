@@ -9,6 +9,11 @@ use hares_equipment::hvac::ThermalSetpoints;
 use hares_equipment::hvac::cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
 };
+use hares_equipment::hvac::crankcase::{
+    ASHP_CRANKCASE_HEATER_THRESHOLD_C, DEFAULT_CRANKCASE_HEATER_THRESHOLD_C,
+    DEFAULT_CRANKCASE_HEATER_W, DEFAULT_MSHP_CRANKCASE_HEATER_W,
+    HPXML_CRANKCASE_HEATER_THRESHOLD_C, MSHP_CRANKCASE_HEATER_THRESHOLD_C,
+};
 use hares_equipment::hvac::heat_pump::CapacityRetention;
 use hares_equipment::hvac::heat_pump::defrost::{DefrostConfig, DefrostControl, DefrostStrategy};
 use hares_equipment::hvac::heat_pump_config::{
@@ -29,7 +34,7 @@ use super::building::{
 };
 use super::equipment::{EquipmentSpec, build_spec, fuel_type_label};
 use super::hvac_sequence::{
-    compute_hvac_sequence_ranks, heat_pump_backup_ids, is_heat_pump_backup,
+    compute_hvac_sequence_ranks, distribution_idref, heat_pump_backup_ids, is_heat_pump_backup,
     is_ideal_hvac_heating_type, validate_aggregate_load_fraction,
 };
 use super::hvac_values::{EfficiencyChannel, HvacEfficiency, HvacSystem, HvacSystemKind};
@@ -86,11 +91,18 @@ fn airflow_defect_multiplier(params: &Map<String, Value>) -> f64 {
         .unwrap_or(1.0)
 }
 
-fn airflow_m3_s_per_w_from_explicit_cfm(
+fn airflow_m3_s_per_w_from_params(
     params: &Map<String, Value>,
     key: &str,
     capacity_w: f64,
 ) -> Option<f64> {
+    if let Some(value) = params
+        .get("airflow_m3_s_per_w")
+        .or_else(|| params.get("duct_airflow_m3_s_per_w"))
+        .and_then(Value::as_f64)
+    {
+        return Some(value);
+    }
     if !capacity_w.is_finite() || capacity_w <= 0.0 {
         return None;
     }
@@ -133,6 +145,13 @@ pub struct DuctDseParams {
 }
 
 impl DuctDseParams {
+    /// Whether a duct zone type is configured, so a rebuild computes the
+    /// ASHRAE 152 duct DSE from the building and autosized capacity.
+    #[must_use]
+    pub fn has_duct_zone_type(&self) -> bool {
+        self.zone_type.is_some()
+    }
+
     fn insert_into_map(&self, params: &mut Map<String, Value>) {
         if self.zone_id.is_none() || self.zone_type.is_none() {
             return;
@@ -374,11 +393,13 @@ pub fn rebuild_hvac_typed_config(
         "Air Conditioner" => try_build_central_ac_config(name, params, duct_params),
         "Room AC" => try_build_room_ac_config(name, params),
         "ASHP Heater" | "MSHP Heater" => {
-            let is_mini_split = name.starts_with("MSHP");
+            let is_mini_split = name.starts_with("MSHP")
+                || params.get("is_mini_split").and_then(Value::as_bool) == Some(true);
             try_build_heat_pump_heater_config(name, params, duct_params, is_mini_split)
         }
         "ASHP Cooler" | "MSHP Cooler" => {
-            let is_mini_split = name.starts_with("MSHP");
+            let is_mini_split = name.starts_with("MSHP")
+                || params.get("is_mini_split").and_then(Value::as_bool) == Some(true);
             try_build_heat_pump_cooler_config(name, params, duct_params, is_mini_split)
         }
         "GSHP Heater" | "WSHP Heater" => {
@@ -405,6 +426,11 @@ pub(crate) enum DxAxis {
 /// Whether the runtime treats this spec as a mini-split.
 pub(crate) fn is_mini_split_spec(spec: &EquipmentSpec) -> bool {
     matches!(spec.name.as_str(), "MSHP Cooler" | "MSHP Heater")
+        || spec
+            .parameters
+            .get("is_mini_split")
+            .and_then(Value::as_bool)
+            == Some(true)
         || (spec.name == "Air Conditioner"
             && spec.parameters.get("system_type").and_then(Value::as_str) == Some("mini-split"))
 }
@@ -716,7 +742,7 @@ pub fn resolve_dx_spec_with_defaults(
     if autosized {
         validate_autosized_dx_parameters(spec, axis)?;
     } else if changed || spec.typed_config.is_none() {
-        let resolved = rebuild_dx_typed_config(spec)?;
+        let resolved = rebuild_dx_typed_config(spec, axis)?;
         validate_dx_typed_config(&resolved)?;
         spec.typed_config = Some(resolved);
     }
@@ -807,6 +833,13 @@ fn materialize_typed_dx_parameters(spec: &mut EquipmentSpec, axis: DxAxis) {
         "speed_control_mode",
         "min_compressor_fraction",
         "system_type",
+        "is_mini_split",
+        "compressor_pair_id",
+        "design_airflow_m3_s",
+        "crankcase_heater_w",
+        "crankcase_heater_threshold_c",
+        "crankcase_capacity_curve_coeffs",
+        "min_oat_cooling_c",
         "shr",
         "biquadratic_x1_min",
         "biquadratic_x1_max",
@@ -1150,58 +1183,133 @@ fn apply_fixed_speed_cspf_plf_cd(
     }
 }
 
-/// Rebuild only the fields DX resolution owns, retaining every unrelated
-/// typed field and the landed values of caller overrides.
-fn rebuild_dx_typed_config(
-    spec: &EquipmentSpec,
-) -> std::result::Result<EquipmentConfig, HpxmlError> {
-    const RESOLVED_FIELDS: &[&str] = &[
-        "capacity_w",
-        "eir",
+/// The top-level typed fields DX resolution owns. Shared by the deferred
+/// resolver rebuild and the autosize merge so caller-supplied fields outside
+/// this set survive both rebuilds.
+pub const DX_RESOLVED_FIELDS: &[&str] = &[
+    "capacity_w",
+    "eir",
+    "heating_capacity_w",
+    "heating_eir",
+    "cooling_capacity_w",
+    "cooling_eir",
+    "stage_capacities_w",
+    "stage_eirs",
+    "stage_shrs",
+    "stage_heating_capacities_w",
+    "stage_heating_eirs",
+    "stage_cooling_capacities_w",
+    "stage_cooling_eirs",
+    "number_of_speeds",
+    "speed_control_mode",
+    "min_compressor_fraction",
+    "curves",
+    "plf_cd",
+    "shr",
+    "biquadratic_x1_min",
+    "biquadratic_x1_max",
+    "biquadratic_x2_min",
+    "biquadratic_x2_max",
+    "ff_min",
+    "ff_max",
+    "plf_min",
+    "plf_max",
+    "capacity_biquadratic_coeffs",
+    "eir_biquadratic_coeffs",
+    "eir_plr_coefficients",
+    "cap_ff_coeffs",
+    "eir_ff_coeffs",
+];
+
+/// The subset of `DX_RESOLVED_FIELDS` owned by a single DX operating axis.
+/// Fields belonging exclusively to the companion heat-pump axis are omitted so
+/// resolving one axis never deletes the other axis's configuration from a
+/// previous typed payload.
+fn dx_resolved_fields_for_axis(axis: DxAxis) -> Vec<&'static str> {
+    const HEATING_FIELDS: &[&str] = &[
         "heating_capacity_w",
         "heating_eir",
+        "stage_heating_capacities_w",
+        "stage_heating_eirs",
+    ];
+    const COOLING_FIELDS: &[&str] = &[
+        "capacity_w",
+        "eir",
         "cooling_capacity_w",
         "cooling_eir",
         "stage_capacities_w",
         "stage_eirs",
         "stage_shrs",
-        "stage_heating_capacities_w",
-        "stage_heating_eirs",
         "stage_cooling_capacities_w",
         "stage_cooling_eirs",
-        "number_of_speeds",
-        "speed_control_mode",
-        "min_compressor_fraction",
-        "curves",
-        "plf_cd",
         "shr",
-        "biquadratic_x1_min",
-        "biquadratic_x1_max",
-        "biquadratic_x2_min",
-        "biquadratic_x2_max",
-        "ff_min",
-        "ff_max",
-        "plf_min",
-        "plf_max",
-        "capacity_biquadratic_coeffs",
-        "eir_biquadratic_coeffs",
-        "eir_plr_coefficients",
-        "cap_ff_coeffs",
-        "eir_ff_coeffs",
     ];
-    let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
-    let mut rebuilt =
-        rebuild_hvac_typed_config(&spec.name, &spec.parameters, &DuctDseParams::default())?;
-    rebuilt.name = display.to_string();
-    let Some(previous_config) = spec.typed_config.as_ref() else {
-        return Ok(rebuilt);
+    DX_RESOLVED_FIELDS
+        .iter()
+        .copied()
+        .filter(|field| {
+            if HEATING_FIELDS.contains(field) {
+                axis == DxAxis::Heating
+            } else if COOLING_FIELDS.contains(field) {
+                axis == DxAxis::Cooling
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+/// The DX resolved fields whose rebuild an autosized equipment class deferred
+/// until autosizing, restricted to the axis that class's resolver owns. Fields
+/// belonging only to the companion heat-pump axis remain on the previous config.
+#[must_use]
+pub fn deferred_dx_resolved_fields(
+    name: &str,
+    needs_heating: bool,
+    needs_cooling: bool,
+) -> Option<Vec<&'static str>> {
+    let axis = match name {
+        "Air Conditioner" | "Room AC" | "ASHP Cooler" | "MSHP Cooler" if needs_cooling => {
+            DxAxis::Cooling
+        }
+        "ASHP Heater" | "MSHP Heater" if needs_heating => DxAxis::Heating,
+        _ => return None,
+    };
+    Some(dx_resolved_fields_for_axis(axis))
+}
+
+/// Merge resolver-owned fields from a rebuilt typed config onto a previous
+/// typed payload.
+///
+/// Top-level `resolved_fields` follow insert-or-remove: a key present in the
+/// rebuilt payload replaces the previous value and a key the rebuild omitted
+/// is removed, so no stale placeholder survives. Nested `duct_fields` overlay
+/// only when the rebuilt payload carries a present, non-null value, leaving
+/// unrelated caller-supplied duct fields intact. Metadata carried outside the
+/// typed payload (`setpoints_reconciled`, `zip`, `electrical_bus_id`) comes
+/// from `previous`; `rebuilt` supplies the name and payload envelope.
+///
+/// # Errors
+///
+/// The merged payload fails its registered typed schema validation.
+pub fn merge_rebuilt_typed_config(
+    previous: &EquipmentConfig,
+    rebuilt: &EquipmentConfig,
+    resolved_fields: &[&str],
+    duct_fields: &[&str],
+) -> std::result::Result<EquipmentConfig, HpxmlError> {
+    let with_previous_metadata = |mut config: EquipmentConfig| {
+        config.setpoints_reconciled = previous.setpoints_reconciled.clone();
+        config.zip = previous.zip;
+        config.electrical_bus_id = previous.electrical_bus_id;
+        config
     };
     let ConfigPayload::Typed {
-        data: Value::Object(previous),
+        data: Value::Object(previous_fields),
         ..
-    } = &previous_config.payload
+    } = &previous.payload
     else {
-        return Ok(rebuilt);
+        return Ok(with_previous_metadata(rebuilt.clone()));
     };
     let ConfigPayload::Typed {
         type_name,
@@ -1209,31 +1317,75 @@ fn rebuild_dx_typed_config(
         data: Value::Object(resolved),
     } = &rebuilt.payload
     else {
-        return Ok(rebuilt);
+        return Ok(with_previous_metadata(rebuilt.clone()));
     };
-    let mut merged = previous.clone();
-    for key in RESOLVED_FIELDS {
+    let mut merged = previous_fields.clone();
+    for key in resolved_fields {
         if let Some(value) = resolved.get(*key) {
             merged.insert((*key).to_string(), value.clone());
         } else {
             merged.remove(*key);
         }
     }
+    for container in ["duct", "ducts"] {
+        let Some(Value::Object(rebuilt_duct)) = resolved.get(container) else {
+            continue;
+        };
+        let has_update = duct_fields
+            .iter()
+            .any(|key| rebuilt_duct.get(*key).is_some_and(|value| !value.is_null()));
+        if !has_update {
+            continue;
+        }
+        if !merged.contains_key(container) {
+            merged.insert(container.to_string(), Value::Object(Map::new()));
+        }
+        let Some(Value::Object(previous_duct)) = merged.get_mut(container) else {
+            continue;
+        };
+        for key in duct_fields {
+            if let Some(value) = rebuilt_duct.get(*key)
+                && !value.is_null()
+            {
+                previous_duct.insert((*key).to_string(), value.clone());
+            }
+        }
+    }
     let data = Value::Object(merged);
     hares_equipment::validate_typed_payload_detailed(type_name, &data).map_err(|err| {
         HpxmlError::Parse(
-            format!("equipment '{display}': its resolved typed config is invalid: {err}").into(),
+            format!(
+                "equipment '{}': its resolved typed config is invalid: {err}",
+                rebuilt.name
+            )
+            .into(),
         )
     })?;
-    rebuilt.payload = ConfigPayload::Typed {
+    let mut merged_config = rebuilt.clone();
+    merged_config.payload = ConfigPayload::Typed {
         type_name: type_name.clone(),
         version: *version,
         data,
     };
-    rebuilt.setpoints_reconciled = previous_config.setpoints_reconciled.clone();
-    rebuilt.zip = previous_config.zip;
-    rebuilt.electrical_bus_id = previous_config.electrical_bus_id;
-    Ok(rebuilt)
+    Ok(with_previous_metadata(merged_config))
+}
+
+/// Rebuild only the fields DX resolution owns for `axis`, retaining every
+/// unrelated typed field, companion heat-pump axis fields, and the landed
+/// values of caller overrides.
+fn rebuild_dx_typed_config(
+    spec: &EquipmentSpec,
+    axis: DxAxis,
+) -> std::result::Result<EquipmentConfig, HpxmlError> {
+    let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
+    let mut rebuilt =
+        rebuild_hvac_typed_config(&spec.name, &spec.parameters, &DuctDseParams::default())?;
+    rebuilt.name = display.to_string();
+    let Some(previous_config) = spec.typed_config.as_ref() else {
+        return Ok(rebuilt);
+    };
+    let resolved_fields = dx_resolved_fields_for_axis(axis);
+    merge_rebuilt_typed_config(previous_config, &rebuilt, &resolved_fields, &[])
 }
 
 /// Run the owning typed config's semantic validation after resolution. Serde
@@ -2015,6 +2167,25 @@ fn validate_non_negative_hpxml_power(
     Ok(())
 }
 
+/// Read the optional crankcase capacity curve without dropping a malformed
+/// declaration during a typed-config rebuild.
+fn crankcase_capacity_curve_from_params(
+    params: &Map<String, Value>,
+    name: &str,
+) -> std::result::Result<Option<[f64; 3]>, HpxmlError> {
+    let Some(value) = params.get("crankcase_capacity_curve_coeffs") else {
+        return Ok(None);
+    };
+    serde_json::from_value(value.clone()).map_err(|err| {
+        HpxmlError::Parse(
+            format!(
+                "equipment '{name}': its crankcase_capacity_curve_coeffs payload is invalid: {err}"
+            )
+            .into(),
+        )
+    })
+}
+
 /// Extract fan power from params. Preference order within this function:
 /// 1. `fan_power_w` (from HPXML `<extension>/<FanPowerWatts>`)
 /// 2. `auxiliary_power_w` (from `ElectricAuxiliaryEnergy` divided by an
@@ -2167,10 +2338,9 @@ fn try_build_gas_furnace_config(
     let (fan_power_w, fan_power_w_per_m3_s) =
         furnace_fan_power_from_params(params, name, "Gas Furnace")?;
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "heating_airflow_cfm", capacity_w)
-            .unwrap_or_else(|| {
-                350.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params)
-            });
+        airflow_m3_s_per_w_from_params(params, "heating_airflow_cfm", capacity_w).unwrap_or_else(
+            || 350.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params),
+        );
     let fraction_load_served = params.get("fraction_load_served").and_then(Value::as_f64);
     let mut ducts = compute_duct_config(
         duct_params,
@@ -2187,6 +2357,7 @@ fn try_build_gas_furnace_config(
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let cfg = GasFurnaceConfig {
+        design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
         equipment_id: None,
         zone_id,
         afue,
@@ -2235,10 +2406,9 @@ fn try_build_electric_furnace_config(
     let (fan_power_w, fan_power_w_per_m3_s) =
         furnace_fan_power_from_params(params, name, "Electric Furnace")?;
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "heating_airflow_cfm", capacity_w)
-            .unwrap_or_else(|| {
-                350.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params)
-            });
+        airflow_m3_s_per_w_from_params(params, "heating_airflow_cfm", capacity_w).unwrap_or_else(
+            || 350.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params),
+        );
     let fraction_load_served = params.get("fraction_load_served").and_then(Value::as_f64);
     let mut ducts = compute_duct_config(
         duct_params,
@@ -2255,6 +2425,7 @@ fn try_build_electric_furnace_config(
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let cfg = ElectricFurnaceConfig {
+        design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
         equipment_id: None,
         zone_id,
         eir,
@@ -2626,10 +2797,9 @@ fn try_build_central_ac_config(
     let fraction_load_served = params.get("fraction_load_served").and_then(Value::as_f64);
     let curve_bounds = extract_curve_bounds(params);
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "cooling_airflow_cfm", capacity_w)
-            .unwrap_or_else(|| {
-                400.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params)
-            });
+        airflow_m3_s_per_w_from_params(params, "cooling_airflow_cfm", capacity_w).unwrap_or_else(
+            || 400.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params),
+        );
     let duct = compute_duct_config(
         duct_params,
         duct_dse_capacity(fraction_load_served, capacity_w),
@@ -2644,6 +2814,7 @@ fn try_build_central_ac_config(
 
     let zone_id = zone_id_from_params(params);
     let cfg = CentralAirConditionerConfig {
+        design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
         plf_cd: params.get("plf_cd").and_then(Value::as_f64),
         speed_control_mode: speed_control_mode_from_params(params, false),
         equipment_id: None,
@@ -2671,18 +2842,22 @@ fn try_build_central_ac_config(
         hysteresis_c: None,
         airflow_m3_s_per_w: Some(airflow_m3_s_per_w),
         fraction_load_served,
-        // Crankcase heater: read from HPXML extension (CrankcaseHeaterPowerWatts in W),
-        // stored in W: no conversion on either side.
-        // Central AC/ASHP defaults: 50 W at 12.78°C (55°F) per OCHRE.
-        // Room ACs typically have no crankcase heater (0.0 W).
+        // Crankcase heater watts stay in W. HPXML resolution stamps its
+        // 12.78 C threshold; programmatic resolution preserves the direct
+        // 12.8 C default. Room ACs default to no crankcase heater.
         crankcase_heater_w: Some(
             params
                 .get("crankcase_heater_w")
                 .and_then(Value::as_f64)
-                .unwrap_or(50.0),
+                .unwrap_or(DEFAULT_CRANKCASE_HEATER_W),
         ),
-        crankcase_heater_threshold_c: Some(12.78),
-        crankcase_capacity_curve_coeffs: None,
+        crankcase_heater_threshold_c: Some(
+            params
+                .get("crankcase_heater_threshold_c")
+                .and_then(Value::as_f64)
+                .unwrap_or(DEFAULT_CRANKCASE_HEATER_THRESHOLD_C),
+        ),
+        crankcase_capacity_curve_coeffs: crankcase_capacity_curve_from_params(params, name)?,
         duct,
         system_type,
         startup_cd,
@@ -2780,15 +2955,15 @@ fn try_build_room_ac_config(
 
     let curve_bounds = extract_curve_bounds(params);
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "cooling_airflow_cfm", capacity_w)
-            .unwrap_or_else(|| {
-                320.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params)
-            });
+        airflow_m3_s_per_w_from_params(params, "cooling_airflow_cfm", capacity_w).unwrap_or_else(
+            || 320.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params),
+        );
     let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
     let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let cfg = RoomAcConfig {
+        design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
         plf_cd: params.get("plf_cd").and_then(Value::as_f64),
         equipment_id: None,
         zone_id,
@@ -2817,8 +2992,10 @@ fn try_build_room_ac_config(
             .get("crankcase_heater_w")
             .and_then(Value::as_f64)
             .or(Some(0.0)),
-        crankcase_heater_threshold_c: None,
-        crankcase_capacity_curve_coeffs: None,
+        crankcase_heater_threshold_c: params
+            .get("crankcase_heater_threshold_c")
+            .and_then(Value::as_f64),
+        crankcase_capacity_curve_coeffs: crankcase_capacity_curve_from_params(params, name)?,
         min_oat_compressor_cooling_c: None,
         curves: curves_from_params(params, name)?,
         secondary_pf: secondary_pf_from_params(params, name)?,
@@ -3014,14 +3191,15 @@ fn try_build_heat_pump_heater_config(
     let curve_bounds = extract_curve_bounds(params);
     let ref_cap_w = heating_capacity_w.or(cooling_capacity_w).unwrap_or(0.0);
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "heating_airflow_cfm", ref_cap_w)
-            .unwrap_or_else(|| {
+        airflow_m3_s_per_w_from_params(params, "heating_airflow_cfm", ref_cap_w).unwrap_or_else(
+            || {
                 (if is_mini_split {
                     312.0_f64 * CFM_TO_M3_S / W_PER_TON
                 } else {
                     400.0_f64 * CFM_TO_M3_S / W_PER_TON
                 }) * airflow_defect_multiplier(params)
-            });
+            },
+        );
     let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
     let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
@@ -3053,8 +3231,13 @@ fn try_build_heat_pump_heater_config(
     let cfg = HeatPumpHeaterConfig {
         reject_unknown_keys: hares_equipment::RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
             plf_cd: params.get("plf_cd").and_then(Value::as_f64),
             speed_control_mode: speed_control_mode_from_params(params, true),
+            compressor_pair_id: params
+                .get("compressor_pair_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             equipment_id: None,
             zone_id,
             heating_capacity_w,
@@ -3170,6 +3353,11 @@ fn try_build_heat_pump_heater_config(
         heating_capacity_retention_temp_c: params
             .get("heating_capacity_retention_temp_c")
             .and_then(Value::as_f64),
+        crankcase_heater_w: params.get("crankcase_heater_w").and_then(Value::as_f64),
+        crankcase_heater_threshold_c: params
+            .get("crankcase_heater_threshold_c")
+            .and_then(Value::as_f64),
+        crankcase_capacity_curve_coeffs: crankcase_capacity_curve_from_params(params, name)?,
         defrost: {
             let mut d = DefrostConfig::default();
             if let Some(s) = params.get("defrost_control").and_then(Value::as_str)
@@ -3298,14 +3486,15 @@ fn try_build_heat_pump_cooler_config(
     let curve_bounds = extract_curve_bounds(params);
     let ref_cap_w = cooling_capacity_w.or(heating_capacity_w).unwrap_or(0.0);
     let airflow_m3_s_per_w =
-        airflow_m3_s_per_w_from_explicit_cfm(params, "cooling_airflow_cfm", ref_cap_w)
-            .unwrap_or_else(|| {
+        airflow_m3_s_per_w_from_params(params, "cooling_airflow_cfm", ref_cap_w).unwrap_or_else(
+            || {
                 (if is_mini_split {
                     312.0_f64 * CFM_TO_M3_S / W_PER_TON
                 } else {
                     400.0_f64 * CFM_TO_M3_S / W_PER_TON
                 }) * airflow_defect_multiplier(params)
-            });
+            },
+        );
     let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
     let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
@@ -3337,8 +3526,13 @@ fn try_build_heat_pump_cooler_config(
     let cfg = HeatPumpCoolerConfig {
         reject_unknown_keys: hares_equipment::RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
             plf_cd: params.get("plf_cd").and_then(Value::as_f64),
             speed_control_mode: speed_control_mode_from_params(params, false),
+            compressor_pair_id: params
+                .get("compressor_pair_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             equipment_id: None,
             zone_id,
             heating_capacity_w,
@@ -3441,22 +3635,14 @@ fn try_build_heat_pump_cooler_config(
             secondary_pf: secondary_pf_from_params(params, name)?,
         },
         stage_shrs: extract_stage_values(params, "shr"),
-        // Crankcase heater: power (W) from HPXML extension, stored in W:
-        // no conversion on either side.
-        // ASHP defaults: 50 W at 12.78°C (55°F); MSHP defaults: 15 W at 0°C (32°F).
-        // OCHRE HVAC.py AirConditioner / MinisplitAHSPCooler classes.
-        crankcase_heater_w: params.get("crankcase_heater_w").and_then(Value::as_f64).or(
-            if is_mini_split {
-                Some(15.0)
-            } else {
-                Some(50.0)
-            },
-        ),
-        crankcase_heater_threshold_c: if is_mini_split {
-            Some(0.0)
-        } else {
-            Some(12.78)
-        },
+        // Crankcase heater: the resolver stamps the explicit watts and
+        // threshold for the axis that owns the heater, and an explicit zero
+        // on the paired side that must not double count.
+        crankcase_heater_w: params.get("crankcase_heater_w").and_then(Value::as_f64),
+        crankcase_heater_threshold_c: params
+            .get("crankcase_heater_threshold_c")
+            .and_then(Value::as_f64),
+        crankcase_capacity_curve_coeffs: crankcase_capacity_curve_from_params(params, name)?,
         // Minimum OAT for cooling compressor lockout [°C]. Default 10.0 °C per
         // ASHRAE 90.1-2022 §6.5.1.4 economizer changeover guidance.
         min_oat_cooling_c: params
@@ -4000,6 +4186,7 @@ pub(super) fn resolve_hvac(
         let mut spec = build_spec(name, fuel, params, defaults);
         spec.typed_config = typed_config;
         spec.system_id = element_id(heating);
+        spec.distribution_system_idref = distribution_idref(heating).map(str::to_string);
         spec.hvac_sequence_rank = Some(sequence_ranks.heating[heating_idx]);
         spec.hvac_cooling_sequence_rank = sequence_ranks.heating_cooling[heating_idx];
         // A heating system a heat pump names as its separate backup serves
@@ -4099,6 +4286,14 @@ pub(super) fn resolve_hvac(
         // OpenStudio-HPXML uses extension/CrankcaseHeaterPowerWatts (W).
         // Non-standard HPXML files may carry a direct CrankcaseHeaterWatts (W) child.
         let crankcase_w = child_f64(cooling, &CRANKCASE_HEATER_WATTS)?;
+        if let Some(v) = crankcase_w {
+            validate_non_negative_hpxml_power(
+                v,
+                "CoolingSystem/CrankcaseHeaterWatts",
+                "CoolingSystem",
+                element_id(cooling).as_deref().unwrap_or(&name),
+            )?;
+        }
         if let Some(ext) = cooling.child(&EXTENSION) {
             let cooling_id = element_id(cooling);
             if let Some(w_per_cfm) =
@@ -4131,6 +4326,12 @@ pub(super) fn resolve_hvac(
             if let Some(v) =
                 child_f64_in_system(ext, &CRANKCASE_HEATER_POWER_WATTS, cooling_id.as_deref())?
             {
+                validate_non_negative_hpxml_power(
+                    v,
+                    "CoolingSystem/extension/CrankcaseHeaterPowerWatts",
+                    "CoolingSystem",
+                    cooling_id.as_deref().unwrap_or(&name),
+                )?;
                 params.insert("crankcase_heater_w".to_string(), json!(v));
             }
         }
@@ -4138,6 +4339,27 @@ pub(super) fn resolve_hvac(
         // files that pre-date the OpenStudio-HPXML extension convention).
         if let Some(w) = crankcase_w {
             params.insert("crankcase_heater_w".to_string(), json!(w));
+        }
+        // HPXML standalone central AC uses the reference's 12.78 C threshold;
+        // direct programmatic construction retains its distinct 12.8 C default.
+        if name == "Air Conditioner" {
+            params.insert(
+                "crankcase_heater_threshold_c".to_string(),
+                json!(HPXML_CRANKCASE_HEATER_THRESHOLD_C),
+            );
+        }
+        // A cooling-only mini-split owns its crankcase heater on the cooling
+        // side, defaulting to 15 W and a 0 C threshold.
+        if name == "MSHP Cooler" {
+            let w = params
+                .get("crankcase_heater_w")
+                .and_then(Value::as_f64)
+                .unwrap_or(DEFAULT_MSHP_CRANKCASE_HEATER_W);
+            params.insert("crankcase_heater_w".to_string(), json!(w));
+            params.insert(
+                "crankcase_heater_threshold_c".to_string(),
+                json!(MSHP_CRANKCASE_HEATER_THRESHOLD_C),
+            );
         }
         insert_autosizing_params(&mut params, cooling, false, true, false)?;
         for (k, v) in &setpoint_params {
@@ -4196,6 +4418,7 @@ pub(super) fn resolve_hvac(
             cooling_sys_ids.push(id.clone());
         }
         spec.system_id = sys_id;
+        spec.distribution_system_idref = distribution_idref(cooling).map(str::to_string);
         spec.hvac_sequence_rank = Some(sequence_ranks.cooling[cooling_idx]);
         specs.push(spec);
     }
@@ -4229,7 +4452,18 @@ pub(super) fn resolve_hvac(
             }
         };
 
+        let hp_sys_id = element_id(heat_pump);
+        let heating_active = system.fraction_heat_load_served.unwrap_or(1.0) > 0.0;
+        let cooling_active = system.fraction_cool_load_served.unwrap_or(1.0) > 0.0;
+        let paired = heating_active && cooling_active;
         let mut params = Map::new();
+        if paired {
+            let pair_id = hp_sys_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| format!("hpxml_heat_pump_{heat_pump_idx}"));
+            params.insert("compressor_pair_id".to_string(), json!(pair_id));
+        }
         insert_capacity_param(&mut params, system.heating_capacity_w, "heating_capacity_w");
         insert_capacity_param(&mut params, system.cooling_capacity_w, "cooling_capacity_w");
         // HPXML MinimumCapacity → min_compressor_fraction when HeatingCapacity is available.
@@ -4420,6 +4654,7 @@ pub(super) fn resolve_hvac(
             fraction_system_id,
             system.fraction_cool_load_served.unwrap_or(1.0),
         ));
+        let mut hp_crankcase_w: Option<f64> = None;
         if let Some(ext) = heat_pump.child(&EXTENSION) {
             let hp_id = element_id(heat_pump);
             if let Some(w_per_cfm) =
@@ -4451,8 +4686,25 @@ pub(super) fn resolve_hvac(
             if let Some(v) =
                 child_f64_in_system(ext, &CRANKCASE_HEATER_POWER_WATTS, hp_id.as_deref())?
             {
-                params.insert("crankcase_heater_w".to_string(), json!(v));
+                validate_non_negative_hpxml_power(
+                    v,
+                    "HeatPump/extension/CrankcaseHeaterPowerWatts",
+                    "HeatPump",
+                    hp_id.as_deref().unwrap_or(cooler_name),
+                )?;
+                hp_crankcase_w = Some(v);
             }
+        }
+        // Non-standard direct CrankcaseHeaterWatts child, matching the
+        // CoolingSystem reader; a present direct value wins.
+        if let Some(v) = child_f64(heat_pump, &CRANKCASE_HEATER_WATTS)? {
+            validate_non_negative_hpxml_power(
+                v,
+                "HeatPump/CrankcaseHeaterWatts",
+                "HeatPump",
+                hp_sys_id.as_deref().unwrap_or(cooler_name),
+            )?;
+            hp_crankcase_w = Some(v);
         }
         insert_autosizing_params(&mut params, heat_pump, true, true, true)?;
         for (k, v) in &setpoint_params {
@@ -4468,8 +4720,68 @@ pub(super) fn resolve_hvac(
         );
 
         let is_mini_split = heat_pump_type == "mini-split";
+        let is_air_source = matches!(heat_pump_type.as_str(), "air-to-air" | "mini-split");
+        let (
+            heater_crankcase_w,
+            heater_crankcase_threshold_c,
+            cooler_crankcase_w,
+            cooler_crankcase_threshold_c,
+        ) = if is_air_source {
+            let default_w = if is_mini_split {
+                DEFAULT_MSHP_CRANKCASE_HEATER_W
+            } else {
+                DEFAULT_CRANKCASE_HEATER_W
+            };
+            let default_threshold_c = if is_mini_split {
+                MSHP_CRANKCASE_HEATER_THRESHOLD_C
+            } else {
+                ASHP_CRANKCASE_HEATER_THRESHOLD_C
+            };
+            let owner_w = hp_crankcase_w.unwrap_or(default_w);
+            if heating_active {
+                (Some(owner_w), Some(default_threshold_c), Some(0.0), None)
+            } else if cooling_active {
+                (Some(0.0), None, Some(owner_w), Some(default_threshold_c))
+            } else {
+                (Some(0.0), None, Some(0.0), None)
+            }
+        } else {
+            if let Some(w) = hp_crankcase_w
+                && w > 0.0
+            {
+                return Err(HpxmlError::InvalidField {
+                    path: "HeatPump/CrankcaseHeaterWatts",
+                    system_kind: "HeatPump",
+                    system_id: hp_sys_id.as_deref().unwrap_or(cooler_name).to_string(),
+                    value_received: format!("{w} W"),
+                    reason: "a ground- or water-source heat pump has no crankcase heater; \
+                             a positive CrankcaseHeaterWatts value is rejected"
+                        .into(),
+                });
+            }
+            (Some(0.0), None, Some(0.0), None)
+        };
         let mut heater_params = params.clone();
         let mut cooler_params = params;
+        let insert_crankcase =
+            |params: &mut Map<String, Value>, watts: Option<f64>, threshold_c: Option<f64>| {
+                if let Some(w) = watts {
+                    params.insert("crankcase_heater_w".to_string(), json!(w));
+                }
+                if let Some(t) = threshold_c {
+                    params.insert("crankcase_heater_threshold_c".to_string(), json!(t));
+                }
+            };
+        insert_crankcase(
+            &mut heater_params,
+            heater_crankcase_w,
+            heater_crankcase_threshold_c,
+        );
+        insert_crankcase(
+            &mut cooler_params,
+            cooler_crankcase_w,
+            cooler_crankcase_threshold_c,
+        );
         apply_multispeed_heating_parameters(
             &mut heater_params,
             defaults,
@@ -4508,8 +4820,8 @@ pub(super) fn resolve_hvac(
             defaults,
         );
         heater_spec.typed_config = heater_typed;
-        let hp_sys_id = element_id(heat_pump);
         heater_spec.system_id = hp_sys_id.clone();
+        heater_spec.distribution_system_idref = distribution_idref(heat_pump).map(str::to_string);
         heater_spec.hvac_sequence_rank = Some(sequence_ranks.heat_pump_heating[heat_pump_idx]);
         if let Some(ref id) = hp_sys_id {
             heating_sys_ids.push(id.clone());
@@ -4527,6 +4839,7 @@ pub(super) fn resolve_hvac(
             cooling_sys_ids.push(id.clone());
         }
         cooler_spec.system_id = hp_sys_id;
+        cooler_spec.distribution_system_idref = distribution_idref(heat_pump).map(str::to_string);
         cooler_spec.hvac_sequence_rank = Some(sequence_ranks.heat_pump_cooling[heat_pump_idx]);
         specs.push(cooler_spec);
     }
@@ -16012,6 +16325,59 @@ mod tests {
         specs
     }
 
+    #[test]
+    fn furnace_and_central_ac_specs_carry_their_distribution_system_idref() {
+        let systems = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems>
+                    <PrimaryHeatingSystem idref="hs1"/>
+                    <PrimaryCoolingSystem idref="cs1"/>
+                </PrimarySystems>
+                {}{}
+            </HVACPlant></HVAC>"#,
+            gas_furnace_system_xml("hs1", Some("HVACDistribution1"), "1.0"),
+            central_ac_system_xml("cs1", Some("HVACDistribution1"), "1.0"),
+        );
+        let specs = resolve_systems(&systems).expect("a paired furnace and AC resolve");
+        let furnace = specs
+            .iter()
+            .find(|spec| spec.name == "Gas Furnace")
+            .expect("the furnace spec");
+        assert_eq!(
+            furnace.distribution_system_idref.as_deref(),
+            Some("HVACDistribution1"),
+            "the furnace must carry the DistributionSystem idref it references"
+        );
+        let ac = specs
+            .iter()
+            .find(|spec| spec.name == "Air Conditioner")
+            .expect("the central AC spec");
+        assert_eq!(
+            ac.distribution_system_idref.as_deref(),
+            Some("HVACDistribution1"),
+            "the central AC must carry the same DistributionSystem idref"
+        );
+
+        let unpaired = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems>
+                    <PrimaryHeatingSystem idref="hs1"/>
+                    <PrimaryCoolingSystem idref="cs1"/>
+                </PrimarySystems>
+                {}{}
+            </HVACPlant></HVAC>"#,
+            gas_furnace_system_xml("hs1", None, "1.0"),
+            central_ac_system_xml("cs1", None, "1.0"),
+        );
+        let specs = resolve_systems(&unpaired).expect("an unpaired furnace and AC resolve");
+        for spec in &specs {
+            assert_eq!(
+                spec.distribution_system_idref, None,
+                "a system without a DistributionSystem reference must carry None"
+            );
+        }
+    }
+
     /// A standalone Central AC or Room AC named `<PrimaryCoolingSystem>` must
     /// resolve and carry the cooling role, in either declaration order. The
     /// primary check used to start at the heat-pump boundary, so it never saw
@@ -16446,4 +16812,5 @@ mod tests {
             "the fixture's cooling aggregate must stay 0.9999, got {cooling_sum}"
         );
     }
+    mod crankcase_tests;
 }

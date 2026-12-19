@@ -71,6 +71,7 @@ fn bench_output_row_plan(c: &mut Criterion) {
     ]
     .into_iter()
     .map(|(name, fuel_type)| hares_input::EquipmentSpec {
+        distribution_system_idref: None,
         instance_name: None,
         name: name.to_string(),
         fuel_type,

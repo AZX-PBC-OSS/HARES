@@ -30,6 +30,7 @@ fn air_conditioner_preview_config(name: &str) -> EquipmentConfig {
         name.to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -83,6 +84,7 @@ fn ashp_heater_preview_config(name: &str) -> EquipmentConfig {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
                 heating_eir: Some(0.35),
@@ -91,6 +93,7 @@ fn ashp_heater_preview_config(name: &str) -> EquipmentConfig {
                 setpoint: HvacSetpointConfig::default(),
                 ..Default::default()
             },
+            crankcase_heater_w: Some(0.0),
             ..Default::default()
         },
     )
@@ -121,6 +124,7 @@ fn ashp_heater_lockout_config(
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
                 heating_eir: Some(0.35),
@@ -131,6 +135,7 @@ fn ashp_heater_lockout_config(
                 ..Default::default()
             },
             hp_lockout_temp_c: Some(hp_lockout_temp_c),
+            crankcase_heater_w: Some(0.0),
             ..Default::default()
         },
     )
@@ -1302,6 +1307,7 @@ fn air_conditioner_mid_band_solve_without_a_call_reports_no_delivery() {
         "ac_mid_band".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -1526,6 +1532,7 @@ fn heat_pump_backup_delivery_uses_the_staged_residual() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
                 stage_heating_capacities_w: Some(vec![5_000.0, 10_000.0]),
@@ -1685,6 +1692,7 @@ fn heat_pump_backup_is_shed_by_a_finite_power_limit() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
                 heating_eir: Some(0.35),
@@ -1964,6 +1972,7 @@ fn heat_pump_zero_curve_capacity_delivery_follows_fan_heat() {
             HeatPumpHeaterConfig {
                 reject_unknown_keys: RejectUnknownKeys,
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     zone_id: Some(1),
                     heating_capacity_w: Some(10_000.0),
                     heating_eir: Some(0.35),
@@ -2033,6 +2042,7 @@ fn heat_pump_zero_low_stage_brackets_into_positive_high_stage() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
                 stage_heating_capacities_w: Some(vec![5_000.0, 10_000.0]),
@@ -2848,6 +2858,7 @@ fn heat_pump_preview_tracks_er_lockout_transitions() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
                 heating_eir: Some(0.35),

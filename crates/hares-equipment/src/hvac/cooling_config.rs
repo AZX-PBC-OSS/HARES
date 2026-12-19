@@ -75,10 +75,14 @@ pub struct CentralAirConditionerConfig {
     /// Airflow in m^3/s/W for the HVAC wrapper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub airflow_m3_s_per_w: Option<f64>,
+    /// Shared blower design airflow [m^3/s]. Defaults to the unit's own
+    /// maximum primary-stage airflow when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_airflow_m3_s: Option<f64>,
     /// Fraction of zone load served by this equipment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_load_served: Option<f64>,
-    /// Crankcase heater rated power (kW).
+    /// Crankcase heater rated power (W).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_w: Option<f64>,
     /// Crankcase activation threshold (C).
@@ -264,6 +268,7 @@ impl CentralAirConditionerConfig {
             ("heating_setpoint_c", self.setpoint.heating_setpoint_c),
             ("hysteresis_c", self.hysteresis_c),
             ("airflow_m3_s_per_w", self.airflow_m3_s_per_w),
+            ("design_airflow_m3_s", self.design_airflow_m3_s),
             (
                 "crankcase_heater_threshold_c",
                 self.crankcase_heater_threshold_c,
@@ -290,6 +295,10 @@ impl CentralAirConditionerConfig {
                 "CentralAirConditionerConfig: airflow_m3_s_per_w must be > 0".to_string(),
             ));
         }
+        super::core_config::validate_design_airflow_m3_s(
+            "CentralAirConditionerConfig",
+            self.design_airflow_m3_s,
+        )?;
         if let Some(v) = self.startup_cd
             && v < 0.0
         {
@@ -422,6 +431,10 @@ pub struct RoomAcConfig {
     /// Airflow in m^3/s/W for the HVAC wrapper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub airflow_m3_s_per_w: Option<f64>,
+    /// Shared blower design airflow [m^3/s]. Defaults to the unit's own
+    /// maximum primary-stage airflow when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_airflow_m3_s: Option<f64>,
     /// Fraction of zone load served by this equipment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_load_served: Option<f64>,
@@ -463,7 +476,7 @@ pub struct RoomAcConfig {
     /// `[0.0, 1.0]` when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plf_cd: Option<f64>,
-    /// Crankcase heater rated power (kW).
+    /// Crankcase heater rated power (W).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_w: Option<f64>,
     /// Crankcase activation threshold (C).
@@ -514,6 +527,7 @@ impl RoomAcConfig {
             ("heating_setpoint_c", self.setpoint.heating_setpoint_c),
             ("hysteresis_c", self.hysteresis_c),
             ("airflow_m3_s_per_w", self.airflow_m3_s_per_w),
+            ("design_airflow_m3_s", self.design_airflow_m3_s),
             (
                 "crankcase_heater_threshold_c",
                 self.crankcase_heater_threshold_c,
@@ -539,6 +553,7 @@ impl RoomAcConfig {
                 "RoomAcConfig: airflow_m3_s_per_w must be > 0".to_string(),
             ));
         }
+        super::core_config::validate_design_airflow_m3_s("RoomAcConfig", self.design_airflow_m3_s)?;
         if let Some(v) = self.startup_cd
             && v < 0.0
         {
@@ -944,6 +959,14 @@ impl hares_types::DescribeFields for CentralAirConditionerConfig {
                 },
             ),
             (
+                "design_airflow_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the shared blower design airflow, m3/s"),
+                    unit: Some("m3/s"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "fraction_load_served",
                 hares_types::FieldMeta {
                     description: Some("the fraction of the load the equipment serves"),
@@ -1212,6 +1235,14 @@ impl hares_types::DescribeFields for RoomAcConfig {
                 "airflow_m3_s_per_w",
                 hares_types::FieldMeta {
                     description: Some("the explicit airflow per watt of capacity, m3/s/W"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "design_airflow_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the shared blower design airflow, m3/s"),
+                    unit: Some("m3/s"),
                     ..Default::default()
                 },
             ),
@@ -1494,6 +1525,7 @@ mod tests {
     #[test]
     fn central_ac_config_round_trips() {
         let cfg = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: Some(1),
@@ -1574,6 +1606,7 @@ mod tests {
     #[test]
     fn central_ac_rejects_zero_capacity() {
         let cfg = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -1622,6 +1655,7 @@ mod tests {
     #[test]
     fn central_ac_rejects_negative_seer() {
         let cfg = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -1670,6 +1704,7 @@ mod tests {
     #[test]
     fn central_ac_rejects_unsupported_speed_count() {
         let cfg = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -1718,6 +1753,7 @@ mod tests {
     #[test]
     fn central_ac_rejects_stage_length_mismatch() {
         let cfg = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -1766,6 +1802,7 @@ mod tests {
     #[test]
     fn central_ac_typed_speed_mode_and_cd_follow_speed_count() {
         let mut cfg = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -1828,6 +1865,7 @@ mod tests {
     fn single_speed_ac_cd_derived_from_seer() {
         fn make_single_speed(eir: f64) -> CentralAirConditionerConfig {
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -1896,6 +1934,7 @@ mod tests {
     #[test]
     fn room_ac_config_round_trips() {
         let cfg = RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             equipment_id: Some(2),
             zone_id: Some(1),
@@ -1932,6 +1971,7 @@ mod tests {
     #[test]
     fn room_ac_rejects_zero_eer() {
         let cfg = RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -1964,6 +2004,7 @@ mod tests {
     #[test]
     fn room_ac_rejects_nan_capacity() {
         let cfg = RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -1998,6 +2039,7 @@ mod tests {
         // SEER 14 → eir = BTU_PER_HR_PER_W / 14.0
         let eir = BTU_PER_HR_PER_W / 14.0;
         let cfg = RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -2032,6 +2074,7 @@ mod tests {
         // SEER 9 → eir = BTU_PER_HR_PER_W / 9.0
         let eir = BTU_PER_HR_PER_W / 9.0;
         let cfg = RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -2065,6 +2108,7 @@ mod tests {
     fn room_ac_explicit_startup_cd_overrides_derived() {
         let eir = BTU_PER_HR_PER_W / 14.0;
         let cfg = RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -2097,6 +2141,7 @@ mod tests {
     #[test]
     fn room_ac_derived_cd_returns_none_for_invalid_eir() {
         let cfg = RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -2467,6 +2512,7 @@ mod tests {
     #[test]
     fn room_ac_rejects_nan_startup_cd() {
         let cfg = RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             startup_cd: Some(f64::NAN),
             equipment_id: None,
@@ -2499,6 +2545,7 @@ mod tests {
     #[test]
     fn room_ac_rejects_negative_startup_cd() {
         let cfg = RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             startup_cd: Some(-0.5),
             equipment_id: None,
@@ -2532,6 +2579,7 @@ mod tests {
     fn central_ac_derived_plf_cd_ignores_explicit_startup_cd() {
         let eir = 3.412_141_633 / 10.0;
         let cfg = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -2584,6 +2632,7 @@ mod tests {
     fn room_ac_derived_plf_cd_ignores_explicit_startup_cd() {
         let eir = BTU_PER_HR_PER_W / 14.0;
         let cfg = RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,

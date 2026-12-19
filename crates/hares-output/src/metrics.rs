@@ -3299,6 +3299,7 @@ mod tests {
     fn schema_from_build_schema_works_with_metrics_calculator() {
         // Integration test: build_schema output must be accepted by MetricsCalculator.
         let specs = vec![hares_input::hpxml::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "ASHP Heater".to_string(),
             fuel_type: hares_types::FuelType::Electric,

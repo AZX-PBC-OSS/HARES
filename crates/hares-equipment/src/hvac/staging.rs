@@ -669,7 +669,36 @@ impl HvacEquipment {
         capacity_w.max(0.0) * self.config.airflow_m3_s_per_w
     }
 
+    /// Indoor blower electric power (W) from the cubic fan affinity law.
+    ///
+    /// `P(q) = (q / q_design)^2 * fan_power_w_per_m3_s * q`, with an exact
+    /// identity at `q == q_design` (avoiding reciprocal drift on single-speed
+    /// and dominant-mode units) and a linear fallback while the design airflow
+    /// is unset. Non-positive airflow or specific fan power draws zero.
+    #[inline]
+    #[must_use]
     pub fn fan_power_w(&self, airflow_m3_s: f64) -> f64 {
+        let q = airflow_m3_s.max(0.0);
+        if q <= 0.0 || self.config.fan_power_w_per_m3_s <= 0.0 {
+            return 0.0;
+        }
+        let q_design = self.config.design_airflow_m3_s;
+        if q_design <= 0.0 || q == q_design {
+            return self.config.fan_power_w_per_m3_s * q;
+        }
+        let ratio = q / q_design;
+        self.config.fan_power_w_per_m3_s * q * ratio * ratio
+    }
+
+    /// Linear incremental blower power (W) for an added outdoor-air flow.
+    ///
+    /// The economizer OA damper penalty is an incremental term on top of the
+    /// coil fan flow; evaluating the cubic law across the combined coil and
+    /// damper flow can overstate the penalty, so the damper keeps the linear
+    /// specific-power increment.
+    #[inline]
+    #[must_use]
+    pub fn linear_fan_power_w(&self, airflow_m3_s: f64) -> f64 {
         airflow_m3_s.max(0.0) * self.config.fan_power_w_per_m3_s
     }
 
@@ -679,8 +708,8 @@ impl HvacEquipment {
     /// Each stage contributes its full-on fan power at its own nominal
     /// capacity, blended linearly by the bracket weight. Blending the stage
     /// fan powers directly, rather than reading the fan curve at a blended
-    /// airflow, keeps the blend forward-compatible with a cubic blower
-    /// affinity law without Jensen bias. Pure and allocation-free.
+    /// airflow, keeps the blend free of Jensen bias under the cubic blower
+    /// affinity law. Pure and allocation-free.
     #[must_use]
     pub(crate) fn blend_discrete_stage_fan_power_w(
         &self,
@@ -1704,6 +1733,84 @@ mod tests {
                 "caps ({cap_lo_w}, {cap_hi_w}) at f={speed_frac} must fall back to the low ratio"
             );
         }
+    }
+
+    #[test]
+    fn fan_power_follows_the_cubic_affinity_law_away_from_the_design_point() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        hvac.config.fan_power_w_per_m3_s = 300.0;
+        hvac.config.design_airflow_m3_s = 1.0;
+        for (q, expected) in [
+            (0.25, 300.0 * 0.25 * 0.25 * 0.25),
+            (0.5, 300.0 * 0.5 * 0.5 * 0.5),
+            (0.75, 300.0 * 0.75 * 0.75 * 0.75),
+            (1.0, 300.0),
+            (1.25, 300.0 * 1.25 * 1.25 * 1.25),
+        ] {
+            let actual = hvac.fan_power_w(q);
+            assert!(
+                (actual - expected).abs() <= 1e-12 * expected.max(1.0),
+                "q={q}: cubic fan power must be {expected} W, got {actual} W"
+            );
+        }
+    }
+
+    #[test]
+    fn fan_power_is_bitwise_identical_at_the_design_point() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        hvac.config.fan_power_w_per_m3_s = 1_234.5;
+        let q_design = 0.537_838_475_978_508_5;
+        hvac.config.design_airflow_m3_s = q_design;
+        assert_eq!(
+            hvac.fan_power_w(q_design).to_bits(),
+            (1_234.5 * q_design).to_bits(),
+            "the design point must short-circuit to the exact linear product"
+        );
+        assert_ne!(
+            hvac.fan_power_w(q_design * 0.5).to_bits(),
+            (1_234.5 * q_design * 0.5).to_bits(),
+            "a part-load flow must take the cubic branch"
+        );
+    }
+
+    #[test]
+    fn fan_power_zero_guards_and_unset_design_fallback() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        hvac.config.fan_power_w_per_m3_s = 200.0;
+        hvac.config.design_airflow_m3_s = 1.0;
+        assert_eq!(hvac.fan_power_w(0.0), 0.0);
+        assert_eq!(hvac.fan_power_w(-0.5), 0.0);
+        hvac.config.fan_power_w_per_m3_s = 0.0;
+        assert_eq!(hvac.fan_power_w(0.5), 0.0);
+        hvac.config.fan_power_w_per_m3_s = 200.0;
+        hvac.config.design_airflow_m3_s = 0.0;
+        assert_eq!(
+            hvac.fan_power_w(0.5),
+            200.0 * 0.5,
+            "an unset design airflow keeps the linear fallback"
+        );
+    }
+
+    #[test]
+    fn discrete_stage_blend_is_jensen_free_under_the_cubic_law() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        hvac.config.airflow_m3_s_per_w = 0.0001;
+        hvac.config.fan_power_w_per_m3_s = 2_000.0;
+        hvac.config.design_airflow_m3_s = 8_000.0 * 0.0001;
+        let fan_lo = hvac.fan_power_w(hvac.airflow_m3_s_for_capacity_w(4_000.0));
+        let fan_hi = hvac.fan_power_w(hvac.airflow_m3_s_for_capacity_w(8_000.0));
+        let blended = hvac.blend_discrete_stage_fan_power_w(4_000.0, 8_000.0, 0.5);
+        assert!(
+            (blended - 0.5 * (fan_lo + fan_hi)).abs() < 1e-9,
+            "the bracket blend must average the two cubic stage draws: {} vs {}",
+            blended,
+            0.5 * (fan_lo + fan_hi)
+        );
+        let at_blended_flow = hvac.fan_power_w(hvac.airflow_m3_s_for_capacity_w(6_000.0));
+        assert!(
+            (blended - at_blended_flow).abs() > 1.0,
+            "blending the stage draws must not collapse to the cubic draw at the blended flow"
+        );
     }
 
     /// The three blending helpers allocate nothing on the steady-state path.

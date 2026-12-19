@@ -49,6 +49,7 @@ fn discrete_heating_config_with(
     let mut typed = crate::HeatPumpHeaterConfig {
         reject_unknown_keys: crate::RejectUnknownKeys,
         common: crate::HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             zone_id: Some(1),
             heating_eir: Some(*eirs.last().unwrap_or(&0.33)),
             stage_heating_capacities_w: Some(capacities_w.to_vec()),
@@ -154,7 +155,8 @@ fn run_ideal_heating(
 }
 
 fn fan_power_for_nominal(capacity_w: f64, top_capacity_w: f64) -> f64 {
-    TOP_FAN_POWER_W * capacity_w / top_capacity_w
+    let ratio = capacity_w / top_capacity_w;
+    TOP_FAN_POWER_W * ratio * ratio * ratio
 }
 
 #[test]
@@ -775,18 +777,20 @@ fn discrete_ideal_capacity_limit_applies_once_and_sets_the_er_ceiling() {
         (hp_w - 2_000.0).abs() < 1e-6,
         "the external limit must apply once to the ladder maximum, got {hp_w}"
     );
+    let expected_stage_zero_fan_w = fan_power_for_nominal(4_000.0, 8_000.0) * 0.5;
     assert!(
-        (fan_w - 50.0).abs() < 1e-6,
+        (fan_w - expected_stage_zero_fan_w).abs() < 1e-6,
         "the limited Stage-0 fan must be F_0 * PLR, got {fan_w}"
     );
     let er_w = tel.get(tk::ER_CAPACITY_W).unwrap();
-    let expected_er_w: f64 = (9_000.0_f64 - 2_000.0 - 50.0).min(4_000.0);
+    let expected_er_w: f64 = (9_000.0_f64 - 2_000.0 - expected_stage_zero_fan_w).min(4_000.0);
     assert!(
         (er_w - expected_er_w).abs() < 1e-6,
         "the backup must cover the residual above the limited coil and fan, got {er_w}"
     );
 
-    let (at_ceiling, mode_committed) = run_with_limit(2_050.0);
+    let boundary_request_w = 2_000.0 + expected_stage_zero_fan_w;
+    let (at_ceiling, mode_committed) = run_with_limit(boundary_request_w);
     assert_eq!(
         mode_committed,
         OperatingMode::HeatingHP,
@@ -796,11 +800,12 @@ fn discrete_ideal_capacity_limit_applies_once_and_sets_the_er_ceiling() {
     assert_eq!(tel.get(tk::ER_CAPACITY_W), Some(0.0));
     let thermal_w = tel.get(tk::THERMAL_OUTPUT_W).unwrap();
     assert!(
-        (thermal_w - 2_050.0).abs() < 1e-6,
+        (thermal_w - boundary_request_w).abs() < 1e-6,
         "limited Stage 0 coil plus fan must deliver the exact request, got {thermal_w}"
     );
 
-    let (above_delivering_bracket, mode_committed) = run_with_limit(2_100.0);
+    let above_request_w = boundary_request_w + 50.0;
+    let (above_delivering_bracket, mode_committed) = run_with_limit(above_request_w);
     assert_eq!(
         mode_committed,
         OperatingMode::HeatingHPAndER,
@@ -808,13 +813,18 @@ fn discrete_ideal_capacity_limit_applies_once_and_sets_the_er_ceiling() {
     );
     let tel = above_delivering_bracket.telemetry();
     assert_eq!(tel.get(tk::HP_CAPACITY_W), Some(2_000.0));
-    assert_eq!(tel.get(tk::FAN_KW), Some(50.0));
-    assert_eq!(
-        tel.get(tk::ER_CAPACITY_W),
-        Some(50.0),
+    assert!(
+        (tel.get(tk::FAN_KW).unwrap() - expected_stage_zero_fan_w).abs() < 1e-6,
+        "the delivering bracket's fan must stay at the cubic Stage-0 draw"
+    );
+    assert!(
+        (tel.get(tk::ER_CAPACITY_W).unwrap() - 50.0).abs() < 1e-6,
         "backup must close the residual above the delivering coil and fan"
     );
-    assert_eq!(tel.get(tk::THERMAL_OUTPUT_W), Some(2_100.0));
+    assert!(
+        (tel.get(tk::THERMAL_OUTPUT_W).unwrap() - above_request_w).abs() < 1e-6,
+        "the delivering coil, fan, and residual backup must meet the request"
+    );
 }
 
 #[test]

@@ -288,6 +288,7 @@ fn full_generator_config() -> GeneratorConfig {
 
 fn full_central_ac_config() -> CentralAirConditionerConfig {
     CentralAirConditionerConfig {
+        design_airflow_m3_s: None,
         plf_cd: None,
         speed_control_mode: None,
         equipment_id: Some(1),

@@ -50,6 +50,9 @@ use super::ac_config::{
     default_cooling_curve_pair, default_telemetry, telemetry_fields,
 };
 use super::coil_physics::{CoilResult, calculate_shr};
+use super::crankcase::{
+    DEFAULT_CRANKCASE_HEATER_THRESHOLD_C, DEFAULT_CRANKCASE_HEATER_W, crankcase_power_w,
+};
 use super::default_curves::BiquadraticCurveSource;
 use super::heat_pump::mini_split_fallback_capacity_ratios;
 use super::hvac_core::BiquadraticStageEvaluation;
@@ -70,9 +73,6 @@ use super::{
     thermostat::DrSetpoint,
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
-
-const CRANKCASE_HEATER_W: f64 = 50.0;
-const CRANKCASE_HEATER_THRESHOLD_C: f64 = 12.8;
 
 pub struct AirConditioner {
     pub(super) core: CoolingCore,
@@ -96,7 +96,7 @@ pub(super) struct CoolingCore {
     cycle_off_steps: u64,
     crankcase_heater_on: bool,
     crankcase_heater_w: f64,
-    /// Rated crankcase heater power [kW]; loaded from config, variant-dependent default.
+    /// Rated crankcase heater power [W]; loaded from config, variant-dependent default.
     pub(super) crankcase_rated_w: f64,
     /// Outdoor temperature threshold [°C] below which crankcase heater activates.
     pub(super) crankcase_threshold_c: f64,
@@ -508,44 +508,14 @@ impl AirConditioner {
         (sensible, latent)
     }
 
-    /// Override crankcase heater parameters after `init()`.
-    /// Used by `HpCooler::mshp_cooler` to apply MSHP-specific defaults
-    /// (15 W / 0 °C) when the user did not supply explicit config keys.
-    pub(super) fn set_crankcase_defaults_if_unconfigured(
-        &mut self,
-        config: &EquipmentConfig,
-        rated_w: f64,
-        threshold_c: f64,
-    ) {
-        let crankcase_kw_configured = config
-            .typed::<CentralAirConditionerConfig>()
-            .ok()
-            .and_then(|cfg| cfg.crankcase_heater_w)
-            .or_else(|| {
-                config
-                    .typed::<RoomAcConfig>()
-                    .ok()
-                    .and_then(|cfg| cfg.crankcase_heater_w)
-            })
-            .is_some();
-        let crankcase_threshold_configured = config
-            .typed::<CentralAirConditionerConfig>()
-            .ok()
-            .and_then(|cfg| cfg.crankcase_heater_threshold_c)
-            .or_else(|| {
-                config
-                    .typed::<RoomAcConfig>()
-                    .ok()
-                    .and_then(|cfg| cfg.crankcase_heater_threshold_c)
-            })
-            .is_some();
+    /// The inner cooler's post-`PowerLimit` compressor runtime fraction.
+    pub(super) fn last_cooling_rtf(&self) -> f64 {
+        self.core.last_cooling_rtf
+    }
 
-        if !crankcase_kw_configured {
-            self.core.crankcase_rated_w = rated_w;
-        }
-        if !crankcase_threshold_configured {
-            self.core.crankcase_threshold_c = threshold_c;
-        }
+    /// The inner cooler's minimum outdoor temperature for compressor cooling.
+    pub(super) fn cooling_min_oat_c(&self) -> f64 {
+        self.core.min_oat_cooling_c
     }
 }
 
@@ -1061,8 +1031,8 @@ impl CoolingCore {
             cycle_off_steps: 0,
             crankcase_heater_on: false,
             crankcase_heater_w: 0.0,
-            crankcase_rated_w: CRANKCASE_HEATER_W,
-            crankcase_threshold_c: CRANKCASE_HEATER_THRESHOLD_C,
+            crankcase_rated_w: DEFAULT_CRANKCASE_HEATER_W,
+            crankcase_threshold_c: DEFAULT_CRANKCASE_HEATER_THRESHOLD_C,
             crankcase_capacity_curve: None,
             last_cooling_rtf: 0.0,
             last_compressor_w: 0.0,
@@ -1146,6 +1116,11 @@ impl CoolingCore {
             self.hvac.config.airflow_m3_s_per_w = cfg
                 .airflow_m3_s_per_w
                 .unwrap_or(super::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W);
+            self.hvac.config.design_airflow_m3_s = super::core_config::resolve_design_airflow_m3_s(
+                config.name.as_str(),
+                cfg.design_airflow_m3_s,
+                cfg.capacity_w * self.hvac.config.airflow_m3_s_per_w,
+            )?;
             let default_shr = super::hvac_core::derive_default_shr(
                 Some(self.hvac.config.airflow_m3_s_per_w),
                 Some(cfg.capacity_w),
@@ -1244,6 +1219,19 @@ impl CoolingCore {
                 .copied()
                 .unwrap_or(0.0);
             let fan_flow = self.hvac.config.airflow_m3_s_per_w * rated_cap;
+            let own_max_airflow_m3_s = self
+                .hvac
+                .config
+                .cooling_capacities_w
+                .iter()
+                .copied()
+                .fold(0.0, f64::max)
+                * self.hvac.config.airflow_m3_s_per_w;
+            self.hvac.config.design_airflow_m3_s = super::core_config::resolve_design_airflow_m3_s(
+                config.name.as_str(),
+                cfg.design_airflow_m3_s,
+                own_max_airflow_m3_s,
+            )?;
             let n_speeds = self.hvac.config.cooling_capacities_w.len().min(255) as u8;
             let cap_low = (n_speeds > 1)
                 .then(|| self.hvac.config.cooling_capacities_w.first().copied())
@@ -1267,19 +1255,18 @@ impl CoolingCore {
             };
             self.hvac.config.duct_zone_id = cfg.duct.duct_zone_id.map(hares_types::ZoneId);
 
-            // Fan-specific power is normalized to the TOP stage's airflow,
-            // sized after the stage table above is final: OCHRE's fan power
-            // per unit flow divides by `rated_flow_rate = max(flow_rate_list)`
-            // with the flow rates derived from the per-stage capacities
-            // (HVAC.py:126-150), so the declared fan power (HPXML
-            // FanPowerWatts, OCHRE's "Rated Auxiliary Power (W)") is the
-            // max-stage fan power. The heater's init applies the same rule
-            // to its side; without it the declared raw watts are dead input
-            // and the fan runs the per-m3s default.
+            // Fan-specific power is normalized to the primary-stage maximum
+            // airflow, sized after the stage table above is final: OCHRE's
+            // fan power per unit flow divides by
+            // `rated_flow_rate = max(flow_rate_list)` with the flow rates
+            // derived from the per-stage capacities (HVAC.py:126-150), so the
+            // declared fan power (HPXML FanPowerWatts, OCHRE's "Rated
+            // Auxiliary Power (W)") is the max-stage fan power. The heater's
+            // init applies the same rule to its side; without it the declared
+            // raw watts are dead input and the fan runs the per-m3s default.
             if let Some(fan_power_w) = cfg.fan_power_w {
-                let rated_airflow_m3_s = self.hvac.config.airflow_m3_s_per_w * rated_cap;
-                self.hvac.config.fan_power_w_per_m3_s = if rated_airflow_m3_s > 0.0 {
-                    fan_power_w.max(0.0) / rated_airflow_m3_s
+                self.hvac.config.fan_power_w_per_m3_s = if own_max_airflow_m3_s > 0.0 {
+                    fan_power_w.max(0.0) / own_max_airflow_m3_s
                 } else {
                     0.0
                 };
@@ -1416,15 +1403,15 @@ impl CoolingCore {
                     // Default to 0.0 W, not the central-AC default of 50 W.
                     cfg.crankcase_heater_w.unwrap_or(0.0),
                     cfg.crankcase_heater_threshold_c
-                        .unwrap_or(CRANKCASE_HEATER_THRESHOLD_C),
+                        .unwrap_or(DEFAULT_CRANKCASE_HEATER_THRESHOLD_C),
                     cfg.crankcase_capacity_curve_coeffs,
                 )
             } else {
                 let cfg = config.require_typed::<CentralAirConditionerConfig>("Air Conditioner")?;
                 (
-                    cfg.crankcase_heater_w.unwrap_or(CRANKCASE_HEATER_W),
+                    cfg.crankcase_heater_w.unwrap_or(DEFAULT_CRANKCASE_HEATER_W),
                     cfg.crankcase_heater_threshold_c
-                        .unwrap_or(CRANKCASE_HEATER_THRESHOLD_C),
+                        .unwrap_or(DEFAULT_CRANKCASE_HEATER_THRESHOLD_C),
                     cfg.crankcase_capacity_curve_coeffs,
                 )
             };
@@ -2010,7 +1997,7 @@ impl CoolingCore {
                 let fan_duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
                 oa_flow_at_fan_duty_m3_s =
                     self.damper_position_fraction * econ.damper.design_oa_flow_m3_s * fan_duty;
-                fan_w += self.hvac.fan_power_w(oa_flow_at_fan_duty_m3_s);
+                fan_w += self.hvac.linear_fan_power_w(oa_flow_at_fan_duty_m3_s);
             }
 
             // Apply compound load multipliers (duty cycle * transient load * DR).
@@ -2019,7 +2006,6 @@ impl CoolingCore {
                 * self.dr_load_fraction
                 * self.dr_duty_cycle)
                 .clamp(0.0, 1.0);
-            self.last_cooling_rtf = (perf.rtf * effective_load).clamp(0.0, 1.0);
 
             // Apply PowerLimit: clamp electric, proportionally reduce thermal.
             let total_electric_w = compressor_w + fan_w;
@@ -2032,6 +2018,10 @@ impl CoolingCore {
                 (total_electric_w, 1.0)
             };
             thermal_ratio = applied_thermal_ratio;
+            // The delivered runtime fraction reflects both the load multipliers
+            // and the PowerLimit reduction, so the crankcase heater and the
+            // companion interlock read the compressor's actual duty.
+            self.last_cooling_rtf = (perf.rtf * effective_load * thermal_ratio).clamp(0.0, 1.0);
 
             compressor_w = (compressor_w * thermal_ratio * effective_load).max(0.0);
             fan_w = (fan_w * thermal_ratio * effective_load).max(0.0);
@@ -2599,18 +2589,14 @@ impl CoolingCore {
     /// with the fraction of time the cooling coil is not running:
     /// `rated * (1 - cooling_rtf)`.
     fn crankcase_heater_power_internal(&self, outdoor_temp_c: f64, cooling_rtf: f64) -> f64 {
-        if outdoor_temp_c >= self.crankcase_threshold_c {
-            return 0.0;
-        }
-        let max_rtf = cooling_rtf;
-        let effective_rated = match self.crankcase_capacity_curve {
-            Some([c0, c1, c2]) => {
-                let t = outdoor_temp_c;
-                self.crankcase_rated_w * (c0 + c1 * t + c2 * t * t).max(0.0)
-            }
-            None => self.crankcase_rated_w,
-        };
-        effective_rated * (1.0 - max_rtf.clamp(0.0, 1.0))
+        crankcase_power_w(
+            self.crankcase_rated_w,
+            self.crankcase_threshold_c,
+            self.crankcase_capacity_curve,
+            outdoor_temp_c,
+            0.0,
+            cooling_rtf,
+        )
     }
 
     /// The entering air's flow and dry-bulb for one stage: the airflow the
@@ -2625,12 +2611,30 @@ impl CoolingCore {
         env: &EnvironmentState,
     ) -> (f64, f64) {
         let flow_m3_s_for_fan = stage_capacity_w.max(0.0) * self.hvac.config.airflow_m3_s_per_w;
+        let fan_power_w = if flow_m3_s_for_fan > 0.0 {
+            self.hvac.fan_power_w(flow_m3_s_for_fan)
+        } else {
+            0.0
+        };
+        self.coil_entering_flow_and_db_with_fan_power(stage_capacity_w, fan_power_w, zone, env)
+    }
+
+    /// Entering air's flow and dry-bulb for one stage using an explicit fan
+    /// shaft power, so a caller that meters a blended fan draw heats the coil
+    /// with that same power.
+    fn coil_entering_flow_and_db_with_fan_power(
+        &self,
+        stage_capacity_w: f64,
+        fan_power_w: f64,
+        zone: &hares_types::ZoneState,
+        env: &EnvironmentState,
+    ) -> (f64, f64) {
+        let flow_m3_s_for_fan = stage_capacity_w.max(0.0) * self.hvac.config.airflow_m3_s_per_w;
         let fan_shaft_heat_correction_c = if flow_m3_s_for_fan > 0.0 {
             use hares_physics::{
                 air_properties::moist_air_density_kg_m3,
                 psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K,
             };
-            let fan_power_w = self.hvac.config.fan_power_w_per_m3_s * flow_m3_s_for_fan;
             let rho = moist_air_density_kg_m3(
                 env.weather.pressure_kpa * 1000.0,
                 zone.temperature_c,
@@ -2641,7 +2645,7 @@ impl CoolingCore {
                 // The delta-K the fan's shaft heat adds to the entering
                 // air: W over (kg/s x J/(kg.K)); the specific heat in
                 // kJ carries its 1000 here.
-                (fan_power_w) / (mfr * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0)
+                fan_power_w / (mfr * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0)
             } else {
                 0.0
             }
@@ -2787,6 +2791,7 @@ impl CoolingCore {
             self.coil_entering_flow_and_db(stage_cap_w, zone, env);
         let mut coil_entering_wb_c =
             Self::coil_entering_wb(coil_entering_db_c, zone_wb_c, zone, env);
+        let mut ideal_discrete_fan_power_w = None;
         let reselected_speed = if is_ideal_bracket_reselected {
             let (selection, max_capacity_w) = self.hvac.curve_corrected_selection(
                 false,
@@ -2817,8 +2822,30 @@ impl CoolingCore {
             // moved; a bit-identical dry-bulb keeps the first selection's
             // wet-bulb (itself exact, by the same determinism the initial
             // reuse relies on).
-            let (new_flow_m3_s_for_fan, new_coil_db_c) =
-                self.coil_entering_flow_and_db(stage_cap_w, zone, env);
+            let blended_fan_power_w = if is_ideal_discrete {
+                let capacities = &self.hvac.config.cooling_capacities_w;
+                let low = variable_selection.speed_index.min(num_speeds - 1);
+                let high = (variable_selection.speed_index + 1).min(num_speeds - 1);
+                let cap_nom_low_w = capacities.get(low).copied().unwrap_or(0.0);
+                let cap_nom_high_w = capacities.get(high).copied().unwrap_or(0.0);
+                Some(self.hvac.blend_discrete_stage_fan_power_w(
+                    cap_nom_low_w,
+                    cap_nom_high_w,
+                    variable_selection.speed_frac,
+                ))
+            } else {
+                None
+            };
+            ideal_discrete_fan_power_w = blended_fan_power_w;
+            let (new_flow_m3_s_for_fan, new_coil_db_c) = match blended_fan_power_w {
+                Some(fan_power_w) => self.coil_entering_flow_and_db_with_fan_power(
+                    stage_cap_w,
+                    fan_power_w,
+                    zone,
+                    env,
+                ),
+                None => self.coil_entering_flow_and_db(stage_cap_w, zone, env),
+            };
             flow_m3_s_for_fan = new_flow_m3_s_for_fan;
             if new_coil_db_c.to_bits() != coil_entering_db_c.to_bits() {
                 coil_entering_db_c = new_coil_db_c;
@@ -2893,11 +2920,13 @@ impl CoolingCore {
                     low_corrected_capacity_w,
                     high_corrected_capacity_w,
                     effective_eir,
-                    fan_power_w: self.hvac.blend_discrete_stage_fan_power_w(
-                        cap_nom_low_w,
-                        cap_nom_high_w,
-                        eval_speed_frac,
-                    ),
+                    fan_power_w: ideal_discrete_fan_power_w.unwrap_or_else(|| {
+                        self.hvac.blend_discrete_stage_fan_power_w(
+                            cap_nom_low_w,
+                            cap_nom_high_w,
+                            eval_speed_frac,
+                        )
+                    }),
                 }
             });
             (steady_capacity_w, blend)
@@ -3131,11 +3160,20 @@ impl CoolingCore {
         let flow_m3_s = flow_m3_s_for_fan;
 
         // RTF = PLR / PLF, clamped to [0, 1]; a zero PLF falls back to 1.0
-        // rather than dividing by zero.
-        let rtf = if plf > 0.0 {
+        // rather than dividing by zero. When the economizer carries part of
+        // the stage load, the compressor runs only for the residual DX load
+        // fraction: a fully covered load reports 0.0 so crankcase, telemetry,
+        // and companion interlock see the compressor off. Non-economizer steps
+        // keep the exact pre-economizer formula bit for bit.
+        let base_rtf = if plf > 0.0 {
             (plr / plf).clamp(0.0, 1.0)
         } else {
             1.0
+        };
+        let rtf = if economizer_credit_applied_w > 0.0 {
+            (base_rtf * (total_capacity_w / total_capacity_pre_econ_w)).clamp(0.0, 1.0)
+        } else {
+            base_rtf
         };
 
         // The coil's steady full-on SHR is an intensive property: it is
@@ -3398,6 +3436,10 @@ impl CoolingCore {
         self.cycle_on_steps = decoded.cycle_on_steps;
         self.cycle_off_steps = decoded.cycle_off_steps;
         self.crankcase_heater_on = decoded.crankcase_heater_on;
+        // Crankcase draw and the delivered compressor runtime fraction are
+        // recomputed by the next step; never restore transient values.
+        self.crankcase_heater_w = 0.0;
+        self.last_cooling_rtf = 0.0;
         self.hvac.runtime.startup.c_d = decoded.startup_c_d;
         self.hvac.runtime.startup.time_since_start_min = decoded.startup_time_since_start_min;
         self.hvac.runtime.startup.was_on = decoded.startup_was_on;
@@ -3437,6 +3479,8 @@ impl CoolingCore {
         self.hvac.thermostat_fsm.min_off_time_s = decoded.min_off_time_s;
 
         self.telemetry.insert(tk::ELECTRIC_KW, decoded.electric_w);
+        self.telemetry.insert(tk::CRANKCASE_KW, 0.0);
+        self.telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
         self.telemetry
             .insert(tk::SENSIBLE_COOLING_W, decoded.sensible_cooling_w);
         self.telemetry
@@ -3780,6 +3824,7 @@ fn typed_ac_test_config(eir: f64) -> EquipmentConfig {
         "AC".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -3916,6 +3961,7 @@ mod tests {
             "AC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -4234,6 +4280,7 @@ mod tests {
             "room_ac_explicit".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -4266,6 +4313,7 @@ mod tests {
             "room_ac_iso_cspf".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: Some(0.25),
                 equipment_id: None,
                 zone_id: Some(1),
@@ -4294,6 +4342,7 @@ mod tests {
             "room_ac_derived".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -4328,6 +4377,7 @@ mod tests {
             "room_ac_fallback".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -4353,6 +4403,7 @@ mod tests {
 
     fn room_ac_defaults() -> RoomAcConfig {
         RoomAcConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: Some(1),
@@ -7170,6 +7221,7 @@ mod tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -8372,6 +8424,7 @@ mod tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -8926,6 +8979,7 @@ mod tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 charge_defect_ratio,
@@ -9059,6 +9113,7 @@ mod tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -9337,6 +9392,7 @@ mod tests {
     /// Create and init an AirConditioner with a specific `min_oat_cooling_c` and speed mode.
     fn init_ac_with_lockout(min_oat_cooling_c: f64, n_speeds: u8) -> AirConditioner {
         let inner_cfg = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -10461,6 +10517,181 @@ mod tests {
             "the room AC's only stage is its top stage: it reports its declared EIR"
         );
     }
+
+    #[test]
+    fn design_airflow_defaults_to_own_max_and_rejects_invalid_explicit_values() {
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let cfg = ac_config();
+        let mut ac = AirConditioner::new(cfg.clone());
+        ac.init(&cfg, &environment)
+            .expect("default central AC inits");
+        let own_max = ac.core.hvac.config.airflow_m3_s_per_w * 8_000.0;
+        assert!(
+            (ac.core.hvac.config.design_airflow_m3_s - own_max).abs() < 1e-15,
+            "an absent design airflow must default to the unit's own maximum primary airflow:              expected {own_max}, got {}",
+            ac.core.hvac.config.design_airflow_m3_s
+        );
+
+        for bad in [0.0, -1.0, own_max * 0.5] {
+            let cfg = ac_config_with(|typed| typed.design_airflow_m3_s = Some(bad));
+            let mut ac = AirConditioner::new(cfg.clone());
+            let err = ac
+                .init(&cfg, &environment)
+                .expect_err("an invalid explicit design airflow must fail closed");
+            assert!(
+                err.to_string().contains("design_airflow_m3_s"),
+                "the rejection must name design_airflow_m3_s: {err}"
+            );
+        }
+        let mut typed = ac_config()
+            .typed::<CentralAirConditionerConfig>()
+            .expect("the test config deserializes");
+        typed.design_airflow_m3_s = Some(f64::NAN);
+        let err = typed
+            .validate()
+            .expect_err("a non-finite design airflow must fail validation");
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+
+        let explicit = own_max * 1.5;
+        let cfg = ac_config_with(|typed| typed.design_airflow_m3_s = Some(explicit));
+        let mut ac = AirConditioner::new(cfg.clone());
+        ac.init(&cfg, &environment)
+            .expect("an explicit design airflow above own max is accepted");
+        assert_eq!(ac.core.hvac.config.design_airflow_m3_s, explicit);
+
+        let non_monotonic = ac_config_with(|typed| {
+            typed.number_of_speeds = 2;
+            typed.stage_capacities_w = Some(vec![9_000.0, 6_000.0]);
+            typed.stage_eirs = Some(vec![0.25, 0.25]);
+            typed.design_airflow_m3_s = Some(7_000.0 * crate::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W);
+        });
+        let mut ac = AirConditioner::new(non_monotonic.clone());
+        let err = ac.init(&non_monotonic, &environment).expect_err(
+            "design airflow below any primary stage's airflow must fail, not only below the final stage",
+        );
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+
+        let room_cfg = room_ac_config();
+        let mut room = RoomAC::new(room_cfg.clone());
+        room.init(&room_cfg, &environment).expect("room AC inits");
+        let room_own_max = room.core.hvac.config.airflow_m3_s_per_w * 3_500.0;
+        assert!(
+            (room.core.hvac.config.design_airflow_m3_s - room_own_max).abs() < 1e-15,
+            "the room AC's absent design airflow must default to its own maximum"
+        );
+        let room_typed = room_cfg
+            .typed::<RoomAcConfig>()
+            .expect("the room AC config deserializes");
+        let bad_room = EquipmentConfig::from_typed(
+            "RAC-BAD".to_string(),
+            "Room AC".to_string(),
+            RoomAcConfig {
+                design_airflow_m3_s: Some(room_own_max * 0.5),
+                ..room_typed
+            },
+        )
+        .expect("the invalid value is finite so from_typed accepts the payload");
+        let mut room = RoomAC::new(bad_room.clone());
+        let err = room
+            .init(&bad_room, &environment)
+            .expect_err("a room AC design airflow below own max must fail closed");
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+    }
+
+    #[test]
+    fn non_monotonic_cooling_ladder_anchors_fan_power_to_primary_max() {
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let cfg = ac_config_with(|typed| {
+            typed.number_of_speeds = 2;
+            typed.stage_capacities_w = Some(vec![9_000.0, 6_000.0]);
+            typed.stage_eirs = Some(vec![0.25, 0.25]);
+            typed.fan_power_w = Some(300.0);
+            typed.airflow_m3_s_per_w = Some(crate::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W);
+        });
+        let mut ac = AirConditioner::new(cfg.clone());
+        ac.init(&cfg, &environment)
+            .expect("non-monotonic cooling ladder initializes");
+        let own_max_airflow_m3_s = 9_000.0 * crate::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W;
+        assert!(
+            (ac.core.hvac.config.design_airflow_m3_s - own_max_airflow_m3_s).abs() < 1e-15,
+            "design airflow must anchor to the maximum stage (9 kW)"
+        );
+        let max_stage_fan_w = ac.core.hvac.fan_power_w(own_max_airflow_m3_s);
+        assert!(
+            (max_stage_fan_w - 300.0).abs() < 1e-9,
+            "declared fan power must anchor to the primary-stage maximum (9 kW), not the final stage (6 kW): got {max_stage_fan_w} W"
+        );
+    }
+
+    #[test]
+    fn coil_entering_air_uses_the_cubic_fan_shaft_heat() {
+        let own_max = 8_000.0 * crate::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W;
+        let cfg = ac_config_with(|typed| typed.design_airflow_m3_s = Some(own_max * 2.0));
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let mut ac = AirConditioner::new(cfg.clone());
+        ac.init(&cfg, &environment).expect("central AC inits");
+
+        let zone = &environment.zones[0];
+        let (flow_m3_s, entering_db_c) =
+            ac.core
+                .coil_entering_flow_and_db(8_000.0, zone, &environment);
+        let fpp = ac.core.hvac.config.fan_power_w_per_m3_s;
+        let design = ac.core.hvac.config.design_airflow_m3_s;
+        let ratio = flow_m3_s / design;
+        let cubic_fan_w = fpp * flow_m3_s * ratio * ratio;
+        let rho = hares_physics::air_properties::moist_air_density_kg_m3(
+            environment.weather.pressure_kpa * 1000.0,
+            zone.temperature_c,
+            zone.humidity_ratio.max(0.0),
+        );
+        let mfr = flow_m3_s * rho;
+        let cp = hares_physics::psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0;
+        let expected_db_c = zone.temperature_c + cubic_fan_w / (mfr * cp);
+        assert!(
+            (entering_db_c - expected_db_c).abs() < 1e-12,
+            "coil entering air must include the cubic fan shaft heat: expected {expected_db_c},              got {entering_db_c}"
+        );
+        let linear_db_c = zone.temperature_c + (fpp * flow_m3_s) / (mfr * cp);
+        assert!(
+            (entering_db_c - linear_db_c).abs() > 1e-6,
+            "the fixture must distinguish cubic fan shaft heat from linear"
+        );
+    }
+
+    #[test]
+    fn economizer_oa_damper_penalty_stays_linear_under_cubic_fan_law() {
+        let own_max = 8_000.0 * crate::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W;
+        let cfg = ac_config_with(|typed| {
+            typed.crankcase_heater_w = Some(0.0);
+            typed.design_airflow_m3_s = Some(own_max * 2.0);
+            typed.economizer = Some(economizer_config());
+        });
+        let cool = env_with_oa(26.0, 9.0, 0.005);
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &cool).unwrap();
+        assert_eq!(eq.update_control(&cool), OperatingMode::Cooling);
+        let mut ports = cooling_ports();
+        eq.step(&cool, Duration::from_secs(60), &mut ports).unwrap();
+
+        let oa_flow = eq
+            .telemetry()
+            .get(tk::ECONOMIZER_OA_FLOW_M3_S)
+            .expect("the economizer publishes its outdoor-air flow");
+        let fan_w = eq.telemetry().get(tk::FAN_KW).expect("fan power published");
+        let fpp = eq.core.hvac.config.fan_power_w_per_m3_s;
+        let coil_flow = eq.core.hvac.config.airflow_m3_s_per_w * 8_000.0;
+        let plr = eq.core.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
+        let expected = eq.core.hvac.fan_power_w(coil_flow) * plr + oa_flow * fpp;
+        assert!(
+            (fan_w - expected).abs() < 1e-6,
+            "the economizer damper penalty must stay the linear OA flow increment: expected              {expected} W, got {fan_w} W (oa_flow={oa_flow}, plr={plr})"
+        );
+        let cubic_penalty = eq.core.hvac.fan_power_w(oa_flow);
+        assert!(
+            (oa_flow * fpp - cubic_penalty).abs() > 1.0,
+            "the fixture must distinguish the linear penalty from a cubic flow term"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -10547,6 +10778,7 @@ mod dr_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -11171,6 +11403,7 @@ mod crankcase_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -11282,6 +11515,7 @@ mod crankcase_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -11499,6 +11733,264 @@ mod crankcase_tests {
         assert!(
             (port_w - 100.0).abs() < 1.0,
             "port electrical draw must equal crankcase rated 100 W (0.10 kW), got {port_w}"
+        );
+    }
+
+    #[test]
+    fn standalone_ac_has_no_heat_pump_companion_identity() {
+        let eq = AirConditioner::new(ac_config());
+
+        assert_eq!(Equipment::compressor_pair_id(&eq), None);
+        assert_eq!(Equipment::cooling_min_oat_c(&eq), None);
+    }
+
+    #[test]
+    fn standalone_central_ac_direct_default_threshold_is_12_8_c() {
+        let cfg = ac_config(); // crankcase_heater_w and threshold both None
+        assert!(
+            (step_ac_off(&cfg, 12.79) - 50.0).abs() < 1e-6,
+            "just below the 12.8 C direct default threshold the 50 W heater must draw"
+        );
+        assert_eq!(
+            step_ac_off(&cfg, 12.8),
+            0.0,
+            "at the 12.8 C direct default threshold the heater must be off"
+        );
+    }
+
+    #[test]
+    fn last_cooling_rtf_reflects_power_limit_thermal_ratio() {
+        use hares_types::ControlSignal;
+
+        let cfg = base_config(); // 100 W crankcase heater, 12.8 C threshold
+        let e = env(28.0, 0.010, 20.0, 5.0); // cooling at cold OAT, crankcase overlaps
+
+        let run = |power_limit_w: Option<f64>| {
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &e).unwrap();
+            if let Some(max_power_w) = power_limit_w {
+                eq.apply_control(&ControlSignal::PowerLimit {
+                    max_power_w,
+                    ramp_rate_w_per_s: None,
+                })
+                .unwrap();
+            }
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.update_control(&e);
+            eq.step(&e, Duration::from_secs(60), &mut ports).unwrap();
+            (
+                eq.last_cooling_rtf(),
+                eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0),
+                eq.telemetry().get(tk::CRANKCASE_KW).unwrap_or(0.0),
+                eq.telemetry().get(tk::COMPRESSOR_KW).unwrap_or(0.0)
+                    + eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0),
+            )
+        };
+
+        let (base_rtf, base_electric, base_crankcase, base_components) = run(None);
+        assert!(
+            base_rtf > 0.0,
+            "fixture: the cooling call must run the compressor; rtf={base_rtf}"
+        );
+        assert!(
+            base_crankcase.abs() < 1e-9,
+            "fixture: full compressor runtime leaves no crankcase draw; got {base_crankcase}"
+        );
+        assert!(base_components > 0.0);
+
+        let half_limit = base_components * 0.5;
+        let (capped_rtf, capped_electric, capped_crankcase, capped_components) =
+            run(Some(half_limit));
+        let expected_rtf = base_rtf * 0.5;
+        assert!(
+            (capped_rtf - expected_rtf).abs() < 1e-9,
+            "last_cooling_rtf must include the PowerLimit thermal ratio: got {capped_rtf}, expected {expected_rtf}"
+        );
+        assert!(
+            (capped_components - half_limit).abs() < 1e-6,
+            "PowerLimit must cap the compressor-plus-fan components: got {capped_components}, expected {half_limit}"
+        );
+        assert!(
+            (capped_crankcase - 100.0 * (1.0 - expected_rtf)).abs() < 1e-6,
+            "crankcase draw must see the post-PowerLimit RTF: got {capped_crankcase}"
+        );
+        assert!(
+            (capped_electric - (capped_components + capped_crankcase)).abs() < 1e-6,
+            "electric total must include the crankcase draw above the capped components: electric={capped_electric}"
+        );
+        let _ = base_electric;
+    }
+
+    #[test]
+    fn economizer_free_cooling_reports_post_economizer_compressor_rtf_and_crankcase_draw() {
+        let make_econ_ac = |design_oa_flow_m3_s: f64| {
+            let typed: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+                "zone_id": 1,
+                "capacity_w": 8_000.0,
+                "eir": 0.33,
+                "shr": 0.75,
+                "number_of_speeds": 1,
+                "airflow_m3_s_per_w": crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W,
+                "setpoint": { "cooling_setpoint_c": 24.0, "heating_setpoint_c": 18.0 },
+                "hysteresis_c": 1.0,
+                "economizer": {
+                    "changeover_setpoint_c": 12.0,
+                    "damper": {
+                        "minimum_oa_flow_m3_s": 0.05,
+                        "design_oa_flow_m3_s": design_oa_flow_m3_s,
+                        "max_oa_dew_point_c": 30.0,
+                        "min_oa_temp_c": -20.0
+                    }
+                }
+            }))
+            .expect("typed central AC economizer config deserializes");
+            EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), typed)
+                .unwrap()
+        };
+
+        // OAT 9 C is below both the standalone central-AC crankcase threshold
+        // (12.8 C) and the economizer changeover (12 C).
+        let environment = env(26.0, 0.005, 6.0, 9.0);
+
+        // Full economizer coverage: compressor stays off, so delivered RTF
+        // must be 0 and the crankcase heater must draw its rated 50 W.
+        let full_cfg = make_econ_ac(0.5);
+        let mut full_eq = AirConditioner::new(full_cfg.clone());
+        full_eq.init(&full_cfg, &environment).unwrap();
+        assert_eq!(
+            full_eq.update_control(&environment),
+            hares_types::OperatingMode::Cooling,
+            "the zone must call for cooling"
+        );
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        full_eq
+            .step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        assert_eq!(
+            full_eq.telemetry().get(tk::COMPRESSOR_KW),
+            Some(0.0),
+            "full economizer coverage must leave the compressor off"
+        );
+        assert_eq!(
+            full_eq.last_cooling_rtf(),
+            0.0,
+            "delivered compressor RTF must be 0 when the economizer covers the entire DX load"
+        );
+        assert_eq!(
+            full_eq.telemetry().get(tk::RUNTIME_FRACTION),
+            Some(0.0),
+            "published runtime fraction must be 0 when the compressor is off"
+        );
+        assert_eq!(
+            full_eq.telemetry().get(tk::CRANKCASE_KW),
+            Some(50.0),
+            "with the compressor off below 12.8 C OAT, the crankcase heater must draw 50 W"
+        );
+
+        // Partial economizer coverage: compressor runs for only the residual
+        // DX fraction, so RTF is reduced and the crankcase heater draws the
+        // complementary off-time share.
+        let partial_cfg = make_econ_ac(0.1);
+        let mut partial_eq = AirConditioner::new(partial_cfg.clone());
+        partial_eq.init(&partial_cfg, &environment).unwrap();
+        assert_eq!(
+            partial_eq.update_control(&environment),
+            hares_types::OperatingMode::Cooling
+        );
+        let mut partial_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        partial_eq
+            .step(&environment, Duration::from_secs(60), &mut partial_ports)
+            .unwrap();
+        let partial_comp_w = partial_eq.telemetry().get(tk::COMPRESSOR_KW).unwrap_or(0.0);
+        let partial_rtf = partial_eq.last_cooling_rtf();
+        let partial_crankcase_w = partial_eq.telemetry().get(tk::CRANKCASE_KW).unwrap_or(0.0);
+        assert!(
+            partial_comp_w > 0.0,
+            "partial economizer coverage must still run the compressor"
+        );
+        assert!(
+            partial_rtf > 0.0 && partial_rtf < 0.99,
+            "partial economizer coverage must reduce delivered compressor RTF below 1.0: got {partial_rtf}"
+        );
+        assert!(
+            (partial_crankcase_w - 50.0 * (1.0 - partial_rtf)).abs() < 1e-6,
+            "partial economizer crankcase draw must match 50 * (1 - rtf): got {partial_crankcase_w} W for rtf={partial_rtf}"
+        );
+    }
+
+    #[test]
+    fn load_state_clears_transient_crankcase_draw_and_delivered_rtf() {
+        let cfg = base_config();
+        let warm = cold_env(20.0, 20.0);
+        let mut source = AirConditioner::new(cfg.clone());
+        source.init(&cfg, &warm).unwrap();
+        source.update_control(&warm);
+        let mut source_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        source
+            .step(&warm, Duration::from_secs(60), &mut source_ports)
+            .unwrap();
+        let checkpoint = source.save_state().unwrap();
+
+        let cold = cold_env(5.0, 20.0);
+        let mut restored = AirConditioner::new(cfg.clone());
+        restored.init(&cfg, &cold).unwrap();
+        restored.update_control(&cold);
+        let mut restored_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        restored
+            .step(&cold, Duration::from_secs(60), &mut restored_ports)
+            .unwrap();
+        assert_eq!(restored.telemetry().get(tk::CRANKCASE_KW), Some(100.0));
+
+        let cooling = env(28.0, 0.010, 20.0, 5.0);
+        restored.update_control(&cooling);
+        restored
+            .step(&cooling, Duration::from_secs(60), &mut restored_ports)
+            .unwrap();
+        assert!(
+            restored.last_cooling_rtf() > 0.0,
+            "the reused unit must carry delivered runtime before restore"
+        );
+        assert!(
+            restored.telemetry().get(tk::RUNTIME_FRACTION) > Some(0.0),
+            "the reused unit must publish delivered runtime before restore"
+        );
+
+        restored.load_state(&checkpoint).unwrap();
+
+        assert_eq!(
+            restored.telemetry().get(tk::CRANKCASE_KW),
+            Some(0.0),
+            "restore must not retain the replaced run's transient crankcase draw"
+        );
+        assert_eq!(
+            restored.last_cooling_rtf(),
+            0.0,
+            "restore must not retain the replaced run's delivered compressor runtime"
+        );
+        assert_eq!(
+            restored.telemetry().get(tk::RUNTIME_FRACTION),
+            Some(0.0),
+            "restore must not publish the replaced run's delivered compressor runtime"
         );
     }
 
@@ -11787,6 +12279,7 @@ mod ideal_capacity_tests {
             "rac".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -11859,6 +12352,7 @@ mod ideal_capacity_tests {
             "rac_fine".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -11916,6 +12410,7 @@ mod ideal_capacity_tests {
             "ac_par".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -11970,6 +12465,7 @@ mod ideal_capacity_tests {
             "rac_par".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -12601,6 +13097,7 @@ mod defaults_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -12965,9 +13462,10 @@ mod defaults_tests {
 
     /// A partial economizer credit reduces delivered DX capacity after SHR is
     /// evaluated. It must not feed that reduced capacity back into the coil
-    /// calculation or change any of the full-on coil diagnostics.
+    /// calculation, change any of the full-on coil diagnostics, or leave the
+    /// compressor runtime at its pre-economizer fraction.
     #[test]
-    fn partial_economizer_credit_does_not_change_steady_full_on_shr() {
+    fn partial_economizer_credit_preserves_coil_and_scales_compressor_runtime() {
         let baseline_cfg = three_ton_single_speed_ac();
         let economizer_cfg = typed_central_ac(serde_json::json!({
             "zone_id": 1,
@@ -13015,6 +13513,32 @@ mod defaults_tests {
         assert_eq!(with_credit.supply_temp_c, without_credit.supply_temp_c);
         assert_eq!(economizer.last_adp_c, baseline_adp_c);
         assert_eq!(economizer.last_bypass_factor, baseline_bypass_factor);
+        let expected_rtf = without_credit.rtf * economizer_capacity_w / baseline_capacity_w;
+        assert!(
+            (with_credit.rtf - expected_rtf).abs() < 1e-12,
+            "full-duty compressor RTF must scale by the residual DX fraction: expected \
+             {expected_rtf}, got {}",
+            with_credit.rtf
+        );
+
+        baseline.hvac.runtime.duty_cycle = 0.5;
+        economizer.hvac.runtime.duty_cycle = 0.5;
+        let part_load_without_credit = baseline.calculate_performance(&env, 1.0).unwrap();
+        let part_load_with_credit = economizer.calculate_performance(&env, 1.0).unwrap();
+        let part_load_baseline_w =
+            part_load_without_credit.sensible_cooling_w + part_load_without_credit.latent_cooling_w;
+        let part_load_economizer_w =
+            part_load_with_credit.sensible_cooling_w + part_load_with_credit.latent_cooling_w;
+        let expected_part_load_rtf =
+            part_load_without_credit.rtf * part_load_economizer_w / part_load_baseline_w;
+        assert!(part_load_with_credit.economizer_credit_w > 0.0);
+        assert!(part_load_economizer_w > 0.0);
+        assert!(
+            (part_load_with_credit.rtf - expected_part_load_rtf).abs() < 1e-12,
+            "cycling compressor RTF must scale by the residual DX fraction after PLF: \
+             expected {expected_part_load_rtf}, got {}",
+            part_load_with_credit.rtf
+        );
     }
 
     /// Dry entering air has no latent load, so the coil solver saturates: the
@@ -13254,6 +13778,7 @@ mod speed_selection_parity_tests {
     /// cooling_capacities_w directly so both sides use the same stage values.
     fn make_cooling_core(capacities_w: Vec<f64>) -> CoolingCore {
         let typed = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,
@@ -13410,6 +13935,7 @@ mod speed_selection_parity_tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -13461,6 +13987,7 @@ mod speed_selection_parity_tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -13515,6 +14042,7 @@ mod speed_selection_parity_tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -13552,6 +14080,7 @@ mod speed_selection_parity_tests {
             "CAC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
@@ -13633,6 +14162,7 @@ mod speed_selection_parity_tests {
         n_eir_curves: usize,
     ) -> EquipmentConfig {
         let typed = CentralAirConditionerConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: None,

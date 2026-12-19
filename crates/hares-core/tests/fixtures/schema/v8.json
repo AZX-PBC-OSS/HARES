@@ -3496,6 +3496,11 @@
   },
   {
     "arrow_type": "Float64",
+    "name": "ASHP Heater Crankcase Power (kW)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
     "name": "ASHP Heater Heat Pump Capacity (W)",
     "nullable": true
   },
@@ -3856,6 +3861,11 @@
   },
   {
     "arrow_type": "Float64",
+    "name": "GSHP Heater Crankcase Power (kW)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
     "name": "GSHP Heater Heat Pump Capacity (W)",
     "nullable": true
   },
@@ -4116,6 +4126,11 @@
   },
   {
     "arrow_type": "Float64",
+    "name": "Heat Pump Heater Crankcase Power (kW)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
     "name": "Heat Pump Heater Heat Pump Capacity (W)",
     "nullable": true
   },
@@ -4332,6 +4347,11 @@
   {
     "arrow_type": "Float64",
     "name": "MSHP Heater Pan Heater Power (kW)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "MSHP Heater Crankcase Power (kW)",
     "nullable": true
   },
   {
@@ -4572,6 +4592,11 @@
   {
     "arrow_type": "Float64",
     "name": "WSHP Heater Pan Heater Power (kW)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "WSHP Heater Crankcase Power (kW)",
     "nullable": true
   },
   {

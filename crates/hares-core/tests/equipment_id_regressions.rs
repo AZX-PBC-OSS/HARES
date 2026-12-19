@@ -696,6 +696,7 @@ fn dehumidifier_spec(instance: &str, equipment_id: u32) -> hares_input::Equipmen
         EquipmentConfig::from_typed(instance.to_string(), "Dehumidifier".to_string(), config)
             .expect("typed config");
     hares_input::EquipmentSpec {
+        distribution_system_idref: None,
         name: "Dehumidifier".to_string(),
         instance_name: Some(instance.to_string()),
         fuel_type: FuelType::Electric,

@@ -5,6 +5,7 @@ use tracing::warn;
 
 use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
+use super::core_config::validate_design_airflow_m3_s;
 use super::core_config::validate_load_fraction;
 use super::core_config::validate_plf_cd;
 use super::core_config::validate_speed_control_consistency;
@@ -87,6 +88,11 @@ pub struct HeatPumpCommonConfig {
     pub speed_control_mode: Option<SpeedControlMode>,
     #[serde(default)]
     pub is_mini_split: bool,
+    /// Explicit physical compressor-pair identifier shared by a heat pump's
+    /// heater and cooler. Used to wire the crankcase companion interlock
+    /// between the two sides without inferring pairing from positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor_pair_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shr: Option<f64>,
     /// Explicit part-load-factor cycling degradation coefficient (PLF Cd).
@@ -103,6 +109,10 @@ pub struct HeatPumpCommonConfig {
     pub fan_power_w_per_cfm: Option<f64>,
     #[serde(default)]
     pub airflow_m3_s_per_w: Option<f64>,
+    /// Shared blower design airflow [m^3/s]. Defaults to the unit's own
+    /// maximum primary-stage airflow when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_airflow_m3_s: Option<f64>,
     #[serde(default)]
     pub setpoint: HvacSetpointConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,11 +294,13 @@ impl Default for HeatPumpCommonConfig {
             number_of_speeds: 1,
             speed_control_mode: None,
             is_mini_split: false,
+            compressor_pair_id: None,
             shr: None,
             plf_cd: None,
             fan_power_w: None,
             fan_power_w_per_cfm: None,
             airflow_m3_s_per_w: None,
+            design_airflow_m3_s: None,
             setpoint: HvacSetpointConfig::default(),
             hysteresis_c: None,
             duct: DuctConfig::default(),
@@ -371,6 +383,52 @@ impl HeatPumpCommonConfig {
                 .unwrap_or(defaults.pipe_conductivity_w_per_m_k),
         }
     }
+}
+
+/// Reject blank explicit compressor-pair identifiers.
+fn validate_compressor_pair_id(
+    common: &HeatPumpCommonConfig,
+    config_name: &str,
+) -> crate::Result<()> {
+    if let Some(id) = &common.compressor_pair_id
+        && id.trim().is_empty()
+    {
+        return Err(hares_types::HaresError::Equipment(format!(
+            "{config_name}: compressor_pair_id must not be empty or whitespace-only"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_crankcase_fields(
+    config_name: &str,
+    crankcase_heater_w: Option<f64>,
+    crankcase_heater_threshold_c: Option<f64>,
+    crankcase_capacity_curve_coeffs: Option<[f64; 3]>,
+) -> crate::Result<()> {
+    use hares_types::HaresError;
+    if let Some(v) = crankcase_heater_w
+        && (!v.is_finite() || v < 0.0)
+    {
+        return Err(HaresError::Equipment(format!(
+            "{config_name}: crankcase_heater_w must be finite and >= 0, got {v}"
+        )));
+    }
+    if let Some(v) = crankcase_heater_threshold_c
+        && !v.is_finite()
+    {
+        return Err(HaresError::Equipment(format!(
+            "{config_name}: crankcase_heater_threshold_c must be finite, got {v}"
+        )));
+    }
+    if let Some(coeffs) = crankcase_capacity_curve_coeffs
+        && coeffs.iter().any(|v| !v.is_finite())
+    {
+        return Err(HaresError::Equipment(format!(
+            "{config_name}: crankcase_capacity_curve_coeffs must be finite"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate the borehole geometry shared by heating and cooling equipment.
@@ -512,6 +570,22 @@ pub struct HeatPumpHeaterConfig {
     /// declared at, from HPXML `<HeatingCapacityRetention><Temperature>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heating_capacity_retention_temp_c: Option<f64>,
+    /// Crankcase heater rated power (W). Applied as a standby load when the
+    /// outdoor air is below the threshold and the shared compressor is off.
+    /// Air-source heat pumps default to 50 W (ASHP) or 15 W (MSHP); ground-
+    /// and water-source heat pumps disable the heater and reject explicit
+    /// positive values at init.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crankcase_heater_w: Option<f64>,
+    /// Crankcase heater activation threshold (C). The heater draws power when
+    /// the outdoor temperature is below this threshold and the compressor is
+    /// off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crankcase_heater_threshold_c: Option<f64>,
+    /// Crankcase heater capacity curve coefficients `[c0, c1, c2]` over the
+    /// outdoor temperature (C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crankcase_capacity_curve_coeffs: Option<[f64; 3]>,
     /// Defrost configuration: control mode, strategy, timing, capacity.
     /// Flattened into the same JSON namespace as heater-only fields.
     /// All fields default to the OnDemand/ReverseCycle values matching
@@ -699,6 +773,14 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                 "airflow_m3_s_per_w",
                 hares_types::FieldMeta {
                     description: Some("the explicit airflow per watt of capacity, m3/s/W"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "design_airflow_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the shared blower design airflow, m3/s"),
+                    unit: Some("m3/s"),
                     ..Default::default()
                 },
             ),
@@ -1139,6 +1221,37 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                 },
             ),
             (
+                "compressor_pair_id",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the explicit physical compressor-pair identifier shared by the \
+                         paired heater and cooler",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crankcase_heater_w",
+                hares_types::FieldMeta {
+                    description: Some("the crankcase heater's power, watts"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crankcase_heater_threshold_c",
+                hares_types::FieldMeta {
+                    description: Some("the crankcase heater's outdoor threshold, Celsius"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crankcase_capacity_curve_coeffs",
+                hares_types::FieldMeta {
+                    description: Some("the crankcase heater's capacity curve coefficients"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "curves",
                 hares_types::FieldMeta {
                     description: Some(
@@ -1161,6 +1274,11 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
         ]);
         crate::describe_fields::patch_object_field(&mut schemas, "curves");
         crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
+        crate::describe_fields::patch_field_type(
+            &mut schemas,
+            "compressor_pair_id",
+            hares_types::ValueType::String,
+        );
         schemas
     }
 }
@@ -1331,6 +1449,14 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                 "airflow_m3_s_per_w",
                 hares_types::FieldMeta {
                     description: Some("the explicit airflow per watt of capacity, m3/s/W"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "design_airflow_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the shared blower design airflow, m3/s"),
+                    unit: Some("m3/s"),
                     ..Default::default()
                 },
             ),
@@ -1630,6 +1756,23 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                 },
             ),
             (
+                "crankcase_capacity_curve_coeffs",
+                hares_types::FieldMeta {
+                    description: Some("the crankcase heater's capacity curve coefficients"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "compressor_pair_id",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the explicit physical compressor-pair identifier shared by the \
+                         paired heater and cooler",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
                 "min_oat_cooling_c",
                 hares_types::FieldMeta {
                     description: Some(
@@ -1661,6 +1804,11 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
         ]);
         crate::describe_fields::patch_object_field(&mut schemas, "curves");
         crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
+        crate::describe_fields::patch_field_type(
+            &mut schemas,
+            "compressor_pair_id",
+            hares_types::ValueType::String,
+        );
         schemas
     }
 }
@@ -1733,6 +1881,14 @@ impl HeatPumpHeaterConfig {
     pub fn validate(&self) -> crate::Result<()> {
         use hares_types::HaresError;
         validate_borehole_fields(&self.common, "HeatPumpHeaterConfig")?;
+        validate_compressor_pair_id(&self.common, "HeatPumpHeaterConfig")?;
+        validate_design_airflow_m3_s("HeatPumpHeaterConfig", self.common.design_airflow_m3_s)?;
+        validate_crankcase_fields(
+            "HeatPumpHeaterConfig",
+            self.crankcase_heater_w,
+            self.crankcase_heater_threshold_c,
+            self.crankcase_capacity_curve_coeffs,
+        )?;
         if let Some(pf) = &self.common.secondary_pf {
             pf.validate("HeatPumpHeaterConfig")?;
         }
@@ -1940,16 +2096,20 @@ pub struct HeatPumpCoolerConfig {
     /// Per-stage sensible heat ratios.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_shrs: Option<Vec<f64>>,
-    /// Crankcase heater rated power (kW). Applied as parasitic load when the
+    /// Crankcase heater rated power (W). Applied as a standby load when the
     /// compressor is off and outdoor air temperature is below the threshold.
-    /// ASHP default 0.050 kW (50 W) at 12.78°C (55°F); MSHP default 0.015 kW
-    /// (15 W) at 0°C (32°F). OCHRE HVAC.py AirConditioner class.
+    /// A direct cooler config defaults to 0 W so a paired heater is the sole
+    /// owner; cooling-only paths supply explicit watts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_w: Option<f64>,
-    /// Crankcase heater activation threshold [°C]. The heater draws power when
+    /// Crankcase heater activation threshold (C). The heater draws power when
     /// OAT < this threshold and the compressor is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_threshold_c: Option<f64>,
+    /// Crankcase heater capacity curve coefficients `[c0, c1, c2]` over the
+    /// outdoor temperature (C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crankcase_capacity_curve_coeffs: Option<[f64; 3]>,
     /// Minimum outdoor air temperature for cooling compressor operation [°C].
     /// Below this temperature the cooling compressor is locked out and the heat
     /// pump relies on the economizer for free cooling.
@@ -1984,6 +2144,7 @@ impl Default for HeatPumpCoolerConfig {
             stage_shrs: None,
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
+            crankcase_capacity_curve_coeffs: None,
             min_oat_cooling_c: default_min_oat_cooling_c(),
             reject_unknown_keys: crate::RejectUnknownKeys,
         }
@@ -2064,6 +2225,14 @@ impl HeatPumpCoolerConfig {
         use hares_types::HaresError;
 
         validate_borehole_fields(&self.common, "HeatPumpCoolerConfig")?;
+        validate_compressor_pair_id(&self.common, "HeatPumpCoolerConfig")?;
+        validate_design_airflow_m3_s("HeatPumpCoolerConfig", self.common.design_airflow_m3_s)?;
+        validate_crankcase_fields(
+            "HeatPumpCoolerConfig",
+            self.crankcase_heater_w,
+            self.crankcase_heater_threshold_c,
+            self.crankcase_capacity_curve_coeffs,
+        )?;
         self.common.duct.validate("HeatPumpCoolerConfig")?;
         if let Some(pf) = &self.common.secondary_pf {
             pf.validate("HeatPumpCoolerConfig")?;
@@ -2232,6 +2401,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(1),
@@ -2287,6 +2457,9 @@ mod tests {
             heating_capacity_retention_fraction: None,
             heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
+            crankcase_capacity_curve_coeffs: None,
+            crankcase_heater_threshold_c: None,
+            crankcase_heater_w: None,
         };
         let ec = typed_config(cfg.clone());
         let recovered: HeatPumpHeaterConfig = ec.typed().unwrap();
@@ -2305,6 +2478,7 @@ mod tests {
     fn heat_pump_cooler_effective_control_mode_tracks_typed_intent() {
         let mut cfg = HeatPumpCoolerConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -2338,6 +2512,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(2),
@@ -2376,6 +2551,7 @@ mod tests {
             stage_shrs: Some(vec![0.78, 0.72]),
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
+            crankcase_capacity_curve_coeffs: None,
             min_oat_cooling_c: 10.0,
         };
         let ec =
@@ -2394,6 +2570,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -2449,6 +2626,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 heating_capacity_w: Some(-1.0),
@@ -2567,6 +2745,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(1),
@@ -2622,6 +2801,9 @@ mod tests {
             heating_capacity_retention_fraction: None,
             heating_capacity_retention_temp_c: None,
             defrost: DefrostConfig::default(),
+            crankcase_capacity_curve_coeffs: None,
+            crankcase_heater_threshold_c: None,
+            crankcase_heater_w: None,
         };
         let value = serde_json::to_value(&cfg).unwrap();
         let recovered: HeatPumpHeaterConfig = serde_json::from_value(value.clone()).unwrap();
@@ -2634,6 +2816,7 @@ mod tests {
         let mut cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(2),
@@ -2673,6 +2856,7 @@ mod tests {
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
             min_oat_cooling_c: 10.0,
+            crankcase_capacity_curve_coeffs: None,
         };
         cfg.common.capacity_biquadratic_coeffs =
             Some("[[1.0,0,0,0,0,0],[1.1,0,0,0,0,0]]".to_string());
@@ -2755,6 +2939,7 @@ mod tests {
         let mut cfg_below = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -2766,6 +2951,7 @@ mod tests {
             stage_shrs: None,
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
+            crankcase_capacity_curve_coeffs: None,
             min_oat_cooling_c: 10.0,
         };
         let err = cfg_below.validate().unwrap_err();
@@ -2789,6 +2975,7 @@ mod tests {
         let mut cooler = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
                 ..HeatPumpCommonConfig::default()
@@ -2796,6 +2983,7 @@ mod tests {
             stage_shrs: None,
             crankcase_heater_w: None,
             crankcase_heater_threshold_c: None,
+            crankcase_capacity_curve_coeffs: None,
             min_oat_cooling_c: 10.0,
         };
         for bad in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
@@ -2859,6 +3047,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -2881,6 +3070,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -2903,6 +3093,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -2925,6 +3116,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
@@ -2947,6 +3139,7 @@ mod tests {
     fn heat_pump_effective_number_of_speeds_tracks_explicit_mini_split_ladder() {
         let mut heater = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 is_mini_split: true,
@@ -2980,6 +3173,7 @@ mod tests {
 
         let mut cooler = HeatPumpCoolerConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 plf_cd: None,
                 speed_control_mode: None,
                 is_mini_split: true,
@@ -3208,6 +3402,7 @@ mod tests {
         }
 
         let valid = HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             borehole_depth_m: Some(60.0),
             borehole_radius_m: Some(0.0762),
             borehole_shank_spacing_m: Some(0.062),

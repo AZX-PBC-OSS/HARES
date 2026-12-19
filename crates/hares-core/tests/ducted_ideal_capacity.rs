@@ -84,6 +84,7 @@ fn add_ducted_furnace(
         name.to_string(),
         "Electric Furnace".to_string(),
         ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
             zone_id: Some(SERVED_ZONE.0),
             capacity_w,
             eir: 1.0,
@@ -123,6 +124,7 @@ fn add_ducted_ashp(dwelling: &mut Dwelling, name: &str, dse: f64, hp_w: f64, bac
         "ASHP Heater".to_string(),
         HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(SERVED_ZONE.0),
                 heating_capacity_w: Some(hp_w),
                 heating_eir: Some(0.33),

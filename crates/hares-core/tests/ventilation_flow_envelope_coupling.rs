@@ -89,6 +89,7 @@ fn fan_spec(ventilation: serde_json::Value) -> EquipmentSpec {
         },
     );
     EquipmentSpec {
+        distribution_system_idref: None,
         name: "Ventilation Fan".to_string(),
         instance_name: None,
         fuel_type: FuelType::Electric,

@@ -43,6 +43,7 @@ fn sample_duct_config() -> DuctConfig {
 
 fn sample_gas_furnace_config() -> GasFurnaceConfig {
     GasFurnaceConfig {
+        design_airflow_m3_s: None,
         equipment_id: Some(1),
         zone_id: Some(1),
         capacity_w: 15_000.0,
@@ -61,6 +62,7 @@ fn sample_gas_furnace_config() -> GasFurnaceConfig {
 
 fn sample_electric_furnace_config() -> ElectricFurnaceConfig {
     ElectricFurnaceConfig {
+        design_airflow_m3_s: None,
         equipment_id: Some(2),
         zone_id: Some(1),
         capacity_w: 12_000.0,
@@ -154,6 +156,7 @@ fn sample_central_ac_config() -> CentralAirConditionerConfig {
     let mut duct = sample_duct_config();
     duct.airflow_m3_s_per_w = None;
     CentralAirConditionerConfig {
+        design_airflow_m3_s: None,
         plf_cd: None,
         speed_control_mode: None,
         equipment_id: Some(7),
@@ -204,6 +207,7 @@ fn sample_central_ac_config() -> CentralAirConditionerConfig {
 
 fn sample_room_ac_config() -> RoomAcConfig {
     RoomAcConfig {
+        design_airflow_m3_s: None,
         plf_cd: None,
         equipment_id: Some(8),
         zone_id: Some(1),
@@ -241,6 +245,7 @@ fn sample_heat_pump_config() -> HeatPumpConfig {
     duct.airflow_m3_s_per_w = None;
     HeatPumpConfig {
         common: HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             plf_cd: None,
             speed_control_mode: None,
             equipment_id: Some(9),
@@ -302,6 +307,9 @@ fn sample_heat_pump_config() -> HeatPumpConfig {
         heating_capacity_retention_temp_c: None,
         defrost: DefrostConfig::default(),
         reject_unknown_keys: hares_equipment::RejectUnknownKeys,
+        crankcase_capacity_curve_coeffs: None,
+        crankcase_heater_threshold_c: None,
+        crankcase_heater_w: None,
     }
 }
 

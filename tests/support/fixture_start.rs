@@ -4,7 +4,7 @@
 use chrono::{DateTime, FixedOffset, TimeZone};
 
 #[path = "denver_offset.rs"]
-mod denver_offset;
+pub mod denver_offset;
 
 /// Local midnight on 2021-01-01, the first row of the synthetic schedules, at
 /// the Denver fixtures' standard offset. Fixed, so a run's weather, schedule

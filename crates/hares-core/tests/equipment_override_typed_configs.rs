@@ -16,11 +16,11 @@ use std::path::{Path, PathBuf};
 use chrono::{Duration, TimeZone};
 use hares_core::actors::{BatteryManagementActor, BmsParams};
 use hares_core::{Dwelling, DwellingConfig};
-use hares_types::{BmsMode, ControlSignal, GridExportRule};
+use hares_types::{BmsMode, ControlSignal, GridExportRule, OperatingMode, telemetry_keys as tk};
 use serde_json::{Value, json};
 
-#[path = "../../../tests/support/denver_offset.rs"]
-mod denver_offset;
+#[path = "../../../tests/support/hvac_assembled.rs"]
+mod hvac_assembled;
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -33,7 +33,7 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn config(hpxml: &Path, overrides: Option<Value>, start_hour: u32) -> DwellingConfig {
-    let start_time = denver_offset::denver_offset()
+    let start_time = hvac_assembled::fixture_start::denver_offset::denver_offset()
         .with_ymd_and_hms(2023, 1, 15, start_hour, 0, 0)
         .single()
         .expect("valid start time");
@@ -820,6 +820,7 @@ fn blueprint_added_pv_applies_the_spec_bag_override() {
         let mut typed_overrides = serde_json::Map::new();
         typed_overrides.insert("capacity_w".to_string(), json!(bag_capacity_kw * 1000.0));
         let spec = hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: "PV".to_string(),
             fuel_type: hares_types::FuelType::Electric,
@@ -1024,6 +1025,7 @@ fn unreadable_battery_config_fails_the_build_naming_the_battery() {
     .expect("the base dwelling must plan");
     blueprint
         .add_equipment_spec(hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             name: "Battery".to_string(),
             instance_name: Some("House Battery".to_string()),
             fuel_type: hares_types::FuelType::Electric,
@@ -1859,5 +1861,401 @@ fn hybrid_battery_dc_pv_ground_mount_detaches_and_contradiction_fails() {
     assert!(
         message.contains("mount_location") && message.contains("attached_boundary_id"),
         "the error names the contradiction, got: {message}"
+    );
+}
+
+// --- Shared blower design airflow resolution through assembled Dwellings ---
+
+/// Force `name` into `mode` through the production control surface and step
+/// the dwelling once, returning the equipment's published fan power [W].
+fn forced_fan_power_w(dwelling: &mut Dwelling, name: &str, mode: OperatingMode) -> f64 {
+    dwelling
+        .apply_control_validated(name, ControlSignal::ModeOverride { mode }, None)
+        .unwrap_or_else(|err| panic!("{name} accepts a mode override: {err}"));
+    dwelling.step().expect("the dwelling steps");
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == name)
+        .unwrap_or_else(|| panic!("the dwelling carries '{name}'"))
+        .telemetry()
+        .get(tk::FAN_KW)
+        .unwrap_or_else(|| panic!("'{name}' publishes fan power"))
+}
+
+fn heat_pump_xml(
+    id: &str,
+    heating_capacity_btuh: Option<f64>,
+    cooling_capacity_btuh: f64,
+    fraction: f64,
+    fan_power_w: f64,
+) -> String {
+    let heating_capacity = heating_capacity_btuh
+        .map(|value| format!("<HeatingCapacity>{value}</HeatingCapacity>"))
+        .unwrap_or_default();
+    format!(
+        r#"<HeatPump>
+             <SystemIdentifier id="{id}"/>
+             <HeatPumpType>air-to-air</HeatPumpType>
+             <HeatPumpFuel>electricity</HeatPumpFuel>
+             {heating_capacity}
+             <CoolingCapacity>{cooling_capacity_btuh}</CoolingCapacity>
+             <CompressorType>single stage</CompressorType>
+             <AnnualHeatingEfficiency><Units>HSPF</Units><Value>9.2</Value></AnnualHeatingEfficiency>
+             <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>
+             <SensibleHeatFraction>0.73</SensibleHeatFraction>
+             <BackupType>integrated</BackupType>
+             <BackupSystemFuel>electricity</BackupSystemFuel>
+             <BackupAnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></BackupAnnualHeatingEfficiency>
+             <BackupHeatingCapacity>120000.0</BackupHeatingCapacity>
+             <FractionHeatLoadServed>{fraction}</FractionHeatLoadServed>
+             <FractionCoolLoadServed>{fraction}</FractionCoolLoadServed>
+             <extension><FanPowerWatts>{fan_power_w}</FanPowerWatts></extension>
+           </HeatPump>"#
+    )
+}
+
+fn single_heat_pump_hpxml(
+    heating_capacity_btuh: Option<f64>,
+    cooling_capacity_btuh: f64,
+    fan_power_w: f64,
+) -> String {
+    hvac_assembled::hpxml_with_hvac(&hvac_assembled::hvac(
+        &format!(
+            r#"<PrimarySystems>
+                 <PrimaryHeatingSystem idref="HeatPump1"/>
+                 <PrimaryCoolingSystem idref="HeatPump1"/>
+               </PrimarySystems>{}"#,
+            heat_pump_xml(
+                "HeatPump1",
+                heating_capacity_btuh,
+                cooling_capacity_btuh,
+                1.0,
+                fan_power_w
+            )
+        ),
+        68.0,
+        78.0,
+    ))
+}
+
+fn furnace_xml(
+    id: &str,
+    distribution: Option<&str>,
+    fraction: f64,
+    airflow_cfm: f64,
+    fan_power_w: f64,
+) -> String {
+    let distribution = distribution
+        .map(|id| format!(r#"<DistributionSystem idref="{id}"/>"#))
+        .unwrap_or_default();
+    format!(
+        r#"<HeatingSystem>
+             <SystemIdentifier id="{id}"/>
+             {distribution}
+             <HeatingSystemType><Furnace/></HeatingSystemType>
+             <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+             <HeatingCapacity>30000.0</HeatingCapacity>
+             <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.80</Value></AnnualHeatingEfficiency>
+             <FractionHeatLoadServed>{fraction}</FractionHeatLoadServed>
+             <extension>
+               <HeatingAirflowCFM>{airflow_cfm}</HeatingAirflowCFM>
+               <FanPowerWattsPerCFM>{}</FanPowerWattsPerCFM>
+             </extension>
+           </HeatingSystem>"#,
+        fan_power_w / airflow_cfm
+    )
+}
+
+fn central_ac_xml(
+    id: &str,
+    distribution: Option<&str>,
+    fraction: f64,
+    airflow_cfm: f64,
+    capacity_btuh: f64,
+) -> String {
+    let distribution = distribution
+        .map(|id| format!(r#"<DistributionSystem idref="{id}"/>"#))
+        .unwrap_or_default();
+    format!(
+        r#"<CoolingSystem>
+             <SystemIdentifier id="{id}"/>
+             {distribution}
+             <CoolingSystemType>central air conditioner</CoolingSystemType>
+             <CoolingSystemFuel>electricity</CoolingSystemFuel>
+             <CoolingCapacity>{capacity_btuh}</CoolingCapacity>
+             <AnnualCoolingEfficiency><Units>SEER</Units><Value>15.0</Value></AnnualCoolingEfficiency>
+             <FractionCoolLoadServed>{fraction}</FractionCoolLoadServed>
+             <extension><CoolingAirflowCFM>{airflow_cfm}</CoolingAirflowCFM></extension>
+           </CoolingSystem>"#
+    )
+}
+
+fn furnace_and_ac_hpxml(
+    furnace_distribution: Option<&str>,
+    ac_distribution: Option<&str>,
+    furnace_airflow_cfm: f64,
+    ac_airflow_cfm: f64,
+) -> String {
+    let furnace = furnace_xml(
+        "Furnace1",
+        furnace_distribution,
+        1.0,
+        furnace_airflow_cfm,
+        400.0,
+    );
+    let ac = central_ac_xml("AC1", ac_distribution, 1.0, ac_airflow_cfm, 60000.0);
+    hvac_assembled::hpxml_with_hvac(&hvac_assembled::hvac(
+        &format!(
+            r#"<PrimarySystems>
+                 <PrimaryHeatingSystem idref="Furnace1"/>
+                 <PrimaryCoolingSystem idref="AC1"/>
+               </PrimarySystems>{furnace}{ac}"#
+        ),
+        68.0,
+        78.0,
+    ))
+}
+
+#[test]
+fn paired_heat_pump_resolves_shared_design_airflow_and_preserves_explicit_override() {
+    let heat_w = 12_000.0 / hares_physics::constants::BTU_PER_HR_PER_W;
+    let hpxml = single_heat_pump_hpxml(Some(12_000.0), 24_000.0, 400.0);
+
+    let (_dir, mut paired) = hvac_assembled::build(&hpxml, 15.0);
+    let fan_w = forced_fan_power_w(&mut paired, "ASHP Heater", OperatingMode::HeatingHP);
+    assert!(
+        (fan_w - 100.0).abs() < 1e-6,
+        "the heater must run against the cooler's larger shared design airflow: \
+         expected 100 W, got {fan_w} W"
+    );
+
+    let own_max = heat_w
+        * (400.0 * hares_physics::constants::CFM_TO_M3_S / hares_physics::constants::W_PER_TON);
+    let override_root = json!({"ASHP Heater": {"design_airflow_m3_s": own_max}});
+    let (_override_dir, mut explicit) =
+        hvac_assembled::build_with_overrides(&hpxml, 15.0, override_root);
+    let fan_w = forced_fan_power_w(&mut explicit, "ASHP Heater", OperatingMode::HeatingHP);
+    assert!(
+        (fan_w - 400.0).abs() < 1e-6,
+        "an explicit design airflow must preserve the heater's linear driven fan: \
+         expected 400 W, got {fan_w} W"
+    );
+}
+
+#[test]
+fn paired_heat_pump_design_airflow_tracks_post_override_capacity() {
+    let hpxml = single_heat_pump_hpxml(Some(12_000.0), 12_000.0, 400.0);
+    let (_dir, mut baseline) = hvac_assembled::build(&hpxml, 15.0);
+    let baseline_fan = forced_fan_power_w(&mut baseline, "ASHP Heater", OperatingMode::HeatingHP);
+    assert!(
+        (baseline_fan - 400.0).abs() < 1e-6,
+        "equal capacities keep the heater at its own design point: got {baseline_fan} W"
+    );
+
+    let cooler_w = 24_000.0 / hares_physics::constants::BTU_PER_HR_PER_W;
+    let overrides = json!({"ASHP Cooler": {"cooling_capacity_w": cooler_w}});
+    let (_override_dir, mut overridden) =
+        hvac_assembled::build_with_overrides(&hpxml, 15.0, overrides);
+    let fan_w = forced_fan_power_w(&mut overridden, "ASHP Heater", OperatingMode::HeatingHP);
+    assert!(
+        (fan_w - 100.0).abs() < 1e-6,
+        "the shared design airflow must resolve after the cooling capacity override: \
+         expected 100 W, got {fan_w} W"
+    );
+}
+
+#[test]
+fn paired_heat_pump_design_airflow_resolves_after_autosizing() {
+    let hpxml = single_heat_pump_hpxml(None, 24_000.0, 400.0);
+    let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, 15.0);
+    let heat_w = resolved_param(&dwelling, "ASHP Heater", "rated_capacity_w");
+    let cool_w = resolved_param(&dwelling, "ASHP Cooler", "rated_capacity_w");
+    let shared_ratio = heat_w / heat_w.max(cool_w);
+    let expected_fan_w = 400.0 * shared_ratio * shared_ratio;
+    let fan_w = forced_fan_power_w(&mut dwelling, "ASHP Heater", OperatingMode::HeatingHP);
+    assert!(
+        (fan_w - expected_fan_w).abs() < 1e-6,
+        "an autosized heat pump's shared design airflow must use the final capacities: \
+         expected {expected_fan_w} W, got {fan_w} W"
+    );
+}
+
+#[test]
+fn furnace_and_central_ac_share_design_airflow_only_through_distribution_idref() {
+    let paired_hpxml = furnace_and_ac_hpxml(Some("DIST1"), Some("DIST1"), 1000.0, 2000.0);
+    let economizer_override = json!({
+        "Air Conditioner": {
+            "economizer": {
+                "changeover_setpoint_c": 10.0,
+                "damper": {
+                    "minimum_oa_flow_m3_s": 0.0,
+                    "design_oa_flow_m3_s": 10.0
+                }
+            }
+        }
+    });
+    let (_paired_dir, mut paired) =
+        hvac_assembled::build_with_overrides(&paired_hpxml, 15.0, economizer_override);
+    let paired_fan = forced_fan_power_w(&mut paired, "Gas Furnace", OperatingMode::Heating);
+    assert!(
+        (paired_fan - 100.0).abs() < 1e-6,
+        "the furnace must share the larger central AC design airflow and ignore backup capacity \
+         and economizer OA flow: expected 100 W, got {paired_fan} W"
+    );
+
+    let unpaired_hpxml = furnace_and_ac_hpxml(None, None, 1000.0, 2000.0);
+    let (_unpaired_dir, mut unpaired) = hvac_assembled::build(&unpaired_hpxml, 15.0);
+    let unpaired_fan = forced_fan_power_w(&mut unpaired, "Gas Furnace", OperatingMode::Heating);
+    assert!(
+        (unpaired_fan - 400.0).abs() < 1e-6,
+        "without a shared distribution reference the furnace keeps its own design airflow: \
+         expected 400 W, got {unpaired_fan} W"
+    );
+}
+
+#[test]
+fn two_heat_pumps_in_one_zone_resolve_independent_design_airflows() {
+    let hpxml = hvac_assembled::hpxml_with_hvac(&hvac_assembled::hvac(
+        &format!(
+            r#"<PrimarySystems>
+                 <PrimaryHeatingSystem idref="HeatPump1"/>
+                 <PrimaryCoolingSystem idref="HeatPump1"/>
+               </PrimarySystems>{}{}"#,
+            heat_pump_xml("HeatPump1", Some(12_000.0), 24_000.0, 0.5, 400.0),
+            heat_pump_xml("HeatPump2", Some(24_000.0), 36_000.0, 0.5, 400.0),
+        ),
+        68.0,
+        78.0,
+    ));
+    let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, 15.0);
+    let heater_fan_and_plr =
+        |dwelling: &mut Dwelling, name: &str, other: &str, mode: OperatingMode| -> (f64, f64) {
+            for (target, mode) in [(name, mode), (other, OperatingMode::Off)] {
+                dwelling
+                    .apply_control_validated(target, ControlSignal::ModeOverride { mode }, None)
+                    .unwrap_or_else(|err| panic!("{target} accepts mode {mode:?}: {err}"));
+                dwelling
+                    .apply_control_validated(
+                        target,
+                        ControlSignal::ThermalSetpoint {
+                            heating_setpoint_c: Some(30.0),
+                            cooling_setpoint_c: Some(35.0),
+                            deadband_c: None,
+                        },
+                        None,
+                    )
+                    .unwrap_or_else(|err| panic!("{target} accepts setpoint: {err}"));
+            }
+            dwelling.step().expect("the dwelling steps");
+            let eq = dwelling
+                .equipment()
+                .iter()
+                .find(|eq| eq.descriptor().name == name)
+                .unwrap_or_else(|| panic!("the dwelling carries '{name}'"));
+            (
+                eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0),
+                eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap_or(0.0),
+            )
+        };
+    let (first_fan, first_plr) = heater_fan_and_plr(
+        &mut dwelling,
+        "ASHP Heater #1",
+        "ASHP Heater #2",
+        OperatingMode::HeatingHP,
+    );
+    assert!(
+        first_plr > 0.0,
+        "fixture: the first heat pump must carry a positive load request"
+    );
+    let expected_first = 400.0 * (12.0 / 24.0) * (12.0 / 24.0) * first_plr;
+    assert!(
+        (first_fan - expected_first).abs() < 1e-5,
+        "the first heat pump must not inherit the second heat pump's design airflow: \
+         expected {expected_first} W, got {first_fan} W"
+    );
+
+    let (second_fan, second_plr) = heater_fan_and_plr(
+        &mut dwelling,
+        "ASHP Heater #2",
+        "ASHP Heater #1",
+        OperatingMode::HeatingHP,
+    );
+    assert!(
+        second_plr > 0.0,
+        "fixture: the second heat pump must carry a positive load request"
+    );
+    let expected_second = 400.0 * (24.0 / 36.0) * (24.0 / 36.0) * second_plr;
+    assert!(
+        (second_fan - expected_second).abs() < 1e-5,
+        "the second heat pump must not inherit the first heat pump's design airflow: \
+         expected {expected_second} W, got {second_fan} W"
+    );
+}
+
+#[test]
+fn two_furnace_and_ac_pairs_in_one_zone_resolve_independent_design_airflows() {
+    let furnace1 = furnace_xml("Furnace1", Some("DIST1"), 0.5, 1000.0, 400.0);
+    let furnace2 = furnace_xml("Furnace2", Some("DIST2"), 0.5, 1000.0, 400.0);
+    let ac1 = central_ac_xml("AC1", Some("DIST1"), 0.5, 2000.0, 60000.0);
+    let ac2 = central_ac_xml("AC2", Some("DIST2"), 0.5, 3000.0, 90000.0);
+    let hpxml = hvac_assembled::hpxml_with_hvac(&hvac_assembled::hvac(
+        &format!(
+            r#"<PrimarySystems><PrimaryHeatingSystem idref="Furnace1"/><PrimaryCoolingSystem idref="AC1"/></PrimarySystems>{furnace1}{furnace2}{ac1}{ac2}"#
+        ),
+        68.0,
+        78.0,
+    ));
+    let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, 15.0);
+    let furnace_fan_and_duty = |dwelling: &mut Dwelling, name: &str, other: &str| -> (f64, f64) {
+        for (target, mode) in [(name, OperatingMode::Heating), (other, OperatingMode::Off)] {
+            dwelling
+                .apply_control_validated(target, ControlSignal::ModeOverride { mode }, None)
+                .unwrap_or_else(|err| panic!("{target} accepts mode {mode:?}: {err}"));
+            dwelling
+                .apply_control_validated(
+                    target,
+                    ControlSignal::ThermalSetpoint {
+                        heating_setpoint_c: Some(30.0),
+                        cooling_setpoint_c: Some(35.0),
+                        deadband_c: None,
+                    },
+                    None,
+                )
+                .unwrap_or_else(|err| panic!("{target} accepts setpoint: {err}"));
+        }
+        dwelling.step().expect("the dwelling steps");
+        let eq = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == name)
+            .unwrap_or_else(|| panic!("the dwelling carries '{name}'"));
+        (
+            eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0),
+            eq.telemetry().get(tk::DUTY_CYCLE).unwrap_or(0.0),
+        )
+    };
+    let (first_fan, first_duty) =
+        furnace_fan_and_duty(&mut dwelling, "Gas Furnace #1", "Gas Furnace #2");
+    assert!(
+        first_duty > 0.0,
+        "fixture: the first furnace must carry a positive duty"
+    );
+    let expected_first = 400.0 * (1000.0 / 2000.0) * (1000.0 / 2000.0) * first_duty;
+    assert!(
+        (first_fan - expected_first).abs() < 1e-6,
+        "the first furnace must use its own pair's design airflow: expected {expected_first}, got {first_fan}"
+    );
+
+    let (second_fan, second_duty) =
+        furnace_fan_and_duty(&mut dwelling, "Gas Furnace #2", "Gas Furnace #1");
+    assert!(
+        second_duty > 0.0,
+        "fixture: the second furnace must carry a positive duty"
+    );
+    let expected_second = 400.0 * (1000.0 / 3000.0) * (1000.0 / 3000.0) * second_duty;
+    assert!(
+        (second_fan - expected_second).abs() < 1e-6,
+        "the second furnace must use its own pair's design airflow: expected {expected_second}, got {second_fan}"
     );
 }

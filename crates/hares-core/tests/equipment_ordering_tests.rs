@@ -28,6 +28,8 @@ use hares_types::{
     OperatingMode, PortContribution, PortDeclaration, PortSlots, Soc, Telemetry,
 };
 
+mod common;
+
 fn assert_strictly_before(earlier: ExecutionStage, later: ExecutionStage) {
     assert!(
         stage_rank(earlier) < stage_rank(later),

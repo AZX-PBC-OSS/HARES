@@ -866,6 +866,7 @@ where
     let typed_config =
         EquipmentConfig::from_typed(name.clone(), T::equipment_type_name().to_string(), cfg)?;
     Ok(EquipmentSpec {
+        distribution_system_idref: None,
         name: name.clone(),
         instance_name: None,
         fuel_type,

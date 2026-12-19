@@ -44,6 +44,7 @@ const OBSERVE_ONLY_COLUMNS: &[&str] = &[
 
 fn spec(name: &str, fuel: FuelType, instance_name: Option<String>) -> EquipmentSpec {
     EquipmentSpec {
+        distribution_system_idref: None,
         instance_name,
         name: name.to_string(),
         fuel_type: fuel,

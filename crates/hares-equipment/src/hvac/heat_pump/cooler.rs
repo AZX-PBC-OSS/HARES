@@ -15,20 +15,19 @@ use crate::{Equipment, EquipmentConfig, ThermostatSetpointState};
 use super::super::ac_config::{CentralAirConditionerConfig, HeatPumpCoolerConfig};
 use super::super::air_conditioner::AirConditioner;
 use super::super::core_config::require_typed_with_source_context;
+use super::super::crankcase::{
+    ASHP_CRANKCASE_HEATER_THRESHOLD_C, MSHP_CRANKCASE_HEATER_THRESHOLD_C,
+};
 use super::super::heating_config::HvacSetpointConfig;
 use super::super::helpers::resolve_served_zone;
 use crate::config::constructor_equipment_id;
-
-/// MSHP crankcase heater: 15 W rated, activates at or below 0 °C.
-/// Distinct from central AC default (50 W / 12.8 °C) per OCHRE conventions.
-const MSHP_CRANKCASE_HEATER_KW: f64 = 0.015;
-const MSHP_CRANKCASE_HEATER_THRESHOLD_C: f64 = 0.0;
 
 pub struct HpCooler {
     inner: AirConditioner,
     descriptor: EquipmentDescriptor,
     ports: Vec<PortDeclaration>,
     is_mshp: bool,
+    compressor_pair_id: Option<String>,
 }
 
 impl HpCooler {
@@ -38,18 +37,15 @@ impl HpCooler {
             let mshp_type = crate::hvac::hvac_core::HvacEquipmentType::MiniSplitCool;
             inner.core.hvac.config.equipment_type = mshp_type;
             inner.core.hvac.config.airflow_m3_s_per_w = mshp_type.default_airflow_m3_s_per_w();
-            // Apply MSHP crankcase defaults at construction so that step() uses
-            // correct values (15 W / 0 °C) even if init() has not been called yet.
-            inner.set_crankcase_defaults_if_unconfigured(
-                &config,
-                MSHP_CRANKCASE_HEATER_KW,
-                MSHP_CRANKCASE_HEATER_THRESHOLD_C,
-            );
         } else {
             let ashp_cool_type = crate::hvac::hvac_core::HvacEquipmentType::AshpHeatPumpCooling;
             inner.core.hvac.config.equipment_type = ashp_cool_type;
             inner.core.hvac.config.airflow_m3_s_per_w = ashp_cool_type.default_airflow_m3_s_per_w();
         }
+        // A directly constructed cooler owns no crankcase heater until its
+        // config supplies explicit watts: the paired heater is the sole owner.
+        inner.core.crankcase_rated_w = 0.0;
+        inner.core.crankcase_threshold_c = f64::NEG_INFINITY;
         Self {
             descriptor: EquipmentDescriptor {
                 id: EquipmentId(constructor_equipment_id(&config)),
@@ -82,6 +78,7 @@ impl HpCooler {
             ports: inner.ports().to_vec(),
             inner,
             is_mshp,
+            compressor_pair_id: None,
         }
     }
 
@@ -98,6 +95,7 @@ impl HpCooler {
     fn typed_hp_to_central_ac_config(
         source: &EquipmentConfig,
         hp_cfg: &HeatPumpCoolerConfig,
+        is_mshp: bool,
     ) -> crate::Result<EquipmentConfig> {
         let eir = hp_cfg
             .common
@@ -148,10 +146,17 @@ impl HpCooler {
             },
             hysteresis_c: hp_cfg.common.hysteresis_c,
             airflow_m3_s_per_w: hp_cfg.common.airflow_m3_s_per_w,
+            design_airflow_m3_s: hp_cfg.common.design_airflow_m3_s,
             fraction_load_served: hp_cfg.common.fraction_cooling_load_served,
-            crankcase_heater_w: hp_cfg.crankcase_heater_w,
-            crankcase_heater_threshold_c: hp_cfg.crankcase_heater_threshold_c,
-            crankcase_capacity_curve_coeffs: None,
+            crankcase_heater_w: Some(hp_cfg.crankcase_heater_w.unwrap_or(0.0)),
+            crankcase_heater_threshold_c: Some(hp_cfg.crankcase_heater_threshold_c.unwrap_or(
+                if is_mshp || hp_cfg.common.is_mini_split {
+                    MSHP_CRANKCASE_HEATER_THRESHOLD_C
+                } else {
+                    ASHP_CRANKCASE_HEATER_THRESHOLD_C
+                },
+            )),
+            crankcase_capacity_curve_coeffs: hp_cfg.crankcase_capacity_curve_coeffs,
             duct: hp_cfg.common.duct.clone(),
             system_type: hp_cfg
                 .common
@@ -210,6 +215,18 @@ impl Equipment for HpCooler {
         self.inner.hvac_load_fraction()
     }
 
+    fn compressor_pair_id(&self) -> Option<&str> {
+        self.compressor_pair_id.as_deref()
+    }
+
+    fn last_compressor_rtf(&self) -> f64 {
+        self.inner.last_cooling_rtf()
+    }
+
+    fn cooling_min_oat_c(&self) -> Option<f64> {
+        Some(self.inner.cooling_min_oat_c())
+    }
+
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.inner.hvac_sequence_rank()
     }
@@ -265,8 +282,9 @@ impl Equipment for HpCooler {
                 config.name
             )));
         }
-        let mapped = Self::typed_hp_to_central_ac_config(config, &typed_hp_cfg)?;
+        let mapped = Self::typed_hp_to_central_ac_config(config, &typed_hp_cfg, self.is_mshp)?;
         self.inner.init(&mapped, env)?;
+        self.compressor_pair_id = typed_hp_cfg.common.compressor_pair_id.clone();
         self.descriptor.zone = self.inner.descriptor().zone;
         self.ports = self.inner.ports().to_vec();
         let n_speeds = self.inner.core.hvac.config.cooling_capacities_w.len();
@@ -281,15 +299,6 @@ impl Equipment for HpCooler {
             self.inner.core.stage_shrs = shrs.clone();
         }
 
-        if self.is_mshp {
-            // MSHP crankcase heater: 15 W / 0 °C, overriding central AC defaults
-            // (50 W / 12.8 °C) unless the user explicitly configured them.
-            self.inner.set_crankcase_defaults_if_unconfigured(
-                config,
-                MSHP_CRANKCASE_HEATER_KW,
-                MSHP_CRANKCASE_HEATER_THRESHOLD_C,
-            );
-        }
         crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
@@ -436,8 +445,9 @@ impl GshpCooler {
         let gshp_type = crate::hvac::hvac_core::HvacEquipmentType::GshpHeatPumpCooling;
         inner.core.hvac.config.equipment_type = gshp_type;
         inner.core.hvac.config.airflow_m3_s_per_w = gshp_type.default_airflow_m3_s_per_w();
-        // GSHP: compressor is indoors; no crankcase heater needed.
-        inner.set_crankcase_defaults_if_unconfigured(&config, 0.0, f64::NEG_INFINITY);
+        // GSHP: compressor is indoors; no crankcase heater is modeled.
+        inner.core.crankcase_rated_w = 0.0;
+        inner.core.crankcase_threshold_c = f64::NEG_INFINITY;
         // Source temperature: use transient borehole g-function model.
         // Default borehole config: 60 m depth, 2.0 W/m·K soil, 0.05 m²/day diffusivity.
         inner.core.source_temp = SourceTemperature::BoreholeGFunction {
@@ -542,10 +552,11 @@ impl GshpCooler {
             },
             hysteresis_c: hp_cfg.common.hysteresis_c,
             airflow_m3_s_per_w: hp_cfg.common.airflow_m3_s_per_w,
+            design_airflow_m3_s: hp_cfg.common.design_airflow_m3_s,
             fraction_load_served: hp_cfg.common.fraction_cooling_load_served,
-            // Crankcase values are overridden post-init (compressor indoors,
-            // no crankcase heater needed). Not set here to avoid redundancy.
-            crankcase_heater_w: None,
+            // Ground-source coolers have no crankcase heater; the explicit
+            // zero keeps the mapped central-AC default out of the unit.
+            crankcase_heater_w: Some(0.0),
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             duct: hp_cfg.common.duct.clone(),
@@ -641,14 +652,21 @@ impl Equipment for GshpCooler {
             require_typed_with_source_context::<HeatPumpCoolerConfig>(config, "GSHP Cooler")?;
         resolve_served_zone(config, self.descriptor.zone)?;
         typed_hp_cfg.validate()?;
+        if let Some(w) = typed_hp_cfg.crankcase_heater_w
+            && w > 0.0
+        {
+            return Err(HaresError::Equipment(format!(
+                "{}: crankcase_heater_w={w} is not applicable; a ground-source heat pump \
+                 has no crankcase heater",
+                config.name
+            )));
+        }
         let mapped = Self::typed_gshp_to_central_ac_config(config, &typed_hp_cfg)?;
         self.inner.init(&mapped, env)?;
         self.descriptor.zone = self.inner.descriptor().zone;
         self.ports = self.inner.ports().to_vec();
-        // GSHP: compressor is indoors; no crankcase heater needed.
-        // Override post-init because AirConditioner::init_from_typed unconditionally
-        // writes the central-AC default (0.05 kW / 12.8°C) when crankcase_heater_w
-        // is None in the mapped config.
+        // GSHP: compressor is indoors; keep the crankcase heater disabled
+        // after the inner air-conditioner initialization.
         self.inner.core.crankcase_rated_w = 0.0;
         self.inner.core.crankcase_threshold_c = f64::NEG_INFINITY;
 
@@ -977,8 +995,9 @@ impl WshpCooler {
         let wshp_type = crate::hvac::hvac_core::HvacEquipmentType::WshpHeatPumpCooling;
         inner.core.hvac.config.equipment_type = wshp_type;
         inner.core.hvac.config.airflow_m3_s_per_w = wshp_type.default_airflow_m3_s_per_w();
-        // WSHP: compressor is indoors; no crankcase heater needed.
-        inner.set_crankcase_defaults_if_unconfigured(&config, 0.0, f64::NEG_INFINITY);
+        // WSHP: compressor is indoors; no crankcase heater is modeled.
+        inner.core.crankcase_rated_w = 0.0;
+        inner.core.crankcase_threshold_c = f64::NEG_INFINITY;
         // Source temperature: constant entering water temperature.
         inner.core.source_temp = SourceTemperature::Constant(10.0);
         Self {
@@ -1078,8 +1097,11 @@ impl WshpCooler {
             },
             hysteresis_c: hp_cfg.common.hysteresis_c,
             airflow_m3_s_per_w: hp_cfg.common.airflow_m3_s_per_w,
+            design_airflow_m3_s: hp_cfg.common.design_airflow_m3_s,
             fraction_load_served: hp_cfg.common.fraction_cooling_load_served,
-            crankcase_heater_w: None,
+            // Water-source coolers have no crankcase heater; the explicit
+            // zero keeps the mapped central-AC default out of the unit.
+            crankcase_heater_w: Some(0.0),
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             duct: hp_cfg.common.duct.clone(),
@@ -1175,6 +1197,15 @@ impl Equipment for WshpCooler {
             require_typed_with_source_context::<HeatPumpCoolerConfig>(config, "WSHP Cooler")?;
         resolve_served_zone(config, self.descriptor.zone)?;
         typed_hp_cfg.validate()?;
+        if let Some(w) = typed_hp_cfg.crankcase_heater_w
+            && w > 0.0
+        {
+            return Err(HaresError::Equipment(format!(
+                "{}: crankcase_heater_w={w} is not applicable; a water-source heat pump \
+                 has no crankcase heater",
+                config.name
+            )));
+        }
         let mapped = Self::typed_wshp_to_central_ac_config(config, &typed_hp_cfg)?;
         self.inner.init(&mapped, env)?;
         self.descriptor.zone = self.inner.descriptor().zone;
@@ -1514,6 +1545,7 @@ mod tests {
             crate::HeatPumpCoolerConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
@@ -1558,6 +1590,7 @@ mod tests {
                 crankcase_heater_w: None,
                 crankcase_heater_threshold_c: None,
                 min_oat_cooling_c: 10.0,
+                crankcase_capacity_curve_coeffs: None,
             },
         )
         .unwrap()
@@ -1616,6 +1649,7 @@ mod tests {
             equipment_type.to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
                     enter_water_temp_c: Some(20.0),
@@ -2144,6 +2178,7 @@ mod tests {
             "MSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -2392,19 +2427,13 @@ mod tests {
         );
     }
 
-    /// MSHP crankcase defaults (15 W / 0 °C) must be active even when step() is
-    /// called without a prior init().  The distinguishing condition uses an outdoor
-    /// temp between the MSHP threshold (0 °C) and the central-AC default (12.8 °C):
-    ///   - MSHP correct:  5 °C >= 0 °C  → crankcase = 0.0 kW
-    ///   - Central-AC wrong: 5 °C < 12.8 °C → crankcase = 0.05 kW (50 W)
+    /// A directly constructed cooler has no crankcase draw before init: the
+    /// paired heater owns the physical compressor's crankcase load.
     #[test]
-    fn mshp_cooler_uses_correct_crankcase_defaults_without_init() {
+    fn mshp_cooler_without_init_draws_no_crankcase_default() {
         let cfg = base_config();
         let mut eq = HpCooler::mshp_cooler(cfg);
 
-        // Zone in deadband (21 °C, between default heating=20 °C / cooling=24 °C),
-        // outdoor at 5 °C -- above the MSHP 0 °C crankcase threshold but below the
-        // central-AC 12.8 °C threshold. No init() call.
         let env = cooling_env(21.0, 5.0);
         let mut ports = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
@@ -2417,10 +2446,9 @@ mod tests {
         assert_eq!(
             ports.electrical.net_active_w(),
             0.0,
-            "MSHP crankcase must be inactive at 5 °C (threshold 0 °C); \
-             central-AC default (12.8 °C) would produce 0.05 kW -- got {}",
-            ports.electrical.net_active_w()
+            "a direct cooler without explicit crankcase watts must draw no standby power"
         );
+        assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(0.0));
     }
 
     #[test]
@@ -2513,6 +2541,7 @@ mod tests {
                 "MSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
@@ -2638,6 +2667,7 @@ mod tests {
             class.to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
@@ -2713,6 +2743,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -2741,6 +2772,7 @@ mod tests {
                     crate::HeatPumpCoolerConfig {
                         reject_unknown_keys: crate::RejectUnknownKeys,
                         common: crate::HeatPumpCommonConfig {
+                            design_airflow_m3_s: None,
                             plf_cd: None,
                             speed_control_mode: None,
                             zone_id: Some(1),
@@ -2778,6 +2810,7 @@ mod tests {
                 "WSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
@@ -2876,6 +2909,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -2916,6 +2950,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -2966,6 +3001,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -2986,6 +3022,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3042,6 +3079,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3156,6 +3194,7 @@ mod tests {
                 "GSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         zone_id: Some(1),
                         cooling_capacity_w: Some(8_000.0),
                         cooling_eir: Some(0.33),
@@ -3217,6 +3256,7 @@ mod tests {
                 "GSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        design_airflow_m3_s: None,
                         zone_id: Some(1),
                         cooling_capacity_w: Some(8_000.0),
                         cooling_eir: Some(0.33),
@@ -3321,6 +3361,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3382,6 +3423,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3421,6 +3463,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3479,6 +3522,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -3517,12 +3561,12 @@ mod tests {
             ports.thermal[0].sensible_gain_w, 0.0,
             "cooling compressor must be locked out (zero sensible output) at 5 °C OAT",
         );
-        // Crankcase heater (50 W default) activates at 5 °C (< 12.78 °C threshold).
-        // The compressor is locked out but the crankcase heater prevents oil migration.
-        assert!(
-            (ports.electrical.net_active_w() - 50.0).abs() < 1.0,
-            "crankcase heater (50 W) should be active at 5 °C OAT even when compressor is locked out, got {}",
-            ports.electrical.net_active_w()
+        // A directly constructed cooler defaults to 0 W: the paired heater,
+        // not the cooler, owns the crankcase load.
+        assert_eq!(
+            ports.electrical.net_active_w(),
+            0.0,
+            "direct cooler default must draw no crankcase power when the compressor is locked out"
         );
     }
 
@@ -3619,6 +3663,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    design_airflow_m3_s: None,
                     plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
@@ -4018,6 +4063,7 @@ mod tests {
             rated_point: None,
         };
         let common = crate::HeatPumpCommonConfig {
+            design_airflow_m3_s: None,
             zone_id: Some(1),
             cooling_capacity_w: Some(8_000.0),
             cooling_eir: Some(0.33),
@@ -4071,4 +4117,62 @@ mod tests {
             assert!(second.is_empty(), "{class} must drain its warnings once");
         }
     }
+
+    #[test]
+    fn cooler_design_airflow_defaults_to_own_max_and_rejects_invalid_values() {
+        let env = cooling_env(24.0, 35.0);
+        let cfg = base_config();
+        let mut eq = HpCooler::ashp_cooler(cfg.clone());
+        eq.init(&cfg, &env).expect("ASHP cooler inits");
+        let own_max = eq.inner.core.hvac.config.airflow_m3_s_per_w * 8_000.0;
+        assert!(
+            (eq.inner.core.hvac.config.design_airflow_m3_s - own_max).abs() < 1e-15,
+            "an absent cooler design airflow must default to own max: expected {own_max}, got {}",
+            eq.inner.core.hvac.config.design_airflow_m3_s
+        );
+
+        for bad in [0.0, -1.0, own_max * 0.5] {
+            let mut typed = cfg
+                .typed::<crate::HeatPumpCoolerConfig>()
+                .expect("cooler config deserializes");
+            typed.common.design_airflow_m3_s = Some(bad);
+            let bad_cfg = EquipmentConfig::from_typed(
+                "HP-Cooler-BAD".to_string(),
+                "ASHP Cooler".to_string(),
+                typed,
+            )
+            .expect("finite invalid values deserialize");
+            let mut eq = HpCooler::ashp_cooler(bad_cfg.clone());
+            let err = eq
+                .init(&bad_cfg, &env)
+                .expect_err("an invalid cooler design airflow must fail closed");
+            assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+        }
+
+        let mut typed = cfg
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .expect("cooler config deserializes");
+        typed.common.design_airflow_m3_s = Some(f64::NAN);
+        let err = typed
+            .validate()
+            .expect_err("a non-finite cooler design airflow must fail validation");
+        assert!(err.to_string().contains("design_airflow_m3_s"), "{err}");
+
+        let explicit = own_max * 1.25;
+        let mut typed = cfg
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .expect("cooler config deserializes");
+        typed.common.design_airflow_m3_s = Some(explicit);
+        let explicit_cfg = EquipmentConfig::from_typed(
+            "HP-Cooler-Explicit".to_string(),
+            "ASHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = HpCooler::ashp_cooler(explicit_cfg.clone());
+        eq.init(&explicit_cfg, &env)
+            .expect("an explicit cooler design airflow above own max is accepted");
+        assert_eq!(eq.inner.core.hvac.config.design_airflow_m3_s, explicit);
+    }
+    mod crankcase_tests;
 }

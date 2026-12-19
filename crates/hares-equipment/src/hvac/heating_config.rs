@@ -9,6 +9,7 @@ pub use super::core_config::DuctConfig;
 use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
 use super::core_config::equipment_type_name;
+use super::core_config::validate_design_airflow_m3_s;
 use super::core_config::validate_eir;
 use super::core_config::validate_fan_power_w;
 use super::core_config::validate_load_fraction;
@@ -57,6 +58,10 @@ pub struct GasFurnaceConfig {
     /// over [`Self::fan_power_w`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_power_w_per_m3_s: Option<f64>,
+    /// Shared blower design airflow [m^3/s]. Defaults to the unit's own
+    /// maximum primary-stage airflow when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_airflow_m3_s: Option<f64>,
     #[serde(default = "default_one")]
     pub number_of_speeds: u8,
     /// Per-stage heating capacities (W): the stage ladder the control's
@@ -94,6 +99,7 @@ impl Default for GasFurnaceConfig {
             fraction_load_served: None,
             fan_power_w: None,
             fan_power_w_per_m3_s: None,
+            design_airflow_m3_s: None,
             number_of_speeds: 1,
             stage_heating_capacities_w: None,
             stage_heating_eirs: None,
@@ -135,6 +141,7 @@ impl GasFurnaceConfig {
             "fan_power_w_per_m3_s",
             self.fan_power_w_per_m3_s,
         )?;
+        validate_design_airflow_m3_s("GasFurnaceConfig", self.design_airflow_m3_s)?;
         self.ducts.validate("GasFurnaceConfig")?;
         Ok(())
     }
@@ -165,6 +172,10 @@ pub struct ElectricFurnaceConfig {
     /// over [`Self::fan_power_w`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_power_w_per_m3_s: Option<f64>,
+    /// Shared blower design airflow [m^3/s]. Defaults to the unit's own
+    /// maximum primary-stage airflow when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_airflow_m3_s: Option<f64>,
     #[serde(default = "default_one")]
     pub number_of_speeds: u8,
     pub setpoint: HvacSetpointConfig,
@@ -191,6 +202,7 @@ impl Default for ElectricFurnaceConfig {
             fraction_load_served: None,
             fan_power_w: None,
             fan_power_w_per_m3_s: None,
+            design_airflow_m3_s: None,
             number_of_speeds: 1,
             setpoint: HvacSetpointConfig::default(),
             ducts: DuctConfig::default(),
@@ -212,6 +224,7 @@ impl ElectricFurnaceConfig {
             "fan_power_w_per_m3_s",
             self.fan_power_w_per_m3_s,
         )?;
+        validate_design_airflow_m3_s("ElectricFurnaceConfig", self.design_airflow_m3_s)?;
         if let Some(pf) = &self.secondary_pf {
             pf.validate_fan_only("ElectricFurnaceConfig")?;
         }
@@ -688,6 +701,14 @@ impl hares_types::DescribeFields for GasFurnaceConfig {
                 },
             ),
             (
+                "design_airflow_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the shared blower design airflow, m3/s"),
+                    unit: Some("m3/s"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "number_of_speeds",
                 hares_types::FieldMeta {
                     description: Some("the number of speed stages"),
@@ -777,6 +798,14 @@ impl hares_types::DescribeFields for ElectricFurnaceConfig {
                 "fan_power_w_per_m3_s",
                 hares_types::FieldMeta {
                     description: Some("the blower's specific fan power, W/(m^3/s)"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "design_airflow_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the shared blower design airflow, m3/s"),
+                    unit: Some("m3/s"),
                     ..Default::default()
                 },
             ),
@@ -1277,6 +1306,7 @@ mod tests {
     #[test]
     fn all_configs_round_trip_via_serde_json() {
         let gf = GasFurnaceConfig {
+            design_airflow_m3_s: None,
             capacity_w: 12_000.0,
             afue: 0.95,
             ducts: DuctConfig {
@@ -1286,6 +1316,7 @@ mod tests {
             ..GasFurnaceConfig::default()
         };
         let ef = ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
             capacity_w: 8_000.0,
             eir: 1.0,
             ..ElectricFurnaceConfig::default()
@@ -1341,6 +1372,7 @@ mod tests {
     fn heating_configs_preserve_setpoint_fields_through_json_round_trip() {
         let setpoint = 18.33; // 65 °F, a common HPXML setback value
         let gf = GasFurnaceConfig {
+            design_airflow_m3_s: None,
             capacity_w: 12_000.0,
             afue: 0.92,
             setpoint: HvacSetpointConfig {
@@ -1350,6 +1382,7 @@ mod tests {
             ..GasFurnaceConfig::default()
         };
         let ef = ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
             capacity_w: 8_000.0,
             eir: 1.0,
             setpoint: HvacSetpointConfig {
@@ -1441,6 +1474,7 @@ mod tests {
     fn gas_furnace_validate_accepts_valid_afue() {
         for afue in [0.0_f64, 0.80, 1.0] {
             let cfg = GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue,
                 capacity_w: 10_000.0,
                 ..GasFurnaceConfig::default()
@@ -1460,6 +1494,7 @@ mod tests {
             (f64::NEG_INFINITY, "finite"),
         ] {
             let cfg = GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 afue,
                 capacity_w: 10_000.0,
                 ..GasFurnaceConfig::default()
@@ -1580,6 +1615,7 @@ mod tests {
 
         for eir in [1e-9_f64, 0.90, 1.0, 1.15] {
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 eir,
                 ..ElectricFurnaceConfig::default()
@@ -1604,6 +1640,7 @@ mod tests {
 
         for eir in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let err = ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 eir,
                 ..ElectricFurnaceConfig::default()
@@ -1652,6 +1689,7 @@ mod tests {
         use hares_types::HaresError;
         for fraction in [-0.1_f64, 1.1, f64::NAN, f64::INFINITY] {
             let furnace = GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 afue: 0.80,
                 fraction_load_served: Some(fraction),
@@ -1684,6 +1722,7 @@ mod tests {
 
         for fraction in [None, Some(0.0), Some(0.5), Some(1.0)] {
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 afue: 0.80,
                 fraction_load_served: fraction,
@@ -1740,6 +1779,7 @@ mod tests {
         assert_fraction(
             GasFurnaceConfig::default(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 fraction_load_served: Some(0.5),
                 ..GasFurnaceConfig::default()
             },
@@ -1747,6 +1787,7 @@ mod tests {
         assert_fraction(
             ElectricFurnaceConfig::default(),
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 fraction_load_served: Some(0.5),
                 ..ElectricFurnaceConfig::default()
             },
@@ -1783,6 +1824,7 @@ mod tests {
 
         for value in [None, Some(0.0), Some(0.5), Some(1_059.44)] {
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 afue: 0.80,
                 fan_power_w_per_m3_s: value,
@@ -1791,6 +1833,7 @@ mod tests {
             .validate()
             .unwrap_or_else(|e| panic!("GasFurnaceConfig fan power {value:?} must be valid: {e}"));
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 eir: 1.0,
                 fan_power_w_per_m3_s: value,
@@ -1809,6 +1852,7 @@ mod tests {
             Some(f64::NEG_INFINITY),
         ] {
             let err = GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 afue: 0.80,
                 fan_power_w_per_m3_s: value,
@@ -1823,6 +1867,7 @@ mod tests {
             );
 
             let err = ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 eir: 1.0,
                 fan_power_w_per_m3_s: value,
@@ -1847,6 +1892,7 @@ mod tests {
 
         for value in [None, Some(0.0), Some(0.5), Some(350.0)] {
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 afue: 0.80,
                 fan_power_w: value,
@@ -1857,6 +1903,7 @@ mod tests {
                 panic!("GasFurnaceConfig fan_power_w {value:?} must be valid: {e}")
             });
             ElectricFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 eir: 1.0,
                 fan_power_w: value,
@@ -1897,6 +1944,7 @@ mod tests {
                 (
                     "GasFurnaceConfig",
                     GasFurnaceConfig {
+                        design_airflow_m3_s: None,
                         capacity_w: 10_000.0,
                         afue: 0.80,
                         fan_power_w: value,
@@ -1907,6 +1955,7 @@ mod tests {
                 (
                     "ElectricFurnaceConfig",
                     ElectricFurnaceConfig {
+                        design_airflow_m3_s: None,
                         capacity_w: 10_000.0,
                         eir: 1.0,
                         fan_power_w: value,
@@ -1967,6 +2016,7 @@ mod tests {
             FuelType::WoodPellet,
         ] {
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 afue: 0.80,
                 fuel_type: fuel,
@@ -1986,6 +2036,7 @@ mod tests {
 
         for fuel in [FuelType::Electric, FuelType::None] {
             let err = GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 10_000.0,
                 afue: 0.80,
                 fuel_type: fuel,
@@ -2034,6 +2085,7 @@ mod tests {
             FuelType::WoodPellet,
         ] {
             let gf = GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 capacity_w: 1000.0,
                 afue: 0.8,
                 fuel_type: fuel,

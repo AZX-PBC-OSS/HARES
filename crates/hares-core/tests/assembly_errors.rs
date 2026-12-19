@@ -80,6 +80,7 @@ fn unreadable_ventilation_config_fails_the_build() {
     );
     builder
         .add_equipment_spec(hares_input::EquipmentSpec {
+            distribution_system_idref: None,
             name: "Ventilation Fan".to_string(),
             instance_name: None,
             fuel_type: FuelType::Electric,

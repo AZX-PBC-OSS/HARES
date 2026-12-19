@@ -1197,6 +1197,7 @@ mod tests {
 
     fn dx_spec(name: &str, instance: &str, params: Map<String, Value>) -> EquipmentSpec {
         EquipmentSpec {
+            distribution_system_idref: None,
             name: name.to_string(),
             instance_name: Some(instance.to_string()),
             fuel_type: FuelType::Electric,
@@ -1577,6 +1578,208 @@ mod tests {
             assembled.electrical_bus_id(),
             hares_types::BusId(1),
             "composition and autosizing must preserve the typed instance's bus"
+        );
+    }
+
+    /// Autosized typed equipment assembled through the blueprint builder keeps
+    /// caller-supplied scalar and nested typed fields across the autosize
+    /// rebuild and reports the same behaviour from the built equipment.
+    #[test]
+    fn autosized_typed_equipment_preserves_scalar_and_nested_fields_through_assembly() {
+        use hares_equipment::{CentralAirConditionerConfig, HeatPumpHeaterConfig};
+        use hares_types::{
+            HumidityAccumulator, OperatingMode, PortSlots, ThermalAccumulator, telemetry_keys as tk,
+        };
+
+        let mut builder = builder();
+        builder.remove_equipment_by_end_use(&[EndUse::HVAC_HEATING, EndUse::HVAC_COOLING]);
+
+        let ac_typed: CentralAirConditionerConfig = serde_json::from_value(json!({
+            "zone_id": 1,
+            "capacity_w": 12_000.0,
+            "eir": 0.30,
+            "number_of_speeds": 1,
+            "airflow_m3_s_per_w": 4.5e-5,
+            "fan_power_w": 0.0,
+            "setpoint": {"heating_setpoint_c": 18.0, "cooling_setpoint_c": 24.0},
+            "hysteresis_c": 1.0,
+            "fraction_load_served": 1.0,
+            "startup_cd": 0.12,
+            "min_oat_compressor_cooling_c": 4.0,
+            "duct": {"dse_cool": 0.82},
+            "economizer": {
+                "changeover_setpoint_c": 13.5,
+                "damper": {
+                    "minimum_oa_flow_m3_s": 0.04,
+                    "design_oa_flow_m3_s": 0.35,
+                    "max_oa_dew_point_c": 28.0,
+                    "min_oa_temp_c": -15.0
+                }
+            }
+        }))
+        .expect("the typed AC config deserializes");
+        let mut ac_spec = dx_spec("Air Conditioner", "Typed Autosized AC", Map::new());
+        ac_spec
+            .parameters
+            .insert("autosize_cooling".to_string(), json!(true));
+        ac_spec.typed_config = Some(
+            hares_equipment::EquipmentConfig::from_typed(
+                "Typed Autosized AC".to_string(),
+                "Air Conditioner".to_string(),
+                ac_typed,
+            )
+            .expect("the typed AC config builds"),
+        );
+        builder
+            .add_equipment_spec(ac_spec)
+            .expect("the typed autosized AC resolves");
+
+        let heater_typed: HeatPumpHeaterConfig = serde_json::from_value(json!({
+            "zone_id": 1,
+            "heating_capacity_w": 10_000.0,
+            "heating_eir": 0.33,
+            "backup_capacity_w": 5_000.0,
+            "backup_eir": 1.0,
+            "number_of_speeds": 1,
+            "airflow_m3_s_per_w": 4.0e-5,
+            "fan_power_w": 0.0,
+            "setpoint": {"heating_setpoint_c": 21.0, "cooling_setpoint_c": 26.0},
+            "hysteresis_c": 1.0,
+            "fraction_heating_load_served": 1.0,
+            "defrost_control": "Timed",
+            "defrost_strategy": "Resistive",
+            "defrost_power_w": 350.0,
+            "resistive_defrost_capacity_w": 150.0,
+            "defrost_time_fraction": 0.5,
+            "duct": {"dse_heat": 0.85}
+        }))
+        .expect("the typed heater config deserializes");
+        let mut heater_spec = dx_spec("ASHP Heater", "Typed Autosized Heater", Map::new());
+        heater_spec
+            .parameters
+            .insert("heating_efficiency".to_string(), json!(1.0));
+        heater_spec
+            .parameters
+            .insert("autosize_heating".to_string(), json!(true));
+        heater_spec.typed_config = Some(
+            hares_equipment::EquipmentConfig::from_typed(
+                "Typed Autosized Heater".to_string(),
+                "ASHP Heater".to_string(),
+                heater_typed,
+            )
+            .expect("the typed heater config builds"),
+        );
+        builder
+            .add_equipment_spec(heater_spec)
+            .expect("the typed autosized heater resolves");
+
+        let mut dwelling = builder
+            .build()
+            .expect("the typed equipment autosizes and builds");
+
+        let ac_index = dwelling
+            .equipment
+            .iter()
+            .position(|eq| eq.descriptor().name == "Typed Autosized AC")
+            .expect("the typed AC is assembled");
+        let heater_index = dwelling
+            .equipment
+            .iter()
+            .position(|eq| eq.descriptor().name == "Typed Autosized Heater")
+            .expect("the typed heater is assembled");
+
+        assert!(
+            dwelling.equipment[ac_index]
+                .telemetry()
+                .contains_key(tk::ECONOMIZER_OA_DAMPER_POSITION),
+            "the nested economizer config must survive assembly"
+        );
+
+        let base_env = dwelling.latest_env().clone();
+        let make_env = |zone_temp_c: f64, outdoor_temp_c: f64| {
+            let mut env = base_env.clone();
+            env.weather.outdoor_temp_c = outdoor_temp_c;
+            for zone in &mut env.zones {
+                zone.temperature_c = zone_temp_c;
+            }
+            env
+        };
+        let cold_cooling_env = make_env(30.0, 2.0);
+        let ac = &mut dwelling.equipment[ac_index];
+        ac.prepare_control(&cold_cooling_env);
+        assert!(
+            !ac.preview_hvac_call(&cold_cooling_env),
+            "the preserved min_oat_compressor_cooling_c of 4.0 C must lock out cooling at 2.0 C"
+        );
+
+        let warm_cooling_env = make_env(30.0, 20.0);
+        ac.prepare_control(&warm_cooling_env);
+        assert_eq!(ac.update_control(&warm_cooling_env), OperatingMode::Cooling);
+        let mut ac_ports = PortSlots {
+            thermal: base_env
+                .zones
+                .iter()
+                .map(|zone| ThermalAccumulator::new(zone.id))
+                .collect(),
+            humidity: base_env
+                .zones
+                .iter()
+                .map(|zone| HumidityAccumulator::new(zone.id))
+                .collect(),
+            ..PortSlots::default()
+        };
+        ac.step(
+            &warm_cooling_env,
+            std::time::Duration::from_secs(60),
+            &mut ac_ports,
+        )
+        .expect("the assembled AC steps");
+        let duct_loss_w = ac
+            .telemetry()
+            .get(tk::DUCT_LOSS_W)
+            .expect("the AC publishes duct loss");
+        assert!(
+            duct_loss_w > 0.0,
+            "the preserved duct.dse_cool of 0.82 must report duct loss, got {duct_loss_w} W"
+        );
+
+        let heating_env = make_env(16.0, 0.0);
+        let heater = &mut dwelling.equipment[heater_index];
+        heater.prepare_control(&heating_env);
+        assert!(matches!(
+            heater.update_control(&heating_env),
+            OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
+        ));
+        let mut heater_ports = PortSlots {
+            thermal: base_env
+                .zones
+                .iter()
+                .map(|zone| ThermalAccumulator::new(zone.id))
+                .collect(),
+            ..PortSlots::default()
+        };
+        heater
+            .step(
+                &heating_env,
+                std::time::Duration::from_secs(900),
+                &mut heater_ports,
+            )
+            .expect("the assembled heater steps");
+        let defrost_extra = heater
+            .telemetry()
+            .get(tk::DEFROST_EXTRA_POWER_W)
+            .expect("the heater publishes defrost extra power");
+        assert!(
+            (defrost_extra - 250.0).abs() < 1e-6,
+            "the preserved Timed/Resistive defrost draw (350 W plus 150 W at a 0.5 time fraction) must be 250 W, got {defrost_extra} W"
+        );
+        let duct_loss_w = heater
+            .telemetry()
+            .get(tk::DUCT_LOSS_W)
+            .expect("the heater publishes duct loss");
+        assert!(
+            duct_loss_w > 0.0,
+            "the preserved duct.dse_heat of 0.85 must report duct loss, got {duct_loss_w} W"
         );
     }
 

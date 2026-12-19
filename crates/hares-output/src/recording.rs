@@ -29,8 +29,8 @@ use crate::Catalogue;
 use crate::catalogue::EquipmentColumnFamilies;
 use crate::columns::{
     CAPACITY_SUFFIX, COMPRESSOR_POWER_KW_SUFFIX, COMPRESSOR_POWER_W_SUFFIX, COP_SUFFIX,
-    DEFROST_STATE_SUFFIX, ELECTRIC_POWER_SUFFIX, ENERGY_SUFFIX, ER_CAPACITY_SUFFIX,
-    ER_POWER_SUFFIX, EV_CHARGING_LEVEL_SUFFIX, EV_CONNECTION_STATE_SUFFIX,
+    CRANKCASE_POWER_SUFFIX, DEFROST_STATE_SUFFIX, ELECTRIC_POWER_SUFFIX, ENERGY_SUFFIX,
+    ER_CAPACITY_SUFFIX, ER_POWER_SUFFIX, EV_CHARGING_LEVEL_SUFFIX, EV_CONNECTION_STATE_SUFFIX,
     FAN_ELECTRIC_POWER_SUFFIX, FAN_POWER_SUFFIX, FAN_POWER_W_SUFFIX, GAS_POWER_SUFFIX,
     HP_CAPACITY_SUFFIX, HVAC_DUCT_LOSSES_COL, LATENT_GAINS_SUFFIX, MAIN_POWER_SUFFIX,
     MIN_OFF_TIME_SUFFIX, MIN_ON_TIME_SUFFIX, MODE_SUFFIX, PAN_HEATER_POWER_SUFFIX,
@@ -1094,6 +1094,7 @@ fn resolve_v8_columns(
     const HP_HEATER: &[(&str, &str, RecordedValue)] = &[
         (tk::SUPPLY_AIR_TEMP_C, SUPPLY_AIR_TEMP_SUFFIX, State),
         (tk::PAN_HEATER_KW, PAN_HEATER_POWER_SUFFIX, Flow),
+        (tk::CRANKCASE_KW, CRANKCASE_POWER_SUFFIX, Flow),
         (tk::HP_CAPACITY_W, HP_CAPACITY_SUFFIX, Flow),
         (tk::ER_CAPACITY_W, ER_CAPACITY_SUFFIX, Flow),
     ];
@@ -1442,6 +1443,7 @@ mod tests {
 
     fn spec(name: &str, fuel: FuelType) -> EquipmentSpec {
         EquipmentSpec {
+            distribution_system_idref: None,
             instance_name: None,
             name: name.to_string(),
             fuel_type: fuel,
@@ -1846,16 +1848,19 @@ mod tests {
         let specs: Vec<EquipmentSpec> = vec![
             // HVAC with compressor (heat pump)
             EquipmentSpec {
+                distribution_system_idref: None,
                 instance_name: Some("ASHP Heater".to_string()),
                 ..spec("ASHP Heater", FuelType::Electric)
             },
             // PV
             EquipmentSpec {
+                distribution_system_idref: None,
                 instance_name: Some("PV".to_string()),
                 ..spec("PV", FuelType::Electric)
             },
             // EV
             EquipmentSpec {
+                distribution_system_idref: None,
                 instance_name: Some("EV".to_string()),
                 ..spec("EV", FuelType::Electric)
             },
@@ -1904,6 +1909,10 @@ mod tests {
         assert!(
             column_names.contains(&"ASHP Heater Pan Heater Power (kW)"),
             "missing pan heater power column"
+        );
+        assert!(
+            column_names.contains(&"ASHP Heater Crankcase Power (kW)"),
+            "missing crankcase heater power column"
         );
         assert!(
             column_names.contains(&"ASHP Heater Heat Pump Capacity (W)"),
@@ -1962,24 +1971,51 @@ mod tests {
             "missing min off time column"
         );
 
-        // Verify all 27 output-scope keys are accounted for.
+        // Every key bound by `resolve_v8_columns` must be registered in
+        // `OUTPUT_SCOPE_KEYS` so live v8 output columns cannot drift out of
+        // the output-scope registry.
+        let column_index = build_output_column_index(&schema);
+        for (instance, is_hvac, is_hp_heater, is_pv, is_ev) in [
+            ("ASHP Heater", true, true, false, false),
+            ("PV", false, false, true, false),
+            ("EV", false, false, false, true),
+        ] {
+            let (state_cols, flow_cols) = super::resolve_v8_columns(
+                instance,
+                &column_index,
+                is_hvac,
+                is_hp_heater,
+                is_pv,
+                is_ev,
+            );
+            for col in state_cols.iter().chain(flow_cols.iter()) {
+                assert!(
+                    tk::OUTPUT_SCOPE_KEYS.contains(&col.key.as_ref()),
+                    "v8 column key '{}' for '{}' is emitted to output but missing from OUTPUT_SCOPE_KEYS",
+                    col.key,
+                    instance
+                );
+            }
+        }
+
+        // Verify all 28 output-scope keys are accounted for.
         // 7 legacy (FAN_KW, SHR, DEFROST_CYCLE_STATE, BACKUP_ER_KW,
         //   RUNTIME_FRACTION, LATENT_GAINS_W, DUCT_LOSS_W)
         // + 4 setpoint chain
         // + 3 HVAC temps
         // + 4 compressor/fan detail
-        // + 3 HP detail
+        // + 4 HP detail
         // + 2 PV
         // + 2 EV
         // + 2 thermostat short-cycle protection
-        // = 27 total keys
+        // = 28 total keys
         //
         // 7 legacy output keys are verified by existing tests
         // (verbosity_7 tests for fan, SHR, defrost, ER, RTF, latent, duct).
-        // The 20 new keys are verified above.
+        // The 21 new keys are verified above.
         assert_eq!(
             tk::OUTPUT_SCOPE_KEYS.len(),
-            27,
+            28,
             "OUTPUT_SCOPE_KEYS length changed; ensure all are tested above"
         );
     }

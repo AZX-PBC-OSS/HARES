@@ -324,8 +324,8 @@ const MODE_HEATING_HP_AND_ER: f64 = 9.0;
 ///   The gas meter's Total equals the sum of the instances' gas columns
 ///   the same way.
 /// - Every heat-pump heater's metered electric decomposes exactly into
-///   its declared sub-meters: Main + ER + Fan + Pan Heater (the
-///   reverse-cycle defrost draw rides the compressor's Main; the
+///   its declared sub-meters: Main + ER + Fan + Pan Heater + Crankcase
+///   (the reverse-cycle defrost draw rides the compressor's Main; the
 ///   ground/water-source loop pump is not an air-source instance's
 ///   term, and the corpus holds none).
 /// - The cold-climate ASHP fixtures carry the Mode, ER Power, Defrost
@@ -1059,12 +1059,13 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
                 .get(&format!("{prefix} {suffix}"))
                 .ok_or_else(|| vec![format!("{}: no {suffix} column for '{prefix}'", fixture.id)])
         };
-        let (Ok(electric), Ok(main), Ok(er), Ok(fan), Ok(pan)) = (
+        let (Ok(electric), Ok(main), Ok(er), Ok(fan), Ok(pan), Ok(crankcase)) = (
             meter("Electric Power (kW)"),
             meter("Main Power (kW)"),
             meter("ER Power (kW)"),
             meter("Fan Power (kW)"),
             meter("Pan Heater Power (kW)"),
+            meter("Crankcase Power (kW)"),
         ) else {
             failures.push(format!(
                 "{}: the heat-pump meter columns for '{prefix}' are incomplete",
@@ -1073,9 +1074,17 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
             continue;
         };
         for row in 0..row_count {
-            let parts = [main, er, fan, pan].map(|c| c.get(row).copied().flatten());
-            let (Some(total_e), [Some(main_v), Some(er_v), Some(fan_v), Some(pan_v)]) =
-                (electric.get(row).copied().flatten(), parts)
+            let parts = [main, er, fan, pan, crankcase].map(|c| c.get(row).copied().flatten());
+            let (
+                Some(total_e),
+                [
+                    Some(main_v),
+                    Some(er_v),
+                    Some(fan_v),
+                    Some(pan_v),
+                    Some(crankcase_v),
+                ],
+            ) = (electric.get(row).copied().flatten(), parts)
             else {
                 failures.push(format!(
                     "{}: row {row}: null meter cell in '{prefix}'",
@@ -1085,7 +1094,7 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
             };
             sum_close(
                 total_e,
-                &[main_v, er_v, fan_v, pan_v],
+                &[main_v, er_v, fan_v, pan_v, crankcase_v],
                 &format!("{}: row {row}: '{prefix}' meter composition", fixture.id),
                 &mut failures,
             );

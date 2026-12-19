@@ -41,6 +41,7 @@ fn lighting_spec() -> EquipmentSpec {
         serde_json::Value::from(1.44e9),
     );
     EquipmentSpec {
+        distribution_system_idref: None,
         name: "Indoor Lighting".to_string(),
         instance_name: None,
         fuel_type: hares_types::FuelType::Electric,

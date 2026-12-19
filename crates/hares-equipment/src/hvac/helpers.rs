@@ -1242,6 +1242,7 @@ mod tests {
             "GF".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 equipment_id: Some(42),
                 zone_id: Some(7),
                 capacity_w: 10_000.0,
@@ -1284,6 +1285,7 @@ mod tests {
             "Z0".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(0),
                 capacity_w: 10_000.0,
                 afue: 0.96,
@@ -1305,6 +1307,7 @@ mod tests {
             "Z1".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(1),
                 capacity_w: 10_000.0,
                 afue: 0.96,
@@ -1325,6 +1328,7 @@ mod tests {
             "Z0".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 zone_id: Some(0),
                 capacity_w: 10_000.0,
                 afue: 0.96,
@@ -1365,6 +1369,7 @@ mod tests {
             "ZN".to_string(),
             "Gas Furnace".to_string(),
             GasFurnaceConfig {
+                design_airflow_m3_s: None,
                 zone_id: None,
                 capacity_w: 10_000.0,
                 afue: 0.96,

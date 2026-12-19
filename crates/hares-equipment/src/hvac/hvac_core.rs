@@ -406,6 +406,10 @@ pub struct HvacConfig {
     pub zone_id: Option<ZoneId>,
     pub shr: f64,
     pub fan_power_w_per_m3_s: f64,
+    /// Shared blower design airflow [m^3/s] used by the cubic affinity law.
+    /// `0.0` before the owning equipment init resolves it, which keeps a
+    /// direct-core caller on the linear fallback.
+    pub design_airflow_m3_s: f64,
     pub duct_dse: f64,
     /// Zone where duct losses are deposited (e.g. attic, garage, basement).
     /// `None` means duct losses are unrecoverable (lost to outdoors).
@@ -696,6 +700,7 @@ impl HvacEquipment {
                 zone_id,
                 shr: 1.0,
                 fan_power_w_per_m3_s: DEFAULT_FAN_POWER_W_PER_M3_S,
+                design_airflow_m3_s: 0.0,
                 duct_dse: 1.0,
                 duct_zone_id: None,
                 basement_heat_frac: 0.0,
