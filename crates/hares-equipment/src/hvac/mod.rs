@@ -22,6 +22,7 @@ pub mod heat_pump_config;
 pub mod heating_config;
 pub(crate) mod helpers;
 pub(super) mod hvac_core;
+pub(super) mod ideal_cooling;
 pub mod ideal_hvac;
 pub(super) mod latent_degradation;
 pub mod oa_damper;

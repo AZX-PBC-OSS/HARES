@@ -1604,9 +1604,10 @@ fn partial_fraction_room_ac_conserves_served_cooling_and_moisture() {
         );
 
         // The unserved 0.6 share condenses against the 10 C ideal supply air:
-        // its sensible share is the unserved fraction of the full solved load
-        // and its latent share removes exactly the moisture the moisture
-        // solver attributes to it, without double counting the served coil.
+        // its sensible share is the unserved fraction of the full solved
+        // net-sensible load, and its latent share removes exactly the moisture
+        // the moisture solver attributes to it, without double counting the
+        // served coil.
         let residual_sensible_w = partial
             .thermal_solver()
             .component_gains()
@@ -1616,12 +1617,13 @@ fn partial_fraction_room_ac_conserves_served_cooling_and_moisture() {
             "the partial cooling residual must deliver sensible cooling: \
              residual={residual_sensible_w}"
         );
-        let expected_residual_sensible_w = 0.6 * (full_sensible + full_latent);
+        let expected_residual_sensible_w = 0.6 * full_sensible;
         assert!(
             (residual_sensible_w - expected_residual_sensible_w).abs()
                 <= 1e-9 * expected_residual_sensible_w.abs(),
-            "the residual sensible share must be the unserved 0.6 of the solved coil load: \
-             residual={residual_sensible_w}, expected={expected_residual_sensible_w}"
+            "the residual sensible share must be the unserved 0.6 of the solved net-sensible load: \
+             residual={residual_sensible_w}, expected={expected_residual_sensible_w}, \
+             full_sensible={full_sensible}, full_latent={full_latent}, full_thermal={full_thermal}"
         );
         let pressure_pa = partial.latest_env().weather.pressure_pa();
         let residual_latent_w = expected_residual_latent_w(

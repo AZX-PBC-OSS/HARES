@@ -2650,13 +2650,23 @@ mod tests {
             + eq.telemetry().get(tk::COIL_LATENT_COOLING_W).unwrap_or(0.0);
         let served_w = eq.telemetry().get(tk::SENSIBLE_COOLING_W).unwrap_or(0.0)
             + eq.telemetry().get(tk::LATENT_COOLING_W).unwrap_or(0.0);
+        let zone_sensible_w = ports
+            .thermal
+            .iter()
+            .find(|thermal| thermal.zone == ZoneId(1))
+            .map(|thermal| thermal.sensible_gain_w)
+            .unwrap_or(f64::NAN);
         assert!(
-            (coil_w - 5_000.0).abs() < 1e-6,
-            "the wrapper must preserve the duct mapping and invert to 5000 W, got {coil_w} W"
+            (zone_sensible_w - (-4_000.0)).abs() < 1e-6,
+            "the served zone must receive the solved -4000 W net sensible, got {zone_sensible_w} W"
         );
         assert!(
-            (served_w - 4_000.0).abs() < 1e-6,
-            "the served zone must receive the solved 4000 W, got {served_w} W"
+            coil_w > 5_000.0,
+            "sub-unity SHR must need more than the 5000 W pre-DSE net sensible coil capacity, got {coil_w} W"
+        );
+        assert!(
+            (served_w - coil_w * 0.8).abs() < 1e-6,
+            "the wrapper must preserve the duct mapping: served coil cooling must be 0.8x the pre-DSE coil, got {served_w} W vs {coil_w} W"
         );
     }
 

@@ -680,27 +680,27 @@ const MULTI_SPEED_INTERPOLATED_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
 const VARIABLE_IDEAL_RESELECT_MOVES_CAPACITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x400e9ca16b3a6ccc,
+    0x400ea8503a4e3353,
     0x3ff0000000000000,
-    0x40946abc7311d680,
-    0x40564b26fecce4a9,
-    0x402bd0e54e7cf84a,
-    0x4027e4321dee253f,
-    0x3fc18732643b7bfe,
-    0x3ff0000000000000,
-    0x3fe293c492f8113a,
-    0x3ff0000000000000,
-    0x3ff0000000000000,
+    0x4099cd4a3f33f805,
+    0x4067f9e593964840,
+    0x402bf5d0b47a68d4,
+    0x402802230aa0f4ea,
+    0x3fc181fdf681807e,
+    0x4000000000000000,
+    0x3fd13b7cb33bee1e,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0b32ed36404cc6d,
-    0xc0afd8cef1b0847e,
-    0xc08cdcc4393dee08,
-    0x4095cf6ee2fea4cb,
-    0x407afa74f699c51e,
-    0xc0af2675b9ba1d59,
-    0xc08cdcc4393dee08,
-    0xbf3833ab164548ef,
+    0x3ff0000000000000,
+    0x3ff0000000000000,
+    0xc0b7f85ce4ac9974,
+    0xc0b447cf2c9cb242,
+    0xc091c17392b265d0,
+    0x409ccc86f1a6c10d,
+    0x408272b6633080e5,
+    0xc0b3880000000000,
+    0xc091c17392b265d0,
+    0xbf3dc6f3f1ed85fc,
 ];
 
 /// Every discrete speed-control mode must stay bit-for-bit on the
@@ -777,62 +777,59 @@ const VARIABLE_IDEAL_RESELECT_PRESERVES_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x4010000000000000,
     0x3ff0000000000000,
-    0x408f400000000000,
-    0x4044c1d78bfe7498,
-    0x402997ae9c1eeab0,
-    0x4025dbb9db697917,
-    0x3fc1bf980d0c6b44,
-    0x0000000000000000,
+    0x40958553f96a2026,
+    0x405cf0e9f431b33f,
+    0x4029bd945690b505,
+    0x4025fc1c2828767c,
+    0x3fc1baecb2842e8a,
+    0x3ff0000000000000,
+    0x3fe8191fa4f08e86,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0x3ff0000000000000,
-    0xc0aeecf8a1d0062e,
-    0xc0a731c64b095866,
-    0xc0901c7369ed4f34,
-    0x4090460ebc5ff3a5,
-    0x4073b31a71903964,
-    0xc0a6debeecd95e94,
-    0xc0901c7369ed4f34,
-    0xbf3b04e9da65d400,
+    0xc0b5119051995959,
+    0xc0b013c3a7d0c6cd,
+    0xc095c64146656564,
+    0x4097546298ad3b5a,
+    0x407d35416fa9af08,
+    0xc0af400000000000,
+    0xc095c64146656564,
+    0xbf4242278234c3b7,
 ];
 
 const VARIABLE_IDEAL_RESELECT_MOVES_DB_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x400e9c20950fa6df,
+    0x400ea8da6824b15e,
     0x3ff0000000000000,
-    0x408af3bc1b68bf3b,
-    0x404c5479e0ec88cb,
-    0x402bcf1ff7f30ff3,
-    0x4027e2c23651f453,
-    0x3fc187722d3c6402,
-    0x0000000000000000,
-    0x3fe61c4aa7a6c640,
+    0x40910ab437e346e0,
+    0x40602081dcc4eb93,
+    0x402bf53c0890e892,
+    0x402801a922811f04,
+    0x3fc182124381f95e,
     0x3ff0000000000000,
-    0x3ff0000000000000,
+    0x3fc4460656644ef6,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0a956ae187c4ddd,
-    0xc0a5033958031988,
-    0xc083131a9ff399e0,
-    0x408cb903b97787c8,
-    0x4071ba9dc2603e7e,
-    0xc0a491e7707f6765,
-    0xc083131a9ff399e0,
-    0xbf2ffd369fcc0cc7,
+    0x3ff0000000000000,
+    0x3ff0000000000000,
+    0xc0afa5e2d00cca77,
+    0xc0aaca081dcc4eb9,
+    0xc087778b403329dc,
+    0x40930ec4737be452,
+    0x407873b010b64596,
+    0xc0a9c80000000000,
+    0xc087778b403329dc,
+    0xbf33ad7a66d030fa,
 ];
 
-/// The ideal variable-speed path reselects its bracket from the solver's
-/// capacity request, so every reselection outcome must stay bit-for-bit
-/// on the always-solve baseline. Under the cubic blower affinity law the
-/// fan's shaft-heat delta-K depends on the stage airflow, so a reselected
-/// stage that changes capacity moves the entering dry-bulb and takes the
-/// wet-bulb re-solve; the exact half-ladder 4 kW request reselects the
-/// same point and keeps the first selection's wet-bulb bit for bit. A
-/// fan-heat math change can move that boundary, so re-pick the preserving
-/// request when re-baselining it.
+/// The ideal variable-speed path solves its net-sensible request into a
+/// bracket and evaluates every stage coil once, and each resulting step
+/// snapshot must stay bit-for-bit on the always-solve wet-bulb baseline.
+/// The scenarios cover the default fan, identity curves, and a high explicit
+/// fan where every stage's cubic fan shaft heat moves the entering dry-bulb
+/// off the zone temperature and takes the iterative wet-bulb solve.
 #[test]
 fn variable_speed_ideal_reselection_golden_parity() {
     let variable_cfg = |fan_power_w: Option<f64>| {
@@ -853,33 +850,30 @@ fn variable_speed_ideal_reselection_golden_parity() {
     let preserve_zone_c = 24.0 - hares_types::MIN_THERMOSTAT_BAND_C * 0.2 + 0.25;
     let reselects = &[
         (
-            "variable_ideal_reselect_moves_capacity",
+            "variable_ideal_default_fan",
             &variable,
             false,
             26.0,
             None,
             Some(-5_000.0),
-            true,
             &VARIABLE_IDEAL_RESELECT_MOVES_CAPACITY_GOLDEN,
         ),
         (
-            "variable_ideal_reselect_preserves",
+            "variable_ideal_identity_curves",
             &variable,
             true,
             preserve_zone_c,
             Some((0, 1.0)),
             Some(-4_000.0),
-            false,
             &VARIABLE_IDEAL_RESELECT_PRESERVES_GOLDEN,
         ),
         (
-            "variable_ideal_reselect_moves_dry_bulb",
+            "variable_ideal_high_fan",
             &variable_high_fan,
             false,
             26.0,
             None,
             Some(-3_300.0),
-            true,
             &VARIABLE_IDEAL_RESELECT_MOVES_DB_GOLDEN,
         ),
     ];
@@ -890,7 +884,6 @@ fn variable_speed_ideal_reselection_golden_parity() {
         zone_temp_c,
         expected_initial_selection,
         ideal_capacity_w,
-        expect_moved_dry_bulb,
         golden,
     ) in reselects
     {
@@ -904,61 +897,6 @@ fn variable_speed_ideal_reselection_golden_parity() {
             ideal_capacity_w,
         )
         .expect("cooling step must succeed");
-
-        // Verify directly whether the reselected stage moved the fan-warmed
-        // coil entering dry-bulb relative to the initial control selection so
-        // a future re-baseline cannot silently fold the moving branch back
-        // into the preserving branch.
-        let mut eq = AirConditioner::new(cfg.clone());
-        eq.init(cfg, &environment).unwrap();
-        eq.core.hvac.config.speed_control_mode = SpeedControlMode::VariableSpeedIdeal;
-        if identity_curves {
-            eq.core.hvac.config.biquadratic_coeffs = vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]; 8];
-        }
-        eq.core.hvac.runtime.duty_cycle = 1.0;
-        if let Some((speed_index, speed_frac)) = expected_initial_selection {
-            eq.core.hvac.runtime.last_speed_index = speed_index;
-            eq.core.hvac.runtime.last_speed_frac = speed_frac;
-        }
-        eq.update_control(&environment);
-        let initial_cap = eq
-            .core
-            .variable_speed_point(crate::hvac::SpeedSelection {
-                speed_index: eq.core.hvac.runtime.last_speed_index,
-                speed_frac: eq.core.hvac.runtime.last_speed_frac,
-                part_load_ratio: 1.0,
-            })
-            .0;
-        let zone =
-            super::super::lookup_zone(&environment, eq.core.hvac.config.served_zone().unwrap())
-                .unwrap();
-        let zone_wb_c =
-            hares_physics::psychrometrics::zone_wet_bulb_c(zone, environment.weather.pressure_pa());
-        let (_, initial_db) = eq
-            .core
-            .coil_entering_flow_and_db(initial_cap, zone, &environment);
-        let initial_wb = CoolingCore::coil_entering_wb(initial_db, zone_wb_c, zone, &environment);
-        let (reselection, _) = eq.core.hvac.curve_corrected_selection(
-            false,
-            ideal_capacity_w.expect("reselection scenarios supply an ideal capacity"),
-            initial_wb,
-            eq.core.source_temp.compute(&environment),
-            eq.core.flow_fraction_correction,
-        );
-        let reselected_cap = eq.core.variable_speed_point(reselection).0;
-        let (_, reselected_db) =
-            eq.core
-                .coil_entering_flow_and_db(reselected_cap, zone, &environment);
-        let moved_dry_bulb = reselected_db.to_bits() != initial_db.to_bits();
-        assert_eq!(
-            moved_dry_bulb,
-            expect_moved_dry_bulb,
-            "{label}: expected reselected coil entering dry-bulb moved={expect_moved_dry_bulb} \
-             (initial_cap={initial_cap}, initial_db={:#018x}, reselected_cap={reselected_cap}, reselected_db={:#018x})",
-            initial_db.to_bits(),
-            reselected_db.to_bits()
-        );
-
         assert_step_matches_golden(&snapshot, golden, label);
     }
 }

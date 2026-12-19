@@ -29,7 +29,7 @@ const ADP_COLD_LIMIT_C: f64 = -100.0;
 const ADP_HOT_LIMIT_C: f64 = 200.0;
 
 /// Result of the SHR coil calculation, carrying all psychrometric coil state.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct CoilResult {
     pub shr: f64,
     /// Apparatus dew point temperature [°C].
