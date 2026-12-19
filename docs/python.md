@@ -1758,6 +1758,79 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-19: Room AC partial-fraction cooling, residual 10 C condensation,
+  and class-wide cooling ideal-capacity inversion. A virtual cooling residual
+  now condenses against a 10 C supply-air state (`hvac.rb:1445-1464`,
+  `HVAC::SmallTempDiff` 1e-5 K), writing the matching moisture mass flow to
+  the zone humidity port when a matching declared humidity accumulator is
+  present so both `HumiditySolver` branches conserve moisture exactly;
+  heating residuals remain sensible-only. `ControlSignal::IdealCapacity`
+  stays signed post-DSE served-zone net sensible watts, and all six DX cooling
+  classes plus `IdealHvac` invert it piecewise-analytically across
+  single-speed cycling, variable-speed ideal (exact bracket root of
+  `N(f) = request` with `T = b(f)`), and discrete multi-stage ideal modes
+  using the cubic blower affinity law and the post-economizer compressor
+  runtime fraction; `IdealHvac` applies the same `shr - rated_eir *
+  fan_power_ratio` inversion in `step_inner` for ideal-capacity cooling, and
+  its `THERMAL_OUTPUT_W` is fan-inclusive (`coil_w + fan_heat_w`). `IdealHvac`
+  checkpoints persist the source step's delivered capacity, fan heat,
+  operating mode, and runtime ideal-capacity mode, so restore reproduces both
+  ideal and curve-corrected non-ideal delivery. Room AC no longer adds a
+  phantom separate blower draw by default: absent
+  `RoomAcConfig.fan_power_w_per_m3_s` now initializes to `0.0`, while an
+  explicit validated SI override remains available. `CHECKPOINT_VERSION` stays
+  `36`, `AC_CHECKPOINT_VERSION` stays `7`,
+  `IDEAL_HVAC_CHECKPOINT_VERSION` advances from `2` to `3` because restored
+  cooling requests switched from gross coil capacity to target-filtered
+  net-sensible served-zone demand and checkpoints now carry the source step's
+  delivered output and mode, `DefaultsDigest` is unchanged, and the Python API
+  and stubs are unchanged. Standalone `PermanentSpa` resolution
+  fails closed on simultaneous `AttachedToPool` and direct loads, rejects
+  any unresolvable declared pump or heater load, and reports direct-load
+  failures with the direct-load path.
+
+  Eight golden manifests re-captured cleanly with `git_dirty=false`:
+  `consumer_shape_900s` (cooling 3299.0977 to 3326.9990 kWh, gross
+  12140.6761 to 12153.7531 kWh, cooling COP 2.3887 to 2.3863, seasonal EER
+  8.1505 to 8.1423),
+  `der_pv_battery_900s` (cooling 2.5873 to 2.5985 kWh, gross 159.3634 to
+  159.3671 kWh, cooling COP 2.7608 to 2.7619, seasonal EER 9.4203 to 9.4241),
+  `der_pv_battery_ev_900s` (cooling 20.1643 to 20.4241 kWh, heating 8.0734
+  to 8.0806 kWh, gross 231.4868 to 231.6014 kWh, cooling COP 2.6959 to
+  2.6911, seasonal EER 9.1989 to 9.1823),
+  `economizer_shoulder_season` (cooling 21.8329 to 22.3350 kWh, heating
+  226.4815 to 226.7326 kWh, gross 344.8185 to 344.8993 kWh, cooling COP
+  1.5306 to 1.5583, seasonal EER 5.2225 to 5.3173),
+  `fleet_same_offset_300s` (home 0 cooling 3.9120 to 4.3523 kWh, gross
+  36.5633 to 36.6002 kWh, cooling COP 1.6636 to 1.8226; home 1 cooling
+  21.8445 to 23.1121 kWh, gross 47.8327 to 47.4467 kWh, cooling COP 1.5897
+  to 1.7306; home 2 cooling 8.6778 to 10.1748 kWh, gross 39.3725 to 39.7078
+  kWh, cooling COP 1.5741 to 1.7400; heating rises slightly on all three),
+  `full_year_900s_dst` under `-F dst` (heating 10163.8604 to 10168.6002
+  kWh, cooling 411.7567 to 422.0161 kWh, gross 11090.5451 to 11097.4653
+  kWh, cooling COP 2.6868 to 2.6820, comfort 8671.5 to 8677.0 h, unmet
+  88.5 to 83.0 h), `full_year_hourly` (cooling 624.3959 to 642.0140 kWh,
+  heating 8336.6529 to 8337.5601 kWh, duct loss 2056.3924 to 2052.5664
+  kWh, gross 9225.1502 to 9233.0695 kWh, cooling COP 1.3079 to 1.3234,
+  seasonal EER 4.4629 to 4.5156, comfort 8441.0 to 8552.0 h, unmet 319.0 to
+  208.0 h), and `resstock_2025_fleet` (aggregate `Room AC Electric Power
+  (kW)`, `HVAC Cooling End Use Electric Power (kW)`, `Temperature - Indoor
+  (C)`, `Unmet HVAC Load (C)`, `Total Electric Power (kW)`, `Total Reactive
+  Power (kVAR)`, and the coupled water-heating columns re-capture; the
+  `Time`, weather, and other end-use columns stay bitwise identical). The
+  four zero-cooling manifests (`fleet_mixed_offset`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`, and
+  `weather_wrap_900s`) stay bitwise identical in the default `compare-all`
+  run; `-F dst` selects only `full_year_900s_dst`, which re-captures as
+  listed above.
+  On the OCHRE parity corpus all 13 Rust fixtures and the Python 48 h trace
+  pass unchanged, and the Rust `whole_step_allocation` test reports zero
+  hot-step allocations. See `docs/PHYSICS_DECISIONS.md`, "Cooling
+  ideal-capacity inversion closes net sensible demand across every DX
+  class" and "Room AC nameplate ratings include the fans, so the separate
+  blower defaults to zero", and `docs/alignment/DIVERGENCES.md` D-035,
+  D-036, D-060, D-061, and D-062.
+
 - 2026-12-18: Unified air-source heat pump defrost physics and the HPXML
   timed reverse-cycle defrost policy. Reverse-cycle defrost evaluates one
   shared EIR modifier for both `Timed` and `OnDemand`: `defrost_eir_coeffs:
@@ -2357,10 +2430,11 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `Standby` across `apply_control` and `refresh_ideal_capacity_staging`),
   and the unserved `1 - F` share is injected onto the dedicated
   `ResidualIdealHvac` category when the real systems deliver and at least
-  one sits on an energized, non-islanded bus. The residual is
-  sensible-only: there is no ideal moisture-demand solve, so each real
-  unit's latent delivery follows its own coil physics and the virtual
-  remainder carries no latent. A single full-fraction system keeps the
+  one sits on an energized, non-islanded bus. At that change the residual
+  was sensible-only: there was no ideal moisture-demand solve, so each
+  real unit's latent delivery followed its own coil physics and the
+  virtual remainder carried no latent (the 2026-12-19 entry above adds the
+  current 10 C residual condensation). A single full-fraction system keeps the
   untouched legacy path bit for bit. Fraction-aware autosizing now scales
   the raw zone design heating, cooling, and backup loads by the axis
   fraction before ACCA Manual S oversizing and `<AutosizingLimits>`

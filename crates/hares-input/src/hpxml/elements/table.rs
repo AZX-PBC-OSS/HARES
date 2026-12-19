@@ -1689,7 +1689,7 @@ pub static HAS_FLUE_OR_CHIMNEY_IN_CONDITIONED_SPACE: HpxmlElement = HpxmlElement
 /// the `<Heater>` element the parser reads under its parent
 pub static HEATER: HpxmlElement = HpxmlElement {
     name: "Heater",
-    context: "BuildingDetails/HotTubs/HotTub/Heater | BuildingDetails/Pools/Pool/Heater",
+    context: "BuildingDetails/HotTubs/HotTub/Heater | BuildingDetails/Pools/Pool/Heater | BuildingDetails/Spas/PermanentSpa/Heater",
     unit: None,
     description: "the <Heater> element the parser reads under its parent",
 };
@@ -2505,7 +2505,7 @@ pub static POOLS: HpxmlElement = HpxmlElement {
 /// the `<Pump>` element the parser reads under its parent
 pub static PUMP: HpxmlElement = HpxmlElement {
     name: "Pump",
-    context: "BuildingDetails/Pools/Pool/Pumps/Pump | BuildingDetails/HotTubs/HotTub/Pumps/Pump",
+    context: "BuildingDetails/Pools/Pool/Pumps/Pump | BuildingDetails/HotTubs/HotTub/Pumps/Pump | BuildingDetails/Spas/PermanentSpa/Pumps/Pump",
     unit: None,
     description: "the <Pump> element the parser reads under its parent",
 };
@@ -2513,7 +2513,7 @@ pub static PUMP: HpxmlElement = HpxmlElement {
 /// the `<Pumps>` element the parser reads under its parent
 pub static PUMPS: HpxmlElement = HpxmlElement {
     name: "Pumps",
-    context: "BuildingDetails/Pools/Pool/Pumps | BuildingDetails/HotTubs/HotTub/Pumps",
+    context: "BuildingDetails/Pools/Pool/Pumps | BuildingDetails/HotTubs/HotTub/Pumps | BuildingDetails/Spas/PermanentSpa/Pumps",
     unit: None,
     description: "the <Pumps> element the parser reads under its parent",
 };

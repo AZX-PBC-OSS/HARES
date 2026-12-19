@@ -6,11 +6,17 @@
 use std::time::Duration;
 
 use hares_types::{
-    ControlSignal, DRLevel, EnvironmentState, OperatingMode, PortSlots, telemetry_keys as tk,
+    ControlSignal, DRLevel, EnvironmentState, OperatingMode, PortSlots, ZoneId,
+    telemetry_keys as tk,
 };
 
+use super::super::tests::{
+    IndependentStage, independent_delivery_w, independent_economizer_terms,
+    independent_ideal_stages,
+};
 use super::super::{AirConditioner, CoolingCore, PerformanceResult, SpeedControlMode};
 use super::{ac_config, make_env, make_ports};
+use crate::hvac::oa_damper::{EconomizerConfig, OaDamperConfig};
 use crate::{CentralAirConditionerConfig, DuctConfig, Equipment, EquipmentConfig};
 
 const TOP_FAN_POWER_W: f64 = 150.0;
@@ -141,74 +147,41 @@ fn delivered_cooling_w(perf: &PerformanceResult) -> f64 {
     perf.sensible_cooling_w + perf.latent_cooling_w
 }
 
-struct BracketAirflows {
-    nominal_low_w: f64,
-    nominal_high_w: f64,
-    corrected_low_w: f64,
-    corrected_high_w: f64,
+/// Evaluate the configured stage ladder independently from the stage table,
+/// curve coefficients, and coil physics: curve-corrected capacity, full-on
+/// SHR and cubic blower power per stage.
+fn evaluated_stages(cfg: &EquipmentConfig, env: &EnvironmentState) -> Vec<IndependentStage> {
+    let mut core = CoolingCore::new(cfg.clone(), false);
+    core.init(cfg, env).expect("the cooling core initialises");
+    independent_ideal_stages(env, &core)
 }
 
-/// The capacity-weighted stage SHR the bracket must produce at its blended
-/// entering air. The cubic fan affinity law makes the fan shaft-heat rise
-/// depend on the metered stage-blended fan power at the bracket's blended
-/// airflow, so the two stage coils share that entering dry-bulb rather than
-/// the endpoint stages' own.
-fn expected_blended_shr(
-    core: &CoolingCore,
-    env: &EnvironmentState,
-    stage_index: usize,
-    flows: BracketAirflows,
-    speed_frac: f64,
-) -> f64 {
-    use hares_physics::{
-        air_properties::moist_air_density_kg_m3, psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K,
-    };
-
-    let zone = &env.zones[0];
-    let blended_nominal_w = if speed_frac > 0.0 {
-        flows.nominal_low_w * (1.0 - speed_frac) + flows.nominal_high_w * speed_frac
+/// Net-sensible delivery of a discrete bracket at weight `f` (no economizer,
+/// unit startup multiplier and unitary capacity limit).
+fn bracket_net_sensible_w(stages: &[IndependentStage], lo: usize, hi: usize, f: f64) -> f64 {
+    let low = stages[lo];
+    let high = stages[hi];
+    let capacity_w = (1.0 - f) * low.capacity_w + f * high.capacity_w;
+    let shr = if capacity_w > 0.0 {
+        ((1.0 - f) * low.shr * low.capacity_w + f * high.shr * high.capacity_w) / capacity_w
     } else {
-        flows.nominal_low_w
+        1.0
     };
-    let top_capacity_w = core
-        .hvac
-        .config
-        .cooling_capacities_w
-        .iter()
-        .copied()
-        .fold(0.0, f64::max);
-    let blended_fan_power_w = (1.0 - speed_frac)
-        * stage_fan_power_w(flows.nominal_low_w, top_capacity_w)
-        + speed_frac * stage_fan_power_w(flows.nominal_high_w, top_capacity_w);
-    let blended_flow_m3_s = core.hvac.airflow_m3_s_for_capacity_w(blended_nominal_w);
-    let rho = moist_air_density_kg_m3(
-        env.weather.pressure_kpa * 1000.0,
-        zone.temperature_c,
-        zone.humidity_ratio,
+    let fan_w = (1.0 - f) * low.blower_fan_w + f * high.blower_fan_w;
+    independent_delivery_w(capacity_w, shr, 0.0, fan_w)
+}
+
+/// Net-sensible delivery of Stage 0 cycling at duty `p`.
+fn cycling_net_sensible_w(stage: IndependentStage, p: f64) -> f64 {
+    independent_delivery_w(stage.capacity_w * p, stage.shr, 0.0, stage.blower_fan_w * p)
+}
+
+fn assert_net_sensible_closes(perf: &PerformanceResult, request_w: f64, label: &str) {
+    let net_sensible_w = perf.sensible_cooling_w - perf.fan_w;
+    assert!(
+        (net_sensible_w - request_w).abs() < 1e-6,
+        "{label}: net sensible delivery must close on {request_w} W, got {net_sensible_w} W"
     );
-    let entering_db_c = zone.temperature_c
-        + blended_fan_power_w / (blended_flow_m3_s * rho * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0);
-    let stage_shr = |stage: usize, capacity_w: f64, nominal_w: f64| -> f64 {
-        super::super::calculate_shr(
-            entering_db_c,
-            zone.humidity_ratio,
-            env.weather.pressure_kpa,
-            capacity_w,
-            core.hvac.airflow_m3_s_for_capacity_w(nominal_w),
-            core.ao_for_speed(stage),
-        )
-        .expect("the stage coil solve succeeds")
-        .shr
-    };
-    let shr_low = stage_shr(stage_index, flows.corrected_low_w, flows.nominal_low_w);
-    let shr_high = stage_shr(
-        stage_index + 1,
-        flows.corrected_high_w,
-        flows.nominal_high_w,
-    );
-    (flows.corrected_low_w * (1.0 - speed_frac) * shr_low
-        + flows.corrected_high_w * speed_frac * shr_high)
-        / (flows.corrected_low_w * (1.0 - speed_frac) + flows.corrected_high_w * speed_frac)
 }
 
 /// Two-stage discrete modes blend adjacent stages extensively at mid-bracket:
@@ -220,180 +193,150 @@ fn discrete_two_stage_modes_blend_mid_bracket_extensively_across_timesteps() {
     let capacities_w = [4_000.0, 8_000.0];
     let eirs = [0.25, 0.40];
     let shrs = [0.80, 0.60];
-    let request_w = 6_000.0;
-    let low_request_w = capacities_w[0];
-    let high_request_w = capacities_w[1];
 
     for mode in DISCRETE_MODES {
         let cfg =
             discrete_stage_config(mode, &capacities_w, &eirs, &shrs, Some(NON_UNITY_PLF_CURVE));
-
-        // The bracket's full-on stage SHRs are observable at the two stage
-        // endpoints; the mid-bracket SHR must be their capacity-weighted
-        // combination rather than their intensive mean.
-        let (_, low_perf) = run_ideal_request(&cfg, &env, low_request_w, 15.0);
-        let (_, high_perf) = run_ideal_request(&cfg, &env, high_request_w, 15.0);
-        let shr_lo = low_perf.shr;
-        let shr_hi = high_perf.shr;
-        assert!(
-            (shr_hi - shr_lo).abs() > 0.05,
-            "{mode:?}: fixture stages must differ for the extensive blend to be observable: \
-             shr_lo={shr_lo}, shr_hi={shr_hi}"
-        );
-        let intensive_shr = 0.5 * (shr_lo + shr_hi);
-
+        let stages = evaluated_stages(&cfg, &env);
+        let request_w = bracket_net_sensible_w(&stages, 0, 1, 0.5);
+        let seg_f = 0.5;
+        let capacity_w = (1.0 - seg_f) * stages[0].capacity_w + seg_f * stages[1].capacity_w;
+        let weighted_shr = ((1.0 - seg_f) * stages[0].shr * stages[0].capacity_w
+            + seg_f * stages[1].shr * stages[1].capacity_w)
+            / capacity_w;
         let expected_compressor_w =
-            0.5 * capacities_w[0] * eirs[0] + 0.5 * capacities_w[1] * eirs[1];
-        let expected_fan_w = 0.5
-            * (stage_fan_power_w(capacities_w[0], capacities_w[1])
-                + stage_fan_power_w(capacities_w[1], capacities_w[1]));
+            (1.0 - seg_f) * capacities_w[0] * eirs[0] + seg_f * capacities_w[1] * eirs[1];
+        let expected_fan_w = (1.0 - seg_f) * stage_fan_power_w(capacities_w[0], capacities_w[1])
+            + seg_f * stage_fan_power_w(capacities_w[1], capacities_w[1]);
 
         for dt_min in [5.0, 15.0, 60.0] {
             let (core, perf) = run_ideal_request(&cfg, &env, request_w, dt_min);
-            let weighted_shr = expected_blended_shr(
-                &core,
-                &env,
-                0,
-                BracketAirflows {
-                    nominal_low_w: capacities_w[0],
-                    nominal_high_w: capacities_w[1],
-                    corrected_low_w: capacities_w[0],
-                    corrected_high_w: capacities_w[1],
-                },
-                0.5,
-            );
-            assert!(
-                (weighted_shr - intensive_shr).abs() > 1e-3,
-                "{mode:?}: the fixture must distinguish capacity-weighted from intensive SHR"
-            );
+            let label = format!("{mode:?} dt={dt_min}min");
             assert_eq!(
                 core.hvac.runtime.last_speed_index, 0,
-                "{mode:?} dt={dt_min}min: a 6000 W request on [4000, 8000] W brackets at stage 0"
+                "{label}: the midpoint request must bracket at stage 0"
             );
             assert!(
                 (core.hvac.runtime.last_speed_frac - 0.5).abs() < 1e-12,
-                "{mode:?} dt={dt_min}min: expected bracket weight 0.5, got {}",
+                "{label}: expected bracket weight 0.5, got {}",
                 core.hvac.runtime.last_speed_frac
             );
             assert!(
                 (core.hvac.runtime.duty_cycle - 1.0).abs() < 1e-12,
-                "{mode:?} dt={dt_min}min: mid-bracket PLR must be 1.0, got {}",
+                "{label}: mid-bracket PLR must be 1.0, got {}",
                 core.hvac.runtime.duty_cycle
             );
             assert_eq!(
                 core.hvac.runtime.plf_state, 1.0,
-                "{mode:?} dt={dt_min}min: full-on discrete stage switching must hold PLF at 1.0 \
-                 even when the resolved PLR curve evaluates to 0.9 at PLR 1.0"
+                "{label}: full-on discrete stage switching must hold PLF at 1.0"
             );
             assert!(
                 (perf.rtf - 1.0).abs() < 1e-12,
-                "{mode:?} dt={dt_min}min: mid-bracket RTF must be 1.0, got {}",
+                "{label}: mid-bracket RTF must be 1.0, got {}",
                 perf.rtf
             );
-            let delivered_w = delivered_cooling_w(&perf);
+            assert_net_sensible_closes(&perf, request_w, &label);
             assert!(
-                (delivered_w - request_w).abs() < 1e-9,
-                "{mode:?} dt={dt_min}min: extensive delivery must equal the 6000 W request, \
-                 got {delivered_w}"
+                (delivered_cooling_w(&perf) - capacity_w).abs() < 1e-9,
+                "{label}: total coil capacity must be the extensive stage blend {capacity_w} W, got {}",
+                delivered_cooling_w(&perf)
             );
             assert!(
                 (perf.compressor_w - expected_compressor_w).abs() < 1e-9,
-                "{mode:?} dt={dt_min}min: extensive compressor power must be \
-                 {expected_compressor_w} W, got {}",
+                "{label}: extensive compressor power must be {expected_compressor_w} W, got {}",
                 perf.compressor_w
             );
             assert!(
                 (perf.fan_w - expected_fan_w).abs() < 1e-9,
-                "{mode:?} dt={dt_min}min: blended stage fan power must be {expected_fan_w} W, \
-                 got {}",
+                "{label}: blended stage fan power must be {expected_fan_w} W, got {}",
                 perf.fan_w
             );
             assert!(
                 (perf.shr - weighted_shr).abs() < 1e-12,
-                "{mode:?} dt={dt_min}min: capacity-weighted SHR must be {weighted_shr}, \
-                 got {}",
+                "{label}: capacity-weighted SHR must be {weighted_shr}, got {}",
                 perf.shr
             );
             assert!(
-                (perf.sensible_cooling_w - delivered_w * weighted_shr).abs() < 1e-9,
-                "{mode:?} dt={dt_min}min: sensible delivery must be the extensive stage sum"
+                (perf.sensible_cooling_w - capacity_w * weighted_shr).abs() < 1e-9,
+                "{label}: sensible delivery must be the extensive stage sum"
             );
             assert!(
-                (perf.latent_cooling_w - delivered_w * (1.0 - weighted_shr)).abs() < 1e-9,
-                "{mode:?} dt={dt_min}min: latent delivery must be the extensive stage sum"
+                (perf.latent_cooling_w - capacity_w * (1.0 - weighted_shr)).abs() < 1e-9,
+                "{label}: latent delivery must be the extensive stage sum"
             );
         }
     }
 }
 
 /// Below Stage 0 the discrete ideal bracket cycles on its low stage: PLR is
-/// the request over the Stage 0 corrected capacity, the Stage 0 PLF curve
-/// applies, and the fan draw is Stage 0 full-on fan times PLR.
+/// the net-sensible request over Stage 0's full-on net sensible, the Stage 0
+/// PLF curve applies, and the fan draw is Stage 0 full-on fan times PLR.
 #[test]
 fn discrete_modes_cycle_below_stage_zero_across_timesteps() {
     let env = make_env(26.0, 900);
     let capacities_w = [4_000.0, 8_000.0];
     let eirs = [0.25, 0.40];
     let shrs = [0.80, 0.60];
-    let request_w = 2_000.0;
 
     for mode in DISCRETE_MODES {
         let cfg =
             discrete_stage_config(mode, &capacities_w, &eirs, &shrs, Some(NON_UNITY_PLF_CURVE));
-        let (_, stage_zero_perf) = run_ideal_request(&cfg, &env, capacities_w[0], 15.0);
-        let expected_shr = stage_zero_perf.shr;
+        let stages = evaluated_stages(&cfg, &env);
+        let stage0 = stages[0];
+        let target_plr = 0.5_f64;
+        let request_w = cycling_net_sensible_w(stage0, target_plr);
+        let expected_shr = stage0.shr;
         let expected_plf = 0.75;
-        let expected_plr = request_w / capacities_w[0];
+        let expected_plr = target_plr;
+        let expected_total_w = stage0.capacity_w * expected_plr;
         let expected_fan_w = stage_fan_power_w(capacities_w[0], capacities_w[1]) * expected_plr;
 
         for dt_min in [5.0, 15.0, 60.0] {
             let (core, perf) = run_ideal_request(&cfg, &env, request_w, dt_min);
+            let label = format!("{mode:?} dt={dt_min}min");
             assert_eq!(
                 core.hvac.runtime.last_speed_index, 0,
-                "{mode:?} dt={dt_min}min: below Stage 0 must hold stage 0"
+                "{label}: below Stage 0 must hold stage 0"
             );
             assert_eq!(
                 core.hvac.runtime.last_speed_frac, 0.0,
-                "{mode:?} dt={dt_min}min: below Stage 0 must hold bracket weight 0.0"
+                "{label}: below Stage 0 must hold bracket weight 0.0"
             );
             assert!(
                 (core.hvac.runtime.duty_cycle - expected_plr).abs() < 1e-12,
-                "{mode:?} dt={dt_min}min: PLR must be request / C0 = {expected_plr}, got {}",
+                "{label}: PLR must be {expected_plr}, got {}",
                 core.hvac.runtime.duty_cycle
             );
             assert!(
                 (core.hvac.runtime.plf_state - expected_plf).abs() < 1e-12,
-                "{mode:?} dt={dt_min}min: Stage 0 PLF curve at PLR 0.5 must be \
-                 {expected_plf}, got {}",
+                "{label}: Stage 0 PLF curve at PLR 0.5 must be {expected_plf}, got {}",
                 core.hvac.runtime.plf_state
             );
             assert!(
                 (perf.rtf - expected_plr / expected_plf).abs() < 1e-12,
-                "{mode:?} dt={dt_min}min: RTF must be PLR / PLF, got {}",
+                "{label}: RTF must be PLR / PLF, got {}",
                 perf.rtf
             );
+            assert_net_sensible_closes(&perf, request_w, &label);
             let delivered_w = delivered_cooling_w(&perf);
             assert!(
-                (delivered_w - request_w).abs() < 1e-9,
-                "{mode:?} dt={dt_min}min: cycling delivery must equal the 2000 W request, \
-                 got {delivered_w}"
+                (delivered_w - expected_total_w).abs() < 1e-9,
+                "{label}: cycling total coil capacity must be {expected_total_w} W, got {delivered_w}"
             );
             let expected_compressor_w = delivered_w * eirs[0] / expected_plf;
             assert!(
                 (perf.compressor_w - expected_compressor_w).abs() < 1e-9,
-                "{mode:?} dt={dt_min}min: cycling compressor power must be \
-                 {expected_compressor_w} W, got {}",
+                "{label}: cycling compressor power must be {expected_compressor_w} W, got {}",
                 perf.compressor_w
             );
             assert!(
                 (perf.fan_w - expected_fan_w).abs() < 1e-9,
-                "{mode:?} dt={dt_min}min: fan draw must be F0 * PLR = {expected_fan_w} W, \
-                 got {}",
+                "{label}: fan draw must be F0 * PLR = {expected_fan_w} W, got {}",
                 perf.fan_w
             );
             assert!(
                 (perf.shr - expected_shr).abs() < 1e-12,
-                "{mode:?} dt={dt_min}min: below Stage 0 must evaluate the Stage 0 coil SHR"
+                "{label}: below Stage 0 must evaluate the Stage 0 coil SHR"
             );
         }
     }
@@ -416,18 +359,26 @@ fn discrete_stage_zero_boundary_runs_full_on_without_power_step() {
         Some(NON_UNITY_PLF_CURVE),
     );
 
-    let (core, perf) = run_ideal_request(&cfg, &env, 4_000.0, 15.0);
+    let stages = evaluated_stages(&cfg, &env);
+    let stage0 = stages[0];
+    let stage0_full_net_w = cycling_net_sensible_w(stage0, 1.0);
+    let (core, perf) = run_ideal_request(&cfg, &env, stage0_full_net_w, 15.0);
 
     assert_eq!(core.hvac.runtime.last_speed_index, 0);
     assert_eq!(core.hvac.runtime.last_speed_frac, 0.0);
     assert_eq!(core.hvac.runtime.duty_cycle, 1.0);
     assert_eq!(core.hvac.runtime.plf_state, 1.0);
     assert_eq!(perf.rtf, 1.0);
-    assert!((delivered_cooling_w(&perf) - 4_000.0).abs() < 1e-9);
-    assert!((perf.compressor_w - 4_000.0 * 0.25).abs() < 1e-9);
+    assert!((delivered_cooling_w(&perf) - stage0.capacity_w).abs() < 1e-9);
+    assert!(
+        (perf.compressor_w - stage0.capacity_w * 0.25).abs() < 1e-9,
+        "Stage 0 full-on compressor power must be C0 * 0.25, got {} W",
+        perf.compressor_w
+    );
     assert!((perf.fan_w - stage_fan_power_w(4_000.0, 8_000.0)).abs() < 1e-9);
+    assert_net_sensible_closes(&perf, stage0_full_net_w, "stage0 full-on");
 
-    let (above_core, above_perf) = run_ideal_request(&cfg, &env, 4_000.001, 15.0);
+    let (above_core, above_perf) = run_ideal_request(&cfg, &env, stage0_full_net_w + 0.001, 15.0);
     assert_eq!(above_core.hvac.runtime.plf_state, 1.0);
     assert!(
         above_perf.compressor_w >= perf.compressor_w
@@ -445,9 +396,11 @@ fn discrete_stage_zero_boundary_runs_full_on_without_power_step() {
         &[0.80, 0.60],
         Some(NORMALIZED_PLF_CURVE),
     );
-    let (_, norm_below) = run_ideal_request(&norm_cfg, &env, 4_000.0 - 0.001, 15.0);
-    let (_, norm_at) = run_ideal_request(&norm_cfg, &env, 4_000.0, 15.0);
-    let (_, norm_above) = run_ideal_request(&norm_cfg, &env, 4_000.0 + 0.001, 15.0);
+    let norm_stages = evaluated_stages(&norm_cfg, &env);
+    let norm_full_net_w = cycling_net_sensible_w(norm_stages[0], 1.0);
+    let (_, norm_below) = run_ideal_request(&norm_cfg, &env, norm_full_net_w - 0.001, 15.0);
+    let (_, norm_at) = run_ideal_request(&norm_cfg, &env, norm_full_net_w, 15.0);
+    let (_, norm_above) = run_ideal_request(&norm_cfg, &env, norm_full_net_w + 0.001, 15.0);
     assert!(
         norm_below.compressor_w <= norm_at.compressor_w
             && norm_at.compressor_w <= norm_above.compressor_w
@@ -579,72 +532,64 @@ fn multi_speed_four_stage_blends_interior_brackets_across_timesteps() {
         &shrs,
         Some(NON_UNITY_PLF_CURVE),
     );
+    let stages = evaluated_stages(&four_stage, &env);
     let top_capacity_w = *capacities_w.last().expect("non-empty ladder");
 
-    for (label, request_w, expected_index, cap_lo_w, cap_hi_w) in [
-        ("stage 1-2", 5_000.0, 1usize, 4_000.0, 6_000.0),
-        ("stage 2-3", 7_000.0, 2usize, 6_000.0, 8_000.0),
+    for (label, expected_index, cap_lo_w, cap_hi_w) in [
+        ("stage 1-2", 1usize, 4_000.0, 6_000.0),
+        ("stage 2-3", 2usize, 6_000.0, 8_000.0),
     ] {
-        // The stage SHRs at the two bracket endpoints are observable at their
-        // own full-on capacities.
+        let request_w = bracket_net_sensible_w(&stages, expected_index, expected_index + 1, 0.5);
         let eir_lo = eirs[expected_index];
         let eir_hi = eirs[expected_index + 1];
         let expected_compressor_w = 0.5 * cap_lo_w * eir_lo + 0.5 * cap_hi_w * eir_hi;
         let expected_fan_w = 0.5
             * (stage_fan_power_w(cap_lo_w, top_capacity_w)
                 + stage_fan_power_w(cap_hi_w, top_capacity_w));
+        let capacity_w = 0.5 * (cap_lo_w + cap_hi_w);
+        let weighted_shr = (0.5 * stages[expected_index].shr * cap_lo_w
+            + 0.5 * stages[expected_index + 1].shr * cap_hi_w)
+            / capacity_w;
 
         for dt_min in [5.0, 15.0, 60.0] {
             let (core, perf) = run_ideal_request(&four_stage, &env, request_w, dt_min);
-            let weighted_shr = expected_blended_shr(
-                &core,
-                &env,
-                expected_index,
-                BracketAirflows {
-                    nominal_low_w: cap_lo_w,
-                    nominal_high_w: cap_hi_w,
-                    corrected_low_w: cap_lo_w,
-                    corrected_high_w: cap_hi_w,
-                },
-                0.5,
-            );
+            let case = format!("{label} dt={dt_min}min");
             assert_eq!(
                 core.hvac.runtime.last_speed_index, expected_index,
-                "{label} dt={dt_min}min: wrong bracket stage"
+                "{case}: wrong bracket stage"
             );
             assert!(
                 (core.hvac.runtime.last_speed_frac - 0.5).abs() < 1e-12,
-                "{label} dt={dt_min}min: expected bracket weight 0.5, got {}",
+                "{case}: expected bracket weight 0.5, got {}",
                 core.hvac.runtime.last_speed_frac
             );
             assert_eq!(
                 core.hvac.runtime.plf_state, 1.0,
-                "{label} dt={dt_min}min: mid-bracket PLF must be 1.0"
+                "{case}: mid-bracket PLF must be 1.0"
             );
             assert!(
                 (perf.rtf - 1.0).abs() < 1e-12,
-                "{label} dt={dt_min}min: mid-bracket RTF must be 1.0"
+                "{case}: mid-bracket RTF must be 1.0"
             );
-            let delivered_w = delivered_cooling_w(&perf);
+            assert_net_sensible_closes(&perf, request_w, &case);
             assert!(
-                (delivered_w - request_w).abs() < 1e-9,
-                "{label} dt={dt_min}min: delivery must equal the request {request_w} W, \
-                 got {delivered_w}"
+                (delivered_cooling_w(&perf) - capacity_w).abs() < 1e-9,
+                "{case}: total coil capacity must be the extensive blend {capacity_w} W, got {}",
+                delivered_cooling_w(&perf)
             );
             assert!(
                 (perf.compressor_w - expected_compressor_w).abs() < 1e-9,
-                "{label} dt={dt_min}min: compressor power must be {expected_compressor_w} W, \
-                 got {}",
+                "{case}: compressor power must be {expected_compressor_w} W, got {}",
                 perf.compressor_w
             );
             assert!(
                 (perf.fan_w - expected_fan_w).abs() < 1e-9,
-                "{label} dt={dt_min}min: fan power must be {expected_fan_w} W, got {}",
+                "{case}: fan power must be {expected_fan_w} W, got {}",
                 perf.fan_w
             );
             assert!(
                 (perf.shr - weighted_shr).abs() < 1e-12,
-                "{label} dt={dt_min}min: capacity-weighted SHR must be {weighted_shr}, got {}",
+                "{case}: capacity-weighted SHR must be {weighted_shr}, got {}",
                 perf.shr
             );
         }
@@ -664,7 +609,9 @@ fn multi_speed_exact_interior_stage_runs_full_on_without_cycling_penalty() {
         Some(NON_UNITY_PLF_CURVE),
     );
 
-    let (core, perf) = run_ideal_request(&cfg, &env, 4_000.0, 15.0);
+    let stages = evaluated_stages(&cfg, &env);
+    let stage_one_net_w = bracket_net_sensible_w(&stages, 1, 1, 0.0);
+    let (core, perf) = run_ideal_request(&cfg, &env, stage_one_net_w, 15.0);
 
     assert_eq!(core.hvac.runtime.duty_cycle, 1.0);
     assert_eq!(
@@ -679,6 +626,7 @@ fn multi_speed_exact_interior_stage_runs_full_on_without_cycling_penalty() {
         perf.compressor_w
     );
     assert!((perf.fan_w - stage_fan_power_w(4_000.0, 8_000.0)).abs() < 1e-9);
+    assert_net_sensible_closes(&perf, stage_one_net_w, "exact interior stage");
 }
 
 /// Ideal discrete brackets interpolate the per-stage capacity and EIR curves
@@ -695,7 +643,6 @@ fn discrete_ideal_brackets_blend_curve_corrected_stages_for_all_modes() {
     // Corrected ladder: [4000 * 0.5, 8000 * 1.0] = [2000, 8000] W.
     // Corrected stage EIRs: [0.25 * 2.0, 0.40 * 3.0] = [0.50, 1.20].
     let curve_ratios = [(0.5, 2.0), (1.0, 3.0)];
-    let request_w = 5_000.0;
     let corrected_lo_cap_w = capacities_w[0] * curve_ratios[0].0;
     let corrected_hi_cap_w = capacities_w[1] * curve_ratios[1].0;
     let eir_lo = eirs[0] * curve_ratios[0].1;
@@ -710,61 +657,75 @@ fn discrete_ideal_brackets_blend_curve_corrected_stages_for_all_modes() {
             Some(NON_UNITY_PLF_CURVE),
             &curve_ratios,
         );
+        let stages = evaluated_stages(&cfg, &env);
+        let request_w = bracket_net_sensible_w(&stages, 0, 1, 0.5);
         let expected_compressor_w =
             0.5 * corrected_lo_cap_w * eir_lo + 0.5 * corrected_hi_cap_w * eir_hi;
         let expected_fan_w = 0.5
             * (stage_fan_power_w(capacities_w[0], capacities_w[1])
                 + stage_fan_power_w(capacities_w[1], capacities_w[1]));
+        let capacity_w = 0.5 * (corrected_lo_cap_w + corrected_hi_cap_w);
+        let weighted_shr = (0.5 * stages[0].shr * corrected_lo_cap_w
+            + 0.5 * stages[1].shr * corrected_hi_cap_w)
+            / capacity_w;
 
         for dt_min in [5.0, 15.0, 60.0] {
             let (core, perf) = run_ideal_request(&cfg, &env, request_w, dt_min);
-            let weighted_shr = expected_blended_shr(
-                &core,
-                &env,
-                0,
-                BracketAirflows {
-                    nominal_low_w: capacities_w[0],
-                    nominal_high_w: capacities_w[1],
-                    corrected_low_w: corrected_lo_cap_w,
-                    corrected_high_w: corrected_hi_cap_w,
-                },
-                0.5,
-            );
+            let label = format!("{mode:?} dt={dt_min}min");
             assert_eq!(
                 core.hvac.runtime.last_speed_index, 0,
-                "{mode:?} dt={dt_min}min: the corrected ladder [2000, 8000] W brackets 5000 W \
-                 at stage 0"
+                "{label}: the corrected ladder [2000, 8000] W brackets the midpoint at stage 0"
             );
             assert!(
                 (core.hvac.runtime.last_speed_frac - 0.5).abs() < 1e-12,
-                "{mode:?} dt={dt_min}min: expected bracket weight 0.5, got {}",
+                "{label}: expected bracket weight 0.5, got {}",
                 core.hvac.runtime.last_speed_frac
             );
-            let delivered_w = delivered_cooling_w(&perf);
+            assert_net_sensible_closes(&perf, request_w, &label);
             assert!(
-                (delivered_w - request_w).abs() < 1e-9,
-                "{mode:?} dt={dt_min}min: curve-corrected extensive delivery must equal the \
-                 5000 W request, got {delivered_w}"
+                (delivered_cooling_w(&perf) - capacity_w).abs() < 1e-9,
+                "{label}: curve-corrected extensive total capacity must be {capacity_w} W, got {}",
+                delivered_cooling_w(&perf)
             );
             assert!(
                 (perf.compressor_w - expected_compressor_w).abs() < 1e-9,
-                "{mode:?} dt={dt_min}min: curve-corrected extensive compressor power must be \
-                 {expected_compressor_w} W, got {}",
+                "{label}: curve-corrected extensive compressor power must be {expected_compressor_w} W, got {}",
                 perf.compressor_w
             );
             assert!(
                 (perf.fan_w - expected_fan_w).abs() < 1e-9,
-                "{mode:?} dt={dt_min}min: fan power must blend the nominal stage draws \
-                 {expected_fan_w} W, got {}",
+                "{label}: fan power must blend the nominal stage draws {expected_fan_w} W, got {}",
                 perf.fan_w
             );
             assert!(
                 (perf.shr - weighted_shr).abs() < 1e-12,
-                "{mode:?} dt={dt_min}min: capacity-weighted SHR must be {weighted_shr}, got {}",
+                "{label}: capacity-weighted SHR must be {weighted_shr}, got {}",
                 perf.shr
             );
         }
     }
+}
+
+/// A per-stage curve may clamp the top stage to zero while the low stage
+/// remains available. The ideal ceiling must use the reachable ladder maximum
+/// instead of suppressing that lower-stage delivery.
+#[test]
+fn discrete_ideal_zero_top_curve_still_delivers_lower_stage() {
+    let env = make_env(26.0, 900);
+    let cfg = discrete_stage_config_with_curves(
+        SpeedControlMode::TwoSpeedSetpoint,
+        &[4_000.0, 8_000.0],
+        &[0.25, 0.40],
+        &[0.80, 0.60],
+        None,
+        &[(1.0, 1.0), (0.0, 1.0)],
+    );
+    let stages = evaluated_stages(&cfg, &env);
+    let request_w = cycling_net_sensible_w(stages[0], 0.5);
+    let (core, perf) = run_ideal_request(&cfg, &env, request_w, 15.0);
+
+    assert_net_sensible_closes(&perf, request_w, "zero corrected top stage");
+    assert!((core.hvac.runtime.duty_cycle - 0.5).abs() < 1e-12);
 }
 
 /// Preview, commit and refresh agree on bracket selection and delivery: a
@@ -777,7 +738,6 @@ fn discrete_ideal_preview_commit_and_refresh_agree() {
     let base_caps = [4_000.0, 8_000.0];
     let eirs = [0.25, 0.40];
     let shrs = [0.80, 0.60];
-    let request_w = 6_000.0;
 
     // The stale low-stage curve clamps to zero while the top stage delivers.
     let cfg = discrete_stage_config_with_curves(
@@ -788,6 +748,9 @@ fn discrete_ideal_preview_commit_and_refresh_agree() {
         Some(NON_UNITY_PLF_CURVE),
         &[(0.0, 1.0), (1.0, 1.0)],
     );
+    let stages = evaluated_stages(&cfg, &env);
+    let request_w = bracket_net_sensible_w(&stages, 0, 1, 0.75);
+
     let mut eq = AirConditioner::new(cfg.clone());
     eq.init(&cfg, &env).unwrap();
     eq.prepare_control(&env);
@@ -808,21 +771,22 @@ fn discrete_ideal_preview_commit_and_refresh_agree() {
     assert_eq!(eq.core.operating_mode, OperatingMode::Cooling);
     assert_eq!(eq.core.hvac.runtime.duty_cycle, 1.0);
 
-    eq.step(&env, Duration::from_secs(900), &mut make_ports())
-        .unwrap();
-    let delivered_w = eq
-        .telemetry()
-        .get(tk::COIL_SENSIBLE_COOLING_W)
-        .unwrap_or(0.0)
-        + eq.telemetry().get(tk::COIL_LATENT_COOLING_W).unwrap_or(0.0);
+    let mut ports = make_ports();
+    eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+    let served_sensible_w = ports
+        .thermal
+        .iter()
+        .find(|thermal| thermal.zone == ZoneId(1))
+        .map(|thermal| thermal.sensible_gain_w)
+        .unwrap_or(f64::NAN);
     assert!(
-        (delivered_w - request_w).abs() < 1e-6,
-        "the committed bracket must deliver the 6000 W request, got {delivered_w}"
+        (served_sensible_w + request_w).abs() < 1e-6,
+        "the committed bracket must deliver the {request_w} W net-sensible request, got {served_sensible_w}"
     );
     assert_eq!(eq.core.hvac.runtime.last_speed_index, 0);
     assert!(
         (eq.core.hvac.runtime.last_speed_frac - 0.75).abs() < 1e-12,
-        "the corrected ladder [0, 8000] W brackets the 6000 W request at weight 0.75, got {}",
+        "the corrected ladder [0, 8000] W brackets the midpoint request at weight 0.75, got {}",
         eq.core.hvac.runtime.last_speed_frac
     );
     assert!(eq.preview_hvac_call(&env));
@@ -1067,10 +1031,14 @@ fn discrete_ideal_cooling_checkpoint_restores_instant_speed_frac_and_plf() {
         &[0.80, 0.60],
         Some(NON_UNITY_PLF_CURVE),
     );
+    let stages = evaluated_stages(&cfg, &env);
+    let mid_request_w = bracket_net_sensible_w(&stages, 0, 1, 0.5);
+    let low_request_w = cycling_net_sensible_w(stages[0], 0.5);
+
     let mut eq = AirConditioner::new(cfg.clone());
     eq.init(&cfg, &env).unwrap();
     eq.apply_control(&ControlSignal::IdealCapacity {
-        capacity_w: -6_000.0,
+        capacity_w: -mid_request_w,
         degraded: false,
     })
     .unwrap();
@@ -1150,7 +1118,7 @@ fn discrete_ideal_cooling_checkpoint_restores_instant_speed_frac_and_plf() {
     low_eq.init(&cfg, &env).unwrap();
     low_eq
         .apply_control(&ControlSignal::IdealCapacity {
-            capacity_w: -2_000.0,
+            capacity_w: -low_request_w,
             degraded: false,
         })
         .unwrap();
@@ -1189,10 +1157,11 @@ fn discrete_ideal_cooling_checkpoint_restores_instant_speed_frac_and_plf() {
     );
 }
 
-/// Ideal discrete mid-bracket cooling must use the same stage-blended fan
-/// shaft heat for coil entering air as it meters for fan electric power.
+/// Ideal discrete mid-bracket cooling evaluates each stage coil once at its
+/// own stage airflow and cubic blower shaft heat, then blends the stage SHRs
+/// extensively with the same stage-blended fan power it meters.
 #[test]
-fn discrete_mid_bracket_entering_air_uses_blended_stage_fan_shaft_heat() {
+fn discrete_mid_bracket_stage_coils_use_own_cubic_fan_shaft_heat() {
     use hares_physics::{
         air_properties::moist_air_density_kg_m3, psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K,
     };
@@ -1201,33 +1170,33 @@ fn discrete_mid_bracket_entering_air_uses_blended_stage_fan_shaft_heat() {
     let capacities_w = [4_000.0, 8_000.0];
     let eirs = [0.25, 0.40];
     let shrs = [0.80, 0.60];
-    let request_w = 6_000.0;
     let zone = &env.zones[0];
-
-    let blended_fan_power_w = 0.5
-        * (stage_fan_power_w(capacities_w[0], capacities_w[1])
-            + stage_fan_power_w(capacities_w[1], capacities_w[1]));
     let rho = moist_air_density_kg_m3(
         env.weather.pressure_kpa * 1000.0,
         zone.temperature_c,
         zone.humidity_ratio,
     );
+    let fan_lo = stage_fan_power_w(capacities_w[0], capacities_w[1]);
+    let fan_hi = stage_fan_power_w(capacities_w[1], capacities_w[1]);
+    let blended_fan_power_w = 0.5 * (fan_lo + fan_hi);
 
     for mode in DISCRETE_MODES {
         let cfg = discrete_stage_config(mode, &capacities_w, &eirs, &shrs, None);
+        let stages = evaluated_stages(&cfg, &env);
+        let request_w = bracket_net_sensible_w(&stages, 0, 1, 0.5);
         let (core, perf) = run_ideal_request(&cfg, &env, request_w, 15.0);
         assert!(
             (perf.fan_w - blended_fan_power_w).abs() < 1e-9,
             "{mode:?}: metered fan power must match the stage-blended cubic draw"
         );
-        let blended_flow_m3_s = core.hvac.airflow_m3_s_for_capacity_w(request_w);
-        let expected_entering_db_c = zone.temperature_c
-            + blended_fan_power_w
-                / (blended_flow_m3_s * rho * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0);
 
-        let stage_shr = |stage: usize, capacity_w: f64| -> f64 {
+        let stage_entering_db = |nominal_capacity_w: f64, fan_w: f64| -> f64 {
+            let flow_m3_s = core.hvac.airflow_m3_s_for_capacity_w(nominal_capacity_w);
+            zone.temperature_c + fan_w / (flow_m3_s * rho * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0)
+        };
+        let stage_shr = |stage: usize, capacity_w: f64, entering_db_c: f64| -> f64 {
             super::super::calculate_shr(
-                expected_entering_db_c,
+                entering_db_c,
                 zone.humidity_ratio,
                 env.weather.pressure_kpa,
                 capacity_w,
@@ -1237,16 +1206,108 @@ fn discrete_mid_bracket_entering_air_uses_blended_stage_fan_shaft_heat() {
             .expect("the stage coil solve succeeds")
             .shr
         };
-        let shr_lo = stage_shr(0, capacities_w[0]);
-        let shr_hi = stage_shr(1, capacities_w[1]);
-        let expected_shr =
-            (capacities_w[0] * 0.5 * shr_lo + capacities_w[1] * 0.5 * shr_hi) / request_w;
+        let shr_lo = stage_shr(
+            0,
+            capacities_w[0],
+            stage_entering_db(capacities_w[0], fan_lo),
+        );
+        let shr_hi = stage_shr(
+            1,
+            capacities_w[1],
+            stage_entering_db(capacities_w[1], fan_hi),
+        );
+        let expected_shr = (capacities_w[0] * 0.5 * shr_lo + capacities_w[1] * 0.5 * shr_hi)
+            / (0.5 * (capacities_w[0] + capacities_w[1]));
 
         assert!(
             (perf.shr - expected_shr).abs() < 1e-9,
-            "{mode:?}: entering-air shaft heat must use the metered stage-blended fan power \
-             ({blended_fan_power_w} W): expected SHR {expected_shr:.12}, got {:.12}",
+            "{mode:?}: each stage coil must use its own cubic blower shaft heat: \
+             expected SHR {expected_shr:.12}, got {:.12}",
             perf.shr
         );
+        assert_net_sensible_closes(&perf, request_w, &format!("{mode:?}"));
+    }
+}
+
+/// The committing equipment path applies the same capped DX capacity, coil
+/// SHR, economizer credit, and stage plus outdoor-air fan heat that the ideal
+/// inversion used, so the served zone receives the requested net sensible.
+#[test]
+fn discrete_ideal_capped_economizer_delivery_closes_through_equipment_step() {
+    let mut env = make_env(26.0, 900);
+    env.weather.outdoor_temp_c = 9.0;
+    let capacities_w = [4_000.0, 8_000.0];
+    let eirs = [0.25, 0.40];
+    let shrs = [0.80, 0.60];
+    let cap_fraction = 0.60;
+
+    for mode in DISCRETE_MODES {
+        let cfg = central_ac_config(|typed| {
+            configure_stage_table(
+                typed,
+                mode,
+                &capacities_w,
+                &eirs,
+                &shrs,
+                None,
+                &[(1.0, 1.0); 2],
+            );
+            typed.economizer = Some(EconomizerConfig {
+                changeover_setpoint_c: 10.0,
+                damper: OaDamperConfig {
+                    minimum_oa_flow_m3_s: 0.01,
+                    design_oa_flow_m3_s: 0.10,
+                    max_oa_dew_point_c: None,
+                    min_oa_temp_c: None,
+                },
+            });
+        });
+        let stages = evaluated_stages(&cfg, &env);
+        let mut terms_core = CoolingCore::new(cfg.clone(), false);
+        terms_core.init(&cfg, &env).unwrap();
+        terms_core.damper_position_fraction = 1.0;
+        let (economizer_credit_w, oa_fan_w) = independent_economizer_terms(&env, &terms_core, 1.0);
+        let bracket_weight = 0.5;
+        let low = stages[0];
+        let high = stages[1];
+        let blended_capacity_w =
+            (1.0 - bracket_weight) * low.capacity_w + bracket_weight * high.capacity_w;
+        let blended_shr = ((1.0 - bracket_weight) * low.shr * low.capacity_w
+            + bracket_weight * high.shr * high.capacity_w)
+            / blended_capacity_w;
+        let capped_capacity_w =
+            blended_capacity_w.min(high.capacity_w.max(low.capacity_w) * cap_fraction);
+        let fan_w = (1.0 - bracket_weight) * low.blower_fan_w
+            + bracket_weight * high.blower_fan_w
+            + oa_fan_w;
+        let request_w =
+            independent_delivery_w(capped_capacity_w, blended_shr, economizer_credit_w, fan_w);
+        assert!(capped_capacity_w > economizer_credit_w);
+        assert!(request_w > 0.0);
+
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.set_sequential_allocation_mode(true);
+        eq.apply_control(&ControlSignal::MaxCapacityFraction {
+            fraction: cap_fraction,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -request_w,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        assert_eq!(eq.core.damper_position_fraction, 1.0);
+        let mut ports = make_ports();
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let delivered_w = ports.thermal[0].sensible_gain_w;
+        assert!(
+            (delivered_w + request_w).abs() < 1e-6,
+            "{mode:?}: capped economizer delivery must close on {request_w} W, got {delivered_w} W"
+        );
+        assert!(eq.telemetry().get(tk::ECONOMIZER_FREE_COOLING_W).unwrap() > 0.0);
+        assert!(eq.telemetry().get(tk::FAN_HEAT_W).unwrap() > 0.0);
     }
 }

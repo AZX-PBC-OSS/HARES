@@ -310,10 +310,20 @@ The virtual residual `s_0 * Q` is injected onto the dedicated
 `ThermalCategory::ResidualIdealHvac` only when the real systems actually
 deliver this step and at least one sits on an energized, non-islanded bus,
 so a blackout, an island, an unavailable period, or a forced-off override
-suppresses the residual together with the real delivery. The residual is
-sensible-only: HARES has no ideal moisture-demand solve, so each real
-unit's latent delivery follows its own coil physics and the virtual
-remainder carries no latent.
+suppresses the residual together with the real delivery. A cooling residual
+is delivered through the ideal cooling coil's `10 C` supply air state
+(`RESIDUAL_IDEAL_COOLING_SUPPLY_TEMP_C`, matching OpenStudio-HPXML
+`hvac.rb:1445-1464` and EnergyPlus `HVAC::SmallTempDiff` of `1e-5 K`): the
+sensible request fixes the supply mass flow from the zone-to-supply
+temperature difference, and any zone humidity above the `10 C` saturated
+humidity ratio condenses at `LATENT_HEAT_VAPORISATION_0C_J_KG`. The step
+pipeline writes the latent share to the thermal port and, when a matching
+declared humidity accumulator is present, the matching moisture mass flow to
+the zone humidity port before the observer snapshot advance, so both
+`HumiditySolver` branches conserve moisture exactly. A
+heating residual or dry zone carries no latent. A zone at or below
+`10 C + 1e-5 K` receives neither sensible nor latent residual cooling, and
+non-finite or invalid cooling-zone state fails closed to zero delivery.
 
 A single full-fraction system (`members.len() == 1`, `F >= 1.0`) bypasses
 the plan entirely and executes the legacy path bit for bit, which is why
@@ -4884,12 +4894,12 @@ the `(1 - dse)` share of gross equipment output to the duct zone under
 closes the solved post-DSE sensible demand exactly, and a heat-pump
 backup residual subtracts blower heat before filling the remaining
 demand. Other fan-powered heating retains that heat. On cooling the
-inverted request sizes total sensible plus latent capacity before
-economizer credit; after routing, the coil and economizer together
-close that total before fan heat, while the served sensible net carries
-the coil's `SHR` share and fan heat.
-Uniform heating and cooling fan-heat inversion, and cooling `SHR`
-inversion, stay a separate follow-up across all `dse`.
+inverted pre-DSE net-sensible request is further inverted through coil
+`SHR`, economizer credit, and fan heat as described below; after routing,
+the served zone's net sensible delivery closes the original demand.
+Heating-side fan-heat inversion stays a separate follow-up across all
+`dse`; cooling `SHR` and fan-heat inversion are completed by the
+class-wide net-sensible ideal-capacity section below.
 
 Before the change the equipment consumed the post-DSE demand directly
 and delivered only `dse * Q_zone_net`: ducted homes drooped up to
@@ -4924,6 +4934,57 @@ fixtures (`month_boundary_billing_3600s` 35.0 to 0.0 h,
 `fleet_same_offset_300s` and `resstock_2025_fleet` manifests stay
 bitwise identical, and all 13 Rust OCHRE parity fixtures remain
 unchanged.
+
+## Cooling ideal-capacity inversion closes net sensible demand across every DX class
+
+`ControlSignal::IdealCapacity` stays the signed post-DSE served-zone net
+sensible demand. Cooling equipment of every DX class (`AirConditioner`,
+`RoomAC`, `ASHP Cooler`, `MSHP Cooler`, `GSHP Cooler`, `WSHP Cooler`)
+inverts it exactly through `crates/hares-equipment/src/hvac/ideal_cooling.rs`:
+the signed delivery `D(T, s, E, H) = s * max(T - E, 0) + min(T, E) - H`
+nets coil sensible cooling, economizer free-cooling credit `E`, and blower
+plus outdoor-air fan shaft heat `H` (stage blower power follows the cubic
+affinity law). Single-speed and below-low cycling solve the piecewise
+linear inverse with the single-speed and multi-stage cap-versus-startup
+orders preserved; variable-speed ideal solves the exact bracket root of the
+piecewise delivery equation `N(f) = request` with interpolated bracket
+capacity `T = b(f)` clamped to the capacity ceiling, covering free-cooling,
+capped, and DX-plus-economizer pieces, selecting the lowest-stage root on a
+non-monotonic bracket and saturating at the reachable bracket maximum;
+discrete multi-stage ideal partitions at the capacity ceiling and economizer
+crossing and solves the exact quadratic on the DX-plus-economizer segment.
+The solver reuses stack-bounded stage `CoilResult` values, previews startup
+without mutating the timer, and preserves the post-economizer compressor
+runtime fraction for crankcase suppression and the companion interlock.
+`IdealHvac` applies the same net-sensible inversion
+(`shr - rated_eir * fan_power_ratio`) in `step_inner` for ideal-capacity
+cooling, and `THERMAL_OUTPUT_W` is fan-inclusive (`coil_w + fan_heat_w` in
+`thermal_flows_for_delivered`). `save_state` applies the same
+target-direction filter as the step, so a request suppressed to zero by the
+comfort target restores as zero. `IdealHvac` checkpoints carry the source
+step's delivered coil capacity, fan heat, operating mode, and runtime
+ideal-capacity mode, so restore reproduces the source step's sensible and
+latent split and fan-heat accounting bit-for-bit for both ideal and
+curve-corrected non-ideal steps instead of re-deriving output from an armed
+request. Because the
+persisted cooling request changed from gross coil capacity to
+target-filtered net-sensible served-zone demand and the checkpoint now
+carries the delivered step output and mode, `IdealHvac` checkpoints advance
+from version `2` to `3`; at the default `shr = 1.0, fan_power_ratio = 0.0`
+the inversion factor is exactly one and the legacy path is 0-ULP unchanged.
+`AC_CHECKPOINT_VERSION` stays `7`.
+
+## Room AC nameplate ratings include the fans, so the separate blower defaults to zero
+
+A Room AC nameplate EER/CEER rating already includes its evaporator and
+condenser fans, so `CoolingCore::init_from_typed` initializes
+`fan_power_w_per_m3_s` to `0.0` when `RoomAcConfig.fan_power_w_per_m3_s`
+is absent. An explicit finite non-negative SI override is validated and
+honored, and re-initialization clears any prior override. Central air
+conditioners and heat pumps keep their configured fan power and design
+airflow. This removes the phantom separate fan draw and fan heat that
+otherwise inflated Room AC electric input and netted against cooling,
+without changing any Python API or stub.
 
 ## The thermostat's minimum setpoint gap is analytical, and strictly inverted HPXML pairs reconcile to the midpoint
 
@@ -5172,8 +5233,10 @@ rated draw at 0 ULP. Non-positive flow or specific fan power returns zero.
 In ideal discrete multi-stage mode (`is_ideal_discrete`),
 `blend_discrete_stage_fan_power_w` evaluates each bracketing stage's
 full-on fan power through the same law and blends linearly, so that staged
-path inherits cubic scaling without Jensen bias; the coil entering air's
-fan shaft heat uses the same blended fan power the unit meters.
+path inherits cubic scaling without Jensen bias. Each stage coil evaluates
+its entering air with that stage's own full-on fan shaft heat, and the
+resulting stage SHRs blend by corrected capacity; the metered fan draw is
+the linear stage blend.
 
 Every forced-air typed config (`CentralAirConditionerConfig`,
 `RoomAcConfig`, `GasFurnaceConfig`, `ElectricFurnaceConfig` and
@@ -5434,3 +5497,14 @@ diagnostics snapshot
 with the declared-R movement (first step `zone1_temp_c` 17.9885 to
 17.9886, `zone2_temp_c` -4.0957 to -4.0977, `opaque_solar_lwr_w`
 -10145.5 to -10145.9 W).
+
+## PermanentSpa direct loads fail closed
+
+A standalone HPXML `PermanentSpa` resolves its own `Pumps/Pump` and `Heater`
+annual loads, while a spa referencing a pool through `AttachedToPool`
+inherits the pool's resolved loads. A spa that declares both
+`AttachedToPool` and direct loads is rejected fail-closed, and any declared
+pump or heater whose annual load cannot be resolved is rejected rather than
+skipped so a usable sibling cannot mask it. A direct-load failure reports
+the direct-load path and system identifier instead of blaming an absent
+`AttachedToPool`.

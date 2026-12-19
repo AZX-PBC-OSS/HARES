@@ -973,6 +973,7 @@ pub fn room_ac_spec_from_py(ac: &PyRoomAC) -> PyResult<EquipmentSpec> {
         } else {
             let cfg = RoomAcConfig {
                 design_airflow_m3_s: None,
+                fan_power_w_per_m3_s: None,
                 equipment_id: None,
                 zone_id: ac.zone_id,
                 capacity_w: ac.capacity_w.unwrap(),
@@ -2831,5 +2832,35 @@ mod tests {
                 spec.name
             );
         }
+    }
+
+    #[test]
+    fn room_ac_spec_leaves_separate_fan_power_absent() {
+        let ac = PyRoomAC {
+            name: "Room AC".to_string(),
+            electrical_bus_id: None,
+            autosize: false,
+            capacity_w: Some(3_500.0),
+            eir: Some(0.3),
+            eer: None,
+            zone_id: Some(1),
+            shr: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
+            oversizing_factor: None,
+            dx: DxExtensions::default(),
+            secondary_pf: None,
+        };
+        let spec = room_ac_spec_from_py(&ac).expect("the RoomAC spec builds");
+        let typed = spec
+            .typed_config
+            .as_ref()
+            .expect("a scalar RoomAC carries its typed config");
+        let cfg: hares_equipment::hvac::cooling_config::RoomAcConfig =
+            typed.typed().expect("the typed payload is a RoomAcConfig");
+        assert_eq!(
+            cfg.fan_power_w_per_m3_s, None,
+            "Python RoomAC construction must leave separate blower power absent"
+        );
     }
 }

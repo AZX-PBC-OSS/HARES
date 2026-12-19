@@ -2965,6 +2965,7 @@ fn try_build_room_ac_config(
     let zone_id = zone_id_from_params(params);
     let cfg = RoomAcConfig {
         design_airflow_m3_s: params.get("design_airflow_m3_s").and_then(Value::as_f64),
+        fan_power_w_per_m3_s: None,
         plf_cd: params.get("plf_cd").and_then(Value::as_f64),
         equipment_id: None,
         zone_id,
@@ -11055,6 +11056,11 @@ mod tests {
         let cfg: RoomAcConfig = ec.typed().expect("must deserialize to RoomAcConfig");
         let expected_eir = 3.412_141_633_f64 / 10.5_f64;
         assert!((cfg.eir - expected_eir).abs() < 1e-12);
+        assert_eq!(
+            cfg.fan_power_w_per_m3_s, None,
+            "HPXML Room AC resolution leaves separate blower power absent: the \
+             whole-unit rating already includes the condenser fan"
+        );
     }
 
     #[test]

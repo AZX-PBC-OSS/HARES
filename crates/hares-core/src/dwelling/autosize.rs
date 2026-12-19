@@ -2731,7 +2731,8 @@ mod tests {
                     "eir": 0.30,
                     "zone_id": 1,
                     "startup_cd": 0.18,
-                    "min_oat_compressor_cooling_c": 2.5
+                    "min_oat_compressor_cooling_c": 2.5,
+                    "fan_power_w_per_m3_s": 500.0
                 }),
             ),
             typed_autosize_spec(
@@ -2826,6 +2827,11 @@ mod tests {
             rac.get("min_oat_compressor_cooling_c"),
             Some(&json!(2.5)),
             "Room AC must retain min_oat_compressor_cooling_c across autosize rebuild"
+        );
+        assert_eq!(
+            rac.get("fan_power_w_per_m3_s"),
+            Some(&json!(500.0)),
+            "Room AC must retain its explicit specific fan power across autosize rebuild"
         );
 
         let hp = payload_of(&specs[2]);

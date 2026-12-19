@@ -14,6 +14,7 @@ use std::time::Duration as StdDuration;
 
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_envelope::AirflowControl;
+use hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG;
 
 use super::*;
 #[cfg(feature = "observe")]
@@ -1998,12 +1999,37 @@ impl StepPipeline {
             });
             if residual_active {
                 let q_residual = residual_share * residual_q_req;
+                let (q_residual_sens_w, q_residual_latent_w) =
+                    if axis_category == ThermalCategory::HvacCooling && q_residual < 0.0 {
+                        let Some(zone_state) =
+                            d.latest_env.zones.iter().find(|state| state.id == zone)
+                        else {
+                            return Err(HaresError::InvariantViolation {
+                                check_name: "sequential_hvac_zone_state".to_string(),
+                                value: zone.0 as f64,
+                                tolerance: 0.0,
+                            });
+                        };
+                        sequential_hvac::residual_ideal_cooling_delivery(
+                            q_residual,
+                            zone_state.temperature_c,
+                            zone_state.humidity_ratio,
+                            d.latest_env.weather.pressure_pa(),
+                        )
+                    } else {
+                        (q_residual, 0.0)
+                    };
                 d.ports.thermal[zone_slot].add(
-                    q_residual,
+                    q_residual_sens_w,
                     0.0,
-                    0.0,
+                    q_residual_latent_w,
                     ThermalCategory::ResidualIdealHvac,
                 );
+                if q_residual_latent_w != 0.0
+                    && let Some(hum_slot) = d.ports.humidity.iter_mut().find(|acc| acc.zone == zone)
+                {
+                    hum_slot.add(q_residual_latent_w / LATENT_HEAT_VAPORISATION_0C_J_KG);
+                }
                 // The residual is a phase-level virtual contribution, not
                 // part of the next real equipment's step. Advance the
                 // observer's diff baseline just as that equipment's own

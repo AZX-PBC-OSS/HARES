@@ -25,6 +25,10 @@
 //! re-applied to the equipment after a checkpoint restore, never serialized.
 
 use hares_equipment::Equipment;
+use hares_physics::constants::{
+    CP_DRY_AIR_KJ_KG_K, CP_WATER_VAPOUR_KJ_KG_K, KJ_TO_J, LATENT_HEAT_VAPORISATION_0C_J_KG,
+};
+use hares_physics::psychrometrics::{humidity_ratio_from_tdp, saturation_pressure_pa};
 use hares_types::{HaresError, ThermalCategory, ThermostatAxis, ZoneId};
 
 use super::Result;
@@ -39,6 +43,72 @@ const AGGREGATE_FRACTION_MAX: f64 = 1.01;
 /// shares use so a member's request is timestep-invariant.
 fn round5(x: f64) -> f64 {
     (x * 1e5).round() / 1e5
+}
+
+/// Supply-air temperature of the virtual ideal cooling coil [C], matching
+/// OpenStudio-HPXML's ideal air system supply temperature.
+const RESIDUAL_IDEAL_COOLING_SUPPLY_TEMP_C: f64 = 10.0;
+
+/// Smallest zone-to-supply temperature difference the ideal cooling coil
+/// treats as a live load [K], matching EnergyPlus `HVAC::SmallTempDiff`.
+const RESIDUAL_IDEAL_MIN_DELTA_T_C: f64 = 1e-5;
+
+/// Split a signed residual ideal cooling request [W] into delivered sensible
+/// and latent power [W] using the `10 C` supply-air condensation model.
+///
+/// A non-finite request fails closed to no delivery. Heating or zero returns
+/// the request unchanged with zero latent. Active cooling requires a finite
+/// zone temperature, humidity ratio, and positive pressure, a zone warmer than
+/// the `10 C` supply air by more than [`RESIDUAL_IDEAL_MIN_DELTA_T_C`]. Invalid
+/// zone state suppresses both sensible and latent delivery; dry air and
+/// unphysical supply saturation deliver sensible cooling without condensation.
+/// The latent result is derived from the same supply mass flow and latent heat
+/// of vaporisation constant the moisture balance uses, so the thermal and
+/// humidity ports stay exactly consistent.
+pub(crate) fn residual_ideal_cooling_delivery(
+    q_residual_sens_w: f64,
+    zone_temp_c: f64,
+    zone_humidity_ratio: f64,
+    pressure_pa: f64,
+) -> (f64, f64) {
+    if !q_residual_sens_w.is_finite() {
+        return (0.0, 0.0);
+    }
+    if q_residual_sens_w >= 0.0 {
+        return (q_residual_sens_w, 0.0);
+    }
+    if !zone_temp_c.is_finite()
+        || !zone_humidity_ratio.is_finite()
+        || !pressure_pa.is_finite()
+        || pressure_pa <= 0.0
+    {
+        return (0.0, 0.0);
+    }
+    let delta_t_c = zone_temp_c - RESIDUAL_IDEAL_COOLING_SUPPLY_TEMP_C;
+    if delta_t_c <= RESIDUAL_IDEAL_MIN_DELTA_T_C {
+        return (0.0, 0.0);
+    }
+    if zone_humidity_ratio <= 0.0 {
+        return (q_residual_sens_w, 0.0);
+    }
+    let p_ws = saturation_pressure_pa(RESIDUAL_IDEAL_COOLING_SUPPLY_TEMP_C);
+    if !p_ws.is_finite() || pressure_pa <= p_ws {
+        return (q_residual_sens_w, 0.0);
+    }
+    let w_sat_supply = humidity_ratio_from_tdp(RESIDUAL_IDEAL_COOLING_SUPPLY_TEMP_C, pressure_pa);
+    if !w_sat_supply.is_finite() || zone_humidity_ratio <= w_sat_supply {
+        return (q_residual_sens_w, 0.0);
+    }
+    let cp_moist_j_kg_k =
+        (CP_DRY_AIR_KJ_KG_K + zone_humidity_ratio * CP_WATER_VAPOUR_KJ_KG_K) * KJ_TO_J;
+    let supply_mass_flow_kg_s = (-q_residual_sens_w) / (cp_moist_j_kg_k * delta_t_c);
+    let q_latent_w = -supply_mass_flow_kg_s
+        * (zone_humidity_ratio - w_sat_supply)
+        * LATENT_HEAT_VAPORISATION_0C_J_KG;
+    if !q_latent_w.is_finite() {
+        return (q_residual_sens_w, 0.0);
+    }
+    (q_residual_sens_w, q_latent_w.min(0.0))
 }
 
 /// The two space-conditioning axes a sequential group can serve.
@@ -709,6 +779,120 @@ mod tests {
                 && message.contains("BB-A")
                 && message.contains("BB-B"),
             "the rejection must name the aggregate, axis, and systems: {message}"
+        );
+    }
+
+    #[test]
+    fn residual_ideal_cooling_condenses_supply_air_at_ten_c() {
+        let q_sens = -1_000.0;
+        let zone_temp_c = 24.0;
+        let zone_humidity_ratio = 0.012;
+        let pressure_pa = 101_325.0;
+
+        let (sensible_w, latent_w) =
+            residual_ideal_cooling_delivery(q_sens, zone_temp_c, zone_humidity_ratio, pressure_pa);
+
+        let delta_t_c = zone_temp_c - 10.0;
+        let cp_moist_j_kg_k =
+            (CP_DRY_AIR_KJ_KG_K + zone_humidity_ratio * CP_WATER_VAPOUR_KJ_KG_K) * KJ_TO_J;
+        let supply_mass_flow_kg_s = (-q_sens) / (cp_moist_j_kg_k * delta_t_c);
+        let w_sat_supply = humidity_ratio_from_tdp(10.0, pressure_pa);
+        let expected_latent_w = -supply_mass_flow_kg_s
+            * (zone_humidity_ratio - w_sat_supply)
+            * LATENT_HEAT_VAPORISATION_0C_J_KG;
+
+        assert!(expected_latent_w < 0.0);
+        assert_eq!(sensible_w, q_sens);
+        assert!(
+            (latent_w - expected_latent_w).abs() <= expected_latent_w.abs() * 1e-12,
+            "latent delivery must follow the 10 C supply-air condensation formula: \
+             actual={latent_w}, expected={expected_latent_w}"
+        );
+    }
+
+    #[test]
+    fn residual_ideal_cooling_delivers_no_latent_when_supply_is_dry() {
+        let q_sens = -800.0;
+        let pressure_pa = 101_325.0;
+        let w_sat_supply = humidity_ratio_from_tdp(10.0, pressure_pa);
+        for humidity_ratio in [-0.001, 0.0, w_sat_supply - 1e-6, w_sat_supply] {
+            assert_eq!(
+                residual_ideal_cooling_delivery(q_sens, 24.0, humidity_ratio, pressure_pa),
+                (q_sens, 0.0),
+                "humidity ratio {humidity_ratio} is at or below supply saturation"
+            );
+        }
+        let p_ws = saturation_pressure_pa(10.0);
+        for pressure in [p_ws, p_ws * 0.5] {
+            assert_eq!(
+                residual_ideal_cooling_delivery(q_sens, 24.0, 0.012, pressure),
+                (q_sens, 0.0),
+                "pressure {pressure} cannot hold supersaturated supply air"
+            );
+        }
+    }
+
+    #[test]
+    fn residual_ideal_cooling_suppresses_delivery_without_a_temperature_difference() {
+        let q_sens = -1_000.0;
+        let pressure_pa = 101_325.0;
+        for zone_temp_c in [
+            9.0,
+            10.0,
+            10.0 + RESIDUAL_IDEAL_MIN_DELTA_T_C,
+            10.0 + 0.5 * RESIDUAL_IDEAL_MIN_DELTA_T_C,
+        ] {
+            assert_eq!(
+                residual_ideal_cooling_delivery(q_sens, zone_temp_c, 0.012, pressure_pa),
+                (0.0, 0.0),
+                "zone {zone_temp_c} C has no cooling temperature difference"
+            );
+        }
+        let (sensible_w, latent_w) =
+            residual_ideal_cooling_delivery(q_sens, 10.001, 0.012, pressure_pa);
+        assert_eq!(sensible_w, q_sens);
+        assert!(latent_w < 0.0);
+    }
+
+    #[test]
+    fn residual_ideal_cooling_fails_closed_on_invalid_inputs() {
+        let q_sens = -1_000.0;
+        for invalid_q in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                residual_ideal_cooling_delivery(invalid_q, 24.0, 0.012, 101_325.0),
+                (0.0, 0.0),
+                "a non-finite request {invalid_q} must fail closed"
+            );
+        }
+        for (zone_temp_c, humidity_ratio, pressure_pa) in [
+            (f64::NAN, 0.012, 101_325.0),
+            (f64::INFINITY, 0.012, 101_325.0),
+            (24.0, f64::NAN, 101_325.0),
+            (24.0, 0.012, f64::NAN),
+            (24.0, 0.012, f64::INFINITY),
+            (24.0, 0.012, 0.0),
+            (24.0, 0.012, -101_325.0),
+        ] {
+            assert_eq!(
+                residual_ideal_cooling_delivery(q_sens, zone_temp_c, humidity_ratio, pressure_pa),
+                (0.0, 0.0),
+                "invalid zone state ({zone_temp_c}, {humidity_ratio}, {pressure_pa}) must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn residual_ideal_heating_and_zero_stay_sensible_only() {
+        for q_sens in [0.0, 1_500.0] {
+            assert_eq!(
+                residual_ideal_cooling_delivery(q_sens, 20.0, 0.012, 101_325.0),
+                (q_sens, 0.0)
+            );
+        }
+        assert_eq!(
+            residual_ideal_cooling_delivery(500.0, f64::NAN, f64::NAN, f64::NAN),
+            (500.0, 0.0),
+            "heating must not be gated by cooling-only zone state"
         );
     }
 }

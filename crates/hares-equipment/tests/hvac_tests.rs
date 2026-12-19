@@ -6071,6 +6071,58 @@ fn secondary_pf_air_conditioner_fan_override_alters_reactive_power_only() {
     );
 }
 
+/// A default room AC built from the shipped sample config and the registry
+/// runs with no separate blower draw, no fan shaft heat, and net sensible
+/// cooling equal to coil sensible cooling at DSE 1.0.
+#[test]
+fn room_ac_default_zero_fan_power_runs_without_phantom_blower() {
+    let mut typed: RoomAcConfig = typed_from_sample("Room AC");
+    typed.zone_id = Some(1);
+    let cfg =
+        EquipmentConfig::from_typed("room-ac".to_string(), "Room AC".to_string(), typed).unwrap();
+    let registry = EquipmentRegistry::new();
+    let mut eq = registry.create("Room AC", cfg.clone()).unwrap();
+    let env = env_with_zone_temp_hot(28.0);
+    eq.init(&cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::ThermalSetpoint {
+        heating_setpoint_c: Some(20.0),
+        cooling_setpoint_c: Some(24.0),
+        deadband_c: Some(1.0),
+    })
+    .unwrap();
+    eq.update_control(&env);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+    let tel = eq.telemetry();
+    assert_eq!(
+        tel.get(tk::FAN_KW),
+        Some(0.0),
+        "FAN_KW must be published as zero"
+    );
+    assert_eq!(
+        tel.get(tk::FAN_HEAT_W),
+        Some(0.0),
+        "FAN_HEAT_W must be published as zero"
+    );
+    let coil_sensible = tel
+        .get(tk::COIL_SENSIBLE_COOLING_W)
+        .expect("coil sensible cooling published");
+    let net_sensible = tel
+        .get(tk::SENSIBLE_COOLING_W)
+        .expect("net sensible cooling published");
+    assert!(
+        coil_sensible > 1.0,
+        "the room AC must cool: {coil_sensible}"
+    );
+    assert!((net_sensible - coil_sensible).abs() < 1e-12);
+    assert!(
+        (ports.thermal[0].sensible_gain_w + coil_sensible).abs() < 1e-9,
+        "the zone net sensible gain {} must match -{coil_sensible}",
+        ports.thermal[0].sensible_gain_w
+    );
+}
+
 /// The room AC reads the same physical fan row through its own typed config
 /// branch, rather than dropping the override when the central AC config is absent.
 #[test]
@@ -6078,6 +6130,7 @@ fn secondary_pf_room_ac_fan_override_alters_reactive_power_only() {
     let config = |fan_pf: Option<f64>| {
         let mut typed: RoomAcConfig = typed_from_sample("Room AC");
         typed.zone_id = Some(1);
+        typed.fan_power_w_per_m3_s = Some(500.0);
         typed.secondary_pf = fan_pf.map(|fan| SecondaryMotorPfConfig {
             fan: Some(fan),
             pump: None,
@@ -6097,4 +6150,158 @@ fn secondary_pf_room_ac_fan_override_alters_reactive_power_only() {
         q_override > q_base,
         "the room AC fan override must reach its reactive row: {q_base} -> {q_override}"
     );
+}
+
+/// Every DX cooling class closes unsaturated post-DSE served-zone net sensible
+/// delivery on the signed `IdealCapacity` request, caps a saturated request
+/// without oscillation, and keeps its non-ideal fine-step cycling path
+/// independent of the ideal signal.
+#[test]
+fn ideal_cooling_net_sensible_closes_and_saturates_across_all_dx_classes() {
+    use hares_equipment::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W;
+
+    fn config_for(class: &str) -> EquipmentConfig {
+        let setpoints = HvacSetpointConfig {
+            heating_setpoint_c: Some(18.0),
+            cooling_setpoint_c: Some(24.0),
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+        };
+        match class {
+            "Air Conditioner" => {
+                let mut typed: CentralAirConditionerConfig = typed_from_sample(class);
+                typed.zone_id = Some(1);
+                typed.setpoint = setpoints;
+                typed.hysteresis_c = Some(1.0);
+                typed.capacity_w = 8_000.0;
+                typed.eir = 0.33;
+                typed.shr = Some(0.75);
+                typed.fan_power_w = Some(250.0);
+                typed.startup_cd = Some(0.0);
+                typed.airflow_m3_s_per_w = Some(AIRFLOW_CENTRAL_AC_M3_S_PER_W);
+                EquipmentConfig::from_typed(class.to_string(), class.to_string(), typed).unwrap()
+            }
+            "Room AC" => {
+                let mut typed: RoomAcConfig = typed_from_sample(class);
+                typed.zone_id = Some(1);
+                typed.setpoint = setpoints;
+                typed.hysteresis_c = Some(1.0);
+                typed.capacity_w = 4_000.0;
+                typed.eir = 0.33;
+                typed.shr = Some(0.75);
+                typed.fan_power_w_per_m3_s = None;
+                typed.startup_cd = Some(0.0);
+                EquipmentConfig::from_typed(class.to_string(), class.to_string(), typed).unwrap()
+            }
+            _ => {
+                let mut typed: HeatPumpCoolerConfig = typed_from_sample(class);
+                typed.common.zone_id = Some(1);
+                typed.common.setpoint = setpoints;
+                typed.common.hysteresis_c = Some(1.0);
+                typed.common.cooling_capacity_w = Some(8_000.0);
+                typed.common.cooling_eir = Some(0.33);
+                typed.common.shr = Some(0.75);
+                typed.common.fan_power_w = Some(250.0);
+                typed.common.airflow_m3_s_per_w = Some(AIRFLOW_CENTRAL_AC_M3_S_PER_W);
+                typed.common.enter_water_temp_c = Some(20.0);
+                typed.common.speed_control_mode =
+                    Some(hares_equipment::hvac::SpeedControlMode::SingleSpeed);
+                EquipmentConfig::from_typed(class.to_string(), class.to_string(), typed).unwrap()
+            }
+        }
+    }
+
+    let mut env = env_with_timestep(26.0, 900);
+    env.weather.outdoor_temp_c = 35.0;
+    env.weather.outdoor_humidity_ratio = 0.010;
+    env.zones[0].humidity_ratio = 0.010;
+
+    for class in [
+        "Air Conditioner",
+        "Room AC",
+        "ASHP Cooler",
+        "MSHP Cooler",
+        "GSHP Cooler",
+        "WSHP Cooler",
+    ] {
+        let cfg = config_for(class);
+        let registry = EquipmentRegistry::new();
+        let request_w = -2_500.0_f64;
+
+        let mut eq = registry.create(class, cfg.clone()).unwrap();
+        eq.init(&cfg, &env).unwrap();
+        eq.set_sequential_allocation_mode(true);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: request_w,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling, "{class}");
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        let sensible_w = ports.thermal[0].sensible_gain_w;
+        assert!(
+            (sensible_w - request_w).abs() < 1e-6 * request_w.abs(),
+            "{class}: the served-zone net sensible delivery must close on {request_w} W, got {sensible_w} W"
+        );
+
+        // Saturated requests far above the nameplate deliver the same capped
+        // plateau at every overshoot magnitude, with no oscillation.
+        let step_saturated = |request_w: f64| {
+            let mut saturated = registry.create(class, cfg.clone()).unwrap();
+            saturated.init(&cfg, &env).unwrap();
+            saturated.set_sequential_allocation_mode(true);
+            saturated
+                .apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: request_w,
+                    degraded: false,
+                })
+                .unwrap();
+            assert_eq!(saturated.update_control(&env), OperatingMode::Cooling);
+            let mut ports = ports_for_zone1();
+            saturated
+                .step(&env, Duration::from_secs(900), &mut ports)
+                .unwrap();
+            ports.thermal[0].sensible_gain_w
+        };
+        let first_w = step_saturated(-50_000.0);
+        let second_w = step_saturated(-500_000.0);
+        assert!(
+            first_w < -100.0 && first_w > -50_000.0 && first_w.is_finite(),
+            "{class}: saturated request must cap cleanly, got {first_w} W"
+        );
+        assert!(
+            (second_w - first_w).abs() < 1e-6,
+            "{class}: saturated delivery must hold one plateau without oscillation: {first_w} vs {second_w}"
+        );
+
+        // Non-ideal fine-step cycling is unchanged by an IdealCapacity signal.
+        let mut fine_env = env.clone();
+        fine_env.time_res = ChronoDuration::seconds(60);
+        let run_fine = |with_signal: bool| {
+            let mut fine = registry.create(class, cfg.clone()).unwrap();
+            fine.init(&cfg, &fine_env).unwrap();
+            if with_signal {
+                fine.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: -2_500.0,
+                    degraded: false,
+                })
+                .unwrap();
+            }
+            fine.update_control(&fine_env);
+            let mut ports = ports_for_zone1();
+            fine.step(&fine_env, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            (
+                ports.thermal[0].sensible_gain_w,
+                ports.electrical.net_active_w(),
+            )
+        };
+        let baseline = run_fine(false);
+        let signalled = run_fine(true);
+        assert!(
+            (baseline.0 - signalled.0).abs() < 1e-9 && (baseline.1 - signalled.1).abs() < 1e-9,
+            "{class}: fine-step non-ideal cycling must ignore IdealCapacity: {baseline:?} vs {signalled:?}"
+        );
+    }
 }
