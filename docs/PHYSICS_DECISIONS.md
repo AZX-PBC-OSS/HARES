@@ -5077,8 +5077,11 @@ unit's own maximum airflow, and an explicit
 caller `design_airflow_m3_s` always wins over the derived value.
 
 An absolute `fan_power_w` declaration is normalized at the unit's own
-maximum primary-stage airflow, `Q_own_max = max(rated capacity,
-primary-stage capacities) * airflow_m3_s_per_w`, as
+maximum primary-stage airflow, `Q_own_max = C_own_max * airflow_m3_s_per_w`,
+where `C_own_max = max_capacity_w * (1 + CC_CHARGE_DEFECT * charge_defect_ratio)`
+(`CC_CHARGE_DEFECT = 0.9`) for DX equipment and unadjusted `max_capacity_w`
+for furnaces (`max(rated capacity, primary-stage capacities)` for furnaces;
+the maximum primary stage or rated capacity for DX units), as
 `fan_power_w_per_m3_s = P_abs / Q_own_max`. On a
 shared air handler with `Q_design > Q_own_max`, the fan curve evaluates at
 the unit's own max stage as `P(Q_own_max) = P_abs * (Q_own_max /

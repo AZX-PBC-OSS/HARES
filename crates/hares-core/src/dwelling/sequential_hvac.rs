@@ -116,7 +116,9 @@ impl SequentialDeliveryScales {
 /// The roster-frozen sequential-allocation plan.
 #[derive(Debug, Default)]
 pub(crate) struct SequentialHvacPlan {
-    /// The sequential groups, in first-seen `(zone, axis)` order.
+    /// The sequential groups, in first-seen `(zone, axis)` order except that
+    /// cooling precedes heating on zones with an overlapping crankcase
+    /// companion pair.
     pub groups: Vec<SequentialHvacGroup>,
     /// Per equipment index: the memberships (one for a single-axis unit, up
     /// to two for a unit serving both axes), empty for a unit outside the plan (the

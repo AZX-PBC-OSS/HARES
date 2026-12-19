@@ -189,12 +189,15 @@ fn ochre_ashp_fixture_peak_hvac_power_aligns() {
     //   HP heating capacity: 71,325 W thermal
     //   Backup ER capacity:  37,582 W thermal (EIR = 1.0 → same as electrical)
     //
-    // The peak must lie near the HP-only electrical draw and below the full
-    // HP+ER draw. HP-only electrical peak observed from OCHRE reference:
-    // ~11.8 kW, which uses OCHRE's linear blower scaling; the cubic blower
-    // affinity law lowers HARES part-load fan draw, so the lower bound keeps
-    // a 5 percent allowance for that measured divergence. Full HP+ER upper
-    // bound (at worst COP ≈ 1): 11.8 + 37.6 ≈ 49.4 kW.
+    // The peak must lie at the recorded cubic-blower anchor and below the full
+    // HP+ER draw. OCHRE's reference peak (~11.7943 kW) uses linear blower
+    // scaling; HARES's cubic blower affinity law lowers part-load heating fan
+    // power, yielding a measured peak of ~11.5497 kW (-2.07%). Full HP+ER upper
+    // bound (at worst COP ~ 1): 11.8 + 37.6 ~ 49.4 kW.
+    const RECORDED_ACTUAL_PEAK_KW: f64 = 11.549_749_826_305_048;
+    const RECORDED_REFERENCE_PEAK_KW: f64 = 11.794_315_685_277_777;
+    const MAX_RECORDED_DRIFT_PCT: f64 = 0.5;
+
     let fixture = ParityFixture::new("cz4a_ashp_hpwh");
     let Some(reference) = read_parquet_columns_opt(&fixture.reference_output_parquet()) else {
         eprintln!(
@@ -208,18 +211,25 @@ fn ochre_ashp_fixture_peak_hvac_power_aligns() {
     let actual_peak = peak_hvac_power(&actual).expect("actual HVAC peak power missing");
     let reference_peak = peak_hvac_power(&reference).expect("reference HVAC peak power missing");
 
-    // HP-only peak from the OCHRE reference carries a 5 percent allowance
-    // for the cubic blower law before serving as the lower bound. Full HP+ER
-    // upper bound: HP peak + full backup ER capacity (37.582 kW).
-    let hp_only_peak_kw = reference_peak;
-    let hp_only_peak_lower_kw = hp_only_peak_kw * 0.95;
-    let backup_er_capacity_kw = 37.582_f64;
-    let hp_plus_er_upper_kw = hp_only_peak_kw + backup_er_capacity_kw;
-
+    // Lock both sides independently to their recorded anchors within a tight
+    // +/- 0.5% (~58 W) drift band so capacity, lockout, or blower regressions
+    // fail loudly while preserving the intentional cubic-blower physics.
+    let reference_drift_pct =
+        ((reference_peak - RECORDED_REFERENCE_PEAK_KW) / RECORDED_REFERENCE_PEAK_KW).abs() * 100.0;
+    let actual_drift_pct =
+        ((actual_peak - RECORDED_ACTUAL_PEAK_KW) / RECORDED_ACTUAL_PEAK_KW).abs() * 100.0;
     assert!(
-        actual_peak >= hp_only_peak_lower_kw,
-        "ASHP peak power must stay near the HP-only draw: actual={actual_peak:.6} kW, lower_bound={hp_only_peak_lower_kw:.6} kW"
+        reference_drift_pct <= MAX_RECORDED_DRIFT_PCT,
+        "OCHRE reference ASHP peak drifted from recorded anchor: reference={reference_peak:.6} kW, recorded={RECORDED_REFERENCE_PEAK_KW:.6} kW, drift={reference_drift_pct:.4}% > {MAX_RECORDED_DRIFT_PCT}%"
     );
+    assert!(
+        actual_drift_pct <= MAX_RECORDED_DRIFT_PCT,
+        "HARES ASHP peak drifted from recorded cubic-blower anchor: actual={actual_peak:.6} kW, recorded={RECORDED_ACTUAL_PEAK_KW:.6} kW, reference={reference_peak:.6} kW, drift={actual_drift_pct:.4}% > {MAX_RECORDED_DRIFT_PCT}%"
+    );
+
+    // Full HP+ER upper bound: HP peak + full backup ER capacity (37.582 kW).
+    let backup_er_capacity_kw = 37.582_f64;
+    let hp_plus_er_upper_kw = reference_peak + backup_er_capacity_kw;
     assert!(
         actual_peak <= hp_plus_er_upper_kw,
         "ASHP peak power must not exceed full HP+ER draw: actual={actual_peak:.6} kW, upper_bound={hp_plus_er_upper_kw:.6} kW"

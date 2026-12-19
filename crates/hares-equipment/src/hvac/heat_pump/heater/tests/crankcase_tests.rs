@@ -2,22 +2,8 @@
 //! the companion compressor interlock seam.
 
 use super::*;
-use hares_types::EndUse;
-
-// Telemetry reporting names are read through local string constants so the
-// equipment source tree's unit-suffix identifier guard stays scoped to the
-// telemetry-key boundary.
-const CRANKCASE_KEY: &str = "crankcase_kw";
-const ELECTRIC_KEY: &str = "electric_kw";
-const MAIN_POWER_KEY: &str = "main_power_kw";
-const COP_KEY: &str = "cop";
-const COMPRESSOR_KEY: &str = "compressor_kw";
-const FAN_KEY: &str = "fan_kw";
-const REACTIVE_KEY: &str = "reactive_power_kvar";
-const THERMAL_KEY: &str = "thermal_output_w";
-const HP_CAPACITY_KEY: &str = "hp_capacity_w";
-const RUNTIME_FRACTION_KEY: &str = "runtime_fraction";
-const OPERATING_MODE_KEY: &str = "operating_mode";
+use crate::EquipmentRegistry;
+use hares_types::{EndUse, telemetry_keys as tk};
 
 fn thermal_ports() -> PortSlots {
     PortSlots {
@@ -59,11 +45,11 @@ fn ashp_default_crankcase_draws_on_heating_end_use_below_threshold() {
 
     assert_eq!(eq.descriptor().end_use, EndUse::HVAC_HEATING);
     assert_eq!(eq.crankcase_threshold_c(), Some(10.0));
-    assert_eq!(eq.telemetry().get(CRANKCASE_KEY), Some(50.0));
-    assert_eq!(eq.telemetry().get(ELECTRIC_KEY), Some(50.0));
-    assert_eq!(eq.telemetry().get(MAIN_POWER_KEY), Some(0.0));
-    assert_eq!(eq.telemetry().get(COP_KEY), Some(0.0));
-    assert_eq!(eq.telemetry().get(COMPRESSOR_KEY), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(50.0));
+    assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(50.0));
+    assert_eq!(eq.telemetry().get(tk::MAIN_POWER_KW), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::COP), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::COMPRESSOR_KW), Some(0.0));
     assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
 
     // At and above the 10 C threshold the heater is off.
@@ -71,7 +57,7 @@ fn ashp_default_crankcase_draws_on_heating_end_use_below_threshold() {
     let mut eq = ASHPHeater::new(cfg.clone());
     eq.init(&cfg, &warm).unwrap();
     step_once(&mut eq, &warm);
-    assert_eq!(eq.telemetry().get(CRANKCASE_KEY), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(0.0));
 }
 
 #[test]
@@ -89,11 +75,11 @@ fn crankcase_capacity_curve_config_scales_rated_draw() {
     step_once(&mut eq, &environment);
 
     assert_eq!(
-        eq.telemetry().get(CRANKCASE_KEY),
+        eq.telemetry().get(tk::CRANKCASE_KW),
         Some(150.0),
         "the configured curve must scale 100 W by 1.5 at 5 C"
     );
-    assert_eq!(eq.telemetry().get(ELECTRIC_KEY), Some(150.0));
+    assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(150.0));
 }
 
 #[test]
@@ -109,14 +95,14 @@ fn mshp_default_crankcase_draws_fifteen_watts_below_zero_threshold() {
 
     assert_eq!(eq.descriptor().end_use, EndUse::HVAC_HEATING);
     assert_eq!(eq.crankcase_threshold_c(), Some(0.0));
-    assert_eq!(eq.telemetry().get(CRANKCASE_KEY), Some(15.0));
+    assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(15.0));
 
     // Above the 0 C MSHP threshold the crankcase heater is off.
     let cool = env(23.0, 5.0, 0.003);
     let mut eq = MinisplitHeater::new(cfg.clone());
     eq.init(&cfg, &cool).unwrap();
     step_once(&mut eq, &cool);
-    assert_eq!(eq.telemetry().get(CRANKCASE_KEY), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(0.0));
 }
 
 #[test]
@@ -137,12 +123,12 @@ fn crankcase_draw_is_excluded_from_cop_and_main_power() {
     .unwrap();
     step_once(&mut eq, &environment);
 
-    let crankcase_w = eq.telemetry().get(CRANKCASE_KEY).unwrap();
-    let compressor_w = eq.telemetry().get(COMPRESSOR_KEY).unwrap();
-    let fan_w = eq.telemetry().get(FAN_KEY).unwrap();
-    let electric_w = eq.telemetry().get(ELECTRIC_KEY).unwrap();
-    let main_power_w = eq.telemetry().get(MAIN_POWER_KEY).unwrap();
-    let cop = eq.telemetry().get(COP_KEY).unwrap();
+    let crankcase_w = eq.telemetry().get(tk::CRANKCASE_KW).unwrap();
+    let compressor_w = eq.telemetry().get(tk::COMPRESSOR_KW).unwrap();
+    let fan_w = eq.telemetry().get(tk::FAN_KW).unwrap();
+    let electric_w = eq.telemetry().get(tk::ELECTRIC_KW).unwrap();
+    let main_power_w = eq.telemetry().get(tk::MAIN_POWER_KW).unwrap();
+    let cop = eq.telemetry().get(tk::COP).unwrap();
 
     assert!(
         (crankcase_w - 25.0).abs() < 1e-9,
@@ -158,7 +144,7 @@ fn crankcase_draw_is_excluded_from_cop_and_main_power() {
         "electric total must include the crankcase draw: electric={electric_w}, parts={}",
         compressor_w + fan_w + crankcase_w
     );
-    let hp_gross_w = eq.telemetry().get(HP_CAPACITY_KEY).unwrap() + fan_w;
+    let hp_gross_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap() + fan_w;
     let expected_cop = hp_gross_w / compressor_w;
     assert!(
         (cop - expected_cop).abs() < 1e-9,
@@ -179,13 +165,13 @@ fn er_only_operation_leaves_compressor_off_and_draws_full_crankcase() {
     step_once(&mut eq, &environment);
 
     assert_eq!(
-        eq.telemetry().get(OPERATING_MODE_KEY),
+        eq.telemetry().get(tk::OPERATING_MODE),
         Some(OperatingMode::HeatingER.as_code())
     );
-    assert_eq!(eq.telemetry().get(COMPRESSOR_KEY), Some(0.0));
-    assert_eq!(eq.telemetry().get(RUNTIME_FRACTION_KEY), Some(0.0));
-    assert_eq!(eq.telemetry().get(CRANKCASE_KEY), Some(50.0));
-    assert_eq!(eq.telemetry().get(ELECTRIC_KEY), Some(4_050.0));
+    assert_eq!(eq.telemetry().get(tk::COMPRESSOR_KW), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(50.0));
+    assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(4_050.0));
 }
 
 #[test]
@@ -222,7 +208,7 @@ fn crankcase_scales_with_post_duty_dr_and_power_limit_compressor_rtf() {
             .unwrap();
         }
         step_once(&mut eq, &environment);
-        eq.telemetry().get(CRANKCASE_KEY).unwrap()
+        eq.telemetry().get(tk::CRANKCASE_KW).unwrap()
     }
 
     let full = run(None, None, None);
@@ -269,11 +255,11 @@ fn crankcase_voltage_response_is_resistive_with_zero_reactive_and_heat() {
 
     let expected_w = 50.0 * 0.8 * 0.8;
     assert!(
-        (eq.telemetry().get(CRANKCASE_KEY).unwrap() - expected_w).abs() < 1e-9,
+        (eq.telemetry().get(tk::CRANKCASE_KW).unwrap() - expected_w).abs() < 1e-9,
         "resistive crankcase draw must follow (V/V0)^2"
     );
-    assert_eq!(eq.telemetry().get(REACTIVE_KEY), Some(0.0));
-    assert_eq!(eq.telemetry().get(THERMAL_KEY), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::REACTIVE_POWER_KVAR), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::THERMAL_OUTPUT_W), Some(0.0));
     assert_eq!(
         eq.nominal_electric_draw_w(),
         Some(50.0),
@@ -291,8 +277,8 @@ fn crankcase_respects_bus_energization_availability_and_unscaled_share() {
     let mut eq = ASHPHeater::new(cfg.clone());
     eq.init(&cfg, &dead).unwrap();
     step_once(&mut eq, &dead);
-    assert_eq!(eq.telemetry().get(CRANKCASE_KEY), Some(0.0));
-    assert_eq!(eq.telemetry().get(ELECTRIC_KEY), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(0.0));
 
     let mut partial = env(23.0, 5.0, 0.003);
     partial.grid.voltage_pu = 0.0;
@@ -301,8 +287,8 @@ fn crankcase_respects_bus_energization_availability_and_unscaled_share() {
     let mut eq = ASHPHeater::new(cfg.clone());
     eq.init(&cfg, &partial).unwrap();
     let ports = step_once(&mut eq, &partial);
-    assert_eq!(eq.telemetry().get(CRANKCASE_KEY), Some(25.0));
-    assert_eq!(eq.telemetry().get(ELECTRIC_KEY), Some(25.0));
+    assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(25.0));
+    assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(25.0));
     assert_eq!(ports.electrical.switchover_unserved_w, 25.0);
 
     // A fractional load share does not scale the served standby base.
@@ -317,7 +303,7 @@ fn crankcase_respects_bus_energization_availability_and_unscaled_share() {
     let mut eq = ASHPHeater::new(cfg_half.clone());
     eq.init(&cfg_half, &shared).unwrap();
     step_once(&mut eq, &shared);
-    assert_eq!(eq.telemetry().get(CRANKCASE_KEY), Some(50.0));
+    assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(50.0));
 }
 
 #[test]
@@ -329,11 +315,11 @@ fn companion_compressor_rtf_suppresses_crankcase_and_clears_per_step() {
 
     eq.set_companion_compressor_rtf(0.6);
     step_once(&mut eq, &environment);
-    assert_eq!(eq.telemetry().get(CRANKCASE_KEY), Some(20.0));
+    assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(20.0));
 
     step_once(&mut eq, &environment);
     assert_eq!(
-        eq.telemetry().get(CRANKCASE_KEY),
+        eq.telemetry().get(tk::CRANKCASE_KW),
         Some(50.0),
         "the companion RTF is transient and must clear after one step"
     );
@@ -352,11 +338,11 @@ fn load_state_resets_transient_crankcase_and_companion_state() {
     restored.init(&cfg, &environment).unwrap();
     restored.set_companion_compressor_rtf(0.9);
     restored.load_state(&checkpoint).unwrap();
-    assert_eq!(restored.telemetry().get(CRANKCASE_KEY), Some(0.0));
+    assert_eq!(restored.telemetry().get(tk::CRANKCASE_KW), Some(0.0));
 
     step_once(&mut restored, &environment);
     assert_eq!(
-        restored.telemetry().get(CRANKCASE_KEY),
+        restored.telemetry().get(tk::CRANKCASE_KW),
         Some(50.0),
         "restore must not retain companion suppression from before the checkpoint"
     );
@@ -364,21 +350,47 @@ fn load_state_resets_transient_crankcase_and_companion_state() {
 
 #[test]
 fn compressor_pair_hooks_forward_through_the_registry_wrapper() {
+    let registry = EquipmentRegistry::new();
     let cfg = heater_config_with(|typed| {
         typed.common.compressor_pair_id = Some("hp-pair-1".to_string());
         typed.crankcase_heater_w = Some(50.0);
-        typed.crankcase_heater_threshold_c = Some(5.0);
+        typed.crankcase_heater_threshold_c = Some(10.0);
+        typed.common.backup_capacity_w = Some(0.0);
+        typed.common.fan_power_w = Some(0.0);
     });
-    let environment = env(18.0, 5.0, 0.003);
-    let mut eq = ASHPHeater::new(cfg.clone());
+    let environment = env(23.0, 5.0, 0.003);
+    let mut eq = registry
+        .create("ASHP Heater", cfg.clone())
+        .expect("ASHP Heater is registered");
     eq.init(&cfg, &environment).unwrap();
     assert_eq!(eq.compressor_pair_id(), Some("hp-pair-1"));
-    assert_eq!(eq.crankcase_threshold_c(), Some(5.0));
+    assert_eq!(eq.crankcase_threshold_c(), Some(10.0));
+
+    eq.set_companion_compressor_rtf(0.6);
+    let mut ports = thermal_ports();
+    eq.update_control(&environment);
+    eq.step(&environment, Duration::from_secs(60), &mut ports)
+        .unwrap();
+    assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(20.0));
+
+    let mshp_cfg = mshp_config_with(|typed| {
+        typed.common.compressor_pair_id = Some("mshp-pair-1".to_string());
+        typed.crankcase_heater_w = Some(15.0);
+        typed.crankcase_heater_threshold_c = Some(0.0);
+    });
+    let mut mshp = registry
+        .create("MSHP Heater", mshp_cfg.clone())
+        .expect("MSHP Heater is registered");
+    mshp.init(&mshp_cfg, &environment).unwrap();
+    assert_eq!(mshp.compressor_pair_id(), Some("mshp-pair-1"));
+    assert_eq!(mshp.crankcase_threshold_c(), Some(0.0));
 
     let disabled = heater_config_with(|typed| {
         typed.crankcase_heater_w = Some(0.0);
     });
-    let mut eq = ASHPHeater::new(disabled.clone());
+    let mut eq = registry
+        .create("ASHP Heater", disabled.clone())
+        .expect("ASHP Heater is registered");
     eq.init(&disabled, &environment).unwrap();
     assert_eq!(eq.crankcase_threshold_c(), None);
 }
@@ -415,7 +427,7 @@ fn ground_and_water_source_heaters_reject_explicit_crankcase_heater() {
     eq.init(&cfg, &environment).unwrap();
     step_once(&mut eq, &environment);
     assert_eq!(eq.crankcase_threshold_c(), None);
-    assert_eq!(eq.telemetry().get(CRANKCASE_KEY), Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::CRANKCASE_KW), Some(0.0));
 }
 
 #[test]
@@ -440,7 +452,7 @@ fn ashp_heater_with_is_mini_split_uses_minisplit_crankcase_defaults() {
     );
     step_once(&mut eq, &mild);
     assert_eq!(
-        eq.telemetry().get(CRANKCASE_KEY),
+        eq.telemetry().get(tk::CRANKCASE_KW),
         Some(0.0),
         "ASHP wrapper with is_mini_split=true must not energize crankcase at 5 C OAT"
     );
@@ -451,7 +463,7 @@ fn ashp_heater_with_is_mini_split_uses_minisplit_crankcase_defaults() {
     eq.init(&cfg, &cold).unwrap();
     step_once(&mut eq, &cold);
     assert_eq!(
-        eq.telemetry().get(CRANKCASE_KEY),
+        eq.telemetry().get(tk::CRANKCASE_KW),
         Some(15.0),
         "ASHP wrapper with is_mini_split=true must default to the 15 W mini-split rating"
     );

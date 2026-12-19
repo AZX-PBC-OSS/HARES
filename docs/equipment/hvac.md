@@ -195,8 +195,13 @@ bias. For that blend, the coil entering air's fan shaft heat uses the same
 stage-blended fan power the unit meters as electric fan draw.
 
 An absolute `fan_power_w` declaration is normalized at the unit's own
-maximum primary-stage airflow `Q_own_max = max(rated capacity, primary-stage
-capacities) * airflow_m3_s_per_w`: `fan_power_w_per_m3_s = P_abs / Q_own_max`. On a
+maximum primary-stage airflow `Q_own_max = C_own_max * airflow_m3_s_per_w`,
+where `C_own_max` is the charge-defect-adjusted primary capacity
+`max_capacity_w * (1 + CC_CHARGE_DEFECT * charge_defect_ratio)` (with
+`CC_CHARGE_DEFECT = 0.9` for DX equipment and unadjusted `max_capacity_w` for
+furnaces; `max_capacity_w` is `max(rated capacity, primary-stage capacities)`
+for furnaces and the top primary stage or rated capacity for DX equipment):
+`fan_power_w_per_m3_s = P_abs / Q_own_max`. On a
 shared air handler whose resolved design airflow `Q_design` exceeds
 `Q_own_max`, the fan curve evaluates at the unit's own max stage as
 `P(Q_own_max) = P_abs * (Q_own_max / Q_design)^2`. Examples: a staged gas

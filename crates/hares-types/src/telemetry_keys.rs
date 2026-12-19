@@ -798,7 +798,7 @@ pub const PUMP_POWER_KW: &str = "pump_power_kw";
 /// Crankcase heater electric draw (kW), a per-component sub-meter so the
 /// components sum to the unit total.
 ///
-/// scope: internal
+/// scope: output
 pub const CRANKCASE_KW: &str = "crankcase_kw";
 
 // ── Water heater ────────────────────────────────────────────────────────────
@@ -1149,8 +1149,9 @@ pub const OUTPUT_SCOPE_KEYS: &[&str] = &[
     COMPRESSOR_POWER_W,
     FAN_ELECTRIC_W,
     FAN_POWER_W,
-    // Heat pump detail — per-equipment columns at v8
+    // Heat pump detail: per-equipment columns at v8
     PAN_HEATER_KW,
+    CRANKCASE_KW,
     HP_CAPACITY_W,
     ER_CAPACITY_W,
     // PV diagnostic — per-equipment columns at v8
@@ -1208,8 +1209,8 @@ mod tests {
         // Verify key count matches what we expect (update when adding output keys).
         assert_eq!(
             OUTPUT_SCOPE_KEYS.len(),
-            27,
-            "OUTPUT_SCOPE_KEYS length changed — update this assertion and check column coverage"
+            28,
+            "OUTPUT_SCOPE_KEYS length changed; update this assertion and check column coverage"
         );
     }
 

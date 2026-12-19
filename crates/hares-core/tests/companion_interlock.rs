@@ -19,8 +19,9 @@ use hares_types::{
     OperatingMode, PortDeclaration, PortSlots, Telemetry, ZoneId, telemetry_keys as tk,
 };
 
-use super::common;
-use super::hvac_assembled;
+mod common;
+#[path = "../../../tests/support/hvac_assembled.rs"]
+mod hvac_assembled;
 
 /// The named equipment's published telemetry value for `key`.
 fn dwelling_equipment_telemetry(dwelling: &Dwelling, name: &str, key: &str) -> f64 {

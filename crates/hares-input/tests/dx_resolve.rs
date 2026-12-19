@@ -1500,3 +1500,151 @@ fn secondary_pf_rebuild_reaches_room_ac_and_heat_pump_builders() {
         assert_eq!(cfg.common.secondary_pf.and_then(|pf| pf.fan), Some(0.5));
     }
 }
+
+/// Composition-time DX resolution on a heat-pump cooler merges only cooling
+/// axis fields, preserving companion heating fields already on the typed
+/// payload.
+#[test]
+fn cooler_dx_rebuild_preserves_companion_heating_axis_fields() {
+    use hares_equipment::hvac::heat_pump_config::{HeatPumpCommonConfig, HeatPumpCoolerConfig};
+
+    let cooler = HeatPumpCoolerConfig {
+        common: HeatPumpCommonConfig {
+            heating_capacity_w: Some(10_000.0),
+            heating_eir: Some(0.33),
+            stage_heating_capacities_w: Some(vec![5_000.0, 10_000.0]),
+            stage_heating_eirs: Some(vec![0.40, 0.33]),
+            cooling_capacity_w: None,
+            stage_cooling_capacities_w: Some(vec![6_000.0, 12_000.0]),
+            stage_cooling_eirs: Some(vec![0.30, 0.20]),
+            zone_id: Some(1),
+            ..HeatPumpCommonConfig::default()
+        },
+        ..HeatPumpCoolerConfig::default()
+    };
+    let typed_cfg = hares_equipment::EquipmentConfig::from_typed(
+        "HP Cooler".to_string(),
+        "ASHP Cooler".to_string(),
+        cooler,
+    )
+    .expect("typed cooler builds");
+
+    let mut params = Map::new();
+    params.insert("zone_id".to_string(), json!(1));
+    let mut spec = dx_spec("ASHP Cooler", params);
+    spec.instance_name = Some("HP Cooler".to_string());
+    spec.typed_config = Some(typed_cfg);
+
+    resolve_dx_spec_with_defaults(&mut spec, &DefaultsStore::empty(), &mut Vec::new())
+        .expect("cooler resolution succeeds");
+
+    let cfg: HeatPumpCoolerConfig = typed(&spec);
+    assert_eq!(
+        cfg.common.heating_capacity_w,
+        Some(10_000.0),
+        "companion heating_capacity_w must survive cooler DX rebuild"
+    );
+    assert_eq!(
+        cfg.common.heating_eir,
+        Some(0.33),
+        "companion heating_eir must survive cooler DX rebuild"
+    );
+    assert_eq!(
+        cfg.common.stage_heating_capacities_w,
+        Some(vec![5_000.0, 10_000.0]),
+        "companion stage_heating_capacities_w must survive cooler DX rebuild"
+    );
+    assert_eq!(
+        cfg.common.stage_heating_eirs,
+        Some(vec![0.40, 0.33]),
+        "companion stage_heating_eirs must survive cooler DX rebuild"
+    );
+    assert_eq!(
+        cfg.common.cooling_capacity_w,
+        Some(12_000.0),
+        "resolved cooling scalar capacity derives from the final cooling stage"
+    );
+    assert_eq!(
+        cfg.common.stage_cooling_capacities_w,
+        Some(vec![6_000.0, 12_000.0]),
+        "own-axis cooling stage ladder survives"
+    );
+}
+
+/// Composition-time DX resolution on a heat-pump heater merges only heating
+/// axis fields, preserving companion cooling fields already on the typed
+/// payload.
+#[test]
+fn heater_dx_rebuild_preserves_companion_cooling_axis_fields() {
+    use hares_equipment::hvac::heat_pump_config::{HeatPumpCommonConfig, HeatPumpHeaterConfig};
+
+    let heater = HeatPumpHeaterConfig {
+        common: HeatPumpCommonConfig {
+            cooling_capacity_w: Some(12_000.0),
+            cooling_eir: Some(0.28),
+            stage_cooling_capacities_w: Some(vec![6_000.0, 12_000.0]),
+            stage_cooling_eirs: Some(vec![0.32, 0.28]),
+            shr: Some(0.76),
+            heating_capacity_w: None,
+            stage_heating_capacities_w: Some(vec![5_000.0, 10_000.0]),
+            stage_heating_eirs: Some(vec![0.40, 0.33]),
+            backup_capacity_w: Some(5_000.0),
+            zone_id: Some(1),
+            ..HeatPumpCommonConfig::default()
+        },
+        ..HeatPumpHeaterConfig::default()
+    };
+    let typed_cfg = hares_equipment::EquipmentConfig::from_typed(
+        "HP Heater".to_string(),
+        "ASHP Heater".to_string(),
+        heater,
+    )
+    .expect("typed heater builds");
+
+    let mut params = Map::new();
+    params.insert("zone_id".to_string(), json!(1));
+    params.insert("backup_capacity_w".to_string(), json!(5_000.0));
+    let mut spec = dx_spec("ASHP Heater", params);
+    spec.instance_name = Some("HP Heater".to_string());
+    spec.typed_config = Some(typed_cfg);
+
+    resolve_dx_spec_with_defaults(&mut spec, &DefaultsStore::empty(), &mut Vec::new())
+        .expect("heater resolution succeeds");
+
+    let cfg: HeatPumpHeaterConfig = typed(&spec);
+    assert_eq!(
+        cfg.common.cooling_capacity_w,
+        Some(12_000.0),
+        "companion cooling_capacity_w must survive heater DX rebuild"
+    );
+    assert_eq!(
+        cfg.common.cooling_eir,
+        Some(0.28),
+        "companion cooling_eir must survive heater DX rebuild"
+    );
+    assert_eq!(
+        cfg.common.stage_cooling_capacities_w,
+        Some(vec![6_000.0, 12_000.0]),
+        "companion stage_cooling_capacities_w must survive heater DX rebuild"
+    );
+    assert_eq!(
+        cfg.common.stage_cooling_eirs,
+        Some(vec![0.32, 0.28]),
+        "companion stage_cooling_eirs must survive heater DX rebuild"
+    );
+    assert_eq!(
+        cfg.common.shr,
+        Some(0.76),
+        "companion shr must survive heater DX rebuild"
+    );
+    assert_eq!(
+        cfg.common.heating_capacity_w,
+        Some(10_000.0),
+        "resolved heating scalar capacity derives from the final heating stage"
+    );
+    assert_eq!(
+        cfg.common.stage_heating_capacities_w,
+        Some(vec![5_000.0, 10_000.0]),
+        "own-axis heating stage ladder survives"
+    );
+}

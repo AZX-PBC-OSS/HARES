@@ -742,7 +742,7 @@ pub fn resolve_dx_spec_with_defaults(
     if autosized {
         validate_autosized_dx_parameters(spec, axis)?;
     } else if changed || spec.typed_config.is_none() {
-        let resolved = rebuild_dx_typed_config(spec)?;
+        let resolved = rebuild_dx_typed_config(spec, axis)?;
         validate_dx_typed_config(&resolved)?;
         spec.typed_config = Some(resolved);
     }
@@ -1221,15 +1221,11 @@ pub const DX_RESOLVED_FIELDS: &[&str] = &[
     "eir_ff_coeffs",
 ];
 
-/// The DX resolved fields whose rebuild an autosized equipment class deferred
-/// until autosizing, restricted to the axis that class's resolver owns. Fields
-/// belonging only to the companion heat-pump axis remain on the previous config.
-#[must_use]
-pub fn deferred_dx_resolved_fields(
-    name: &str,
-    needs_heating: bool,
-    needs_cooling: bool,
-) -> Option<Vec<&'static str>> {
+/// The subset of `DX_RESOLVED_FIELDS` owned by a single DX operating axis.
+/// Fields belonging exclusively to the companion heat-pump axis are omitted so
+/// resolving one axis never deletes the other axis's configuration from a
+/// previous typed payload.
+fn dx_resolved_fields_for_axis(axis: DxAxis) -> Vec<&'static str> {
     const HEATING_FIELDS: &[&str] = &[
         "heating_capacity_w",
         "heating_eir",
@@ -1248,6 +1244,30 @@ pub fn deferred_dx_resolved_fields(
         "stage_cooling_eirs",
         "shr",
     ];
+    DX_RESOLVED_FIELDS
+        .iter()
+        .copied()
+        .filter(|field| {
+            if HEATING_FIELDS.contains(field) {
+                axis == DxAxis::Heating
+            } else if COOLING_FIELDS.contains(field) {
+                axis == DxAxis::Cooling
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+/// The DX resolved fields whose rebuild an autosized equipment class deferred
+/// until autosizing, restricted to the axis that class's resolver owns. Fields
+/// belonging only to the companion heat-pump axis remain on the previous config.
+#[must_use]
+pub fn deferred_dx_resolved_fields(
+    name: &str,
+    needs_heating: bool,
+    needs_cooling: bool,
+) -> Option<Vec<&'static str>> {
     let axis = match name {
         "Air Conditioner" | "Room AC" | "ASHP Cooler" | "MSHP Cooler" if needs_cooling => {
             DxAxis::Cooling
@@ -1255,21 +1275,7 @@ pub fn deferred_dx_resolved_fields(
         "ASHP Heater" | "MSHP Heater" if needs_heating => DxAxis::Heating,
         _ => return None,
     };
-    Some(
-        DX_RESOLVED_FIELDS
-            .iter()
-            .copied()
-            .filter(|field| {
-                if HEATING_FIELDS.contains(field) {
-                    axis == DxAxis::Heating
-                } else if COOLING_FIELDS.contains(field) {
-                    axis == DxAxis::Cooling
-                } else {
-                    true
-                }
-            })
-            .collect(),
-    )
+    Some(dx_resolved_fields_for_axis(axis))
 }
 
 /// Merge resolver-owned fields from a rebuilt typed config onto a previous
@@ -1364,10 +1370,12 @@ pub fn merge_rebuilt_typed_config(
     Ok(with_previous_metadata(merged_config))
 }
 
-/// Rebuild only the fields DX resolution owns, retaining every unrelated
-/// typed field and the landed values of caller overrides.
+/// Rebuild only the fields DX resolution owns for `axis`, retaining every
+/// unrelated typed field, companion heat-pump axis fields, and the landed
+/// values of caller overrides.
 fn rebuild_dx_typed_config(
     spec: &EquipmentSpec,
+    axis: DxAxis,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
     let mut rebuilt =
@@ -1376,7 +1384,8 @@ fn rebuild_dx_typed_config(
     let Some(previous_config) = spec.typed_config.as_ref() else {
         return Ok(rebuilt);
     };
-    merge_rebuilt_typed_config(previous_config, &rebuilt, DX_RESOLVED_FIELDS, &[])
+    let resolved_fields = dx_resolved_fields_for_axis(axis);
+    merge_rebuilt_typed_config(previous_config, &rebuilt, &resolved_fields, &[])
 }
 
 /// Run the owning typed config's semantic validation after resolution. Serde

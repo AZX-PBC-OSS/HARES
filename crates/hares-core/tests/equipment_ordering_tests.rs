@@ -29,10 +29,6 @@ use hares_types::{
 };
 
 mod common;
-#[path = "common/companion_interlock.rs"]
-mod companion_interlock_dwelling;
-#[path = "../../../tests/support/hvac_assembled.rs"]
-mod hvac_assembled;
 
 fn assert_strictly_before(earlier: ExecutionStage, later: ExecutionStage) {
     assert!(

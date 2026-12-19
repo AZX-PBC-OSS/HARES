@@ -1692,8 +1692,11 @@ Maturin builds against the Python in the active virtualenv. Verify with
   and 12.78 C HPXML thresholds, room AC defaults to 0 W, and GSHP/WSHP
   disable and reject explicit positive
   crankcase watts. Direct Python `ASHPCooler`/`MSHPCooler` construction
-  defaults `crankcase_heater_w` to 0 W so a paired heating-side heater owns
-  the load, while HPXML cooling-only resolution supplies its explicit watts.
+  defaults `crankcase_heater_w` to 0 W because a directly constructed cooler
+  cannot know whether a paired heating-side heater owns the load; cooling-only
+  direct configs enable crankcase draw explicitly with `crankcase_heater_w`
+  (for example via typed equipment config or dwelling equipment overrides),
+  while HPXML cooling-only resolution supplies the explicit default watts.
   Forced-air blowers now follow the cubic affinity law
   `(q / q_design)^2 * fan_power_w_per_m3_s * q` with a 0-ULP design-point
   short-circuit, one shared `Q_design = max(Q_heat_max, Q_cool_max)` per air

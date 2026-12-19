@@ -388,8 +388,9 @@ class TestMiniSplitRouting:
         dw.step()
         descriptor = next(d for d in dw.equipment_descriptors() if d.name == "MiniC")
         assert descriptor.equipment_type == "MSHP Cooler"
-        # A directly constructed cooler defaults to 0 W: the paired heater owns
-        # the crankcase load, so the cooler must not double count it.
+        # A directly constructed cooler cannot know whether a paired heater owns
+        # the crankcase load, so it defaults to 0 W to avoid double-counting;
+        # cooling-only direct configs enable it explicitly with crankcase_heater_w.
         assert _cooler_crankcase_kw(dw, "MiniC") == pytest.approx(0.0)
 
     @pytest.mark.parametrize("autosize", [True, False], ids=["autosized", "fixed-capacity"])

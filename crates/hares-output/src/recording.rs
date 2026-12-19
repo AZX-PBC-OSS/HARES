@@ -1911,6 +1911,10 @@ mod tests {
             "missing pan heater power column"
         );
         assert!(
+            column_names.contains(&"ASHP Heater Crankcase Power (kW)"),
+            "missing crankcase heater power column"
+        );
+        assert!(
             column_names.contains(&"ASHP Heater Heat Pump Capacity (W)"),
             "missing HP capacity column"
         );
@@ -1967,24 +1971,51 @@ mod tests {
             "missing min off time column"
         );
 
-        // Verify all 27 output-scope keys are accounted for.
+        // Every key bound by `resolve_v8_columns` must be registered in
+        // `OUTPUT_SCOPE_KEYS` so live v8 output columns cannot drift out of
+        // the output-scope registry.
+        let column_index = build_output_column_index(&schema);
+        for (instance, is_hvac, is_hp_heater, is_pv, is_ev) in [
+            ("ASHP Heater", true, true, false, false),
+            ("PV", false, false, true, false),
+            ("EV", false, false, false, true),
+        ] {
+            let (state_cols, flow_cols) = super::resolve_v8_columns(
+                instance,
+                &column_index,
+                is_hvac,
+                is_hp_heater,
+                is_pv,
+                is_ev,
+            );
+            for col in state_cols.iter().chain(flow_cols.iter()) {
+                assert!(
+                    tk::OUTPUT_SCOPE_KEYS.contains(&col.key.as_ref()),
+                    "v8 column key '{}' for '{}' is emitted to output but missing from OUTPUT_SCOPE_KEYS",
+                    col.key,
+                    instance
+                );
+            }
+        }
+
+        // Verify all 28 output-scope keys are accounted for.
         // 7 legacy (FAN_KW, SHR, DEFROST_CYCLE_STATE, BACKUP_ER_KW,
         //   RUNTIME_FRACTION, LATENT_GAINS_W, DUCT_LOSS_W)
         // + 4 setpoint chain
         // + 3 HVAC temps
         // + 4 compressor/fan detail
-        // + 3 HP detail
+        // + 4 HP detail
         // + 2 PV
         // + 2 EV
         // + 2 thermostat short-cycle protection
-        // = 27 total keys
+        // = 28 total keys
         //
         // 7 legacy output keys are verified by existing tests
         // (verbosity_7 tests for fan, SHR, defrost, ER, RTF, latent, duct).
-        // The 20 new keys are verified above.
+        // The 21 new keys are verified above.
         assert_eq!(
             tk::OUTPUT_SCOPE_KEYS.len(),
-            27,
+            28,
             "OUTPUT_SCOPE_KEYS length changed; ensure all are tested above"
         );
     }

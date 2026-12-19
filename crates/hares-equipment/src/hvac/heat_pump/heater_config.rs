@@ -152,7 +152,7 @@ pub(super) fn heater_telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::power_kw(tk::FAN_KW, "Fan/blower electric power").not_nullable(),
         TelemetryField::power_kw(tk::BACKUP_ER_KW, "Electric resistance backup heater power")
             .not_nullable(),
-        TelemetryField::power_kw(tk::PAN_HEATER_KW, "Minisplit pan/crankcase heater power"),
+        TelemetryField::power_kw(tk::PAN_HEATER_KW, "Minisplit base-pan heater power"),
         TelemetryField::power_kw(
             tk::CRANKCASE_KW,
             "Crankcase heater electric power (resistive Q=0)",
