@@ -558,25 +558,7 @@ impl IdealHvac {
             // own solve. With no target (the control error or outage path
             // that clears it) the capacity is already zero.
             let delivered = self.ideal_capacity_w * self.ctrl_load_fraction;
-            match self.cached_ideal_target {
-                Some((_, target_c)) => {
-                    let setpoints = self.thermostat_fsm.effective_setpoints();
-                    if setpoints.heating_c < setpoints.cooling_c {
-                        if target_c == setpoints.heating_c {
-                            delivered.max(0.0)
-                        } else {
-                            delivered.min(0.0)
-                        }
-                    } else {
-                        delivered
-                    }
-                }
-                None => match self.thermostat_fsm.mode {
-                    ThermostatMode::Heating => delivered.max(0.0),
-                    ThermostatMode::Cooling => delivered.min(0.0),
-                    ThermostatMode::Deadband => delivered,
-                },
-            }
+            self.capacity_allowed_by_ideal_target(delivered)
         } else {
             // Non-ideal mode: FSM-driven bang-bang cycling with rated capacity
             // and biquadratic temperature-correction curves.
@@ -880,6 +862,35 @@ impl IdealHvac {
         }
 
         Ok(())
+    }
+
+    /// Restrict a signed ideal request to the direction allowed by the cached
+    /// comfort target. The same filter applies at delivery and when saving the
+    /// restore-instant request, so a target-suppressed solve checkpoints as the
+    /// zero delivery the step actually produced without additional state.
+    fn capacity_allowed_by_ideal_target(&self, delivered_w: f64) -> f64 {
+        if !self.use_ideal_cached {
+            return delivered_w;
+        }
+        match self.cached_ideal_target {
+            Some((_, target_c)) => {
+                let setpoints = self.thermostat_fsm.effective_setpoints();
+                if setpoints.heating_c < setpoints.cooling_c {
+                    if target_c == setpoints.heating_c {
+                        delivered_w.max(0.0)
+                    } else {
+                        delivered_w.min(0.0)
+                    }
+                } else {
+                    delivered_w
+                }
+            }
+            None => match self.thermostat_fsm.mode {
+                ThermostatMode::Heating => delivered_w.max(0.0),
+                ThermostatMode::Cooling => delivered_w.min(0.0),
+                ThermostatMode::Deadband => delivered_w,
+            },
+        }
     }
 
     /// Converts a requested net served-zone sensible cooling signal into the
@@ -1444,7 +1455,7 @@ impl Equipment for IdealHvac {
         try_save_versioned(
             &IdealHvacState {
                 runtime_setpoints: self.thermostat_fsm.runtime_setpoints,
-                ideal_capacity_w: self.ideal_capacity_w,
+                ideal_capacity_w: self.capacity_allowed_by_ideal_target(self.ideal_capacity_w),
                 current_target_c: self.current_target_c,
                 mode: self.thermostat_fsm.mode,
                 last_mode_switch_at: self.thermostat_fsm.last_mode_switch_at,
@@ -2550,6 +2561,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A checkpoint saved after a heating-bound target suppressed a negative
+    /// solve restores the same zero delivery instead of reviving it as cooling.
+    #[test]
+    fn restored_checkpoint_preserves_target_direction_holdoff() {
+        let cfg = ideal_config("IH-restore-direction", 20.0, 26.0);
+        let env_hot = env(27.5, 300, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &env_hot).unwrap();
+        eq.update_control(&env_hot);
+        assert_eq!(eq.thermostat_fsm.mode, ThermostatMode::Cooling);
+
+        let env_strip = env(25.9, 300, 60);
+        eq.update_control(&env_strip);
+        assert_eq!(eq.ideal_target(), Some((ZoneId(1), 20.0)));
+        eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
+            capacity_w: -5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&env_strip, Duration::from_secs(300), &mut ports)
+            .unwrap();
+        assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
+        let expected_flows = eq.core_output().flows.clone();
+        let expected_mode = eq.core_output().state.operating_mode;
+        assert_eq!(expected_flows.thermal_output_w, Some(0.0));
+        let state = eq.save_state().unwrap();
+
+        let mut restored = IdealHvac::new(cfg.clone());
+        restored.init(&cfg, &env_strip).unwrap();
+        restored.load_state(&state).unwrap();
+        let restored_flows = restored.core_output().flows.clone();
+        assert_opt_f64_bits_eq(
+            restored_flows.thermal_output_w,
+            expected_flows.thermal_output_w,
+            "restore must preserve the target-suppressed zero thermal output",
+        );
+        assert_opt_f64_bits_eq(
+            restored_flows.sensible_cooling_w,
+            expected_flows.sensible_cooling_w,
+            "restore must not invent sensible cooling from a suppressed request",
+        );
+        assert_opt_f64_bits_eq(
+            restored_flows.latent_cooling_w,
+            expected_flows.latent_cooling_w,
+            "restore must not invent latent cooling from a suppressed request",
+        );
+        assert_eq!(restored.core_output().state.operating_mode, expected_mode);
     }
 
     #[test]

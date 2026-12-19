@@ -26,12 +26,19 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   already include the fans, and an explicit validated override remains
   available without Python API or stub changes. `CHECKPOINT_VERSION` stays
   `36`, `AC_CHECKPOINT_VERSION` stays `7`, and
-  `IDEAL_HVAC_CHECKPOINT_VERSION` stays `2`; `DefaultsDigest` is unchanged,
-  all 13 Rust OCHRE parity fixtures and the Python 48 h trace are unchanged,
-  eight cooling-active `frame_golden` manifests are recaptured, and the four
+  `IDEAL_HVAC_CHECKPOINT_VERSION` stays `2`; `DefaultsDigest` is unchanged.
+  `IdealHvac` checkpoints also preserve target-direction hold-off instead of
+  restoring a suppressed opposite-sign request as delivered heating or
+  cooling. All 13 Rust OCHRE parity fixtures and the Python 48 h trace are
+  unchanged, eight cooling-active `frame_golden` manifests are recaptured, and the four
   zero-cooling manifests stay bitwise identical. The numeric log is in
   [docs/python.md](docs/python.md) under "Numeric changes" and the physics
   rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
+
+- Fixed: HPXML standalone `PermanentSpa` resolution accepts direct
+  `Pumps/Pump` and `Heater` annual loads instead of requiring
+  `AttachedToPool`. A spa with no resolvable direct or referenced load still
+  fails closed instead of silently dropping its equipment.
 
 - Fixed: air-source heat pump defrost physics and the HPXML timed
   reverse-cycle defrost policy. `Timed` and `OnDemand` now share one

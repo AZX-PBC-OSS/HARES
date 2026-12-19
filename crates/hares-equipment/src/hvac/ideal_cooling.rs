@@ -1284,7 +1284,7 @@ mod tests {
         // rational request 2016.6667 W is the counterexample value the exact
         // quadratic branch must invert without a linear approximation.
         let stages = [stage(2_000.0, 0.75, 100.0), stage(4_000.0, 0.6, 200.0)];
-        let request_w = 2_016.6667;
+        let request_w = 2_016.666_7;
         let outcome = solve(
             &stages,
             IdealCoolingMode::Discrete,

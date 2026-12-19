@@ -12,6 +12,7 @@ use hares_types::{
 
 use super::super::{AirConditioner, CoolingCore, PerformanceResult, SpeedControlMode};
 use super::{ac_config, make_env, make_ports};
+use crate::hvac::oa_damper::{EconomizerConfig, OaDamperConfig};
 use crate::{CentralAirConditionerConfig, DuctConfig, Equipment, EquipmentConfig};
 
 const TOP_FAN_POWER_W: f64 = 150.0;
@@ -1240,5 +1241,93 @@ fn discrete_mid_bracket_stage_coils_use_own_cubic_fan_shaft_heat() {
             perf.shr
         );
         assert_net_sensible_closes(&perf, request_w, &format!("{mode:?}"));
+    }
+}
+
+/// The committing equipment path applies the same capped DX capacity, coil
+/// SHR, economizer credit, and stage plus outdoor-air fan heat that the ideal
+/// inversion used, so the served zone receives the requested net sensible.
+#[test]
+fn discrete_ideal_capped_economizer_delivery_closes_through_equipment_step() {
+    let mut env = make_env(26.0, 900);
+    env.weather.outdoor_temp_c = 9.0;
+    let capacities_w = [4_000.0, 8_000.0];
+    let eirs = [0.25, 0.40];
+    let shrs = [0.80, 0.60];
+    let cap_fraction = 0.60;
+
+    for mode in DISCRETE_MODES {
+        let cfg = central_ac_config(|typed| {
+            configure_stage_table(
+                typed,
+                mode,
+                &capacities_w,
+                &eirs,
+                &shrs,
+                None,
+                &[(1.0, 1.0); 2],
+            );
+            typed.economizer = Some(EconomizerConfig {
+                changeover_setpoint_c: 10.0,
+                damper: OaDamperConfig {
+                    minimum_oa_flow_m3_s: 0.01,
+                    design_oa_flow_m3_s: 0.10,
+                    max_oa_dew_point_c: None,
+                    min_oa_temp_c: None,
+                },
+            });
+        });
+        let stages = evaluated_stages(&cfg, &env);
+        let mut terms_core = CoolingCore::new(cfg.clone(), false);
+        terms_core.init(&cfg, &env).unwrap();
+        terms_core.damper_position_fraction = 1.0;
+        let (economizer_credit_w, oa_fan_w) =
+            terms_core.ideal_full_on_economizer_terms(&env.zones[0], &env);
+        let bracket_weight = 0.5;
+        let low = stages[0];
+        let high = stages[1];
+        let blended_capacity_w =
+            (1.0 - bracket_weight) * low.capacity_w + bracket_weight * high.capacity_w;
+        let blended_shr = ((1.0 - bracket_weight) * low.shr * low.capacity_w
+            + bracket_weight * high.shr * high.capacity_w)
+            / blended_capacity_w;
+        let capped_capacity_w =
+            blended_capacity_w.min(high.capacity_w.max(low.capacity_w) * cap_fraction);
+        let fan_w = (1.0 - bracket_weight) * low.blower_fan_w
+            + bracket_weight * high.blower_fan_w
+            + oa_fan_w;
+        let request_w = crate::hvac::ideal_cooling::delivery_w(
+            capped_capacity_w,
+            blended_shr,
+            economizer_credit_w,
+            fan_w,
+        );
+        assert!(capped_capacity_w > economizer_credit_w);
+        assert!(request_w > 0.0);
+
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.set_sequential_allocation_mode(true);
+        eq.apply_control(&ControlSignal::MaxCapacityFraction {
+            fraction: cap_fraction,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -request_w,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        assert_eq!(eq.core.damper_position_fraction, 1.0);
+        let mut ports = make_ports();
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let delivered_w = ports.thermal[0].sensible_gain_w;
+        assert!(
+            (delivered_w + request_w).abs() < 1e-6,
+            "{mode:?}: capped economizer delivery must close on {request_w} W, got {delivered_w} W"
+        );
+        assert!(eq.telemetry().get(tk::ECONOMIZER_FREE_COOLING_W).unwrap() > 0.0);
+        assert!(eq.telemetry().get(tk::FAN_HEAT_W).unwrap() > 0.0);
     }
 }

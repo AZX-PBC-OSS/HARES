@@ -320,9 +320,9 @@ humidity ratio condenses at `LATENT_HEAT_VAPORISATION_0C_J_KG`. The step
 pipeline writes the latent share to the thermal port and the matching
 moisture mass flow to the zone humidity port before the observer snapshot
 advance, so both `HumiditySolver` branches conserve moisture exactly. A
-heating residual, a dry zone, or a zone within `1e-5 K` of the `10 C`
-supply temperature carries no latent, and non-finite or invalid zone state
-fails closed to zero delivery.
+heating residual or dry zone carries no latent. A zone at or below
+`10 C + 1e-5 K` receives neither sensible nor latent residual cooling, and
+non-finite or invalid cooling-zone state fails closed to zero delivery.
 
 A single full-fraction system (`members.len() == 1`, `F >= 1.0`) bypasses
 the plan entirely and executes the legacy path bit for bit, which is why
@@ -4954,7 +4954,10 @@ without mutating the timer, and preserves the post-economizer compressor
 runtime fraction for crankcase suppression and the companion interlock.
 `IdealHvac` applies the same net-sensible inversion
 (`shr - rated_eir * fan_power_ratio`) in both `step_inner` and `load_state`,
-so restored checkpoints reproduce the same delivery. At the default
+so checkpoint restore uses the step's SHR and fan-heat accounting when it
+reconstructs coil capacity. `save_state` applies the same target-direction
+filter as the step, so a request suppressed to zero by the comfort target
+restores as zero. At the default
 `shr = 1.0, fan_power_ratio = 0.0` the factor is exactly one and the
 legacy path is 0-ULP unchanged. `AC_CHECKPOINT_VERSION` stays `7` and
 `IDEAL_HVAC_CHECKPOINT_VERSION` stays `2`.

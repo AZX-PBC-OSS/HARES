@@ -680,7 +680,7 @@ fn run_resstock_room_ac_home(home: &ResStockRoomAcHome<'_>) -> RoomAcHomeObserva
             .residual_ideal_hvac_w;
         assert!(
             residual_sensible_w < 0.0,
-            "{} step {step}: the unserved share must deliver sensible cooling:              residual={residual_sensible_w}",
+            "{} step {step}: the unserved share must deliver sensible cooling: residual={residual_sensible_w}",
             home.label
         );
         let expected_served_sensible_w =
@@ -688,7 +688,7 @@ fn run_resstock_room_ac_home(home: &ResStockRoomAcHome<'_>) -> RoomAcHomeObserva
         let closure_tolerance = 1e-6 * expected_served_sensible_w.max(1.0);
         assert!(
             delivered_sensible_w <= expected_served_sensible_w + closure_tolerance,
-            "{} step {step}: the Room AC must not deliver more sensible cooling than its              served-fraction request: delivered={delivered_sensible_w},              expected={expected_served_sensible_w}",
+            "{} step {step}: the Room AC must not deliver more sensible cooling than its served-fraction request: delivered={delivered_sensible_w}, expected={expected_served_sensible_w}",
             home.label
         );
         if (delivered_sensible_w - expected_served_sensible_w).abs() <= closure_tolerance {
@@ -706,7 +706,7 @@ fn run_resstock_room_ac_home(home: &ResStockRoomAcHome<'_>) -> RoomAcHomeObserva
             );
             assert!(
                 latent < 0.0,
-                "{} step {step}: the residual must condense moisture at the 10 C supply air:                  latent={latent}",
+                "{} step {step}: the residual must condense moisture at the 10 C supply air: latent={latent}",
                 home.label
             );
             stats.condensing_residual_steps += 1;
@@ -751,7 +751,7 @@ fn run_resstock_room_ac_home(home: &ResStockRoomAcHome<'_>) -> RoomAcHomeObserva
         let humidity_error = (post_partial_zone.humidity_ratio - expected_humidity_ratio).abs();
         assert!(
             humidity_error < 1e-11,
-            "{} step {step}: the zone moisture change must conserve the served and residual              latent removal: actual={}, expected={expected_humidity_ratio}, residual_latent={residual_latent_w},              error={humidity_error}",
+            "{} step {step}: the zone moisture change must conserve the served and residual latent removal: actual={}, expected={expected_humidity_ratio}, residual_latent={residual_latent_w}, error={humidity_error}",
             home.label,
             post_partial_zone.humidity_ratio,
         );
@@ -781,12 +781,12 @@ fn run_resstock_room_ac_home(home: &ResStockRoomAcHome<'_>) -> RoomAcHomeObserva
     );
     assert!(
         stats.closure_steps > 0,
-        "{}: the Room AC must close its served-fraction net-sensible request on at least one          unsaturated step without SHR or fan collapse",
+        "{}: the Room AC must close its served-fraction net-sensible request on at least one unsaturated step without SHR or fan collapse",
         home.label
     );
     assert!(
         stats.max_without_residual_humidity_delta > 1e-6,
-        "{}: omitting the residual latent must materially change zone humidity on some step,          got max delta {}",
+        "{}: omitting the residual latent must materially change zone humidity on some step, got max delta {}",
         home.label,
         stats.max_without_residual_humidity_delta
     );
@@ -840,7 +840,7 @@ fn committed_resstock_2025_partial_fraction_room_ac_homes_restore_shr_sensible_a
         let shr = stats.weighted_shr();
         assert!(
             (0.60..=0.72).contains(&shr),
-            "{label}: energy-weighted Room AC SHR must sit in the physical band around the              0.65 nameplate rating, got {shr}"
+            "{label}: energy-weighted Room AC SHR must sit in the physical band around the 0.65 nameplate rating, got {shr}"
         );
     }
 }
@@ -898,7 +898,7 @@ fn cached_resstock_2025_room_ac_four_homes_900s() {
         let shr = stats.weighted_shr();
         assert!(
             (0.55..=0.72).contains(&shr),
-            "{label}: energy-weighted Room AC SHR must sit in the physical band around the              0.65 nameplate rating, got {shr}"
+            "{label}: energy-weighted Room AC SHR must sit in the physical band around the 0.65 nameplate rating, got {shr}"
         );
         total_sensible_cooling_w += stats.total_sensible_cooling_w;
         total_cooling_w += stats.total_cooling_w;
@@ -906,7 +906,7 @@ fn cached_resstock_2025_room_ac_four_homes_900s() {
     let aggregate_shr = total_sensible_cooling_w / total_cooling_w;
     assert!(
         (0.62..=0.68).contains(&aggregate_shr),
-        "the four cached Room AC homes must restore an energy-weighted SHR in the 0.62..0.68          physical band, got {aggregate_shr}"
+        "the four cached Room AC homes must restore an energy-weighted SHR in the 0.62..0.68 physical band, got {aggregate_shr}"
     );
 }
 

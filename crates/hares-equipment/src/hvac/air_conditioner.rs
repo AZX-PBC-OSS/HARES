@@ -13325,6 +13325,85 @@ mod ideal_capacity_tests {
         );
     }
 
+    /// Variable-speed ideal delivery closes through the committing equipment
+    /// step when the capacity cap, DX economizer branch, blended stage fan,
+    /// and outdoor-air fan are all active.
+    #[test]
+    fn variable_speed_ideal_capped_economizer_delivery_closes_through_equipment_step() {
+        let cap_fraction = 0.60;
+        let bracket_weight = 0.5;
+        let cfg = ducted_variable_speed_ideal_ac_config_with(1.0, |typed| {
+            typed.duct = DuctConfig::default();
+            typed.stage_shrs = Some(vec![0.80, 0.75, 0.70, 0.75]);
+            typed.fan_power_w = Some(150.0);
+            typed.economizer = Some(EconomizerConfig {
+                changeover_setpoint_c: 10.0,
+                damper: OaDamperConfig {
+                    minimum_oa_flow_m3_s: 0.01,
+                    design_oa_flow_m3_s: 0.10,
+                    max_oa_dew_point_c: None,
+                    min_oa_temp_c: None,
+                },
+            });
+        });
+        let mut env = make_env(26.0, 900);
+        env.weather.outdoor_temp_c = 9.0;
+        let mut terms = AirConditioner::new(cfg.clone());
+        terms.init(&cfg, &env).unwrap();
+        terms.core.damper_position_fraction = 1.0;
+        let zone = &env.zones[0];
+        let zone_wb_c =
+            hares_physics::psychrometrics::zone_wet_bulb_c(zone, env.weather.pressure_pa());
+        let source_temp_c = terms.core.source_temp.compute(&env);
+        let eval = terms
+            .core
+            .evaluate_ideal_cooling_stages(&env, zone, zone_wb_c, 4, source_temp_c)
+            .unwrap();
+        let low = eval.stages[1];
+        let high = eval.stages[2];
+        let blended_capacity_w =
+            (1.0 - bracket_weight) * low.capacity_w + bracket_weight * high.capacity_w;
+        let blended_shr = (1.0 - bracket_weight) * low.shr + bracket_weight * high.shr;
+        let capped_capacity_w = blended_capacity_w.min(eval.max_capacity_w * cap_fraction);
+        let (economizer_credit_w, oa_fan_w) = terms.core.ideal_full_on_economizer_terms(zone, &env);
+        let fan_w = (1.0 - bracket_weight) * low.blower_fan_w
+            + bracket_weight * high.blower_fan_w
+            + oa_fan_w;
+        let request_w = crate::hvac::ideal_cooling::delivery_w(
+            capped_capacity_w,
+            blended_shr,
+            economizer_credit_w,
+            fan_w,
+        );
+        assert!(capped_capacity_w > economizer_credit_w);
+        assert!(request_w > 0.0);
+
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.set_sequential_allocation_mode(true);
+        eq.apply_control(&ControlSignal::MaxCapacityFraction {
+            fraction: cap_fraction,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -request_w,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        assert_eq!(eq.core.damper_position_fraction, 1.0);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let delivered_w = served_zone_sensible_w(&ports, ZoneId(1));
+        assert!(
+            (delivered_w + request_w).abs() < 1e-6,
+            "capped variable-speed economizer delivery must close on {request_w} W, got {delivered_w} W"
+        );
+        assert!(eq.telemetry().get(tk::ECONOMIZER_FREE_COOLING_W).unwrap() > 0.0);
+        assert!(eq.telemetry().get(tk::FAN_HEAT_W).unwrap() > 0.0);
+    }
+
     /// A unity-DSE unit is unchanged by the inversion: every published surface
     /// matches an otherwise identical unit with no duct declaration, bit for bit.
     #[test]
