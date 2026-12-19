@@ -371,6 +371,107 @@ fn assembled_50hz_dwelling_trips_under_a_frequency_excursion() {
     }
 }
 
+/// Live electrical-service mutations validate the assembled resistance water
+/// heater's branch circuit atomically: a compatible branch-relevant transition
+/// commits and surfaces its adequacy warning, an ampacity-only upgrade stays
+/// warning-free, and an incompatible transition fails closed.
+#[test]
+fn assembled_dwelling_validates_live_electrical_service_changes_atomically() {
+    let inputs = tempfile::tempdir().expect("the input directory");
+    let mut dwelling =
+        Dwelling::from_config(assembled_config(inputs.path(), 1.0, assembled_overrides()))
+            .expect("the assembled dwelling builds");
+    let init_warnings = dwelling.take_warnings();
+    assert!(
+        branch_overload_warning(&init_warnings).is_some(),
+        "the assembled IEC branch overload is reported at init"
+    );
+    let resolved_warnings_before = dwelling.resolved_model().warnings.clone();
+
+    dwelling
+        .set_electrical_service(ElectricalService::north_america_split_phase())
+        .expect("the explicit 230 V branch stays within 5% of the 240 V split-phase voltage");
+    let live_warnings = dwelling.take_warnings();
+    assert_eq!(
+        live_warnings.len(),
+        1,
+        "a branch-relevant transition surfaces exactly one adequacy warning"
+    );
+    assert!(
+        live_warnings[0].message.contains("3680") || live_warnings[0].message.contains("3,680"),
+        "the live warning states the 230 V / 16 A branch limit: {}",
+        live_warnings[0].message
+    );
+    assert_eq!(
+        dwelling.resolved_model().warnings,
+        resolved_warnings_before,
+        "live mutation warnings do not rewrite the assembly-time resolved warnings"
+    );
+
+    dwelling
+        .upgrade_panel(175, Some(200))
+        .expect("ampacity-only upgrade passes branch compatibility");
+    assert!(
+        dwelling.take_warnings().is_empty(),
+        "an ampacity-only upgrade emits zero duplicate adequacy warnings"
+    );
+    assert_eq!(dwelling.electrical_service().main_breaker_a, Some(175));
+
+    let before = dwelling
+        .save_checkpoint()
+        .expect("save baseline checkpoint");
+    let before_service = dwelling.electrical_service();
+    let err = dwelling
+        .set_electrical_service(ElectricalService::north_america_three_phase_208v())
+        .expect_err("the 230 V branch is outside 5% of both 120 V and 208 V");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("Electric Resistance Water Heater") && err_msg.contains("voltage_v"),
+        "the rejection names both the refusing heater and the incompatible branch voltage: {err_msg}"
+    );
+    assert_eq!(dwelling.electrical_service(), before_service);
+    assert_eq!(dwelling.resolved_model().electrical_service, before_service);
+    assert_eq!(
+        dwelling.save_checkpoint().expect("save after rejection"),
+        before,
+        "the rejected live mutation leaves the dwelling untouched"
+    );
+}
+
+/// A checkpoint whose electrical service conflicts with the assembled water
+/// heater's retained branch circuit is rejected during restore, rolling the
+/// dwelling back bit-for-bit.
+#[test]
+fn assembled_dwelling_rejects_checkpoint_conflicting_with_the_branch_circuit() {
+    let inputs = tempfile::tempdir().expect("the input directory");
+    let mut dwelling =
+        Dwelling::from_config(assembled_config(inputs.path(), 1.0, assembled_overrides()))
+            .expect("the assembled dwelling builds");
+    dwelling.step().expect("a step before checkpointing");
+    let before = dwelling
+        .save_checkpoint()
+        .expect("save baseline checkpoint");
+    let before_service = dwelling.electrical_service();
+    let mut conflicting = before.clone();
+    conflicting.electrical.service = ElectricalService::north_america_three_phase_208v().into();
+
+    let err = dwelling
+        .load_checkpoint(conflicting)
+        .expect_err("the 230 V branch conflicts with the 208Y/120 V checkpoint service");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("Electric Resistance Water Heater") && err_msg.contains("voltage_v"),
+        "the restore rejection names both the refusing heater and the branch voltage incompatibility: {err_msg}"
+    );
+    assert_eq!(dwelling.electrical_service(), before_service);
+    assert_eq!(dwelling.resolved_model().electrical_service, before_service);
+    assert_eq!(
+        dwelling.save_checkpoint().expect("save after rejection"),
+        before,
+        "the rejected restore leaves equipment, actors and warnings untouched"
+    );
+}
+
 /// An absent `branch_circuit` on the IEC service raises the
 /// unverified-adequacy warning through `take_warnings()` without inventing a
 /// numeric limit, and the warning is drained exactly once.

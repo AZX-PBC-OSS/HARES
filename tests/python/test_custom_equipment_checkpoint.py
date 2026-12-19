@@ -20,9 +20,10 @@ import math
 import pickle
 import traceback
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, NamedTuple, TypedDict
 
+import numpy as np
 import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, reports_for
 
@@ -37,6 +38,7 @@ from hares import (
     Mode,
     PortDeclaration,
     ReportSpec,
+    ResolvedElectricalServiceDict,
     SimulationConfig,
     TelemetryField,
     ThermalCategory,
@@ -47,6 +49,7 @@ from hares._hares import (
     HaresEquipmentError,
     HaresSimulationError,
 )
+from hares.rl.vec_env import VecDwellingGymEnv
 from hares.simulation_plan import SimulationPlan
 
 
@@ -1157,6 +1160,330 @@ def test_slots_only_custom_equipment_rollback_distinguishes_clean_from_corrupted
         dw_corrupt.load_state(snap_corrupt)
     with pytest.raises(HaresSimulationError, match="reloading the previous"):
         dw_corrupt.finish()
+
+
+# ---------------------------------------------------------------------------
+# Electrical service validation
+# ---------------------------------------------------------------------------
+
+
+def test_load_state_validates_custom_equipment_with_checkpoint_service():
+    calls: list[dict[str, Any]] = []
+
+    class ServiceRecorder(CustomEquipment):
+        def descriptor(self) -> EquipmentDescriptor:
+            return EquipmentDescriptor(
+                name="PyCheckpointServiceRecorder",
+                end_use=EndUse.OTHER,
+                equipment_type="PyCheckpointServiceRecorder",
+            )
+
+        def validate_electrical_service(self, service):
+            calls.append(dict(service))
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    donor_bp = _blueprint()
+    donor_bp.add_custom_equipment(ServiceRecorder)
+    donor = donor_bp.build()
+    donor.initialize()
+    donor.step()
+    snapshot = bytes(donor.save_state())
+
+    resumed_bp = _blueprint()
+    resumed_bp.add_custom_equipment(ServiceRecorder)
+    resumed = resumed_bp.build()
+    resumed.initialize()
+    resumed.load_state(snapshot)
+
+    expected = {
+        "phase": "split_phase",
+        "line_to_neutral_v": 120.0,
+        "line_to_line_v": 240.0,
+        "standard": "nec",
+        "busbar_rule": "nec120_percent_opposite_ends",
+        "main_breaker_a": None,
+        "busbar_rating_a": None,
+    }
+    assert calls == [expected]
+    assert resumed.resolved_model()["electrical_service"] == expected
+
+
+def test_load_state_propagates_service_hook_exception_and_rolls_back():
+    class ServiceRejection(RuntimeError):
+        pass
+
+    class RejectingServiceEquipment(CustomEquipment):
+        def __init__(self, reject: bool) -> None:
+            super().__init__()
+            self.reject = reject
+            self.marker = 0
+
+        def descriptor(self) -> EquipmentDescriptor:
+            return EquipmentDescriptor(
+                name="PyCheckpointRejectingServiceEquipment",
+                end_use=EndUse.OTHER,
+                equipment_type="PyCheckpointRejectingServiceEquipment",
+            )
+
+        def validate_electrical_service(self, service):
+            # Only the donor's restored marker rejects; validating before
+            # load_state would incorrectly accept the target's marker.
+            if self.reject and self.marker == 5:
+                raise ServiceRejection("checkpoint service rejected", 11)
+
+        def save_state(self) -> bytes:
+            return str(self.marker).encode()
+
+        def load_state(self, state: bytes) -> None:
+            self.marker = int(state.decode())
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    models: dict[str, RejectingServiceEquipment] = {}
+
+    def make_blueprint(reject: bool) -> DwellingBlueprint:
+        bp = _blueprint()
+
+        def factory() -> RejectingServiceEquipment:
+            model = RejectingServiceEquipment(reject)
+            models["resumed" if reject else "donor"] = model
+            return model
+
+        bp.add_custom_equipment(factory)
+        return bp
+
+    donor = make_blueprint(False).build()
+    donor.initialize()
+    models["donor"].marker = 5
+    donor.step()
+    snapshot = bytes(donor.save_state())
+
+    resumed = make_blueprint(True).build()
+    resumed.initialize()
+    models["resumed"].marker = 1
+    resumed.step()
+    resumed.take_warnings()
+    before_model = resumed.resolved_model()
+    before_state = bytes(resumed.save_state())
+
+    with pytest.raises(ServiceRejection, match="checkpoint service rejected") as excinfo:
+        resumed.load_state(snapshot)
+
+    assert type(excinfo.value) is ServiceRejection
+    assert excinfo.value.args == ("checkpoint service rejected", 11)
+    frames = [frame.name for frame in traceback.extract_tb(excinfo.tb)]
+    assert "validate_electrical_service" in frames
+    assert models["resumed"].marker == 1
+    assert resumed.resolved_model() == before_model
+    assert resumed.take_warnings() == []
+    assert bytes(resumed.save_state()) == before_state
+    resumed.step()
+
+
+class _AssembledServiceRejection(RuntimeError):
+    """The failure the assembled service gate raises on a refused candidate."""
+
+
+class _AssembledServiceGate(CustomEquipment):
+    """A custom equipment recording service pre-flights in the assembled RL
+    test: a rejected candidate raises while the dwelling must stay unchanged."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.services: list[ResolvedElectricalServiceDict] = []
+        self.reject = False
+        self.marker = 0
+
+    def descriptor(self) -> EquipmentDescriptor:
+        return EquipmentDescriptor(
+            name="PyAssembledServiceGate",
+            end_use=EndUse.OTHER,
+            equipment_type="PyAssembledServiceGate",
+        )
+
+    def validate_electrical_service(
+        self, service: ResolvedElectricalServiceDict
+    ) -> None:
+        self.services.append(service)
+        if self.reject:
+            raise _AssembledServiceRejection("assembled service rejected")
+
+    def save_state(self) -> bytes:
+        return str(self.marker).encode()
+
+    def load_state(self, state: bytes) -> None:
+        self.marker = int(state.decode())
+
+    def step(self, env, dt_s, ports) -> CoreOutput:
+        return CoreOutput()
+
+
+_ASSEMBLED_ACTION = np.array([[65.0, 23.0, 1.0, 21.0]], dtype=np.float64)
+_ASSEMBLED_INVALID_ACTION = np.array([[65.0, 23.0, 4.0, 21.0]], dtype=np.float64)
+
+
+def _assembled_branch_dwelling() -> tuple[Dwelling, _AssembledServiceGate]:
+    """A dwelling with a simultaneous resistance water heater on an explicit
+    30 A / 240 V branch circuit and a custom equipment service gate. The
+    assembly-time overload warning is drained so each later warning is a new
+    event, not the initial snapshot's log."""
+    dwelling = Dwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=600,
+            time_res=60,
+            master_seed=0,
+        ),
+        overrides={
+            "Electric Resistance Water Heater": {
+                "element_priority_mode": "Simultaneous",
+                "heating_capacity_w": 4500.0,
+                "branch_circuit": {
+                    "breaker_a": 30,
+                    "voltage_v": 240.0,
+                    "continuous_derate": 0.8,
+                },
+            }
+        },
+    )
+    gate = _AssembledServiceGate()
+    dwelling.add_custom_equipment(gate)
+    dwelling.initialize()
+    initial_warnings = dwelling.take_warnings()
+    assert any("branch-circuit limit" in warning for warning in initial_warnings)
+    return dwelling, gate
+
+
+def _assembled_vec_env(dwelling: Dwelling) -> VecDwellingGymEnv:
+    return VecDwellingGymEnv(
+        dwellings=[dwelling],
+        observation_fields=[
+            "end_use_electric_w[water_heating]",
+            "end_use_fuel_w[hvac_heating]",
+            "total_power_w",
+        ],
+        action_space_config={
+            "Electric Resistance Water Heater": ["setpoint_c"],
+            "Gas Furnace": ["cool_c", "deadband_c", "heat_c"],
+        },
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+
+
+def test_assembled_vec_gym_reset_restores_without_duplicate_adequacy_warnings():
+    """Repeated resets run checkpoint restore validation against the restored
+    equipment state, discard its staged adequacy warnings, and leave the next
+    RL step warning-free and finite on the EndUse-backed observations."""
+    dwelling, gate = _assembled_branch_dwelling()
+    env = _assembled_vec_env(dwelling)
+
+    obs, _info = env.reset(seed=0)
+    assert np.all(np.isnan(obs[0]))
+    assert len(gate.services) == 1
+    assert gate.services[0]["phase"] == "split_phase"
+    obs, _rewards, _dones, _truncs, infos = env.step(_ASSEMBLED_ACTION)
+    assert infos[0]["warning_count"] == 0
+    assert np.all(np.isfinite(obs[0]))
+    assert obs[0][0] > 0.0
+
+    # A branch-relevant transition is compatible with the 240 V circuit but
+    # emits one adequacy warning, leaving the heater's live service at IEC.
+    dwelling.set_electrical_service("iec_single_phase_230v")
+    assert len(gate.services) == 2
+    live_warnings = dwelling.take_warnings()
+    assert len(live_warnings) == 1
+    assert "branch-circuit limit" in live_warnings[0]
+
+    for seed in (1, 2):
+        obs, _info = env.reset(seed=seed)
+        assert np.all(np.isnan(obs[0]))
+        assert dwelling.take_warnings() == []
+        obs, _rewards, _dones, _truncs, step_infos = env.step(_ASSEMBLED_ACTION)
+        assert step_infos[0]["warning_count"] == 0
+        assert "warnings" not in step_infos[0]
+        assert np.all(np.isfinite(obs[0]))
+
+    assert len(gate.services) == 4
+    assert gate.services[-1]["phase"] == "split_phase"
+    assert dwelling.resolved_model()["electrical_service"]["phase"] == "split_phase"
+
+
+def test_assembled_vec_gym_live_service_validation_fails_closed_and_valid_upgrade_steps():
+    """Incompatible live service and panel mutations fail closed atomically
+    against both the retained ResistanceWH branch circuit and the custom
+    equipment hook, while valid service and panel upgrades preserve stepping."""
+    dwelling, gate = _assembled_branch_dwelling()
+    env = _assembled_vec_env(dwelling)
+    env.reset(seed=0)
+    env.step(_ASSEMBLED_ACTION)
+
+    before_model = dwelling.resolved_model()
+    before_state = bytes(dwelling.save_state())
+    with pytest.raises(HaresEquipmentError, match="voltage_v"):
+        dwelling.set_electrical_service("north_america_three_phase_208v")
+    with pytest.raises(ValueError, match="busbar_rating_a"):
+        dwelling.upgrade_panel(200, busbar_rating_a=150)
+    gate.reject = True
+    with pytest.raises(_AssembledServiceRejection, match="assembled service rejected"):
+        dwelling.set_electrical_service("iec_single_phase_230v")
+    gate.reject = False
+    assert dwelling.resolved_model() == before_model
+    assert bytes(dwelling.save_state()) == before_state
+    assert dwelling.telemetry().timestep_index == 1
+    assert dwelling.take_warnings() == []
+
+    dwelling.set_electrical_service("iec_single_phase_230v")
+    live_warnings = dwelling.take_warnings()
+    assert len(live_warnings) == 1
+    assert "branch-circuit limit" in live_warnings[0]
+
+    dwelling.upgrade_panel(200, busbar_rating_a=225)
+    assert dwelling.take_warnings() == []
+    service = dwelling.resolved_model()["electrical_service"]
+    assert service["phase"] == "single_phase"
+    assert service["line_to_neutral_v"] == 230.0
+    assert service["main_breaker_a"] == 200
+    assert service["busbar_rating_a"] == 225
+
+    obs, _rewards, _dones, _truncs, infos = env.step(_ASSEMBLED_ACTION)
+    assert dwelling.telemetry().timestep_index == 2
+    assert infos[0]["warning_count"] == 0
+    assert np.all(np.isfinite(obs[0]))
+    assert obs[0][0] > 0.0
+
+
+def test_assembled_vec_gym_cross_column_action_fails_closed_before_stepping():
+    """A cross-column invalid RL action tuple leaves the assembled dwelling
+    untouched, while a valid action advances and fills finite EndUse-backed
+    observation channels through the compiled ActionPlan."""
+    dwelling, _gate = _assembled_branch_dwelling()
+    env = _assembled_vec_env(dwelling)
+    env.reset(seed=0)
+    before_state = bytes(dwelling.save_state())
+
+    with pytest.raises(ValueError, match="deadband_c"):
+        env.step(_ASSEMBLED_INVALID_ACTION)
+    assert dwelling.telemetry().timestep_index == 0
+    assert dwelling.health().clamped_actions == 0
+    assert bytes(dwelling.save_state()) == before_state
+    assert dwelling.take_warnings() == []
+
+    obs, _rewards, _dones, _truncs, infos = env.step(_ASSEMBLED_ACTION)
+    assert infos[0]["warning_count"] == 0
+    assert dwelling.telemetry().timestep_index == 1
+    assert dwelling.health().clamped_actions == 0
+    assert np.all(np.isfinite(obs[0]))
+    assert obs[0][0] > 0.0
+    assert obs[0][1] >= 0.0
 
 
 # ---------------------------------------------------------------------------

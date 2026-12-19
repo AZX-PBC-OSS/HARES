@@ -6,7 +6,7 @@ import math
 import numbers
 import secrets
 import warnings
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, TypedDict, cast
@@ -15,8 +15,6 @@ import numpy as np
 
 from hares._hares import (
     ActionPlan,
-    DRLevel,
-    Mode,
     SimulationConfig,
     clip_action,
 )
@@ -28,6 +26,18 @@ from hares._hares import (
 )
 from hares._hares import (
     Dwelling as PyDwelling,
+)
+from hares._hares import (
+    build_control_signal as _rust_build_control_signal,
+)
+from hares._hares import (
+    field_bounds as _rust_field_bounds,
+)
+from hares._hares import (
+    infer_signal_type as _rust_infer_signal_type,
+)
+from hares._hares import (
+    validate_discrete_action as _rust_validate_discrete_action,
 )
 
 if TYPE_CHECKING:
@@ -361,7 +371,12 @@ def sorted_action_layout(
         if equipment.startswith("@"):
             sig_type = _reserved_target_signal_type(equipment, fields)
         else:
-            sig_type = _infer_signal_type(fields)
+            try:
+                sig_type = _infer_signal_type(fields)
+            except ValueError as exc:
+                raise ValueError(
+                    f"action_space_config[{equipment!r}]: {exc}"
+                ) from exc
             if sig_type in {
                 "OccupancyMultiplier",
                 "NaturalVentilationOpenFraction",
@@ -370,127 +385,20 @@ def sorted_action_layout(
                     f"action_space_config[{equipment!r}] infers {sig_type}, which "
                     "applies only to its reserved @-target"
                 )
-        if (
-            sig_type == "ThermalSetpoint"
-            and not {field.lower() for field in fields} & _SETPOINT_FIELDS
-        ):
-            raise ValueError(
-                f"action_space_config[{equipment!r}] has deadband_c but no setpoint field: "
-                "a ThermalSetpoint deadband applies only with a named setpoint"
-            )
         type_by_equipment[equipment] = sig_type
         for field in fields:
             layout.append((equipment, field))
     return layout, type_by_equipment
 
 
-_SETPOINT_FIELDS = {"heating_setpoint_c", "cooling_setpoint_c", "heat_c", "cool_c", "setpoint_c"}
-
-
-def _validate_reactive_setpoint_fields(fields: Collection[str]) -> None:
-    for field in sorted(fields):
-        if field not in {"var", "reactive_power_var", "release"}:
-            raise ValueError(f"unsupported ReactiveSetpoint field {field!r}")
-    if "var" not in fields and "reactive_power_var" not in fields:
-        raise ValueError('ReactiveSetpoint requires a "var" field')
-
-
-def _validate_demand_response_fields(fields: Collection[str]) -> None:
-    if "level" not in fields:
-        raise ValueError('DemandResponse requires a "level" field')
-    if "duration_s_present" in fields and "duration_s" not in fields:
-        raise ValueError(
-            "DemandResponse carries duration_s_present without a duration_s field"
-        )
-
-
 def _infer_signal_type(fields: Sequence[str]) -> str:
-    normalized = {field.lower() for field in fields}
-    # Only ReactiveSetpoint accepts release. Check it before the legacy
-    # reactive_power_var -> PowerSetpoint inference so the alias cannot
-    # turn a release layout into a power layout that ignores the flag.
-    if "release" in normalized:
-        _validate_reactive_setpoint_fields(normalized)
-        return "ReactiveSetpoint"
-    if normalized & (_SETPOINT_FIELDS | {"deadband_c"}):
-        return "ThermalSetpoint"
-    if normalized & {"active_power_w", "reactive_power_var"}:
-        return "PowerSetpoint"
-    if normalized & {"max_power_w", "ramp_rate_w_per_s"}:
-        return "PowerLimit"
-    if normalized & {"target_soc", "soc", "min_soc", "max_soc"}:
-        return "SOCTarget"
-    if "occupancy_multiplier" in normalized:
-        return "OccupancyMultiplier"
-    if normalized & {"multiplier", "usage_multiplier"}:
-        for field in sorted(normalized - {"multiplier", "usage_multiplier"}):
-            raise ValueError(f"unsupported UsageMultiplier field {field!r}")
-        return "UsageMultiplier"
-    if normalized & _NAT_VENT_FIELDS:
-        return "NaturalVentilationOpenFraction"
-    if normalized & {"fraction", "load_fraction"}:
-        return "LoadFraction"
-    if normalized & {"on_fraction", "duty_cycle", "period_s"}:
-        return "DutyCycle"
-    if normalized & {"target_rh", "min_rh", "max_rh"}:
-        return "HumiditySetpoint"
-    if normalized & {"connected"}:
-        return "GridConnect"
-    if normalized & {"enabled", "solar_only_charging"}:
-        return "SelfConsumption"
-    if "var" in normalized:
-        _validate_reactive_setpoint_fields(normalized)
-        return "ReactiveSetpoint"
-    if "mode" in normalized:
-        return "ModeOverride"
-    if normalized & {"level", "duration_s", "duration_s_present"}:
-        _validate_demand_response_fields(normalized)
-        return "DemandResponse"
-    raise ValueError(f"unsupported action field set: {sorted(fields)}")
-
-
-# The Python-side action-field bounds table: the same fields with the same
-# bounds as the engine's exposed table, pinned in both directions by
-# test_python_action_bounds_match_the_engine.
-_ACTION_FIELD_BOUNDS: dict[str, tuple[float, float]] = {
-    "connected": (0.0, 1.0),
-    "cool_c": (-50.0, 80.0),
-    "cooling_setpoint_c": (-50.0, 80.0),
-    "duration_s": (0.0, 1.0e6),
-    "duration_s_present": (0.0, 1.0),
-    "duty_cycle": (0.0, 1.0),
-    "enabled": (0.0, 1.0),
-    "fraction": (0.0, 1.0),
-    "heat_c": (-50.0, 80.0),
-    "heating_setpoint_c": (-50.0, 80.0),
-    "level": (0.0, 4.0),
-    "load_fraction": (0.0, 1.0),
-    "max_rh": (0.0, 1.0),
-    "max_soc": (0.0, 1.0),
-    "min_rh": (0.0, 1.0),
-    "min_soc": (0.0, 1.0),
-    "mode": (-1.0, 12.0),
-    "multiplier": (0.0, 1.0e6),
-    "natural_ventilation_open_fraction": (0.0, 1.0),
-    "occupancy_multiplier": (0.0, 1.0e6),
-    "on_fraction": (0.0, 1.0),
-    "open_fraction": (0.0, 1.0),
-    "release": (0.0, 1.0),
-    "setpoint_c": (-50.0, 80.0),
-    "soc": (0.0, 1.0),
-    "solar_only_charging": (0.0, 1.0),
-    "target_rh": (0.0, 1.0),
-    "target_soc": (0.0, 1.0),
-    "usage_multiplier": (0.0, 1.0e6),
-    "var": (-1.0e6, 1.0e6),
-}
+    """The engine's schema inference over a concrete equipment's fields."""
+    return _rust_infer_signal_type(list(fields))
 
 
 def field_bounds(field: str) -> tuple[float, float]:
-    name = field.lower()
-    if name in _ACTION_FIELD_BOUNDS:
-        return _ACTION_FIELD_BOUNDS[name]
-    return (_BROAD_LOW, _BROAD_HIGH)
+    """The canonical bounds of one action field, case-insensitively."""
+    return _rust_field_bounds(field)
 
 
 def action_bounds(dwelling: PyDwelling, equipment: str, field: str) -> tuple[float, float]:
@@ -594,126 +502,20 @@ def _bracket_name(field: str, prefix: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def _integer_action_code(value: float, field: str, low: int, high: int) -> int:
-    """A discrete action's exact integer code, never clipped or truncated."""
-    if not math.isfinite(value) or not value.is_integer():
-        raise ValueError(f"{field} action must be an exact integer, got {value}")
-    code = int(value)
-    if not low <= code <= high:
-        raise ValueError(f"{field} action {value} is outside [{low}, {high}]")
-    return code
-
-
 def validate_discrete_action(signal_type: str, field: str, value: float) -> None:
-    """Validate a raw discrete column before the continuous clip path runs."""
-    field = field.lower()
-    if signal_type == "ModeOverride" and field == "mode":
-        _integer_action_code(value, field, -1, 12)
-    elif signal_type == "DemandResponse":
-        if field == "level":
-            _integer_action_code(value, field, 0, 4)
-        elif field == "duration_s_present":
-            _integer_action_code(value, field, 0, 1)
-    elif signal_type == "ReactiveSetpoint" and field == "release":
-        _integer_action_code(value, field, 0, 1)
+    """Validate a raw discrete column before the continuous clip path runs,
+    through the engine's canonical vocabulary."""
+    _rust_validate_discrete_action(signal_type, field, value)
 
 
-def build_control_signal(signal_type: str, values: Mapping[str, float]) -> Any:
-    """Build a typed ``PyControlSignal`` from a signal type name and field values.
-
-    All branches call the typed static constructors on ``PyControlSignal``
-    rather than building untyped dicts.
-    """
-    lower = {k.lower(): float(v) for k, v in values.items()}
-    if "release" in lower and signal_type != "ReactiveSetpoint":
-        raise ValueError(
-            f'reserved field "release" is only supported for ReactiveSetpoint, not {signal_type!r}'
-        )
-    if signal_type == "ThermalSetpoint":
-        return PyControlSignal.thermal_setpoint(
-            heat_c=lower.get("heating_setpoint_c", lower.get("heat_c", lower.get("setpoint_c"))),
-            cool_c=lower.get("cooling_setpoint_c", lower.get("cool_c")),
-            deadband_c=lower.get("deadband_c"),
-        )
-    if signal_type == "PowerSetpoint":
-        return PyControlSignal.power_setpoint(
-            active_power_w=lower.get("active_power_w", 0.0),
-            reactive_power_var=lower.get("reactive_power_var"),
-            min_soc=lower.get("min_soc"),
-            max_soc=lower.get("max_soc"),
-        )
-    if signal_type == "ReactiveSetpoint":
-        _validate_reactive_setpoint_fields(lower.keys())
-        release = _integer_action_code(lower.get("release", 0.0), "release", 0, 1)
-        setpoint = PyControlSignal.reactive_setpoint(
-            var=lower["var"] if "var" in lower else lower["reactive_power_var"],
-        )
-        if release == 1:
-            return PyControlSignal.reactive_mode_release()
-        return setpoint
-    if signal_type == "ModeOverride":
-        if "mode" not in lower:
-            raise ValueError('ModeOverride requires a "mode" field')
-        mode = _integer_action_code(lower["mode"], "mode", -1, 12)
-        if mode == int(ActionPlan.MODE_RELEASE):
-            return PyControlSignal.mode_override_release()
-        return PyControlSignal.mode_override(Mode.from_code(mode))
-    if signal_type == "DemandResponse":
-        _validate_demand_response_fields(lower.keys())
-        level = _integer_action_code(lower["level"], "level", 0, 4)
-        duration_s = lower.get("duration_s")
-        duration_present = _integer_action_code(
-            lower.get("duration_s_present", 1.0), "duration_s_present", 0, 1
-        )
-        if duration_present == 0:
-            duration_s = None
-        return PyControlSignal.demand_response(
-            DRLevel.from_code(level), duration_s=duration_s
-        )
-    if signal_type == "PowerLimit":
-        return PyControlSignal.power_limit(
-            max_power_w=lower.get("max_power_w", 0.0),
-            ramp_rate_w_per_s=lower.get("ramp_rate_w_per_s"),
-        )
-    if signal_type == "SOCTarget":
-        return PyControlSignal.soc_target(
-            target=lower.get("target_soc", lower.get("soc", 0.0)),
-            min=lower.get("min_soc"),
-            max=lower.get("max_soc"),
-        )
-    if signal_type == "LoadFraction":
-        return PyControlSignal.load_fraction(
-            fraction=lower.get("fraction", lower.get("load_fraction", 0.0)),
-        )
-    if signal_type == "DutyCycle":
-        return PyControlSignal.duty_cycle(
-            on_fraction=lower.get("on_fraction", lower.get("duty_cycle", 0.0)),
-            period_s=lower.get("period_s"),
-        )
-    if signal_type == "HumiditySetpoint":
-        return PyControlSignal.humidity_setpoint(
-            target_rh=lower.get("target_rh", 0.0),
-            min_rh=lower.get("min_rh"),
-            max_rh=lower.get("max_rh"),
-        )
-    if signal_type == "GridConnect":
-        return PyControlSignal.grid_connect(
-            connected=lower.get("connected", 0.0) >= 0.5,
-        )
-    if signal_type == "SelfConsumption":
-        return PyControlSignal.self_consumption(
-            enabled=lower.get("enabled", 0.0) >= 0.5,
-            solar_only_charging=lower.get("solar_only_charging", 0.0) >= 0.5,
-        )
-    if signal_type == "UsageMultiplier":
-        if "multiplier" in lower:
-            multiplier = lower["multiplier"]
-        elif "usage_multiplier" in lower:
-            multiplier = lower["usage_multiplier"]
-        else:
-            raise ValueError('UsageMultiplier requires a "multiplier" field')
-        return PyControlSignal.usage_multiplier(multiplier)
-    raise ValueError(f"unsupported signal type: {signal_type!r}")
+def build_control_signal(
+    signal_type: str, values: Mapping[str, float]
+) -> PyControlSignal:
+    """Build a typed ``ControlSignal`` from a signal type name and field
+    values through the engine's shared strict schema builder."""
+    return _rust_build_control_signal(
+        signal_type, {str(key): float(value) for key, value in values.items()}
+    )
 
 
 def _alias_action_value(
@@ -766,19 +568,27 @@ def prepare_action_dispatch(
                 f"action value at index {index} for {equipment}.{field} "
                 f"is not finite: {value}"
             )
-        validate_discrete_action(
-            signal_type_by_equipment[equipment], field, value
+        _rust_validate_discrete_action(
+            signal_type_by_equipment[equipment],
+            field,
+            value,
+            low=float(action_low[index]),
+            high=float(action_high[index]),
         )
         if (
             equipment == _NAT_VENT_TARGET
             and field.lower() in _NAT_VENT_FIELDS
             and value < 0.0
-            and value != release
+            and (value != release or float(action_low[index]) != release)
         ):
+            detail = (
+                f"the only accepted negative value is {release} (release)"
+                if float(action_low[index]) == release
+                else "expected a finite value in [0, 1]"
+            )
             raise ValueError(
                 f"natural ventilation value at index {index} for {equipment}.{field} "
-                f"is negative ({value}): the only accepted negative value is "
-                f"{release} (release)"
+                f"is negative ({value}): {detail}"
             )
 
     clipped = np.clip(
@@ -980,6 +790,14 @@ class DwellingGymEnv(_GYM_BASE):
             low, high = action_bounds(self._dwelling, equipment, field)
             action_low.append(low)
             action_high.append(high)
+        # Compile the same ActionPlan the vector environment compiles, so
+        # scalar and vector constructors reject identical static layout and
+        # bounds faults up front.
+        ActionPlan(
+            self._action_layout,
+            self._signal_type_by_equipment,
+            list(zip(action_low, action_high, strict=True)),
+        )
         # Kept on the instance so _apply_action() does not reach through the
         # optional Gymnasium space object.
         self._action_low_arr = np.asarray(action_low, dtype=np.float64)
@@ -1089,7 +907,7 @@ class DwellingGymEnv(_GYM_BASE):
             _warned_initial_nan = True
             warnings.warn(
                 "Initial observation contains NaN for uninitialized fields "
-                "— replace with 0.0 or mask before training.",
+                "- replace with 0.0 or mask before training.",
                 stacklevel=2,
             )
 

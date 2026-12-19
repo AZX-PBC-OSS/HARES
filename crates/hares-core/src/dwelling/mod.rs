@@ -187,6 +187,26 @@ use synthetic::{
 const GRID_FREQUENCY_HZ_MIN: f64 = 40.0;
 const GRID_FREQUENCY_HZ_MAX: f64 = 80.0;
 
+/// Attach the refusing equipment's descriptor name to an electrical-service
+/// validation failure while preserving typed variants that already carry
+/// equipment identity or host exception scoping.
+pub(super) fn wrap_electrical_service_error(name: &str, err: HaresError) -> HaresError {
+    match err {
+        err @ (HaresError::HostEquipment { .. } | HaresError::InvalidEquipmentParameter { .. }) => {
+            err
+        }
+        HaresError::InvalidState(detail) => HaresError::InvalidState(format!(
+            "equipment '{name}' rejected electrical service: {detail}"
+        )),
+        HaresError::Equipment(detail) => HaresError::Equipment(format!(
+            "equipment '{name}' rejected electrical service: {detail}"
+        )),
+        other => HaresError::Equipment(format!(
+            "equipment '{name}' rejected electrical service: {other}"
+        )),
+    }
+}
+
 /// The accepted grid-voltage override band, shared by `set_grid_voltage`
 /// and [`crate::checkpoint::FleetDwellingRuntimeState::validate`]: exactly
 /// `0.0` (a utility outage) or a finite per-unit voltage in `[0.5, 1.5]`,
@@ -4798,24 +4818,48 @@ impl Dwelling {
 
     /// Replace the dwelling's electrical service mid-run.
     ///
-    /// The candidate is validated in full before any state changes, so an
-    /// invalid service leaves the dwelling, its resolved model and every
-    /// equipment untouched. A candidate equal to the live service is a no-op
-    /// and records no replay blocker; an effective change updates the dwelling,
-    /// the resolved model and every installed equipment atomically and records
+    /// The candidate is validated in full and then pre-flighted read-only
+    /// against every installed equipment before any state changes, so an
+    /// invalid service or one incompatible with any equipment's branch circuit
+    /// leaves the dwelling, its resolved model, every equipment, the warning
+    /// log and the replay blockers untouched. A candidate equal to the live
+    /// service is a no-op and records no replay blocker; an effective change
+    /// updates the dwelling, the resolved model and every installed equipment
+    /// atomically, emits any adequacy warnings staged by the equipment through
+    /// the warning log (visible to [`Self::take_warnings`] without rewriting
+    /// the assembly-time [`Self::resolved_model`] warnings), and records
     /// [`hares_types::ReplayBlocker::EquipmentChanged`]. Thermal, electrical,
     /// RNG, clock and equipment dynamic state are not perturbed.
     ///
     /// # Errors
     ///
     /// [`HaresError::InvalidState`] naming the field and rule when the
-    /// candidate fails [`ElectricalService::validate`].
+    /// candidate fails [`ElectricalService::validate`], or the equipment's own
+    /// error when its branch circuit or persisted state conflicts with the
+    /// candidate.
     pub fn set_electrical_service(&mut self, service: ElectricalService) -> Result<()> {
         service.validate()?;
         if service == self.electrical_service {
             return Ok(());
         }
+        // Phase 1: read-only pre-flight across the whole roster. Any rejection
+        // aborts before state, warnings, or replay blockers change.
+        let mut staged_warnings = Vec::new();
+        for equipment in &self.equipment {
+            let desc = equipment.descriptor();
+            let warnings = equipment
+                .validate_electrical_service(service)
+                .map_err(|err| wrap_electrical_service_error(desc.name.as_str(), err))?;
+            for warning in warnings {
+                staged_warnings.push((desc.id, desc.name.clone(), warning));
+            }
+        }
+        // Phase 2: infallible commit.
         self.apply_electrical_service(service);
+        for (equipment_id, equipment_name, staged) in staged_warnings {
+            staged.emit_tracing(equipment_id, equipment_name.as_str());
+            self.warnings.push_warning(staged.into_warning());
+        }
         self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         Ok(())
     }
@@ -4833,7 +4877,8 @@ impl Dwelling {
     ///
     /// [`HaresError::InvalidState`] naming the field and rule when the
     /// candidate fails [`ElectricalService::validate`] (a zero breaker,
-    /// zero busbar, or a busbar below the main breaker).
+    /// zero busbar, or a busbar below the main breaker), or the equipment's
+    /// own error when a branch circuit conflicts with the candidate.
     pub fn upgrade_panel(
         &mut self,
         main_breaker_a: u32,

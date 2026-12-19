@@ -83,6 +83,84 @@ pub fn demand_response_command(level: DRLevel, duration_s: Option<f64>) -> (DRLe
     }
 }
 
+/// The numeric domain a [`ControlSignal`] field accepts, shared by the
+/// validator and the RL action schema so the two boundaries cannot drift.
+///
+/// Every domain rejects NaN and infinities. The representation is a plain
+/// enum with no heap storage so checking a value is inline and zero
+/// allocation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NumericDomain {
+    /// Any finite value.
+    Finite,
+    /// Any finite value greater than or equal to zero.
+    NonNegative,
+    /// A finite value within the closed interval `[min, max]`.
+    Inclusive { min: f64, max: f64 },
+}
+
+impl NumericDomain {
+    /// Whether `value` lies inside the domain. NaN and infinities never do.
+    #[must_use]
+    pub const fn contains(self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        match self {
+            Self::Finite => true,
+            Self::NonNegative => value >= 0.0,
+            Self::Inclusive { min, max } => value >= min && value <= max,
+        }
+    }
+
+    /// A short human-readable description of the domain for error messages.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Finite => "finite",
+            Self::NonNegative => "finite and non-negative",
+            Self::Inclusive { min, max } => {
+                if min == -50.0 && max == 100.0 {
+                    "[-50, 100]"
+                } else if min == 0.0 && max == 60.0 {
+                    "[0, 60]"
+                } else if min == 0.0 && max == 1.0 {
+                    "[0, 1]"
+                } else if min == -20.0 && max == 20.0 {
+                    "[-20, 20]"
+                } else if min == 0.0 && max == 24.0 {
+                    "[0, 24]"
+                } else if min == 0.0 && max == 100.0 {
+                    "[0, 100]"
+                } else {
+                    "a finite inclusive interval"
+                }
+            }
+        }
+    }
+}
+
+/// Any finite value.
+pub const FINITE_DOMAIN: NumericDomain = NumericDomain::Finite;
+
+/// Any finite value greater than or equal to zero.
+pub const NON_NEGATIVE_DOMAIN: NumericDomain = NumericDomain::NonNegative;
+
+/// A heating setpoint in degrees Celsius, `[-50, 100]`.
+pub const HEATING_SETPOINT_DOMAIN: NumericDomain = NumericDomain::Inclusive {
+    min: -50.0,
+    max: 100.0,
+};
+
+/// A cooling setpoint in degrees Celsius, `[0, 60]`.
+pub const COOLING_SETPOINT_DOMAIN: NumericDomain = NumericDomain::Inclusive {
+    min: 0.0,
+    max: 60.0,
+};
+
+/// A unit fraction, `[0, 1]`.
+pub const UNIT_INTERVAL_DOMAIN: NumericDomain = NumericDomain::Inclusive { min: 0.0, max: 1.0 };
+
 /// Typed external control signals consumed by equipment models.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ControlSignal {
@@ -382,14 +460,14 @@ impl ControlSignal {
                 deadband_c,
             } => {
                 if let Some(h) = heating_setpoint_c
-                    && (*h < -50.0 || *h > 100.0 || !h.is_finite())
+                    && !HEATING_SETPOINT_DOMAIN.contains(*h)
                 {
                     return Err(HaresError::Control(format!(
                         "ThermalSetpoint heating_setpoint_c invalid: {h}, expected [-50, 100] °C"
                     )));
                 }
                 if let Some(c) = cooling_setpoint_c
-                    && (*c < 0.0 || *c > 60.0 || !c.is_finite())
+                    && !COOLING_SETPOINT_DOMAIN.contains(*c)
                 {
                     return Err(HaresError::Control(format!(
                         "ThermalSetpoint cooling_setpoint_c invalid: {c}, expected [0, 60] °C"
@@ -416,13 +494,13 @@ impl ControlSignal {
                 min_rh,
                 max_rh,
             } => {
-                if *target_rh < 0.0 || *target_rh > 1.0 || !target_rh.is_finite() {
+                if !UNIT_INTERVAL_DOMAIN.contains(*target_rh) {
                     return Err(HaresError::Control(format!(
                         "HumiditySetpoint target_rh invalid: {target_rh}, expected [0, 1]"
                     )));
                 }
                 if let Some(r) = min_rh {
-                    if *r < 0.0 || *r > 1.0 || !r.is_finite() {
+                    if !UNIT_INTERVAL_DOMAIN.contains(*r) {
                         return Err(HaresError::Control(format!(
                             "HumiditySetpoint min_rh invalid: {r}, expected [0, 1]"
                         )));
@@ -434,7 +512,7 @@ impl ControlSignal {
                     }
                 }
                 if let Some(r) = max_rh {
-                    if *r < 0.0 || *r > 1.0 || !r.is_finite() {
+                    if !UNIT_INTERVAL_DOMAIN.contains(*r) {
                         return Err(HaresError::Control(format!(
                             "HumiditySetpoint max_rh invalid: {r}, expected [0, 1]"
                         )));
@@ -452,13 +530,13 @@ impl ControlSignal {
                 min_soc,
                 max_soc,
             } => {
-                if !active_power_w.is_finite() {
+                if !FINITE_DOMAIN.contains(*active_power_w) {
                     return Err(HaresError::Control(format!(
                         "PowerSetpoint active_power_w must be finite, got {active_power_w}"
                     )));
                 }
                 if let Some(r) = reactive_power_var
-                    && !r.is_finite()
+                    && !FINITE_DOMAIN.contains(*r)
                 {
                     return Err(HaresError::Control(format!(
                         "PowerSetpoint reactive_power_var must be finite, got {r}"
@@ -469,14 +547,14 @@ impl ControlSignal {
                 // with the same rules so a garbage window cannot reach any
                 // equipment arm and be silently substituted downstream.
                 if let Some(m) = min_soc
-                    && (*m < 0.0 || *m > 1.0 || !m.is_finite())
+                    && !UNIT_INTERVAL_DOMAIN.contains(*m)
                 {
                     return Err(HaresError::Control(format!(
                         "PowerSetpoint min_soc invalid: {m}, expected [0, 1]"
                     )));
                 }
                 if let Some(m) = max_soc
-                    && (*m < 0.0 || *m > 1.0 || !m.is_finite())
+                    && !UNIT_INTERVAL_DOMAIN.contains(*m)
                 {
                     return Err(HaresError::Control(format!(
                         "PowerSetpoint max_soc invalid: {m}, expected [0, 1]"
@@ -494,13 +572,13 @@ impl ControlSignal {
                 max_power_w,
                 ramp_rate_w_per_s,
             } => {
-                if !max_power_w.is_finite() || *max_power_w < 0.0 {
+                if !NON_NEGATIVE_DOMAIN.contains(*max_power_w) {
                     return Err(HaresError::Control(format!(
                         "PowerLimit max_power_w must be finite and >= 0, got {max_power_w}"
                     )));
                 }
                 if let Some(r) = ramp_rate_w_per_s
-                    && (!r.is_finite() || *r < 0.0)
+                    && !NON_NEGATIVE_DOMAIN.contains(*r)
                 {
                     return Err(HaresError::Control(format!(
                         "PowerLimit ramp_rate_w_per_s must be finite and >= 0, got {r}"
@@ -509,7 +587,7 @@ impl ControlSignal {
             }
             Self::ChargePowerLimit { max_charge_w } => {
                 if let Some(w) = max_charge_w
-                    && (!w.is_finite() || *w < 0.0)
+                    && !NON_NEGATIVE_DOMAIN.contains(*w)
                 {
                     return Err(HaresError::Control(format!(
                         "ChargePowerLimit max_charge_w must be finite and >= 0, got {w}"
@@ -521,20 +599,20 @@ impl ControlSignal {
                 min_soc,
                 max_soc,
             } => {
-                if *target_soc < 0.0 || *target_soc > 1.0 || !target_soc.is_finite() {
+                if !UNIT_INTERVAL_DOMAIN.contains(*target_soc) {
                     return Err(HaresError::Control(format!(
                         "SOCTarget target_soc invalid: {target_soc}, expected [0, 1]"
                     )));
                 }
                 if let Some(m) = min_soc
-                    && (*m < 0.0 || *m > 1.0 || !m.is_finite())
+                    && !UNIT_INTERVAL_DOMAIN.contains(*m)
                 {
                     return Err(HaresError::Control(format!(
                         "SOCTarget min_soc invalid: {m}, expected [0, 1]"
                     )));
                 }
                 if let Some(m) = max_soc
-                    && (*m < 0.0 || *m > 1.0 || !m.is_finite())
+                    && !UNIT_INTERVAL_DOMAIN.contains(*m)
                 {
                     return Err(HaresError::Control(format!(
                         "SOCTarget max_soc invalid: {m}, expected [0, 1]"
@@ -560,13 +638,13 @@ impl ControlSignal {
                 period_s,
                 ..
             } => {
-                if *on_fraction < 0.0 || *on_fraction > 1.0 || !on_fraction.is_finite() {
+                if !UNIT_INTERVAL_DOMAIN.contains(*on_fraction) {
                     return Err(HaresError::Control(format!(
                         "DutyCycle on_fraction invalid: {on_fraction}, expected [0, 1]"
                     )));
                 }
                 if let Some(p) = period_s
-                    && (!p.is_finite() || *p < 0.0)
+                    && !NON_NEGATIVE_DOMAIN.contains(*p)
                 {
                     return Err(HaresError::Control(format!(
                         "DutyCycle period_s must be finite and >= 0, got {p}"
@@ -574,7 +652,7 @@ impl ControlSignal {
                 }
             }
             Self::LoadFraction { fraction } => {
-                if *fraction < 0.0 || *fraction > 1.0 || !fraction.is_finite() {
+                if !UNIT_INTERVAL_DOMAIN.contains(*fraction) {
                     return Err(HaresError::Control(format!(
                         "LoadFraction fraction invalid: {fraction}, expected [0, 1]"
                     )));
@@ -587,7 +665,7 @@ impl ControlSignal {
                 duration_s,
             } => {
                 if let Some(d) = duration_s
-                    && (!d.is_finite() || *d < 0.0)
+                    && !NON_NEGATIVE_DOMAIN.contains(*d)
                 {
                     return Err(HaresError::Control(format!(
                         "DemandResponse duration_s must be finite and >= 0, got {d}"
@@ -596,21 +674,26 @@ impl ControlSignal {
             }
             Self::ProtocolNative { .. } => {}
             Self::CurtailmentPercent { percent } => {
-                if *percent < 0.0 || *percent > 100.0 || !percent.is_finite() {
+                if !(NumericDomain::Inclusive {
+                    min: 0.0,
+                    max: 100.0,
+                })
+                .contains(*percent)
+                {
                     return Err(HaresError::Control(format!(
                         "CurtailmentPercent percent invalid: {percent}, expected [0, 100]"
                     )));
                 }
             }
             Self::ReactiveSetpoint { var } => {
-                if !var.is_finite() {
+                if !FINITE_DOMAIN.contains(*var) {
                     return Err(HaresError::Control(format!(
                         "ReactiveSetpoint var must be finite, got {var}"
                     )));
                 }
             }
             Self::PowerFactorSetpoint { power_factor } => {
-                if *power_factor < 0.0 || *power_factor > 1.0 || !power_factor.is_finite() {
+                if !UNIT_INTERVAL_DOMAIN.contains(*power_factor) {
                     return Err(HaresError::Control(format!(
                         "PowerFactorSetpoint power_factor invalid: {power_factor}, expected [0, 1]"
                     )));
@@ -621,7 +704,7 @@ impl ControlSignal {
                 capacity_w,
                 degraded: _,
             } => {
-                if !capacity_w.is_finite() {
+                if !FINITE_DOMAIN.contains(*capacity_w) {
                     return Err(HaresError::Control(format!(
                         "IdealCapacity capacity_w must be finite, got {capacity_w}"
                     )));
@@ -632,14 +715,22 @@ impl ControlSignal {
                 cooling_delta_c,
             } => {
                 if let Some(d) = heating_delta_c
-                    && (!d.is_finite() || *d < -20.0 || *d > 20.0)
+                    && !(NumericDomain::Inclusive {
+                        min: -20.0,
+                        max: 20.0,
+                    })
+                    .contains(*d)
                 {
                     return Err(HaresError::Control(format!(
                         "ThermalSetpointDelta heating_delta_c invalid: {d}, expected ±20 °C"
                     )));
                 }
                 if let Some(d) = cooling_delta_c
-                    && (!d.is_finite() || *d < -20.0 || *d > 20.0)
+                    && !(NumericDomain::Inclusive {
+                        min: -20.0,
+                        max: 20.0,
+                    })
+                    .contains(*d)
                 {
                     return Err(HaresError::Control(format!(
                         "ThermalSetpointDelta cooling_delta_c invalid: {d}, expected ±20 °C"
@@ -649,14 +740,14 @@ impl ControlSignal {
             Self::IdealCapacityModeOverride { .. } => {}
             Self::EvPlugIn { .. } => {}
             Self::EvDrive { energy_j } => {
-                if !energy_j.is_finite() || *energy_j < 0.0 {
+                if !NON_NEGATIVE_DOMAIN.contains(*energy_j) {
                     return Err(HaresError::Control(format!(
                         "EvDrive energy_j must be finite and >= 0, got {energy_j}"
                     )));
                 }
             }
             Self::EvAwayCharge { power_w } => {
-                if !power_w.is_finite() || *power_w < 0.0 {
+                if !NON_NEGATIVE_DOMAIN.contains(*power_w) {
                     return Err(HaresError::Control(format!(
                         "EvAwayCharge power_w must be finite and >= 0, got {power_w}"
                     )));
@@ -666,12 +757,17 @@ impl ControlSignal {
                 departure_hour,
                 target_soc,
             } => {
-                if *departure_hour < 0.0 || *departure_hour > 24.0 || !departure_hour.is_finite() {
+                if !(NumericDomain::Inclusive {
+                    min: 0.0,
+                    max: 24.0,
+                })
+                .contains(*departure_hour)
+                {
                     return Err(HaresError::Control(format!(
                         "EvSetReadyBy departure_hour invalid: {departure_hour}, expected [0, 24]"
                     )));
                 }
-                if *target_soc < 0.0 || *target_soc > 1.0 || !target_soc.is_finite() {
+                if !UNIT_INTERVAL_DOMAIN.contains(*target_soc) {
                     return Err(HaresError::Control(format!(
                         "EvSetReadyBy target_soc invalid: {target_soc}, expected [0, 1]"
                     )));
@@ -679,21 +775,21 @@ impl ControlSignal {
             }
             Self::EvClearReadyBy => {}
             Self::EventDelay { delay_s } => {
-                if !delay_s.is_finite() || *delay_s < 0.0 {
+                if !NON_NEGATIVE_DOMAIN.contains(*delay_s) {
                     return Err(HaresError::Control(format!(
                         "EventDelay delay_s must be finite and >= 0, got {delay_s}"
                     )));
                 }
             }
             Self::MaxCapacityFraction { fraction } => {
-                if *fraction < 0.0 || *fraction > 1.0 || !fraction.is_finite() {
+                if !UNIT_INTERVAL_DOMAIN.contains(*fraction) {
                     return Err(HaresError::Control(format!(
                         "MaxCapacityFraction fraction invalid: {fraction}, expected [0, 1]"
                     )));
                 }
             }
             Self::NonHvacZoneInput { watts, .. } => {
-                if !watts.is_finite() {
+                if !FINITE_DOMAIN.contains(*watts) {
                     return Err(HaresError::Control(format!(
                         "NonHvacZoneInput watts must be finite, got {watts}"
                     )));
@@ -758,7 +854,7 @@ pub fn canonicalize_signed_zero(value: f64) -> f64 {
 /// The multiplier is finite and `>= 0.0` (values above `1.0` are valid), with
 /// `-0.0` canonicalized to `+0.0`.
 pub fn validate_usage_multiplier(multiplier: f64) -> Result<f64, HaresError> {
-    if !multiplier.is_finite() || multiplier < 0.0 {
+    if !NON_NEGATIVE_DOMAIN.contains(multiplier) {
         return Err(HaresError::Control(format!(
             "UsageMultiplier multiplier must be finite and >= 0, got {multiplier}"
         )));
@@ -1456,6 +1552,67 @@ mod tests {
         assert_eq!(ControlCapabilities::USAGE_MULTIPLIER.bits(), 1 << 26);
         assert!(ensure_signal_supported(ControlCapabilities::USAGE_MULTIPLIER, &signal).is_ok());
         assert!(ensure_signal_supported(ControlCapabilities::LOAD_FRACTION, &signal).is_err());
+    }
+
+    #[test]
+    fn numeric_domains_bound_their_members_and_reject_non_finite_values() {
+        for domain in [
+            FINITE_DOMAIN,
+            NON_NEGATIVE_DOMAIN,
+            HEATING_SETPOINT_DOMAIN,
+            COOLING_SETPOINT_DOMAIN,
+            UNIT_INTERVAL_DOMAIN,
+        ] {
+            assert!(!domain.contains(f64::NAN), "{domain:?}");
+            assert!(!domain.contains(f64::INFINITY), "{domain:?}");
+            assert!(!domain.contains(f64::NEG_INFINITY), "{domain:?}");
+            assert!(!domain.description().is_empty(), "{domain:?}");
+        }
+        assert!(FINITE_DOMAIN.contains(-1.0e9));
+        assert!(NON_NEGATIVE_DOMAIN.contains(0.0));
+        assert!(NON_NEGATIVE_DOMAIN.contains(-0.0));
+        assert!(!NON_NEGATIVE_DOMAIN.contains(-1.0e-9));
+        for (domain, inside, outside) in [
+            (HEATING_SETPOINT_DOMAIN, -50.0, -50.1),
+            (HEATING_SETPOINT_DOMAIN, 100.0, 100.1),
+            (COOLING_SETPOINT_DOMAIN, 0.0, -0.1),
+            (COOLING_SETPOINT_DOMAIN, 60.0, 60.1),
+            (UNIT_INTERVAL_DOMAIN, 0.5, 1.1),
+        ] {
+            assert!(domain.contains(inside), "{domain:?} {inside}");
+            assert!(!domain.contains(outside), "{domain:?} {outside}");
+        }
+        assert_eq!(HEATING_SETPOINT_DOMAIN.description(), "[-50, 100]");
+        assert_eq!(COOLING_SETPOINT_DOMAIN.description(), "[0, 60]");
+        assert_eq!(UNIT_INTERVAL_DOMAIN.description(), "[0, 1]");
+        assert_eq!(NON_NEGATIVE_DOMAIN.description(), "finite and non-negative");
+        assert_eq!(FINITE_DOMAIN.description(), "finite");
+
+        // The validator consumes the same named domains and keeps its exact
+        // messages, including the deliberately loose single-bound SOCTarget.
+        let heating = ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(101.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        };
+        assert_eq!(
+            heating.validate_numeric_bounds().unwrap_err().to_string(),
+            "control error: ThermalSetpoint heating_setpoint_c invalid: 101, expected [-50, 100] °C"
+        );
+        let cooling = ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: None,
+            cooling_setpoint_c: Some(-1.0),
+            deadband_c: None,
+        };
+        assert_eq!(
+            cooling.validate_numeric_bounds().unwrap_err().to_string(),
+            "control error: ThermalSetpoint cooling_setpoint_c invalid: -1, expected [0, 60] °C"
+        );
+        assert_ok(&ControlSignal::SOCTarget {
+            target_soc: 0.9,
+            min_soc: None,
+            max_soc: Some(0.5),
+        });
     }
 
     /// Appending a variant keeps the postcard variant index of every

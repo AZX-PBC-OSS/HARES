@@ -33,13 +33,14 @@ impl PyActionPlan {
 
     /// Compile `action_layout`, `signal_type_by_equipment` and
     /// `action_bounds` once, validating everything decidable without a
-    /// dwelling. A duplicate field (including a case-variant duplicate), a
-    /// removed action key, an unknown signal type or unknown reserved target,
-    /// an unsupported field (including a `release` column on any signal kind
-    /// other than `ReactiveSetpoint`), a `ReactiveSetpoint` without its `var`
-    /// column, a missing required column, a `deadband_c` column with no
-    /// setpoint, a `duration_s_present` without a `duration_s`, or a malformed
-    /// or target-incompatible bounds pair raises `ValueError`.
+    /// dwelling. A duplicate field (including a case-variant duplicate), two
+    /// aliases of one canonical slot, a removed action key, an unknown signal
+    /// type or unknown reserved target, an unknown field on any signal kind
+    /// (including `release` outside `ReactiveSetpoint`), a missing required
+    /// field for any of the fifteen signal kinds, a `deadband_c` column with
+    /// no setpoint, a `duration_s_present` without a `duration_s`, or bounds
+    /// that are malformed, outside the field's numeric domain, or discrete
+    /// bounds containing no valid code raises `ValueError`.
     #[new]
     pub fn new(
         action_layout: Vec<(String, String)>,

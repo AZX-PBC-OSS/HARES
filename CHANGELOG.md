@@ -13,6 +13,47 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: RL action spaces, `ActionPlan`, and both Gymnasium constructors
+  share one strict action schema and one canonical field-bounds table.
+  Every one of the fifteen signal kinds requires its required fields, rejects
+  unknown fields uniformly, rejects two aliases resolving to the same
+  canonical slot, and refuses custom bounds outside the typed signal's domain.
+  A `reactive_power_var`-only layout infers `ReactiveSetpoint` instead of
+  synthesizing a zero `PowerSetpoint`, while `active_power_w` combined with
+  `var` is rejected. Advertised cooling setpoints move from `[-50, 80]` to
+  `[0, 60]`, and `max_power_w`, `ramp_rate_w_per_s` and `period_s` become
+  `[0.0, 1.0e6]`; `active_power_w` and `reactive_power_var` are explicit at
+  `[-1.0e6, 1.0e6]`. `DwellingGymEnv.__init__` compiles an `ActionPlan` like
+  `VecDwellingGymEnv`, and `hares._hares` adds `infer_signal_type`,
+  `validate_discrete_action` and `build_control_signal` while both
+  environments delegate bounds, schema inference, discrete validation and
+  signal building to the engine. Cross-column ordering validation in
+  `Dwelling.check_control` stays authoritative after per-column clipping and
+  refuses invalid tuples atomically before stepping, clamp counting, replay
+  recording or equipment mutation on every dispatch path.
+
+- Changed: electrical-service mutations and checkpoint or fleet restores
+  validate the candidate atomically against every installed unit before
+  committing. A resistance water heater retains its configured branch circuit
+  and refuses an incompatible phase or voltage with `HaresEquipmentError`;
+  a branch-relevant change surfaces its adequacy warnings through
+  `take_warnings()`, while an ampacity-only `upgrade_panel` emits no duplicate
+  adequacy warnings. `CustomEquipment` gains the optional read-only
+  `validate_electrical_service(service)` hook receiving the uniform seven-key
+  `ResolvedElectricalServiceDict`; an exception propagates with its original
+  type, arguments and traceback while the dwelling, equipment, warning log
+  and replay state roll back atomically, and an unoverridden hook is skipped.
+  Restoring a full checkpoint or fleet snapshot validates the checkpoint's
+  service against the restored equipment state and discards restore-validation
+  warnings so the resumed run's warning log matches the checkpoint's saved
+  log. No checkpoint or envelope version changes.
+
+- Changed: the twenty-one standard `EndUse` identifiers, canonical order,
+  indices and display names are generated from one canonical table, so the
+  per-end-use observation channels and rollups (`end_use_electric_w[...]` and
+  `end_use_fuel_w[...]`) cannot drift; every published name, order and index
+  is unchanged.
+
 - Changed: envelope boundaries that resolve a declared HPXML
   `AssemblyEffectiveRValue` now strip the OpenStudio-HPXML v1.9 combined
   standard `AirFilm` resistance for the boundary's actual type, tilt,

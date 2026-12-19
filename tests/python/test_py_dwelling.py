@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import pytest
 
-from hares import ElectricalService, SimulationConfig
+from hares import ElectricalService, ElectricalServiceName, SimulationConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
@@ -551,6 +551,33 @@ def _panel_dwelling(main_breaker_a: int, busbar_rating_a: int | None = None):
     )
 
 
+def _resistance_wh_dwelling(
+    *, service: ElectricalServiceName | None = None, branch_circuit: dict[str, Any]
+):
+    from conftest import make_dwelling
+
+    from hares import GridServiceConfig
+
+    config_kwargs: dict[str, Any] = {
+        "start_time": "2019-01-01T00:00:00",
+        "duration": 600,
+        "time_res": 60,
+        "master_seed": 0,
+    }
+    if service is not None:
+        config_kwargs["grid"] = GridServiceConfig(service=service)
+    return make_dwelling(
+        sim_config=SimulationConfig(**config_kwargs),
+        overrides={
+            "Electric Resistance Water Heater": {
+                "element_priority_mode": "Simultaneous",
+                "heating_capacity_w": 3000.0,
+                "branch_circuit": branch_circuit,
+            }
+        },
+    )
+
+
 class TestPanelHeadroom:
     def test_headroom_is_nan_before_step_and_matches_observation_bits(self):
         import struct
@@ -724,6 +751,59 @@ class TestPanelUpgrades:
         }
         assert math.isnan(dw.telemetry().panel_headroom_w)
         assert math.isnan(dw.telemetry().panel_headroom_va)
+
+
+class TestElectricalServiceValidation:
+    """Built-in equipment participates in the same atomic electrical-service
+    pre-flight as Python custom equipment, and a rejected service leaves the
+    dwelling, its state and its warnings untouched."""
+
+    def test_set_electrical_service_rejects_incompatible_resistance_wh_branch(self):
+        from hares._hares import HaresEquipmentError
+
+        dw = _resistance_wh_dwelling(
+            branch_circuit={"breaker_a": 30, "voltage_v": 240.0}
+        )
+        dw.step()
+        dw.take_warnings()
+        before_model = dw.resolved_model()
+        before_state = bytes(dw.save_state())
+
+        with pytest.raises(HaresEquipmentError, match="voltage_v"):
+            dw.set_electrical_service("north_america_three_phase_208v")
+
+        assert dw.resolved_model() == before_model
+        assert dw.take_warnings() == []
+        assert bytes(dw.save_state()) == before_state
+        dw.step()
+
+    def test_load_state_rejects_checkpoint_service_incompatible_with_resistance_wh_branch(
+        self,
+    ):
+        from hares._hares import HaresEquipmentError
+
+        donor = _resistance_wh_dwelling(
+            service="north_america_three_phase_208v",
+            branch_circuit={"breaker_a": 30, "voltage_v": 208.0},
+        )
+        donor.step()
+        snapshot = bytes(donor.save_state())
+
+        resumed = _resistance_wh_dwelling(
+            branch_circuit={"breaker_a": 30, "voltage_v": 240.0}
+        )
+        resumed.step()
+        resumed.take_warnings()
+        before_model = resumed.resolved_model()
+        before_state = bytes(resumed.save_state())
+
+        with pytest.raises(HaresEquipmentError, match="voltage_v"):
+            resumed.load_state(snapshot)
+
+        assert resumed.resolved_model() == before_model
+        assert resumed.take_warnings() == []
+        assert bytes(resumed.save_state()) == before_state
+        resumed.step()
 
 
 class TestRuntimeMultipliers:

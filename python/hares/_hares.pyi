@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime
 from abc import abstractmethod
-from collections.abc import Buffer, Callable, Iterator, Sequence
+from collections.abc import Buffer, Callable, Iterator, Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, Never, overload
@@ -1975,6 +1975,15 @@ class CustomEquipment:
     def update_control(self, env: EnvironmentView) -> Mode: ...
     def apply_control(self, signal: Signal) -> None: ...
     def validate_control(self, signal: Signal) -> None: ...
+    def validate_electrical_service(
+        self, service: ResolvedElectricalServiceDict
+    ) -> None:
+        """Read-only pre-flight validation of a candidate electrical
+        service. Raise an exception to refuse the candidate; the original
+        type, arguments and traceback propagate to the caller and the
+        dwelling rolls back atomically. An unoverridden hook accepts every
+        service without being called."""
+        ...
     def save_state(self) -> bytes: ...
     def load_state(self, state: bytes) -> None: ...
     def checkpoint_version(self) -> int: ...
@@ -5195,10 +5204,14 @@ class Dwelling:
         """Upgrade the service panel's main breaker, optionally setting its
         busbar rating. ``busbar_rating_a=None`` leaves an existing busbar
         untouched, so a smaller existing busbar fails closed instead of
-        fabricating a larger one. An invalid candidate leaves the dwelling,
-        its resolved model and every installed equipment untouched; a no-op
-        upgrade records no replay blocker. Python ``bool`` arguments are
-        rejected with ``TypeError``."""
+        fabricating a larger one. The candidate is pre-flighted read-only
+        against every installed equipment, including a custom equipment's
+        ``validate_electrical_service`` hook: an invalid candidate, a hook
+        exception or a branch-circuit refusal leaves the dwelling, its
+        resolved model and every installed equipment untouched; a custom
+        hook's exception propagates verbatim and a built-in refusal raises
+        ``HaresEquipmentError``. A no-op upgrade records no replay blocker.
+        Python ``bool`` arguments are rejected with ``TypeError``."""
         ...
     def set_electrical_service(
         self,
@@ -5207,10 +5220,14 @@ class Dwelling:
         """Replace the dwelling's electrical service mid-run with a preset
         name, an explicit ``ElectricalService`` table, or the uniform
         ``ResolvedElectricalServiceDict`` read-back. The candidate is
-        validated in full before any state changes, so an invalid service
-        leaves the dwelling, its resolved model and every installed
-        equipment untouched; a candidate equal to the live service is a
-        no-op and records no replay blocker."""
+        validated in full and pre-flighted read-only against every installed
+        equipment, including a custom equipment's
+        ``validate_electrical_service`` hook, before any state changes: an
+        invalid service, a hook exception or a branch-circuit refusal leaves
+        the dwelling, its resolved model and every installed equipment
+        untouched. A custom hook's exception propagates verbatim and a
+        built-in refusal raises ``HaresEquipmentError``. A candidate equal to
+        the live service is a no-op and records no replay blocker."""
         ...
     @property
     def occupancy_multiplier(self) -> float:
@@ -5517,12 +5534,15 @@ class ActionPlan:
     keys, unknown signal types and unknown reserved targets, a ``deadband_c``
     column with no setpoint, an unknown ``ReactiveSetpoint`` field, a
     ``release`` column on any signal kind other than ``ReactiveSetpoint``, a
-    ``ReactiveSetpoint`` without its ``var`` column, a missing required column,
-    a ``duration_s_present`` without a ``duration_s``, malformed bounds,
-    non-negative multiplier bounds, and operable-window bounds inside ``[0, 1]``
-    or release-enabled ``low == -1.0`` with ``0.0 <= high <= 1.0``) and raises
-    ``ValueError`` on the first fault. A compiled plan is immutable and can be
-    reused for every step of an episode."""
+    ``ReactiveSetpoint`` without its ``var`` column, a missing required column
+    for any of the fifteen signal kinds, duplicate aliases of one canonical
+    slot, an unknown field on any signal kind, a ``duration_s_present``
+    without a ``duration_s``, malformed bounds, continuous bounds outside the
+    field's numeric domain, and discrete bounds outside the canonical code
+    range or containing no valid code, including operable-window bounds inside
+    ``[0, 1]`` or release-enabled ``low == -1.0`` with ``0.0 <= high <= 1.0``)
+    and raises ``ValueError`` on the first fault. A compiled plan is immutable
+    and can be reused for every step of an episode."""
 
     MODE_RELEASE: float
     """The action value (``-1.0``) that releases a stored mode override."""
@@ -5635,9 +5655,35 @@ def clip_action(
 def field_bounds(field: str) -> tuple[float, float]: ...
 
 # field_bounds_table: the engine's whole declared action-field bounds
-# table, one (low, high) pair per named field, the table the gym's
-# Python-side table is pinned against in both directions.
+# table, one (low, high) pair per named non-dynamic field, exposed through
+# the same canonical table as field_bounds.
 def field_bounds_table() -> dict[str, tuple[float, float]]: ...
+
+# infer_signal_type: infer one signal kind from a layout's field set and
+# validate that field set's required/unknown/alias schema, raising ValueError
+# on the first fault.
+def infer_signal_type(fields: Sequence[str]) -> str: ...
+
+# validate_discrete_action: validate a raw discrete action column as an exact
+# integer code in its canonical vocabulary before continuous clipping, raising
+# ValueError when it is fractional or out of range. Optional low/high bounds
+# must be supplied together and are validated against the canonical code domain
+# before the value is held to the declared column interval.
+def validate_discrete_action(
+    signal_type: str,
+    field: str,
+    value: float,
+    *,
+    low: float | None = ...,
+    high: float | None = ...,
+) -> None: ...
+
+# build_control_signal: build a typed ControlSignal from a signal type name and
+# field values through the engine's shared builder and strict schema, raising
+# ValueError on a missing, unknown, duplicate, or out-of-domain field.
+def build_control_signal(
+    signal_type: str, values: Mapping[str, float]
+) -> ControlSignal: ...
 
 # ---------------------------------------------------------------------------
 # Catalogue / metrics from a table

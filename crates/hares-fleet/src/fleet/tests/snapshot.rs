@@ -10,6 +10,38 @@ use hares_types::AcrossHomes;
 use serde_json::json;
 
 fn build_fleet(dir: &Path, count: usize, n_threads: usize) -> SteppableFleet {
+    build_fleet_with_overrides(dir, count, n_threads, None)
+}
+
+/// As [`build_fleet`], with each home's resistance water heater declaring an
+/// explicit 230 V branch circuit that stays compatible with the default
+/// 120/240 V service and rejects an incompatible restored service.
+fn build_fleet_with_branch_circuits(dir: &Path, count: usize, n_threads: usize) -> SteppableFleet {
+    build_fleet_with_overrides(
+        dir,
+        count,
+        n_threads,
+        Some(json!({
+            "Electric Resistance Water Heater": {
+                "element_priority_mode": "Simultaneous",
+                "heating_capacity_w": 4500.0,
+                "branch_circuit": {
+                    "breaker_a": 16,
+                    "voltage_v": 230.0,
+                    "phase_count": 1,
+                    "continuous_derate": 1.0
+                }
+            }
+        })),
+    )
+}
+
+fn build_fleet_with_overrides(
+    dir: &Path,
+    count: usize,
+    n_threads: usize,
+    overrides: Option<serde_json::Value>,
+) -> SteppableFleet {
     let mut configs = build_valid_configs(dir, count);
     // A checkpoint carries no file or callback state, so the fixture's
     // reports restore only from memory destinations.
@@ -17,6 +49,7 @@ fn build_fleet(dir: &Path, count: usize, n_threads: usize) -> SteppableFleet {
         for report in &mut config.settings.sim_config.reports {
             report.destination = hares_input::Destination::Memory;
         }
+        config.settings.overrides = overrides.clone();
     }
     let (fleet, errors) =
         SteppableFleet::from_configs(configs, n_threads).expect("build steppable fleet");
@@ -976,6 +1009,57 @@ fn fleet_snapshot_round_trip_preserves_queued_usage_multiplier() {
         checkpoints(&twin),
         checkpoints(&reference),
         "the restored branch applies the queued usage multiplier exactly as the reference"
+    );
+}
+
+/// A fleet restore whose checkpoint electrical service conflicts with a
+/// restored home's water-heater branch circuit fails closed and rolls every
+/// prepared home back, leaving the fleet bit-for-bit unchanged.
+#[test]
+fn restore_rejects_service_conflicting_with_restored_water_heater_and_rolls_back_every_home() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet_with_branch_circuits(dir.path(), 2, 1);
+    for _ in 0..2 {
+        fleet.step().expect("the fleet steps");
+    }
+    let mut snapshot = fleet.snapshot(None).expect("the fleet snapshots");
+    snapshot.entries[0].checkpoint.electrical.service =
+        hares_types::ElectricalService::north_america_three_phase_208v().into();
+
+    fleet.step().expect("the fleet diverges past the snapshot");
+    let before_snapshot = fleet
+        .snapshot_state(None)
+        .expect("capture pre-restore state");
+    let before_step = fleet.current_step();
+
+    let err = fleet
+        .restore(snapshot, None)
+        .expect_err("the 230 V branch conflicts with the 208Y/120 V service in dwelling 0");
+    match err {
+        FleetError::RestoreFailed {
+            index, ref source, ..
+        } => {
+            assert_eq!(index, 0);
+            let msg = source.to_string();
+            assert!(
+                msg.contains("Electric Resistance Water Heater"),
+                "fleet restore rejection must name the refusing water heater: {msg}"
+            );
+            assert!(
+                msg.contains("voltage_v"),
+                "fleet restore rejection must preserve the branch voltage cause: {msg}"
+            );
+        }
+        other => panic!("expected RestoreFailed for dwelling 0, got {other:?}"),
+    }
+    assert_eq!(fleet.current_step(), before_step);
+    assert_eq!(
+        fleet
+            .snapshot_state(None)
+            .expect("capture post-rejection state"),
+        before_snapshot,
+        "the rejected restore rolls every prepared home back bit-for-bit"
     );
 }
 

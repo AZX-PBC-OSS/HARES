@@ -374,6 +374,122 @@ impl Default for EquipmentSiteExportAllowances {
     }
 }
 
+/// Structured `tracing` payload carried by an [`ElectricalServiceWarning`] so
+/// initialization and live electrical-service commit emit identical structured
+/// events with numeric fields instead of prose-only summaries.
+#[derive(Clone, Debug, PartialEq)]
+enum ServiceWarningTracing {
+    BranchOverload {
+        combined_w: f64,
+        branch_limit_w: f64,
+        branch_voltage_v: f64,
+        branch_breaker_a: u32,
+    },
+    IecBranchUnverified {
+        combined_w: f64,
+    },
+}
+
+/// A warning staged during [`Equipment::validate_electrical_service`] (or
+/// branch-circuit initialization) together with any structured `tracing`
+/// payload to emit once the change commits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElectricalServiceWarning {
+    warning: Warning,
+    tracing: Option<ServiceWarningTracing>,
+}
+
+impl ElectricalServiceWarning {
+    /// Stage a caller-visible warning without extra structured numeric fields.
+    #[must_use]
+    pub fn new(warning: Warning) -> Self {
+        Self {
+            warning,
+            tracing: None,
+        }
+    }
+
+    pub(crate) fn branch_overload(
+        warning: Warning,
+        combined_w: f64,
+        branch_limit_w: f64,
+        branch_voltage_v: f64,
+        branch_breaker_a: u32,
+    ) -> Self {
+        Self {
+            warning,
+            tracing: Some(ServiceWarningTracing::BranchOverload {
+                combined_w,
+                branch_limit_w,
+                branch_voltage_v,
+                branch_breaker_a,
+            }),
+        }
+    }
+
+    pub(crate) fn iec_branch_unverified(warning: Warning, combined_w: f64) -> Self {
+        Self {
+            warning,
+            tracing: Some(ServiceWarningTracing::IecBranchUnverified { combined_w }),
+        }
+    }
+
+    /// The caller-visible warning recorded into the dwelling's warning log.
+    #[must_use]
+    pub fn warning(&self) -> &Warning {
+        &self.warning
+    }
+
+    /// Unwrap the caller-visible warning for insertion into the warning log.
+    #[must_use]
+    pub fn into_warning(self) -> Warning {
+        self.warning
+    }
+
+    /// Emit the structured `tracing::warn!` event for this warning once the
+    /// initialization or live electrical-service change commits.
+    pub fn emit_tracing(&self, equipment_id: EquipmentId, equipment_name: &str) {
+        match self.tracing {
+            Some(ServiceWarningTracing::BranchOverload {
+                combined_w,
+                branch_limit_w,
+                branch_voltage_v,
+                branch_breaker_a,
+            }) => {
+                water_heater::resistance::emit_branch_overload_tracing(
+                    equipment_id.0,
+                    equipment_name,
+                    combined_w,
+                    branch_limit_w,
+                    branch_voltage_v,
+                    branch_breaker_a,
+                );
+            }
+            Some(ServiceWarningTracing::IecBranchUnverified { combined_w }) => {
+                water_heater::resistance::emit_iec_branch_unverified_tracing(
+                    equipment_id.0,
+                    equipment_name,
+                    combined_w,
+                );
+            }
+            None => {
+                tracing::warn!(
+                    equipment_id = equipment_id.0,
+                    equipment_name = %equipment_name,
+                    warning = %self.warning.message,
+                    "electrical service change raised an equipment warning"
+                );
+            }
+        }
+    }
+}
+
+impl From<Warning> for ElectricalServiceWarning {
+    fn from(warning: Warning) -> Self {
+        Self::new(warning)
+    }
+}
+
 /// Outcome of rolling a component back to its pre-restore state after a
 /// checkpoint or snapshot restore fails.
 #[must_use = "rollback outcome must be inspected to detect component corruption"]
@@ -426,7 +542,31 @@ pub trait Equipment: Send + Sync {
     /// state. Implementations update their service-dependent state without
     /// resetting dynamic simulation state. The default is a no-op for
     /// equipment that does not model the service.
+    ///
+    /// During live mutations and checkpoint restores, this is the infallible
+    /// Phase-2 commit setter: the caller has already validated the candidate
+    /// through [`Equipment::validate_electrical_service`], so implementations
+    /// stay silent and allocation-free on that commit path.
     fn set_electrical_service(&mut self, _service: ElectricalService) {}
+
+    /// Read-only pre-flight for a candidate electrical service, run before the
+    /// Phase-2 [`Equipment::set_electrical_service`] commit on both live
+    /// mutations and checkpoint restores.
+    ///
+    /// An equipment whose branch circuit or restored state conflicts with the
+    /// candidate returns an error, aborting the whole mutation with no state
+    /// change. Returned warnings describe adequacy consequences of an accepted
+    /// change and are staged by the caller: live mutations surface them
+    /// through the dwelling's warning log, while restores discard them in
+    /// favour of the checkpoint's saved warning log. The default accepts every
+    /// valid service and warns about nothing, for equipment that does not
+    /// model the service.
+    fn validate_electrical_service(
+        &self,
+        _service: ElectricalService,
+    ) -> Result<Vec<ElectricalServiceWarning>> {
+        Ok(Vec::new())
+    }
 
     /// Pre-solver preparation for the current timestep.
     ///
@@ -1555,6 +1695,18 @@ mod tests {
             self.electrical_service = Some(service);
         }
 
+        fn validate_electrical_service(
+            &self,
+            service: ElectricalService,
+        ) -> crate::Result<Vec<crate::ElectricalServiceWarning>> {
+            Ok(vec![crate::ElectricalServiceWarning::new(
+                hares_types::Warning::new(
+                    self.descriptor.name.as_str(),
+                    format!("mock validated {} V", service.line_to_neutral_v),
+                ),
+            )])
+        }
+
         fn prepare_control(&mut self, _env: &EnvironmentState) {
             self.prepare_control_calls += 1;
         }
@@ -1981,6 +2133,29 @@ mod tests {
         wrapper.set_electrical_service(service);
 
         assert_eq!(wrapper.inner.electrical_service, Some(service));
+    }
+
+    #[test]
+    fn delegate_equipment_forwards_electrical_service_validation_to_inner() {
+        let wrapper = WrappedMock {
+            inner: MockEquipment::new(ControlCapabilities::empty()),
+        };
+        let service = ElectricalService::iec_three_phase_400v();
+
+        let warnings = wrapper
+            .validate_electrical_service(service)
+            .expect("the inner mock accepts the service");
+
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the wrapper must forward validation to the inner equipment, not return the default"
+        );
+        assert!(
+            warnings[0].warning().message.contains("230"),
+            "the inner mock's validation warning travels back through the wrapper: {}",
+            warnings[0].warning().message
+        );
     }
 
     #[test]

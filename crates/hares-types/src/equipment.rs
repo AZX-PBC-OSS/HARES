@@ -41,102 +41,157 @@ pub struct EquipmentId(pub u32);
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EndUse(Cow<'static, str>);
 
+/// Single source of truth for the standard end uses: one table of
+/// `(doc comment, CONST_NAME, key, display_name)` rows in canonical
+/// append-only order generates the associated constants, the
+/// `STANDARD_END_USES` table and its count, the pinned battery and PV
+/// index constants, the string-key index lookup, and the display-name
+/// round trip. The private discriminant enum turns each row's position
+/// into a named value, so no index literal is ever repeated.
+macro_rules! define_standard_end_uses {
+    ($(( $(#[$docs:meta])* $const_name:ident, $key:literal, $display:literal )),+ $(,)?) => {
+        /// Private discriminant enum backing the standard end-use table:
+        /// each variant's position is that end use's canonical index.
+        #[repr(usize)]
+        #[expect(
+            non_camel_case_types,
+            clippy::upper_case_acronyms,
+            reason = "private discriminant enum mirrors the EndUse associated constant names"
+        )]
+        enum StandardEndUseSlot {
+            $($const_name),+
+        }
+
+        impl EndUse {
+            $(
+                $(#[$docs])*
+                pub const $const_name: Self = Self::new($key);
+            )+
+
+            /// Every standard end use, in the canonical order the per-end-use
+            /// observation channels and rollups index by. One source of truth:
+            /// [`EndUse::is_standard`], [`EndUse::standard_index`], and the
+            /// observation plan all align with this table.
+            pub const STANDARD_END_USES: &[EndUse] = &[$(Self::$const_name),+];
+
+            /// The number of standard end uses in [`Self::STANDARD_END_USES`].
+            pub const STANDARD_COUNT: usize = Self::STANDARD_END_USES.len();
+
+            /// The index of `EndUse::BATTERY` in [`Self::STANDARD_END_USES`].
+            pub const BATTERY_STANDARD_INDEX: usize = StandardEndUseSlot::BATTERY as usize;
+
+            /// The index of `EndUse::PV` in [`Self::STANDARD_END_USES`].
+            pub const PV_STANDARD_INDEX: usize = StandardEndUseSlot::PV as usize;
+
+            /// Returns the position of a standard end-use key in
+            /// [`Self::STANDARD_END_USES`], or `None` for an unknown key.
+            #[inline]
+            #[must_use]
+            pub fn standard_index_from_str(name: &str) -> Option<usize> {
+                match name {
+                    $($key => Some(StandardEndUseSlot::$const_name as usize),)+
+                    _ => None,
+                }
+            }
+
+            /// The column-heading display name for this end use
+            /// (`"HVAC Heating"` for `EndUse::HVAC_HEATING`). Custom end uses
+            /// return their `as_str()` value unmodified.
+            #[must_use]
+            pub fn display_name(&self) -> &str {
+                match self.0.as_ref() {
+                    $($key => $display,)+
+                    // Custom end uses display as their own key.
+                    other => other,
+                }
+            }
+
+            /// The standard end use whose display name is `name`, the reverse of
+            /// [`EndUse::display_name`]. `None` for every name that is not a
+            /// standard end use's display name (custom end uses have no display
+            /// round trip: their display is their own key, and no standard
+            /// display maps to them).
+            #[must_use]
+            pub fn from_display(name: &str) -> Option<Self> {
+                match name {
+                    $($display => Some(Self::$const_name),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_standard_end_uses! {
+    (/// Standard HVAC heating end use.
+     HVAC_HEATING, "hvac_heating", "HVAC Heating"),
+    (/// Standard HVAC cooling end use.
+     HVAC_COOLING, "hvac_cooling", "HVAC Cooling"),
+    (/// Standard water heating end use.
+     WATER_HEATING, "water_heating", "Water Heating"),
+    (/// Standard lighting end use.
+     LIGHTING, "lighting", "Lighting"),
+    (/// Standard plug loads end use.
+     PLUG_LOADS, "plug_loads", "Plug Loads"),
+    (/// Standard refrigeration end use.
+     REFRIGERATION, "refrigeration", "Refrigeration"),
+    (/// Standard ventilation end use.
+     VENTILATION, "ventilation", "Ventilation"),
+    (/// Standard battery storage end use.
+     BATTERY, "battery", "Battery"),
+    (/// Standard photovoltaic generation end use.
+     PV, "pv", "PV"),
+    (/// Standard electric vehicle end use.
+     EV, "ev", "EV"),
+    (/// Standard backup generator end use.
+     GENERATOR, "generator", "Generator"),
+    (/// Standard cooking end use (gas range, gas grill, stove).
+     /// HPXML: Cooking Range (non-ventilation cooking loads).
+     COOKING, "cooking", "Cooking"),
+    (/// Standard laundry end use (clothes washer + clothes dryer).
+     /// HPXML: Clothes Washer, Clothes Dryer.
+     LAUNDRY, "laundry", "Laundry"),
+    (/// Standard dishwasher end use.
+     /// HPXML: Dishwasher.
+     DISHWASHER, "dishwasher", "Dishwasher"),
+    (/// Standard pool pump end use.
+     /// HPXML: Pool Pump.
+     POOL_PUMP, "pool_pump", "Pool Pump"),
+    (/// Standard pool heater end use.
+     /// HPXML: Pool Heater.
+     POOL_HEATER, "pool_heater", "Pool Heater"),
+    (/// Standard spa/hot-tub pump end use.
+     /// HPXML: Hot Tub Pump (spa pump).
+     SPA_PUMP, "spa_pump", "Spa Pump"),
+    (/// Standard spa/hot-tub heater end use.
+     /// HPXML: Hot Tub Heater (spa heater).
+     SPA_HEATER, "spa_heater", "Spa Heater"),
+    (/// Standard ceiling fan end use.
+     /// HPXML: Ceiling Fan (fans distinct from whole-house ventilation).
+     CEILING_FAN, "ceiling_fan", "Ceiling Fan"),
+    (/// Standard dehumidification end use.
+     DEHUMIDIFIER, "dehumidifier", "Dehumidifier"),
+    (/// Default fallback/other end use.
+     OTHER, "other", "Other"),
+}
+
+// Compile-time pins on the published table shape: a deleted end use or a
+// battery/PV displacement fails the build here. The owning behavioral test
+// pins every row's canonical position, key, and display name.
+const _: () = {
+    assert!(EndUse::STANDARD_COUNT == 21);
+    assert!(EndUse::BATTERY_STANDARD_INDEX == 7);
+    assert!(EndUse::PV_STANDARD_INDEX == 8);
+};
+
 impl EndUse {
-    /// Standard HVAC heating end use.
-    pub const HVAC_HEATING: Self = Self::new("hvac_heating");
-    /// Standard HVAC cooling end use.
-    pub const HVAC_COOLING: Self = Self::new("hvac_cooling");
-    /// Standard water heating end use.
-    pub const WATER_HEATING: Self = Self::new("water_heating");
-    /// Standard lighting end use.
-    pub const LIGHTING: Self = Self::new("lighting");
-    /// Standard plug loads end use.
-    pub const PLUG_LOADS: Self = Self::new("plug_loads");
-    /// Standard refrigeration end use.
-    pub const REFRIGERATION: Self = Self::new("refrigeration");
-    /// Standard ventilation end use.
-    pub const VENTILATION: Self = Self::new("ventilation");
-    /// Standard battery storage end use.
-    pub const BATTERY: Self = Self::new("battery");
-    /// Standard photovoltaic generation end use.
-    pub const PV: Self = Self::new("pv");
-    /// Standard electric vehicle end use.
-    pub const EV: Self = Self::new("ev");
-    /// Standard backup generator end use.
-    pub const GENERATOR: Self = Self::new("generator");
-    /// Standard cooking end use (gas range, gas grill, stove).
-    /// HPXML: Cooking Range (non-ventilation cooking loads).
-    pub const COOKING: Self = Self::new("cooking");
-    /// Standard laundry end use (clothes washer + clothes dryer).
-    /// HPXML: Clothes Washer, Clothes Dryer.
-    pub const LAUNDRY: Self = Self::new("laundry");
-    /// Standard dishwasher end use.
-    /// HPXML: Dishwasher.
-    pub const DISHWASHER: Self = Self::new("dishwasher");
-    /// Standard pool pump end use.
-    /// HPXML: Pool Pump.
-    pub const POOL_PUMP: Self = Self::new("pool_pump");
-    /// Standard pool heater end use.
-    /// HPXML: Pool Heater.
-    pub const POOL_HEATER: Self = Self::new("pool_heater");
-    /// Standard spa/hot-tub pump end use.
-    /// HPXML: Hot Tub Pump (spa pump).
-    pub const SPA_PUMP: Self = Self::new("spa_pump");
-    /// Standard spa/hot-tub heater end use.
-    /// HPXML: Hot Tub Heater (spa heater).
-    pub const SPA_HEATER: Self = Self::new("spa_heater");
-    /// Standard ceiling fan end use.
-    /// HPXML: Ceiling Fan (fans distinct from whole-house ventilation).
-    pub const CEILING_FAN: Self = Self::new("ceiling_fan");
     /// Returns true if this end use represents HVAC equipment.
     ///
-    /// HVAC end uses cover space heating, cooling, and dehumidification —
+    /// HVAC end uses cover space heating, cooling, and dehumidification:
     /// equipment that directly affects zone air temperature and humidity.
     pub fn is_hvac(&self) -> bool {
         *self == Self::HVAC_HEATING || *self == Self::HVAC_COOLING || *self == Self::DEHUMIDIFIER
     }
-
-    /// Standard dehumidification end use.
-    pub const DEHUMIDIFIER: Self = Self::new("dehumidifier");
-    /// Default fallback/other end use.
-    pub const OTHER: Self = Self::new("other");
-
-    /// Every standard end use, in the canonical order the per-end-use
-    /// observation channels and rollups index by. One source of truth:
-    /// [`EndUse::is_standard`], [`EndUse::standard_index`], and the observation
-    /// plan all align with this table.
-    pub const STANDARD_END_USES: &[EndUse] = &[
-        Self::HVAC_HEATING,
-        Self::HVAC_COOLING,
-        Self::WATER_HEATING,
-        Self::LIGHTING,
-        Self::PLUG_LOADS,
-        Self::REFRIGERATION,
-        Self::VENTILATION,
-        Self::BATTERY,
-        Self::PV,
-        Self::EV,
-        Self::GENERATOR,
-        Self::COOKING,
-        Self::LAUNDRY,
-        Self::DISHWASHER,
-        Self::POOL_PUMP,
-        Self::POOL_HEATER,
-        Self::SPA_PUMP,
-        Self::SPA_HEATER,
-        Self::CEILING_FAN,
-        Self::DEHUMIDIFIER,
-        Self::OTHER,
-    ];
-
-    /// The number of standard end uses in [`Self::STANDARD_END_USES`].
-    pub const STANDARD_COUNT: usize = Self::STANDARD_END_USES.len();
-
-    /// The index of `EndUse::BATTERY` in [`Self::STANDARD_END_USES`].
-    pub const BATTERY_STANDARD_INDEX: usize = 7;
-
-    /// The index of `EndUse::PV` in [`Self::STANDARD_END_USES`].
-    pub const PV_STANDARD_INDEX: usize = 8;
 
     /// Creates a new end use from a string.
     #[inline]
@@ -176,37 +231,6 @@ impl EndUse {
         Self::standard_index_from_str(self.as_str())
     }
 
-    /// Returns the position of a standard end-use key in
-    /// [`Self::STANDARD_END_USES`], or `None` for an unknown key.
-    #[inline]
-    #[must_use]
-    pub fn standard_index_from_str(name: &str) -> Option<usize> {
-        match name {
-            "hvac_heating" => Some(0),
-            "hvac_cooling" => Some(1),
-            "water_heating" => Some(2),
-            "lighting" => Some(3),
-            "plug_loads" => Some(4),
-            "refrigeration" => Some(5),
-            "ventilation" => Some(6),
-            "battery" => Some(Self::BATTERY_STANDARD_INDEX),
-            "pv" => Some(Self::PV_STANDARD_INDEX),
-            "ev" => Some(9),
-            "generator" => Some(10),
-            "cooking" => Some(11),
-            "laundry" => Some(12),
-            "dishwasher" => Some(13),
-            "pool_pump" => Some(14),
-            "pool_heater" => Some(15),
-            "spa_pump" => Some(16),
-            "spa_heater" => Some(17),
-            "ceiling_fan" => Some(18),
-            "dehumidifier" => Some(19),
-            "other" => Some(20),
-            _ => None,
-        }
-    }
-
     /// Checks if this is a standard predefined end use.
     #[inline]
     pub fn is_standard(&self) -> bool {
@@ -225,82 +249,14 @@ impl EndUse {
     /// is.
     #[must_use]
     pub fn is_hvac_or_water_heating(&self) -> bool {
-        matches!(
-            self.0.as_ref(),
-            "hvac_heating" | "hvac_cooling" | "dehumidifier" | "water_heating"
-        )
+        self.is_hvac() || *self == Self::WATER_HEATING
     }
 
     /// The end uses whose equipment carries the cooling column family
     /// (the SHR and latent-gains columns at verbosity 7).
     #[must_use]
     pub fn is_cooling_family(&self) -> bool {
-        matches!(self.0.as_ref(), "hvac_cooling" | "dehumidifier")
-    }
-
-    /// The column-heading display name for this end use
-    /// (`"HVAC Heating"` for `EndUse::HVAC_HEATING`). Custom end uses
-    /// return their `as_str()` value unmodified.
-    #[must_use]
-    pub fn display_name(&self) -> &str {
-        match self.0.as_ref() {
-            "hvac_heating" => "HVAC Heating",
-            "hvac_cooling" => "HVAC Cooling",
-            "water_heating" => "Water Heating",
-            "lighting" => "Lighting",
-            "plug_loads" => "Plug Loads",
-            "refrigeration" => "Refrigeration",
-            "ventilation" => "Ventilation",
-            "battery" => "Battery",
-            "pv" => "PV",
-            "ev" => "EV",
-            "generator" => "Generator",
-            "cooking" => "Cooking",
-            "laundry" => "Laundry",
-            "dishwasher" => "Dishwasher",
-            "pool_pump" => "Pool Pump",
-            "pool_heater" => "Pool Heater",
-            "spa_pump" => "Spa Pump",
-            "spa_heater" => "Spa Heater",
-            "ceiling_fan" => "Ceiling Fan",
-            "dehumidifier" => "Dehumidifier",
-            "other" => "Other",
-            // Custom end uses display as their own key.
-            other => other,
-        }
-    }
-
-    /// The standard end use whose display name is `name`, the reverse of
-    /// [`EndUse::display_name`]. `None` for every name that is not a
-    /// standard end use's display name (custom end uses have no display
-    /// round trip: their display is their own key, and no standard
-    /// display maps to them).
-    #[must_use]
-    pub fn from_display(name: &str) -> Option<Self> {
-        match name {
-            "HVAC Heating" => Some(Self::HVAC_HEATING),
-            "HVAC Cooling" => Some(Self::HVAC_COOLING),
-            "Water Heating" => Some(Self::WATER_HEATING),
-            "Lighting" => Some(Self::LIGHTING),
-            "Plug Loads" => Some(Self::PLUG_LOADS),
-            "Refrigeration" => Some(Self::REFRIGERATION),
-            "Ventilation" => Some(Self::VENTILATION),
-            "Battery" => Some(Self::BATTERY),
-            "PV" => Some(Self::PV),
-            "EV" => Some(Self::EV),
-            "Generator" => Some(Self::GENERATOR),
-            "Cooking" => Some(Self::COOKING),
-            "Laundry" => Some(Self::LAUNDRY),
-            "Dishwasher" => Some(Self::DISHWASHER),
-            "Pool Pump" => Some(Self::POOL_PUMP),
-            "Pool Heater" => Some(Self::POOL_HEATER),
-            "Spa Pump" => Some(Self::SPA_PUMP),
-            "Spa Heater" => Some(Self::SPA_HEATER),
-            "Ceiling Fan" => Some(Self::CEILING_FAN),
-            "Dehumidifier" => Some(Self::DEHUMIDIFIER),
-            "Other" => Some(Self::OTHER),
-            _ => None,
-        }
+        *self == Self::HVAC_COOLING || *self == Self::DEHUMIDIFIER
     }
 }
 
@@ -399,7 +355,7 @@ impl OperatingMode {
         *self as u8 as f64
     }
 
-    /// Active modes represent equipment that is running — drawing power,
+    /// Active modes represent equipment that is running - drawing power,
     /// producing thermal output, or moving energy. Off and Standby are excluded.
     pub fn is_active(&self) -> bool {
         !matches!(self, Self::Off | Self::Standby)
@@ -407,8 +363,8 @@ impl OperatingMode {
 
     /// Heating variants produce positive thermal power. For zoned
     /// equipment this is into-zone delivery; the EV reuses `Heating` for
-    /// pack preconditioning — thermal production at the equipment level
-    /// with `zone: None` and no zone thermal output — so the into-zone
+    /// pack preconditioning - thermal production at the equipment level
+    /// with `zone: None` and no zone thermal output - so the into-zone
     /// reading applies only where a zone is attached.
     pub fn is_heating_variant(&self) -> bool {
         matches!(
@@ -754,7 +710,7 @@ fn default_charge_buffer_hours() -> f64 {
 pub enum ChargingPriority {
     /// BMS deadline enforcement always runs, even when an external
     /// PowerSetpoint is active. When the deadline is urgent, actual power =
-    /// `max(bms_required_power, external_setpoint)` — the external setpoint
+    /// `max(bms_required_power, external_setpoint)` - the external setpoint
     /// acts as a soft floor during urgent deadlines, not a hard ceiling.
     /// `PowerLimit` is still applied as a final cap after the max operation.
     ///
@@ -765,7 +721,7 @@ pub enum ChargingPriority {
     DeadlineGuarantee,
 
     /// The external controller has absolute authority. The BMS deadline logic
-    /// is completely bypassed when a PowerSetpoint is active — the controller
+    /// is completely bypassed when a PowerSetpoint is active - the controller
     /// bears sole responsibility for meeting the departure SOC.
     ///
     /// Use this for VPP / grid‑service deployments where the user has
@@ -781,7 +737,7 @@ pub enum ChargingPriority {
 /// config -- the EV just knows "be TOU-aware" and reads peak periods externally.
 /// Parsed from override JSON (`charging_strategy`): unknown fields are
 /// rejected so a mistyped key cannot silently drop a configured constraint
-/// — several strategies would otherwise silently never charge.
+/// (several strategies would otherwise silently never charge).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ChargingStrategy {
@@ -1312,7 +1268,7 @@ impl ElectricPower {
         self.net_consumption_w()
     }
 
-    /// True when the net power magnitude is zero — no load and no generation.
+    /// True when the net power magnitude is zero - no load and no generation.
     pub fn is_zero(&self) -> bool {
         matches!(
             self,
@@ -1547,7 +1503,7 @@ pub fn validate_core_contract(
             ("performance.cop", co.performance.cop),
             ("performance.main_power_w", co.performance.main_power_w),
         ];
-        // Runtime finiteness guard — always present. Returns Err for
+        // Runtime finiteness guard - always present. Returns Err for
         // non-finite values (NaN, ±∞) that would silently corrupt
         // downstream telemetry, ports, and checkpoint serialization.
         for (name, value) in &checks {
@@ -1567,7 +1523,7 @@ pub fn validate_core_contract(
         // COP must be > 0: negative implies a degenerate performance curve.
         // COP = Q_thermal / W_electric, both ≥ 0, so negative COP is physically
         // impossible. COP == 0 is valid for equipment that's off or in transition
-        // (zero useful output, zero work input — ratio undefined, reported as 0).
+        // (zero useful output, zero work input - ratio undefined, reported as 0).
         // AHRI 210/240-2023 §6.2: COP is total heating capacity / effective power
         // input, both positive quantities when operating.
         if let Some(c) = co.performance.cop {
@@ -1582,11 +1538,11 @@ pub fn validate_core_contract(
             }
             // Upper plausibility bound. HARES equipment models clamp reported
             // COP to [0, 8] (air conditioner, AHRI 210/240-2023 rated cooling
-            // COP ≈ 2.3–4.1) and [0, 10] (ASHP heater), and the Carnot limit
-            // (ASHRAE HoF 2021 Ch.2: COP_max = T_h / (T_h − T_c)) is ≈ 8–15 at
-            // typical residential heating lifts of 20–40 K. COP > 20 therefore
+            // COP ≈ 2.3-4.1) and [0, 10] (ASHP heater), and the Carnot limit
+            // (ASHRAE HoF 2021 Ch.2: COP_max = T_h / (T_h − T_c)) is ≈ 8-15 at
+            // typical residential heating lifts of 20-40 K. COP > 20 therefore
             // indicates a bug (inverted EIR, percent-as-ratio, unit mix-up)
-            // rather than real equipment — but it is not physically impossible
+            // rather than real equipment - but it is not physically impossible
             // (Carnot COP diverges as the lift approaches zero), so warn
             // rather than reject. COP == 0 is not a crossing at all: it is
             // the documented-valid off-or-transition state (zero useful
@@ -1653,7 +1609,7 @@ pub fn validate_core_contract(
 
         // setpoint_c: [-50, 80] °C is the plausible residential HVAC range.
         // Values outside this are physically possible (extreme arctic climates,
-        // industrial process heat) but rare — warn rather than reject.
+        // industrial process heat) but rare - warn rather than reject.
         // ASHRAE HoF 2021 Ch. 17: residential heating setpoints rarely below 15°C;
         // ASHRAE 55-2020 §5.3: typical occupied range 20-30°C.
         if let Some(sp) = co.state.setpoint_c
@@ -1685,11 +1641,11 @@ pub fn validate_core_contract(
         }
 
         // thermal_output_w: [-100 kW, 100 kW] soft plausibility range, warn-only.
-        // The largest residential heat pumps and furnaces deliver ≈ 35–40 kW
-        // (120–140 kBtu/h); 100 kW leaves ~2.5× headroom for central
+        // The largest residential heat pumps and furnaces deliver ≈ 35-40 kW
+        // (120-140 kBtu/h); 100 kW leaves ~2.5× headroom for central
         // multi-family plant while still catching W-vs-kW unit bugs (×1000)
         // and performance-curve blow-ups. HARES's scope is residential load
-        // simulation — commercial HVAC equipment that could legitimately
+        // simulation - commercial HVAC equipment that could legitimately
         // exceed this range is out of scope by design (constitution, "Scope:
         // residential load profile simulation"), so no per-equipment-class
         // allowlist is needed; any value past the bound is a diagnostic
@@ -2229,19 +2185,41 @@ mod tests {
         assert_eq!(EndUse::OTHER.as_str(), "other");
     }
 
-    /// Every standard end use's display name round-trips through
-    /// `from_display`, and its key is `as_str`. This is the aggregate
-    /// column naming scheme's typed home: the column heading spellings
-    /// and their reverse are properties of the type, not a name
-    /// classifier.
+    /// The standard end-use table, spelled out independently of the
+    /// macro that generates the production surfaces: the canonical
+    /// order, keys, and display names every per-end-use observation
+    /// channel and rollup depends on. Editing the macro table fails
+    /// here unless the published contract really changed with it.
     #[test]
-    fn end_use_display_name_round_trips_all_standard_variants() {
-        assert_eq!(
-            EndUse::STANDARD_END_USES.len(),
-            21,
-            "the standard end-use table is the single source of truth"
-        );
-        assert_eq!(EndUse::STANDARD_COUNT, EndUse::STANDARD_END_USES.len());
+    fn standard_end_uses_canonical_order_keys_and_display_round_trip() {
+        const EXPECTED: [(&str, &str); 21] = [
+            ("hvac_heating", "HVAC Heating"),
+            ("hvac_cooling", "HVAC Cooling"),
+            ("water_heating", "Water Heating"),
+            ("lighting", "Lighting"),
+            ("plug_loads", "Plug Loads"),
+            ("refrigeration", "Refrigeration"),
+            ("ventilation", "Ventilation"),
+            ("battery", "Battery"),
+            ("pv", "PV"),
+            ("ev", "EV"),
+            ("generator", "Generator"),
+            ("cooking", "Cooking"),
+            ("laundry", "Laundry"),
+            ("dishwasher", "Dishwasher"),
+            ("pool_pump", "Pool Pump"),
+            ("pool_heater", "Pool Heater"),
+            ("spa_pump", "Spa Pump"),
+            ("spa_heater", "Spa Heater"),
+            ("ceiling_fan", "Ceiling Fan"),
+            ("dehumidifier", "Dehumidifier"),
+            ("other", "Other"),
+        ];
+
+        assert_eq!(EndUse::STANDARD_COUNT, EXPECTED.len());
+        assert_eq!(EndUse::STANDARD_END_USES.len(), EXPECTED.len());
+        assert_eq!(EndUse::BATTERY_STANDARD_INDEX, 7);
+        assert_eq!(EndUse::PV_STANDARD_INDEX, 8);
         assert_eq!(
             EndUse::STANDARD_END_USES[EndUse::BATTERY_STANDARD_INDEX],
             EndUse::BATTERY
@@ -2250,35 +2228,40 @@ mod tests {
             EndUse::STANDARD_END_USES[EndUse::PV_STANDARD_INDEX],
             EndUse::PV
         );
-        for (expected_idx, end_use) in EndUse::STANDARD_END_USES.iter().enumerate() {
-            assert_eq!(
-                end_use.standard_index(),
-                Some(expected_idx),
-                "standard_index must align with STANDARD_END_USES for {}",
-                end_use.as_str()
-            );
-            assert_eq!(
-                EndUse::standard_index_from_str(end_use.as_str()),
-                Some(expected_idx)
-            );
-            let display = end_use.display_name();
+
+        for (index, (key, display)) in EXPECTED.iter().enumerate() {
+            let end_use = &EndUse::STANDARD_END_USES[index];
+            assert_eq!(end_use.as_str(), *key, "canonical position {index}");
+            assert_eq!(end_use.standard_index(), Some(index), "for {key}");
+            assert_eq!(EndUse::standard_index_from_str(key), Some(index));
+            assert!(end_use.is_standard());
+            assert_eq!(end_use.display_name(), *display, "display name for {key}");
             let round = EndUse::from_display(display)
                 .unwrap_or_else(|| panic!("'{display}' must reverse to its end use"));
             assert_eq!(round, *end_use, "'{display}' round-trips");
-            assert!(
-                round.is_standard(),
-                "the reverse of a standard display is standard"
-            );
+            assert!(round.is_standard());
         }
+    }
+
+    /// Lookups fail closed for anything that is not a standard end use,
+    /// and a custom end use displays as its own key without a display
+    /// round trip.
+    #[test]
+    fn end_use_unknown_and_custom_lookups_fail_closed() {
         assert_eq!(EndUse::standard_index_from_str("ice_storage"), None);
+        assert_eq!(EndUse::standard_index_from_str(""), None);
+        // A display name is not a key, and a key is not a display name.
+        assert_eq!(EndUse::standard_index_from_str("HVAC Heating"), None);
+        assert_eq!(EndUse::from_display("hvac_heating"), None);
         // A non-display name reverses to nothing: an equipment class
         // name is not an end-use display name.
         assert_eq!(EndUse::from_display("ASHP Heater"), None);
         assert_eq!(EndUse::from_display("Total"), None);
         assert_eq!(EndUse::from_display(""), None);
-        // A custom end use displays as its own key and does not round
-        // trip through `from_display`.
+
         let custom = EndUse::custom("ice_storage");
+        assert_eq!(custom.standard_index(), None);
+        assert!(!custom.is_standard());
         assert_eq!(custom.display_name(), "ice_storage");
         assert_eq!(EndUse::from_display("ice_storage"), None);
     }
@@ -4127,7 +4110,7 @@ mod tests {
     #[test]
     fn validate_core_contract_allows_implausibly_high_cop() {
         // COP > 20 is implausible (warn-level diagnostic) but not physically
-        // impossible — validation must pass.
+        // impossible - validation must pass.
         let desc = range_test_descriptor("High COP");
         let out = CoreOutput {
             flows: CoreFlows {
@@ -4482,19 +4465,4 @@ mod tests {
             .is_err()
         );
     }
-
-    // all_standard test deferred to T-1267: `EndUse::all_standard()` does not yet
-    // exist. Uncomment when T-1267 lands and `all_standard()` is available.
-    // #[test]
-    // fn all_standard_includes_new_end_use_constants() {
-    //     let all = EndUse::all_standard();
-    //     assert!(all.contains(&EndUse::COOKING));
-    //     assert!(all.contains(&EndUse::LAUNDRY));
-    //     assert!(all.contains(&EndUse::DISHWASHER));
-    //     assert!(all.contains(&EndUse::POOL_PUMP));
-    //     assert!(all.contains(&EndUse::POOL_HEATER));
-    //     assert!(all.contains(&EndUse::SPA_PUMP));
-    //     assert!(all.contains(&EndUse::SPA_HEATER));
-    //     assert!(all.contains(&EndUse::CEILING_FAN));
-    // }
 }

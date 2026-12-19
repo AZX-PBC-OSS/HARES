@@ -348,6 +348,24 @@ equipment, dynamically added or replaced equipment, and
 `estimate_pv_capacity` without a `service` override, and are persisted in
 checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 36).
 
+Both mutations pre-flight the candidate read-only against every installed
+unit before committing. A resistance water heater whose retained
+`branch_circuit` conflicts with the candidate's phase or voltage fails
+closed with `HaresEquipmentError`, and a branch-relevant change surfaces
+its branch adequacy warnings through `take_warnings()`. An ampacity-only
+change (`upgrade_panel`, or any service whose phase, voltages and standard
+are unchanged) runs the same compatibility check but emits no duplicate
+adequacy warnings. A custom equipment's read-only
+`validate_electrical_service` hook runs in the same pre-flight: raising an
+exception propagates its original type, arguments and traceback, and leaves
+the dwelling, installed equipment, warning log and replay blockers
+untouched. Restoring a full checkpoint with `load_state` (or a fleet
+snapshot restore) validates the checkpoint's service against the restored
+equipment state under the same rules and rolls back equipment and actors
+atomically on rejection; warnings produced during restore validation are
+discarded because the checkpoint's saved warning log is authoritative, so a
+resumed run's warnings match the continuous run's.
+
 ## Time
 
 Every output row's `Time` is an Arrow `Timestamp(Millisecond, None)`:
@@ -945,6 +963,25 @@ a simple model is not called twice per step. As for built-in equipment,
 Python exception raised in a control hook propagates immediately with its
 type, arguments and full `__traceback__`.
 
+### Electrical service validation
+
+`Dwelling.set_electrical_service`, `Dwelling.upgrade_panel`, full dwelling
+checkpoint restore (`load_state`), and fleet snapshot restore call the
+optional read-only `validate_electrical_service(service)` hook on every
+installed custom equipment before committing a live service mutation or a
+restored state. The argument is the uniform
+seven-key `ResolvedElectricalServiceDict` (`phase`, `line_to_neutral_v`,
+`line_to_line_v`, `standard`, `busbar_rule`, `main_breaker_a`,
+`busbar_rating_a`), the same shape
+`resolved_model()["electrical_service"]` returns, never collapsed to a
+preset string. Raise an exception to refuse the candidate: the original
+exception type, arguments and traceback propagate to the caller and the
+dwelling, equipment state, warning log and replay state are left
+untouched. The hook is read-only and has no commit counterpart; an
+unoverridden hook is skipped entirely and accepts every service. Warnings
+produced during restore validation are discarded because the checkpoint's
+saved warning log is authoritative.
+
 ### Telemetry columns
 
 Every field a custom equipment declares in `descriptor().telemetry_fields`
@@ -1035,26 +1072,64 @@ through the extension's batch entrypoints: the precompiled
 `batch_step` outside them; the vector class is a
 `gymnasium.vector.VectorEnv`, the per-env spaces on
 `single_observation_space`/`single_action_space`, so the standard vector
-wrappers compose). Both paths clip each continuous action value to the
-declared bounds of its column before the value reaches the dwelling, and
-the clipped values are counted on the acting dwelling's run health in every
-build; the count is exposed with the run's `RunResult`, alongside the other
-run-total counters. On every path, a discrete action column (`mode`,
-`level`, `duration_s_present`, `release`) is validated as an exact integer
-within its declared bounds and is never clipped; an invalid value is refused
-before any dwelling steps. Action columns may target equipment names or the
-five reserved `@`-prefixed targets through the same action-field vocabulary as
-`ActionPlan`: `multiplier` / `usage_multiplier` (usage multiplier),
-`occupancy_multiplier` (occupancy multiplier), and `open_fraction` /
-`natural_ventilation_open_fraction` (operable-window override). The Gym action
+wrappers compose). Both environments compile an `ActionPlan` at construction,
+so scalar and vector constructors reject identical static layout and bounds
+faults up front, and both delegate their field bounds, schema inference,
+discrete validation, and signal building to the engine. Both paths clip each
+continuous action value to the declared bounds of its column before the value
+reaches the dwelling, and the clipped values are counted on the acting
+dwelling's run health in every build; the count is exposed with the run's
+`RunResult`, alongside the other run-total counters. On every path, a discrete
+action column (`mode`, `level`, `duration_s_present`, `release`) is validated
+as an exact integer within its declared bounds and is never clipped; an
+invalid value is refused before any dwelling steps. Action columns may target
+equipment names or the five reserved `@`-prefixed targets through the same
+action-field vocabulary as `ActionPlan`: `multiplier` / `usage_multiplier`
+(usage multiplier), `occupancy_multiplier` (occupancy multiplier), and
+`open_fraction` / `natural_ventilation_open_fraction` (operable-window
+override). `hares.rl.gym_env.field_bounds` and
+`hares._hares.field_bounds_table` expose the engine's single canonical
+action-field bounds table (`action_field_bounds_entries` in
+`hares-core::action_plan`): heating setpoints `[-50, 80]`, cooling setpoints
+`[0, 60]`, `active_power_w` and `reactive_power_var` `[-1.0e6, 1.0e6]`,
+`max_power_w`, `ramp_rate_w_per_s`, `period_s`, `multiplier`,
+`usage_multiplier`, and `occupancy_multiplier` `[0.0, 1.0e6]`, unit-interval
+fields `[0.0, 1.0]`, and the discrete vocabularies `mode` `[-1, 12]`,
+`level` `[0, 4]`, and `duration_s_present` / `release` `{0, 1}`. The Gym action
 space gives `@natural_ventilation` the release-enabled `[-1.0, 1.0]` interval
 so `ActionPlan.NAT_VENT_RELEASE` is an accepted action, rejects any other
 negative value before clamping, and uses the non-negative multiplier bounds
-for the multiplier fields; `field_bounds` and `field_bounds_table` carry the
-canonical field bounds. The single-dwelling environment and every vector path
-(compiled fast path, legacy batch step, and pure-Python fallback) expand
-equipment groups against the live roster and apply the dwelling targets with
-the same atomic validation and clamp counting as the compiled plan. The reward
+for the multiplier fields.
+
+The layout schema is strict and fails closed across all fifteen signal kinds:
+`ActionPlan` and the Gym layout constructors require every signal's required
+field (`active_power_w` for `PowerSetpoint`, `var` or `reactive_power_var` for
+`ReactiveSetpoint`, `target_soc` or `soc` for `SOCTarget`, and so on), reject
+every unknown field uniformly, reject two aliases resolving to the same
+canonical slot, infer `ReactiveSetpoint` for a `reactive_power_var`-only
+layout rather than synthesizing a zero `PowerSetpoint`, reject
+`active_power_w` combined with `var`, reject an incomplete `DemandResponse` or
+a deadband without a setpoint, and hold custom bounds to the typed signal's
+domain:
+continuous endpoints must satisfy the field's `NumericDomain` (for example
+cooling setpoints must lie inside `[0, 60]` and multipliers must be
+non-negative), while discrete bounds must lie inside the canonical code range
+and contain at least one valid integer code. A `deadband_c` column is
+dynamically bounded by the target thermostat class of each dwelling.
+
+The advertised `Box` is only a Cartesian outer envelope. The central
+`Dwelling.check_control` numeric validation stays authoritative for the
+cross-column ordering constraints after per-column clipping: `min_soc <
+max_soc`, `min_soc < target_soc < max_soc` when both bounds are supplied,
+`min_rh < target_rh < max_rh`, and `cooling_setpoint_c - heating_setpoint_c >=
+deadband_c`. A tuple violating any ordering constraint is refused atomically
+before stepping, clamp counting, replay recording, or equipment mutation on
+every dispatch path: `DwellingGymEnv`, `VecDwellingGymEnv`'s pure-Python
+fallback, legacy `batch_step`, and precompiled `batch_step_with_plan`. The
+single-dwelling environment and every vector path (compiled fast path, legacy
+batch step, and pure-Python fallback) expand equipment groups against the
+live roster and apply the dwelling targets with the same atomic validation and
+clamp counting as the compiled plan. The reward
 contract is one default on both environments: `reward_fn=None` pays minus the
 step's net electric power in **kW**, converted once from the step dict's
 `net_electric_power_w` in **W** (a 1 kW step pays -1.0), and a custom
@@ -1178,15 +1253,16 @@ wording.
 The lower-level `ActionPlan` + `batch_step_with_plan` pair is the
 precompiled action-plan path for the same contract: `ActionPlan(action_layout,
 signal_type_by_equipment, action_bounds)` validates the layout once
-(duplicate and case-variant duplicate fields, removed action keys, unknown
-signal types and unknown reserved `@` targets, a `deadband_c` column with no
-setpoint, an unknown `ReactiveSetpoint` field, a `release` column on any signal
-kind other than `ReactiveSetpoint`, a `ReactiveSetpoint` without its `var`
-column, a missing required `mode`/`level`/`multiplier`/`occupancy_multiplier`/
-`open_fraction` column, a `duration_s_present` without a `duration_s`,
-malformed bounds, negative multiplier bounds, and operable-window bounds
-outside `[0, 1]` unless release-enabled) and `ActionPlan.NAT_VENT_RELEASE`
-exposes the operable-window release sentinel. `batch_step_with_plan(dwellings, actions, plans, plan, obs_out,
+(duplicate and case-variant duplicate fields, duplicate aliases of one
+canonical slot, removed action keys, unknown signal types and unknown reserved
+`@` targets, unknown fields on every signal kind, a `deadband_c` column with no
+setpoint, a `release` column on any signal kind other than `ReactiveSetpoint`,
+a missing required field for any of the fifteen signal kinds, a
+`duration_s_present` without a `duration_s`, malformed bounds, continuous
+bounds outside the field's numeric domain, and discrete or operable-window
+bounds outside their canonical domains or containing no valid code) and
+`ActionPlan.NAT_VENT_RELEASE` exposes the operable-window release sentinel.
+`batch_step_with_plan(dwellings, actions, plans, plan, obs_out,
 include_step_dict=False)` steps with two lock acquisitions per environment on
 the Rayon pool and deterministic target order, reusing a per-dwelling
 `ActionTargetCache` keyed by `(action_plan_id, dwelling_id, roster_epoch)`
@@ -1542,12 +1618,12 @@ for error in errors:
 ```
 
 The frame is the engine's own binary form: a `HARESFS` header at envelope
-version 2, a per-dwelling directory, each dwelling's checkpoint beside
+version 3, a per-dwelling directory, each dwelling's checkpoint beside
 its runtime sidecar (grid voltage and frequency overrides, price signal,
 queued controls, actor-interest history), and a trailing CRC-32/ISCSI.
-The envelope version covers the pending dispatch queue's
-`ReactiveModeRelease` signal, so a frame from an earlier build is refused
-rather than misread. The snapshot is a counterfactual twin: restore it
+The envelope version covers the pending dispatch queue's control-signal
+vocabulary, so a frame from an earlier build is refused rather than misread.
+The snapshot is a counterfactual twin: restore it
 and the fleet resumes the captured trajectory bitwise, including a
 control queued just before the capture and any override in effect, so a
 caller can branch from a state and return to it exactly. An observation

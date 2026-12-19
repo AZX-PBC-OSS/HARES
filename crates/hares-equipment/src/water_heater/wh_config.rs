@@ -258,7 +258,8 @@ impl GasWaterHeaterConfig {
 /// circuit's voltage and phase count are checked against the dwelling's
 /// resolved [`hares_types::ElectricalService`], and its breaker rating and
 /// continuous derate are used to check the combined element draw in
-/// simultaneous mode.
+/// simultaneous mode. Live service changes and checkpoint restores repeat
+/// that validation against the candidate service before committing.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BranchCircuitConfig {

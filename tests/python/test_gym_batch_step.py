@@ -422,7 +422,7 @@ def test_batch_step_surfaces_rejected_control_signal_in_info():
         [_plan(dwelling)],
         [("Electric Resistance Water Heater", "cool_c")],
         {"Electric Resistance Water Heater": "ThermalSetpoint"},
-        _SETPOINT_BOUNDS,
+        [(0.0, 60.0)],
         _zero_buffer(1, len(_OBS_FIELDS)),
     )
     info = results[0]["info"]
@@ -432,30 +432,53 @@ def test_batch_step_surfaces_rejected_control_signal_in_info():
     assert dwelling.take_warnings() == []
 
 
-def test_batch_step_refuses_out_of_bounds_numeric_control_before_stepping():
-    """A finite action outside the signal's numeric bounds is refused during
-    Phase-1 validation, before the dwelling steps or the observation write."""
-    from hares._hares import batch_step
+def test_batch_step_refuses_cross_column_invalid_control_before_stepping():
+    """A cross-column invalid tuple inside every column's bounds is refused
+    during Phase-1 validation, before the dwelling steps, clamps anything, or
+    writes the observation buffer."""
+    from hares._hares import ActionPlan, batch_step, batch_step_with_plan
 
     dwelling = make_dwelling(duration_s=600)
+    layout = [
+        ("Gas Furnace", "cool_c"),
+        ("Gas Furnace", "deadband_c"),
+        ("Gas Furnace", "heat_c"),
+    ]
+    signal_types = {"Gas Furnace": "ThermalSetpoint"}
+    band = dwelling.thermostat_band_range("Gas Furnace")
+    assert band is not None
+    bounds = [(0.0, 60.0), band, (-50.0, 80.0)]
+    action = array("d", [23.0, 4.0, 21.0])
+    before_state = bytes(dwelling.save_state())
     buffer = _zero_buffer(1, len(_OBS_FIELDS))
-    before = bytes(buffer)
-    # cooling_setpoint_c = 70 is inside the gym clip range (-50, 80) but
-    # outside ControlSignal numeric bounds ([0, 60] degC).
-    with pytest.raises(ValueError, match="cooling_setpoint_c invalid"):
-        batch_step(
-            [dwelling],
-            array("d", [70.0]),
-            [_plan(dwelling)],
-            [("Gas Furnace", "cool_c")],
-            {"Gas Furnace": "ThermalSetpoint"},
-            _SETPOINT_BOUNDS,
-            buffer,
-        )
+    before_buffer = bytes(buffer)
 
-    assert bytes(buffer) == before
-    assert dwelling.telemetry().timestep_index == 0
-
+    for use_plan in (False, True):
+        with pytest.raises(ValueError, match="deadband_c"):
+            if use_plan:
+                batch_step_with_plan(
+                    [dwelling],
+                    action,
+                    [_plan(dwelling)],
+                    ActionPlan(layout, signal_types, bounds),
+                    buffer,
+                    False,
+                )
+            else:
+                batch_step(
+                    [dwelling],
+                    action,
+                    [_plan(dwelling)],
+                    layout,
+                    signal_types,
+                    bounds,
+                    buffer,
+                    False,
+                )
+        assert bytes(buffer) == before_buffer
+        assert dwelling.telemetry().timestep_index == 0
+        assert dwelling.health().clamped_actions == 0
+        assert bytes(dwelling.save_state()) == before_state
 
 # The multi-zone fixture: the PV+battery example's home resolves to zones
 # 1 and 2 and no zone 0, so a step dict's zone keys are the two Zone_N
@@ -812,39 +835,129 @@ def test_batch_step_with_plan_refuses_a_bad_discrete_action(action, reason):
 
 
 @pytest.mark.parametrize(
-    ("signal_type", "field", "action", "allowed"),
+    ("signal_type", "field", "bounds"),
     [
-        ("ModeOverride", "mode", -2.0, r"\[-1, 12\]"),
-        ("DemandResponse", "level", -1.0, r"\[0, 4\]"),
+        ("ModeOverride", "mode", (-10.0, 20.0)),
+        ("DemandResponse", "level", (-1.0, 5.0)),
+        ("ReactiveSetpoint", "release", (0.5, 0.5)),
     ],
-    ids=["mode", "demand-response"],
+    ids=["mode", "demand-response", "release-no-code"],
 )
-def test_batch_step_with_plan_refuses_negative_codes_under_wide_custom_bounds(
-    signal_type, field, action, allowed
+def test_action_plan_rejects_discrete_bounds_outside_the_code_domain(
+    signal_type, field, bounds
 ):
-    """Declared clip bounds cannot widen a discrete field's code vocabulary."""
-    from hares._hares import ActionPlan, batch_step_with_plan
+    """Declared clip bounds cannot extend past a discrete field's canonical
+    code domain or contain no valid integer code."""
+    from hares._hares import ActionPlan
 
-    dwelling = make_dwelling(duration_s=600)
     equipment = "Electric Resistance Water Heater"
-    plan = ActionPlan(
-        [(equipment, field)], {equipment: signal_type}, [(-10.0, 20.0)]
-    )
-    buffer = _zero_buffer(1, len(_OBS_FIELDS))
-    before = bytes(buffer)
-
-    with pytest.raises(ValueError, match=allowed):
-        batch_step_with_plan(
-            [dwelling],
-            array("d", [action]),
-            [_plan(dwelling)],
-            plan,
-            buffer,
-            False,
+    fields = ["var", field] if signal_type == "ReactiveSetpoint" else [field]
+    budget_bounds = [(-1.0e6, 1.0e6), bounds] if signal_type == "ReactiveSetpoint" else [bounds]
+    with pytest.raises(ValueError, match="outside the allowed domain"):
+        ActionPlan(
+            [(equipment, field_name) for field_name in fields],
+            {equipment: signal_type},
+            budget_bounds,
         )
 
-    assert bytes(buffer) == before
-    assert dwelling.telemetry().timestep_index == 0
+@pytest.mark.parametrize(
+    ("signal_type", "field", "bounds"),
+    [
+        ("ThermalSetpoint", "cool_c", (-50.0, 80.0)),
+        ("ThermalSetpoint", "heating_setpoint_c", (-51.0, 80.0)),
+        ("PowerLimit", "max_power_w", (-1.0, 100.0)),
+        ("SOCTarget", "target_soc", (0.0, 1.5)),
+        ("UsageMultiplier", "multiplier", (-0.5, 2.0)),
+    ],
+    ids=["cool_c", "heating_setpoint", "max_power", "target_soc", "multiplier"],
+)
+def test_action_plan_rejects_continuous_bounds_outside_the_numeric_domain(
+    signal_type, field, bounds
+):
+    from hares._hares import ActionPlan
+
+    with pytest.raises(ValueError, match="outside the allowed domain"):
+        ActionPlan([("EQ", field)], {"EQ": signal_type}, [bounds])
+
+
+@pytest.mark.parametrize(
+    ("kind", "field", "value"),
+    [
+        ("ThermalSetpoint", "heating_setpoint_c", 21.0),
+        ("PowerSetpoint", "active_power_w", 1000.0),
+        ("ReactiveSetpoint", "var", -250.0),
+        ("PowerLimit", "max_power_w", 5000.0),
+        ("SOCTarget", "target_soc", 0.5),
+        ("LoadFraction", "fraction", 0.5),
+        ("DutyCycle", "on_fraction", 0.5),
+        ("HumiditySetpoint", "target_rh", 0.5),
+        ("GridConnect", "connected", 1.0),
+        ("SelfConsumption", "enabled", 1.0),
+        ("ModeOverride", "mode", 2.0),
+        ("DemandResponse", "level", 2.0),
+        ("UsageMultiplier", "multiplier", 2.0),
+        ("OccupancyMultiplier", "occupancy_multiplier", 2.0),
+        ("NaturalVentilationOpenFraction", "open_fraction", 0.5),
+    ],
+    ids=[
+        "ThermalSetpoint",
+        "PowerSetpoint",
+        "ReactiveSetpoint",
+        "PowerLimit",
+        "SOCTarget",
+        "LoadFraction",
+        "DutyCycle",
+        "HumiditySetpoint",
+        "GridConnect",
+        "SelfConsumption",
+        "ModeOverride",
+        "DemandResponse",
+        "UsageMultiplier",
+        "OccupancyMultiplier",
+        "NaturalVentilationOpenFraction",
+    ],
+)
+def test_schema_helpers_cover_all_fifteen_signal_kinds(kind, field, value):
+    """The engine's inference, direct builder, and schema rejection agree
+    over all fifteen signal kinds."""
+    from hares._hares import ActionPlan, build_control_signal, infer_signal_type
+
+    assert infer_signal_type([field]) == kind
+    with pytest.raises(ValueError, match="unsupported"):
+        build_control_signal(kind, {field: value, "mystery_field": 1.0})
+    if kind in {"OccupancyMultiplier", "NaturalVentilationOpenFraction"}:
+        with pytest.raises(ValueError, match="unsupported signal type"):
+            build_control_signal(kind, {field: value})
+    else:
+        signal = build_control_signal(kind, {field: value})
+        assert signal.to_dict()["type"] == kind
+    target = (
+        "@occupancy"
+        if kind == "OccupancyMultiplier"
+        else "@natural_ventilation"
+        if kind == "NaturalVentilationOpenFraction"
+        else "EQ"
+    )
+    from hares._hares import field_bounds
+
+    bounds = [field_bounds(field)]
+    plan = ActionPlan([(target, field)], {target: kind}, bounds)
+    assert plan.n_actions == 1
+
+def test_schema_builder_accepts_a_read_only_mapping():
+    """The public helper honors its Mapping-typed input contract."""
+    from types import MappingProxyType
+
+    from hares._hares import build_control_signal
+
+    values = MappingProxyType({"active_power_w": 1000.0, "min_soc": 0.2})
+    signal = build_control_signal("PowerSetpoint", values)
+
+    assert signal.to_dict() == {
+        "type": "PowerSetpoint",
+        "active_power_w": 1000.0,
+        "min_soc": 0.2,
+    }
 
 
 def test_batch_step_with_plan_dispatches_the_expanded_signals():
@@ -1112,7 +1225,7 @@ def test_batch_step_allows_an_empty_observation_view_inside_action_allocation(us
     empty_observation = memoryview(backing)[1:1]
     layout = [("Gas Furnace", "heat_c"), ("Gas Furnace", "cool_c")]
     signal_types = {"Gas Furnace": "ThermalSetpoint"}
-    bounds = _SETPOINT_BOUNDS * 2
+    bounds = [(-50.0, 80.0), (0.0, 60.0)]
 
     if use_plan:
         rows = batch_step_with_plan(
