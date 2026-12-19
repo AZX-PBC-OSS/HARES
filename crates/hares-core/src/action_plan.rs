@@ -1584,10 +1584,11 @@ pub fn validate_discrete_action(
     validate_discrete_action_with_optional_bounds(signal_type, field, value, None)
 }
 
-/// Validate a raw discrete action column against both its canonical code
-/// vocabulary and the declared `(low, high)` bounds of its column. Only the
-/// declared discrete columns of `signal_type` are checked; continuous columns
-/// pass through untouched.
+/// Validate declared `(low, high)` bounds syntax and, for declared discrete
+/// columns of `signal_type`, validate the raw action value against both its
+/// canonical code vocabulary and those bounds. Malformed `(low, high)` pairs
+/// (non-finite or `low > high`) are rejected before checking whether `field`
+/// is discrete; valid bounds on continuous columns pass through untouched.
 pub fn validate_discrete_action_with_bounds(
     signal_type: &str,
     field: &str,

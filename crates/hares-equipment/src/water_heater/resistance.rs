@@ -186,6 +186,43 @@ struct ResistanceWhTelemetryCaches {
     operating_mode: TelemetrySlotCache,
 }
 
+/// Emit the structured branch-circuit overload warning event shared by
+/// initialization and live electrical-service commit.
+pub(crate) fn emit_branch_overload_tracing(
+    equipment_id: u32,
+    equipment_name: &str,
+    combined_w: f64,
+    branch_limit_w: f64,
+    branch_voltage_v: f64,
+    branch_breaker_a: u32,
+) {
+    warn!(
+        equipment_id,
+        equipment_name = %equipment_name,
+        combined_w,
+        branch_limit_w,
+        branch_voltage_v,
+        branch_breaker_a,
+        "simultaneous-element draw exceeds the branch-circuit limit"
+    );
+}
+
+/// Emit the structured IEC-unverified branch-circuit warning event shared by
+/// initialization and live electrical-service commit.
+pub(crate) fn emit_iec_branch_unverified_tracing(
+    equipment_id: u32,
+    equipment_name: &str,
+    combined_w: f64,
+) {
+    warn!(
+        equipment_id,
+        equipment_name = %equipment_name,
+        combined_w,
+        "simultaneous-element branch-circuit adequacy is unverified: \
+         no branch_circuit is configured on an IEC service"
+    );
+}
+
 /// The human name of a service phase, for an error naming the incompatible
 /// branch and service.
 fn phase_label(phase: ServicePhase) -> &'static str {
@@ -532,15 +569,10 @@ impl ResistanceWH {
             .electrical_service
             .unwrap_or_else(ElectricalService::north_america_split_phase);
         let branch_warnings = self.assess_branch_circuit(service, true)?;
-        for warning in &branch_warnings {
-            warn!(
-                equipment_id = self.descriptor.id.0,
-                equipment_name = %self.descriptor.name,
-                warning = %warning.message,
-                "resistance water heater branch-circuit warning"
-            );
+        for staged in branch_warnings {
+            staged.emit_tracing(self.descriptor.id, self.descriptor.name.as_str());
+            self.warnings.push(staged.into_warning());
         }
-        self.warnings.extend(branch_warnings);
         self.upper_element_on = false;
         self.lower_element_on = false;
 
@@ -607,7 +639,7 @@ impl ResistanceWH {
         &self,
         service: ElectricalService,
         collect_warnings: bool,
-    ) -> crate::Result<Vec<Warning>> {
+    ) -> crate::Result<Vec<crate::ElectricalServiceWarning>> {
         let simultaneous = self.element_priority == ElementPriorityMode::Simultaneous;
         let effective_combined_w = (self.upper_element_power_w + self.lower_element_power_w)
             .min(self.max_combined_power_w.unwrap_or(f64::INFINITY));
@@ -639,14 +671,17 @@ impl ResistanceWH {
                 }
                 ElectricalStandard::Iec => {
                     if collect_warnings {
-                        warnings.push(Warning::new(
-                            self.descriptor.name.as_str(),
-                            format!(
-                                "simultaneous-element branch-circuit adequacy is unverified: no \
-                                 branch_circuit is configured and an IEC service has no default \
-                                 breaker rating to check {effective_combined_w:.0} W of combined \
-                                 element draw against; configure branch_circuit to enable the check"
+                        warnings.push(crate::ElectricalServiceWarning::iec_branch_unverified(
+                            Warning::new(
+                                self.descriptor.name.as_str(),
+                                format!(
+                                    "simultaneous-element branch-circuit adequacy is unverified: no \
+                                     branch_circuit is configured and an IEC service has no default \
+                                     breaker rating to check {effective_combined_w:.0} W of combined \
+                                     element draw against; configure branch_circuit to enable the check"
+                                ),
                             ),
+                            effective_combined_w,
                         ));
                     }
                 }
@@ -762,26 +797,32 @@ impl ResistanceWH {
         })
     }
 
-    /// Build the warning that the combined element draw exceeds the resolved
-    /// branch-circuit limit.
+    /// Build the staged warning that the combined element draw exceeds the
+    /// resolved branch-circuit limit, carrying the structured tracing fields.
     fn branch_overload_warning(
         &self,
         effective_combined_w: f64,
         branch: &ResolvedBranch,
-    ) -> Warning {
-        Warning::new(
-            self.descriptor.name.as_str(),
-            format!(
-                "simultaneous elements draw {effective_combined_w:.0} W, above the \
-                 {voltage:.0} V / {breaker} A / {phases}-phase / {derate:.0}% continuous \
-                 branch-circuit limit of {limit:.0} W; reduce the element power, clamp \
-                 max_combined_power_w, or enlarge the branch circuit",
-                voltage = branch.voltage_v,
-                breaker = branch.breaker_a,
-                phases = branch.phase_count,
-                derate = branch.derate * 100.0,
-                limit = branch.limit_w,
+    ) -> crate::ElectricalServiceWarning {
+        crate::ElectricalServiceWarning::branch_overload(
+            Warning::new(
+                self.descriptor.name.as_str(),
+                format!(
+                    "simultaneous elements draw {effective_combined_w:.0} W, above the \
+                     {voltage:.0} V / {breaker} A / {phases}-phase / {derate:.0}% continuous \
+                     branch-circuit limit of {limit:.0} W; reduce the element power, clamp \
+                     max_combined_power_w, or enlarge the branch circuit",
+                    voltage = branch.voltage_v,
+                    breaker = branch.breaker_a,
+                    phases = branch.phase_count,
+                    derate = branch.derate * 100.0,
+                    limit = branch.limit_w,
+                ),
             ),
+            effective_combined_w,
+            branch.limit_w,
+            branch.voltage_v,
+            branch.breaker_a,
         )
     }
 
@@ -875,7 +916,7 @@ impl Equipment for ResistanceWH {
     fn validate_electrical_service(
         &self,
         service: ElectricalService,
-    ) -> crate::Result<Vec<Warning>> {
+    ) -> crate::Result<Vec<crate::ElectricalServiceWarning>> {
         let collect_warnings = self.branch_relevant_service_changed(service);
         self.assess_branch_circuit(service, collect_warnings)
     }
@@ -4713,7 +4754,11 @@ mod branch_circuit_tests {
             let current = wh
                 .electrical_service
                 .unwrap_or_else(ElectricalService::north_america_split_phase);
-            wh.warnings.extend(wh.assess_branch_circuit(current, true)?);
+            wh.warnings.extend(
+                wh.assess_branch_circuit(current, true)?
+                    .into_iter()
+                    .map(crate::ElectricalServiceWarning::into_warning),
+            );
         }
         let mut out = Vec::new();
         wh.drain_warnings(&mut out);
@@ -5146,9 +5191,9 @@ mod branch_circuit_tests {
             "a branch-relevant service change reports its adequacy warning"
         );
         assert!(
-            warnings[0].message.contains("2880"),
+            warnings[0].warning().message.contains("2880"),
             "warning states the 120 V / 30 A / 80% limit: {}",
-            warnings[0].message
+            warnings[0].warning().message
         );
     }
 
@@ -5173,9 +5218,10 @@ mod branch_circuit_tests {
             .expect("changing the standard to NEC resolves a default branch");
         assert_eq!(warnings.len(), 1, "the default NEC branch overloads");
         assert!(
-            warnings[0].message.contains("5760") || warnings[0].message.contains("5,760"),
+            warnings[0].warning().message.contains("5760")
+                || warnings[0].warning().message.contains("5,760"),
             "warning states the NEC default limit: {}",
-            warnings[0].message
+            warnings[0].warning().message
         );
     }
 
@@ -5237,6 +5283,86 @@ mod branch_circuit_tests {
         assert!(
             warnings.is_empty(),
             "the restored 5000 W ceiling is adequate; the destination's unclamped 9000 W draw is not used"
+        );
+    }
+
+    #[test]
+    fn init_emits_distinct_structured_tracing_events_with_numeric_fields() {
+        use crate::tracing_capture::{CapturedFieldValue, WarningCapture};
+
+        let overload_capture =
+            WarningCapture::new("simultaneous-element draw exceeds the branch-circuit limit");
+        let _overload_guard = overload_capture.install();
+        let overload_cfg = config(4_500.0, "Simultaneous", None, None);
+        let mut wh = ResistanceWH::new(overload_cfg.clone());
+        wh.set_equipment_id(hares_types::EquipmentId(42))
+            .expect("assign equipment id");
+        wh.set_electrical_service(ElectricalService::north_america_split_phase());
+        wh.init(&overload_cfg, &env()).expect("init succeeds");
+        let overload_events = overload_capture.events();
+        assert_eq!(overload_events.len(), 1, "one overload tracing event");
+        let overload = &overload_events[0];
+        assert_eq!(
+            overload.message,
+            "simultaneous-element draw exceeds the branch-circuit limit"
+        );
+        assert_eq!(
+            overload.fields.get("equipment_id"),
+            Some(&CapturedFieldValue::U64(42))
+        );
+        assert_eq!(
+            overload.fields.get("equipment_name"),
+            Some(&CapturedFieldValue::Text("WH".to_string()))
+        );
+        assert_eq!(
+            overload.fields.get("combined_w"),
+            Some(&CapturedFieldValue::F64(9_000.0))
+        );
+        assert_eq!(
+            overload.fields.get("branch_limit_w"),
+            Some(&CapturedFieldValue::F64(5_760.0))
+        );
+        assert_eq!(
+            overload.fields.get("branch_voltage_v"),
+            Some(&CapturedFieldValue::F64(240.0))
+        );
+        assert_eq!(
+            overload.fields.get("branch_breaker_a"),
+            Some(&CapturedFieldValue::U64(30))
+        );
+        drop(_overload_guard);
+
+        let iec_capture = WarningCapture::new(
+            "simultaneous-element branch-circuit adequacy is unverified: \
+             no branch_circuit is configured on an IEC service",
+        );
+        let _iec_guard = iec_capture.install();
+        let iec_cfg = config(3_000.0, "Simultaneous", None, None);
+        let mut iec_wh = ResistanceWH::new(iec_cfg.clone());
+        iec_wh
+            .set_equipment_id(hares_types::EquipmentId(77))
+            .expect("assign equipment id");
+        iec_wh.set_electrical_service(ElectricalService::iec_single_phase_230v());
+        iec_wh.init(&iec_cfg, &env()).expect("init succeeds");
+        let iec_events = iec_capture.events();
+        assert_eq!(iec_events.len(), 1, "one IEC-unverified tracing event");
+        let iec = &iec_events[0];
+        assert_eq!(
+            iec.message,
+            "simultaneous-element branch-circuit adequacy is unverified: \
+             no branch_circuit is configured on an IEC service"
+        );
+        assert_eq!(
+            iec.fields.get("equipment_id"),
+            Some(&CapturedFieldValue::U64(77))
+        );
+        assert_eq!(
+            iec.fields.get("equipment_name"),
+            Some(&CapturedFieldValue::Text("WH".to_string()))
+        );
+        assert_eq!(
+            iec.fields.get("combined_w"),
+            Some(&CapturedFieldValue::F64(6_000.0))
         );
     }
 }

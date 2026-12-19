@@ -335,14 +335,19 @@ impl Equipment for HostEquipment {
     fn validate_electrical_service(
         &self,
         _service: ElectricalService,
-    ) -> Result<Vec<Warning>, HaresError> {
+    ) -> Result<Vec<hares_equipment::ElectricalServiceWarning>, HaresError> {
         if let Some(message) = &self.electrical_service_rejection {
             return Err(self.host_error("validate_electrical_service", message));
         }
         Ok(self
             .electrical_service_warning
             .iter()
-            .map(|message| Warning::new(self.descriptor.name.as_str(), message.clone()))
+            .map(|message| {
+                hares_equipment::ElectricalServiceWarning::new(Warning::new(
+                    self.descriptor.name.as_str(),
+                    message.clone(),
+                ))
+            })
             .collect())
     }
 
@@ -748,6 +753,8 @@ fn electrical_service_preflight_rejects_atomically_across_the_roster() {
         .save_checkpoint()
         .expect("save baseline checkpoint");
     let before_blockers = dwelling.save_runtime_state().replay_blockers.clone();
+    let tracing_sub = tracing_capture::WarningCapture::new("");
+    let _guard = tracing_sub.install();
     let candidate = ElectricalService {
         main_breaker_a: Some(150),
         ..ElectricalService::iec_single_phase_230v()
@@ -759,6 +766,17 @@ fn electrical_service_preflight_rejects_atomically_across_the_roster() {
     assert!(
         err.to_string().contains("incompatible branch circuit"),
         "the rejection carries the rejecting equipment's cause: {err}"
+    );
+    assert!(
+        err.to_string().contains("Late Rejecter"),
+        "the rejection identifies the refusing equipment: {err}"
+    );
+    assert!(
+        tracing_sub
+            .events()
+            .iter()
+            .all(|ev| ev.message != "electrical service change raised an equipment warning"),
+        "staged warnings must not emit tracing events when pre-flight aborts"
     );
     assert_eq!(dwelling.electrical_service(), initial);
     assert_eq!(dwelling.resolved_model().electrical_service, initial);
@@ -828,11 +846,78 @@ fn electrical_service_equal_candidate_skips_equipment_preflight() {
     assert!(dwelling.take_warnings().is_empty());
 }
 
+/// Build a resistance water heater `EquipmentSpec` attached to the fixture's
+/// living zone for live electrical-service and multi-unit tests.
+fn resistance_wh_spec(
+    instance_name: &str,
+    element_power_w: f64,
+    branch_circuit: Option<hares_equipment::BranchCircuitConfig>,
+) -> hares_input::EquipmentSpec {
+    let typed = EquipmentConfig::from_typed(
+        instance_name.to_string(),
+        "Electric Resistance Water Heater".to_string(),
+        hares_equipment::ElectricResistanceWaterHeaterConfig {
+            equipment_id: None,
+            loop_id: None,
+            zone_id: Some(1),
+            tank_volume_m3: None,
+            tank_height_m: None,
+            ua_w_per_k: None,
+            energy_factor: None,
+            uniform_energy_factor: None,
+            heating_capacity_w: Some(element_power_w),
+            setpoint_c: None,
+            deadband_c: None,
+            initial_tank_temp_c: None,
+            max_tank_temp_c: None,
+            tank_nodes: None,
+            avg_water_draw_l_per_day: Some(150.0),
+            draw_flow_rate_kg_s: None,
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
+            appliance_draw_flow_rate_source: None,
+            performance_adjustment: None,
+            zone_type: Some("living space".to_string()),
+            first_hour_rating_m3: None,
+            element_power_w: Some(element_power_w),
+            max_setpoint_ramp_rate_c_per_min: None,
+            element_priority_mode: Some("Simultaneous".to_string()),
+            jacket_r_value_m2_k_w: None,
+            max_combined_power_w: None,
+            fixture_delivery_temp_c: None,
+            hot_draw_temp_c: None,
+            branch_circuit,
+        },
+    )
+    .expect("typed resistance WH config builds");
+    hares_input::EquipmentSpec {
+        name: "Electric Resistance Water Heater".to_string(),
+        instance_name: Some(instance_name.to_string()),
+        fuel_type: FuelType::Electric,
+        parameters: serde_json::Map::new(),
+        zip_params: None,
+        typed_overrides: serde_json::Map::new(),
+        typed_config: Some(typed),
+        system_id: None,
+        related_hvac_idref: None,
+        primary_role: None,
+        heating_setpoint_source: None,
+        cooling_setpoint_source: None,
+        electrical_bus_id: None,
+        hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
+        hvac_is_backup: false,
+    }
+}
+
 /// A committed electrical-service mutation surfaces staged equipment warnings
-/// in roster order through both `take_warnings` and `tracing::warn!`, and
-/// leaves the assembly-time resolved-model warnings untouched.
+/// in roster order through both `take_warnings` and structured `tracing::warn!`
+/// events (preserving distinct branch-circuit event identities and numeric
+/// fields) without rewriting the assembly-time resolved-model warnings.
 #[test]
 fn electrical_service_commit_surfaces_staged_warnings_without_rewriting_resolved_model() {
+    use tracing_capture::CapturedFieldValue;
+
     let mut dwelling = synthetic_dwelling(4107, 600);
     for (name, message) in [
         ("First Warmer", "first adequacy warning"),
@@ -844,6 +929,8 @@ fn electrical_service_commit_surfaces_staged_warnings_without_rewriting_resolved
             ))
             .expect("the warming equipment joins");
     }
+    let first_id = equipment_named(&dwelling, "First Warmer").descriptor().id;
+    let second_id = equipment_named(&dwelling, "Second Warmer").descriptor().id;
     let _ = dwelling.take_warnings();
     let resolved_warnings_before = dwelling.resolved_model().warnings.clone();
     let subscriber = tracing_capture::WarningCapture::new(
@@ -865,10 +952,43 @@ fn electrical_service_commit_surfaces_staged_warnings_without_rewriting_resolved
     assert_eq!(warnings[0].message, "first adequacy warning");
     assert_eq!(warnings[1].source.as_ref(), "Second Warmer");
     assert_eq!(warnings[1].message, "second adequacy warning");
+    let generic_events = subscriber.events();
     assert_eq!(
-        subscriber.count(),
+        generic_events.len(),
         2,
         "each committed warning emits one structured tracing warn"
+    );
+    assert_eq!(
+        generic_events[0].message,
+        "electrical service change raised an equipment warning"
+    );
+    assert_eq!(
+        generic_events[0].fields.get("equipment_id"),
+        Some(&CapturedFieldValue::U64(u64::from(first_id.0)))
+    );
+    assert_eq!(
+        generic_events[0].fields.get("equipment_name"),
+        Some(&CapturedFieldValue::Text("First Warmer".to_string()))
+    );
+    assert_eq!(
+        generic_events[0].fields.get("warning"),
+        Some(&CapturedFieldValue::Text(
+            "first adequacy warning".to_string()
+        ))
+    );
+    assert_eq!(
+        generic_events[1].fields.get("equipment_id"),
+        Some(&CapturedFieldValue::U64(u64::from(second_id.0)))
+    );
+    assert_eq!(
+        generic_events[1].fields.get("equipment_name"),
+        Some(&CapturedFieldValue::Text("Second Warmer".to_string()))
+    );
+    assert_eq!(
+        generic_events[1].fields.get("warning"),
+        Some(&CapturedFieldValue::Text(
+            "second adequacy warning".to_string()
+        ))
     );
     assert_eq!(
         dwelling.resolved_model().warnings,
@@ -883,6 +1003,181 @@ fn electrical_service_commit_surfaces_staged_warnings_without_rewriting_resolved
             .contains(&hares_types::ReplayBlocker::EquipmentChanged),
         "the committed mutation records EquipmentChanged"
     );
+    drop(_guard);
+
+    // Live commit on a real resistance water heater preserves the distinct
+    // branch-overload tracing event and all numeric fields.
+    let mut overload_builder = fixture_builder();
+    overload_builder
+        .add_equipment_spec(resistance_wh_spec(
+            "Simultaneous WH",
+            4_500.0,
+            Some(hares_equipment::BranchCircuitConfig {
+                voltage_v: None,
+                breaker_a: 30,
+                phase_count: Some(1),
+                continuous_derate: Some(0.80),
+            }),
+        ))
+        .expect("add simultaneous water heater");
+    let mut overload_dwelling = overload_builder.build().expect("dwelling builds");
+    let overload_wh_id = equipment_named(&overload_dwelling, "Simultaneous WH")
+        .descriptor()
+        .id;
+    let _ = overload_dwelling.take_warnings();
+    let overload_resolved_before = overload_dwelling.resolved_model().warnings.clone();
+    let overload_capture = tracing_capture::WarningCapture::new(
+        "simultaneous-element draw exceeds the branch-circuit limit",
+    );
+    let _overload_guard = overload_capture.install();
+
+    overload_dwelling
+        .set_electrical_service(ElectricalService::north_america_three_phase_208v())
+        .expect("208Y/120 V accepts single-phase branch and stages overload warning");
+
+    let overload_events = overload_capture.events();
+    assert_eq!(
+        overload_events.len(),
+        1,
+        "live commit emits the exact branch-overload event once"
+    );
+    let overload_event = &overload_events[0];
+    assert_eq!(
+        overload_event.message,
+        "simultaneous-element draw exceeds the branch-circuit limit"
+    );
+    assert_eq!(
+        overload_event.fields.get("equipment_id"),
+        Some(&CapturedFieldValue::U64(u64::from(overload_wh_id.0)))
+    );
+    assert_eq!(
+        overload_event.fields.get("equipment_name"),
+        Some(&CapturedFieldValue::Text("Simultaneous WH".to_string()))
+    );
+    assert_eq!(
+        overload_event.fields.get("combined_w"),
+        Some(&CapturedFieldValue::F64(9_000.0))
+    );
+    assert_eq!(
+        overload_event.fields.get("branch_limit_w"),
+        Some(&CapturedFieldValue::F64(2_880.0))
+    );
+    assert_eq!(
+        overload_event.fields.get("branch_voltage_v"),
+        Some(&CapturedFieldValue::F64(120.0))
+    );
+    assert_eq!(
+        overload_event.fields.get("branch_breaker_a"),
+        Some(&CapturedFieldValue::U64(30))
+    );
+    assert_eq!(
+        overload_dwelling.resolved_model().warnings,
+        overload_resolved_before,
+        "live branch-overload commit leaves assembly-time resolved warnings untouched"
+    );
+    drop(_overload_guard);
+
+    // Live commit moving a branchless simultaneous water heater onto an IEC
+    // service preserves the distinct IEC-unverified tracing event and fields.
+    let mut iec_builder = fixture_builder();
+    iec_builder
+        .add_equipment_spec(resistance_wh_spec("Unverified WH", 3_000.0, None))
+        .expect("add branchless simultaneous water heater");
+    let mut iec_dwelling = iec_builder.build().expect("dwelling builds");
+    let iec_wh_id = equipment_named(&iec_dwelling, "Unverified WH")
+        .descriptor()
+        .id;
+    let _ = iec_dwelling.take_warnings();
+    let iec_capture = tracing_capture::WarningCapture::new(
+        "simultaneous-element branch-circuit adequacy is unverified: \
+         no branch_circuit is configured on an IEC service",
+    );
+    let _iec_guard = iec_capture.install();
+
+    iec_dwelling
+        .set_electrical_service(ElectricalService::iec_single_phase_230v())
+        .expect("IEC 230 V accepts branchless heater and stages unverified warning");
+
+    let iec_events = iec_capture.events();
+    assert_eq!(
+        iec_events.len(),
+        1,
+        "live commit emits the exact IEC-unverified event once"
+    );
+    let iec_event = &iec_events[0];
+    assert_eq!(
+        iec_event.message,
+        "simultaneous-element branch-circuit adequacy is unverified: \
+         no branch_circuit is configured on an IEC service"
+    );
+    assert_eq!(
+        iec_event.fields.get("equipment_id"),
+        Some(&CapturedFieldValue::U64(u64::from(iec_wh_id.0)))
+    );
+    assert_eq!(
+        iec_event.fields.get("equipment_name"),
+        Some(&CapturedFieldValue::Text("Unverified WH".to_string()))
+    );
+    assert_eq!(
+        iec_event.fields.get("combined_w"),
+        Some(&CapturedFieldValue::F64(6_000.0))
+    );
+}
+
+/// When a dwelling carries multiple resistance water heaters and a live
+/// electrical-service mutation conflicts with one unit's branch circuit, the
+/// returned error identifies the refusing unit by its descriptor name while
+/// leaving the dwelling unchanged.
+#[test]
+fn multi_water_heater_live_service_rejection_names_the_refusing_unit() {
+    let mut builder = fixture_builder();
+    builder
+        .add_equipment_spec(resistance_wh_spec("Primary Water Heater", 2_500.0, None))
+        .expect("add primary water heater");
+    builder
+        .add_equipment_spec(resistance_wh_spec(
+            "Secondary Water Heater",
+            4_500.0,
+            Some(hares_equipment::BranchCircuitConfig {
+                voltage_v: Some(240.0),
+                breaker_a: 30,
+                phase_count: Some(1),
+                continuous_derate: Some(0.80),
+            }),
+        ))
+        .expect("add secondary water heater");
+    let mut dwelling = builder.build().expect("dwelling builds");
+    let first_wh_name = equipment_named(&dwelling, "Electric Resistance Water Heater #1")
+        .descriptor()
+        .name
+        .clone();
+    let second_wh_name = equipment_named(&dwelling, "Electric Resistance Water Heater #2")
+        .descriptor()
+        .name
+        .clone();
+    let before_service = dwelling.electrical_service();
+
+    let err = dwelling
+        .set_electrical_service(ElectricalService::north_america_three_phase_208v())
+        .expect_err("the secondary heater's 240 V branch rejects 208Y/120 V");
+    let msg = err.to_string();
+    assert!(
+        matches!(err, HaresError::Equipment(_)),
+        "built-in branch refusal preserves HaresError::Equipment: {err:?}"
+    );
+    assert!(
+        msg.contains(&second_wh_name),
+        "error must name the refusing water heater '{second_wh_name}': {msg}"
+    );
+    assert!(
+        msg.contains("voltage_v"),
+        "error must preserve the branch voltage cause: {msg}"
+    );
+    assert!(
+        !msg.contains(&first_wh_name),
+        "error must not misattribute the refusal to an accepting unit '{first_wh_name}': {msg}"
+    );
+    assert_eq!(dwelling.electrical_service(), before_service);
 }
 
 /// An electrical-service mutation reaches every installed host equipment and

@@ -642,7 +642,14 @@ impl Dwelling {
                 // saved warning log is authoritative, so a resumed run's
                 // warnings match the continuous run's.
                 for equipment in &dwelling.equipment {
-                    let _staged = equipment.validate_electrical_service(electrical_service)?;
+                    let _staged = equipment
+                        .validate_electrical_service(electrical_service)
+                        .map_err(|err| {
+                            super::wrap_electrical_service_error(
+                                equipment.descriptor().name.as_str(),
+                                err,
+                            )
+                        })?;
                 }
                 Ok(())
             },

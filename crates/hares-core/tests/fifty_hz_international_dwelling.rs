@@ -424,9 +424,10 @@ fn assembled_dwelling_validates_live_electrical_service_changes_atomically() {
     let err = dwelling
         .set_electrical_service(ElectricalService::north_america_three_phase_208v())
         .expect_err("the 230 V branch is outside 5% of both 120 V and 208 V");
+    let err_msg = err.to_string();
     assert!(
-        err.to_string().contains("voltage_v"),
-        "the rejection names the incompatible branch voltage: {err}"
+        err_msg.contains("Electric Resistance Water Heater") && err_msg.contains("voltage_v"),
+        "the rejection names both the refusing heater and the incompatible branch voltage: {err_msg}"
     );
     assert_eq!(dwelling.electrical_service(), before_service);
     assert_eq!(dwelling.resolved_model().electrical_service, before_service);
@@ -457,9 +458,10 @@ fn assembled_dwelling_rejects_checkpoint_conflicting_with_the_branch_circuit() {
     let err = dwelling
         .load_checkpoint(conflicting)
         .expect_err("the 230 V branch conflicts with the 208Y/120 V checkpoint service");
+    let err_msg = err.to_string();
     assert!(
-        err.to_string().contains("voltage_v"),
-        "the restore rejection names the branch voltage incompatibility: {err}"
+        err_msg.contains("Electric Resistance Water Heater") && err_msg.contains("voltage_v"),
+        "the restore rejection names both the refusing heater and the branch voltage incompatibility: {err_msg}"
     );
     assert_eq!(dwelling.electrical_service(), before_service);
     assert_eq!(dwelling.resolved_model().electrical_service, before_service);

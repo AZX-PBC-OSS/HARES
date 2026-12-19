@@ -965,10 +965,11 @@ type, arguments and full `__traceback__`.
 
 ### Electrical service validation
 
-`Dwelling.set_electrical_service`, `Dwelling.upgrade_panel` and full
-dwelling checkpoint restore (`load_state`) call the optional read-only
-`validate_electrical_service(service)` hook on every installed custom
-equipment before committing a service change. The argument is the uniform
+`Dwelling.set_electrical_service`, `Dwelling.upgrade_panel`, full dwelling
+checkpoint restore (`load_state`), and fleet snapshot restore call the
+optional read-only `validate_electrical_service(service)` hook on every
+installed custom equipment before committing a live service mutation or a
+restored state. The argument is the uniform
 seven-key `ResolvedElectricalServiceDict` (`phase`, `line_to_neutral_v`,
 `line_to_line_v`, `standard`, `busbar_rule`, `main_breaker_a`,
 `busbar_rating_a`), the same shape

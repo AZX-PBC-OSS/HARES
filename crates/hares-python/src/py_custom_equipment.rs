@@ -1370,7 +1370,7 @@ impl Equipment for PyEquipmentAdapter {
     fn validate_electrical_service(
         &self,
         service: ElectricalService,
-    ) -> hares_equipment::Result<Vec<Warning>> {
+    ) -> hares_equipment::Result<Vec<hares_equipment::ElectricalServiceWarning>> {
         if !self.has_validate_electrical_service {
             return Ok(Vec::new());
         }

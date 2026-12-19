@@ -1037,7 +1037,20 @@ fn restore_rejects_service_conflicting_with_restored_water_heater_and_rolls_back
         .restore(snapshot, None)
         .expect_err("the 230 V branch conflicts with the 208Y/120 V service in dwelling 0");
     match err {
-        FleetError::RestoreFailed { index, .. } => assert_eq!(index, 0),
+        FleetError::RestoreFailed {
+            index, ref source, ..
+        } => {
+            assert_eq!(index, 0);
+            let msg = source.to_string();
+            assert!(
+                msg.contains("Electric Resistance Water Heater"),
+                "fleet restore rejection must name the refusing water heater: {msg}"
+            );
+            assert!(
+                msg.contains("voltage_v"),
+                "fleet restore rejection must preserve the branch voltage cause: {msg}"
+            );
+        }
         other => panic!("expected RestoreFailed for dwelling 0, got {other:?}"),
     }
     assert_eq!(fleet.current_step(), before_step);

@@ -133,8 +133,10 @@ elements: its `breaker_a` (required), `voltage_v`, `phase_count` (1 or 3) and
 `continuous_derate`. At initialization and on every live electrical-service
 change or checkpoint restore, the circuit is resolved against the candidate
 service: an incompatible phase count or a voltage more than 5% from the
-service's phase voltage fails the build, aborts the live mutation, or rejects
-the restore, leaving the dwelling unchanged. In Simultaneous mode a combined
+service's valid branch voltage (its phase voltage, or on a three-phase wye
+service with a single-phase branch, within 5% of either the line-to-neutral
+or line-to-line service voltage) fails the build, aborts the live mutation, or
+rejects the restore, leaving the dwelling unchanged. In Simultaneous mode a combined
 element draw above `voltage * breaker_a * derate` (times `sqrt(3)` for a
 three-phase branch) raises a warning through `Dwelling::take_warnings()` at
 initialization and on a branch-relevant service change; an ampacity-only

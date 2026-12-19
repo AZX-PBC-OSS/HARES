@@ -3684,7 +3684,13 @@ impl PyDwelling {
     /// class.
     fn map_electrical_mutation(&self, op: impl FnOnce() -> Result<(), HaresError>) -> PyResult<()> {
         match self.scope_equipment_error(op) {
-            (Ok(()), _) => Ok(()),
+            (Ok(()), recorded) => {
+                debug_assert!(
+                    recorded.is_none(),
+                    "an electrical service mutation recorded a Python exception but returned success"
+                );
+                Ok(())
+            }
             (Err(_), Some(original)) => Err(original),
             (Err(err), None) => Err(state_mutation_error(err)),
         }

@@ -2214,7 +2214,7 @@ impl Equipment for ServiceRecorder {
     fn validate_electrical_service(
         &self,
         service: hares_types::ElectricalService,
-    ) -> Result<Vec<hares_types::Warning>, hares_types::HaresError> {
+    ) -> Result<Vec<hares_equipment::ElectricalServiceWarning>, hares_types::HaresError> {
         if let Some(required) = self.required_line_to_neutral_v
             && service.line_to_neutral_v != required
         {
@@ -2227,7 +2227,10 @@ impl Equipment for ServiceRecorder {
             .validation_warning
             .iter()
             .map(|message| {
-                hares_types::Warning::new(self.descriptor.name.as_str(), message.clone())
+                hares_equipment::ElectricalServiceWarning::new(hares_types::Warning::new(
+                    self.descriptor.name.as_str(),
+                    message.clone(),
+                ))
             })
             .collect())
     }
@@ -2527,9 +2530,14 @@ fn checkpoint_restore_rejects_service_conflicting_with_restored_equipment_state(
     let err = target
         .load_checkpoint(conflicting)
         .expect_err("restored 230 V requirement rejects the 120 V service");
+    let msg = err.to_string();
     assert!(
-        err.to_string().contains("requires 230 V"),
-        "the rejection carries the equipment's restored-state cause: {err}"
+        msg.contains("Service Gate"),
+        "the rejection identifies the refusing equipment by name: {msg}"
+    );
+    assert!(
+        msg.contains("requires 230 V"),
+        "the rejection carries the equipment's restored-state cause: {msg}"
     );
     assert_eq!(target.electrical_service(), before_service);
     assert_eq!(target.resolved_model().electrical_service, before_service);
@@ -2599,6 +2607,76 @@ fn checkpoint_restore_discards_staged_validation_warnings() {
         warnings[0].message.contains("branch adequacy warning"),
         "the saved warning is the one retained: {:?}",
         warnings[0].message
+    );
+}
+
+/// When a dwelling carries multiple equipment units and a checkpoint restore's
+/// electrical service conflicts with one unit, the restore error names the
+/// refusing equipment descriptor and leaves the dwelling unchanged.
+#[test]
+fn multi_unit_checkpoint_restore_rejection_names_the_refusing_equipment() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_toml, mut donor) = build_dwelling_with_base_load(dir.path());
+    let first_donor_obs = Arc::new(Mutex::new(None));
+    let second_donor_obs = Arc::new(Mutex::new(None));
+    donor
+        .add_uninitialized_equipment(Box::new(ServiceRecorder::new(
+            "Primary Service Unit",
+            Arc::clone(&first_donor_obs),
+        )))
+        .expect("primary unit joins donor");
+    donor
+        .add_uninitialized_equipment(Box::new(
+            ServiceRecorder::new("Secondary Service Unit", Arc::clone(&second_donor_obs))
+                .requiring_line_to_neutral_v(230.0),
+        ))
+        .expect("secondary unit joins donor");
+    donor
+        .set_electrical_service(hares_types::ElectricalService::iec_single_phase_230v())
+        .expect("donor moves to 230 V service");
+    donor.step().expect("donor step");
+    let mut conflicting = donor.save_checkpoint().expect("save donor checkpoint");
+    conflicting.electrical.service =
+        hares_types::ElectricalService::north_america_split_phase().into();
+
+    let (_target_toml, mut target) = build_dwelling_with_base_load(dir.path());
+    let first_target_obs = Arc::new(Mutex::new(None));
+    let second_target_obs = Arc::new(Mutex::new(None));
+    target
+        .add_uninitialized_equipment(Box::new(ServiceRecorder::new(
+            "Primary Service Unit",
+            Arc::clone(&first_target_obs),
+        )))
+        .expect("primary unit joins target");
+    target
+        .add_uninitialized_equipment(Box::new(ServiceRecorder::new(
+            "Secondary Service Unit",
+            Arc::clone(&second_target_obs),
+        )))
+        .expect("secondary unit joins target");
+    target.step().expect("target step");
+    let before = target.save_checkpoint().expect("save target baseline");
+
+    let err = target
+        .load_checkpoint(conflicting)
+        .expect_err("secondary unit rejects the 120 V checkpoint service");
+    let msg = err.to_string();
+    assert!(
+        matches!(err, hares_types::HaresError::Equipment(_)),
+        "equipment validation refusal keeps HaresError::Equipment: {err:?}"
+    );
+    assert!(
+        msg.contains("Secondary Service Unit"),
+        "restore rejection must name the refusing equipment: {msg}"
+    );
+    assert!(
+        !msg.contains("Primary Service Unit"),
+        "restore rejection must not name an accepting unit: {msg}"
+    );
+    assert_eq!(
+        target.save_checkpoint().expect("save after rejection"),
+        before,
+        "rejected restore rolls back bit-for-bit"
     );
 }
 

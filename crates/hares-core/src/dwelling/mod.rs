@@ -187,6 +187,26 @@ use synthetic::{
 const GRID_FREQUENCY_HZ_MIN: f64 = 40.0;
 const GRID_FREQUENCY_HZ_MAX: f64 = 80.0;
 
+/// Attach the refusing equipment's descriptor name to an electrical-service
+/// validation failure while preserving typed variants that already carry
+/// equipment identity or host exception scoping.
+pub(super) fn wrap_electrical_service_error(name: &str, err: HaresError) -> HaresError {
+    match err {
+        err @ (HaresError::HostEquipment { .. } | HaresError::InvalidEquipmentParameter { .. }) => {
+            err
+        }
+        HaresError::InvalidState(detail) => HaresError::InvalidState(format!(
+            "equipment '{name}' rejected electrical service: {detail}"
+        )),
+        HaresError::Equipment(detail) => HaresError::Equipment(format!(
+            "equipment '{name}' rejected electrical service: {detail}"
+        )),
+        other => HaresError::Equipment(format!(
+            "equipment '{name}' rejected electrical service: {other}"
+        )),
+    }
+}
+
 /// The accepted grid-voltage override band, shared by `set_grid_voltage`
 /// and [`crate::checkpoint::FleetDwellingRuntimeState::validate`]: exactly
 /// `0.0` (a utility outage) or a finite per-unit voltage in `[0.5, 1.5]`,
@@ -4826,17 +4846,19 @@ impl Dwelling {
         // aborts before state, warnings, or replay blockers change.
         let mut staged_warnings = Vec::new();
         for equipment in &self.equipment {
-            staged_warnings.extend(equipment.validate_electrical_service(service)?);
+            let desc = equipment.descriptor();
+            let warnings = equipment
+                .validate_electrical_service(service)
+                .map_err(|err| wrap_electrical_service_error(desc.name.as_str(), err))?;
+            for warning in warnings {
+                staged_warnings.push((desc.id, desc.name.clone(), warning));
+            }
         }
         // Phase 2: infallible commit.
         self.apply_electrical_service(service);
-        for warning in &staged_warnings {
-            tracing::warn!(
-                equipment = %warning.source,
-                warning = %warning.message,
-                "electrical service change raised an equipment warning"
-            );
-            self.warnings.push_warning(warning.clone());
+        for (equipment_id, equipment_name, staged) in staged_warnings {
+            staged.emit_tracing(equipment_id, equipment_name.as_str());
+            self.warnings.push_warning(staged.into_warning());
         }
         self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         Ok(())

@@ -41,7 +41,7 @@ macro_rules! delegate_equipment {
             fn validate_electrical_service(
                 &self,
                 service: hares_types::ElectricalService,
-            ) -> $crate::Result<Vec<hares_types::Warning>> {
+            ) -> $crate::Result<Vec<$crate::ElectricalServiceWarning>> {
                 self.$inner.validate_electrical_service(service)
             }
 

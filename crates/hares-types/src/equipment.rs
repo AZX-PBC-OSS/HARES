@@ -249,17 +249,14 @@ impl EndUse {
     /// is.
     #[must_use]
     pub fn is_hvac_or_water_heating(&self) -> bool {
-        matches!(
-            self.0.as_ref(),
-            "hvac_heating" | "hvac_cooling" | "dehumidifier" | "water_heating"
-        )
+        self.is_hvac() || *self == Self::WATER_HEATING
     }
 
     /// The end uses whose equipment carries the cooling column family
     /// (the SHR and latent-gains columns at verbosity 7).
     #[must_use]
     pub fn is_cooling_family(&self) -> bool {
-        matches!(self.0.as_ref(), "hvac_cooling" | "dehumidifier")
+        *self == Self::HVAC_COOLING || *self == Self::DEHUMIDIFIER
     }
 }
 
@@ -4468,19 +4465,4 @@ mod tests {
             .is_err()
         );
     }
-
-    // all_standard test deferred to T-1267: `EndUse::all_standard()` does not yet
-    // exist. Uncomment when T-1267 lands and `all_standard()` is available.
-    // #[test]
-    // fn all_standard_includes_new_end_use_constants() {
-    //     let all = EndUse::all_standard();
-    //     assert!(all.contains(&EndUse::COOKING));
-    //     assert!(all.contains(&EndUse::LAUNDRY));
-    //     assert!(all.contains(&EndUse::DISHWASHER));
-    //     assert!(all.contains(&EndUse::POOL_PUMP));
-    //     assert!(all.contains(&EndUse::POOL_HEATER));
-    //     assert!(all.contains(&EndUse::SPA_PUMP));
-    //     assert!(all.contains(&EndUse::SPA_HEATER));
-    //     assert!(all.contains(&EndUse::CEILING_FAN));
-    // }
 }

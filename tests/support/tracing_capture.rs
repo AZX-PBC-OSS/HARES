@@ -1,14 +1,38 @@
 //! A minimal `tracing` subscriber that counts events whose formatted message
-//! contains a needle: a test that asserts a warning is emitted through
-//! `tracing` installs it as the thread default via [`WarningCapture::install`].
+//! contains a needle and records their structured fields: a test that asserts
+//! a warning is emitted through `tracing` installs it as the thread default via
+//! [`WarningCapture::install`].
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// Counts the `tracing` events whose message contains `needle`.
+/// A typed value recorded on a captured `tracing` event field.
+#[allow(dead_code)] // Shared `#[path]` test support; not every test binary inspects fields.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CapturedFieldValue {
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Bool(bool),
+    Text(String),
+}
+
+/// One matching `tracing` event captured by [`WarningCapture`], with its
+/// formatted message and every structured field recorded on the event.
+#[allow(dead_code)] // Shared `#[path]` test support; not every test binary inspects fields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapturedEvent {
+    pub message: String,
+    pub fields: BTreeMap<String, CapturedFieldValue>,
+}
+
+/// Counts the `tracing` events whose message contains `needle` and retains
+/// matching events with their structured fields for inspection.
 pub struct WarningCapture {
     needle: String,
     count: AtomicUsize,
+    events: Mutex<Vec<CapturedEvent>>,
 }
 
 impl WarningCapture {
@@ -18,6 +42,7 @@ impl WarningCapture {
         Arc::new(Self {
             needle: needle.into(),
             count: AtomicUsize::new(0),
+            events: Mutex::new(Vec::new()),
         })
     }
 
@@ -43,14 +68,64 @@ impl WarningCapture {
     pub fn count(&self) -> usize {
         self.count.load(Ordering::SeqCst)
     }
+
+    /// Snapshot of every matching event seen so far, in emission order.
+    #[allow(dead_code)] // Shared `#[path]` test support; not every test binary inspects fields.
+    #[must_use]
+    pub fn events(&self) -> Vec<CapturedEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
-struct MessageVisitor(String);
+struct EventVisitor {
+    message: String,
+    fields: BTreeMap<String, CapturedFieldValue>,
+}
 
-impl tracing::field::Visit for MessageVisitor {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+impl tracing::field::Visit for EventVisitor {
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        self.fields
+            .insert(field.name().to_string(), CapturedFieldValue::F64(value));
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.fields
+            .insert(field.name().to_string(), CapturedFieldValue::I64(value));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.fields
+            .insert(field.name().to_string(), CapturedFieldValue::U64(value));
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.fields
+            .insert(field.name().to_string(), CapturedFieldValue::Bool(value));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         if field.name() == "message" {
-            self.0 = format!("{value:?}");
+            self.message = value.to_string();
+        } else {
+            self.fields.insert(
+                field.name().to_string(),
+                CapturedFieldValue::Text(value.to_string()),
+            );
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let formatted = format!("{value:?}");
+        if field.name() == "message" {
+            self.message = formatted;
+        } else {
+            self.fields.insert(
+                field.name().to_string(),
+                CapturedFieldValue::Text(formatted),
+            );
         }
     }
 }
@@ -65,10 +140,20 @@ impl tracing::Subscriber for WarningCapture {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        let mut visitor = MessageVisitor(String::new());
+        let mut visitor = EventVisitor {
+            message: String::new(),
+            fields: BTreeMap::new(),
+        };
         event.record(&mut visitor);
-        if visitor.0.contains(&self.needle) {
+        if visitor.message.contains(&self.needle) {
             self.count.fetch_add(1, Ordering::SeqCst);
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(CapturedEvent {
+                    message: visitor.message,
+                    fields: visitor.fields,
+                });
         }
     }
     fn enter(&self, _: &tracing::span::Id) {}
