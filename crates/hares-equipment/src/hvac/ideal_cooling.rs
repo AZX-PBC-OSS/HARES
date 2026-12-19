@@ -195,31 +195,12 @@ pub(super) fn solve_ideal_cooling(inputs: &IdealCoolingInputs<'_>) -> IdealCooli
                             max_net_sensible_w: max_net.max(0.0),
                         };
                     }
-                    let endpoints = stage_net_endpoints(stages, inputs, cap_pre_startup);
-                    let chosen = select_variable_bracket(&endpoints, request_w);
-                    if let Some((lo, frac)) = chosen
-                        && let Some(solution) = solve_variable_bracket(
-                            stages,
-                            lo,
-                            frac,
-                            inputs,
-                            cap_pre_startup,
-                            request_w,
-                        )
-                    {
-                        if solution.net_sensible_w + tolerance(request_w) >= request_w {
-                            return IdealCoolingOutcome {
-                                solution: Some(solution),
-                                max_net_sensible_w: max_net.max(0.0),
-                            };
-                        }
-                        if saved_better(solution.net_sensible_w, saturated_best) {
-                            saturated_best = Some(solution);
-                        }
-                    }
-                    // A non-monotonic bracket can cross the request inside
-                    // even when neither endpoint brackets it. Solve the actual
-                    // piecewise delivery equation before saturating.
+                    // Scan brackets from the lowest stage upward and return
+                    // the first exact root of the piecewise delivery equation
+                    // N(f) = request, with T(f) = startup * min(b(f), cap).
+                    // A bracket can cross the request twice (non-monotonic),
+                    // and the ascending piece and root scans keep the
+                    // lowest-stage crossing.
                     for lo in 0..stages.len() - 1 {
                         let bracket = (stages[lo], stages[lo + 1]);
                         if let Some(frac) = solve_variable_delivery_bracket(
@@ -227,23 +208,19 @@ pub(super) fn solve_ideal_cooling(inputs: &IdealCoolingInputs<'_>) -> IdealCooli
                             cap_pre_startup,
                             inputs,
                             request_w,
-                        ) && let Some(solution) = solve_variable_bracket(
-                            stages,
-                            lo,
-                            frac,
-                            inputs,
-                            cap_pre_startup,
-                            request_w,
                         ) {
-                            if solution.net_sensible_w + tolerance(request_w) >= request_w {
-                                return IdealCoolingOutcome {
-                                    solution: Some(solution),
-                                    max_net_sensible_w: max_net.max(0.0),
-                                };
-                            }
-                            if saved_better(solution.net_sensible_w, saturated_best) {
-                                saturated_best = Some(solution);
-                            }
+                            let solution = variable_solution(
+                                bracket,
+                                lo,
+                                lo + 1,
+                                frac,
+                                inputs,
+                                cap_pre_startup,
+                            );
+                            return IdealCoolingOutcome {
+                                solution: Some(solution),
+                                max_net_sensible_w: max_net.max(0.0),
+                            };
                         }
                     }
                     // Saturation at the highest reachable point on any bracket.
@@ -369,47 +346,6 @@ fn saved_better(candidate_net_w: f64, current: Option<IdealCoolingSolution>) -> 
         Some(current) => candidate_net_w > current.net_sensible_w + 1e-9,
         None => candidate_net_w > 0.0,
     }
-}
-
-fn stage_net_endpoints(
-    stages: &[IdealCoolingStage],
-    inputs: &IdealCoolingInputs<'_>,
-    cap_pre_startup: f64,
-) -> ([f64; crate::hvac::hvac_core::MAX_SPEEDS], usize) {
-    let count = stages.len().min(crate::hvac::hvac_core::MAX_SPEEDS);
-    let mut endpoints = [0.0_f64; crate::hvac::hvac_core::MAX_SPEEDS];
-    for (index, stage) in stages.iter().take(count).enumerate() {
-        let capped_capacity = stage.capacity_w.min(cap_pre_startup);
-        let total = inputs.startup_multiplier * capped_capacity;
-        endpoints[index] = delivery_w(
-            total,
-            stage.shr,
-            inputs.economizer_credit_w,
-            stage.blower_fan_w + inputs.oa_fan_power_w,
-        );
-    }
-    (endpoints, count)
-}
-
-fn select_variable_bracket(
-    endpoints: &([f64; crate::hvac::hvac_core::MAX_SPEEDS], usize),
-    request_w: f64,
-) -> Option<(usize, f64)> {
-    let (values, count) = endpoints;
-    for index in 0..count.saturating_sub(1) {
-        let low = values[index];
-        let high = values[index + 1];
-        if (low <= request_w && request_w <= high) || (high <= request_w && request_w <= low) {
-            let span = high - low;
-            let frac = if span.abs() > LINEAR_EPSILON {
-                ((request_w - low) / span).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            return Some((index, frac));
-        }
-    }
-    None
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -552,67 +488,6 @@ fn sorted_unique(points: &mut [f64]) -> ([f64; 4], usize) {
         }
     }
     (unique, count)
-}
-
-fn solve_variable_bracket(
-    stages: &[IdealCoolingStage],
-    lo_index: usize,
-    frac: f64,
-    inputs: &IdealCoolingInputs<'_>,
-    cap_pre_startup: f64,
-    request_w: f64,
-) -> Option<IdealCoolingSolution> {
-    let hi_index = (lo_index + 1).min(stages.len() - 1);
-    let low = stages[lo_index];
-    let high = stages[hi_index];
-    let f = frac.clamp(0.0, 1.0);
-    let shr = (1.0 - f) * low.shr + f * high.shr;
-    let blower_full = (1.0 - f) * low.blower_fan_w + f * high.blower_fan_w;
-    let fan_total = blower_full + inputs.oa_fan_power_w;
-    let econ = inputs.economizer_credit_w;
-    let startup = inputs.startup_multiplier;
-
-    let free_total = request_w + fan_total;
-    let total = if free_total <= econ {
-        free_total
-    } else if shr > 0.0 {
-        let dx_total = (request_w + fan_total - econ) / shr + econ;
-        if dx_total.is_finite() && dx_total >= econ {
-            dx_total
-        } else {
-            return None;
-        }
-    } else {
-        return None;
-    };
-    if !total.is_finite() || total <= 0.0 {
-        return None;
-    }
-    let (total_before_startup, total_actual) = if startup > 0.0 {
-        let before = (total / startup).min(cap_pre_startup).max(0.0);
-        (before, before * startup)
-    } else {
-        (0.0, 0.0)
-    };
-    let net = delivery_w(total_actual, shr, econ, fan_total);
-    if !net.is_finite() || net <= 0.0 {
-        return None;
-    }
-    let (speed_index, speed_frac) = if f >= 1.0 - ROOT_TOLERANCE {
-        (hi_index, 0.0)
-    } else if f <= ROOT_TOLERANCE {
-        (lo_index, 0.0)
-    } else {
-        (lo_index, f)
-    };
-    Some(IdealCoolingSolution {
-        speed_index,
-        speed_frac,
-        part_load_ratio: 1.0,
-        total_before_startup_w: total_before_startup,
-        blower_full_on_w: blower_full,
-        net_sensible_w: net,
-    })
 }
 
 fn variable_delivery(
@@ -797,7 +672,16 @@ fn solve_variable_delivery_bracket(
 
         let a2 = s1 * t1;
         let a1 = s1 * (t0 - econ) + s0 * t1 - h1;
-        let a0 = s0 * (t0 - econ) + econ - h0 - request_w;
+        let const_term = s0 * (t0 - econ) + econ - h0;
+        if a2.abs() <= LINEAR_EPSILON {
+            if let Some(frac) = linear_root_in(a1, const_term, request_w, lo, hi)
+                && variable_root_is_physical(bracket, cap_pre_startup, inputs, frac, request_w, tol)
+            {
+                return Some(frac);
+            }
+            continue;
+        }
+        let a0 = const_term - request_w;
         let (roots, root_count) = quadratic_roots(a2, a1, a0);
         for root in roots[..root_count].iter().copied() {
             if root < lo - ROOT_TOLERANCE || root > hi + ROOT_TOLERANCE {
@@ -1026,7 +910,7 @@ fn root_is_physical(
 
 fn linear_root_in(slope: f64, intercept: f64, target: f64, lo: f64, hi: f64) -> Option<f64> {
     if slope.abs() <= LINEAR_EPSILON {
-        return ((intercept - target).abs() <= ROOT_TOLERANCE).then_some(lo);
+        return ((intercept - target).abs() <= tolerance(target)).then_some(lo);
     }
     let root = (target - intercept) / slope;
     (root.is_finite() && root >= lo - ROOT_TOLERANCE && root <= hi + ROOT_TOLERANCE)
@@ -1741,5 +1625,233 @@ mod tests {
             selected.net_sensible_w
         );
         assert!((outcome.max_net_sensible_w - expected_net_w).abs() < 1e-9);
+    }
+
+    #[test]
+    fn variable_speed_interior_request_solves_exact_bracket_root_consistent_with_interpolated_capacity()
+     {
+        let stages = [stage(4_000.0, 0.80, 120.0), stage(8_000.0, 0.65, 300.0)];
+        let request_w = 3_990.0;
+        let outcome = solve(
+            &stages,
+            IdealCoolingMode::VariableSpeed,
+            request_w,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+        );
+        let selected = solution(outcome);
+
+        // Exact bracket delivery equation:
+        // N(f) = (0.80 - 0.15 f) * (4000 + 4000 f) - (120 + 180 f) = 3990
+        // 600 f^2 - 2420 f + 910 = 0 -> lowest root in [0, 1].
+        let expected_f = (2_420.0 - libm::sqrt(2_420.0 * 2_420.0 - 4.0 * 600.0 * 910.0)) / 1_200.0;
+        let expected_total_w = 4_000.0 + 4_000.0 * expected_f;
+        let expected_shr = 0.80 - 0.15 * expected_f;
+        let expected_latent_w = (1.0 - expected_shr) * expected_total_w;
+
+        let bracket_total_w = (1.0 - selected.speed_frac) * 4_000.0 + selected.speed_frac * 8_000.0;
+        let selected_shr = (1.0 - selected.speed_frac) * 0.80 + selected.speed_frac * 0.65;
+        let actual_latent_w = (1.0 - selected_shr) * selected.total_before_startup_w;
+
+        assert_eq!(selected.speed_index, 0);
+        assert!(
+            (selected.speed_frac - expected_f).abs() < 1e-8,
+            "variable-speed interior root must solve N(f) = {request_w} with T = b(f): \
+             expected f = {expected_f:.9}, got {}",
+            selected.speed_frac
+        );
+        assert!(
+            (selected.total_before_startup_w - expected_total_w).abs() < 1e-6,
+            "selected total capacity must match b(f): expected {expected_total_w:.6} W, got {:.6} W",
+            selected.total_before_startup_w
+        );
+        assert!(
+            (selected.total_before_startup_w - bracket_total_w).abs() < 1e-6,
+            "total capacity {:.6} W must equal interpolated bracket capacity b(f) = {bracket_total_w:.6} W",
+            selected.total_before_startup_w
+        );
+        assert!(
+            (actual_latent_w - expected_latent_w).abs() < 1e-6,
+            "latent capacity must match the exact operating point: expected {expected_latent_w:.6} W, got {actual_latent_w:.6} W"
+        );
+        assert!((selected.net_sensible_w - request_w).abs() < 1e-6);
+    }
+
+    #[test]
+    fn variable_speed_non_monotonic_bracket_selects_lowest_exact_root_over_endpoint_interpolation()
+    {
+        let stages = [stage(2_000.0, 1.0, 0.0), stage(8_000.0, 0.5, 1_000.0)];
+        let request_w = 3_000.0;
+        let outcome = solve(
+            &stages,
+            IdealCoolingMode::VariableSpeed,
+            request_w,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+        );
+        let selected = solution(outcome);
+
+        // N(f) = 2000 + 4000 f - 3000 f^2 hits 3000 W at both f = 1/3 and f = 1.
+        // The exact bracket solver must select the lowest-stage root f = 1/3
+        // (total 4000 W) rather than jumping to the high endpoint f = 1 (8000 W).
+        let expected_f = 1.0 / 3.0;
+        let expected_total_w = 4_000.0;
+        assert_eq!(selected.speed_index, 0);
+        assert!(
+            (selected.speed_frac - expected_f).abs() < 1e-9,
+            "non-monotonic bracket must select lowest root f = {expected_f:.9}, got {}",
+            selected.speed_frac
+        );
+        assert!(
+            (selected.total_before_startup_w - expected_total_w).abs() < 1e-6,
+            "total capacity at f = 1/3 must be {expected_total_w:.1} W, got {:.6} W",
+            selected.total_before_startup_w
+        );
+        assert!((selected.net_sensible_w - request_w).abs() < 1e-6);
+
+        // Above the interior peak (10000/3 W at f = 2/3), saturation must cap at
+        // the bracket peak (total = 6000 W, net = 3333.333 W) rather than a free-total value.
+        let saturated = solve(
+            &stages,
+            IdealCoolingMode::VariableSpeed,
+            4_000.0,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+        );
+        let sat_solution = solution(saturated);
+        let peak_f = 2.0 / 3.0;
+        let peak_total_w = 6_000.0;
+        let peak_net_w = 10_000.0 / 3.0;
+        assert_eq!(sat_solution.speed_index, 0);
+        assert!((sat_solution.speed_frac - peak_f).abs() < 1e-9);
+        assert!((sat_solution.total_before_startup_w - peak_total_w).abs() < 1e-6);
+        assert!((sat_solution.net_sensible_w - peak_net_w).abs() < 1e-6);
+        assert!((saturated.max_net_sensible_w - peak_net_w).abs() < 1e-6);
+    }
+
+    #[test]
+    fn multi_stage_saturation_matches_independent_ceiling_across_caps_and_economizer_branches() {
+        fn net_delivery(total_w: f64, shr: f64, econ_w: f64, fan_w: f64) -> f64 {
+            let total_w = total_w.max(0.0);
+            let econ_w = econ_w.max(0.0);
+            shr.clamp(0.0, 1.0) * (total_w - econ_w).max(0.0) + total_w.min(econ_w) - fan_w
+        }
+
+        let ladders = [
+            [stage(2_000.0, 1.0, 0.0), stage(8_000.0, 0.5, 1_000.0)],
+            [stage(200.0, 0.8, 0.0), stage(800.0, 0.1, 100.0)],
+        ];
+        let startup = 0.65;
+        let oa_fan_w = 20.0;
+        for stages in ladders {
+            for mode in [IdealCoolingMode::VariableSpeed, IdealCoolingMode::Discrete] {
+                for cap_fraction in [0.25, 0.55, 1.0] {
+                    for econ_w in [0.0, 100.0, 500.0] {
+                        let cap_w = stages
+                            .iter()
+                            .map(|stage| stage.capacity_w)
+                            .fold(0.0_f64, f64::max)
+                            * cap_fraction;
+                        let outcome = solve(
+                            &stages,
+                            mode,
+                            1_000_000.0,
+                            startup,
+                            econ_w,
+                            oa_fan_w,
+                            cap_fraction,
+                        );
+                        let selected = solution(outcome);
+
+                        let (actual_total_w, actual_shr, actual_econ_w, actual_fan_w) =
+                            if selected.part_load_ratio < 1.0 {
+                                let p = selected.part_load_ratio;
+                                (
+                                    startup * selected.total_before_startup_w,
+                                    stages[0].shr,
+                                    econ_w * p,
+                                    (stages[0].blower_fan_w + oa_fan_w) * p,
+                                )
+                            } else {
+                                let low = stages[selected.speed_index];
+                                let high = stages[(selected.speed_index + 1).min(stages.len() - 1)];
+                                let f = selected.speed_frac;
+                                let capacity_w = (1.0 - f) * low.capacity_w + f * high.capacity_w;
+                                let shr = match mode {
+                                    IdealCoolingMode::VariableSpeed => {
+                                        (1.0 - f) * low.shr + f * high.shr
+                                    }
+                                    IdealCoolingMode::Discrete => {
+                                        ((1.0 - f) * low.shr * low.capacity_w
+                                            + f * high.shr * high.capacity_w)
+                                            / capacity_w
+                                    }
+                                    IdealCoolingMode::SingleSpeed => unreachable!(),
+                                };
+                                (
+                                    startup * selected.total_before_startup_w,
+                                    shr,
+                                    econ_w,
+                                    selected.blower_full_on_w + oa_fan_w,
+                                )
+                            };
+                        let reconstructed_w =
+                            net_delivery(actual_total_w, actual_shr, actual_econ_w, actual_fan_w);
+                        assert!(
+                            (reconstructed_w - selected.net_sensible_w).abs() < 1e-8,
+                            "{mode:?} cap={cap_fraction} econ={econ_w}: selected operating point \
+                             reconstructs {reconstructed_w} W, solver reports {} W",
+                            selected.net_sensible_w
+                        );
+
+                        let mut dense_max_w = f64::NEG_INFINITY;
+                        for i in 0..=4_000 {
+                            let p = i as f64 / 4_000.0;
+                            let total_w = startup * (stages[0].capacity_w * p).min(cap_w);
+                            dense_max_w = dense_max_w.max(net_delivery(
+                                total_w,
+                                stages[0].shr,
+                                econ_w * p,
+                                (stages[0].blower_fan_w + oa_fan_w) * p,
+                            ));
+                            let low = stages[0];
+                            let high = stages[1];
+                            let capacity_w = (1.0 - p) * low.capacity_w + p * high.capacity_w;
+                            let shr = match mode {
+                                IdealCoolingMode::VariableSpeed => {
+                                    (1.0 - p) * low.shr + p * high.shr
+                                }
+                                IdealCoolingMode::Discrete => {
+                                    ((1.0 - p) * low.shr * low.capacity_w
+                                        + p * high.shr * high.capacity_w)
+                                        / capacity_w
+                                }
+                                IdealCoolingMode::SingleSpeed => unreachable!(),
+                            };
+                            let total_w = startup * capacity_w.min(cap_w);
+                            let fan_w =
+                                (1.0 - p) * low.blower_fan_w + p * high.blower_fan_w + oa_fan_w;
+                            dense_max_w =
+                                dense_max_w.max(net_delivery(total_w, shr, econ_w, fan_w));
+                        }
+                        assert!(
+                            (selected.net_sensible_w - dense_max_w).abs() < 0.02,
+                            "{mode:?} cap={cap_fraction} econ={econ_w}: saturation must match \
+                             the independent delivery ceiling {dense_max_w} W, got {} W",
+                            selected.net_sensible_w
+                        );
+                        assert!(
+                            (outcome.max_net_sensible_w - selected.net_sensible_w).abs() < 1e-9
+                        );
+                    }
+                }
+            }
+        }
     }
 }

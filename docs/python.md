@@ -1762,20 +1762,32 @@ Maturin builds against the Python in the active virtualenv. Verify with
   and class-wide cooling ideal-capacity inversion. A virtual cooling residual
   now condenses against a 10 C supply-air state (`hvac.rb:1445-1464`,
   `HVAC::SmallTempDiff` 1e-5 K), writing the matching moisture mass flow to
-  the zone humidity port so both `HumiditySolver` branches conserve moisture
-  exactly; heating residuals remain sensible-only. `ControlSignal::IdealCapacity`
+  the zone humidity port when a matching declared humidity accumulator is
+  present so both `HumiditySolver` branches conserve moisture exactly;
+  heating residuals remain sensible-only. `ControlSignal::IdealCapacity`
   stays signed post-DSE served-zone net sensible watts, and all six DX cooling
   classes plus `IdealHvac` invert it piecewise-analytically across
-  single-speed cycling, variable-speed ideal, and discrete multi-stage ideal
-  modes using the cubic blower affinity law and the post-economizer compressor
+  single-speed cycling, variable-speed ideal (exact bracket root of
+  `N(f) = request` with `T = b(f)`), and discrete multi-stage ideal modes
+  using the cubic blower affinity law and the post-economizer compressor
   runtime fraction; `IdealHvac` applies the same `shr - rated_eir *
-  fan_power_ratio` inversion in `step_inner` and `load_state`. Room AC no
-  longer adds a phantom separate blower draw by default: absent
+  fan_power_ratio` inversion in `step_inner` for ideal-capacity cooling, and
+  its `THERMAL_OUTPUT_W` is fan-inclusive (`coil_w + fan_heat_w`). `IdealHvac`
+  checkpoints persist the source step's delivered capacity, fan heat,
+  operating mode, and runtime ideal-capacity mode, so restore reproduces both
+  ideal and curve-corrected non-ideal delivery. Room AC no longer adds a
+  phantom separate blower draw by default: absent
   `RoomAcConfig.fan_power_w_per_m3_s` now initializes to `0.0`, while an
   explicit validated SI override remains available. `CHECKPOINT_VERSION` stays
   `36`, `AC_CHECKPOINT_VERSION` stays `7`,
-  `IDEAL_HVAC_CHECKPOINT_VERSION` stays `2`, `DefaultsDigest` is unchanged,
-  and the Python API and stubs are unchanged.
+  `IDEAL_HVAC_CHECKPOINT_VERSION` advances from `2` to `3` because restored
+  cooling requests switched from gross coil capacity to target-filtered
+  net-sensible served-zone demand and checkpoints now carry the source step's
+  delivered output and mode, `DefaultsDigest` is unchanged, and the Python API
+  and stubs are unchanged. Standalone `PermanentSpa` resolution
+  fails closed on simultaneous `AttachedToPool` and direct loads, rejects
+  any unresolvable declared pump or heater load, and reports direct-load
+  failures with the direct-load path.
 
   Eight golden manifests re-captured cleanly with `git_dirty=false`:
   `consumer_shape_900s` (cooling 3358.0484 to 3383.1329 kWh, gross
@@ -1808,7 +1820,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `Time`, weather, and other end-use columns stay bitwise identical). The
   four zero-cooling manifests (`fleet_mixed_offset`,
   `leap_year_february_900s`, `month_boundary_billing_3600s`, and
-  `weather_wrap_900s`) stay bitwise identical on both default and `-F dst`.
+  `weather_wrap_900s`) stay bitwise identical in the default `compare-all`
+  run; `-F dst` selects only `full_year_900s_dst`, which re-captures as
+  listed above.
   On the OCHRE parity corpus all 13 Rust fixtures and the Python 48 h trace
   pass unchanged, and the Rust `whole_step_allocation` test reports zero
   hot-step allocations. See `docs/PHYSICS_DECISIONS.md`, "Cooling

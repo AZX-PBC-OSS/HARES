@@ -198,10 +198,34 @@ fn resolve_hot_tubs(
             tub_type = %tub_type,
             "Parsing hot tub equipment from HPXML <HotTubs>/<HotTub>"
         );
-        resolve_spa_pumps(tub, "HotTub", &tub_type, defaults, specs)?;
-        resolve_spa_heater(tub, "HotTub", &tub_type, defaults, specs)?;
+        resolve_spa_pumps(
+            tub,
+            "HotTub",
+            &tub_type,
+            defaults,
+            specs,
+            MissingLoadPolicy::Skip,
+        )?;
+        resolve_spa_heater(
+            tub,
+            "HotTub",
+            &tub_type,
+            defaults,
+            specs,
+            MissingLoadPolicy::Skip,
+        )?;
     }
     Ok(())
+}
+
+/// How a hot tub or permanent spa container treats a declared pump or heater
+/// whose annual load cannot be resolved. Hot tubs intentionally tolerate
+/// missing loads; permanent spas fail closed so a declared load never
+/// disappears silently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissingLoadPolicy {
+    Skip,
+    Reject,
 }
 
 /// Resolve a HotTub or PermanentSpa container's pump loads into `Spa Pump`
@@ -209,10 +233,11 @@ fn resolve_hot_tubs(
 /// accepts the prefixed `HotTubPumps/HotTubPump` spelling.
 fn resolve_spa_pumps(
     container: &XmlNode,
-    container_name: &str,
+    container_name: &'static str,
     tub_type: &str,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
+    missing_load_policy: MissingLoadPolicy,
 ) -> Result<(), HpxmlError> {
     let Some(pumps) = container
         .child(&HOT_TUB_PUMPS)
@@ -226,6 +251,19 @@ fn resolve_spa_pumps(
     {
         let extension_params = parse_schedule_extension_params(pump, "", "Spa Pump")?;
         let Some(annual_j) = child_annual_energy_j(pump)? else {
+            if missing_load_policy == MissingLoadPolicy::Reject {
+                return Err(HpxmlError::InvalidField {
+                    path: "PermanentSpa/Pumps/Pump/Load",
+                    system_kind: container_name,
+                    system_id: element_id(pump)
+                        .or_else(|| element_id(container))
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    value_received: "<absent>".to_string(),
+                    reason: "a declared permanent spa pump must resolve its annual electric \
+                             load; missing or unsupported Load units are rejected, not skipped"
+                        .into(),
+                });
+            }
             continue;
         };
         let mut params = Map::new();
@@ -251,16 +289,30 @@ fn resolve_spa_pumps(
 
 fn resolve_spa_heater(
     container: &XmlNode,
-    container_name: &str,
+    container_name: &'static str,
     tub_type: &str,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
+    missing_load_policy: MissingLoadPolicy,
 ) -> Result<(), HpxmlError> {
     let Some(heater) = container.child(&HEATER) else {
         return Ok(());
     };
     let extension_params = parse_schedule_extension_params(heater, "", "Spa Heater")?;
     let Some((carrier, annual_j)) = child_annual_energy_with_carrier(heater)? else {
+        if missing_load_policy == MissingLoadPolicy::Reject {
+            return Err(HpxmlError::InvalidField {
+                path: "PermanentSpa/Heater/Load",
+                system_kind: container_name,
+                system_id: element_id(heater)
+                    .or_else(|| element_id(container))
+                    .unwrap_or_else(|| "unknown".to_string()),
+                value_received: "<absent>".to_string(),
+                reason: "a declared permanent spa heater must resolve its annual load; \
+                         missing or unsupported Load units are rejected, not skipped"
+                    .into(),
+            });
+        }
         return Ok(());
     };
     let fuel = carrier.fuel_type();
@@ -307,22 +359,66 @@ fn resolve_permanent_spas(
     warnings: &mut Vec<Warning>,
 ) -> Result<(), HpxmlError> {
     for spa in spas.children_named(&PERMANENT_SPA) {
+        let attached = spa.child(&ATTACHED_TO_POOL);
         let has_direct_loads = spa.child(&PUMPS).is_some() || spa.child(&HEATER).is_some();
-        if spa.child(&ATTACHED_TO_POOL).is_none() && has_direct_loads {
+        if attached.is_some() && has_direct_loads {
+            let idref = attached
+                .and_then(|a| a.attrs.get("idref"))
+                .map(|s| s.as_str())
+                .unwrap_or("<absent>")
+                .to_string();
+            return Err(HpxmlError::InvalidField {
+                path: "PermanentSpa/AttachedToPool",
+                system_kind: "PermanentSpa",
+                system_id: element_id(spa).unwrap_or_else(|| "unknown".to_string()),
+                value_received: idref,
+                reason: "a PermanentSpa cannot declare both AttachedToPool and direct \
+                         Pumps or Heater loads; declare one source of spa loads"
+                    .into(),
+            });
+        }
+        if attached.is_none() && has_direct_loads {
             let spa_type = validate_pool_type(child_text(spa, &TYPE), "PermanentSpa", warnings);
             tracing::info!(
                 spa_type = %spa_type,
                 "Parsing permanent spa equipment from HPXML <Spas>/<PermanentSpa>"
             );
             let prior_spec_count = specs.len();
-            resolve_spa_pumps(spa, "PermanentSpa", &spa_type, defaults, specs)?;
-            resolve_spa_heater(spa, "PermanentSpa", &spa_type, defaults, specs)?;
+            let resolved = (|| -> Result<(), HpxmlError> {
+                resolve_spa_pumps(
+                    spa,
+                    "PermanentSpa",
+                    &spa_type,
+                    defaults,
+                    specs,
+                    MissingLoadPolicy::Reject,
+                )?;
+                resolve_spa_heater(
+                    spa,
+                    "PermanentSpa",
+                    &spa_type,
+                    defaults,
+                    specs,
+                    MissingLoadPolicy::Reject,
+                )?;
+                Ok(())
+            })();
+            if resolved.is_err() || specs.len() == prior_spec_count {
+                specs.truncate(prior_spec_count);
+            }
+            resolved?;
             if specs.len() > prior_spec_count {
                 continue;
             }
-            // An empty container or a pump without an annual load is not a
-            // resolved direct-load spa. Fall through to the same fail-closed
-            // missing-load error as a spa without an AttachedToPool reference.
+            return Err(HpxmlError::InvalidField {
+                path: "PermanentSpa/Pumps",
+                system_kind: "PermanentSpa",
+                system_id: element_id(spa).unwrap_or_else(|| "unknown".to_string()),
+                value_received: "<empty>".to_string(),
+                reason: "a permanent spa with direct load containers must declare at least one \
+                         resolvable pump or heater load"
+                    .into(),
+            });
         }
         let Some(loads) = resolve_local_ref(spa, &ATTACHED_TO_POOL, pool_equipment) else {
             let idref = spa
@@ -930,6 +1026,182 @@ mod tests {
     fn permanent_spa_without_resolvable_direct_loads_errors() {
         let building = parse_building(&pool_document(
             "<Spas><PermanentSpa><SystemIdentifier id=\"PermanentSpa1\"/>\
+             <Pumps/></PermanentSpa></Spas>",
+        ))
+        .expect("parse building");
+        let mut specs = Vec::new();
+
+        let err = resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err("an empty direct pump container must not hide the missing spa loads");
+
+        assert!(matches!(err, HpxmlError::InvalidField { .. }));
+        let message = err.to_string();
+        assert!(message.contains("PermanentSpa/Pumps"), "got: {message}");
+        assert!(!message.contains("AttachedToPool"), "got: {message}");
+        assert!(specs.is_empty());
+    }
+
+    #[test]
+    fn permanent_spa_rejects_simultaneous_attached_to_pool_and_direct_loads() {
+        let body = r#"
+            <Pools>
+              <Pool>
+                <SystemIdentifier id="Pool1"/>
+                <Type>unknown</Type>
+                <Pumps>
+                  <Pump>
+                    <SystemIdentifier id="Pool1Pump"/>
+                    <Load><Units>kWh/year</Units><Value>2500.0</Value></Load>
+                  </Pump>
+                </Pumps>
+              </Pool>
+            </Pools>
+            <Spas>
+              <PermanentSpa>
+                <SystemIdentifier id="PermanentSpa1"/>
+                <AttachedToPool idref="Pool1"/>
+                <Pumps>
+                  <Pump>
+                    <SystemIdentifier id="PermanentSpa1Pump"/>
+                    <Load><Units>kWh/year</Units><Value>900.0</Value></Load>
+                  </Pump>
+                </Pumps>
+              </PermanentSpa>
+            </Spas>
+        "#;
+        let building = parse_building(&pool_document(body)).expect("parse building");
+        let mut specs = Vec::new();
+        let err = resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err(
+            "a PermanentSpa declaring both AttachedToPool and direct loads must fail closed",
+        );
+        let message = err.to_string();
+        assert!(
+            matches!(
+                err,
+                HpxmlError::InvalidField {
+                    system_kind: "PermanentSpa",
+                    ..
+                }
+            ) && message.contains("PermanentSpa1")
+                && message.contains("AttachedToPool"),
+            "error must reject the ambiguous combination naming PermanentSpa1 and AttachedToPool, got: {message}"
+        );
+    }
+
+    #[test]
+    fn permanent_spa_rejects_unusable_declared_load_alongside_usable_sibling() {
+        // Case 1: valid heater alongside an unusable pump (missing Load).
+        let heater_and_bad_pump = r#"
+            <Spas>
+              <PermanentSpa>
+                <SystemIdentifier id="PermanentSpa1"/>
+                <Pumps>
+                  <Pump>
+                    <SystemIdentifier id="PermanentSpa1BadPump"/>
+                  </Pump>
+                </Pumps>
+                <Heater>
+                  <SystemIdentifier id="PermanentSpa1Heater"/>
+                  <Load><Units>therm/year</Units><Value>80.0</Value></Load>
+                </Heater>
+              </PermanentSpa>
+            </Spas>
+        "#;
+        // Case 2: two pumps where the first resolves and the second is missing Value.
+        let good_and_bad_pump = r#"
+            <Spas>
+              <PermanentSpa>
+                <SystemIdentifier id="PermanentSpa2"/>
+                <Pumps>
+                  <Pump>
+                    <SystemIdentifier id="PermanentSpa2GoodPump"/>
+                    <Load><Units>kWh/year</Units><Value>1000.0</Value></Load>
+                  </Pump>
+                  <Pump>
+                    <SystemIdentifier id="PermanentSpa2BadPump"/>
+                    <Load><Units>kWh/year</Units></Load>
+                  </Pump>
+                </Pumps>
+              </PermanentSpa>
+            </Spas>
+        "#;
+        // Case 3: a valid pump alongside a heater whose Load is missing Value.
+        let good_pump_and_bad_heater = r#"
+            <Spas>
+              <PermanentSpa>
+                <SystemIdentifier id="PermanentSpa3"/>
+                <Pumps>
+                  <Pump>
+                    <SystemIdentifier id="PermanentSpa3GoodPump"/>
+                    <Load><Units>kWh/year</Units><Value>1000.0</Value></Load>
+                  </Pump>
+                </Pumps>
+                <Heater>
+                  <SystemIdentifier id="PermanentSpa3BadHeater"/>
+                  <Load><Units>therm/year</Units></Load>
+                </Heater>
+              </PermanentSpa>
+            </Spas>
+        "#;
+
+        for (label, body, expected_id) in [
+            (
+                "valid heater + missing pump load",
+                heater_and_bad_pump,
+                "PermanentSpa1BadPump",
+            ),
+            (
+                "valid pump + missing sibling load value",
+                good_and_bad_pump,
+                "PermanentSpa2BadPump",
+            ),
+            (
+                "valid pump + missing heater load value",
+                good_pump_and_bad_heater,
+                "PermanentSpa3BadHeater",
+            ),
+        ] {
+            let building = parse_building(&pool_document(body)).expect("parse building");
+            let mut specs = Vec::new();
+            let err = resolve_pool_and_spa_loads(
+                &building.details_xml,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut Vec::new(),
+            )
+            .expect_err(&format!(
+                "{label}: a usable sibling must not hide an unusable declared spa load"
+            ));
+            let message = err.to_string();
+            assert!(
+                matches!(err, HpxmlError::InvalidField { .. })
+                    && !message.contains("AttachedToPool")
+                    && (message.contains(expected_id) || message.contains("PermanentSpa")),
+                "{label}: error must report the unresolved direct load without blaming AttachedToPool, got: {message}"
+            );
+            assert!(
+                specs.is_empty(),
+                "{label}: a rejected spa must not retain a partially resolved sibling"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_permanent_spa_direct_load_failure_reports_direct_load_path_not_attached_to_pool()
+    {
+        let building = parse_building(&pool_document(
+            "<Spas><PermanentSpa><SystemIdentifier id=\"PermanentSpa1\"/>\
              <Pumps><Pump><SystemIdentifier id=\"PermanentSpa1Pump\"/></Pump></Pumps>\
              </PermanentSpa></Spas>",
         ))
@@ -942,12 +1214,22 @@ mod tests {
             &mut specs,
             &mut Vec::new(),
         )
-        .expect_err(
-            "a direct pump container without an annual load must not hide the missing spa loads",
-        );
+        .expect_err("a standalone spa with an unusable direct pump load must fail closed");
 
-        assert!(matches!(err, HpxmlError::InvalidField { .. }));
-        assert!(err.to_string().contains("AttachedToPool"));
+        let message = err.to_string();
+        assert!(
+            matches!(err, HpxmlError::InvalidField { .. }),
+            "expected InvalidField, got: {err:?}"
+        );
+        assert!(
+            !message.contains("AttachedToPool"),
+            "standalone direct-load failure must not blame absent AttachedToPool, got: {message}"
+        );
+        assert!(
+            message.contains("Pump")
+                && (message.contains("PermanentSpa1Pump") || message.contains("PermanentSpa1")),
+            "standalone direct-load failure must report the direct pump path and system id, got: {message}"
+        );
         assert!(specs.is_empty());
     }
 

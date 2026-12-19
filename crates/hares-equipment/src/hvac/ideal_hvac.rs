@@ -38,8 +38,12 @@ use crate::config::{constructor_equipment_id, constructor_zone_id};
 /// Version of the [`IdealHvac`] postcard checkpoint format. Bumped to 2 when
 /// the persisted runtime control fraction replaced the conflated
 /// load-fraction field; the static `space_fraction` is config-derived and
-/// never serialized.
-const IDEAL_HVAC_CHECKPOINT_VERSION: u32 = 2;
+/// never serialized. Bumped to 3 when the persisted cooling request switched
+/// from gross coil capacity to a target-filtered net-sensible served-zone
+/// demand, and the checkpoint began carrying the source step's delivered
+/// capacity, fan heat, operating mode, and resolved ideal-capacity mode so
+/// restore reproduces both ideal and non-ideal steps.
+const IDEAL_HVAC_CHECKPOINT_VERSION: u32 = 3;
 
 /// Biquadratic curve pair (capacity + EIR) with shared input bounds.
 /// Encapsulates the temperature-correction curves used by the non-ideal
@@ -113,6 +117,19 @@ pub struct IdealHvac {
     ideal_capacity_degraded: bool,
     current_target_c: f64,
     ideal_capacity_mode: IdealCapacityMode,
+    /// Signed coil capacity delivered by the last completed step after target
+    /// filtering, net-sensible inversion, minimum-capacity clamping, and bus
+    /// availability [W]. Persisted so restore republishes the source step's
+    /// flow split without re-deriving it from the armed request.
+    last_delivered_capacity_w: f64,
+    /// Supply-fan waste heat served in the last completed step [W]. Carries
+    /// the source step's ideal or curve-corrected EIR and availability
+    /// scaling into restore.
+    last_fan_heat_w: f64,
+    /// Operating mode published by the last completed step. Persisted so
+    /// restore mirrors the source step instead of re-deriving mode from the
+    /// checked-in thermostat state.
+    last_operating_mode: OperatingMode,
     rated_capacity_w: f64,
     cooling_capacity_w: f64,
     is_variable_speed: bool,
@@ -222,7 +239,12 @@ struct IdealHvacTelemetryCaches {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct IdealHvacState {
     runtime_setpoints: Option<RuntimeSetpointOverride>,
+    ideal_capacity_mode: IdealCapacityMode,
+    used_ideal_capacity: bool,
     ideal_capacity_w: f64,
+    delivered_capacity_w: f64,
+    fan_heat_w: f64,
+    operating_mode: OperatingMode,
     current_target_c: f64,
     mode: ThermostatMode,
     last_mode_switch_at: Option<DateTime<FixedOffset>>,
@@ -274,6 +296,9 @@ impl IdealHvac {
             ideal_capacity_degraded: false,
             current_target_c: 20.0,
             ideal_capacity_mode: IdealCapacityMode::default(),
+            last_delivered_capacity_w: 0.0,
+            last_fan_heat_w: 0.0,
+            last_operating_mode: OperatingMode::Off,
             rated_capacity_w: 10_000.0,
             cooling_capacity_w: 10_000.0,
             is_variable_speed: false,
@@ -581,8 +606,8 @@ impl IdealHvac {
 
         // The solver's negative signal is net served-zone sensible cooling;
         // the coil must deliver the matching gross capacity before the
-        // minimum-capacity clamp (and `load_state` applies the same
-        // inversion to restored checkpoints).
+        // minimum-capacity clamp. Checkpoints persist the resulting delivered
+        // capacity rather than reapplying this inversion on restore.
         capacity_w = self.invert_ideal_cooling_capacity_w(capacity_w);
 
         // Minimum capacity.
@@ -712,7 +737,12 @@ impl IdealHvac {
 
         // The published net thermal output includes supply-fan waste heat,
         // matching the HVAC port deposit validated by the dwelling step
-        // pipeline (`validate_port_core_thermal_consistency`).
+        // pipeline (`validate_port_core_thermal_consistency`). Retain the
+        // final served values so checkpoint restore republishes this step's
+        // output in ideal and non-ideal modes alike.
+        self.last_delivered_capacity_w = capacity_w;
+        self.last_fan_heat_w = fan_power_w;
+        self.last_operating_mode = operating_mode;
         let (thermal_w, sensible_cooling_w, latent_cooling_w) =
             Self::thermal_flows_for_delivered(capacity_w, self.shr, fan_power_w);
         self.telemetry.set_existing_cached(
@@ -920,9 +950,8 @@ impl IdealHvac {
     }
 
     /// Supply-fan power and waste heat for a delivered coil capacity at the
-    /// given electrical input ratio (positive magnitude). Shared by `step_inner`
-    /// and `load_state` so the published fan-inclusive thermal output matches
-    /// the HVAC port deposit after a restore.
+    /// given electrical input ratio (positive magnitude). Checkpoints persist
+    /// the result so restore preserves the published fan-inclusive thermal output.
     fn fan_power_w_for_capacity(&self, capacity_w: f64, eir: f64) -> f64 {
         if capacity_w.abs() > 0.0 {
             capacity_w.abs() * eir * self.fan_power_ratio
@@ -1239,6 +1268,9 @@ impl Equipment for IdealHvac {
         self.telemetry = ideal_hvac_default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         self.core_output = CoreOutput::default();
+        self.last_delivered_capacity_w = 0.0;
+        self.last_fan_heat_w = 0.0;
+        self.last_operating_mode = OperatingMode::Off;
         crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
@@ -1455,7 +1487,12 @@ impl Equipment for IdealHvac {
         try_save_versioned(
             &IdealHvacState {
                 runtime_setpoints: self.thermostat_fsm.runtime_setpoints,
+                ideal_capacity_mode: self.ideal_capacity_mode,
+                used_ideal_capacity: self.use_ideal_cached,
                 ideal_capacity_w: self.capacity_allowed_by_ideal_target(self.ideal_capacity_w),
+                delivered_capacity_w: self.last_delivered_capacity_w,
+                fan_heat_w: self.last_fan_heat_w,
+                operating_mode: self.last_operating_mode,
                 current_target_c: self.current_target_c,
                 mode: self.thermostat_fsm.mode,
                 last_mode_switch_at: self.thermostat_fsm.last_mode_switch_at,
@@ -1497,7 +1534,12 @@ impl Equipment for IdealHvac {
             self.descriptor().id,
         )?;
         self.thermostat_fsm.runtime_setpoints = decoded.runtime_setpoints;
+        self.ideal_capacity_mode = decoded.ideal_capacity_mode;
+        self.use_ideal_cached = decoded.used_ideal_capacity;
         self.ideal_capacity_w = decoded.ideal_capacity_w;
+        self.last_delivered_capacity_w = decoded.delivered_capacity_w;
+        self.last_fan_heat_w = decoded.fan_heat_w;
+        self.last_operating_mode = decoded.operating_mode;
         self.current_target_c = decoded.current_target_c;
         self.thermostat_fsm.mode = decoded.mode;
         self.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
@@ -1518,57 +1560,18 @@ impl Equipment for IdealHvac {
         let _ = self.control_error.take();
         self.thermostat_fsm
             .restore_hysteresis(decoded.thermostat_hysteresis_c)?;
-        // Rebuild the restore-instant output from the persisted values,
-        // mirroring `step_inner()`. `ideal_capacity_w` is scaled by the
-        // persisted runtime `ctrl_load_fraction` (and gated by static
-        // `space_fraction <= 0.0`) so `thermal_output_w`, `sensible_cooling_w`,
-        // `latent_cooling_w`, and `operating_mode` match the delivered
-        // capacity of the step that produced this checkpoint. Fan waste heat
-        // is recomputed from the restored coil capacity and config so the net
-        // thermal output matches the source step; electric fan power is not
-        // checkpointed and publishes as 0. The restored output satisfies
-        // `validate_core_contract`.
-        let mut delivered_w = if self.space_fraction <= 0.0 || self.ctrl_load_fraction <= 0.0 {
-            0.0
-        } else {
-            let scaled = decoded.ideal_capacity_w * self.ctrl_load_fraction;
-            if scaled == 0.0 { 0.0 } else { scaled }
-        };
-        // Same net-sensible inversion as `step_inner()`: the persisted signal
-        // is net served-zone sensible cooling, so the restored gross capacity
-        // (and the flows derived from it below) mirrors the step that saved
-        // this checkpoint.
-        delivered_w = self.invert_ideal_cooling_capacity_w(delivered_w);
-        if self.use_ideal_cached
-            && delivered_w.abs() > 0.0
-            && delivered_w.abs() < self.capacity_min_w
-        {
-            delivered_w = delivered_w.signum() * self.capacity_min_w;
-        }
-        // In ideal-capacity mode the step uses the rated EIR directly, so the
-        // restored fan heat mirrors the source step bit-for-bit without a
-        // schema change.
-        let restored_fan_heat_w = self.fan_power_w_for_capacity(delivered_w, self.rated_eir);
-        let declared_standby = self.space_fraction <= 0.0 && self.ctrl_load_fraction > 0.0;
-        let restored_mode = if declared_standby {
-            OperatingMode::Standby
-        } else {
-            match (decoded.mode, delivered_w) {
-                // Mirror the step's mode mapping with the un-checkpointed fan
-                // power at 0: an active thermostat mode with zero delivered
-                // capacity resolves to `Standby` rather than `Off`, so
-                // `update_control` and the published output agree on the
-                // restore-instant state.
-                (ThermostatMode::Heating, c) if c > 0.0 => OperatingMode::Heating,
-                (ThermostatMode::Cooling, c) if c < 0.0 => OperatingMode::Cooling,
-                (ThermostatMode::Deadband, c) if c > 0.0 => OperatingMode::Heating,
-                (ThermostatMode::Deadband, c) if c < 0.0 => OperatingMode::Cooling,
-                (ThermostatMode::Deadband, _) => OperatingMode::Off,
-                (_, _) => OperatingMode::Standby,
-            }
-        };
-        let (thermal_w, sensible_cooling_w, latent_cooling_w) =
-            Self::thermal_flows_for_delivered(delivered_w, self.shr, restored_fan_heat_w);
+        // Rebuild the restore-instant output from the source step's persisted
+        // delivered capacity, fan heat, and operating mode. Persisting the
+        // final served values instead of re-deriving them from
+        // `ideal_capacity_w` keeps both ideal and curve-corrected non-ideal
+        // steps (and partial bus availability) bit-for-bit without assuming
+        // which path the source step took. Electric fan power is transient and
+        // publishes as 0; the restored output satisfies `validate_core_contract`.
+        let (thermal_w, sensible_cooling_w, latent_cooling_w) = Self::thermal_flows_for_delivered(
+            decoded.delivered_capacity_w,
+            self.shr,
+            decoded.fan_heat_w,
+        );
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(0.0)),
@@ -1579,7 +1582,7 @@ impl Equipment for IdealHvac {
                 latent_cooling_w,
             },
             state: CoreState {
-                operating_mode: Some(restored_mode),
+                operating_mode: Some(decoded.operating_mode),
                 soc: None,
                 speed_index: None,
                 setpoint_c: Some(decoded.current_target_c),
@@ -2281,7 +2284,35 @@ mod tests {
         assert!(
             message.contains("IdealHvac")
                 && message.contains("blob=1")
-                && message.contains("expected=2"),
+                && message.contains("expected=3"),
+            "the refusal must name the equipment and both versions: {message}"
+        );
+    }
+
+    /// A v2 checkpoint was persisted before cooling requests switched to
+    /// net-sensible inversion and target filtering; the loader must refuse it
+    /// rather than silently reinterpreting the saved request under new physics.
+    #[test]
+    fn checkpoint_gate_refuses_v2_payload_after_net_sensible_semantic_change() {
+        let mut cfg = config("IH");
+        cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
+        cfg.test_extras_mut().insert("shr".into(), 0.75.into());
+        let environment = env(28.0, 300, 0);
+        let mut source = IdealHvac::new(cfg.clone());
+        source.init(&cfg, &environment).unwrap();
+        let mut state = source.save_state().unwrap();
+        state[..4].copy_from_slice(&2u32.to_le_bytes());
+
+        let mut restored = IdealHvac::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        let err = restored
+            .load_state(&state)
+            .expect_err("a v2 IdealHvac checkpoint must be refused by the v3 loader");
+        let message = err.to_string();
+        assert!(
+            message.contains("IdealHvac")
+                && message.contains("blob=2")
+                && message.contains("expected=3"),
             "the refusal must name the equipment and both versions: {message}"
         );
     }
@@ -2420,12 +2451,10 @@ mod tests {
         (restored_thermal, restored_sensible, restored_latent)
     }
 
-    /// A restored checkpoint republishes the same sensible/latent split the
-    /// step would have: the persisted `ideal_capacity_w` is net served-zone
-    /// sensible cooling, so both sides invert it to gross coil capacity with
-    /// the clamped `shr` before deriving flows, reproducing `step_inner()`'s
-    /// cooling flows bit-for-bit, while heating and zero-capacity (sequential
-    /// hold-off) restores publish neither.
+    /// A restored checkpoint republishes the source step's sensible/latent
+    /// split bit-for-bit. The source step inverted its net served-zone sensible
+    /// request to gross coil capacity with the clamped `shr`; heating and
+    /// zero-capacity sequential hold-off restore without cooling flows.
     #[test]
     fn restored_checkpoint_flows_match_the_restored_capacity_and_shr() {
         // factor = shr (zero fan power): gross = capacity / factor.
@@ -2454,10 +2483,10 @@ mod tests {
         );
     }
 
-    /// A restored checkpoint scales armed `ideal_capacity_w` by the persisted
-    /// runtime `ctrl_load_fraction` before the net-sensible inversion derives
-    /// thermal, sensible, and latent flows so DR curtailment and occupant
-    /// load limiting match the source step bit-for-bit.
+    /// The source step scales its armed request by `ctrl_load_fraction` before
+    /// net-sensible inversion, and the checkpoint preserves the resulting
+    /// thermal, sensible, and latent flows under DR curtailment and occupant
+    /// load limiting bit-for-bit.
     #[test]
     fn restored_checkpoint_flows_scale_with_runtime_load_fraction() {
         let factor = 0.75f64;
@@ -2485,16 +2514,23 @@ mod tests {
     }
 
     /// A checkpoint saved from a step with `shr < 1.0`, fan power, and
-    /// non-unity EIR restores the exact restore-instant flows and operating
-    /// mode: `load_state` applies the same net-sensible inversion and fan-heat
-    /// derivation as `step_inner()` with zero checkpoint schema churn, in
-    /// cooling and heating alike.
+    /// non-unity EIR restores the exact source-step flows and operating mode
+    /// in cooling and heating, including delivery scaled by partial bus availability.
     #[test]
     fn restored_checkpoint_matches_the_step_with_shr_and_fan_power() {
         let rated_eir = 0.5;
         let cfg = ideal_cooling_config(0.8, 200.0, rated_eir);
-        for (zone_temp_c, capacity_w) in [(30.0, -10_000.0), (10.0, 5_000.0)] {
-            let environment = env(zone_temp_c, 300, 0);
+        for (zone_temp_c, capacity_w, availability) in [
+            (30.0, -10_000.0, 1.0),
+            (10.0, 5_000.0, 1.0),
+            (30.0, -10_000.0, 0.5),
+        ] {
+            let mut environment = env(zone_temp_c, 300, 0);
+            if availability < 1.0 {
+                environment.grid.voltage_pu = 0.0;
+                environment.grid.island_bus_voltage_pu = Some(1.0);
+                environment.grid.main_energized_fraction = availability;
+            }
             let mut eq = IdealHvac::new(cfg.clone());
             eq.init(&cfg, &environment).unwrap();
             eq.update_control(&environment);
@@ -2529,7 +2565,7 @@ mod tests {
                 gross + gross.abs() * rated_eir * fan_power_ratio
             } else {
                 capacity_w + capacity_w * rated_eir * fan_power_ratio
-            };
+            } * availability;
             let restored_thermal = restored_flows.thermal_output_w.unwrap();
             assert!(
                 (restored_thermal - expected_thermal_w).abs() < 1e-9,
@@ -2560,6 +2596,108 @@ mod tests {
                     "the shr and fan power inversion must have reshaped the persisted signal"
                 );
             }
+        }
+    }
+
+    /// Leaving ideal mode before a checkpoint must not make restore reinterpret
+    /// the saved request with ideal inversion or rated rather than curve-corrected
+    /// EIR, and the runtime mode override must survive for subsequent steps.
+    #[test]
+    fn checkpoint_restore_preserves_non_ideal_delivery_after_leaving_ideal_mode() {
+        let mut typed = ideal_cooling_config(0.8, 200.0, 1.0)
+            .typed::<crate::IdealHvacConfig>()
+            .unwrap()
+            .clone();
+        typed.eir_biquadratic_coeffs = Some("[[2,0,0,0,0,0]]".to_string());
+        let cfg = typed_config(typed);
+        for (label, zone_temp_c, request_w, expected_thermal_w, expected_mode) in [
+            (
+                "cooling",
+                30.0,
+                -10_000.0,
+                -9_600.0,
+                hares_types::OperatingMode::Cooling,
+            ),
+            (
+                "heating",
+                10.0,
+                10_000.0,
+                10_400.0,
+                hares_types::OperatingMode::Heating,
+            ),
+        ] {
+            let environment = env(zone_temp_c, 300, 0);
+            let mut eq = IdealHvac::new(cfg.clone());
+            eq.init(&cfg, &environment).unwrap();
+            eq.update_control(&environment);
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacityModeOverride {
+                mode: hares_types::IdealCapacityMode::Off,
+            })
+            .unwrap();
+            eq.update_control(&environment);
+            assert_eq!(eq.ideal_target(), None, "{label}");
+
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            let expected = eq.core_output().flows.clone();
+            assert_eq!(
+                expected.thermal_output_w,
+                Some(expected_thermal_w),
+                "{label}: the non-ideal step must use rated coil capacity and twice-rated EIR fan heat"
+            );
+            let state = eq.save_state().unwrap();
+
+            let mut restored = IdealHvac::new(cfg.clone());
+            restored.init(&cfg, &environment).unwrap();
+            restored.load_state(&state).unwrap();
+            assert_eq!(
+                restored.core_output().flows.thermal_output_w,
+                expected.thermal_output_w,
+                "{label}: restore must preserve the source step's curve-corrected fan-inclusive output"
+            );
+            assert_eq!(
+                restored.core_output().flows.sensible_cooling_w,
+                expected.sensible_cooling_w,
+                "{label}: restore must preserve the source step's sensible cooling flow"
+            );
+            assert_eq!(
+                restored.core_output().flows.latent_cooling_w,
+                expected.latent_cooling_w,
+                "{label}: restore must preserve the source step's latent cooling flow"
+            );
+            assert_eq!(
+                restored.core_output().state.operating_mode,
+                Some(expected_mode),
+                "{label}: restore must preserve the source step's operating mode"
+            );
+
+            // The runtime override persists, so the next step stays non-ideal
+            // instead of reverting to the configuration's ideal mode.
+            assert_eq!(restored.update_control(&environment), expected_mode);
+            assert_eq!(restored.ideal_target(), None, "{label}");
+            let mut restored_ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            restored
+                .step(&environment, Duration::from_secs(60), &mut restored_ports)
+                .unwrap();
+            assert_eq!(
+                restored.core_output().flows.thermal_output_w,
+                Some(expected_thermal_w),
+                "{label}: the restored unit must keep the runtime non-ideal mode on its next step"
+            );
         }
     }
 

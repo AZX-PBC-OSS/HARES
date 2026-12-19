@@ -2082,24 +2082,15 @@ fn partial_fraction_room_ac_conserves_served_cooling_and_moisture() {
             partial_m_dot_inf > 0.0,
             "the ResStock home must exercise the semi-implicit moisture branch"
         );
-        let config = HumiditySolverConfig::default();
         let full_zone_after = &full.latest_env().zones[0];
-        let full_rho = moist_air_density_kg_m3(
+        let full_total_latent_w = total_latent_w_from_humidity_change(
+            &pre_full,
+            full_zone_after,
             pressure_pa,
-            full_zone_after.temperature_c,
-            pre_full.humidity_ratio,
+            dt_s,
+            full_m_dot_inf,
+            full_w_outdoor,
         );
-        let full_m_eff = full_rho * pre_full.volume_m3 * config.moisture_buffering_multiplier;
-        let full_c_eff = config.h_fg_j_kg * full_m_eff;
-        let full_alpha = full_m_dot_inf * dt_s / full_m_eff;
-        let full_q_inf_latent_w =
-            full_m_dot_inf * config.h_fg_j_kg * (full_w_outdoor - pre_full.humidity_ratio);
-        let full_total_latent_w = ((full_zone_after.humidity_ratio * (1.0 + full_alpha)
-            - pre_full.humidity_ratio
-            - full_alpha * full_w_outdoor)
-            * full_c_eff
-            / dt_s)
-            + full_q_inf_latent_w;
         let common_non_hvac_latent_w = full_total_latent_w - full_latent - full_payload_latent_w;
 
         let partial_zone_after = &partial.latest_env().zones[0];

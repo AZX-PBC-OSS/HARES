@@ -317,9 +317,10 @@ is delivered through the ideal cooling coil's `10 C` supply air state
 sensible request fixes the supply mass flow from the zone-to-supply
 temperature difference, and any zone humidity above the `10 C` saturated
 humidity ratio condenses at `LATENT_HEAT_VAPORISATION_0C_J_KG`. The step
-pipeline writes the latent share to the thermal port and the matching
-moisture mass flow to the zone humidity port before the observer snapshot
-advance, so both `HumiditySolver` branches conserve moisture exactly. A
+pipeline writes the latent share to the thermal port and, when a matching
+declared humidity accumulator is present, the matching moisture mass flow to
+the zone humidity port before the observer snapshot advance, so both
+`HumiditySolver` branches conserve moisture exactly. A
 heating residual or dry zone carries no latent. A zone at or below
 `10 C + 1e-5 K` receives neither sensible nor latent residual cooling, and
 non-finite or invalid cooling-zone state fails closed to zero delivery.
@@ -4945,22 +4946,33 @@ nets coil sensible cooling, economizer free-cooling credit `E`, and blower
 plus outdoor-air fan shaft heat `H` (stage blower power follows the cubic
 affinity law). Single-speed and below-low cycling solve the piecewise
 linear inverse with the single-speed and multi-stage cap-versus-startup
-orders preserved; variable-speed ideal selects its bracket from signed
-stage endpoints and solves the free-cooling or DX branch; discrete
-multi-stage ideal partitions at the capacity ceiling and economizer
+orders preserved; variable-speed ideal solves the exact bracket root of the
+piecewise delivery equation `N(f) = request` with interpolated bracket
+capacity `T = b(f)` clamped to the capacity ceiling, covering free-cooling,
+capped, and DX-plus-economizer pieces, selecting the lowest-stage root on a
+non-monotonic bracket and saturating at the reachable bracket maximum;
+discrete multi-stage ideal partitions at the capacity ceiling and economizer
 crossing and solves the exact quadratic on the DX-plus-economizer segment.
 The solver reuses stack-bounded stage `CoilResult` values, previews startup
 without mutating the timer, and preserves the post-economizer compressor
 runtime fraction for crankcase suppression and the companion interlock.
 `IdealHvac` applies the same net-sensible inversion
-(`shr - rated_eir * fan_power_ratio`) in both `step_inner` and `load_state`,
-so checkpoint restore uses the step's SHR and fan-heat accounting when it
-reconstructs coil capacity. `save_state` applies the same target-direction
-filter as the step, so a request suppressed to zero by the comfort target
-restores as zero. At the default
-`shr = 1.0, fan_power_ratio = 0.0` the factor is exactly one and the
-legacy path is 0-ULP unchanged. `AC_CHECKPOINT_VERSION` stays `7` and
-`IDEAL_HVAC_CHECKPOINT_VERSION` stays `2`.
+(`shr - rated_eir * fan_power_ratio`) in `step_inner` for ideal-capacity
+cooling, and `THERMAL_OUTPUT_W` is fan-inclusive (`coil_w + fan_heat_w` in
+`thermal_flows_for_delivered`). `save_state` applies the same
+target-direction filter as the step, so a request suppressed to zero by the
+comfort target restores as zero. `IdealHvac` checkpoints carry the source
+step's delivered coil capacity, fan heat, operating mode, and runtime
+ideal-capacity mode, so restore reproduces the source step's sensible and
+latent split and fan-heat accounting bit-for-bit for both ideal and
+curve-corrected non-ideal steps instead of re-deriving output from an armed
+request. Because the
+persisted cooling request changed from gross coil capacity to
+target-filtered net-sensible served-zone demand and the checkpoint now
+carries the delivered step output and mode, `IdealHvac` checkpoints advance
+from version `2` to `3`; at the default `shr = 1.0, fan_power_ratio = 0.0`
+the inversion factor is exactly one and the legacy path is 0-ULP unchanged.
+`AC_CHECKPOINT_VERSION` stays `7`.
 
 ## Room AC nameplate ratings include the fans, so the separate blower defaults to zero
 
@@ -5485,3 +5497,14 @@ diagnostics snapshot
 with the declared-R movement (first step `zone1_temp_c` 17.9885 to
 17.9886, `zone2_temp_c` -4.0957 to -4.0977, `opaque_solar_lwr_w`
 -10145.5 to -10145.9 W).
+
+## PermanentSpa direct loads fail closed
+
+A standalone HPXML `PermanentSpa` resolves its own `Pumps/Pump` and `Heater`
+annual loads, while a spa referencing a pool through `AttachedToPool`
+inherits the pool's resolved loads. A spa that declares both
+`AttachedToPool` and direct loads is rejected fail-closed, and any declared
+pump or heater whose annual load cannot be resolved is rejected rather than
+skipped so a usable sibling cannot mask it. A direct-load failure reports
+the direct-load path and system identifier instead of blaming an absent
+`AttachedToPool`.

@@ -20,23 +20,36 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   invert signed post-DSE served-zone net sensible `IdealCapacity` demand
   piecewise across single-speed, variable-speed, and discrete multi-stage
   ideal modes with the cubic blower affinity law and the post-economizer
-  compressor runtime fraction preserved. Room AC no longer adds a phantom
+  compressor runtime fraction preserved; variable-speed ideal solves the
+  exact bracket root of `N(f) = request` with `T = b(f)` rather than
+  interpolating endpoint capacities. Room AC no longer adds a phantom
   separate blower draw by default: the typed config's optional SI
   `fan_power_w_per_m3_s` defaults to zero because EER/CEER nameplate ratings
   already include the fans, and an explicit validated override remains
   available without Python API or stub changes. `CHECKPOINT_VERSION` stays
   `36`, `AC_CHECKPOINT_VERSION` stays `7`, and
-  `IDEAL_HVAC_CHECKPOINT_VERSION` stays `2`; `DefaultsDigest` is unchanged.
-  `IdealHvac` checkpoints also preserve target-direction hold-off instead of
-  restoring a suppressed opposite-sign request as delivered heating or
-  cooling. All 13 Rust OCHRE parity fixtures and the Python 48 h trace are
-  unchanged, eight cooling-active `frame_golden` manifests are recaptured, and the four
-  zero-cooling manifests stay bitwise identical. The numeric log is in
+  `IDEAL_HVAC_CHECKPOINT_VERSION` advances from `2` to `3` because restored
+  cooling requests switched from gross coil capacity to target-filtered
+  net-sensible served-zone demand and checkpoints now carry the source step's
+  delivered capacity, fan heat, operating mode, and runtime ideal-capacity
+  mode so restore reproduces both ideal and curve-corrected non-ideal steps;
+  `DefaultsDigest` is unchanged. `IdealHvac` checkpoints also preserve
+  target-direction hold-off instead of restoring a suppressed opposite-sign
+  request as delivered heating or cooling, and `IdealHvac` `THERMAL_OUTPUT_W`
+  is fan-inclusive (`coil_w + fan_heat_w`). All 13 Rust OCHRE parity fixtures and the Python
+  48 h trace are unchanged, eight cooling-active `frame_golden` manifests
+  are recaptured, and the four zero-cooling manifests stay bitwise
+  identical in the default `compare-all` run (`-F dst` selects only
+  `full_year_900s_dst`). The numeric log is in
   [docs/python.md](docs/python.md) under "Numeric changes" and the physics
   rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
 
 - Fixed: HPXML standalone `PermanentSpa` resolution accepts direct
   `Pumps/Pump` and `Heater` annual loads instead of requiring
+  `AttachedToPool`, and fails closed on a spa that declares both
+  `AttachedToPool` and direct loads, rejects any declared pump or heater
+  whose annual load cannot be resolved rather than letting a usable sibling
+  mask it, and reports direct-load failures without blaming the absent
   `AttachedToPool`. A spa with no resolvable direct or referenced load still
   fails closed instead of silently dropping its equipment.
 

@@ -57,7 +57,8 @@ use super::default_curves::BiquadraticCurveSource;
 use super::heat_pump::mini_split_fallback_capacity_ratios;
 use super::hvac_core::{BiquadraticStageEvaluation, MAX_SPEEDS};
 use super::ideal_cooling::{
-    IdealCoolingInputs, IdealCoolingMode, IdealCoolingStage, solve_ideal_cooling,
+    IdealCoolingInputs, IdealCoolingMode, IdealCoolingOutcome, IdealCoolingStage,
+    solve_ideal_cooling,
 };
 use super::latent_degradation::compute_coil_ao_by_stage;
 use super::speed_control::{SpeedSelection, interpolate_speed_stages};
@@ -386,10 +387,10 @@ struct PerformanceResult {
 
 /// The coil's resolved operating point at the current conditions: the
 /// selected stage bracket, the entering-air psychrometrics, and the
-/// curve-corrected steady capacity. Resolved once by the committing
-/// `calculate_performance` and by the ideal delivery predicate, so a curve
-/// that clamps all available cooling to zero suppresses both together instead
-/// of only the step.
+/// curve-corrected steady capacity. The committing `calculate_performance`
+/// and the non-ideal delivery predicate share this resolution, so a curve
+/// that clamps the selected cooling bracket to zero suppresses both together
+/// instead of only the step.
 struct CoilCapacityPoint {
     speed_index: usize,
     eval_speed_frac: f64,
@@ -421,12 +422,6 @@ struct CoilCapacityPoint {
     /// variable-speed ideal path (clamped to the capacity ceiling). `None`
     /// when the variable-speed ideal path has no positive-net solution.
     selected_ideal_total_before_startup_w: Option<f64>,
-    /// Delivered pre-DSE net sensible cooling at the selected ideal operating
-    /// point [W]; zero when no positive-net ideal solution exists.
-    net_sensible_steady_w: f64,
-    /// Largest positive pre-DSE net sensible cooling reachable at the current
-    /// conditions in ideal mode [W]; zero when none is reachable.
-    ideal_max_net_sensible_w: f64,
     /// Full-on blended blower power for the selected variable-speed ideal
     /// operating point [W], overriding the cubic-of-blended-flow fan read so
     /// the inversion's linear stage fan blend reaches the metered fan draw.
@@ -439,6 +434,26 @@ struct CoilCapacityPoint {
     /// mid-bracket or at or above the top stage. `None` for every other path.
     discrete_stage_blend: Option<DiscreteStageBlend>,
     high_side_clamped: bool,
+}
+
+/// What an ideal cooling evaluation is asked to resolve: the maximum
+/// reachable net-sensible delivery when previewing a call, or a specific
+/// positive pre-DSE net-sensible cooling demand.
+#[derive(Clone, Copy, Debug)]
+enum IdealCoolingPreview {
+    Reachability,
+    Request { pre_dse_w: f64 },
+}
+
+/// Shared step conditions for one ideal cooling evaluation.
+#[derive(Clone, Copy)]
+struct IdealCoolingConditions<'a> {
+    env: &'a EnvironmentState,
+    zone: &'a hares_types::ZoneState,
+    zone_wb_c: f64,
+    num_speeds: usize,
+    source_temp_c: f64,
+    damper_position_fraction: f64,
 }
 
 /// Stack-bounded stage evaluation for the ideal cooling inversion: one
@@ -1898,22 +1913,8 @@ impl CoolingCore {
         // `TempLim` gate), the cold floor below (the `TempLowLim` gate) and
         // the dew-point ceiling (the `DPTempLim` gate) each drop the damper
         // to `OutAirMinFrac` with the economizer off.
-        if let Some(econ) = &self.economizer {
-            let outdoor_temp_c = env.weather.outdoor_temp_c;
-            let outdoor_dew_point_c = hares_physics::psychrometrics::dew_point(
-                env.weather.outdoor_humidity_ratio,
-                env.weather.pressure_pa(),
-            );
-            let lockout = econ.damper.locked_out(outdoor_temp_c, outdoor_dew_point_c);
-            let free_cooling = self.operating_mode == OperatingMode::Cooling
-                && !lockout
-                && outdoor_temp_c < econ.changeover_setpoint_c;
-            self.damper_position_fraction = if free_cooling {
-                1.0
-            } else {
-                econ.minimum_position_fraction
-            };
-        }
+        self.damper_position_fraction =
+            self.economizer_damper_position(env, self.operating_mode == OperatingMode::Cooling);
 
         self.operating_mode
     }
@@ -2788,16 +2789,152 @@ impl CoolingCore {
         })
     }
 
+    /// Evaluate the ideal stage ladder, full-on economizer terms, and exact
+    /// net-sensible inverse at the committing startup state. Returns both the
+    /// stage evaluation and the solver outcome so committing resolution can
+    /// reuse the stage coils.
+    fn evaluate_ideal_cooling_outcome(
+        &self,
+        conditions: IdealCoolingConditions<'_>,
+        dt_min: f64,
+        preview: IdealCoolingPreview,
+    ) -> crate::Result<(IdealStageEvaluation, IdealCoolingOutcome)> {
+        let eval = self.evaluate_ideal_cooling_stages(
+            conditions.env,
+            conditions.zone,
+            conditions.zone_wb_c,
+            conditions.num_speeds,
+            conditions.source_temp_c,
+        )?;
+        let (economizer_credit_w, oa_fan_power_w) = self.ideal_full_on_economizer_terms(
+            conditions.zone,
+            conditions.env,
+            conditions.damper_position_fraction,
+        );
+        let startup_multiplier = self.preview_startup_multiplier(dt_min, true);
+        let speed_control_mode = self.hvac.config.speed_control_mode;
+        let mode = if speed_control_mode == SpeedControlMode::VariableSpeedIdeal {
+            IdealCoolingMode::VariableSpeed
+        } else if speed_control_mode.is_discrete_multi_stage() && conditions.num_speeds > 1 {
+            IdealCoolingMode::Discrete
+        } else {
+            IdealCoolingMode::SingleSpeed
+        };
+        let request_w = match preview {
+            IdealCoolingPreview::Reachability => 0.0,
+            IdealCoolingPreview::Request { pre_dse_w } => pre_dse_w,
+        };
+        let outcome = solve_ideal_cooling(&IdealCoolingInputs {
+            stages: &eval.stages[..eval.count],
+            mode,
+            request_w,
+            startup_multiplier,
+            economizer_credit_w,
+            oa_fan_power_w,
+            max_capacity_fraction: self.hvac.control.max_capacity_fraction,
+        });
+        Ok((eval, outcome))
+    }
+
+    /// Evaluate one ideal cooling preview without mutating runtime state. An
+    /// unreadable served zone or coil failure fails closed as `None`.
+    fn evaluate_ideal_cooling_preview(
+        &self,
+        env: &EnvironmentState,
+        preview: IdealCoolingPreview,
+    ) -> Option<IdealCoolingOutcome> {
+        let zone_id = self.hvac.config.served_zone().ok()?;
+        let zone = lookup_zone(env, zone_id).ok()?;
+        let zone_wb_c =
+            hares_physics::psychrometrics::zone_wet_bulb_c(zone, env.weather.pressure_pa());
+        if !zone_wb_c.is_finite() {
+            return None;
+        }
+        let num_speeds = self.hvac.config.cooling_capacities_w.len().max(1);
+        let source_temp_c = self.source_temp.compute(env);
+        let cooling_call = if self.preview_thermostat_mode.is_some() {
+            self.preview_thermostat_mode == Some(ThermostatMode::Cooling)
+        } else if self.step_cooling_call {
+            true
+        } else {
+            self.operating_mode == OperatingMode::Cooling
+        };
+        let damper_position_fraction = self.economizer_damper_position(env, cooling_call);
+        let dt_min = env.time_step_secs() / 60.0;
+        self.evaluate_ideal_cooling_outcome(
+            IdealCoolingConditions {
+                env,
+                zone,
+                zone_wb_c,
+                num_speeds,
+                source_temp_c,
+                damper_position_fraction,
+            },
+            dt_min,
+            preview,
+        )
+        .ok()
+        .map(|(_, outcome)| outcome)
+    }
+
+    /// Whether the ideal coil can reach positive net-sensible delivery at the
+    /// current conditions without a solved request.
+    fn ideal_cooling_reachable(&self, env: &EnvironmentState) -> bool {
+        self.evaluate_ideal_cooling_preview(env, IdealCoolingPreview::Reachability)
+            .is_some_and(|outcome| outcome.max_net_sensible_w > 0.0)
+    }
+
+    fn ideal_cooling_request_delivers(
+        &self,
+        env: &EnvironmentState,
+        solved_capacity_w: f64,
+    ) -> bool {
+        let pre_dse_net_sensible_w = self.hvac.pre_dse_capacity_w(solved_capacity_w);
+        if pre_dse_net_sensible_w >= -f64::EPSILON {
+            return false;
+        }
+        self.evaluate_ideal_cooling_preview(
+            env,
+            IdealCoolingPreview::Request {
+                pre_dse_w: -pre_dse_net_sensible_w,
+            },
+        )
+        .and_then(|outcome| outcome.solution)
+        .is_some_and(|solution| solution.net_sensible_w > 0.0)
+    }
+
+    /// The damper position for a cooling call under the current outdoor
+    /// conditions. Preview and committing control share this pure decision so
+    /// an opening or closing changeover cannot leave delivery evaluation on
+    /// the previous step's position.
+    fn economizer_damper_position(&self, env: &EnvironmentState, cooling_call: bool) -> f64 {
+        let Some(econ) = &self.economizer else {
+            return 0.0;
+        };
+        let outdoor_temp_c = env.weather.outdoor_temp_c;
+        let outdoor_dew_point_c = hares_physics::psychrometrics::dew_point(
+            env.weather.outdoor_humidity_ratio,
+            env.weather.pressure_pa(),
+        );
+        let lockout = econ.damper.locked_out(outdoor_temp_c, outdoor_dew_point_c);
+        if cooling_call && !lockout && outdoor_temp_c < econ.changeover_setpoint_c {
+            1.0
+        } else {
+            econ.minimum_position_fraction
+        }
+    }
+
     /// The full-on economizer free-cooling credit and outdoor-air fan power at
-    /// the step's damper position, before the part-load ratio scales both.
+    /// the evaluated damper position, before the part-load ratio scales both.
     fn ideal_full_on_economizer_terms(
         &self,
         zone: &hares_types::ZoneState,
         env: &EnvironmentState,
+        damper_position_fraction: f64,
     ) -> (f64, f64) {
         match &self.economizer {
             Some(econ) => {
-                let oa_flow_m3_s = self.damper_position_fraction * econ.damper.design_oa_flow_m3_s;
+                let oa_flow_m3_s = damper_position_fraction * econ.damper.design_oa_flow_m3_s;
                 let credit_w = if oa_flow_m3_s > 0.0 {
                     let rho = hares_physics::air_properties::moist_air_density_kg_m3(
                         env.weather.pressure_pa(),
@@ -2864,9 +3001,11 @@ impl CoolingCore {
     /// Resolve the coil's operating point at the current conditions. Pure:
     /// reads `&self` and the environment and mutates nothing (the runtime
     /// writes the committing pass needs are returned for it to apply). The
-    /// committing `calculate_performance` and the ideal delivery predicate
-    /// share this one resolution, so a curve that clamps all available cooling
-    /// to zero suppresses both together instead of only the step.
+    /// committing `calculate_performance` and the non-ideal delivery predicate
+    /// share this resolution, so a curve that clamps the selected cooling
+    /// bracket to zero suppresses both together instead of only the step.
+    /// Ideal previews use `evaluate_ideal_cooling_preview` with their explicit
+    /// reachability or solved-request input.
     fn resolve_coil_capacity_point(
         &self,
         env: &EnvironmentState,
@@ -2973,38 +3112,21 @@ impl CoolingCore {
         // the selected bracket's stage coils for `calculate_performance`.
         let mut ideal_eval = None;
         let mut ideal_outcome = None;
-        if self.use_ideal {
-            let eval = self.evaluate_ideal_cooling_stages(
-                env,
-                zone,
-                zone_wb_c,
-                num_speeds,
-                source_temp_c,
+        if ideal_request_active {
+            let (eval, outcome) = self.evaluate_ideal_cooling_outcome(
+                IdealCoolingConditions {
+                    env,
+                    zone,
+                    zone_wb_c,
+                    num_speeds,
+                    source_temp_c,
+                    damper_position_fraction: self.damper_position_fraction,
+                },
+                dt_min,
+                IdealCoolingPreview::Request {
+                    pre_dse_w: -pre_dse_ideal_net_sensible_w,
+                },
             )?;
-            let (economizer_credit_w, oa_fan_power_w) =
-                self.ideal_full_on_economizer_terms(zone, env);
-            let startup_multiplier = self.preview_startup_multiplier(dt_min, ideal_request_active);
-            let mode = if is_variable_speed {
-                IdealCoolingMode::VariableSpeed
-            } else if is_discrete_speed_mode && num_speeds > 1 {
-                IdealCoolingMode::Discrete
-            } else {
-                IdealCoolingMode::SingleSpeed
-            };
-            let request_w = if ideal_request_active {
-                -pre_dse_ideal_net_sensible_w
-            } else {
-                0.0
-            };
-            let outcome = solve_ideal_cooling(&IdealCoolingInputs {
-                stages: &eval.stages[..eval.count],
-                mode,
-                request_w,
-                startup_multiplier,
-                economizer_credit_w,
-                oa_fan_power_w,
-                max_capacity_fraction: self.hvac.control.max_capacity_fraction,
-            });
             ideal_eval = Some(eval);
             ideal_outcome = Some(outcome);
         }
@@ -3244,17 +3366,19 @@ impl CoolingCore {
             )
         };
 
-        let precomputed_coils = ideal_eval.as_ref().and_then(|eval| {
-            let count = eval.count.max(1);
-            let index = speed_index.min(count - 1);
-            let high = (index + 1).min(count - 1);
-            eval.coils[index].map(|coil_lo| {
-                let coil_hi = if eval_speed_frac > 0.0 && high > index {
-                    eval.coils[high]
-                } else {
-                    None
-                };
-                (coil_lo, coil_hi)
+        let precomputed_coils = ideal_solution.and_then(|_| {
+            ideal_eval.as_ref().and_then(|eval| {
+                let count = eval.count.max(1);
+                let index = speed_index.min(count - 1);
+                let high = (index + 1).min(count - 1);
+                eval.coils[index].map(|coil_lo| {
+                    let coil_hi = if eval_speed_frac > 0.0 && high > index {
+                        eval.coils[high]
+                    } else {
+                        None
+                    };
+                    (coil_lo, coil_hi)
+                })
             })
         });
         let selected_ideal_total_before_startup_w = if is_ideal_variable_speed {
@@ -3267,9 +3391,6 @@ impl CoolingCore {
         } else {
             None
         };
-        let net_sensible_steady_w = ideal_solution.map_or(0.0, |solution| solution.net_sensible_w);
-        let ideal_max_net_sensible_w =
-            ideal_outcome.map_or(0.0, |outcome| outcome.max_net_sensible_w);
 
         Ok(CoilCapacityPoint {
             speed_index,
@@ -3289,8 +3410,6 @@ impl CoolingCore {
             is_ideal_discrete,
             ideal_max_capacity_w,
             selected_ideal_total_before_startup_w,
-            net_sensible_steady_w,
-            ideal_max_net_sensible_w,
             ideal_blower_fan_power_w,
             precomputed_coils,
             discrete_stage_blend,
@@ -3364,13 +3483,11 @@ impl CoolingCore {
         );
         // OCHRE HVAC.py:445-448 -- clip to rated_max * ext_capacity_frac.
         let capacity_ceiling = steady_capacity_w * self.hvac.control.max_capacity_fraction;
-        // The variable-speed ideal path delivers the solver's requested
+        // The variable-speed ideal path delivers the exact bracket root's
         // capacity: the reselected bracket's curves supply the EIR and PLF
-        // operating point, while the inversion's selected total capacity is
-        // what the coil delivers to meet the net-sensible request. Its ceiling
-        // is the highest stage's curve-corrected maximum, not the selected
-        // bracket's capacity, so a bracket-selection undershoot cannot cap
-        // the delivery below the request. Startup degradation scales the
+        // operating point, while the inversion's selected total capacity
+        // T = startup * min(b(f), cap_pre_startup) is what the coil delivers
+        // to meet the net-sensible request. Startup degradation scales the
         // request exactly as it scales every other path.
         let total_capacity_w = if point.is_ideal_variable_speed {
             let ideal_ceiling =
@@ -3994,7 +4111,7 @@ impl CoolingCore {
             && self.ctrl_load_fraction > 0.0
             && self.dr_duty_cycle > 0.0
             && self.ctrl_power_limit_w > 0.0
-            && self.coil_delivers_cooling(env)
+            && self.ideal_cooling_request_delivers(env, solved_capacity_w)
     }
 
     /// Whether the coil can deliver at the current conditions, resolved through
@@ -4003,14 +4120,11 @@ impl CoolingCore {
     /// non-ideal mode requires positive curve-corrected coil capacity. An
     /// unreadable served zone fails closed. Pure.
     fn coil_delivers_cooling(&self, env: &EnvironmentState) -> bool {
+        if self.use_ideal {
+            return self.ideal_cooling_reachable(env);
+        }
         match self.resolve_coil_capacity_point(env, env.time_step_secs() / 60.0) {
-            Ok(point) => {
-                if self.use_ideal {
-                    point.net_sensible_steady_w > 0.0 || point.ideal_max_net_sensible_w > 0.0
-                } else {
-                    point.steady_capacity_w > 0.0 || point.ideal_max_capacity_w > 0.0
-                }
-            }
+            Ok(point) => point.steady_capacity_w > 0.0 || point.ideal_max_capacity_w > 0.0,
             Err(_) => false,
         }
     }
@@ -4240,6 +4354,183 @@ mod tests {
 
     fn ac_config() -> EquipmentConfig {
         super::typed_ac_test_config(0.33)
+    }
+
+    /// One cooling stage's full-on operating data derived independently from
+    /// the configured stage table, curve coefficients, and fan law rather
+    /// than from the ideal staging helper under test.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct IndependentStage {
+        pub(super) capacity_w: f64,
+        pub(super) shr: f64,
+        pub(super) blower_fan_w: f64,
+    }
+
+    /// Signed net-sensible delivery formula, written independently of the
+    /// production ideal cooling module.
+    pub(super) fn independent_delivery_w(
+        total_capacity_w: f64,
+        shr: f64,
+        economizer_credit_w: f64,
+        fan_heat_w: f64,
+    ) -> f64 {
+        let total = total_capacity_w.max(0.0);
+        let shr = shr.clamp(0.0, 1.0);
+        let credit = economizer_credit_w.max(0.0);
+        shr * (total - credit).max(0.0) + total.min(credit) - fan_heat_w
+    }
+
+    /// Evaluate every configured cooling stage's full-on capacity, coil SHR,
+    /// and cubic blower power from the configured tables and physics.
+    pub(super) fn independent_ideal_stages(
+        env: &EnvironmentState,
+        core: &CoolingCore,
+    ) -> Vec<IndependentStage> {
+        use hares_physics::{
+            air_properties::moist_air_density_kg_m3,
+            biquadratic::biquadratic,
+            psychrometrics::{SPECIFIC_HEAT_DRY_AIR_KJ_KG_K, wet_bulb_from_humidity_ratio},
+        };
+        let zone = &env.zones[0];
+        let rho = moist_air_density_kg_m3(
+            env.weather.pressure_kpa * 1000.0,
+            zone.temperature_c,
+            zone.humidity_ratio.max(0.0),
+        );
+        let source_temp_c = env.weather.outdoor_temp_c;
+        core.hvac
+            .config
+            .cooling_capacities_w
+            .iter()
+            .enumerate()
+            .map(|(index, &nominal_capacity_w)| {
+                let flow_m3_s = core.hvac.airflow_m3_s_for_capacity_w(nominal_capacity_w);
+                let blower_fan_w = core.hvac.fan_power_w(flow_m3_s);
+                let entering_db_c = if flow_m3_s > 0.0 {
+                    let mfr = flow_m3_s * rho;
+                    if mfr > 0.0 {
+                        zone.temperature_c
+                            + blower_fan_w / (mfr * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0)
+                    } else {
+                        zone.temperature_c
+                    }
+                } else {
+                    zone.temperature_c
+                };
+                let entering_wb_c = wet_bulb_from_humidity_ratio(
+                    entering_db_c,
+                    zone.humidity_ratio.max(0.0),
+                    env.weather.pressure_kpa * 1000.0,
+                );
+                let capacity_coeffs = core
+                    .hvac
+                    .config
+                    .biquadratic_coeffs
+                    .get(index * 2)
+                    .copied()
+                    .unwrap_or([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                let raw = biquadratic(&capacity_coeffs, entering_wb_c, source_temp_c).max(0.0);
+                let ff_coeffs = if core.hvac.config.cap_ff_coeffs.len() == 1 {
+                    core.hvac.config.cap_ff_coeffs[0]
+                } else {
+                    core.hvac
+                        .config
+                        .cap_ff_coeffs
+                        .get(index)
+                        .copied()
+                        .unwrap_or([1.0, 0.0, 0.0])
+                };
+                let ff = core.flow_fraction_correction;
+                let flow_ratio = ff_coeffs[0] + ff_coeffs[1] * ff + ff_coeffs[2] * ff * ff;
+                let capacity_w = (nominal_capacity_w * raw * flow_ratio).max(0.0);
+                let ao = if core.coil_ao_by_stage.is_empty() {
+                    10.0
+                } else {
+                    core.coil_ao_by_stage[index.min(core.coil_ao_by_stage.len() - 1)]
+                };
+                let shr = super::calculate_shr(
+                    entering_db_c,
+                    zone.humidity_ratio,
+                    env.weather.pressure_kpa,
+                    capacity_w,
+                    flow_m3_s,
+                    ao,
+                )
+                .expect("independent stage coil solve succeeds")
+                .shr
+                .clamp(0.0, 1.0);
+                IndependentStage {
+                    capacity_w,
+                    shr,
+                    blower_fan_w,
+                }
+            })
+            .collect()
+    }
+
+    /// Full-on economizer credit and outdoor-air fan power derived from the
+    /// configured damper flow and outdoor conditions.
+    pub(super) fn independent_economizer_terms(
+        env: &EnvironmentState,
+        core: &CoolingCore,
+        damper_position_fraction: f64,
+    ) -> (f64, f64) {
+        let Some(economizer) = core.economizer.as_ref() else {
+            return (0.0, 0.0);
+        };
+        let oa_flow_m3_s = damper_position_fraction * economizer.damper.design_oa_flow_m3_s;
+        if oa_flow_m3_s <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let zone = &env.zones[0];
+        let rho = hares_physics::air_properties::moist_air_density_kg_m3(
+            env.weather.pressure_pa(),
+            env.weather.outdoor_temp_c,
+            env.weather.outdoor_humidity_ratio,
+        );
+        let credit_w = (rho
+            * oa_flow_m3_s
+            * hares_physics::constants::CP_DRY_AIR_J_KG_K
+            * (zone.temperature_c - env.weather.outdoor_temp_c))
+            .max(0.0);
+        let oa_fan_w = oa_flow_m3_s * core.hvac.config.fan_power_w_per_m3_s;
+        (credit_w, oa_fan_w)
+    }
+
+    /// Solve `N(f) = request_w` on a variable-speed bracket with no fan heat,
+    /// economizer, startup ramp, or capacity cap, where
+    /// `N(f) = shr(f) * capacity(f)`.
+    pub(super) fn independent_unfanned_variable_root(
+        low: IndependentStage,
+        high: IndependentStage,
+        request_w: f64,
+    ) -> Option<f64> {
+        let c0 = low.capacity_w;
+        let c1 = high.capacity_w - low.capacity_w;
+        let s0 = low.shr;
+        let s1 = high.shr - low.shr;
+        let a = s1 * c1;
+        let b = s0 * c1 + s1 * c0;
+        let c = s0 * c0 - request_w;
+        if a.abs() < 1e-18 {
+            if b.abs() < 1e-18 {
+                return None;
+            }
+            let f = -c / b;
+            return (0.0..=1.0).contains(&f).then_some(f);
+        }
+        let discriminant = b * b - 4.0 * a * c;
+        if discriminant < 0.0 {
+            return None;
+        }
+        let sq = libm::sqrt(discriminant);
+        let q = -0.5 * (b + if b >= 0.0 { sq } else { -sq });
+        let mut roots = [q / a, c / q];
+        roots.sort_by(f64::total_cmp);
+        roots
+            .into_iter()
+            .find(|f| *f >= -1e-12 && *f <= 1.0 + 1e-12)
+            .map(|f| f.clamp(0.0, 1.0))
     }
 
     fn room_ac_config() -> EquipmentConfig {
@@ -6739,15 +7030,8 @@ mod tests {
         core.operating_mode = OperatingMode::Cooling;
         core.use_ideal = true;
         // Pick the net-sensible request that lands Stage 0 cycling at PLR 0.75.
-        let zone = &environment.zones[0];
-        let zone_wb_c =
-            hares_physics::psychrometrics::zone_wet_bulb_c(zone, environment.weather.pressure_pa());
-        let num_speeds = core.hvac.config.cooling_capacities_w.len().max(1);
-        let source_temp_c = core.source_temp.compute(&environment);
-        let eval = core
-            .evaluate_ideal_cooling_stages(&environment, zone, zone_wb_c, num_speeds, source_temp_c)
-            .unwrap();
-        let stage0 = eval.stages[0];
+        let stages = independent_ideal_stages(&environment, &core);
+        let stage0 = stages[0];
         let target_net_w = 0.75 * stage0.capacity_w * stage0.shr;
         core.ideal_capacity_w = -target_net_w;
         core.hvac.runtime.duty_cycle = 1.0;
@@ -6803,29 +7087,17 @@ mod tests {
         ];
         core.operating_mode = OperatingMode::Cooling;
         core.use_ideal = true;
-        // Choose the midpoint of stage 1 and stage 2's net-sensible endpoints
-        // so the solver lands at speed_index 1 / speed_frac 0.5.
-        let zone = &environment.zones[0];
-        let zone_wb_c =
-            hares_physics::psychrometrics::zone_wet_bulb_c(zone, environment.weather.pressure_pa());
-        let num_speeds = core.hvac.config.cooling_capacities_w.len().max(1);
-        let source_temp_c = core.source_temp.compute(&environment);
-        let eval = core
-            .evaluate_ideal_cooling_stages(&environment, zone, zone_wb_c, num_speeds, source_temp_c)
-            .unwrap();
-        let net_1 = crate::hvac::ideal_cooling::delivery_w(
-            eval.stages[1].capacity_w,
-            eval.stages[1].shr,
-            0.0,
-            eval.stages[1].blower_fan_w,
-        );
-        let net_2 = crate::hvac::ideal_cooling::delivery_w(
-            eval.stages[2].capacity_w,
-            eval.stages[2].shr,
-            0.0,
-            eval.stages[2].blower_fan_w,
-        );
-        core.ideal_capacity_w = -0.5 * (net_1 + net_2);
+        // Choose the bracket-1/2 midpoint net-sensible delivery so the exact
+        // solver lands at speed_index 1 / speed_frac 0.5.
+        let stages = independent_ideal_stages(&environment, &core);
+        let low = stages[1];
+        let high = stages[2];
+        let f = 0.5;
+        let blended_capacity_w = (1.0 - f) * low.capacity_w + f * high.capacity_w;
+        let blended_shr = (1.0 - f) * low.shr + f * high.shr;
+        let blended_fan_w = (1.0 - f) * low.blower_fan_w + f * high.blower_fan_w;
+        core.ideal_capacity_w =
+            -independent_delivery_w(blended_capacity_w, blended_shr, 0.0, blended_fan_w);
         core.hvac.runtime.duty_cycle = 1.0;
         core.hvac.runtime.last_speed_index = 0;
         core.hvac.runtime.last_speed_frac = 0.0;
@@ -7008,36 +7280,20 @@ mod tests {
         let mut eq = AirConditioner::new(cfg.clone());
         eq.init(&cfg, &environment).unwrap();
 
-        // Expected bracket from the evaluated curve-corrected stage ladder's
-        // net-sensible endpoints at the current conditions.
-        let zone = &environment.zones[0];
-        let zone_wb_c =
-            hares_physics::psychrometrics::zone_wet_bulb_c(zone, environment.weather.pressure_pa());
-        let num_speeds = eq.core.hvac.config.cooling_capacities_w.len().max(1);
-        let source_temp_c = eq.core.source_temp.compute(&environment);
-        let eval = eq
-            .core
-            .evaluate_ideal_cooling_stages(&environment, zone, zone_wb_c, num_speeds, source_temp_c)
-            .unwrap();
-        let endpoints: Vec<f64> = eval.stages[..eval.count]
-            .iter()
-            .map(|stage| {
-                crate::hvac::ideal_cooling::delivery_w(
-                    stage.capacity_w,
-                    stage.shr,
-                    0.0,
-                    stage.blower_fan_w,
-                )
+        // Expected bracket from the independently derived curve-corrected
+        // stage ladder and exact N(f) = request_w bracket root.
+        let stages = independent_ideal_stages(&environment, &eq.core);
+        let expected = (0..stages.len() - 1)
+            .find_map(|low| {
+                independent_unfanned_variable_root(stages[low], stages[low + 1], request_w)
+                    .map(|frac| (low, frac))
             })
-            .collect();
-        let high = endpoints.partition_point(|&net_w| net_w < request_w);
+            .expect("the request must root inside one curve-corrected bracket");
+        let (low, expected_frac) = expected;
         assert!(
-            (1..endpoints.len()).contains(&high),
-            "the request must sit between two curve-corrected net-sensible endpoints: \
-             capacities={curve_capacities_w:?}, endpoints={endpoints:?}"
+            curve_capacities_w.len() == stages.len(),
+            "the independent ladder must cover every configured stage"
         );
-        let low = high - 1;
-        let expected_frac = (request_w - endpoints[low]) / (endpoints[high] - endpoints[low]);
 
         eq.apply_control(&ControlSignal::IdealCapacity {
             capacity_w: -request_w,
@@ -7056,9 +7312,9 @@ mod tests {
         let actual_index = eq.telemetry().get(tk::SPEED_INDEX).unwrap() as usize;
         let actual_frac = eq.telemetry().get(tk::SPEED_FRAC).unwrap();
         assert!(
-            actual_index == low && (actual_frac - expected_frac).abs() < 1e-12,
-            "the operating bracket must come from the curve-corrected net endpoints \
-             {endpoints:?}: expected stage {low} at fraction {expected_frac}, \
+            actual_index == low && (actual_frac - expected_frac).abs() < 1e-9,
+            "the operating bracket must come from the exact curve-corrected net-sensible \
+             root: expected stage {low} at fraction {expected_frac}, \
              got stage {actual_index} at fraction {actual_frac}"
         );
     }
@@ -7070,36 +7326,21 @@ mod tests {
     fn variable_speed_capacity_limit_selects_the_capped_request_bracket() {
         let cfg = variable_speed_ashp_cooling_config();
         let environment = env(26.0, 0.010, 19.0, 35.0);
-        let curve_capacities_w = ashp_curve_capacities_w(&cfg, &environment);
-        let capped_capacity_w = curve_capacities_w.last().unwrap() * 0.5;
 
         let mut eq = AirConditioner::new(cfg.clone());
         eq.init(&cfg, &environment).unwrap();
-        let zone = &environment.zones[0];
-        let zone_wb_c =
-            hares_physics::psychrometrics::zone_wet_bulb_c(zone, environment.weather.pressure_pa());
-        let num_speeds = eq.core.hvac.config.cooling_capacities_w.len().max(1);
-        let source_temp_c = eq.core.source_temp.compute(&environment);
-        let eval = eq
-            .core
-            .evaluate_ideal_cooling_stages(&environment, zone, zone_wb_c, num_speeds, source_temp_c)
-            .unwrap();
-        let expected_index = eval.stages[..eval.count]
+        let stages = independent_ideal_stages(&environment, &eq.core);
+        let max_stage_capacity_w = stages
+            .iter()
+            .map(|stage| stage.capacity_w)
+            .fold(0.0_f64, f64::max);
+        let capped_capacity_w = max_stage_capacity_w * 0.5;
+        let expected_index = stages
             .iter()
             .enumerate()
             .max_by(|(_, a), (_, b)| {
-                let net_a = crate::hvac::ideal_cooling::delivery_w(
-                    capped_capacity_w,
-                    a.shr,
-                    0.0,
-                    a.blower_fan_w,
-                );
-                let net_b = crate::hvac::ideal_cooling::delivery_w(
-                    capped_capacity_w,
-                    b.shr,
-                    0.0,
-                    b.blower_fan_w,
-                );
+                let net_a = independent_delivery_w(capped_capacity_w, a.shr, 0.0, a.blower_fan_w);
+                let net_b = independent_delivery_w(capped_capacity_w, b.shr, 0.0, b.blower_fan_w);
                 net_a.total_cmp(&net_b)
             })
             .map(|(index, _)| index)
@@ -12583,6 +12824,10 @@ mod ideal_capacity_tests {
     };
 
     use super::AirConditioner;
+    use super::tests::{
+        independent_delivery_w, independent_economizer_terms, independent_ideal_stages,
+        independent_unfanned_variable_root,
+    };
     use crate::hvac::oa_damper::{EconomizerConfig, OaDamperConfig};
     use crate::{
         CentralAirConditionerConfig, DuctConfig, Equipment, EquipmentConfig, HvacSetpointConfig,
@@ -12677,10 +12922,9 @@ mod ideal_capacity_tests {
         );
     }
 
-    // At 900 s timestep (coarse resolution), a solver-provided IdealCapacity signal for
-    // half the rated capacity (4000 W of 8000 W rated) produces fractional RTF.
-    // Flow: apply signal → update_control (use_ideal=true, FSM enters Cooling at 26°C) →
-    //   ideal_capacity_w=-4000 < 0 → load_fraction = 4000/8000 = 0.5 → RTF ≈ 0.5.
+    // At 900 s timestep (coarse resolution), a solver-provided 4000 W
+    // net-sensible request cycles the single stage below its rated sensible
+    // capacity: the cycling PLR and its derived PLF set a fractional RTF.
     #[test]
     fn coarse_timestep_ideal_signal_produces_fractional_rtf() {
         let cfg = ac_config();
@@ -12688,7 +12932,10 @@ mod ideal_capacity_tests {
         // 26°C exceeds FSM turn-on threshold of 25°C; FSM enters Cooling.
         let env = make_env(26.0, 900);
         eq.init(&cfg, &env).unwrap();
-        // Half rated capacity: 4000 W of 8000 W rated → load_fraction = 0.5.
+        let stage0 = independent_ideal_stages(&env, &eq.core)[0];
+        let expected_plr = 4_000.0 / (stage0.shr * stage0.capacity_w - stage0.blower_fan_w);
+        let expected_plf = (1.0 - 0.20 * (1.0 - expected_plr)).clamp(0.7, 1.0);
+        let expected_rtf = expected_plr / expected_plf;
         eq.apply_control(&ControlSignal::IdealCapacity {
             capacity_w: -4_000.0,
             degraded: false,
@@ -12698,7 +12945,9 @@ mod ideal_capacity_tests {
         let mut ports = make_ports();
         eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
 
-        let rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(-1.0);
+        let plr = eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap_or(f64::NAN);
+        let plf = eq.telemetry().get(tk::PART_LOAD_FACTOR).unwrap_or(f64::NAN);
+        let rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(f64::NAN);
         let sensible_w = ports
             .thermal
             .iter()
@@ -12710,8 +12959,16 @@ mod ideal_capacity_tests {
             "served-zone net sensible delivery must close on the -4000 W request, got {sensible_w}"
         );
         assert!(
-            rtf > 0.0 && rtf < 1.0,
-            "a half-rated net-sensible request must cycle fractionally, got {rtf}"
+            (plr - expected_plr).abs() < 1e-12,
+            "the net-sensible request must set PLR {expected_plr}, got {plr}"
+        );
+        assert!(
+            (plf - expected_plf).abs() < 1e-12,
+            "the Stage 0 PLF curve at PLR {expected_plr} must be {expected_plf}, got {plf}"
+        );
+        assert!(
+            (rtf - expected_rtf).abs() < 1e-12,
+            "RTF must be PLR / PLF = {expected_rtf}, got {rtf}"
         );
     }
 
@@ -13302,6 +13559,14 @@ mod ideal_capacity_tests {
         eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
 
         let gross_w = REQUEST_W / DSE;
+        let stages = independent_ideal_stages(&env, &eq.core);
+        let expected_root = (0..stages.len() - 1)
+            .find_map(|low| {
+                independent_unfanned_variable_root(stages[low], stages[low + 1], gross_w)
+                    .map(|frac| (low, frac))
+            })
+            .expect("the pre-DSE request must root inside one stage bracket");
+        let (expected_index, expected_frac) = expected_root;
         let zone_sensible_w = served_zone_sensible_w(&ports, ZoneId(1));
         assert!(
             (zone_sensible_w - (-REQUEST_W)).abs() < 1e-6,
@@ -13309,9 +13574,13 @@ mod ideal_capacity_tests {
         );
         let index = eq.telemetry().get(tk::SPEED_INDEX).unwrap_or(-1.0);
         let frac = eq.telemetry().get(tk::SPEED_FRAC).unwrap_or(-1.0);
+        assert_eq!(
+            index as usize, expected_index,
+            "the request must select the exact stage bracket; got index {index}, fraction {frac}"
+        );
         assert!(
-            (0.0..=3.0).contains(&index) && (0.0..=1.0).contains(&frac),
-            "the request must select a valid stage bracket; got index {index}, fraction {frac}"
+            (frac - expected_frac).abs() < 1e-9,
+            "the request must select the exact bracket fraction {expected_frac}, got {frac}"
         );
         assert!(
             coil_cooling_w(&eq) > gross_w,
@@ -13351,30 +13620,23 @@ mod ideal_capacity_tests {
         let mut terms = AirConditioner::new(cfg.clone());
         terms.init(&cfg, &env).unwrap();
         terms.core.damper_position_fraction = 1.0;
-        let zone = &env.zones[0];
-        let zone_wb_c =
-            hares_physics::psychrometrics::zone_wet_bulb_c(zone, env.weather.pressure_pa());
-        let source_temp_c = terms.core.source_temp.compute(&env);
-        let eval = terms
-            .core
-            .evaluate_ideal_cooling_stages(&env, zone, zone_wb_c, 4, source_temp_c)
-            .unwrap();
-        let low = eval.stages[1];
-        let high = eval.stages[2];
+        let stages = independent_ideal_stages(&env, &terms.core);
+        let max_stage_capacity_w = stages
+            .iter()
+            .map(|stage| stage.capacity_w)
+            .fold(0.0_f64, f64::max);
+        let low = stages[1];
+        let high = stages[2];
         let blended_capacity_w =
             (1.0 - bracket_weight) * low.capacity_w + bracket_weight * high.capacity_w;
         let blended_shr = (1.0 - bracket_weight) * low.shr + bracket_weight * high.shr;
-        let capped_capacity_w = blended_capacity_w.min(eval.max_capacity_w * cap_fraction);
-        let (economizer_credit_w, oa_fan_w) = terms.core.ideal_full_on_economizer_terms(zone, &env);
+        let capped_capacity_w = blended_capacity_w.min(max_stage_capacity_w * cap_fraction);
+        let (economizer_credit_w, oa_fan_w) = independent_economizer_terms(&env, &terms.core, 1.0);
         let fan_w = (1.0 - bracket_weight) * low.blower_fan_w
             + bracket_weight * high.blower_fan_w
             + oa_fan_w;
-        let request_w = crate::hvac::ideal_cooling::delivery_w(
-            capped_capacity_w,
-            blended_shr,
-            economizer_credit_w,
-            fan_w,
-        );
+        let request_w =
+            independent_delivery_w(capped_capacity_w, blended_shr, economizer_credit_w, fan_w);
         assert!(capped_capacity_w > economizer_credit_w);
         assert!(request_w > 0.0);
 
@@ -13663,6 +13925,207 @@ mod ideal_capacity_tests {
                 min_oa_temp_c: None,
             },
         }
+    }
+
+    /// On the starved ideal fallback path (ideal mode enabled with no arrived
+    /// `IdealCapacity` signal), a fractional multi-stage bracket must evaluate
+    /// its coil through the common blended entering-air contract
+    /// (`steady_full_on_stage_coils`), matching an otherwise identical
+    /// non-ideal unit at the same bracket and duty.
+    #[test]
+    fn starved_ideal_fractional_multi_stage_matches_non_ideal_steady_coil_contract() {
+        let cfg = ducted_ideal_ac_config_with(1.0, |cfg| {
+            cfg.duct = DuctConfig::default();
+            cfg.speed_control_mode = Some(crate::hvac::SpeedControlMode::MultiSpeedInterpolated);
+            cfg.number_of_speeds = 2;
+            cfg.capacity_w = 8_000.0;
+            cfg.stage_capacities_w = Some(vec![4_000.0, 8_000.0]);
+            cfg.stage_eirs = Some(vec![0.30, 0.35]);
+            cfg.stage_shrs = Some(vec![0.80, 0.65]);
+            cfg.fan_power_w = Some(600.0);
+            cfg.startup_cd = Some(0.0);
+        });
+
+        let mut env = make_env(26.0, 900);
+        env.zones[0].humidity_ratio = 0.012;
+
+        let run_bracket = |use_ideal: bool| {
+            let mut core = super::CoolingCore::new(cfg.clone(), false);
+            core.init(&cfg, &env).unwrap();
+            core.use_ideal = use_ideal;
+            core.operating_mode = OperatingMode::Cooling;
+            core.hvac.runtime.last_speed_index = 0;
+            core.hvac.runtime.last_speed_frac = 0.5;
+            core.hvac.runtime.duty_cycle = 1.0;
+            // Starved fallback: no IdealCapacity signal arrived.
+            assert!(!core.ideal_capacity_signal_arrived);
+            assert_eq!(core.ideal_capacity_w, 0.0);
+            core.calculate_performance(&env, 15.0).unwrap()
+        };
+
+        let non_ideal = run_bracket(false);
+        let starved_ideal = run_bracket(true);
+
+        assert_eq!(
+            starved_ideal.shr.to_bits(),
+            non_ideal.shr.to_bits(),
+            "starved ideal fallback must match non-ideal SHR: starved={}, non_ideal={}",
+            starved_ideal.shr,
+            non_ideal.shr
+        );
+        assert_eq!(
+            starved_ideal.supply_temp_c.to_bits(),
+            non_ideal.supply_temp_c.to_bits(),
+            "starved ideal fallback must match non-ideal supply temp: starved={}, non_ideal={}",
+            starved_ideal.supply_temp_c,
+            non_ideal.supply_temp_c
+        );
+        assert_eq!(
+            starved_ideal.sensible_cooling_w.to_bits(),
+            non_ideal.sensible_cooling_w.to_bits(),
+            "starved ideal fallback must match non-ideal sensible cooling: starved={}, non_ideal={}",
+            starved_ideal.sensible_cooling_w,
+            non_ideal.sensible_cooling_w
+        );
+        assert_eq!(
+            starved_ideal.latent_cooling_w.to_bits(),
+            non_ideal.latent_cooling_w.to_bits(),
+            "starved ideal fallback must match non-ideal latent cooling: starved={}, non_ideal={}",
+            starved_ideal.latent_cooling_w,
+            non_ideal.latent_cooling_w
+        );
+    }
+
+    /// A cooling call that opens the economizer on this step must be evaluated
+    /// against that new damper position, not the previous step's closed position.
+    /// A fan-overcome coil has no net sensible delivery without free cooling,
+    /// while the opening supplies a positive sensible residual.
+    #[test]
+    fn prepared_preview_uses_current_economizer_opening() {
+        let config_for = |with_economizer: bool| {
+            ducted_ideal_ac_config_with(1.0, |typed| {
+                typed.duct = DuctConfig::default();
+                typed.capacity_biquadratic_coeffs = Some("[[1.0,0,0,0,0,0]]".to_string());
+                typed.fan_power_w = Some(3_760.0);
+                if with_economizer {
+                    let mut economizer = changeover_only_economizer_config();
+                    economizer.damper.minimum_oa_flow_m3_s = 0.01;
+                    economizer.damper.design_oa_flow_m3_s = 0.1;
+                    typed.economizer = Some(economizer);
+                }
+            })
+        };
+        let mut env = make_env(30.0, 900);
+        env.weather.outdoor_temp_c = 9.0;
+        env.zones[0].humidity_ratio = 0.020;
+
+        let no_economizer_cfg = config_for(false);
+        let mut without_economizer = AirConditioner::new(no_economizer_cfg.clone());
+        without_economizer.init(&no_economizer_cfg, &env).unwrap();
+        without_economizer.core.coil_ao_by_stage = vec![0.15];
+        without_economizer.prepare_control(&env);
+        let no_economizer_shr = independent_ideal_stages(&env, &without_economizer.core)[0].shr;
+        assert!(
+            !without_economizer.preview_hvac_call(&env),
+            "fixture: a fan-overcome coil without free cooling must have no sensible delivery, got SHR {no_economizer_shr}"
+        );
+
+        let cfg = config_for(true);
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.core.coil_ao_by_stage = vec![0.15];
+        eq.prepare_control(&env);
+        let preview = eq.preview_hvac_call(&env);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -20.0,
+            degraded: false,
+        })
+        .unwrap();
+        let has_delivery = eq.ideal_capacity_has_delivery(&env, 24.0, -20.0);
+        assert!(
+            preview,
+            "the prepared preview must include the economizer opening on this step"
+        );
+        assert!(
+            has_delivery,
+            "the solved request must include the economizer opening on this step"
+        );
+
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        assert!(
+            served_zone_sensible_w(&ports, ZoneId(1)) < -1.0,
+            "the committing step must deliver free cooling, got {} W",
+            served_zone_sensible_w(&ports, ZoneId(1))
+        );
+    }
+
+    /// On a heat-pump cooler cold start whose startup-degraded sensible
+    /// capacity is overcome by blower fan heat (while full-startup capacity
+    /// clears fan heat), the pre-dispatch `ideal_capacity_has_delivery`
+    /// predicate must agree with the committing step's zero delivery rather
+    /// than previewing full startup (`on_now = false` -> multiplier 1.0).
+    #[test]
+    fn cold_start_fan_overcome_ideal_delivery_predicate_matches_committed_delivery() {
+        let cfg = ducted_ideal_ac_config_with(1.0, |typed| {
+            typed.duct = DuctConfig::default();
+            typed.capacity_w = 4_000.0;
+            typed.eir = 0.33;
+            typed.shr = Some(0.75);
+            typed.fan_power_w = Some(350.0);
+            typed.startup_cd = Some(0.25);
+            typed.hysteresis_c = Some(1.0);
+            typed.capacity_biquadratic_coeffs = Some("[[1.0,0,0,-0.02,0,0]]".to_string());
+            typed.eir_biquadratic_coeffs = Some("[[1.0,0,0,0,0,0]]".to_string());
+        });
+
+        // 300 s coarse step automatically enables ideal mode. With startup_cd = 0.25
+        // (t_full = 5.4 min), cold-start t = 2.5 min yields multiplier ~0.848.
+        // At 45.25 C outdoor air the capacity curve degrades to 0.095 * 4000 = 380 W:
+        // full-startup sensible (~380 W) clears 350 W fan heat, while cold-start
+        // sensible (~322 W) is overcome by fan heat.
+        let mut env = make_env(26.0, 300);
+        env.weather.outdoor_temp_c = 45.25;
+        env.zones[0].humidity_ratio = 0.002;
+
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.core.hvac.config.equipment_type = super::HvacEquipmentType::AshpHeatPumpCooling;
+        eq.core.hvac.runtime.startup.c_d = 0.25;
+        eq.core.hvac.runtime.startup.time_since_start_min = 0.0;
+        eq.core.hvac.runtime.startup.was_on = false;
+
+        // Mirror the real pre-dispatch sequence in `SolverFeedback::any_indoor_hvac_will_deliver`:
+        // control commits with no IdealCapacity signal yet, then the delivery
+        // predicate evaluates the solved request before dispatch.
+        eq.prepare_control(&env);
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        let solved_capacity_w = -20.0;
+        let predicted_delivery = eq.ideal_capacity_has_delivery(&env, 24.0, solved_capacity_w);
+
+        // Dispatch the solved request and commit the step.
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: solved_capacity_w,
+            degraded: false,
+        })
+        .unwrap();
+        eq.refresh_ideal_capacity_staging(&env);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+
+        let committed_sensible_w = served_zone_sensible_w(&ports, ZoneId(1));
+        let committed_delivers = committed_sensible_w < -1.0;
+        assert!(
+            !committed_delivers,
+            "precondition: cold-start fan heat must overcome startup-degraded sensible cooling, \
+             got committed sensible {committed_sensible_w:.3} W"
+        );
+        assert_eq!(
+            predicted_delivery, committed_delivers,
+            "pre-dispatch ideal_capacity_has_delivery must match committed cold-start delivery \
+             (predicted={predicted_delivery}, committed_sensible_w={committed_sensible_w:.3})"
+        );
     }
 
     mod discrete_cooling_staging_tests;

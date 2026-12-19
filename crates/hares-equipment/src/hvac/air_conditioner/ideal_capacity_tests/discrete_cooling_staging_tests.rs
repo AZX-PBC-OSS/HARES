@@ -10,6 +10,10 @@ use hares_types::{
     telemetry_keys as tk,
 };
 
+use super::super::tests::{
+    IndependentStage, independent_delivery_w, independent_economizer_terms,
+    independent_ideal_stages,
+};
 use super::super::{AirConditioner, CoolingCore, PerformanceResult, SpeedControlMode};
 use super::{ac_config, make_env, make_ports};
 use crate::hvac::oa_damper::{EconomizerConfig, OaDamperConfig};
@@ -143,32 +147,18 @@ fn delivered_cooling_w(perf: &PerformanceResult) -> f64 {
     perf.sensible_cooling_w + perf.latent_cooling_w
 }
 
-/// Evaluate the production stage ladder at the current conditions: the
-/// curve-corrected capacity, full-on SHR and cubic blower power per stage.
-fn evaluated_stages(
-    cfg: &EquipmentConfig,
-    env: &EnvironmentState,
-) -> Vec<crate::hvac::ideal_cooling::IdealCoolingStage> {
+/// Evaluate the configured stage ladder independently from the stage table,
+/// curve coefficients, and coil physics: curve-corrected capacity, full-on
+/// SHR and cubic blower power per stage.
+fn evaluated_stages(cfg: &EquipmentConfig, env: &EnvironmentState) -> Vec<IndependentStage> {
     let mut core = CoolingCore::new(cfg.clone(), false);
     core.init(cfg, env).expect("the cooling core initialises");
-    let zone = &env.zones[0];
-    let zone_wb_c = hares_physics::psychrometrics::zone_wet_bulb_c(zone, env.weather.pressure_pa());
-    let num_speeds = core.hvac.config.cooling_capacities_w.len().max(1);
-    let source_temp_c = core.source_temp.compute(env);
-    let eval = core
-        .evaluate_ideal_cooling_stages(env, zone, zone_wb_c, num_speeds, source_temp_c)
-        .expect("the stage ladder solves");
-    eval.stages[..eval.count].to_vec()
+    independent_ideal_stages(env, &core)
 }
 
 /// Net-sensible delivery of a discrete bracket at weight `f` (no economizer,
 /// unit startup multiplier and unitary capacity limit).
-fn bracket_net_sensible_w(
-    stages: &[crate::hvac::ideal_cooling::IdealCoolingStage],
-    lo: usize,
-    hi: usize,
-    f: f64,
-) -> f64 {
+fn bracket_net_sensible_w(stages: &[IndependentStage], lo: usize, hi: usize, f: f64) -> f64 {
     let low = stages[lo];
     let high = stages[hi];
     let capacity_w = (1.0 - f) * low.capacity_w + f * high.capacity_w;
@@ -178,17 +168,12 @@ fn bracket_net_sensible_w(
         1.0
     };
     let fan_w = (1.0 - f) * low.blower_fan_w + f * high.blower_fan_w;
-    crate::hvac::ideal_cooling::delivery_w(capacity_w, shr, 0.0, fan_w)
+    independent_delivery_w(capacity_w, shr, 0.0, fan_w)
 }
 
 /// Net-sensible delivery of Stage 0 cycling at duty `p`.
-fn cycling_net_sensible_w(stage: crate::hvac::ideal_cooling::IdealCoolingStage, p: f64) -> f64 {
-    crate::hvac::ideal_cooling::delivery_w(
-        stage.capacity_w * p,
-        stage.shr,
-        0.0,
-        stage.blower_fan_w * p,
-    )
+fn cycling_net_sensible_w(stage: IndependentStage, p: f64) -> f64 {
+    independent_delivery_w(stage.capacity_w * p, stage.shr, 0.0, stage.blower_fan_w * p)
 }
 
 fn assert_net_sensible_closes(perf: &PerformanceResult, request_w: f64, label: &str) {
@@ -1281,8 +1266,7 @@ fn discrete_ideal_capped_economizer_delivery_closes_through_equipment_step() {
         let mut terms_core = CoolingCore::new(cfg.clone(), false);
         terms_core.init(&cfg, &env).unwrap();
         terms_core.damper_position_fraction = 1.0;
-        let (economizer_credit_w, oa_fan_w) =
-            terms_core.ideal_full_on_economizer_terms(&env.zones[0], &env);
+        let (economizer_credit_w, oa_fan_w) = independent_economizer_terms(&env, &terms_core, 1.0);
         let bracket_weight = 0.5;
         let low = stages[0];
         let high = stages[1];
@@ -1296,12 +1280,8 @@ fn discrete_ideal_capped_economizer_delivery_closes_through_equipment_step() {
         let fan_w = (1.0 - bracket_weight) * low.blower_fan_w
             + bracket_weight * high.blower_fan_w
             + oa_fan_w;
-        let request_w = crate::hvac::ideal_cooling::delivery_w(
-            capped_capacity_w,
-            blended_shr,
-            economizer_credit_w,
-            fan_w,
-        );
+        let request_w =
+            independent_delivery_w(capped_capacity_w, blended_shr, economizer_credit_w, fan_w);
         assert!(capped_capacity_w > economizer_credit_w);
         assert!(request_w > 0.0);
 
