@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "7fb3bb068c63fad11825a784d8ab5092fe22daec",
+  "git_head": "1d4bfddf0201034bc9e5f58eff245fac9aea0d44",
   "git_dirty": false,
   "metrics": [
     {
@@ -13,8 +13,8 @@
       },
       "coverage": "PartialYear",
       "efficiency.battery_round_trip_efficiency": {
-        "bits": "0x3fee651306f22f16",
-        "value": 0.9498381744064968
+        "bits": "0x3fee5a8b0bfb61b3",
+        "value": 0.948552630808129
       },
       "efficiency.hvac_cooling_cop": {
         "bits": "0x4006163d0fdee984",
@@ -87,19 +87,19 @@
         }
       },
       "grid_interaction_metrics.peak_export_kw": {
-        "bits": "0x400c8df8a90782ad",
-        "value": 3.5693219380776413
+        "bits": "0x400bae8fc4fa063b",
+        "value": 3.460235155944955
       },
       "grid_interaction_metrics.peak_import_kw": {
-        "bits": "0x3ff74a97375f6ec5",
-        "value": 1.4557106173514722
+        "bits": "0x3ff8f0d75f40ca44",
+        "value": 1.5587991448234257
       },
       "metrics_reliability": "Reliable",
       "nan_step_count": 0,
       "peak_power_kw.per_end_use": {
         "battery": {
-          "bits": "0x400d0726249ce491",
-          "value": 3.628490720785131
+          "bits": "0x400c78806bdb486d",
+          "value": 3.5588386942190966
         },
         "hvac_cooling": {
           "bits": "0x3ff7e54ccfdf6f09",
@@ -135,20 +135,20 @@
         }
       },
       "peak_power_kw.rolling.peak_15min_kw": {
-        "bits": "0x3ff74a97375f6ec5",
-        "value": 1.4557106173514722
+        "bits": "0x3ff8f0d75f40ca44",
+        "value": 1.5587991448234257
       },
       "peak_power_kw.rolling.peak_30min_kw": {
-        "bits": "0x3ff4c62789e8b77d",
-        "value": 1.2983775507995852
+        "bits": "0x3ff4c62789e8b780",
+        "value": 1.2983775507995858
       },
       "peak_power_kw.rolling.peak_60min_kw": {
-        "bits": "0x3ff4c402539f262e",
-        "value": 1.2978537813636524
+        "bits": "0x3ff4c402539f2630",
+        "value": 1.2978537813636528
       },
       "renewable_energy_fraction": {
-        "bits": "0x3ff5984330a144db",
-        "value": 1.3496734523399059
+        "bits": "0x3ff4c3470ee116fc",
+        "value": 1.2976751881810165
       },
       "rows_with_partial_setpoint_data_fraction": {
         "bits": "0x0000000000000000",
@@ -163,21 +163,21 @@
         "value": 168.0
       },
       "total_energy_kwh.gross_consumption_kwh": {
-        "bits": "0x4063e6af9a346b00",
-        "value": 159.20893583524594
+        "bits": "0x4063eba1b9685eb2",
+        "value": 159.36349172959086
       },
       "total_energy_kwh.gross_pv_generation_kwh": {
-        "bits": "0x406adc299119b9df",
-        "value": 214.88007407211896
+        "bits": "0x4069d9aa62ea30d2",
+        "value": 206.80204911938068
       },
       "total_energy_kwh.net_energy_kwh": {
-        "bits": "0xc04bd5e7db953b91",
-        "value": -55.67113823687317
+        "bits": "0xc047b822a607487c",
+        "value": -47.43855738978979
       },
       "total_energy_kwh.per_end_use": {
         "battery": {
-          "bits": "0x4003a28c94aefe23",
-          "value": 2.4543696990874806
+          "bits": "0x4004df1461abe97a",
+          "value": 2.6089255934322724
         },
         "hvac_cooling": {
           "bits": "0x3fedfdce1f035fe4",
@@ -200,8 +200,8 @@
           "value": 59.010958904109415
         },
         "pv": {
-          "bits": "0xc06adc299119b9df",
-          "value": -214.88007407211896
+          "bits": "0xc069d9aa62ea30d2",
+          "value": -206.80204911938068
         },
         "refrigeration": {
           "bits": "0x402b4cf59c877463",
@@ -449,15 +449,15 @@
         },
         {
           "name": "Total Electric Power (kW)",
-          "digest": "8e713c313d2d85731643a35c1cf50b85e909ac87e1484d55b234e08c592c38aa",
+          "digest": "abe44b352231d90115403568e3428a7ddf0a8ccc156488566cbf8f981fd8a82e",
           "blocks": [
-            "4a5d51069ca0d0059fbc6c46f06410cb7855407120784e704a2f92fdb066d7e8",
-            "5508e7d4ba277c2c9a88a5e5d7fb31ed5dd15480479cf81a91dacc91e44ef154",
-            "6a60213842889b3b14f7b9bc5d0c4295a533069fccf9992960c200997f1992d3",
-            "b56948eedfde689a74c5c0c156d057b33f2fe4dc4d7a0aebddd0b1d8940fdc2b",
-            "bc4d733aff7ab66ec613440677ac0d85d57af9d636798136a7e380e0f2a93dcc",
-            "79adb7180f8aef1978671a21da12c9a7b85095322c4b2037e5c15640d876a186",
-            "7516a8735853e8883ac6ce3f68f480bd621c87a51b0e11356644c32e5bf4b753"
+            "a68a99ac356de2bbe06a50e5e1dde3a82060c577054c1d842b3fdb670a7570a5",
+            "7473995fd2cf15cb0c15b1da95743783929b03beb6d66b3f5827ffed4e6268f9",
+            "e1fd29e528e27c58535081508fac51adc1786eae30d9f2c14f4c31778691c2c0",
+            "31865982ec6b31007ac1d25823d23e5a62ead4ad24fd8fb6cf1bf6b4ca367cea",
+            "bfc9973c90377408ad7825ae74bb3d714a00945dcef93370035dea5ac1bbb542",
+            "4427791ac9555e4ed87c9ed375c0b3550ca04054b3f4402e916cf8d5a25709d5",
+            "994d62e4f463d40b874e8a7929ea066ae90beebc1225c1a73c118d0dcac117a3"
           ]
         },
         {
@@ -566,41 +566,41 @@
         },
         {
           "name": "PV #1 Electric Power (kW)",
-          "digest": "5f1ab7515382d9a2469fa028e129d3005dce4a92fa93f7002a33b784c3bd5890",
+          "digest": "da05bbce5c2d56747b96135042e2bf27caca484cf4f85433763de0ad04f1798b",
           "blocks": [
-            "9da08a9296d8173003db3d0aa00a8d1efcaa2f6aa930f9f9d31c940a59a04d67",
-            "1dc5167d5f1e1b201e0469653744b0eb6ce55d643e0b7616ca4f3e5a688fa732",
-            "7472f4e6cb1ef75855fad17eb7dbec3c51f740a119f32ab4a59b9496fb4535c6",
-            "71fe5d83990634f4a9ec9c446f15898e545222ba4328398f4c0f166fcb2f5da3",
-            "dce98e8a74e889315b83cc9ff02e6837462b22f1c6d7d518df584254b5a22aa2",
-            "aec8c3f8f17254143d6f8dc7294d8d901085f5e3ecdf2af600a764a3ec6f4be3",
-            "00628d143b718626c37d2dd33512cad256880a60857cbbcb7202b99f6a8cad6a"
+            "173a03b80e2cfe97a5da5f39f518f9d15099adf049833f79e7df918d33f14371",
+            "7f0e6c796363fa788eea623d7a9648d25e85955b70746766e9dd73ec4a872fa0",
+            "76669c1e24079c476a2ea7deb94d5c0f8d346443dc85ad66e17944a6a29e722e",
+            "c16ff39f505002d71bcdfe2f7044e87afe007f2bbcb7e5e9b699d245c48593ca",
+            "5c641b34f26aeab7493affb1bce087c108ca04f7308e7ad476d85b70d67cebe7",
+            "8e84ee609eef1d76ef8cbd211010dd99a57effb8a7b62d5b3130f52777526e3c",
+            "0041ae1ddeb10a51f6578980bc58521461fbd3a14a5982c225f247f6ada3461a"
           ]
         },
         {
           "name": "PV #2 Electric Power (kW)",
-          "digest": "84762f8534555af70e154b5ea861f820d526bfe3e4eb1a6567c43529cd29c1d0",
+          "digest": "90f4605aa1904385b70b5a4d30c646daf8f266a4a1587eca37b86a1c6b253aff",
           "blocks": [
-            "3be4da00320f35cc84b831fad6a7cd397782c2369ce20eb0e1b010936bbaeb44",
-            "4288da9817e9c5c252272ccb9ba62b87f0c816d115aaa6e9fccfb6725e313893",
-            "49181b5f99a93f11eec2c638a64477dcea6eb6db02938a05d9fbbd5ac89d63c8",
-            "0f093386f3b4126de36b89d40f2143e5e396822815d4aa73f4222b9f6de32c2f",
-            "a1e6c4121c7fe9cba6dc0fd25b6ae6cf46166e2560ea45e67b43ab9b5ed7eaa6",
-            "7fc03bd9a7ff0d537107987d293c4f562afea997ec729aa70db976c760c15644",
-            "fa91ac6d31689b53e3c54d340882f6d61434e7f2b71736a8c45d42688d1252c5"
+            "ff7332342ce96527a379f0d879e39078d6ec6ea314fac49ff400e95d6a148407",
+            "83f90a419cab4982052ea7f607296ad006cf6302ad2ff335d30e664f0f3c9044",
+            "e7a83cd10f7a4747eda5b929424a509f10a8f3a2ab17ea406e5ce9459c84c0ab",
+            "86a3816fce7888256dbb1d5916da7756ea238d0213531768c8fdce6b041ad316",
+            "a6bd4766c70df70747bdbde2a1daf723b4c7fa0a487712b8a2281851178d9c18",
+            "356e54cd481e2fcc61cf93ec76fb80390de5b93f125a3f23d98206ade446d070",
+            "b652bed73218bb6cc91e92f01d4ae48463f68e19f1e15aa01406392a3ae19373"
           ]
         },
         {
           "name": "Battery Electric Power (kW)",
-          "digest": "13b369dcaf1af9fc9f77fdacce8cce1984c37bbbdc0a68d2393d6812cf093ca7",
+          "digest": "dda5fcf3e0eb3f27d9752db0fa9f45c1644986da6866cf8b224640a2bbb66b3c",
           "blocks": [
-            "4dbca1c54a948806d7ab96cfddb393ca7ded4e7f4f7aeda1f7c13abcc2cadb89",
-            "ad3249a0d573351276142dcbcdb043fbcdc4dad7c251775b401216ce1956d3f0",
-            "6476d7d6e7516a5e724e0e63eedfdb3705983b00b5c051222d0413b87f73c718",
-            "0addbba6f59f1be216c3062fbe692e0fb8c4cf5d03350b625a5397e8ece7bd5f",
-            "35fa40c92e762f2b6f99999ecdd72d145305e58024318547d52672d6b52bbc3a",
-            "8a241e25544d08e52348f8f05bd4525ee730ce03f2f9f96bb3599f81e496ffd8",
-            "538bf4b6ef3166e547318e91beae8126a20010e783f56436a3e9eb2df56bf638"
+            "e77f47efbaa72258964544f851fe11a2fa2b896d63e4e3a75a35f946b9b67199",
+            "fb29396d8a6fc74659c8fa7e6c1b2ce1d1022e0e7a8dfa0352be320afff4f8e3",
+            "a852aae26a6f71aa1d57d53c6bfe05bcc17f7bbf1ac78ee70991e2e02723a9f8",
+            "8f4aa5fb7ff186dae071dc104ba4892ee5101f0ce0edc8509840bc3faa68ea8f",
+            "bd9ba17c98eef3ac2a03ff4861773d3bd5d63066246df3713b08520fd35b582b",
+            "a9b4c205d83c40d9ad5e792cfbc5070c972616b3adffe995f4ad8879c614bfc4",
+            "43be9fb78f9c372bef2f7f301781af77a17b62a645650d09a400c7f5d5e7f890"
           ]
         },
         {
@@ -761,28 +761,28 @@
         },
         {
           "name": "PV End Use Electric Power (kW)",
-          "digest": "01953c21caf8dabe9f756eb6f5861185b8aa9ee0ce0b8d384160e8f3ca229750",
+          "digest": "e81468c0f9e509baa8e81e5690f776df99e4c37159ff48bb8ac7dac43dc81148",
           "blocks": [
-            "bcd6ec9ac512b16fe0aeaa57716516506a4a8be2c7fcc151b698ebb4650771a7",
-            "a1b812b4579595d827b8467b48c931b1abddc9bdca0851c23e9ca00a79b133a3",
-            "b33cd6255c9eba17959a1316bbd19d63bb4607fb9e843c55494a2463a5dc20af",
-            "effdf4b4fec1d50e219eadb39422928b48201893d3d70dda3c7e39e15df035b8",
-            "10b49b0b7d80c0fa8fe46543f066c72e34591ef58391ebbcf80a634f143f7474",
-            "b1a0d56540639982b300662df549eeb838cbeee1b927c3a0275665e9284b171f",
-            "a49341028c5c4e7a2a48cb1f268610ee3a45320d38241b51602f2506fb2eb9a5"
+            "dee9b1886b11d1d122eb06a67eae504651eaa98601f504d85a798bc475184610",
+            "07916c8962bba33ba7ec63c47f338c1e7279f490df04c73b56d080ea0638eeb4",
+            "6d3ed86e8e791949e68575781b5f197a98c3b5381b09e706f1932d28d598de39",
+            "83a748054e2e20acd32edfc4456fd801c83d3ee2b86c882c15ed1fb333a66ebc",
+            "0a7c905ae001e29f9a4ccf7c26de5597060d4e2a3b83afd06200a95569b71b45",
+            "3296f2683a208ffa1f27ccf1dec9f669d1d09cc80104f00b890a53894465aa9a",
+            "5818e478698269efa7c1181b11b8b683c5f5adb269f671828eccfd01f12224c2"
           ]
         },
         {
           "name": "Battery End Use Electric Power (kW)",
-          "digest": "13b369dcaf1af9fc9f77fdacce8cce1984c37bbbdc0a68d2393d6812cf093ca7",
+          "digest": "dda5fcf3e0eb3f27d9752db0fa9f45c1644986da6866cf8b224640a2bbb66b3c",
           "blocks": [
-            "4dbca1c54a948806d7ab96cfddb393ca7ded4e7f4f7aeda1f7c13abcc2cadb89",
-            "ad3249a0d573351276142dcbcdb043fbcdc4dad7c251775b401216ce1956d3f0",
-            "6476d7d6e7516a5e724e0e63eedfdb3705983b00b5c051222d0413b87f73c718",
-            "0addbba6f59f1be216c3062fbe692e0fb8c4cf5d03350b625a5397e8ece7bd5f",
-            "35fa40c92e762f2b6f99999ecdd72d145305e58024318547d52672d6b52bbc3a",
-            "8a241e25544d08e52348f8f05bd4525ee730ce03f2f9f96bb3599f81e496ffd8",
-            "538bf4b6ef3166e547318e91beae8126a20010e783f56436a3e9eb2df56bf638"
+            "e77f47efbaa72258964544f851fe11a2fa2b896d63e4e3a75a35f946b9b67199",
+            "fb29396d8a6fc74659c8fa7e6c1b2ce1d1022e0e7a8dfa0352be320afff4f8e3",
+            "a852aae26a6f71aa1d57d53c6bfe05bcc17f7bbf1ac78ee70991e2e02723a9f8",
+            "8f4aa5fb7ff186dae071dc104ba4892ee5101f0ce0edc8509840bc3faa68ea8f",
+            "bd9ba17c98eef3ac2a03ff4861773d3bd5d63066246df3713b08520fd35b582b",
+            "a9b4c205d83c40d9ad5e792cfbc5070c972616b3adffe995f4ad8879c614bfc4",
+            "43be9fb78f9c372bef2f7f301781af77a17b62a645650d09a400c7f5d5e7f890"
           ]
         },
         {
@@ -878,15 +878,15 @@
         },
         {
           "name": "actor:BatteryManagementActor:Battery:bms_action",
-          "digest": "72bcb1c24bc9bd0c746e56137d3cbda2ae17cbc019b869172c54e219fbda6139",
+          "digest": "a9a0679b8a4a4e29b5527855a23067f29ac152cc11a549137fba889e6f00e6ec",
           "blocks": [
-            "7ef83b4af1ebd7aadfac40a2f6bb81774e603a07773da2774ec4af7709bec361",
-            "35ac209fa647a0c87abc81edad3feab61bc47300cb63c92555e78df560a1da26",
-            "d97196185f436051ce1a72eace14262a6a94f4cbafb75a4a9ba607ba3f4b3565",
-            "4354c8a1d0aad5c7d56fa069f56fd9e7054061e4685fa2bd2755bc1c1619fc52",
-            "ec979d7b3f5e42963c98ba6d169198fa42a5051cc9cc10408ca24ad10b013f69",
-            "39c58a9065017993838e80a2aed732154a6d539a9bfc6546c0fe9a394b0f7edf",
-            "7fc2a71271b8c5e7d6a11101b53c2f51c58dab87319ccd9f5d061c1c3eb15081"
+            "3407df9a4efa772c303386f3b188551584c7743d08ad6660a42a31dc5e9bc30d",
+            "56fc060038d4aed641b07802eff08dac069063baf4d3d49f916f7b818767dc52",
+            "1984c6c9f315786bd3f2873b59a74d9e8859fd1572de99ad4b901d14895b7c28",
+            "bbaa864c0c981f6567e3254935fd61a363a3afcfc307cb81a01d2a09167e7d1f",
+            "b4b681a38720108eda19e25401c05e43193701221ef4027ecc3632e6d4fa907f",
+            "cd7d2e24fb54af4427a8685c3d463091b7aeaff9228c08654c6e9745e098c528",
+            "1c1ec1d71ea943d54231b40901bc51a0b2e9db216a14921544b6fd3cd15a9dc6"
           ]
         },
         {
@@ -904,80 +904,80 @@
         },
         {
           "name": "actor:BatteryManagementActor:Battery:bms_pv_actual_kw",
-          "digest": "a87608b7f852f9d8a1c388c77ce849e5d89e57f90ac22d5320c5d28620b22747",
+          "digest": "e993297c917e9c34a4d14703922e03c5ace7131471bb35bd6334ba97fab7b73e",
           "blocks": [
-            "4941bf4abaa7aa84cfaeeea35b5f252a69083ff4c501d98598bfa226e8f465d5",
-            "4679f4e6c5f804a2dad92440cdf051722386ef4f415e80b9cee530b5d34ebed2",
-            "0e7222608df8dfd5e479ff285124319b8330390ac0909e3a81a3b322c5273688",
-            "3f1a6e42e4ab24a4ff3c57e05f0395a9332aea77f38373dc0b2e389519feff22",
-            "df4055ddd7fccb4377c36c98e25db97b367a7064896ae1738c988c07da1bc543",
-            "880283215507c1b3f3bab71884d66048985fdb221cd4c32d993f66db39c9c25d",
-            "74d999ae71ed7fc09f917ed361093612d1af8e6f90add8353b343635aa33f9f9"
+            "4a1acede374e804927b6fcd04e5060327b084ea0030af11f58155a3fa441d924",
+            "261e434ca062e52da945dd05a8cb7db280b8a4e05251bc08d67e560931beff03",
+            "d0cf18440bb71f621e7753d1ecce14b4f42a37ccc868979b3e913d139913d908",
+            "c177724328b27c60f9f7fd95fd7a2e3c26b7897140b378b2bf5fde3539f55e90",
+            "d2f4587b6cac753ffe9e7f05ce57b95c971a22a531e97a7b127cec0be3e08c2a",
+            "dc9e8415058c892ee553cbaf2fb0df36a4c0987a4997bdcad28d367832fed1dc",
+            "50234b9ea27d585b2ad19e687cfabd467323a7e8b49cebe5f163fb8b2d0fd5e0"
           ]
         },
         {
           "name": "actor:BatteryManagementActor:Battery:bms_pv_stale_kw",
-          "digest": "a59402a9928bfc8c8b7b9a0b7e38238dc046ceafcfc9efa804fd3391ca540fd4",
+          "digest": "ea7362c54e075709eb8553612f5c7f3b5c84bf407aee4421bb157a6ed5b42f70",
           "blocks": [
-            "104f66258cee2dbc9fa80395d290c007b73ba78fe906dfa4ef5a927aaae35415",
-            "d2c6f5a15764f1387c014cb8a6fd80039996034ac315bde4f08d30f940ddb601",
-            "78fe41c5cab3c7dafb5b12b23d095c014aded4fd3f971e7a75ea0525fc2dfc6d",
-            "6bf0c8897bd6cef827edc5b550dc0f4d18f4036727ed8f31c782b02394924b12",
-            "2e2c8c53efd0706afbdf041ca21ab4621217e135f30eab7378737bc0abd54bc9",
-            "aa2ec068fc82a7c70b16cf9fa1af3e2511192e80b35a5d1262adbd05a0500b30",
-            "157518e7c44cee3707f3f57b810f1241c0d387f8b632876c5b2e26e9df603ad9"
+            "08135c7bbda7d810824d93ccd85539d2d20dab99778a51869c1f976ee376f5ed",
+            "b336dc1bf6bcd7f8cb80ca34647f912509df83b83bd896b6104dd55e3151f939",
+            "6bf91600e51466b5d52cb65914aa2870bfbd1b58f988b07417b761b7c2904ea4",
+            "d14b4a0a156f855eec43e4d5bc5dd1375e4ee055394cf6c63b1f7ffa94796a49",
+            "8e0383a9a2d88262bd85719c453ecfcb78410bc0991925ae34130bdde3401c20",
+            "eca267bf269156ce15c11e6751f3bc0c46361cb366cd3f5ec601ec9605dcd6a5",
+            "b6d3f0e1bcffa0360f763540d214a6f130752e956636443770c1c9ead79f59ee"
           ]
         },
         {
           "name": "actor:BatteryManagementActor:Battery:bms_toggled",
-          "digest": "f4c2533ada7f536c8292a11d592d685536d5d9b766a944b42fc90a58045b8884",
+          "digest": "61efe5400d76f7cb49028fe026b4d7ec6670190a72fce7aa0080da553054f3b6",
           "blocks": [
-            "b8b3dfccca8d4b2f9674686b91a4556d10f84f9cfed3ac9f328f004d18fe216d",
-            "d68854ebba2d1f4ce2ea93756696a15fa5fb7fd095b066010ffba957b194028f",
-            "eed8e7cf7c29b0a16408331ea94fae8d83b0e65fefba82d72c481f7f9d8caedf",
-            "bbdb34e13a95674c8bdd5cdb94707dc8d89fc822c389e9fae34b2e4fbbfb4258",
-            "9aa9316c45a99482cf2dcec282f0c24adc1e1b86e1718a5c4a31ddc2153b308c",
-            "e3a47c2beef47f8895af7f4080a0bb101d7d1360b01ee1a5a5c1ab2fedd8f13b",
+            "461e10ea326fbc63d079a361c6788ba96053da99530874d790567f745a1d3c40",
+            "59bf53b91c643ed6a9db3c7b93dd0ad256e43a1434b1e7efff94444e1839f992",
+            "999dc696bd731382eadf8c63312597747ab4fbe83f9fd95d2170ce9ff6fb558a",
+            "a60e57ce6e484ce6ea59405fb96adb241b025192a7ee8836ba72c74c77047d3c",
+            "45029a57dc0446d3598ae1da7903053a58174b3288414dfcc10235f56d500e60",
+            "00b54134d2c40df50c3c6ce77366f1ee291f49d6d02a9f4ae4206598e96c53cc",
             "b1ada98977c20974f70771299674e2de0814974a9c3f4a430193189aa5dce4a1"
           ]
         },
         {
           "name": "actor:BatteryManagementActor:Battery:load_kw",
-          "digest": "fddce61ac7c8f378d092a9e14707f02bec757d685588d7ca3fdeb0ff0ba0e378",
+          "digest": "758e1a88fbdce8020f5f297daeb5511ace126509e68e41b31c6d232fe92d9eb3",
           "blocks": [
-            "9c4cd6ada629c25e89980b5249b9037f73e6f6a7a7bdad00cfd78a33f586570f",
-            "112d44c14ed79ef0b39c46ab64f811cf1378ad27e650ec01700fd21b46625a10",
-            "d9b7c4cf0a4847e48ccc10e8fa35be002c4a82cb5e6446268ef2bf1cb83cde93",
-            "d7a846e503be01617ac53b0eb8f88c6b8ddcaec3227f810a26db1739c8255653",
-            "e5b0e160064efe15ada9cd63bc3c19f693d5f000a0503d97721812a5094248d8",
-            "1ad6172447cb4dfb8bf9352bdfb31361f4393aaf696698d0b63f2752c8b4b1bb",
-            "63da4e6ed8237386fd66d7197ba4ec98e0c1430b1302111b1399c914213dd6d5"
+            "49ca802b9e160af2a0047696afafc582d2abd8078fbae632ee9869530ea263e6",
+            "fa1d14faa79bf1d9c55254562d44f548cd3916b78b98ac9ba938bc0a25f94ffc",
+            "3d2a593493524202af570b4d5356c6498d5cdf4854b118f26bec5f4a64b80286",
+            "ebcd4c66d91f40997287dc484d493cf92b3c2998d94477e0ced330e518422225",
+            "8f14206ce5a176f0c711e59c2aaf2cbdd59dcb6d23e58051da7f831b3482465d",
+            "41f30987dc1bcfa6168f16c092642f6c6df742aad2741b0ae162b21c195f45d6",
+            "0a58287f5472aeb0c60aff226e32472e8c061728354cee519dde77a112c5abab"
           ]
         },
         {
           "name": "actor:BatteryManagementActor:Battery:pv_kw",
-          "digest": "a59402a9928bfc8c8b7b9a0b7e38238dc046ceafcfc9efa804fd3391ca540fd4",
+          "digest": "ea7362c54e075709eb8553612f5c7f3b5c84bf407aee4421bb157a6ed5b42f70",
           "blocks": [
-            "104f66258cee2dbc9fa80395d290c007b73ba78fe906dfa4ef5a927aaae35415",
-            "d2c6f5a15764f1387c014cb8a6fd80039996034ac315bde4f08d30f940ddb601",
-            "78fe41c5cab3c7dafb5b12b23d095c014aded4fd3f971e7a75ea0525fc2dfc6d",
-            "6bf0c8897bd6cef827edc5b550dc0f4d18f4036727ed8f31c782b02394924b12",
-            "2e2c8c53efd0706afbdf041ca21ab4621217e135f30eab7378737bc0abd54bc9",
-            "aa2ec068fc82a7c70b16cf9fa1af3e2511192e80b35a5d1262adbd05a0500b30",
-            "157518e7c44cee3707f3f57b810f1241c0d387f8b632876c5b2e26e9df603ad9"
+            "08135c7bbda7d810824d93ccd85539d2d20dab99778a51869c1f976ee376f5ed",
+            "b336dc1bf6bcd7f8cb80ca34647f912509df83b83bd896b6104dd55e3151f939",
+            "6bf91600e51466b5d52cb65914aa2870bfbd1b58f988b07417b761b7c2904ea4",
+            "d14b4a0a156f855eec43e4d5bc5dd1375e4ee055394cf6c63b1f7ffa94796a49",
+            "8e0383a9a2d88262bd85719c453ecfcb78410bc0991925ae34130bdde3401c20",
+            "eca267bf269156ce15c11e6751f3bc0c46361cb366cd3f5ec601ec9605dcd6a5",
+            "b6d3f0e1bcffa0360f763540d214a6f130752e956636443770c1c9ead79f59ee"
           ]
         },
         {
           "name": "actor:BatteryManagementActor:Battery:soc",
-          "digest": "d81ce7a0763be8d1bf4ae622e7adae009877a551ea9edbfab17c9ae3f4c54f30",
+          "digest": "8470539d6695bcba136268fc0e4df74ce649f0c1e222a23de53e2d22db4e0305",
           "blocks": [
-            "58d8cf399f08b54d1ec9c1bf3f3b0c043083285711f149e5c66e22a22460d7d4",
-            "16bcf1dad9384c823e841d707518f1aa6f40314c62bd00269fd2e92b49542042",
-            "973e9a7df241ad7d335470fd84ee0b57c423fa1ce7966376a5fdc3e7d9d9bef5",
-            "bbe54559cbbed3622ea9c39c133f6d027e59bb5ae2525fd6f5e3745ac86e7804",
-            "ba0907cad8db7ca948587a70a3a4ec61beb45c796a13c971e701e704d681106f",
-            "7cd1bdd71f50d3a077eae1b7d3737da72432396e06d59dd7b771909686612655",
-            "251fa4bed58fcd28cc865cecfa4fea9730b302d6960614a5261192419bfea93a"
+            "24ad8a0396b8e24c7ed0ea4b26d1176ffe71ecdd464d80e9442c3fb6850e244a",
+            "b560ca3d86745f4e9d42f6292c16026535a768f7d22a48950b940709a2dcb6e6",
+            "4fdad1d2985ff555e08c5ad2a1f2f28a9cd1c9b628ef0c065232f56524c9989e",
+            "6137f24f0f5b57e9d7624fa1e55872787b0172b8c314db8fdba0774ef49a33bb",
+            "4236da33ba5e738b700806933553388995eae6fe9a30025962b53768fb39bb09",
+            "9d10a59877eb3db4b97f1c10c8b0498950bf4897329f16de44df4cb03591e609",
+            "b1b2d7a39aa8e85807d098547ada176533663572497f1c90720b6d7ab3c6d2a6"
           ]
         }
       ]
