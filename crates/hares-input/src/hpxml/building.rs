@@ -52,6 +52,14 @@ pub enum ShieldingOfHome {
     WellShielded,
 }
 
+/// HPXML `AdvancedResearchFeatures/DefrostModelType`: the requested defrost
+/// model for air-source heat pumps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefrostModelType {
+    Standard,
+    Advanced,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Site {
     pub elevation_m: Option<f64>,
@@ -491,6 +499,12 @@ pub struct Building {
     /// AdvancedResearchFeatures/TemperatureCapacitanceMultiplier`, else 7
     /// (defaults.rb:219-221).
     pub temperature_capacitance_multiplier: f64,
+    /// The requested defrost model from
+    /// `SoftwareInfo/extension/SimulationControl/AdvancedResearchFeatures/
+    /// DefrostModelType`. `None` when the document declares none; an air-source
+    /// heat pump resolves the standard timed reverse-cycle policy. `Advanced`
+    /// is parsed so resolution can reject it fail-closed.
+    pub defrost_model_type: Option<DefrostModelType>,
     /// HVAC thermostat deadband/hysteresis in °C.
     /// When set, overrides the default 1.0°C hysteresis for IdealHVAC.
     /// BESTEST/ASHRAE 140 requires 0.0 (ideal setpoint tracking).
@@ -1958,6 +1972,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
             root,
             &mut parse_warnings,
         )?,
+        defrost_model_type: defrost_model_type(root)?,
         hvac_deadband_c: None,
         climate_zone_iecc: details
             .path(&[&CLIMATEAND_RISK_ZONES, &CLIMATE_ZONE_IECC])
@@ -5393,6 +5408,32 @@ fn temperature_capacitance_multiplier(
     }
 }
 
+/// `SoftwareInfo/extension/SimulationControl/AdvancedResearchFeatures/
+/// DefrostModelType`. Absent leaves `None`; any text besides the two defined
+/// HPXML values fails the parse rather than falling through to a default.
+fn defrost_model_type(root: &XmlNode) -> Result<Option<DefrostModelType>, HpxmlError> {
+    let Some(node) = root.path(&[
+        &SOFTWARE_INFO,
+        &EXTENSION,
+        &SIMULATION_CONTROL,
+        &ADVANCED_RESEARCH_FEATURES,
+        &DEFROST_MODEL_TYPE,
+    ]) else {
+        return Ok(None);
+    };
+    match normalize_ascii(&node.text).as_str() {
+        "standard" => Ok(Some(DefrostModelType::Standard)),
+        "advanced" => Ok(Some(DefrostModelType::Advanced)),
+        _ => Err(HpxmlError::Parse(
+            format!(
+                "invalid DefrostModelType value '{}'; allowed values are 'standard' and 'advanced'",
+                node.text.trim()
+            )
+            .into(),
+        )),
+    }
+}
+
 fn find_descendant_f64(
     root: &XmlNode,
     element: &'static super::elements::HpxmlElement,
@@ -6362,9 +6403,9 @@ fn declared_foundation_zone_ids(details: &XmlNode) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundaryType, Building, DstWindow, DuctLocation, DuctType, HpxmlError, WindowHeight,
-        ZoneType, assembly_framing_factor, check_foundation_zone_invariant, is_living_space_label,
-        parse_building, parse_xml_document, parse_zone_label, read_site_str,
+        BoundaryType, Building, DefrostModelType, DstWindow, DuctLocation, DuctType, HpxmlError,
+        WindowHeight, ZoneType, assembly_framing_factor, check_foundation_zone_invariant,
+        is_living_space_label, parse_building, parse_xml_document, parse_zone_label, read_site_str,
     };
     use crate::hpxml::elements::TEXT;
     use crate::hpxml::xml_helpers::assert_reads_xs_boolean;
@@ -15373,6 +15414,74 @@ mod tests {
                 "{location}: the duct warning must name the hpxml producer"
             );
         }
+    }
+
+    fn sample_with_defrost_model_type(value: Option<&str>) -> Result<Building, HpxmlError> {
+        let software_info = value
+            .map(|value| {
+                format!(
+                    "  <SoftwareInfo><extension><SimulationControl><AdvancedResearchFeatures>\
+                     <DefrostModelType>{value}</DefrostModelType>\
+                     </AdvancedResearchFeatures></SimulationControl></extension></SoftwareInfo>\n"
+                )
+            })
+            .unwrap_or_default();
+        let xml = SAMPLE_XML.replace("</HPXML>", &format!("{software_info}</HPXML>"));
+        parse_building(&xml)
+    }
+
+    #[test]
+    fn defrost_model_type_parses_fail_closed() {
+        assert_eq!(
+            sample_with_defrost_model_type(None)
+                .expect("the absent element parses")
+                .defrost_model_type,
+            None
+        );
+        assert_eq!(
+            sample_with_defrost_model_type(Some("standard"))
+                .expect("standard parses")
+                .defrost_model_type,
+            Some(DefrostModelType::Standard)
+        );
+        assert_eq!(
+            sample_with_defrost_model_type(Some("advanced"))
+                .expect("advanced parses")
+                .defrost_model_type,
+            Some(DefrostModelType::Advanced)
+        );
+
+        for bad in ["enhanced", "", " advanced-ems "] {
+            let err = sample_with_defrost_model_type(Some(bad))
+                .expect_err("unknown DefrostModelType text must fail the parse");
+            assert!(
+                matches!(err, HpxmlError::Parse(_)),
+                "{bad:?} must be a parse error, got {err:?}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("DefrostModelType") && message.contains("standard"),
+                "the error must name the element and allowed values, got: {message}"
+            );
+            if !bad.is_empty() {
+                assert!(
+                    message.contains(bad.trim()),
+                    "the error must name the value received, got: {message}"
+                );
+            }
+        }
+
+        let xml = include_str!("../../../../tests/fixtures/resstock/2025.1/bldg0000004/home.xml")
+            .replace(
+                "<DefrostModelType>standard</DefrostModelType>",
+                "<DefrostModelType>enhanced</DefrostModelType>",
+            );
+        let err = crate::hpxml::parse_hpxml_str(&xml)
+            .expect_err("the public HPXML entry rejects unknown defrost text");
+        assert!(
+            matches!(err, HpxmlError::Parse(_)),
+            "the public HPXML entry must return a parse error, got: {err:?}"
+        );
     }
 
     #[test]

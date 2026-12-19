@@ -67,8 +67,9 @@ pub struct DefrostConfig {
     #[serde(default)]
     pub defrost_power_w: f64,
     /// Control mode: OnDemand (humidity-based) or Timed.
-    /// Default OnDemand: matches OCHRE default and the previous hardcoded path.
-    /// EnergyPlus defaults to Timed, but HARES follows the OCHRE physics-based approach.
+    /// Typed and programmatic configs default to OnDemand, matching OCHRE and the
+    /// previous hardcoded path. HPXML air-source resolution supplies EnergyPlus's
+    /// Timed default explicitly.
     #[serde(default, rename = "defrost_control")]
     pub control: DefrostControl,
     /// Defrost strategy: ReverseCycle or Resistive.
@@ -205,6 +206,7 @@ impl DefrostConfig {
     /// - `resistive_defrost_zone_fraction` outside [0.0, 1.0]
     /// - `Resistive` strategy with `resistive_defrost_capacity_w == 0.0`
     ///   (a resistive defrost heater with zero capacity is a config error)
+    /// - `defrost_eir_coeffs` containing a non-finite coefficient
     pub fn validate(&self) -> Result<(), String> {
         if !(0.0..=1.0).contains(&self.capacity_reduction_factor) {
             return Err(format!(
@@ -677,9 +679,10 @@ pub struct DefrostInputs {
     pub pressure_pa: f64,
     /// Indoor inlet wet-bulb temperature [°C]; used for the optional
     /// biquadratic EIR curve in reverse-cycle defrost under either control
-    /// mode. `None` is valid whenever [`DefrostConfig::uses_inlet_wet_bulb`] is
-    /// `false`; when the predicate holds the curve needs it and a missing value
-    /// fails closed.
+    /// mode. Ordinary evaluation requires it when
+    /// [`DefrostConfig::uses_inlet_wet_bulb`] holds. A continuing discrete event
+    /// can require it even above that predicate's outdoor-temperature threshold;
+    /// a missing value then fails closed rather than substituting a default EIR.
     pub inlet_wb_c: Option<f64>,
     /// Heat pump rated (maximum) heating capacity (W).
     pub rated_capacity_w: f64,
@@ -1132,6 +1135,25 @@ mod defrost_tests {
         assert_eq!(DEFAULT_DEFROST_TIME_FRACTION, 0.058_333);
         assert_eq!(timed_config().defrost_time_fraction, 0.058_333);
         assert_eq!(DefrostConfig::default().defrost_time_fraction, 0.058_333);
+    }
+
+    #[test]
+    fn defrost_config_rejects_non_finite_eir_curve_coefficients() {
+        for (index, value) in [(0, f64::NAN), (2, f64::INFINITY), (5, f64::NEG_INFINITY)] {
+            let mut coeffs = [0.1528, 0.0, 0.0, 0.0, 0.0, 0.0];
+            coeffs[index] = value;
+            let config = DefrostConfig {
+                defrost_eir_coeffs: Some(coeffs),
+                ..timed_config()
+            };
+            let error = config
+                .validate()
+                .expect_err("every non-finite curve coefficient must be rejected");
+            assert!(
+                error.contains(&format!("defrost_eir_coeffs[{index}]")) && error.contains("finite"),
+                "the error names the invalid coefficient, got: {error}"
+            );
+        }
     }
 
     /// OnDemand's continuous input-power multiplier applies the pre-defrost

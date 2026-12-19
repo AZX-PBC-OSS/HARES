@@ -4330,6 +4330,7 @@ mod tests {
             conditioned_garage_merged: false,
             residential_facility_type: None,
             temperature_capacitance_multiplier: 7.0,
+            defrost_model_type: None,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,

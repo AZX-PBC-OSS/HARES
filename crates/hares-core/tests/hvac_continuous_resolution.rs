@@ -12,7 +12,7 @@
 //! `<HeatingCapacityRetention>` pair must re-anchor its heating capacity curve
 //! to the 47 F-preserving pivot, and at sub-freezing outdoor air its ideal-mode
 //! defrost must derate the compressor, call for electric-resistance backup, and
-//! meter the EnergyPlus on-demand defrost draw. Both read the built dwelling's
+//! meter the HPXML timed defrost draw. Both read the built dwelling's
 //! resolved parameters and the equipment's published telemetry, never an
 //! internal config field.
 
@@ -397,7 +397,7 @@ fn hpxml_retention_pivots_the_assembled_capacity_curve() {
 /// At sub-freezing outdoor air the assembled ASHP runs ideal-mode defrost:
 /// the frost derate bounds the compressor capacity below the pivoted cold
 /// capacity, the electric-resistance backup fills the residual, and the
-/// OnDemand defrost draw follows EnergyPlus's
+/// HPXML timed reverse-cycle defrost draw follows EnergyPlus's
 /// `0.1528 * (rated / 1.01667) * time_fraction * runtime_fraction`.
 #[test]
 fn ashp_ideal_defrost_derates_capacity_and_fires_backup_with_energyplus_power() {
@@ -441,7 +441,7 @@ fn ashp_ideal_defrost_derates_capacity_and_fires_backup_with_energyplus_power() 
 
     assert!(
         saturated_defrost.capacity_multiplier < 1.0,
-        "the OnDemand frost derate must reduce capacity below the clear-sky value, \
+        "the timed frost derate must reduce capacity below the clear-sky value, \
          got multiplier {}",
         saturated_defrost.capacity_multiplier
     );
@@ -467,7 +467,7 @@ fn ashp_ideal_defrost_derates_capacity_and_fires_backup_with_energyplus_power() 
     assert!(
         (saturated_defrost.extra_power_w - expected_extra_w).abs()
             <= 1e-6 * expected_extra_w.abs().max(1.0),
-        "the OnDemand defrost draw must follow EnergyPlus: got {} W, expected {} W",
+        "the timed defrost draw must follow EnergyPlus: got {} W, expected {} W",
         saturated_defrost.extra_power_w,
         expected_extra_w
     );
