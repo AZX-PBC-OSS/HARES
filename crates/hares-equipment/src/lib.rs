@@ -1038,8 +1038,9 @@ pub trait Equipment: Send + Sync {
     /// `HaresError::Control` when the equipment has no HVAC controller, when
     /// the update is empty, when the connectivity/addressability transition is
     /// unrepresentable or needs demand-response capability the unit lacks, or
-    /// when the candidate band violates the thermostat class range or the
-    /// current setpoint gap.
+    /// when the candidate band violates the current setpoint gap;
+    /// `HaresError::ThermostatBand` when the candidate band is outside the
+    /// thermostat class range.
     fn prepare_hvac_controller_update(
         &self,
         _update: HvacControllerUpdate,

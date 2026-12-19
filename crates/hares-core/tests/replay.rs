@@ -1359,6 +1359,89 @@ fn replay_records_equipment_changed_only_for_effective_service_mutations() {
     reject_returns(&result, &[ReplayBlocker::EquipmentChanged]);
 }
 
+/// A no-op HVAC controller update records no replay blocker, so an
+/// otherwise unmodified run still exports; an effective update records
+/// `EquipmentChanged` once and refuses the export.
+#[test]
+fn replay_records_equipment_changed_only_for_effective_controller_mutations() {
+    use hares_types::HvacControllerUpdate;
+
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let config = consumer_shape_config(inputs.path(), 3600, false);
+    let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    let name = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.hvac_controller().is_some())
+        .expect("the fixture carries an HVAC unit")
+        .descriptor()
+        .name
+        .clone();
+    let deadband = dwelling
+        .hvac_controller(&name)
+        .expect("lookup succeeds")
+        .expect("the unit has a controller")
+        .deadband_precision_c();
+    assert!(
+        !dwelling
+            .update_hvac_controller(
+                &name,
+                HvacControllerUpdate {
+                    deadband_precision_c: Some(deadband),
+                    ..HvacControllerUpdate::default()
+                },
+            )
+            .expect("the matching band is a valid no-op"),
+        "an update already matching the controller reports no change"
+    );
+    dwelling.step().expect("the step runs");
+    let result = dwelling.finish().expect("the finish runs");
+    let export = tempfile::tempdir().expect("the export directory");
+    result
+        .export_replay(export.path())
+        .expect("a no-op controller update leaves the run exportable");
+
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let config = consumer_shape_config(inputs.path(), 3600, false);
+    let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    let name = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.hvac_controller().is_some())
+        .expect("the fixture carries an HVAC unit")
+        .descriptor()
+        .name
+        .clone();
+    let smart = HvacControllerUpdate {
+        smart_thermostat: Some(true),
+        ..HvacControllerUpdate::default()
+    };
+    assert!(
+        dwelling
+            .update_hvac_controller(&name, smart)
+            .expect("the effective update applies")
+    );
+    assert!(
+        !dwelling
+            .update_hvac_controller(&name, smart)
+            .expect("repeating the effective update is a no-op")
+    );
+    assert!(
+        dwelling
+            .update_hvac_controller(
+                &name,
+                HvacControllerUpdate {
+                    smart_thermostat: Some(false),
+                    ..HvacControllerUpdate::default()
+                },
+            )
+            .expect("a second effective update applies")
+    );
+    dwelling.step().expect("the step runs");
+    let result = dwelling.finish().expect("the finish runs");
+    reject_returns(&result, &[ReplayBlocker::EquipmentChanged]);
+}
+
 /// The shared rejection pin: the export returns `NotReplayable` naming
 /// exactly the given categories, and the directory holds nothing.
 fn reject_returns(result: &RunResult, expected: &[ReplayBlocker]) {

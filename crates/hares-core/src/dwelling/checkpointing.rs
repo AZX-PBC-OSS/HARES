@@ -92,11 +92,12 @@ pub struct PreparedDwellingRestore {
     saved_equipment: Vec<EquipmentRollback>,
     saved_actors: Vec<Vec<u8>>,
     saved_rng: ChaCha8Rng,
-    /// Changed live DER metadata captured from the loaded equipment after
-    /// Phase 1 succeeded, applied to `resolved.equipment` by the Phase-2
-    /// commit with no allocation or equipment call. Empty when the restore
-    /// leaves every equipment's resolved DER metadata unchanged.
-    resolved_equipment_der: Vec<(usize, crate::resolved::ResolvedEquipmentDer)>,
+    /// Changed live DER or HVAC controller metadata captured from the
+    /// loaded equipment after Phase 1 succeeded, applied to
+    /// `resolved.equipment` by the Phase-2 commit with no allocation or
+    /// equipment call. Empty when the restore leaves every equipment's live
+    /// metadata unchanged.
+    resolved_equipment_live: Vec<(usize, crate::resolved::ResolvedEquipmentLive)>,
 }
 
 type Result<T> = std::result::Result<T, HaresError>;
@@ -692,17 +693,14 @@ impl Dwelling {
             self.equipment.len(),
             "resolved equipment list is aligned with the live roster"
         );
-        let resolved_equipment_der = self
+        let resolved_equipment_live = self
             .equipment
             .iter()
             .zip(&self.resolved.equipment)
             .enumerate()
             .filter_map(|(idx, (eq, current))| {
-                let captured = crate::resolved::ResolvedEquipmentDer::capture(eq.as_ref());
-                (captured.inverter_capacity_va.map(f64::to_bits)
-                    != current.inverter_capacity_va.map(f64::to_bits)
-                    || captured.der_1547 != current.der_1547)
-                    .then_some((idx, captured))
+                let captured = crate::resolved::ResolvedEquipmentLive::capture(eq.as_ref());
+                captured.differs_from(current).then_some((idx, captured))
             })
             .collect();
         Ok(PreparedDwellingRestore {
@@ -733,7 +731,7 @@ impl Dwelling {
             saved_equipment,
             saved_actors,
             saved_rng,
-            resolved_equipment_der,
+            resolved_equipment_live,
         })
     }
 
@@ -772,7 +770,7 @@ impl Dwelling {
             saved_equipment: _,
             saved_actors: _,
             saved_rng: _,
-            resolved_equipment_der,
+            resolved_equipment_live,
         } = prepared;
         self.consecutive_step_failures = consecutive_step_failures;
         self.latest_env = env;
@@ -833,11 +831,12 @@ impl Dwelling {
         // as a replay blocker (composed in Phase 1): the snapshot's blockers
         // plus this one, the same set a single-dwelling restore carries.
         self.install_prepared_runtime(runtime);
-        // Assign any DER metadata that changed in Phase 1; the resolved
-        // model's parameters and the rest of its equipment entries stay
-        // untouched, and the loop moves and assigns only.
-        for (idx, der) in resolved_equipment_der {
-            der.apply(&mut self.resolved.equipment[idx]);
+        // Assign any live DER or HVAC controller metadata that changed in
+        // Phase 1; the resolved model's parameters and the rest of its
+        // equipment entries stay untouched, and the loop moves and assigns
+        // only.
+        for (idx, live) in resolved_equipment_live {
+            live.apply(&mut self.resolved.equipment[idx]);
         }
     }
 
@@ -1716,7 +1715,7 @@ impl Dwelling {
     /// a failed component rollback leaves live component state inconsistent,
     /// returning the original [`HaresError::DwellingCorrupted`] error so
     /// every later step, checkpoint save, finish, or restore fails closed.
-    fn latch_corrupted(&mut self, message: String) -> HaresError {
+    pub(crate) fn latch_corrupted(&mut self, message: String) -> HaresError {
         let err = HaresError::DwellingCorrupted(message);
         self.terminal_error = Some(err.clone());
         self.failed = true;

@@ -5,6 +5,7 @@ pub mod blueprint;
 mod bus_topology;
 mod checkpointing;
 mod companion_interlock;
+mod controller;
 mod design_airflow;
 pub use checkpointing::PreparedDwellingRestore;
 pub(crate) mod conversions;
@@ -4920,7 +4921,8 @@ impl Dwelling {
     /// A live DER update, runtime priority dispatch, or checkpoint/fleet
     /// restore refreshes the affected equipment's DER metadata
     /// (`inverter_capacity_va` and `der_1547`) without altering its
-    /// assembly-time `parameters`; replacement rebuilds that whole entry.
+    /// assembly-time `parameters`; live HVAC controller updates and restores
+    /// refresh `hvac_controller`; replacement rebuilds that whole entry.
     #[must_use]
     pub fn resolved_model(&self) -> &crate::resolved::ResolvedModel {
         &self.resolved
@@ -4957,7 +4959,8 @@ impl Dwelling {
     ///
     /// On a successful change the equipment's entry in
     /// [`Self::resolved_model`] refreshes its DER metadata
-    /// (`inverter_capacity_va` and `der_1547`), and the run records
+    /// (`inverter_capacity_va` and `der_1547`) alongside any other live
+    /// metadata, and the run records
     /// [`hares_types::ReplayBlocker::EquipmentChanged`]. A valid request
     /// that changes nothing records no blocker and returns `false`.
     ///
@@ -4984,8 +4987,8 @@ impl Dwelling {
         if !changed {
             return Ok(false);
         }
-        let der = crate::resolved::ResolvedEquipmentDer::capture(self.equipment[pos].as_ref());
-        der.apply(&mut self.resolved.equipment[pos]);
+        let live = crate::resolved::ResolvedEquipmentLive::capture(self.equipment[pos].as_ref());
+        live.apply(&mut self.resolved.equipment[pos]);
         self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         Ok(true)
     }

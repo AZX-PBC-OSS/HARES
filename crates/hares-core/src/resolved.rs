@@ -3,10 +3,10 @@
 //! before warm-up, and read back through [`crate::Dwelling::resolved_model`]
 //! and `DwellingBlueprint::validate` (the runtime-memory ledger's read-back
 //! entry). SI units throughout the parameter values. Live roster changes
-//! keep the equipment entries aligned. Live DER updates, runtime priority
-//! dispatch, and checkpoint/fleet restores refresh DER metadata without
-//! moving assembly-time parameters; replacement rebuilds the equipment's
-//! whole entry.
+//! keep the equipment entries aligned. Live DER and HVAC controller updates,
+//! runtime priority dispatch, and checkpoint/fleet restores refresh the
+//! affected live metadata without moving assembly-time parameters;
+//! replacement rebuilds the equipment's whole entry.
 
 use chrono::NaiveDateTime;
 use hares_envelope::NaturalVentilationConfig;
@@ -19,7 +19,8 @@ use hares_input::hpxml::ZoneType;
 use hares_input::{SetpointSource, SiteLocation};
 use hares_physics::natural_ventilation::OpeningSpec;
 use hares_types::{
-    ElectricalService, EndUse, EquipmentId, HaresError, ResolvedParameter, Warning, ZoneId,
+    ElectricalService, EndUse, EquipmentId, HaresError, ResolvedHvacController, ResolvedParameter,
+    Warning, ZoneId,
 };
 
 /// The live DER grid-code read-back a [`ResolvedEquipment`] carries, so a
@@ -150,6 +151,9 @@ pub struct ResolvedEquipment {
     /// The DER's live grid-code configuration and effective voltage-response
     /// curves, or `None` for equipment with no configured grid-code layer.
     pub der_1547: Option<ResolvedDer1547>,
+    /// The live HVAC controller metadata and configured switching band, or
+    /// `None` for equipment that is not a thermostat-owning HVAC unit.
+    pub hvac_controller: Option<ResolvedHvacController>,
 }
 
 impl ResolvedEquipment {
@@ -170,6 +174,7 @@ impl ResolvedEquipment {
             cooling_setpoint,
             inverter_capacity_va: eq.inverter_capacity_va(),
             der_1547: eq.resolved_der(),
+            hvac_controller: eq.hvac_controller(),
         }
     }
 
@@ -197,25 +202,35 @@ impl ResolvedEquipment {
     }
 }
 
-/// The live DER metadata captured from one equipment so a Phase-2 restore
-/// commit can assign it without calling into the equipment or allocating.
+/// The live equipment metadata captured from one equipment so a Phase-2
+/// restore commit can assign it without calling into the equipment or
+/// allocating.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ResolvedEquipmentDer {
+pub(crate) struct ResolvedEquipmentLive {
     pub(crate) inverter_capacity_va: Option<f64>,
     pub(crate) der_1547: Option<ResolvedDer1547>,
+    pub(crate) hvac_controller: Option<ResolvedHvacController>,
 }
 
-impl ResolvedEquipmentDer {
+impl ResolvedEquipmentLive {
     pub(crate) fn capture(eq: &dyn Equipment) -> Self {
         Self {
             inverter_capacity_va: eq.inverter_capacity_va(),
             der_1547: eq.resolved_der(),
+            hvac_controller: eq.hvac_controller(),
         }
+    }
+
+    pub(crate) fn differs_from(&self, entry: &ResolvedEquipment) -> bool {
+        self.inverter_capacity_va.map(f64::to_bits) != entry.inverter_capacity_va.map(f64::to_bits)
+            || self.der_1547 != entry.der_1547
+            || self.hvac_controller != entry.hvac_controller
     }
 
     pub(crate) fn apply(self, entry: &mut ResolvedEquipment) {
         entry.inverter_capacity_va = self.inverter_capacity_va;
         entry.der_1547 = self.der_1547;
+        entry.hvac_controller = self.hvac_controller;
     }
 }
 
@@ -900,6 +915,71 @@ mod tests {
         assert_eq!(resolved.boundaries.len(), 1);
         assert_eq!(resolved.boundaries[0].id, building.boundaries[idx].id);
         assert_eq!(resolved.boundaries[0].lut, conversion.lut_provenance[idx]);
+    }
+
+    /// `ResolvedEquipment` reports an HVAC controller for every
+    /// thermostat-owning HVAC class and none for every other equipment class.
+    #[test]
+    fn resolved_equipment_exposes_hvac_controllers_for_every_hvac_class() {
+        use hares_equipment::{ConfigPayload, EquipmentConfig, EquipmentRegistry};
+
+        let registry = EquipmentRegistry::new();
+        let thermostat_classes = [
+            "Gas Furnace",
+            "Electric Furnace",
+            "Electric Baseboard",
+            "Gas Boiler",
+            "Electric Boiler",
+            "Air Conditioner",
+            "Room AC",
+            "ASHP Cooler",
+            "MSHP Cooler",
+            "GSHP Cooler",
+            "WSHP Cooler",
+            "ASHP Heater",
+            "MSHP Heater",
+            "GSHP Heater",
+            "WSHP Heater",
+            "Ideal HVAC",
+        ];
+        for class in thermostat_classes {
+            let config = EquipmentConfig::with_payload(
+                class.to_string(),
+                class.to_string(),
+                ConfigPayload::default(),
+            );
+            let eq = registry
+                .create(class, config)
+                .unwrap_or_else(|err| panic!("create failed for '{class}': {err}"));
+            let entry = super::ResolvedEquipment::from_equipment(eq.as_ref(), None, None);
+            let controller = entry
+                .hvac_controller
+                .unwrap_or_else(|| panic!("{class} must expose its HVAC controller"));
+            assert_eq!(controller, eq.hvac_controller().unwrap(), "{class}");
+        }
+
+        for class in [
+            "Dehumidifier",
+            "Gas Water Heater",
+            "Battery",
+            "PV",
+            "EV",
+            "Lighting",
+            "HRV",
+            "Protocol Bridge",
+            "Gas Generator",
+        ] {
+            let config = EquipmentConfig::with_payload(
+                class.to_string(),
+                class.to_string(),
+                ConfigPayload::default(),
+            );
+            let eq = registry
+                .create(class, config)
+                .unwrap_or_else(|err| panic!("create failed for '{class}': {err}"));
+            let entry = super::ResolvedEquipment::from_equipment(eq.as_ref(), None, None);
+            assert_eq!(entry.hvac_controller, None, "{class}");
+        }
     }
 
     #[test]

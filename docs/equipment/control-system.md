@@ -46,7 +46,7 @@ graph TD
 
 - `ControlDispatcher` uses `VecDeque<DispatchRequest>` drained each timestep
 - Dispatch occurs after environment update, before equipment execution
-- `apply_control()` returns `Err` for unsupported signals; the dwelling layer catches these and logs non-fatal warnings (simulation continues)
+- `Equipment::apply_control()` returns `Err` for unsupported signals; the dwelling records a non-fatal warning when a queued signal is rejected during dispatch (simulation continues)
 
 ### Routing Modes
 
@@ -60,7 +60,12 @@ dwelling.apply_control(name, signal)              // queue by instance name
 dwelling.queue_end_use_control(end_use, signal)   // queue by category
 dwelling.queue_dispatch(request)                   // queue raw DispatchRequest
 dwelling.set_price_signal(signal)                  // stored for controller access
+dwelling.hvac_controller(name)                     // live HVAC controller metadata and configured band
+dwelling.update_hvac_controller(name, update)      // atomically update one thermostat-owning unit
+dwelling.update_all_hvac_controllers(update)       // atomically update every thermostat-owning unit
 ```
+
+HVAC controller updates validate every target before any unit mutates and filter out targets already in the requested state. An effective change returns `true`/the changed count, refreshes the affected `ResolvedEquipment.hvac_controller` entries on `resolved_model()`, and records `ReplayBlocker::EquipmentChanged`; a no-op returns `false`/`0` without recording a blocker. Live controller mutation changes only controller metadata and, when named, the configured switching band: thermal and electrical solver state, RNG, clock, schedules, setpoints, active event bands, and active demand-response state are not perturbed.
 
 ## Capability Gating
 

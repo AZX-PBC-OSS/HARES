@@ -1192,20 +1192,24 @@ fn rebuild_autosized_wh_typed_config(spec: &mut EquipmentSpec) -> hares_types::R
     preserve_typed_config_field(spec, "cop_biquadratic_coeffs");
     preserve_typed_config_field(spec, "backup_element_power_w");
     preserve_typed_config_field(spec, "hp_only_mode");
-    let electrical_bus_id = spec
-        .typed_config
-        .as_ref()
-        .map(|config| config.electrical_bus_id);
     let mut rebuilt = rebuild_wh_typed_config(&spec.name, &spec.parameters)
         .map_err(|e| hares_types::HaresError::Dwelling(format!("autosize rebuild: {e}")))?;
-    if let Some(bus_id) = electrical_bus_id {
-        rebuilt.electrical_bus_id = bus_id;
-    }
+    let previous = spec.typed_config.take();
     // Preserve the spec's canonical instance name: the rebuild is keyed on
     // the class name (`spec.name`), so without this a multi-instance spec
     // would lose its "#N" identity here.
     rebuilt.name = spec.effective_instance_name().to_string();
-    spec.typed_config = Some(rebuilt);
+    // Replace only the payload: every sidecar (ZIP, bus, controller metadata,
+    // sequence ranks, reconciliation records, dwelling context) stays owned by
+    // the existing config across the rebuild.
+    spec.typed_config = Some(if let Some(mut existing) = previous {
+        existing.name.clone_from(&rebuilt.name);
+        existing.ochre_class.clone_from(&rebuilt.ochre_class);
+        existing.payload = rebuilt.payload;
+        existing
+    } else {
+        rebuilt
+    });
     Ok(())
 }
 
@@ -5621,6 +5625,8 @@ mod tests {
         )
         .expect("the typed water-heater config builds");
         typed.electrical_bus_id = hares_types::BusId(1);
+        typed.zip = Some(hares_physics::zip::ZipLoad::constant_power());
+        typed.hvac_sequence_rank = Some(5);
         spec.typed_config = Some(typed);
 
         let mut specs = vec![spec];
@@ -5637,14 +5643,24 @@ mod tests {
             serde_json::from_value(branch_circuit).expect("the expected branch circuit"),
             "the rebuild must not drop the typed instance's branch circuit"
         );
+        let config = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config");
         assert_eq!(
-            specs[0]
-                .typed_config
-                .as_ref()
-                .expect("autosizing rebuilds the typed config")
-                .electrical_bus_id,
+            config.electrical_bus_id,
             hares_types::BusId(1),
             "the rebuild must not drop the typed instance's electrical bus"
+        );
+        assert_eq!(
+            config.zip,
+            Some(hares_physics::zip::ZipLoad::constant_power()),
+            "the rebuild must not drop the typed instance's ZIP sidecar"
+        );
+        assert_eq!(
+            config.hvac_sequence_rank,
+            Some(5),
+            "the rebuild must not drop the typed instance's sequence rank"
         );
     }
 
@@ -6095,13 +6111,13 @@ mod tests {
     /// placeholder equipment (the same rule the HVAC rebuild keeps).
     #[test]
     fn a_wh_typed_rebuild_failure_is_an_error_not_a_downgrade() {
-        // A spec whose name no rebuild builder matches: the dispatch's
-        // unrecognized-name error. The typed config is present before the
+        // A supported water-heater class with an invalid zone id fails the
+        // rebuild's input validation. The typed config is present before
         // autosizing runs, so a silent downgrade would be visible as a
         // cleared field.
-        let mut spec = wh_spec("Storage Water Heater", FuelType::Gas, &[]);
+        let mut spec = wh_spec("Gas Water Heater", FuelType::Gas, &[("zone_id", json!(0))]);
         spec.typed_config = Some(hares_equipment::EquipmentConfig::with_payload(
-            "Storage Water Heater".to_string(),
+            "Gas Water Heater".to_string(),
             "Gas Water Heater".to_string(),
             hares_equipment::ConfigPayload::Typed {
                 type_name: "GasWaterHeaterConfig".to_string(),
@@ -6110,11 +6126,17 @@ mod tests {
             },
         ));
 
-        let err = autosize_water_heater_capacities(&mut [spec], Some(3.0), 10.0)
+        let mut specs = vec![spec];
+        let before = specs[0].typed_config.clone();
+        let err = autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0)
             .expect_err("a water heater whose typed rebuild fails must error, not downgrade");
         assert!(
-            err.to_string().contains("Storage Water Heater"),
+            err.to_string().contains("Gas Water Heater"),
             "the error names the water heater, got: {err}"
+        );
+        assert_eq!(
+            specs[0].typed_config, before,
+            "a failed rebuild leaves the caller's typed config in place"
         );
     }
 

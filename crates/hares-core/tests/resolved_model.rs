@@ -3922,3 +3922,184 @@ fn resolved_model_unidirectional_ev_reports_evse_va_and_rejects_der_1547() {
     assert!(err.to_string().contains("no export"), "{err}");
     assert_eq!(resolved_entry(&dwelling, &ev_name).der_1547, None);
 }
+
+/// HPXML `<ConnectedDevice>` controller metadata reaches the assembled
+/// dwelling's resolved model and `Dwelling::hvac_controller` for every HVAC
+/// unit, while non-HVAC equipment reports none.
+#[test]
+fn connected_device_controller_metadata_reaches_resolved_model_and_accessor() {
+    use hares_types::{
+        HvacControllerConnectivity, HvacControllerMetadata, HvacControllerWiring,
+        RemoteDrAddressability,
+    };
+
+    let dwelling = Dwelling::from_config(config(&fixture("base-hvac-connected-device.xml")))
+        .expect("the connected-device dwelling builds");
+    let expected = HvacControllerMetadata::new(
+        HvacControllerConnectivity::Smart {
+            remote_dr_addressable: RemoteDrAddressability::Addressable,
+        },
+        HvacControllerWiring::Unspecified,
+    );
+
+    let hvac_names = ["Gas Furnace", "Air Conditioner"];
+    for name in hvac_names {
+        let controller = dwelling
+            .hvac_controller(name)
+            .unwrap_or_else(|err| panic!("{name}: {err}"))
+            .unwrap_or_else(|| panic!("{name} exposes its controller"));
+        assert_eq!(controller.metadata(), expected, "{name}");
+        let entry = resolved_entry(&dwelling, name);
+        assert_eq!(entry.hvac_controller, Some(controller), "{name}");
+    }
+
+    let mut hvac_entries = 0;
+    let mut non_hvac_entries = 0;
+    for entry in &dwelling.resolved_model().equipment {
+        let equipment = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == entry.name)
+            .unwrap_or_else(|| panic!("{} is on the roster", entry.name));
+        assert_eq!(
+            entry.hvac_controller,
+            equipment.hvac_controller(),
+            "{}: resolved entry mirrors the equipment",
+            entry.name
+        );
+        assert_eq!(
+            entry.hvac_controller,
+            dwelling
+                .hvac_controller(&entry.name)
+                .expect("lookup succeeds"),
+            "{}",
+            entry.name
+        );
+        if entry.hvac_controller.is_some() {
+            hvac_entries += 1;
+            assert!(hvac_names.contains(&entry.name.as_str()), "{}", entry.name);
+        } else {
+            non_hvac_entries += 1;
+        }
+    }
+    assert_eq!(hvac_entries, hvac_names.len());
+    assert!(
+        non_hvac_entries > 0,
+        "the fixture carries non-HVAC equipment with no controller"
+    );
+}
+
+/// Live single-unit updates, fleet-wide updates, and equipment replacement
+/// all keep `ResolvedEquipment.hvac_controller` synchronized with the
+/// equipment's live controller.
+#[test]
+fn resolved_model_hvac_controller_refreshes_across_updates_and_replacement() {
+    use hares_types::{
+        HvacControllerConnectivity, HvacControllerMetadata, HvacControllerUpdate,
+        HvacControllerWiring, RemoteDrAddressability,
+    };
+
+    let mut dwelling = Dwelling::from_config(config(&fixture("base-hvac-connected-device.xml")))
+        .expect("the connected-device dwelling builds");
+
+    assert!(
+        dwelling
+            .update_hvac_controller(
+                "Gas Furnace",
+                HvacControllerUpdate {
+                    smart_thermostat: Some(false),
+                    line_voltage_controller: Some(true),
+                    ..HvacControllerUpdate::default()
+                },
+            )
+            .expect("the furnace update applies")
+    );
+    let furnace = dwelling
+        .hvac_controller("Gas Furnace")
+        .expect("lookup succeeds")
+        .expect("the furnace has a controller");
+    assert_eq!(
+        furnace.connectivity(),
+        HvacControllerConnectivity::Conventional
+    );
+    assert_eq!(furnace.wiring(), HvacControllerWiring::LineVoltage);
+    assert_eq!(
+        resolved_entry(&dwelling, "Gas Furnace").hvac_controller,
+        Some(furnace)
+    );
+    let ac_before = resolved_entry(&dwelling, "Air Conditioner")
+        .hvac_controller
+        .expect("the AC has a controller");
+    assert_eq!(
+        ac_before.connectivity(),
+        HvacControllerConnectivity::Smart {
+            remote_dr_addressable: RemoteDrAddressability::Addressable,
+        }
+    );
+
+    assert_eq!(
+        dwelling
+            .update_all_hvac_controllers(HvacControllerUpdate {
+                line_voltage_controller: Some(false),
+                ..HvacControllerUpdate::default()
+            })
+            .expect("the fleet update applies"),
+        2,
+        "both HVAC units move to low-voltage wiring"
+    );
+    for name in ["Gas Furnace", "Air Conditioner"] {
+        let controller = dwelling
+            .hvac_controller(name)
+            .expect("lookup succeeds")
+            .expect("the unit has a controller");
+        assert_eq!(
+            controller.wiring(),
+            HvacControllerWiring::LowVoltage,
+            "{name}"
+        );
+        assert_eq!(
+            resolved_entry(&dwelling, name).hvac_controller,
+            Some(controller),
+            "{name}"
+        );
+    }
+
+    let metadata = HvacControllerMetadata::new(
+        HvacControllerConnectivity::Smart {
+            remote_dr_addressable: RemoteDrAddressability::NotAddressable,
+        },
+        HvacControllerWiring::Unspecified,
+    );
+    let replacement_config = EquipmentConfig::from_typed(
+        "Gas Furnace".to_string(),
+        "Gas Furnace".to_string(),
+        GasFurnaceConfig {
+            afue: 0.9,
+            capacity_w: 12_000.0,
+            fan_power_w: Some(0.0),
+            zone_id: Some(1),
+            ..GasFurnaceConfig::default()
+        },
+    )
+    .expect("the replacement furnace config builds")
+    .with_hvac_controller(metadata);
+    let mut replacement = EquipmentRegistry::new()
+        .create("Gas Furnace", replacement_config.clone())
+        .expect("the replacement furnace creates");
+    replacement
+        .init(&replacement_config, dwelling.latest_env())
+        .expect("the replacement furnace initializes");
+    dwelling
+        .replace_equipment("Gas Furnace", replacement)
+        .expect("the replacement joins the roster");
+
+    let controller = dwelling
+        .hvac_controller("Gas Furnace")
+        .expect("lookup succeeds")
+        .expect("the replacement has a controller");
+    assert_eq!(controller.metadata(), metadata);
+    assert_eq!(
+        resolved_entry(&dwelling, "Gas Furnace").hvac_controller,
+        Some(controller)
+    );
+}

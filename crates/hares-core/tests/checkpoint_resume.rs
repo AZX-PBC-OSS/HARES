@@ -22,6 +22,7 @@ use hares_core::{Dwelling, DwellingConfig, RunResult};
 use hares_input::{
     Destination, Frequency, ReportSpec, Selection, SimulationConfig, SiteLocationOverride,
 };
+use hares_types::HvacControllerUpdate;
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -95,6 +96,125 @@ fn dwelling() -> Dwelling {
         .set_tariff(tariff, chrono_tz::America::Denver)
         .expect("attach the tariff");
     dwelling
+}
+
+/// The gas-furnace-plus-air-conditioner parity home, with the same horizon
+/// and settings as [`dwelling`].
+fn furnace_and_ac_dwelling() -> Dwelling {
+    let root = project_root();
+    let home = root.join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
+    Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(home.join("building.xml")),
+        schedule: Some(InputSource::Path(home.join("schedule.csv"))),
+        weather: WeatherInput::Path(home.join("weather.epw")),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config(), None, 1, None),
+    })
+    .expect("cz2a dwelling builds")
+}
+
+/// Mutating every HVAC unit's controller, stepping, saving a checkpoint, and
+/// restoring into a freshly built dwelling round-trips the controller state
+/// and refreshes the resolved model; the resumed run then continues the
+/// continuous run bitwise. Covered on two HVAC rosters: a furnace plus air
+/// conditioner and an air-source heat pump's paired heater and cooler.
+#[test]
+fn mutated_controllers_survive_checkpoint_restore_across_hvac_classes() {
+    for (label, build) in [
+        (
+            "furnace_and_ac",
+            furnace_and_ac_dwelling as fn() -> Dwelling,
+        ),
+        ("ashp", dwelling as fn() -> Dwelling),
+    ] {
+        let mut continuous = build();
+        let names: Vec<String> = continuous
+            .equipment()
+            .iter()
+            .filter(|eq| eq.hvac_controller().is_some())
+            .map(|eq| eq.descriptor().name.clone())
+            .collect();
+        assert!(
+            names.len() >= 2,
+            "{label}: the fixture carries multiple HVAC units, got {names:?}"
+        );
+        let update = HvacControllerUpdate {
+            smart_thermostat: Some(true),
+            line_voltage_controller: Some(true),
+            remote_dr_addressable: Some(false),
+            deadband_precision_c: Some(1.5),
+        };
+        assert_eq!(
+            continuous
+                .update_all_hvac_controllers(update)
+                .expect("the fleet controller update applies"),
+            names.len(),
+            "{label}"
+        );
+        let mutated: Vec<_> = names
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    continuous
+                        .hvac_controller(name)
+                        .expect("lookup succeeds")
+                        .expect("the unit has a controller"),
+                )
+            })
+            .collect();
+        for _ in 0..2 {
+            continuous.step().expect("a pre-save step runs");
+        }
+        let checkpoint = continuous.save_checkpoint().expect("the checkpoint saves");
+
+        let mut restored = build();
+        assert!(
+            names.iter().any(|name| {
+                restored.hvac_controller(name).expect("lookup succeeds")
+                    != continuous.hvac_controller(name).expect("lookup succeeds")
+            }),
+            "{label}: the restore target must start with a different controller"
+        );
+        restored
+            .load_checkpoint(checkpoint)
+            .expect("the checkpoint restores");
+
+        for (name, expected) in &mutated {
+            assert_eq!(
+                restored.hvac_controller(name).expect("lookup succeeds"),
+                Some(*expected),
+                "{label}: {name} controller restores"
+            );
+            let entry = restored
+                .resolved_model()
+                .equipment
+                .iter()
+                .find(|entry| entry.name == *name)
+                .unwrap_or_else(|| panic!("{label}: {name} is in the resolved model"));
+            assert_eq!(
+                entry.hvac_controller,
+                Some(*expected),
+                "{label}: {name} resolved entry refreshes on restore"
+            );
+            let equipment = restored
+                .equipment()
+                .iter()
+                .find(|eq| eq.descriptor().name == *name)
+                .expect("the unit is on the roster");
+            assert_eq!(entry.hvac_controller, equipment.hvac_controller());
+        }
+
+        for step in 0..3 {
+            let expected = continuous.step().expect("continuous step runs");
+            let actual = restored.step().expect("restored step runs");
+            assert_step_bitwise(
+                &actual,
+                &expected,
+                &format!("{label}: post-restore step {step}"),
+            );
+        }
+    }
 }
 
 /// The steps whose interval end is `at`, local wall clock: the checkpoint
