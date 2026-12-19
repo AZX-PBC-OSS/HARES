@@ -297,12 +297,13 @@ Startup ramp (Winkler 2009): exponential degradation over first ~5-6 minutes per
 
 ### Defrost Model (Heating Only)
 
-Defrost is active below `defrost_max_oat_c` (default 4.4445 C) when the
-compressor delivers positive heating capacity. `DefrostControl` selects
-`OnDemand`, `Timed`, or `Disabled`; `DefrostStrategy` selects `ReverseCycle`
-or `Resistive`. Typed and programmatic configs default to `OnDemand`, while
-HPXML air-source heat pumps resolve the EnergyPlus/OpenStudio-HPXML timed
-reverse-cycle policy (see below).
+Defrost weather is evaluated below `defrost_max_oat_c` (default 4.4445 C).
+Continuous defrost activates when the compressor delivers positive heating
+capacity; an already-running discrete event continues through its elapsed-time
+phase. `DefrostControl` selects `OnDemand`, `Timed`, or `Disabled`;
+`DefrostStrategy` selects `ReverseCycle` or `Resistive`. Typed and programmatic
+configs default to `OnDemand`, while HPXML air-source heat pumps resolve the
+EnergyPlus/OpenStudio-HPXML timed reverse-cycle policy (see below).
 
 **OnDemand** (humidity-based):
 - Defrost fraction = `1 / (1 + 0.01446/delta_humidity)`
@@ -317,7 +318,7 @@ reverse-cycle policy (see below).
 - Power multiplier: `0.90 - 36.45*delta_omega`, clamped to `[0, 1]`
 
 **Disabled** applies neither multiplier and meters no defrost draw. The
-continuous capacity multiplier is additionally scaled by
+defrost capacity multiplier is additionally scaled by
 `defrost_capacity_reduction_factor` (default `1.0`).
 
 Reverse-cycle defrost evaluates a shared EIR modifier in both `Timed` and

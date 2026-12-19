@@ -36,8 +36,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `DefrostConfig::default()` at `OnDemand`. `defrost_eir_coeffs` and
   `defrost_discrete_cycle` round-trip fail-closed through HPXML parameter
   resolution, and the policy survives autosizing. Four golden manifests
-  re-captured with `git_dirty=false` and the 24 h and 48 h OCHRE HARES
-  heating records moved; the numeric log is in
+  re-captured with `git_dirty=false`, the cz4a per-step diagnostics snapshot
+  is re-captured, and the 24 h and 48 h OCHRE HARES heating records moved; the
+  numeric log is in
   [docs/python.md](docs/python.md) under "Numeric changes", the physics
   rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md), and the
   divergence record in

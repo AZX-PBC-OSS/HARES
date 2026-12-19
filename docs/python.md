@@ -1793,7 +1793,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
   24.3841 to 22.8546 kWh and total 45.7915 to 44.2620 kWh, and the 48 h
   thermal-trace HARES heating record moves 23.3257 to 22.4438 kWh (the OCHRE
   sides are unchanged); all 13 Rust parity fixtures pass without a band
-  change. `CHECKPOINT_VERSION` stays `36`, `HEATER_CHECKPOINT_VERSION` stays
+  change. The cz4a per-step diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  with the same physics: zone 1 temperature moves by up to 0.0316 C, zone 1
+  thermal gain rises by up to 829.9 W at step 7, and net electrical draw falls
+  by up to 623.3 W at step 8. `CHECKPOINT_VERSION` stays `36`,
+  `HEATER_CHECKPOINT_VERSION` stays
   `8`, `AC_CHECKPOINT_VERSION` stays `7`, no telemetry key is added, and the
   steady-state step remains allocation-free. See
   `docs/PHYSICS_DECISIONS.md`, "Unified defrost physics and the HPXML timed
