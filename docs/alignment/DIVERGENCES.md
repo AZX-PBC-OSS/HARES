@@ -3209,13 +3209,13 @@ the references' differing scopes.
   heating, internal-gain, comfort, and unmet-hour coupling); and
   `fleet_same_offset_300s` ceiling fan 0.7384 to 0.3692, 0.3077, and 0.1231
   kWh on homes 0, 1, and 2 respectively (with cooling, heating, and peak
-  coupling). `resstock_2025_fleet` is re-captured with bitwise identical
-  products, updating provenance only: the affected home's pre-existing
-  attic-geometry warning marks it degraded, so the fleet excludes the whole
-  home from the aggregate fold. The other manifests remain bitwise
-  identical, including `full_year_900s_dst` under the `dst` feature. All 13
-  Rust OCHRE parity fixtures and the Python OCHRE parity suite pass with zero
-  regressions and no tolerance widening; `CHECKPOINT_VERSION` stays at `36`.
+  coupling). `resstock_2025_fleet` stays bitwise identical and untouched: the
+  affected home's pre-existing attic-geometry warning marks it degraded, so
+  the fleet excludes the whole home from the aggregate fold. The other
+  unchanged manifests remain bitwise identical, including
+  `full_year_900s_dst` under the `dst` feature. All 13 Rust OCHRE parity
+  fixtures and the Python OCHRE parity suite pass with zero regressions and
+  no tolerance widening; `CHECKPOINT_VERSION` stays at `36`.
 - **Pinning tests:** `crates/hares-input/src/weather.rs`
   (`monthly_average_dry_bulb_unstamped_native_steps_cover_standard_and_leap_years`,
   `monthly_average_dry_bulb_stamped_series_reads_the_covered_interval_month`,
@@ -3292,25 +3292,24 @@ the references' differing scopes.
   IAM and lowers the PVWatts curve algebraically into the existing Sandia
   quadratic, so no new runtime curve variant or hot-loop branch is added.
 - **Measured impact:** `consumer_shape_900s` PV generation 10492.8616 to
-  9938.3143 kWh, net energy 1708.2591 to 2262.8064 kWh, peak export 4.8326
-  to 4.7676 kW, and renewable fraction 0.8600 to 0.8145.
+  9938.3143 kWh, net energy 1665.9524 to 2220.4996 kWh, peak export 4.8326
+  to 4.7676 kW, and renewable fraction 0.8630 to 0.8174.
   `der_pv_battery_900s` PV generation 214.8801 to 206.8020 kWh, net energy
-  -55.5937 to -47.3612 kWh, net battery end-use energy (positive net charging,
+  -55.6711 to -47.4386 kWh, net battery end-use energy (positive net charging,
   `total_energy_kwh.per_end_use.battery`) 2.4544 to 2.6089 kWh, and round-trip
   efficiency 0.94984 to 0.94855. `der_pv_battery_ev_900s` PV generation
-  155.0391 to 148.7685 kWh, net energy 76.4511 to 82.8672 kWh, and net battery
+  155.0391 to 148.7685 kWh, net energy 76.3125 to 82.7286 kWh, and net battery
   end-use energy 2.4677 to 2.6132 kWh. `fleet_mixed_offset` home 2
-  PV generation 63.7838 to 56.9125 kWh and net energy 175.2194 to 182.0906
-  kWh. `resstock_2025_fleet` is re-captured with bitwise identical products
-  (provenance only): its affected home is excluded from the aggregate fold
-  because a pre-existing attic-geometry warning marks it degraded. Six
-  manifests including `consumer_shape_900s`,
-  `der_pv_battery_900s`, `der_pv_battery_ev_900s`, `fleet_mixed_offset`,
-  `fleet_same_offset_300s`, and `resstock_2025_fleet` are re-captured with
-  `git_dirty: false`; the other six, including `full_year_900s_dst` under the
-  `dst` feature, are 0-ULP unchanged. All 13 Rust OCHRE parity fixtures and
-  the Python OCHRE parity suite pass with zero regressions and no tolerance
-  widening; `CHECKPOINT_VERSION` stays at `36`.
+  PV generation 63.7838 to 56.9125 kWh and net energy 173.6220 to 180.4933
+  kWh. `resstock_2025_fleet` stays bitwise identical and untouched: its
+  affected home is excluded from the aggregate fold because a pre-existing
+  attic-geometry warning marks it degraded. Five moved manifests
+  (`consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `fleet_mixed_offset`, and `fleet_same_offset_300s`) are re-captured with
+  `git_dirty: false`; the other seven, including `resstock_2025_fleet` and
+  `full_year_900s_dst` under the `dst` feature, are 0-ULP unchanged. All 13
+  Rust OCHRE parity fixtures and the Python OCHRE parity suite pass with zero
+  regressions and no tolerance widening; `CHECKPOINT_VERSION` stays at `36`.
 - **Pinning tests:** `crates/hares-input/src/hpxml/resolve_der.rs`
   (`pv_location_maps_to_hpxml_array_type_and_noct`,
   `pv_module_type_selects_physical_iam_refractive_index`,

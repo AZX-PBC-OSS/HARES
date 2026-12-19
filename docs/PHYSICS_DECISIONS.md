@@ -5161,11 +5161,11 @@ the OpenStudio-HPXML design levels (27.22, 68.05, and 122.49 kWh/yr at
 70.4 cfm/W). The committed `fleet_mixed_offset` and `fleet_same_offset_300s`
 manifests re-capture with lower ceiling fan energy and second-order thermal
 coupling to heating, cooling, internal gains, peak power, comfort, and unmet
-hours. `resstock_2025_fleet` re-captures with bitwise identical products:
+hours. `resstock_2025_fleet` stays bitwise identical and is not touched:
 the affected home's pre-existing attic-geometry warning marks it degraded,
 so the fleet excludes the whole home from the aggregate fold and its fan
-changes do not reach the products. The other manifests, including
-`full_year_900s_dst` under the `dst` feature, remain
+changes do not reach the products. The other six manifests, including
+`full_year_900s_dst` under the `dst` feature, also remain
 0-ULP unchanged, and `CHECKPOINT_VERSION` stays at `36`.
 
 ## HPXML PV systems resolve to roof or ground NOCT, physical IAM, and the PVWatts part-load inverter
@@ -5239,10 +5239,12 @@ Measured direction of the delta: `consumer_shape_900s`,
 `der_pv_battery_900s`, `der_pv_battery_ev_900s`, and `fleet_mixed_offset`
 home 2 re-capture with lower PV generation and shifted net energy, peak
 export, net battery end-use energy (positive net charging), and renewable
-fraction; `resstock_2025_fleet`
-re-captures with bitwise identical products because the affected home's
-pre-existing attic-geometry warning marks it degraded and excludes the whole
-home from the aggregate fold. The six remaining manifests, including
-`full_year_900s_dst` under the `dst` feature, stay 0-ULP unchanged. All 13
-Rust OCHRE parity fixtures and the Python OCHRE parity suite pass with zero
-regressions and no tolerance widening, and `CHECKPOINT_VERSION` stays at `36`.
+fraction; `resstock_2025_fleet` stays bitwise identical and is not touched
+because the affected home's pre-existing attic-geometry warning marks it
+degraded and excludes the whole home from the aggregate fold. The seven
+remaining manifests (`economizer_shoulder_season`, `full_year_900s_dst`
+under the `dst` feature, `full_year_hourly`, `leap_year_february_900s`,
+`month_boundary_billing_3600s`, `resstock_2025_fleet`, and
+`weather_wrap_900s`) stay 0-ULP unchanged. All 13 Rust OCHRE parity
+fixtures and the Python OCHRE parity suite pass with zero regressions and
+no tolerance widening, and `CHECKPOINT_VERSION` stays at `36`.
