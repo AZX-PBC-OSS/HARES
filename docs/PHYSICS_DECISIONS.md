@@ -5028,7 +5028,7 @@ overlapping unidentified opposite-axis unit, and explicit half-pairs
 (including after a partner is removed mid-run) remain accepted without cost.
 
 `EnvironmentState` carries no companion runtime field. `CHECKPOINT_VERSION`
-stays at `35`, `PINNED_SCHEMA_SHA256` and every per-equipment checkpoint
+stays at `36`, `PINNED_SCHEMA_SHA256` and every per-equipment checkpoint
 version stay unchanged, and `load_state` resets the transient crankcase
 draw and companion runtime fraction.
 

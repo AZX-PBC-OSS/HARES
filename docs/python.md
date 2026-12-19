@@ -1705,10 +1705,10 @@ Maturin builds against the Python in the active virtualenv. Verify with
   central-AC `DistributionSystem/@idref` pairs, ER-only full primary heating
   design airflow, a linear incremental economizer damper penalty, and cubic
   coil entering-air shaft heat.
-  `CHECKPOINT_VERSION` stays at `35`, `PINNED_SCHEMA_SHA256` and every
+  `CHECKPOINT_VERSION` stays at `36`, `PINNED_SCHEMA_SHA256` and every
   per-equipment checkpoint version are unchanged, and the transient
   crankcase and companion runtime fractions reset on restore. Nine golden
-  manifests re-captured against `7fb3bb068`:
+  manifests re-captured cleanly with `git_dirty=false`:
   `consumer_shape_900s` (gross 12201.12 to 12158.81 kWh, heating COP 27.85
   to 58.51), `der_pv_battery_900s` (gross 159.29 to 159.21 kWh, cooling COP
   2.542 to 2.761, peak cooling 1.595 to 1.493 kW; the standalone central AC

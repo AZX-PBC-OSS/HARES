@@ -65,7 +65,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md), and
   the OCHRE divergences in
   [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-055 and
-  D-056. `CHECKPOINT_VERSION` stays `35`, `PINNED_SCHEMA_SHA256` and every
+  D-056. `CHECKPOINT_VERSION` stays `36`, `PINNED_SCHEMA_SHA256` and every
   per-equipment checkpoint version are unchanged, and `load_state` resets
   the transient crankcase and companion runtime fractions.
 
