@@ -7,10 +7,14 @@
 //! these accessors remain available only for compatibility helpers and
 //! custom-equipment adapter paths outside init.
 
+use std::time::Duration;
+
 use hares_types::normalize_ascii;
 use hares_types::{
-    BusId, ControlSignal, EnvironmentState, FuelType, HaresError, LoopId, OperatingMode,
-    PortDeclaration, Telemetry, TelemetrySlotCache, ThermostatAxes, ThermostatAxis, ZoneId,
+    BusId, ControlCapabilities, ControlSignal, DRLevel, EnvironmentState, EquipmentDescriptor,
+    FuelType, HaresError, HvacControllerSnapshot, HvacControllerUpdate, LoopId, OperatingMode,
+    PortDeclaration, ResolvedHvacController, Telemetry, TelemetrySlotCache, ThermostatAxes,
+    ThermostatAxis, ZoneId, demand_response_command,
 };
 
 use crate::{ConfigPayload, EquipmentConfig};
@@ -715,9 +719,15 @@ pub fn simple_heating_ideal_capacity_has_delivery(
 /// Apply `ModeOverride` and `DemandResponse` signals for simple heating-only
 /// equipment. Returns `true` when the signal was consumed; the caller should
 /// not forward it to `HvacEquipment::apply_control_signal`.
+///
+/// A demand-response command resolves through [`demand_response_command`], so
+/// a non-positive duration releases the unit to `Normal` immediately. A
+/// positive duration is stored for the shared step-end countdown
+/// ([`advance_simple_heating_dr_duration`]).
 pub fn apply_simple_mode_override_and_dr(
     mode_override: &mut Option<OperatingMode>,
-    dr_level: &mut hares_types::DRLevel,
+    dr_level: &mut DRLevel,
+    dr_duration_remaining_s: &mut Option<f64>,
     signal: &ControlSignal,
     equipment_name: &str,
 ) -> crate::Result<bool> {
@@ -736,21 +746,122 @@ pub fn apply_simple_mode_override_and_dr(
             tracing::debug!(equipment = equipment_name, "ModeOverrideRelease applied");
             Ok(true)
         }
-        ControlSignal::DemandResponse {
-            level,
-            duration_s: _, // Discarded: simple heating equipment does not maintain a
-                           // step clock; callers must send an explicit Normal to cancel.
-        } => {
-            *dr_level = *level;
+        ControlSignal::DemandResponse { level, duration_s } => {
+            let (resolved_level, resolved_duration_s) =
+                demand_response_command(*level, *duration_s);
+            *dr_level = resolved_level;
+            *dr_duration_remaining_s = resolved_duration_s;
             tracing::debug!(
                 equipment = equipment_name,
-                level = ?level,
+                level = ?resolved_level,
+                duration_s = ?resolved_duration_s,
                 "DemandResponse applied"
             );
             Ok(true)
         }
         _ => Ok(false),
     }
+}
+
+/// Advances a simple heating unit's finite demand-response timer by one step
+/// after the step completes, releasing the event to `Normal` once the timer
+/// reaches zero. Mirrors the cooling core's step-end countdown so the release
+/// lands before the next step's control pass and the step covered by the event
+/// keeps the event's own dispatch level.
+pub fn advance_simple_heating_dr_duration(
+    hvac: &mut HvacEquipment,
+    dr_level: &mut DRLevel,
+    dr_duration_remaining_s: &mut Option<f64>,
+    dt: Duration,
+) {
+    let Some(remaining) = dr_duration_remaining_s.as_mut() else {
+        return;
+    };
+    *remaining -= dt.as_secs_f64();
+    if *remaining <= 0.0 {
+        *dr_duration_remaining_s = None;
+        *dr_level = DRLevel::Normal;
+        hvac.runtime.dr_setpoint_offset_c = 0.0;
+    }
+}
+
+/// Builds the persistent controller snapshot for a simple heating checkpoint:
+/// the controller metadata and the thermostat's configured switching band.
+#[must_use]
+pub fn simple_hvac_controller_snapshot(hvac: &HvacEquipment) -> HvacControllerSnapshot {
+    HvacControllerSnapshot::new(
+        hvac.controller,
+        hvac.thermostat_fsm.configured_hysteresis_c(),
+    )
+}
+
+/// Validates a simple heating unit's checkpointed controller snapshot and
+/// finite demand-response timer before the restore mutates any state.
+///
+/// The snapshot's metadata must satisfy its static demand-response capability,
+/// and a stored DR duration must be finite and strictly positive: the countdown
+/// clears a timer as soon as it reaches zero, so a non-positive or non-finite
+/// stored value is corrupt rather than quiescent.
+///
+/// # Errors
+///
+/// [`HaresError::Control`] when the metadata declares remote DR addressability
+/// without static demand-response capability, and [`HaresError::Equipment`]
+/// for an invalid stored DR duration.
+pub fn validate_checkpointed_simple_heating_controller(
+    snapshot: &HvacControllerSnapshot,
+    dr_duration_remaining_s: Option<f64>,
+    supports_remote_dr: bool,
+    equipment_name: &str,
+) -> crate::Result<()> {
+    snapshot
+        .metadata()
+        .validate_remote_dr_support(supports_remote_dr)?;
+    if let Some(remaining) = dr_duration_remaining_s
+        && (!remaining.is_finite() || remaining <= 0.0)
+    {
+        return Err(HaresError::Equipment(format!(
+            "{equipment_name}: checkpointed demand-response duration must be finite and \
+             positive, got {remaining}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a simple heating controller update through the shared HVAC core
+/// without mutating any state. The static demand-response capability comes
+/// from the owning equipment descriptor.
+///
+/// # Errors
+///
+/// The same errors as [`HvacEquipment::prepare_hvac_controller_update`].
+pub fn prepare_simple_hvac_controller_update(
+    hvac: &HvacEquipment,
+    descriptor: &EquipmentDescriptor,
+    update: HvacControllerUpdate,
+) -> crate::Result<ResolvedHvacController> {
+    let supports_remote_dr = descriptor
+        .control_capabilities
+        .contains(ControlCapabilities::DEMAND_RESPONSE);
+    hvac.prepare_hvac_controller_update(update, supports_remote_dr)
+}
+
+/// Applies a simple heating controller update atomically through the shared
+/// HVAC core. The static demand-response capability comes from the owning
+/// equipment descriptor.
+///
+/// # Errors
+///
+/// The same errors as [`HvacEquipment::apply_hvac_controller`].
+pub fn apply_simple_hvac_controller_update(
+    hvac: &mut HvacEquipment,
+    descriptor: &EquipmentDescriptor,
+    update: HvacControllerUpdate,
+) -> crate::Result<bool> {
+    let supports_remote_dr = descriptor
+        .control_capabilities
+        .contains(ControlCapabilities::DEMAND_RESPONSE);
+    hvac.apply_hvac_controller(update, supports_remote_dr)
 }
 
 /// Apply ModeOverride and DemandResponse effects in `update_control` for simple
@@ -1104,13 +1215,16 @@ mod tests {
     use crate::config::{ConfigPayload, ConfigValue};
 
     use super::{
-        DuctDseContext, HvacHelperTelemetryCaches, apply_simple_mode_override_and_dr,
-        cycling_load_fraction, loop_id_from_config, netted_cycling_duty, parse_fuel_type,
-        parse_zone_id_key, register_ebm_telemetry_keys, resolve_duct_dse,
-        simple_heating_ideal_capacity_has_delivery, step_equivalent_battery, write_ebm_telemetry,
-        zone_id_from_config,
+        DuctDseContext, HvacHelperTelemetryCaches, advance_simple_heating_dr_duration,
+        apply_simple_mode_override_and_dr, cycling_load_fraction, loop_id_from_config,
+        netted_cycling_duty, parse_fuel_type, parse_zone_id_key, register_ebm_telemetry_keys,
+        resolve_duct_dse, simple_heating_ideal_capacity_has_delivery, step_equivalent_battery,
+        validate_checkpointed_simple_heating_controller, write_ebm_telemetry, zone_id_from_config,
     };
-    use hares_types::{ControlSignal, OperatingMode};
+    use hares_types::{
+        ControlSignal, DRLevel, HvacControllerConnectivity, HvacControllerMetadata,
+        HvacControllerSnapshot, HvacControllerWiring, OperatingMode, RemoteDrAddressability,
+    };
 
     /// The simple-heating delivery predicate refuses a non-positive rated
     /// capacity, a zero space fraction, a sub-threshold or wrong-sign solve,
@@ -1600,9 +1714,11 @@ mod tests {
     fn simple_mode_override_release_clears_a_stored_override() {
         let mut mode_override = Some(OperatingMode::Off);
         let mut dr_level = hares_types::DRLevel::Normal;
+        let mut dr_duration_remaining_s = None;
         let released = apply_simple_mode_override_and_dr(
             &mut mode_override,
             &mut dr_level,
+            &mut dr_duration_remaining_s,
             &ControlSignal::ModeOverrideRelease,
             "Test Heater",
         )
@@ -1614,6 +1730,159 @@ mod tests {
         assert_eq!(
             mode_override, None,
             "the release must clear the stored override"
+        );
+    }
+
+    #[test]
+    fn demand_response_duration_zero_releases_immediately_and_positive_duration_is_stored() {
+        let mut mode_override = None;
+        let mut dr_level = DRLevel::Normal;
+        let mut duration = None;
+        assert!(
+            apply_simple_mode_override_and_dr(
+                &mut mode_override,
+                &mut dr_level,
+                &mut duration,
+                &ControlSignal::DemandResponse {
+                    level: DRLevel::GridEmergency,
+                    duration_s: Some(0.0),
+                },
+                "Test Heater",
+            )
+            .expect("the DR signal is consumed")
+        );
+        assert_eq!(
+            dr_level,
+            DRLevel::Normal,
+            "a zero duration releases to Normal"
+        );
+        assert_eq!(duration, None);
+
+        apply_simple_mode_override_and_dr(
+            &mut mode_override,
+            &mut dr_level,
+            &mut duration,
+            &ControlSignal::DemandResponse {
+                level: DRLevel::Critical,
+                duration_s: Some(30.0),
+            },
+            "Test Heater",
+        )
+        .expect("a finite DR event is consumed");
+        assert_eq!(dr_level, DRLevel::Critical);
+        assert_eq!(duration, Some(30.0));
+
+        apply_simple_mode_override_and_dr(
+            &mut mode_override,
+            &mut dr_level,
+            &mut duration,
+            &ControlSignal::DemandResponse {
+                level: DRLevel::Normal,
+                duration_s: None,
+            },
+            "Test Heater",
+        )
+        .expect("a Normal release is consumed");
+        assert_eq!(dr_level, DRLevel::Normal);
+        assert_eq!(duration, None);
+    }
+
+    #[test]
+    fn finite_demand_response_counts_down_and_releases_at_step_end() {
+        use crate::hvac::hvac_core::{HvacEquipment, HvacEquipmentType};
+        use hares_types::ZoneId;
+        use std::time::Duration;
+
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        let mut dr_level = DRLevel::High;
+        let mut duration = Some(120.0);
+        hvac.runtime.dr_setpoint_offset_c = -2.0;
+
+        advance_simple_heating_dr_duration(
+            &mut hvac,
+            &mut dr_level,
+            &mut duration,
+            Duration::from_secs(60),
+        );
+        assert_eq!(duration, Some(60.0));
+        assert_eq!(dr_level, DRLevel::High);
+        assert_eq!(hvac.runtime.dr_setpoint_offset_c, -2.0);
+
+        advance_simple_heating_dr_duration(
+            &mut hvac,
+            &mut dr_level,
+            &mut duration,
+            Duration::from_secs(60),
+        );
+        assert_eq!(duration, None);
+        assert_eq!(dr_level, DRLevel::Normal);
+        assert_eq!(hvac.runtime.dr_setpoint_offset_c, 0.0);
+
+        let mut unbounded_dr = DRLevel::Moderate;
+        let mut unbounded_duration = None;
+        advance_simple_heating_dr_duration(
+            &mut hvac,
+            &mut unbounded_dr,
+            &mut unbounded_duration,
+            Duration::from_secs(3600),
+        );
+        assert_eq!(unbounded_dr, DRLevel::Moderate);
+        assert_eq!(unbounded_duration, None);
+    }
+
+    #[test]
+    fn checkpointed_controller_validation_rejects_invalid_duration_and_unsupported_addressability()
+    {
+        let default_snapshot = HvacControllerSnapshot::new(HvacControllerMetadata::default(), 1.0);
+        assert!(
+            validate_checkpointed_simple_heating_controller(
+                &default_snapshot,
+                Some(5.0),
+                true,
+                "Test Heater",
+            )
+            .is_ok()
+        );
+        for invalid in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            let err = validate_checkpointed_simple_heating_controller(
+                &default_snapshot,
+                Some(invalid),
+                true,
+                "Test Heater",
+            )
+            .expect_err("a non-finite or non-positive timer is corrupt");
+            assert!(
+                matches!(err, hares_types::HaresError::Equipment(_)),
+                "{err:?}"
+            );
+        }
+
+        let addressable_metadata = HvacControllerMetadata::new(
+            HvacControllerConnectivity::Smart {
+                remote_dr_addressable: RemoteDrAddressability::Addressable,
+            },
+            HvacControllerWiring::LowVoltage,
+        );
+        let addressable_snapshot = HvacControllerSnapshot::new(addressable_metadata, 1.0);
+        let err = validate_checkpointed_simple_heating_controller(
+            &addressable_snapshot,
+            None,
+            false,
+            "Test Heater",
+        )
+        .expect_err("addressability needs static demand-response capability");
+        assert!(
+            matches!(err, hares_types::HaresError::Control(_)),
+            "{err:?}"
+        );
+        assert!(
+            validate_checkpointed_simple_heating_controller(
+                &addressable_snapshot,
+                None,
+                true,
+                "Test Heater",
+            )
+            .is_ok()
         );
     }
 }

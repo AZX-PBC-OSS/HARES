@@ -8,8 +8,9 @@ use hares_types::{
     BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
     CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError,
-    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
-    TelemetrySlotCache, ThermalCategory, Warning,
+    HvacControllerSnapshot, HvacControllerUpdate, OperatingMode, PortContribution, PortDeclaration,
+    PortSlots, ResolvedHvacController, Telemetry, TelemetryField, TelemetrySlotCache,
+    ThermalCategory, Warning,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,13 +26,16 @@ use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
     core_config::require_typed_with_source_context,
     helpers::{
-        HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
+        HvacHelperTelemetryCaches, advance_simple_heating_dr_duration,
+        apply_simple_heating_ideal_capacity_control, apply_simple_hvac_controller_update,
         apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
-        outage_forces_off, prepare_heating_control, preview_simple_heating_call,
-        register_ebm_telemetry_keys, resolve_setpoints_for_control_shortcut, served_zone_ports,
-        simple_heating_forced_off, simple_heating_ideal_capacity_has_delivery,
-        simple_heating_ideal_forced_off, simple_heating_setpoint_state, step_equivalent_battery,
-        unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
+        outage_forces_off, prepare_heating_control, prepare_simple_hvac_controller_update,
+        preview_simple_heating_call, register_ebm_telemetry_keys,
+        resolve_setpoints_for_control_shortcut, served_zone_ports, simple_heating_forced_off,
+        simple_heating_ideal_capacity_has_delivery, simple_heating_ideal_forced_off,
+        simple_heating_setpoint_state, simple_hvac_controller_snapshot, step_equivalent_battery,
+        unavailable_period_forces_off, update_heating_control,
+        validate_checkpointed_simple_heating_controller, write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -53,6 +57,8 @@ pub struct ElectricBaseboard {
     mode_override: Option<OperatingMode>,
     /// External DemandResponse level (sticky).
     dr_level: DRLevel,
+    /// Seconds left on a finite demand-response event; `None` while unbounded.
+    dr_duration_remaining_s: Option<f64>,
     /// The class ZIP row: resistive element pf 1.0 → Q exactly zero; the
     /// element's draw evaluates the row's real polynomial at the bus
     /// voltage through the recorded deep-sag form (the impedance share,
@@ -67,7 +73,9 @@ pub struct ElectricBaseboard {
 /// Version 3: the declared load fraction no longer scales the served surfaces
 /// (the sequential allocator sets the served share), so a v2 blob's magnitudes
 /// are not the values this build writes and are refused.
-const BASEBOARD_CHECKPOINT_VERSION: u32 = 3;
+/// Version 4: the controller snapshot and finite demand-response duration
+/// persist alongside the runtime event band.
+const BASEBOARD_CHECKPOINT_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BaseboardState {
@@ -77,12 +85,14 @@ struct BaseboardState {
     runtime_setpoints: Option<RuntimeSetpointOverride>,
     /// The hysteresis in force, which a named `ThermalSetpoint` may have set.
     thermostat_hysteresis_c: f64,
+    controller: HvacControllerSnapshot,
     operating_mode: OperatingMode,
     run_time_s: f64,
     electric_w: f64,
     thermal_output_w: f64,
     mode_override: Option<OperatingMode>,
     dr_level: DRLevel,
+    dr_duration_remaining_s: Option<f64>,
 }
 
 /// Slot caches for [`ElectricBaseboard`]'s hot-loop telemetry writes and the
@@ -141,6 +151,7 @@ impl ElectricBaseboard {
             use_ideal: false,
             mode_override: None,
             dr_level: DRLevel::Normal,
+            dr_duration_remaining_s: None,
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
@@ -176,6 +187,21 @@ impl Equipment for ElectricBaseboard {
 
     fn checkpoint_version() -> u32 {
         BASEBOARD_CHECKPOINT_VERSION
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        Some(self.hvac.hvac_controller())
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        prepare_simple_hvac_controller_update(&self.hvac, &self.descriptor, update)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        apply_simple_hvac_controller_update(&mut self.hvac, &self.descriptor, update)
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {
@@ -410,6 +436,12 @@ impl Equipment for ElectricBaseboard {
             },
             performance: CorePerformance::default(),
         };
+        advance_simple_heating_dr_duration(
+            &mut self.hvac,
+            &mut self.dr_level,
+            &mut self.dr_duration_remaining_s,
+            dt,
+        );
 
         Ok(())
     }
@@ -459,12 +491,14 @@ impl Equipment for ElectricBaseboard {
                 last_mode_switch_at: self.hvac.thermostat_fsm.last_mode_switch_at,
                 runtime_setpoints: self.hvac.thermostat_fsm.runtime_setpoints,
                 thermostat_hysteresis_c: self.hvac.thermostat_fsm.thermostat.hysteresis_c,
+                controller: simple_hvac_controller_snapshot(&self.hvac),
                 operating_mode: self.operating_mode,
                 run_time_s: self.run_time_s,
                 electric_w: self.telemetry.get(tk::ELECTRIC_KW).unwrap_or(0.0),
                 thermal_output_w: self.telemetry.get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0),
                 mode_override: self.mode_override,
                 dr_level: self.dr_level,
+                dr_duration_remaining_s: self.dr_duration_remaining_s,
             },
             Self::checkpoint_version(),
             "Baseboard",
@@ -498,20 +532,36 @@ impl Equipment for ElectricBaseboard {
             "Baseboard",
             self.descriptor().id,
         )?;
+        let supports_remote_dr = self
+            .descriptor
+            .control_capabilities
+            .contains(ControlCapabilities::DEMAND_RESPONSE);
+        validate_checkpointed_simple_heating_controller(
+            &decoded.controller,
+            decoded.dr_duration_remaining_s,
+            supports_remote_dr,
+            "Electric Baseboard",
+        )?;
+        let event_deadband_c = decoded.runtime_setpoints.and_then(|r| r.deadband_c);
+        self.hvac.thermostat_fsm.restore_band_state(
+            decoded.controller.configured_hysteresis_c(),
+            decoded.thermostat_hysteresis_c,
+            event_deadband_c,
+        )?;
+        // Every fallible check has passed; commit the decoded state.
         // Sequential-allocation mode is re-applied by the dwelling at roster
         // freeze; a restored unit must not carry the replaced run's mode.
         self.hvac.force_ideal_capacity = false;
+        self.hvac.controller = decoded.controller.metadata();
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
         self.hvac.thermostat_fsm.runtime_setpoints = decoded.runtime_setpoints;
-        self.hvac
-            .thermostat_fsm
-            .restore_hysteresis(decoded.thermostat_hysteresis_c)?;
         self.operating_mode = decoded.operating_mode;
         self.run_time_s = decoded.run_time_s;
         self.mode_override = decoded.mode_override;
         self.dr_level = decoded.dr_level;
+        self.dr_duration_remaining_s = decoded.dr_duration_remaining_s;
         // Transient control state is not checkpointed: a restored unit must
         // resolve its own current-step schedules without retaining the
         // replaced run's preparation marker or parked error.
@@ -558,6 +608,7 @@ impl Equipment for ElectricBaseboard {
         if apply_simple_mode_override_and_dr(
             &mut self.mode_override,
             &mut self.dr_level,
+            &mut self.dr_duration_remaining_s,
             signal,
             "Electric Baseboard",
         )? {
@@ -711,14 +762,19 @@ mod tests {
     use hares_types::{BoundaryPolicy, ScheduleSource};
     use hares_types::{
         ControlSignal, CoreCapabilities, DRLevel, EnvironmentState, ExecutionStage, GridState,
-        OperatingMode, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
-        telemetry_keys as tk,
+        HaresError, HvacControllerConnectivity, HvacControllerMetadata, HvacControllerSnapshot,
+        HvacControllerUpdate, HvacControllerWiring, OperatingMode, PortSlots,
+        RemoteDrAddressability, ResolvedHvacController, ThermalAccumulator, WeatherState, ZoneId,
+        ZoneState, telemetry_keys as tk,
     };
 
-    use super::ElectricBaseboard;
+    use super::{BASEBOARD_CHECKPOINT_VERSION, BaseboardState, ElectricBaseboard};
 
     use crate::hvac::heating_config::ElectricBaseboardConfig;
-    use crate::{Equipment, EquipmentConfig, EquipmentRegistry};
+    use crate::hvac::thermostat::RuntimeSetpointOverride;
+    use crate::{
+        Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned,
+    };
 
     fn env(zone_temp_c: f64) -> EnvironmentState {
         EnvironmentState {
@@ -1718,5 +1774,372 @@ mod tests {
             OperatingMode::Heating,
             "the restored unit resumes ordinary control"
         );
+    }
+
+    fn step_baseboard(eq: &mut ElectricBaseboard, env: &EnvironmentState, secs: u64) {
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(env, Duration::from_secs(secs), &mut ports).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_version_is_pinned_at_four() {
+        assert_eq!(<ElectricBaseboard as Equipment>::checkpoint_version(), 4);
+        assert_eq!(BASEBOARD_CHECKPOINT_VERSION, 4);
+    }
+
+    #[test]
+    fn controller_mutations_delegate_through_the_equipment_trait() {
+        let cfg = config(3_000.0);
+        let env = env(20.0);
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+
+        let default_controller = eq
+            .hvac_controller()
+            .expect("a baseboard exposes its HVAC controller");
+        assert_eq!(
+            default_controller,
+            ResolvedHvacController::new(HvacControllerMetadata::default(), 1.0)
+        );
+
+        let update = HvacControllerUpdate {
+            smart_thermostat: Some(true),
+            line_voltage_controller: Some(true),
+            deadband_precision_c: Some(2.0),
+            remote_dr_addressable: Some(true),
+        };
+        let setpoints_before = eq.hvac.thermostat_fsm.static_setpoints;
+        let prepared = eq
+            .prepare_hvac_controller_update(update)
+            .expect("a valid controller update prepares");
+        assert_eq!(
+            prepared.connectivity(),
+            HvacControllerConnectivity::Smart {
+                remote_dr_addressable: RemoteDrAddressability::Addressable,
+            }
+        );
+        assert_eq!(prepared.wiring(), HvacControllerWiring::LineVoltage);
+        assert_eq!(prepared.deadband_precision_c(), 2.0);
+        assert_eq!(
+            eq.hvac_controller().unwrap(),
+            default_controller,
+            "prepare must not mutate the unit"
+        );
+        assert!(
+            eq.apply_hvac_controller(update)
+                .expect("the prepared controller update applies")
+        );
+        assert_eq!(eq.hvac_controller(), Some(prepared));
+        assert_eq!(
+            eq.hvac.thermostat_fsm.static_setpoints, setpoints_before,
+            "a controller mutation never moves setpoints"
+        );
+        assert!(
+            !eq.apply_hvac_controller(update)
+                .expect("repeating the update is valid"),
+            "an update that changes nothing reports no change"
+        );
+
+        let err = eq
+            .prepare_hvac_controller_update(HvacControllerUpdate::default())
+            .expect_err("an empty controller update is rejected");
+        assert!(matches!(err, HaresError::Control(_)), "{err:?}");
+    }
+
+    #[test]
+    fn remote_dr_addressability_gates_curtailment_and_allows_normal_release_after_downgrade() {
+        let cfg = config(3_000.0);
+        let env = env(18.0);
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let active = ControlSignal::DemandResponse {
+            level: DRLevel::GridEmergency,
+            duration_s: Some(120.0),
+        };
+        let release = ControlSignal::DemandResponse {
+            level: DRLevel::Normal,
+            duration_s: None,
+        };
+
+        eq.apply_control(&active).unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Off);
+
+        eq.apply_hvac_controller(HvacControllerUpdate {
+            smart_thermostat: Some(false),
+            ..HvacControllerUpdate::default()
+        })
+        .expect("a conventional thermostat controller update applies");
+        assert_eq!(
+            eq.hvac_controller().unwrap().remote_dr_addressable(),
+            Some(false)
+        );
+
+        let err = eq
+            .validate_signal(&active)
+            .expect_err("active curtailment is rejected before dispatch");
+        assert!(matches!(err, HaresError::Control(_)), "{err:?}");
+        let err = eq
+            .apply_control(&active)
+            .expect_err("active curtailment is rejected at apply");
+        assert!(matches!(err, HaresError::Control(_)), "{err:?}");
+
+        eq.validate_signal(&release)
+            .expect("Normal release is accepted by a non-addressable unit");
+        eq.apply_control(&release)
+            .expect("Normal release applies to a non-addressable unit");
+        assert_eq!(
+            eq.update_control(&env),
+            OperatingMode::Heating,
+            "the released unit returns to its thermostat"
+        );
+    }
+
+    #[test]
+    fn finite_demand_response_expires_and_zero_duration_releases_immediately() {
+        let cfg = config(3_000.0);
+        // The base thermostat calls for heat, but the DR-shifted band releases it.
+        let env = env(18.5);
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+
+        eq.apply_control(&ControlSignal::DemandResponse {
+            level: DRLevel::High,
+            duration_s: Some(90.0),
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Off);
+        step_baseboard(&mut eq, &env, 60);
+        assert_eq!(
+            eq.update_control(&env),
+            OperatingMode::Off,
+            "the event remains active while its timer has time left"
+        );
+        step_baseboard(&mut eq, &env, 60);
+        assert_eq!(
+            eq.update_control(&env),
+            OperatingMode::Heating,
+            "the event expires after its duration"
+        );
+
+        let mut immediate = ElectricBaseboard::new(cfg.clone());
+        immediate.init(&cfg, &env).unwrap();
+        immediate
+            .apply_control(&ControlSignal::DemandResponse {
+                level: DRLevel::GridEmergency,
+                duration_s: Some(0.0),
+            })
+            .unwrap();
+        assert_eq!(
+            immediate.update_control(&env),
+            OperatingMode::Heating,
+            "a zero duration releases immediately to Normal"
+        );
+    }
+
+    #[test]
+    fn checkpoint_round_trip_preserves_controller_band_and_dr_duration() {
+        let cfg = config(3_000.0);
+        let env = env(18.0);
+        let mut continuous = ElectricBaseboard::new(cfg.clone());
+        continuous.init(&cfg, &env).unwrap();
+        let controller_update = HvacControllerUpdate {
+            smart_thermostat: Some(true),
+            line_voltage_controller: Some(true),
+            deadband_precision_c: Some(1.5),
+            remote_dr_addressable: Some(true),
+        };
+        continuous.apply_hvac_controller(controller_update).unwrap();
+        continuous
+            .apply_control(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: None,
+                deadband_c: Some(3.0),
+            })
+            .unwrap();
+        continuous
+            .apply_control(&ControlSignal::DemandResponse {
+                level: DRLevel::GridEmergency,
+                duration_s: Some(120.0),
+            })
+            .unwrap();
+        assert_eq!(continuous.update_control(&env), OperatingMode::Off);
+        step_baseboard(&mut continuous, &env, 30);
+        continuous
+            .apply_hvac_controller(HvacControllerUpdate {
+                line_voltage_controller: Some(false),
+                deadband_precision_c: Some(2.0),
+                ..HvacControllerUpdate::default()
+            })
+            .expect("a controller mutation applies during an active event");
+        assert_eq!(
+            continuous.hvac_controller().unwrap().deadband_precision_c(),
+            2.0
+        );
+        let saved = continuous.save_state().unwrap();
+        let persisted: BaseboardState = load_versioned(
+            &saved,
+            BASEBOARD_CHECKPOINT_VERSION,
+            "Baseboard",
+            continuous.descriptor().id,
+        )
+        .unwrap();
+        assert_eq!(persisted.dr_level, DRLevel::GridEmergency);
+        assert_eq!(persisted.dr_duration_remaining_s, Some(90.0));
+        assert_eq!(
+            persisted.thermostat_hysteresis_c, 3.0,
+            "the live configured-band change must not displace the event band"
+        );
+
+        let mut restored = ElectricBaseboard::new(cfg.clone());
+        restored.init(&cfg, &env).unwrap();
+        restored.load_state(&saved).unwrap();
+
+        assert_eq!(
+            restored.hvac_controller(),
+            continuous.hvac_controller(),
+            "controller metadata and configured band round-trip"
+        );
+        assert_eq!(
+            restored.hvac_controller().unwrap().deadband_precision_c(),
+            2.0
+        );
+        assert_eq!(restored.save_state().unwrap(), saved);
+        assert_eq!(
+            restored
+                .hvac
+                .thermostat_fsm
+                .runtime_setpoints
+                .and_then(|r| r.deadband_c),
+            Some(3.0),
+            "the runtime event band round-trips"
+        );
+        assert_eq!(restored.hvac.thermostat_fsm.thermostat.hysteresis_c, 3.0);
+
+        assert_eq!(restored.update_control(&env), OperatingMode::Off);
+        step_baseboard(&mut restored, &env, 90);
+        assert_eq!(
+            restored.update_control(&env),
+            OperatingMode::Heating,
+            "the checkpointed DR timer continues counting down and expires"
+        );
+    }
+
+    fn corrupt_baseboard_checkpoint(
+        source: &ElectricBaseboard,
+        valid: &[u8],
+        mutate: impl FnOnce(&mut BaseboardState),
+    ) -> Vec<u8> {
+        let mut state: BaseboardState = load_versioned(
+            valid,
+            BASEBOARD_CHECKPOINT_VERSION,
+            "Baseboard",
+            source.descriptor().id,
+        )
+        .unwrap();
+        mutate(&mut state);
+        try_save_versioned(&state, BASEBOARD_CHECKPOINT_VERSION, "Baseboard").unwrap()
+    }
+
+    #[test]
+    fn corrupt_checkpoint_is_rejected_without_mutating_state() {
+        let cfg = config(3_000.0);
+        let env = env(18.0);
+        let mut source = ElectricBaseboard::new(cfg.clone());
+        source.init(&cfg, &env).unwrap();
+        let valid = source.save_state().unwrap();
+
+        let corrupt = vec![
+            (
+                "configured band out of range",
+                corrupt_baseboard_checkpoint(&source, &valid, |state| {
+                    state.controller =
+                        HvacControllerSnapshot::new(state.controller.metadata(), 0.0);
+                    state.thermostat_hysteresis_c = 0.0;
+                }),
+            ),
+            (
+                "runtime event band out of range",
+                corrupt_baseboard_checkpoint(&source, &valid, |state| {
+                    state.runtime_setpoints = Some(RuntimeSetpointOverride {
+                        heating_c: Some(19.0),
+                        cooling_c: None,
+                        deadband_c: Some(0.05),
+                    });
+                    state.thermostat_hysteresis_c = 0.05;
+                }),
+            ),
+            (
+                "active hysteresis disagrees with the restored bands",
+                corrupt_baseboard_checkpoint(&source, &valid, |state| {
+                    state.runtime_setpoints = None;
+                    state.thermostat_hysteresis_c = 1.5;
+                }),
+            ),
+            (
+                "non-finite demand-response duration",
+                corrupt_baseboard_checkpoint(&source, &valid, |state| {
+                    state.dr_duration_remaining_s = Some(f64::NAN);
+                }),
+            ),
+            (
+                "non-positive demand-response duration",
+                corrupt_baseboard_checkpoint(&source, &valid, |state| {
+                    state.dr_duration_remaining_s = Some(0.0);
+                }),
+            ),
+        ];
+
+        let mut target = ElectricBaseboard::new(cfg.clone());
+        target.init(&cfg, &env).unwrap();
+        target
+            .apply_hvac_controller(HvacControllerUpdate {
+                smart_thermostat: Some(true),
+                deadband_precision_c: Some(1.5),
+                ..HvacControllerUpdate::default()
+            })
+            .unwrap();
+        target
+            .apply_control(&ControlSignal::DemandResponse {
+                level: DRLevel::High,
+                duration_s: Some(300.0),
+            })
+            .unwrap();
+        let before_state = target.save_state().unwrap();
+        let before_hvac = target.hvac.clone();
+        let before_core = target.core_output().clone();
+        let before_telemetry = target.telemetry().clone();
+        let before_controller = target.hvac_controller();
+        let before_mode_override = target.mode_override;
+        let before_dr_level = target.dr_level;
+        let before_dr_duration = target.dr_duration_remaining_s;
+
+        for (label, blob) in corrupt {
+            let err = target
+                .load_state(&blob)
+                .expect_err(&format!("{label} must be rejected"));
+            assert!(
+                matches!(
+                    err,
+                    HaresError::ThermostatBand { .. }
+                        | HaresError::Equipment(_)
+                        | HaresError::Control(_)
+                ),
+                "{label}: {err:?}"
+            );
+            assert_eq!(target.save_state().unwrap(), before_state, "{label}");
+            assert_eq!(target.hvac, before_hvac, "{label}");
+            assert_eq!(*target.core_output(), before_core, "{label}");
+            assert_eq!(*target.telemetry(), before_telemetry, "{label}");
+            assert_eq!(target.hvac_controller(), before_controller, "{label}");
+            assert_eq!(target.mode_override, before_mode_override, "{label}");
+            assert_eq!(target.dr_level, before_dr_level, "{label}");
+            assert_eq!(
+                target.dr_duration_remaining_s, before_dr_duration,
+                "{label}"
+            );
+        }
     }
 }

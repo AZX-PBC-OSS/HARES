@@ -8,8 +8,9 @@ use hares_types::{
     BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
     CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FluidDomainPayload,
-    FluidNodeId, FluidType, FuelPower, FuelType, HaresError, HeatTransferDirection, LoopId,
-    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
+    FluidNodeId, FluidType, FuelPower, FuelType, HaresError, HeatTransferDirection,
+    HvacControllerSnapshot, HvacControllerUpdate, LoopId, OperatingMode, PortContribution,
+    PortDeclaration, PortSlots, ResolvedHvacController, Telemetry, TelemetryField,
     TelemetrySlotCache, ThermalCategory, Warning,
 };
 use serde::{Deserialize, Serialize};
@@ -26,14 +27,17 @@ use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
     core_config::require_typed_with_source_context,
     helpers::{
-        HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
+        HvacHelperTelemetryCaches, advance_simple_heating_dr_duration,
+        apply_simple_heating_ideal_capacity_control, apply_simple_hvac_controller_update,
         apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
         combustion_fuel_from_config, lookup_zone, loop_id_from_config, outage_forces_off,
-        prepare_heating_control, preview_simple_heating_call, register_ebm_telemetry_keys,
-        require_loop_id, resolve_setpoints_for_control_shortcut, served_zone_ports,
-        simple_heating_forced_off, simple_heating_ideal_capacity_has_delivery,
-        simple_heating_ideal_forced_off, simple_heating_setpoint_state, step_equivalent_battery,
-        unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
+        prepare_heating_control, prepare_simple_hvac_controller_update,
+        preview_simple_heating_call, register_ebm_telemetry_keys, require_loop_id,
+        resolve_setpoints_for_control_shortcut, served_zone_ports, simple_heating_forced_off,
+        simple_heating_ideal_capacity_has_delivery, simple_heating_ideal_forced_off,
+        simple_heating_setpoint_state, simple_hvac_controller_snapshot, step_equivalent_battery,
+        unavailable_period_forces_off, update_heating_control,
+        validate_checkpointed_simple_heating_controller, write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -112,6 +116,8 @@ pub struct ElectricBoiler {
     mode_override: Option<OperatingMode>,
     /// External DemandResponse level (sticky).
     dr_level: DRLevel,
+    /// Seconds left on a finite demand-response event; `None` while unbounded.
+    dr_duration_remaining_s: Option<f64>,
     /// Whether the fluid domain has published a payload this run. The
     /// absent-payload escape is bounded: silent before the first publish,
     /// a counted degradation after it.
@@ -184,6 +190,8 @@ pub struct GasBoiler {
     mode_override: Option<OperatingMode>,
     /// External DemandResponse level (sticky).
     dr_level: DRLevel,
+    /// Seconds left on a finite demand-response event; `None` while unbounded.
+    dr_duration_remaining_s: Option<f64>,
     /// Whether the fluid domain has published a payload this run: the
     /// absent-payload escape is silent only before the first publish.
     fluid_payload_seen: bool,
@@ -213,7 +221,9 @@ pub struct GasBoiler {
 /// Version 5: the declared load fraction no longer scales the served surfaces
 /// (the sequential allocator sets the served share), so a v4 blob's magnitudes
 /// are not the values this build writes and are refused.
-const BOILER_CHECKPOINT_VERSION: u32 = 5;
+/// Version 6: the controller snapshot and finite demand-response duration
+/// persist alongside the runtime event band.
+const BOILER_CHECKPOINT_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BoilerState {
@@ -223,6 +233,7 @@ struct BoilerState {
     runtime_setpoints: Option<RuntimeSetpointOverride>,
     /// The hysteresis in force, which a named `ThermalSetpoint` may have set.
     thermostat_hysteresis_c: f64,
+    controller: HvacControllerSnapshot,
     operating_mode: OperatingMode,
     run_time_s: f64,
     electric_w: f64,
@@ -237,6 +248,7 @@ struct BoilerState {
     return_temp_c: f64,
     mode_override: Option<OperatingMode>,
     dr_level: DRLevel,
+    dr_duration_remaining_s: Option<f64>,
     /// The fluid domain has published a payload this run (bounds the
     /// absent-payload escape across a checkpoint resume).
     fluid_payload_seen: bool,
@@ -312,6 +324,7 @@ impl ElectricBoiler {
             use_ideal: false,
             mode_override: None,
             dr_level: DRLevel::Normal,
+            dr_duration_remaining_s: None,
             fluid_payload_seen: false,
             fluid_payload_absences: 0,
             fluid_absence_warned: false,
@@ -354,6 +367,21 @@ impl Equipment for ElectricBoiler {
 
     fn checkpoint_version() -> u32 {
         BOILER_CHECKPOINT_VERSION
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        Some(self.hvac.hvac_controller())
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        prepare_simple_hvac_controller_update(&self.hvac, &self.descriptor, update)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        apply_simple_hvac_controller_update(&mut self.hvac, &self.descriptor, update)
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {
@@ -755,6 +783,12 @@ impl Equipment for ElectricBoiler {
             tk::HEATING_SETPOINT_C,
             active_setpoint_c,
         );
+        advance_simple_heating_dr_duration(
+            &mut self.hvac,
+            &mut self.dr_level,
+            &mut self.dr_duration_remaining_s,
+            dt,
+        );
 
         Ok(())
     }
@@ -811,6 +845,7 @@ impl Equipment for ElectricBoiler {
                 last_mode_switch_at: self.hvac.thermostat_fsm.last_mode_switch_at,
                 runtime_setpoints: self.hvac.thermostat_fsm.runtime_setpoints,
                 thermostat_hysteresis_c: self.hvac.thermostat_fsm.thermostat.hysteresis_c,
+                controller: simple_hvac_controller_snapshot(&self.hvac),
                 operating_mode: self.operating_mode,
                 run_time_s: self.run_time_s,
                 electric_w: self.telemetry.get(tk::ELECTRIC_KW).unwrap_or(0.0),
@@ -822,6 +857,7 @@ impl Equipment for ElectricBoiler {
                 return_temp_c: self.telemetry.get(tk::RETURN_TEMP_C).unwrap_or(0.0),
                 mode_override: self.mode_override,
                 dr_level: self.dr_level,
+                dr_duration_remaining_s: self.dr_duration_remaining_s,
                 fluid_payload_seen: self.fluid_payload_seen,
             },
             Self::checkpoint_version(),
@@ -862,20 +898,36 @@ impl Equipment for ElectricBoiler {
             "ElectricBoiler",
             self.descriptor().id,
         )?;
+        let supports_remote_dr = self
+            .descriptor
+            .control_capabilities
+            .contains(ControlCapabilities::DEMAND_RESPONSE);
+        validate_checkpointed_simple_heating_controller(
+            &decoded.controller,
+            decoded.dr_duration_remaining_s,
+            supports_remote_dr,
+            self.descriptor.equipment_type.as_ref(),
+        )?;
+        let event_deadband_c = decoded.runtime_setpoints.and_then(|r| r.deadband_c);
+        self.hvac.thermostat_fsm.restore_band_state(
+            decoded.controller.configured_hysteresis_c(),
+            decoded.thermostat_hysteresis_c,
+            event_deadband_c,
+        )?;
+        // Every fallible check has passed; commit the decoded state.
         // Sequential-allocation mode is re-applied by the dwelling at roster
         // freeze; a restored unit must not carry the replaced run's mode.
         self.hvac.force_ideal_capacity = false;
+        self.hvac.controller = decoded.controller.metadata();
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
         self.hvac.thermostat_fsm.runtime_setpoints = decoded.runtime_setpoints;
-        self.hvac
-            .thermostat_fsm
-            .restore_hysteresis(decoded.thermostat_hysteresis_c)?;
         self.operating_mode = decoded.operating_mode;
         self.run_time_s = decoded.run_time_s;
         self.mode_override = decoded.mode_override;
         self.dr_level = decoded.dr_level;
+        self.dr_duration_remaining_s = decoded.dr_duration_remaining_s;
         self.fluid_payload_seen = decoded.fluid_payload_seen;
         // Transient control state is not checkpointed: a restored unit must
         // resolve its own current-step schedules without retaining the
@@ -935,6 +987,7 @@ impl Equipment for ElectricBoiler {
         if apply_simple_mode_override_and_dr(
             &mut self.mode_override,
             &mut self.dr_level,
+            &mut self.dr_duration_remaining_s,
             signal,
             "Electric Boiler",
         )? {
@@ -1070,6 +1123,7 @@ impl GasBoiler {
             use_ideal: false,
             mode_override: None,
             dr_level: DRLevel::Normal,
+            dr_duration_remaining_s: None,
             fluid_payload_seen: false,
             fluid_payload_absences: 0,
             fluid_absence_warned: false,
@@ -1138,6 +1192,21 @@ impl Equipment for GasBoiler {
 
     fn checkpoint_version() -> u32 {
         BOILER_CHECKPOINT_VERSION
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        Some(self.hvac.hvac_controller())
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        prepare_simple_hvac_controller_update(&self.hvac, &self.descriptor, update)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        apply_simple_hvac_controller_update(&mut self.hvac, &self.descriptor, update)
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {
@@ -1550,6 +1619,12 @@ impl Equipment for GasBoiler {
             tk::HEATING_SETPOINT_C,
             active_setpoint_c,
         );
+        advance_simple_heating_dr_duration(
+            &mut self.hvac,
+            &mut self.dr_level,
+            &mut self.dr_duration_remaining_s,
+            dt,
+        );
 
         Ok(())
     }
@@ -1602,6 +1677,7 @@ impl Equipment for GasBoiler {
                 last_mode_switch_at: self.hvac.thermostat_fsm.last_mode_switch_at,
                 runtime_setpoints: self.hvac.thermostat_fsm.runtime_setpoints,
                 thermostat_hysteresis_c: self.hvac.thermostat_fsm.thermostat.hysteresis_c,
+                controller: simple_hvac_controller_snapshot(&self.hvac),
                 operating_mode: self.operating_mode,
                 run_time_s: self.run_time_s,
                 electric_w: self.telemetry.get(tk::ELECTRIC_KW).unwrap_or(0.0),
@@ -1616,6 +1692,7 @@ impl Equipment for GasBoiler {
                 return_temp_c: self.telemetry.get(tk::RETURN_TEMP_C).unwrap_or(0.0),
                 mode_override: self.mode_override,
                 dr_level: self.dr_level,
+                dr_duration_remaining_s: self.dr_duration_remaining_s,
                 fluid_payload_seen: self.fluid_payload_seen,
             },
             Self::checkpoint_version(),
@@ -1650,20 +1727,36 @@ impl Equipment for GasBoiler {
             "GasBoiler",
             self.descriptor().id,
         )?;
+        let supports_remote_dr = self
+            .descriptor
+            .control_capabilities
+            .contains(ControlCapabilities::DEMAND_RESPONSE);
+        validate_checkpointed_simple_heating_controller(
+            &decoded.controller,
+            decoded.dr_duration_remaining_s,
+            supports_remote_dr,
+            self.descriptor.equipment_type.as_ref(),
+        )?;
+        let event_deadband_c = decoded.runtime_setpoints.and_then(|r| r.deadband_c);
+        self.hvac.thermostat_fsm.restore_band_state(
+            decoded.controller.configured_hysteresis_c(),
+            decoded.thermostat_hysteresis_c,
+            event_deadband_c,
+        )?;
+        // Every fallible check has passed; commit the decoded state.
         // Sequential-allocation mode is re-applied by the dwelling at roster
         // freeze; a restored unit must not carry the replaced run's mode.
         self.hvac.force_ideal_capacity = false;
+        self.hvac.controller = decoded.controller.metadata();
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
         self.hvac.thermostat_fsm.runtime_setpoints = decoded.runtime_setpoints;
-        self.hvac
-            .thermostat_fsm
-            .restore_hysteresis(decoded.thermostat_hysteresis_c)?;
         self.operating_mode = decoded.operating_mode;
         self.run_time_s = decoded.run_time_s;
         self.mode_override = decoded.mode_override;
         self.dr_level = decoded.dr_level;
+        self.dr_duration_remaining_s = decoded.dr_duration_remaining_s;
         self.fluid_payload_seen = decoded.fluid_payload_seen;
         // Transient control state is not checkpointed: a restored unit must
         // resolve its own current-step schedules without retaining the
@@ -1721,6 +1814,7 @@ impl Equipment for GasBoiler {
         if apply_simple_mode_override_and_dr(
             &mut self.mode_override,
             &mut self.dr_level,
+            &mut self.dr_duration_remaining_s,
             signal,
             "Gas Boiler",
         )? {
@@ -2055,13 +2149,16 @@ mod tests {
     use hares_types::{
         BusId, ControlSignal, CoreCapabilities, DRLevel, DomainUpdate, EnvironmentState,
         ExecutionStage, FLUID, FluidDomainPayload, FluidLoopState, FluidType, FuelType, GridState,
-        LoopId, OperatingMode, PortSlots, SubBusGridState, ThermalAccumulator, WeatherState,
-        ZoneId, ZoneState, telemetry_keys as tk,
+        HaresError, HvacControllerConnectivity, HvacControllerSnapshot, HvacControllerUpdate,
+        HvacControllerWiring, LoopId, OperatingMode, PortSlots, RemoteDrAddressability,
+        ResolvedHvacController, SubBusGridState, ThermalAccumulator, WeatherState, ZoneId,
+        ZoneState, telemetry_keys as tk,
     };
 
     use super::{
-        DEFAULT_CONDENSING_EIR_COEFFS, DEFAULT_GAS_BOILER_FLUE_LOSS_FRACTION,
-        DEFAULT_NON_CONDENSING_EIR_COEFFS, DEFAULT_RETURN_TEMP_C, ElectricBoiler, GasBoiler,
+        BOILER_CHECKPOINT_VERSION, BoilerState, DEFAULT_CONDENSING_EIR_COEFFS,
+        DEFAULT_GAS_BOILER_FLUE_LOSS_FRACTION, DEFAULT_NON_CONDENSING_EIR_COEFFS,
+        DEFAULT_RETURN_TEMP_C, ElectricBoiler, GasBoiler,
     };
 
     /// The per-fluid cp table must be positive and finite for every fluid
@@ -2078,7 +2175,10 @@ mod tests {
         }
     }
     use crate::hvac::heating_config::{ElectricBoilerConfig, GasBoilerConfig};
-    use crate::{Equipment, EquipmentConfig, EquipmentRegistry};
+    use crate::hvac::thermostat::RuntimeSetpointOverride;
+    use crate::{
+        Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned,
+    };
 
     fn env(zone_temp_c: f64) -> EnvironmentState {
         EnvironmentState {
@@ -4839,5 +4939,419 @@ mod tests {
         }
         assert_restore_drops_error!("electric", ElectricBoiler::new, eb_config(10_000.0, 1.0));
         assert_restore_drops_error!("gas", GasBoiler::new, gb_config(10_000.0, 0.8));
+    }
+
+    fn step_boiler(eq: &mut dyn Equipment, env: &EnvironmentState, secs: u64) {
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            fluid: vec![hares_types::FluidAccumulator::new(
+                LoopId(1),
+                FluidType::Water,
+            )],
+            ..PortSlots::default()
+        };
+        eq.step(env, Duration::from_secs(secs), &mut ports).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_version_is_pinned_at_six() {
+        assert_eq!(BOILER_CHECKPOINT_VERSION, 6);
+        assert_eq!(<ElectricBoiler as Equipment>::checkpoint_version(), 6);
+        assert_eq!(<GasBoiler as Equipment>::checkpoint_version(), 6);
+    }
+
+    #[test]
+    fn controller_mutations_delegate_through_the_equipment_trait() {
+        let cases = [
+            ("Electric Boiler", eb_config(8_000.0, 1.0)),
+            ("Gas Boiler", gb_config(10_000.0, 0.8)),
+        ];
+        let env = env(20.0);
+        let registry = EquipmentRegistry::new();
+        for (kind, cfg) in cases {
+            let mut eq = registry.create(kind, cfg.clone()).unwrap();
+            eq.init(&cfg, &env).unwrap();
+            assert_eq!(
+                eq.hvac_controller(),
+                Some(ResolvedHvacController::new(Default::default(), 1.0)),
+                "{kind}: default controller readback"
+            );
+
+            let update = HvacControllerUpdate {
+                smart_thermostat: Some(true),
+                line_voltage_controller: Some(true),
+                deadband_precision_c: Some(2.0),
+                remote_dr_addressable: Some(true),
+            };
+            let before_prepare = eq.save_state().unwrap();
+            let prepared = eq
+                .prepare_hvac_controller_update(update)
+                .expect("a valid controller update prepares");
+            assert_eq!(
+                prepared.connectivity(),
+                HvacControllerConnectivity::Smart {
+                    remote_dr_addressable: RemoteDrAddressability::Addressable,
+                },
+                "{kind}"
+            );
+            assert_eq!(
+                prepared.wiring(),
+                HvacControllerWiring::LineVoltage,
+                "{kind}"
+            );
+            assert_eq!(prepared.deadband_precision_c(), 2.0, "{kind}");
+            assert_eq!(
+                eq.save_state().unwrap(),
+                before_prepare,
+                "{kind}: prepare must not mutate the unit"
+            );
+            assert_eq!(
+                eq.hvac_controller(),
+                Some(ResolvedHvacController::new(Default::default(), 1.0)),
+                "{kind}: prepare must not apply"
+            );
+
+            assert!(
+                eq.apply_hvac_controller(update)
+                    .expect("the controller update applies"),
+                "{kind}"
+            );
+            assert_eq!(eq.hvac_controller(), Some(prepared), "{kind}");
+            assert!(
+                !eq.apply_hvac_controller(update)
+                    .expect("repeating the update is valid"),
+                "{kind}: an unchanged update reports no change"
+            );
+            let err = eq
+                .prepare_hvac_controller_update(HvacControllerUpdate::default())
+                .expect_err("an empty controller update is rejected");
+            assert!(matches!(err, HaresError::Control(_)), "{kind}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn remote_dr_gate_rejects_active_curtailment_and_allows_normal_release_after_downgrade() {
+        let cases = [
+            ("Electric Boiler", eb_config(8_000.0, 1.0)),
+            ("Gas Boiler", gb_config(10_000.0, 0.8)),
+        ];
+        let env = env(18.0);
+        let registry = EquipmentRegistry::new();
+        for (kind, cfg) in cases {
+            let mut eq = registry.create(kind, cfg.clone()).unwrap();
+            eq.init(&cfg, &env).unwrap();
+            let active = ControlSignal::DemandResponse {
+                level: DRLevel::GridEmergency,
+                duration_s: Some(120.0),
+            };
+            let release = ControlSignal::DemandResponse {
+                level: DRLevel::Normal,
+                duration_s: None,
+            };
+            eq.apply_control(&active).unwrap();
+            assert_eq!(eq.update_control(&env), OperatingMode::Off, "{kind}");
+
+            eq.apply_hvac_controller(HvacControllerUpdate {
+                smart_thermostat: Some(false),
+                ..HvacControllerUpdate::default()
+            })
+            .expect("a conventional thermostat controller update applies");
+            assert_eq!(
+                eq.hvac_controller().unwrap().remote_dr_addressable(),
+                Some(false),
+                "{kind}"
+            );
+            let err = eq
+                .validate_signal(&active)
+                .expect_err("active curtailment is rejected before dispatch");
+            assert!(matches!(err, HaresError::Control(_)), "{kind}: {err:?}");
+            let err = eq
+                .apply_control(&active)
+                .expect_err("active curtailment is rejected at apply");
+            assert!(matches!(err, HaresError::Control(_)), "{kind}: {err:?}");
+
+            eq.validate_signal(&release)
+                .expect("Normal release is accepted by a non-addressable unit");
+            eq.apply_control(&release)
+                .expect("Normal release applies to a non-addressable unit");
+            assert_eq!(
+                eq.update_control(&env),
+                OperatingMode::Heating,
+                "{kind}: the released unit returns to its thermostat"
+            );
+        }
+    }
+
+    #[test]
+    fn finite_demand_response_expires_and_zero_duration_releases_immediately() {
+        let cases = [
+            ("Electric Boiler", eb_config(8_000.0, 1.0)),
+            ("Gas Boiler", gb_config(10_000.0, 0.8)),
+        ];
+        // The base thermostat calls for heat, but the DR-shifted band releases it.
+        let env = env(18.5);
+        let registry = EquipmentRegistry::new();
+        for (kind, cfg) in cases {
+            let mut eq = registry.create(kind, cfg.clone()).unwrap();
+            eq.init(&cfg, &env).unwrap();
+            eq.apply_control(&ControlSignal::DemandResponse {
+                level: DRLevel::High,
+                duration_s: Some(90.0),
+            })
+            .unwrap();
+            assert_eq!(eq.update_control(&env), OperatingMode::Off, "{kind}");
+            step_boiler(eq.as_mut(), &env, 60);
+            assert_eq!(
+                eq.update_control(&env),
+                OperatingMode::Off,
+                "{kind}: the event remains active while its timer has time left"
+            );
+            step_boiler(eq.as_mut(), &env, 60);
+            assert_eq!(
+                eq.update_control(&env),
+                OperatingMode::Heating,
+                "{kind}: the event expires after its duration"
+            );
+
+            let mut immediate = registry.create(kind, cfg.clone()).unwrap();
+            immediate.init(&cfg, &env).unwrap();
+            immediate
+                .apply_control(&ControlSignal::DemandResponse {
+                    level: DRLevel::GridEmergency,
+                    duration_s: Some(0.0),
+                })
+                .unwrap();
+            assert_eq!(
+                immediate.update_control(&env),
+                OperatingMode::Heating,
+                "{kind}: a zero duration releases immediately to Normal"
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_round_trip_preserves_controller_band_and_dr_duration() {
+        let cases = [
+            ("Electric Boiler", eb_config(8_000.0, 1.0)),
+            ("Gas Boiler", gb_config(10_000.0, 0.8)),
+        ];
+        let neutral_env = env(22.0);
+        let cold_env = env(18.0);
+        let colder_env = env(17.0);
+        let registry = EquipmentRegistry::new();
+        for (kind, cfg) in cases {
+            let mut continuous = registry.create(kind, cfg.clone()).unwrap();
+            continuous.init(&cfg, &neutral_env).unwrap();
+            let controller_update = HvacControllerUpdate {
+                smart_thermostat: Some(true),
+                line_voltage_controller: Some(true),
+                deadband_precision_c: Some(1.5),
+                remote_dr_addressable: Some(true),
+            };
+            continuous.apply_hvac_controller(controller_update).unwrap();
+            continuous
+                .apply_control(&ControlSignal::ThermalSetpoint {
+                    heating_setpoint_c: Some(20.0),
+                    cooling_setpoint_c: None,
+                    deadband_c: Some(3.0),
+                })
+                .unwrap();
+            continuous
+                .apply_control(&ControlSignal::DemandResponse {
+                    level: DRLevel::GridEmergency,
+                    duration_s: Some(120.0),
+                })
+                .unwrap();
+            assert_eq!(continuous.update_control(&neutral_env), OperatingMode::Off);
+            step_boiler(continuous.as_mut(), &cold_env, 30);
+            let saved = continuous.save_state().unwrap();
+            let persisted: BoilerState = load_versioned(
+                &saved,
+                BOILER_CHECKPOINT_VERSION,
+                kind,
+                continuous.descriptor().id,
+            )
+            .unwrap();
+            assert_eq!(
+                persisted.controller.configured_hysteresis_c(),
+                1.5,
+                "{kind}"
+            );
+            assert_eq!(persisted.thermostat_hysteresis_c, 3.0, "{kind}");
+            assert_eq!(
+                persisted.runtime_setpoints.and_then(|r| r.deadband_c),
+                Some(3.0),
+                "{kind}"
+            );
+            assert_eq!(persisted.dr_duration_remaining_s, Some(90.0), "{kind}");
+
+            let mut restored = registry.create(kind, cfg.clone()).unwrap();
+            restored.init(&cfg, &neutral_env).unwrap();
+            restored.load_state(&saved).unwrap();
+            assert_eq!(
+                restored.hvac_controller(),
+                continuous.hvac_controller(),
+                "{kind}: controller metadata and configured band round-trip"
+            );
+            assert_eq!(restored.save_state().unwrap(), saved, "{kind}");
+
+            let mut event_band_restore = registry.create(kind, cfg.clone()).unwrap();
+            event_band_restore.init(&cfg, &neutral_env).unwrap();
+            event_band_restore.load_state(&saved).unwrap();
+            event_band_restore
+                .apply_control(&ControlSignal::DemandResponse {
+                    level: DRLevel::Normal,
+                    duration_s: None,
+                })
+                .unwrap();
+            assert_ne!(
+                event_band_restore.update_control(&cold_env),
+                OperatingMode::Heating,
+                "{kind}: the checkpointed event band stays in force until release"
+            );
+            event_band_restore
+                .apply_control(&ControlSignal::thermal_release())
+                .unwrap();
+            assert_eq!(
+                event_band_restore.update_control(&cold_env),
+                OperatingMode::Heating,
+                "{kind}: release restores the checkpointed configured band"
+            );
+
+            let mut timer_restore = registry.create(kind, cfg.clone()).unwrap();
+            timer_restore.init(&cfg, &neutral_env).unwrap();
+            timer_restore.load_state(&saved).unwrap();
+            assert_eq!(
+                timer_restore.update_control(&cold_env),
+                OperatingMode::Off,
+                "{kind}: the checkpointed DR event stays active"
+            );
+            step_boiler(timer_restore.as_mut(), &cold_env, 90);
+            assert_eq!(
+                timer_restore.update_control(&colder_env),
+                OperatingMode::Heating,
+                "{kind}: the checkpointed DR timer continues counting down and expires"
+            );
+        }
+    }
+
+    fn corrupt_boiler_checkpoint(
+        source: &ElectricBoiler,
+        valid: &[u8],
+        mutate: impl FnOnce(&mut BoilerState),
+    ) -> Vec<u8> {
+        let mut state: BoilerState = load_versioned(
+            valid,
+            BOILER_CHECKPOINT_VERSION,
+            "Electric Boiler",
+            source.descriptor().id,
+        )
+        .unwrap();
+        mutate(&mut state);
+        try_save_versioned(&state, BOILER_CHECKPOINT_VERSION, "Boiler").unwrap()
+    }
+
+    #[test]
+    fn corrupt_checkpoint_is_rejected_without_mutating_state() {
+        let source_cfg = eb_config(8_000.0, 1.0);
+        let env = env(18.0);
+        let mut source = ElectricBoiler::new(source_cfg.clone());
+        source.init(&source_cfg, &env).unwrap();
+        let valid = source.save_state().unwrap();
+
+        let corrupt = vec![
+            (
+                "configured band out of range",
+                corrupt_boiler_checkpoint(&source, &valid, |state| {
+                    state.controller =
+                        HvacControllerSnapshot::new(state.controller.metadata(), 0.0);
+                    state.thermostat_hysteresis_c = 0.0;
+                }),
+            ),
+            (
+                "runtime event band out of range",
+                corrupt_boiler_checkpoint(&source, &valid, |state| {
+                    state.runtime_setpoints = Some(RuntimeSetpointOverride {
+                        heating_c: Some(19.0),
+                        cooling_c: None,
+                        deadband_c: Some(0.05),
+                    });
+                    state.thermostat_hysteresis_c = 0.05;
+                }),
+            ),
+            (
+                "active hysteresis disagrees with the restored bands",
+                corrupt_boiler_checkpoint(&source, &valid, |state| {
+                    state.runtime_setpoints = None;
+                    state.thermostat_hysteresis_c = 1.5;
+                }),
+            ),
+            (
+                "non-finite demand-response duration",
+                corrupt_boiler_checkpoint(&source, &valid, |state| {
+                    state.dr_duration_remaining_s = Some(f64::NAN);
+                }),
+            ),
+            (
+                "non-positive demand-response duration",
+                corrupt_boiler_checkpoint(&source, &valid, |state| {
+                    state.dr_duration_remaining_s = Some(0.0);
+                }),
+            ),
+        ];
+
+        let registry = EquipmentRegistry::new();
+        for (kind, cfg) in [
+            ("Electric Boiler", eb_config(8_000.0, 1.0)),
+            ("Gas Boiler", gb_config(10_000.0, 0.8)),
+        ] {
+            let mut target = registry.create(kind, cfg.clone()).unwrap();
+            target.init(&cfg, &env).unwrap();
+            target
+                .apply_hvac_controller(HvacControllerUpdate {
+                    smart_thermostat: Some(true),
+                    deadband_precision_c: Some(1.5),
+                    ..HvacControllerUpdate::default()
+                })
+                .unwrap();
+            target
+                .apply_control(&ControlSignal::DemandResponse {
+                    level: DRLevel::High,
+                    duration_s: Some(300.0),
+                })
+                .unwrap();
+            step_boiler(target.as_mut(), &env, 30);
+            let before_state = target.save_state().unwrap();
+            let before_core = target.core_output().clone();
+            let before_telemetry = target.telemetry().clone();
+            let before_controller = target.hvac_controller();
+
+            for (label, blob) in &corrupt {
+                let err = target
+                    .load_state(blob)
+                    .expect_err(&format!("{kind}: {label} must be rejected"));
+                assert!(
+                    matches!(
+                        err,
+                        HaresError::ThermostatBand { .. }
+                            | HaresError::Equipment(_)
+                            | HaresError::Control(_)
+                    ),
+                    "{kind}: {label}: {err:?}"
+                );
+                assert_eq!(
+                    target.save_state().unwrap(),
+                    before_state,
+                    "{kind}: {label}"
+                );
+                assert_eq!(*target.core_output(), before_core, "{kind}: {label}");
+                assert_eq!(*target.telemetry(), before_telemetry, "{kind}: {label}");
+                assert_eq!(
+                    target.hvac_controller(),
+                    before_controller,
+                    "{kind}: {label}"
+                );
+            }
+        }
     }
 }
