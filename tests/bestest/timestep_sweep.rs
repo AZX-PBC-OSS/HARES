@@ -23,9 +23,14 @@
 //! annual runs, and no dwelling fleet (one dwelling per run).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use chrono::{Duration, TimeZone};
 use hares_core::Dwelling;
+
+#[path = "../support/denver_offset.rs"]
+mod denver_offset;
+use denver_offset::denver_offset;
 
 /// The fixture the sweep rides. The template's EPW path is relative to the
 /// fixture file; the rewritten copies live in a temp directory one level
@@ -218,4 +223,149 @@ fn the_summer_fortnight_converges_monotonically_over_the_sweep() {
     assert_converges("summer peak zone temperature", peak);
     assert_converges("summer minimum zone temperature", min);
     assert_converges("summer mean zone temperature", mean);
+}
+
+/// Coarse-timestep convergence on a committed conditioned dwelling: the
+/// full ResStock example house (`bldg0112631-up00.xml`) with its committed
+/// schedule and weather, run for a three-day winter heating window and a
+/// three-day summer cooling window at 3600 s and at 300 s. The 300 s run
+/// reads a zero-order hold of the same hourly weather record, so both
+/// timesteps see identical boundary forcing. The legacy diagonal coupling
+/// contracted the hourly thermal load by 8.5 to 11.5 percent; the
+/// full-column Woodbury operator keeps the drift within 2 percent.
+const RESSTOCK_HPXML: &str = "data/examples/bldg0112631-up00.xml";
+const RESSTOCK_SCHEDULE: &str = "data/examples/bldg0112631_schedule.csv";
+const RESSTOCK_WEATHER: &str = "tests/fixtures/parity/resstock_bldg0112631_24h/weather.epw";
+const LOAD_DRIFT_BOUND_PERCENT: f64 = 2.0;
+
+fn project_file(relative: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative)
+}
+
+/// Writes a zero-order hold of an hourly EPW at `step_seconds`, keeping every
+/// hourly value field and stamping each sub-interval's minute field.
+fn write_held_weather(source: &Path, step_seconds: u64, dest: &Path) {
+    let text = fs::read_to_string(source).expect("the source EPW must be readable");
+    let per_hour = (3600 / step_seconds) as usize;
+    assert_eq!(
+        per_hour as u64 * step_seconds,
+        3600,
+        "the held step must divide the hour"
+    );
+    let step_minutes = (step_seconds / 60) as usize;
+    let mut out = String::with_capacity(text.len() * per_hour);
+    for (index, line) in text.lines().enumerate() {
+        if index < 7 {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if index == 7 {
+            let mut fields: Vec<&str> = line.split(',').collect();
+            let count = per_hour.to_string();
+            fields[2] = &count;
+            out.push_str(&fields.join(","));
+            out.push('\n');
+            continue;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(',').collect();
+        for sub in 0..per_hour {
+            let mut held = fields.clone();
+            let minute = ((sub + 1) * step_minutes).to_string();
+            held[4] = &minute;
+            out.push_str(&held.join(","));
+            out.push('\n');
+        }
+    }
+    fs::write(dest, out).expect("the held EPW must be writable");
+}
+
+struct ConditionedLoad {
+    heating_kwh: f64,
+    cooling_kwh: f64,
+}
+
+fn run_conditioned_window(
+    weather: &Path,
+    time_res_s: u64,
+    start: (i32, u32, u32, u32),
+    duration_hours: i64,
+) -> ConditionedLoad {
+    let start = denver_offset()
+        .with_ymd_and_hms(start.0, start.1, start.2, start.3, 0, 0)
+        .single()
+        .expect("the fixture start time is a valid local timestamp");
+    let mut dwelling = Dwelling::from_hpxml(
+        &project_file(RESSTOCK_HPXML),
+        &project_file(RESSTOCK_SCHEDULE),
+        weather,
+        start,
+        Duration::seconds(time_res_s as i64),
+        Duration::hours(duration_hours),
+        None,
+        &project_file("python/hares/defaults"),
+    )
+    .unwrap_or_else(|err| panic!("the resstock dwelling at {time_res_s} s must build: {err}"));
+    let steps = dwelling.clock.total_steps();
+    let dt_hours = time_res_s as f64 / 3600.0;
+    let mut load = ConditionedLoad {
+        heating_kwh: 0.0,
+        cooling_kwh: 0.0,
+    };
+    for _ in 0..steps {
+        let step = dwelling.step().unwrap_or_else(|err| {
+            panic!("the resstock dwelling at {time_res_s} s must step: {err}")
+        });
+        load.heating_kwh += step.hvac_heating_w / 1000.0 * dt_hours;
+        load.cooling_kwh += step.hvac_cooling_w / 1000.0 * dt_hours;
+    }
+    load
+}
+
+fn assert_load_drift_within(label: &str, hourly: f64, fine: f64) {
+    assert!(
+        fine.abs() > 1.0,
+        "{label}: the fine-timestep load must be a non-trivial positive value, got {fine}"
+    );
+    let drift_percent = (hourly - fine) / fine * 100.0;
+    eprintln!(
+        "[coarse-load] {label}: 3600 s {hourly:.4} kWh, 300 s {fine:.4} kWh, \
+         drift {drift_percent:+.4}%"
+    );
+    assert!(
+        drift_percent.abs() <= LOAD_DRIFT_BOUND_PERCENT,
+        "{label}: 3600 s load drifted {drift_percent:+.4}% from the 300 s reference \
+         (bound {LOAD_DRIFT_BOUND_PERCENT}%): hourly {hourly:.6} kWh, fine {fine:.6} kWh"
+    );
+}
+
+#[test]
+fn the_conditioned_resstock_winter_heating_load_converges() {
+    let held = tempfile::Builder::new()
+        .suffix(".epw")
+        .tempfile()
+        .expect("a temp EPW must be createable");
+    let source = project_file(RESSTOCK_WEATHER);
+    write_held_weather(&source, 300, held.path());
+    let hourly = run_conditioned_window(&source, 3600, (2019, 1, 6, 0), 72);
+    let fine = run_conditioned_window(held.path(), 300, (2019, 1, 6, 0), 72);
+    assert_load_drift_within("winter heating", hourly.heating_kwh, fine.heating_kwh);
+}
+
+#[test]
+fn the_conditioned_resstock_summer_cooling_load_converges() {
+    let held = tempfile::Builder::new()
+        .suffix(".epw")
+        .tempfile()
+        .expect("a temp EPW must be createable");
+    let source = project_file(RESSTOCK_WEATHER);
+    write_held_weather(&source, 300, held.path());
+    let hourly = run_conditioned_window(&source, 3600, (2019, 7, 15, 0), 72);
+    let fine = run_conditioned_window(held.path(), 300, (2019, 7, 15, 0), 72);
+    assert_load_drift_within("summer cooling", hourly.cooling_kwh, fine.cooling_kwh);
 }

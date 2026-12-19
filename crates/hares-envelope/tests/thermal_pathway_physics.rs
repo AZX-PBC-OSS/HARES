@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
-    OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+    BoundaryCategory, ExteriorSurfaceInfo, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
+    InteriorSolarZoneConfig, InteriorSurfaceInfo, OutputMapping, StateSpaceModel, StateSpaceWiring,
+    ThermalSolver, ThermalSolverConfig,
 };
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
@@ -1518,6 +1519,144 @@ fn cooling_design_day_counts_inward_absorbed_window_solar() {
     );
 }
 
+fn design_day_solver_with_opaque_surface(rad_frac: Option<f64>, absorptance: f64) -> ThermalSolver {
+    let c_zone = 200_000.0_f64;
+    let c_wall = 500_000.0_f64;
+    let g_zone_wall = 100.0_f64;
+    let g_zone_out = 50.0_f64;
+    let a_c = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            -(g_zone_wall + g_zone_out) / c_zone,
+            g_zone_wall / c_zone,
+            g_zone_wall / c_wall,
+            -g_zone_wall / c_wall,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(
+        2,
+        3,
+        &[
+            g_zone_out / c_zone,
+            1.0 / c_zone,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / c_wall,
+        ],
+    );
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, 3600.0, &mapping).unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
+        outdoor_temp_input_indices: vec![0],
+        c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
+        ..Default::default()
+    };
+    let mut env = make_env(21.0, -10.0, -10.0);
+    env.time_res = chrono::Duration::seconds(3600);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        exterior_surfaces: rad_frac
+            .map(|rad_frac| {
+                vec![ExteriorSurfaceInfo {
+                    surface_id: 200,
+                    state_index: 1,
+                    input_index: 2,
+                    area_m2: 200.0,
+                    emissivity: 0.9,
+                    tilt_deg: 90.0,
+                    azimuth_deg: 180.0,
+                    rad_frac,
+                    rad_res_k_w: 0.0,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 200.0 * 5.0,
+                    absorptance,
+                    boundary_category: Some(BoundaryCategory::Wall),
+                    u_factor_w_m2_k: 0.0,
+                    h_out_w_m2_k: 5.0,
+                    sky_dome_factor: 1.0,
+                }]
+            })
+            .unwrap_or_default(),
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    ThermalSolver::new(model, wiring, config, 3600.0, &env, 21.0).unwrap()
+}
+
+/// Heating autosizing must apply the same opaque exterior longwave coupling
+/// as the runtime operator. With no solar or internal gains, a cold exterior
+/// surface increases the load only when its radiative conductance is active.
+#[test]
+fn heating_design_day_applies_opaque_exterior_longwave() {
+    let solver_with_lwr =
+        |with_lwr: bool| design_day_solver_with_opaque_surface(with_lwr.then_some(0.0), 0.0);
+
+    let mut env = make_env(21.0, -10.0, -10.0);
+    env.time_res = chrono::Duration::seconds(3600);
+    let ports = PortSlots::default();
+    let runtime_without_lwr = solver_with_lwr(false)
+        .resolve_new(&ports, &env, Duration::from_secs(3600))
+        .unwrap();
+    let runtime_with_lwr = solver_with_lwr(true)
+        .resolve_new(&ports, &env, Duration::from_secs(3600))
+        .unwrap();
+    assert!(
+        zone_temp(&runtime_with_lwr) < zone_temp(&runtime_without_lwr),
+        "the fixture must activate exterior LWR during ordinary stepping"
+    );
+
+    let without_lwr = solver_with_lwr(false)
+        .autosize_design_day_heating(ZONE, 21.0, -10.0)
+        .unwrap();
+    let with_lwr = solver_with_lwr(true)
+        .autosize_design_day_heating(ZONE, 21.0, -10.0)
+        .unwrap();
+
+    assert!(without_lwr.is_finite() && without_lwr > 0.0);
+    assert!(
+        with_lwr > without_lwr,
+        "opaque exterior LWR must increase the heating design load: \
+         with={with_lwr} W, without={without_lwr} W"
+    );
+}
+
+/// Iterative exterior surfaces inject only their radiation fraction of
+/// absorbed solar during runtime stepping. Design-day sizing must use that
+/// same split rather than injecting the full irradiance into the RC node.
+#[test]
+fn cooling_design_day_scales_iterative_surface_solar_with_radiation_fraction() {
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+    let load = |rad_frac, absorptance| {
+        design_day_solver_with_opaque_surface(Some(rad_frac), absorptance)
+            .autosize_design_day_cooling(ZONE, 21.0, 35.0, site, 0.0)
+            .unwrap()
+    };
+
+    let full_solar_delta = load(1.0, 0.8) - load(1.0, 0.0);
+    let half_solar_delta = load(0.5, 0.8) - load(0.5, 0.0);
+
+    assert!(full_solar_delta > 0.0);
+    let solar_delta_ratio = half_solar_delta / full_solar_delta;
+    assert!(
+        (0.45..=0.55).contains(&solar_delta_ratio),
+        "solar-induced cooling load must scale with rad_frac: full={full_solar_delta} W, \
+         half={half_solar_delta} W, ratio={solar_delta_ratio}"
+    );
+}
+
 /// The zone-air balance residual stays closed when a direct zone-air Norton
 /// surface column drives the zone row, and a simultaneous zone-sensible input
 /// is not counted twice. The independent oracle includes the direct input's
@@ -1552,6 +1691,7 @@ fn zone_air_balance_residual_closes_with_direct_norton_surface_columns() {
     let a_row = solver.a_d_zone_row_debug().unwrap();
     let b_row = solver.b_d_zone_row_debug().unwrap();
     let mut worst_accounting_error_w = 0.0_f64;
+    let mut worst_closure_w = 0.0_f64;
     for _ in 0..48 {
         let previous = solver.state_vector().to_vec();
         // A simultaneous direct zone-sensible input must be read exactly once
@@ -1568,7 +1708,9 @@ fn zone_air_balance_residual_closes_with_direct_norton_surface_columns() {
         let u = solver.last_u_debug();
         let next = solver.state_vector()[zone_row];
         let stored_w = c_zone * (next - previous[zone_row]) / DT_S;
-        let matrix_exchange_w = c_zone / DT_S
+        let scale = c_zone / DT_S;
+        let b_zz = b_row[wiring.zone_col];
+        let matrix_exchange_w = scale
             * (a_row
                 .iter()
                 .zip(&previous)
@@ -1584,16 +1726,24 @@ fn zone_air_balance_residual_closes_with_direct_norton_surface_columns() {
                     .enumerate()
                     .filter(|(col, _)| *col != wiring.zone_col)
                     .map(|(_, (&coefficient, &input))| coefficient * input)
-                    .sum::<f64>());
-        let dense_residual_w = stored_w - u[wiring.zone_col] - matrix_exchange_w;
+                    .sum::<f64>())
+            + (scale * b_zz - 1.0) * u[wiring.zone_col];
+        let direct_input_w = u[wiring.zone_col];
+        let dense_residual_w = stored_w - direct_input_w - matrix_exchange_w;
         let accounting_error_w =
             solver.component_gains().zone_air_balance_residual_w - dense_residual_w;
         worst_accounting_error_w = worst_accounting_error_w.max(accounting_error_w.abs());
+        worst_closure_w = worst_closure_w.max(dense_residual_w.abs());
     }
     assert!(
         worst_accounting_error_w < 1e-6,
-        "the diagnostic must match the independent zone-row accounting without \
-         double-counting zone-sensible input: worst {worst_accounting_error_w:.6} W"
+        "the diagnostic must match the independent zone-row accounting including \
+         the within-step direct-input absorption: worst {worst_accounting_error_w:.6} W"
+    );
+    assert!(
+        worst_closure_w < 1e-10,
+        "the exact discrete zone-row closure must hold to machine precision: \
+         worst {worst_closure_w:.3e} W"
     );
 }
 

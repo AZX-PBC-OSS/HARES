@@ -55,42 +55,39 @@ const ARM_CASE_IDS: [&str; 6] = ["600", "900", "600FF", "900FF", "195", "395"];
 /// star-mesh operating point, boundary_rc.rs's own constant).
 const T_REF_K: f64 = 293.15;
 
-/// The production free-float closure envelope pinned by the BESTEST harness
-/// (`tests/bestest/mod.rs`): max 1500 W, mean 600 W.
-const PRODUCTION_CLOSURE_MAX_W: f64 = 1500.0;
-/// The explicit interior-LWR arm adds the per-surface injection diagnostics
-/// to the reporting terms. Measured 2026-12-18: 600FF max 1733.96 W, mean
-/// 371.52 W; 900FF max 1217.02 W, mean 365.72 W.
-const SCRIPTF_ARM_CLOSURE_MAX_W: f64 = 2000.0;
-const CLOSURE_MEAN_MAX_W: f64 = 600.0;
+/// The production free-float closure bound: full-column Woodbury coupling
+/// closes the discrete operator exactly, so the residual stays at machine
+/// precision on every case.
+const PRODUCTION_CLOSURE_MAX_W: f64 = 1e-8;
+/// The explicit interior-LWR arm injects its per-surface exchange into the
+/// input vector; the same closure identity absorbs it, so its residual is
+/// also machine precision.
+const SCRIPTF_ARM_CLOSURE_MAX_W: f64 = 1e-8;
+const CLOSURE_MEAN_MAX_W: f64 = 1e-8;
 
 /// Full-precision production controls, `(heating kWh, cooling kWh, peak C,
-/// min C)`, printed at round-trip precision. The controls were re-based on
-/// 2026-12-18 against commit `209902f5d` (enforcing deterministic `libm`
-/// arithmetic across production targets), which moved all six annual control
-/// pins to these exact values (Case 395's cooling and peak shifted
-/// non-trivially while the other cases shifted at ULP scale). Commit
-/// `fda3e7b7c` (ISO 13370 slab-ground coupling) moved closure residuals (the
-/// `600FF` measurement comment and `SCRIPTF_ARM_CLOSURE_MAX_W` bound above)
-/// rather than the annual control pins. The pins are the current production
+/// min C)`, printed at round-trip precision. Re-based 2026-12-19 for the
+/// full-column Woodbury coupling: the four airflow-bearing cases moved with
+/// the restored within-step mass response, while the zero-column in-depth
+/// controls 195 and 395 stayed bitwise. The pins are the current production
 /// runs' bitwise output; a future physics change re-bases them with its own
 /// measured movement rather than editing an arm's delta.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (
-            4004.5406230879553,
-            5708.166646931237,
-            37.29738276014007,
-            20.07923509273938,
+            4796.915222685797,
+            5376.4963068013685,
+            37.15436577401917,
+            20.079235092739385,
         ),
         "900" => (
-            1255.4087980112388,
-            2621.7226587241084,
-            31.449746134170105,
+            1974.314459091646,
+            2192.789312093078,
+            30.784281762613414,
             19.996422928968837,
         ),
-        "600FF" => (0.0, 0.0, 73.25508374440518, -11.946047049729971),
-        "900FF" => (0.0, 0.0, 46.99874288564926, 2.7646129949898675),
+        "600FF" => (0.0, 0.0, 70.27307506800415, -12.785252067145564),
+        "900FF" => (0.0, 0.0, 44.74449454911138, -0.1451513774650509),
         "195" => (
             3979.9672635606526,
             601.8191099227885,
@@ -620,10 +617,9 @@ fn run_case_arms(case_id: &str) {
         case_id
     );
 
-    // The arm's energy closure on the free-float cases stays inside the
-    // documented reconciliation envelope the 600FF residual test pins for
-    // production runs (max 1500 W, mean 600 W), with the explicit-LWR arm's
-    // surface-injection reporting terms measured against their own max bound.
+    // Both free-float arms close the discrete zone-air operator to machine
+    // precision. The explicit-LWR arm's surface injections enter the same
+    // input-vector balance as the production arm's baked exchange.
     if matches!(case_id, "600FF" | "900FF") {
         for (label, record) in [("control", &control), ("arm", &arm)] {
             let mean = record.closure_residual_sum_abs_w / record.steps as f64;

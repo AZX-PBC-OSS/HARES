@@ -14,19 +14,15 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    InfiltrationMethod, MechanicalVentilationParams, NaturalVentilationConfig,
-    NaturalVentilationPolicy, NodeId, OutputMapping, StateSpaceModel, StateSpaceWiring,
-    ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
+    BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod, MechanicalVentilationParams,
+    NaturalVentilationConfig, NaturalVentilationPolicy, NodeId, OutputMapping, StateSpaceModel,
+    StateSpaceWiring, ThermalSolver, ThermalSolverConfig, VentilationFlowModel, matrix_exp,
 };
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
     ZoneState,
 };
-use nalgebra::DMatrix;
-// The receipt cases below are the import's only users, and they exist only
-// under debug assertions (the accessor has no release counterpart).
-#[cfg(debug_assertions)]
-use nalgebra::DVector;
+use nalgebra::{DMatrix, DVector};
 
 mod common;
 
@@ -553,7 +549,8 @@ fn zone_air_balance_residual_closes_across_airflow_configurations() {
                balanced: bool,
                ach: f64,
                natural_ventilation: bool,
-               scheduled_flow: Option<f64>|
+               scheduled_flow: Option<f64>,
+               conditioned: bool|
      -> (f64, f64) {
         let t_initial = 22.0;
         // Reverse-stack natural ventilation drives the AFN against a warmer
@@ -589,7 +586,10 @@ fn zone_air_balance_residual_closes_across_airflow_configurations() {
 
         let mut solver =
             build_airflow_solver_at(&env, t_initial, dt_s, config, multi_node, scheduled_flow);
-        let ports = one_zone_ports();
+        let mut ports = one_zone_ports();
+        if conditioned {
+            ports.thermal[0].sensible_gain_w = 1500.0;
+        }
 
         let mut worst_residual = 0.0_f64;
         let mut worst_identity = 0.0_f64;
@@ -614,20 +614,30 @@ fn zone_air_balance_residual_closes_across_airflow_configurations() {
             for &balanced in &[true, false] {
                 for &ach in &[5.0_f64, 10.0, 20.0] {
                     for &scheduled_flow in &[None, Some(0.4731)] {
-                        let (residual, identity) =
-                            run(dt_s, multi_node, balanced, ach, false, scheduled_flow);
-                        assert!(
-                            residual <= 1e-8,
-                            "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, \
-                             ACH {ach}, scheduled_flow {scheduled_flow:?}: residual \
-                             {residual:.3e} W exceeds 1e-8 W"
-                        );
-                        assert!(
-                            identity < 1e-9,
-                            "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, \
-                             ACH {ach}, scheduled_flow {scheduled_flow:?}: component identity \
-                             {identity:.3e} W exceeds 1e-9 W"
-                        );
+                        for &conditioned in &[false, true] {
+                            let (residual, identity) = run(
+                                dt_s,
+                                multi_node,
+                                balanced,
+                                ach,
+                                false,
+                                scheduled_flow,
+                                conditioned,
+                            );
+                            assert!(
+                                residual <= 1e-10,
+                                "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, \
+                                 ACH {ach}, scheduled_flow {scheduled_flow:?}, conditioned \
+                                 {conditioned}: residual {residual:.3e} W exceeds 1e-10 W"
+                            );
+                            assert!(
+                                identity < 1e-9,
+                                "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, \
+                                 ACH {ach}, scheduled_flow {scheduled_flow:?}, conditioned \
+                                 {conditioned}: component identity {identity:.3e} W exceeds \
+                                 1e-9 W"
+                            );
+                        }
                     }
                 }
             }
@@ -636,24 +646,129 @@ fn zone_air_balance_residual_closes_across_airflow_configurations() {
 
     // Reverse-stack natural ventilation: the operable-window AFN flow joins
     // the same coupling, so the closure must hold with the windows open
-    // against a warmer outdoor.
+    // against a warmer outdoor, free-floating and conditioned.
     for &dt_s in &[900.0_f64, 3600.0] {
         for &multi_node in &[false, true] {
             for &balanced in &[true, false] {
-                let (residual, identity) = run(dt_s, multi_node, balanced, 0.0, true, None);
-                assert!(
-                    residual <= 1e-8,
-                    "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, natural \
-                     ventilation: residual {residual:.3e} W exceeds 1e-8 W"
-                );
-                assert!(
-                    identity < 1e-9,
-                    "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, natural \
-                     ventilation: component identity {identity:.3e} W exceeds 1e-9 W"
-                );
+                for &conditioned in &[false, true] {
+                    let (residual, identity) =
+                        run(dt_s, multi_node, balanced, 0.0, true, None, conditioned);
+                    assert!(
+                        residual <= 1e-10,
+                        "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, natural \
+                         ventilation, conditioned {conditioned}: residual {residual:.3e} W \
+                         exceeds 1e-10 W"
+                    );
+                    assert!(
+                        identity < 1e-9,
+                        "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, natural \
+                         ventilation, conditioned {conditioned}: component identity \
+                         {identity:.3e} W exceeds 1e-9 W"
+                    );
+                }
             }
         }
     }
+}
+
+/// A production step through the real input assembly tracks an independent
+/// exact-ZOH oracle with the physical airflow conductance folded into the
+/// continuous RC operator. This checks the solver wiring against continuous
+/// physics rather than only against its own residual formula.
+#[test]
+fn multi_node_airflow_step_tracks_independent_exact_zoh_oracle() {
+    let dt_s = 300.0;
+    let t_initial = 22.0;
+    let t_outdoor = 2.0;
+    let zone_heat_w = 1500.0;
+    let ach = 0.5;
+    let mut env = one_zone_env(t_initial, t_outdoor);
+    env.time_res = chrono::Duration::seconds(dt_s as i64);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach })],
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let mut solver = build_airflow_solver_at(&env, t_initial, dt_s, config, true, None);
+    let previous = DVector::from_vec(solver.state_vector().to_vec());
+
+    let c_air = 129_262.0;
+    let c_mass = 1.0e6;
+    let g_film = 300.0;
+    let a_c = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            -g_film / c_air,
+            g_film / c_air,
+            g_film / c_mass,
+            -g_film / c_mass,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(2, 2, &[0.0, 1.0 / c_air, 0.0, 0.0]);
+    let rho = hares_physics::air_properties::moist_air_density_kg_m3(
+        env.weather.pressure_pa(),
+        t_outdoor,
+        env.weather.outdoor_humidity_ratio,
+    );
+    let airflow_w_k =
+        rho * (ach * env.zones[0].volume_m3 / 3600.0) * hares_physics::constants::CP_DRY_AIR_J_KG_K;
+    let mut a_exact = a_c.clone();
+    a_exact[(0, 0)] -= airflow_w_k / c_air;
+    let mut b_exact = b_c.clone();
+    b_exact[(0, 0)] += airflow_w_k / c_air;
+    let a_d_exact = matrix_exp(&(a_exact.clone() * dt_s)).unwrap();
+    let b_d_exact = a_exact
+        .clone()
+        .lu()
+        .solve(&((&a_d_exact - DMatrix::identity(2, 2)) * &b_exact))
+        .expect("the independent exact-ZOH operator solves");
+    let input = DVector::from_vec(vec![t_outdoor, zone_heat_w]);
+    let expected = &a_d_exact * &previous + &b_d_exact * &input;
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let base_model = StateSpaceModel::from_continuous(&a_c, &b_c, dt_s, &mapping).unwrap();
+    let b_zone = base_model.b_eff()[(0, 1)];
+    let damping = airflow_w_k * b_zone;
+    let forcing = airflow_w_k * t_outdoor * b_zone + damping * previous[0];
+    let mut diagonal_only = DVector::zeros(previous.len());
+    base_model.step_with_identity_coupling_into(
+        &previous,
+        &input,
+        &mut diagonal_only,
+        &[(0, damping, forcing)],
+    );
+    let scale = expected.iter().fold(1.0_f64, |acc, v| acc.max(v.abs()));
+    let diagonal_error = (diagonal_only[0] - expected[0]).abs() / scale;
+
+    let mut ports = one_zone_ports();
+    ports.thermal[0].sensible_gain_w = zone_heat_w;
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs(dt_s as u64))
+        .unwrap();
+
+    for row in 0..expected.len() {
+        let relative_error = (solver.state_vector()[row] - expected[row]).abs() / scale;
+        assert!(
+            relative_error < 0.0025,
+            "state {row}: production {} vs exact-ZOH {} (relative error {:.5}%)",
+            solver.state_vector()[row],
+            expected[row],
+            relative_error * 100.0
+        );
+    }
+    let production_error = (solver.state_vector()[0] - expected[0]).abs() / scale;
+    assert!(
+        production_error < diagonal_error,
+        "full-column coupling must track exact-ZOH better than the legacy diagonal path: \
+         production {:.5}%, diagonal-only {:.5}%",
+        production_error * 100.0,
+        diagonal_error * 100.0
+    );
+    assert!(solver.component_gains().zone_air_balance_residual_w.abs() < 1e-10);
 }
 
 /// The reported airflow component gains are evaluated at the committed
@@ -724,6 +839,85 @@ fn airflow_component_gains_close_at_the_committed_zone_temperature() {
             "step {step}: per-zone infiltration gain {per_zone_w:.6} W must also use \
              the committed temperature, whose physical gain is {at_committed:.6} W"
         );
+    }
+}
+
+/// Airflow diagnostics keep the committed total, the residual conductance
+/// carried by the Woodbury coupling, and the scheduled-flow variant's baked
+/// conductance additive when a flow variant is active, and report zero baked
+/// component when the base model governs. Exterior LWR never enters these
+/// fields.
+#[test]
+fn airflow_diagnostics_split_residual_and_baked_conductance() {
+    let t_initial = 22.0;
+    let t_outdoor = 2.0;
+    let ach = 5.0;
+    let flow_m3_s = 0.4731_f64;
+    for scheduled_flow in [None, Some(flow_m3_s)] {
+        let mut env = one_zone_env(t_initial, t_outdoor);
+        if let Some(flow) = scheduled_flow {
+            env.domains.schedule.payload_mut().push(flow);
+        }
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZONE,
+            infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach })],
+            exterior_surfaces: vec![ExteriorSurfaceInfo {
+                surface_id: 200,
+                state_index: 0,
+                input_index: 1,
+                area_m2: 20.0,
+                emissivity: 0.9,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 20.0 * 5.0,
+                absorptance: 0.0,
+                boundary_category: Some(BoundaryCategory::Wall),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 5.0,
+                sky_dome_factor: 1.0,
+            }],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver =
+            build_airflow_solver_at(&env, t_initial, DT_S, config, false, scheduled_flow);
+        let ports = one_zone_ports();
+        let update = solver
+            .resolve_new(&ports, &env, Duration::from_secs(DT_S as u64))
+            .unwrap();
+        let t_next = zone_temp(&update);
+        let snapshot = solver.snapshot_state();
+        let coupling = snapshot
+            .last_coupling
+            .iter()
+            .find(|c| {
+                c.state_idx == 0
+                    && c.input_col == 1
+                    && c.driving_temp_c.to_bits() == t_outdoor.to_bits()
+            })
+            .expect("the airflow coupling must be present beside the exterior LWR coupling");
+        let delta_t = coupling.driving_temp_c - t_next;
+        let q_residual = coupling.conductance_w_k * delta_t;
+        let q_baked = match scheduled_flow {
+            Some(_) => {
+                assert_eq!(snapshot.active_flow_model, Some(0));
+                let forced = solver.config().ventilation.flow_models[0].forced_conductance_w_k;
+                forced * delta_t
+            }
+            None => 0.0,
+        };
+        let total = solver.component_gains().combined_airflow_sensible_w;
+        assert!(
+            (total - (q_residual + q_baked)).abs() < 1e-9,
+            "scheduled_flow={scheduled_flow:?}: total {total:.9} W must equal residual \
+             {q_residual:.9} W plus baked {q_baked:.9} W"
+        );
+        if scheduled_flow.is_none() {
+            assert_eq!(q_baked, 0.0, "the base model bakes no airflow flux");
+        }
     }
 }
 

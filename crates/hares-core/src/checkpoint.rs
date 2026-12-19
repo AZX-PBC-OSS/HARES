@@ -240,7 +240,12 @@ use serde::{Deserialize, Serialize};
 /// both latched runtime controls survive checkpoint restore. The new fields
 /// change the checkpoint schema. Checkpoints written by v35 builds are
 /// rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 36;
+///
+/// v37: the thermal snapshot (schema v6) carries typed full-column coupling
+/// records and a separate optional legacy diagonal coupling list for the
+/// experimental per-step film correction. Checkpoints written by v36 builds
+/// are rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 37;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -1214,6 +1219,7 @@ mod tests {
             interior_surface_temps: vec![],
             interior_surface_prev_temps: vec![],
             last_coupling: vec![],
+            last_diag_coupling: None,
             active_flow_model: None,
             sensible_recovery_efficiency: 0.0,
             latent_recovery_efficiency: 0.0,
@@ -1260,7 +1266,21 @@ mod tests {
                 lwr_t_prev_c: vec![15.0, 18.0],
                 interior_surface_temps: vec![vec![20.0, 21.0], vec![22.0]],
                 interior_surface_prev_temps: vec![vec![19.5, 20.5], vec![21.5]],
-                last_coupling: vec![(0, 0.25, 3.5), (1, 0.0, -1.25)],
+                last_coupling: vec![
+                    hares_envelope::ColumnCoupling {
+                        state_idx: 0,
+                        input_col: 0,
+                        conductance_w_k: 0.25,
+                        driving_temp_c: 3.5,
+                    },
+                    hares_envelope::ColumnCoupling {
+                        state_idx: 1,
+                        input_col: 1,
+                        conductance_w_k: 0.0,
+                        driving_temp_c: -1.25,
+                    },
+                ],
+                last_diag_coupling: Some(vec![(0, 0.5, 1.25), (1, 0.0, -0.5)]),
                 active_flow_model: Some(1),
                 sensible_recovery_efficiency: 0.34,
                 latent_recovery_efficiency: 0.12,
@@ -1465,9 +1485,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 36;
+    const PINNED_VERSION: u32 = 37;
     const PINNED_SCHEMA_SHA256: &str =
-        "c0e9e07d68a1e516a49b47ca3ff9fca01cff14f7a5ed1e20ca01df27873c5b47";
+        "a4ae1c00222e008bbc11e2c57d66e00b206752ee6a979ffa76417641d4c8edf5";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the

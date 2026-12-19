@@ -1,7 +1,7 @@
 //! State-space integration and ideal HVAC capacity solving.
 //!
-//! Contains `resolve_internal` (the per-timestep ZOH step with semi-implicit
-//! infiltration coupling), the ideal capacity solving method, and design-day
+//! Contains `resolve_internal` (the per-timestep ZOH step with full-column
+//! Woodbury coupling), the ideal capacity solving method, and design-day
 //! autosizing simulation.
 //!
 //! - `solve_ideal_capacity_for_target`: compute HVAC capacity needed to reach an explicit target
@@ -20,7 +20,8 @@ use hares_physics::solar::{
     solar_position,
 };
 use hares_types::{
-    DEFAULT_GROUND_ALBEDO, DomainUpdate, EnvironmentState, HaresError, PortSlots, ZoneId,
+    DEFAULT_GROUND_ALBEDO, DomainUpdate, EnvironmentState, HaresError, PortSlots,
+    SurfaceIrradiance, ZoneId,
 };
 use nalgebra::DVector;
 
@@ -31,7 +32,7 @@ use super::longwave::SKIN_DAMPING_COUPLING_THRESHOLD;
 #[cfg(any(test, debug_assertions))]
 use super::solar::resnet_is_winter;
 use crate::boundary_rc::depth_mm_key;
-use crate::state_space::{ScalarSolveTarget, SplitCouplings};
+use crate::state_space::ScalarSolveTarget;
 
 /// Site coordinates and elevation for the solar-geometry and film-model
 /// inputs of the autosizing entry points.
@@ -405,21 +406,21 @@ impl ThermalSolver {
     ///
     /// Uses the pre-buoyancy input vector when floor buoyancy is configured
     /// and `last_u` otherwise; a non-empty `last_coupling` selects the
-    /// identity-coupled solve.
+    /// full-column Woodbury tail, while the experimental `PerStepTarp`
+    /// diagonal entries keep the legacy diagonal tail.
     /// When `prepare_inputs()` has been called first (two-phase path), these
     /// contain current-step weather/solar/infiltration data.
     ///
     /// Allocation behaviour: every intermediate of the scalar solve
     /// (`N·x`, `B_eff·u`, the RHS, the gain column, the aggregated damping)
-    /// lives in the solver-owned [`crate::state_space::SolveScratch`], sized at construction, so
-    /// a steady-state call performs no heap allocation. The zero-allocation
+    /// lives in the solver-owned [`crate::state_space::SolveScratch`] and
+    /// [`crate::state_space::WoodburyScratch`], sized at construction, so a
+    /// steady-state call performs no heap allocation. The zero-allocation
     /// test `thermal_solver_step_allocation_free_after_first_step` proves it:
     /// its allocation bracket wraps prepare → three ideal-capacity solves
     /// per zone → integrate and reads zero over 100 steps after the first, with
-    /// couplings active and without. Every factorization in
-    /// `hares-envelope` factors a dynamically sized nalgebra matrix and
-    /// allocates its result, so those zero allocations also prove the step
-    /// performs zero factorizations.
+    /// couplings active and without, including the Woodbury factorization's
+    /// reused LU storage.
     ///
     /// Shared-prefix reuse: the solve's prefix (`N·x`, `B_eff·u` and their
     /// elementwise sum) depends only on the step's `x` and background inputs, so the
@@ -454,6 +455,17 @@ impl ThermalSolver {
             return 0.0;
         };
 
+        let has_diag = !self.diag_coupling_buf.is_empty();
+        let legacy_result = if has_diag {
+            self.build_legacy_couplings()
+        } else {
+            Ok(())
+        };
+        let woodbury_factor_result = if !has_diag && !self.last_coupling.is_empty() {
+            Some(self.ensure_woodbury_factorization())
+        } else {
+            None
+        };
         // The solve's background is the pre-buoyancy vector when the floor
         // projection is active: the absolute zone-column result is then the
         // pre-transfer value the integration projects, so the nonlinear
@@ -495,35 +507,60 @@ impl ThermalSolver {
             self.solve_tail_calls += 1;
         }
 
-        let total = if self.last_coupling.is_empty() {
+        let total: std::result::Result<f64, HaresError> = if has_diag {
+            legacy_result.and_then(|()| {
+                let model = match self.active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                model
+                    .solve_identity_coupled_tail(
+                        &self.x,
+                        background,
+                        ScalarSolveTarget {
+                            y_target: target_c,
+                            output_index: output_idx,
+                            input_index: input_idx,
+                        },
+                        &self.legacy_coupling_buf,
+                        &mut self.solve_scratch,
+                    )
+                    .map_err(|err| HaresError::Envelope(err.to_string()))
+            })
+        } else if self.last_coupling.is_empty() {
             let model = match self.active_flow_model {
                 Some(idx) => &self.config.ventilation.flow_models[idx].model,
                 None => &self.model,
             };
-            model.solve_uncoupled_tail(
-                &self.x,
-                background,
-                target_c,
-                output_idx,
-                input_idx,
-                &mut self.solve_scratch,
-            )
+            model
+                .solve_uncoupled_tail(
+                    &self.x,
+                    background,
+                    target_c,
+                    output_idx,
+                    input_idx,
+                    &mut self.solve_scratch,
+                )
+                .map_err(|err| HaresError::Envelope(err.to_string()))
         } else {
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.solve_identity_coupled_tail(
-                &self.x,
-                background,
-                ScalarSolveTarget {
-                    y_target: target_c,
-                    output_index: output_idx,
-                    input_index: input_idx,
-                },
-                &self.last_coupling,
-                &mut self.solve_scratch,
-            )
+            woodbury_factor_result.unwrap_or(Ok(())).and_then(|()| {
+                let model = match self.active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                model
+                    .solve_column_coupled_tail(
+                        background,
+                        ScalarSolveTarget {
+                            y_target: target_c,
+                            output_index: output_idx,
+                            input_index: input_idx,
+                        },
+                        &mut self.solve_scratch,
+                        &mut self.woodbury_scratch,
+                    )
+                    .map_err(|err| HaresError::Envelope(err.to_string()))
+            })
         };
         match total {
             Ok(capacity) => {
@@ -543,7 +580,7 @@ impl ThermalSolver {
                     self.floor_buoyancy_capacity_share(
                         zone,
                         capacity,
-                        !self.last_coupling.is_empty(),
+                        !self.last_coupling.is_empty() || !self.diag_coupling_buf.is_empty(),
                     )
                     .0
                 };
@@ -659,9 +696,12 @@ impl ThermalSolver {
         }
     }
 
-    pub(super) fn build_coupling(&mut self) {
-        self.coupling_buf.clear();
-        self.coupling_d_buf.clear();
+    pub(super) fn build_coupling(&mut self) -> std::result::Result<(), HaresError> {
+        use crate::state_space::{ColumnCoupling, coalesce_column_couplings};
+
+        self.ensure_coupling_buffer_capacities();
+        self.raw_coupling_buf.clear();
+        self.diag_coupling_buf.clear();
         // The scheduled flow's share of the indoor zone's airflow conductance
         // rides the active variant's discretized matrices (the conductance is
         // folded into the continuous matrices before discretization); the
@@ -693,126 +733,111 @@ impl ThermalSolver {
             if h_coupled_w_k.abs() < 1e-15 {
                 continue;
             }
-            let b_coeff = b_eff[(state_idx, input_idx)];
-            let d = h_coupled_w_k * b_coeff;
-            let x_i = self.x[state_idx];
-            let forcing = h_coupled_w_k * inf.t_forcing_c * b_coeff + d * x_i;
-            self.coupling_buf.push((state_idx, d, forcing));
-            if d.to_bits() != 0 {
-                self.coupling_d_buf.push((state_idx, d));
+            if self.raw_coupling_buf.len() >= self.max_column_couplings {
+                return Err(HaresError::Envelope(format!(
+                    "raw column coupling count exceeds preallocated capacity {}",
+                    self.max_column_couplings
+                )));
             }
-            Self::push_input_column_forcing(
-                &mut self.coupling_buf,
-                b_eff,
+            self.raw_coupling_buf.push(ColumnCoupling {
                 state_idx,
-                input_idx,
-                h_coupled_w_k,
-                inf.t_forcing_c,
-                x_i,
-            );
+                input_col: input_idx,
+                conductance_w_k: h_coupled_w_k,
+                driving_temp_c: inf.t_forcing_c,
+            });
         }
 
-        // Semi-implicit exterior coupling entries for both exterior-surface
-        // sources: the linearised T⁴ LWR conductance of `rad_frac == 0`
-        // surfaces (`h_rad · T_eff` forcing plus `h_rad` diagonal damping) and
-        // the zero-at-fixed-point eliminated-skin damping above the feedback
-        // threshold (damping relaxation `H · (x_old - x_new)` around the
-        // previous node temperature, while its explicit injection stays in
-        // `u`). The dimensionless threshold `d = H · b_eff > 0.15` is evaluated
-        // here against the active flow model's `b_eff` that actually applies
-        // the coupling.
+        // Linearised exterior LWR coupling for rad_frac == 0 surfaces.
         //
-        // See `apply_exterior_longwave_inputs_iterative` for the linearisation
-        // derivation.
-        for &(state_idx, input_idx, h_rad, t_eff_c) in &self.lwr_coupling_buf {
-            if h_rad.abs() < 1e-15 {
+        // The full T^4 LWR flux is split into a forcing part (h_rad * T_eff,
+        // dependent on sky/air temperature only) and a conductance part
+        // (h_rad * T_surf, dependent on the zone state). The full-column
+        // Woodbury operator applies the solved correction through every row
+        // of the surface's input column.
+        for &(state_idx, input_idx, h_rad_w_k, t_eff_c) in &self.lwr_coupling_buf {
+            if h_rad_w_k.abs() < 1e-15 {
+                continue;
+            }
+            if self.raw_coupling_buf.len() >= self.max_column_couplings {
+                return Err(HaresError::Envelope(format!(
+                    "raw column coupling count exceeds preallocated capacity {}",
+                    self.max_column_couplings
+                )));
+            }
+            self.raw_coupling_buf.push(ColumnCoupling {
+                state_idx,
+                input_col: input_idx,
+                conductance_w_k: h_rad_w_k,
+                driving_temp_c: t_eff_c,
+            });
+        }
+
+        // Eliminated-skin damping above the dimensionless feedback-gain
+        // threshold, routed through the same full-column operator. The
+        // driving temperature is the current node temperature, so the
+        // correction vanishes at its fixed point and adds no bias.
+        for &(state_idx, input_idx, coupling_w_k, _) in &self.skin_damping_buf {
+            if coupling_w_k.abs() < 1e-15 {
                 continue;
             }
             let b_coeff = b_eff[(state_idx, input_idx)];
-            let d = h_rad * b_coeff;
-            let forcing = h_rad * t_eff_c * b_coeff + d * self.x[state_idx];
-            self.coupling_buf.push((state_idx, d, forcing));
-            if d.to_bits() != 0 {
-                self.coupling_d_buf.push((state_idx, d));
-            }
-        }
-        if !self.skin_damping_buf.is_empty() {
-            for &(state_idx, input_idx, coupling_w_k, t_node_c) in &self.skin_damping_buf {
-                if coupling_w_k.abs() < 1e-15 {
-                    continue;
-                }
-                let b_coeff = b_eff[(state_idx, input_idx)];
-                let d = coupling_w_k * b_coeff;
-                if d <= SKIN_DAMPING_COUPLING_THRESHOLD {
-                    continue;
-                }
-                let forcing = coupling_w_k * t_node_c * b_coeff + d * self.x[state_idx];
-                self.coupling_buf.push((state_idx, d, forcing));
-                self.coupling_d_buf.push((state_idx, d));
-            }
-        }
-    }
-
-    /// Snapshot the subset of `coupling_buf` observable by
-    /// `solve_ideal_capacity_for_target` into `last_coupling`.
-    ///
-    /// `solve_identity_coupled_tail` and `floor_buoyancy_capacity_share` apply
-    /// couplings elementwise per state row and only read rows with non-zero
-    /// diagonal damping or rows in `ideal_solve_observed_rows` (non-zero
-    /// columns of `C` plus floor-buoyancy surface states). Dropping unobserved
-    /// zero-damping rows preserves bitwise-identical ideal-capacity solves
-    /// while keeping `last_coupling` and checkpoint JSON compact.
-    fn sync_last_coupling(&mut self) {
-        self.last_coupling.clear();
-        for &(row, d, forcing) in &self.coupling_buf {
-            if d != 0.0 || self.ideal_solve_observed_rows[row] {
-                self.last_coupling.push((row, d, forcing));
-            }
-        }
-    }
-
-    /// Push the explicit full-column response of an input-column heat
-    /// transfer `coupling_w_k · (t_eff_c − x[state_idx])` onto every other
-    /// state row.
-    ///
-    /// `build_coupling`'s diagonal entry on `state_idx` carries the implicit
-    /// damping and the state-`state_idx` source term. A multi-state network's
-    /// response to a heat injection at `state_idx` is the whole `B_eff`
-    /// column, however: the semi-implicit source has to reach every coupled
-    /// node through that column (the previous diagonal-only forcing left the
-    /// other nodes with the explicit-step response and biased the fixed point
-    /// by `O(dt)`). The entries carry zero diagonal damping so they add the
-    /// forcing without changing the `(1 + d)` division.
-    fn push_input_column_forcing(
-        coupling_buf: &mut Vec<(usize, f64, f64)>,
-        b_eff: &nalgebra::DMatrix<f64>,
-        state_idx: usize,
-        input_idx: usize,
-        coupling_w_k: f64,
-        t_eff_c: f64,
-        x_i: f64,
-    ) {
-        let drive_k = t_eff_c - x_i;
-        if drive_k == 0.0 {
-            return;
-        }
-        let col = b_eff.column(input_idx);
-        let col_slice = col.as_slice();
-        for (row, &b_row) in col_slice.iter().enumerate() {
-            if row == state_idx || b_row == 0.0 {
+            if coupling_w_k * b_coeff <= SKIN_DAMPING_COUPLING_THRESHOLD {
                 continue;
             }
-            let forcing = coupling_w_k * b_row * drive_k;
-            if forcing != 0.0 {
-                coupling_buf.push((row, 0.0, forcing));
+            if self.raw_coupling_buf.len() >= self.max_column_couplings {
+                return Err(HaresError::Envelope(format!(
+                    "raw column coupling count exceeds preallocated capacity {}",
+                    self.max_column_couplings
+                )));
             }
+            self.raw_coupling_buf.push(ColumnCoupling {
+                state_idx,
+                input_col: input_idx,
+                conductance_w_k: coupling_w_k,
+                driving_temp_c: self.x[state_idx],
+            });
         }
+
+        let state_dim = active_model.state_dim();
+        let input_dim = active_model.input_dim();
+        coalesce_column_couplings(
+            &self.raw_coupling_buf,
+            state_dim,
+            input_dim,
+            &mut self.coupling_buf,
+        )
+        .map_err(|err| HaresError::Envelope(format!("column coupling coalescing failed: {err}")))?;
+
+        if self.coupling_buf.is_empty() {
+            // Keep the uncoupled step on the legacy dense product so a
+            // zero-coupling control stays bitwise identical to the operator
+            // without the Woodbury tail.
+            self.woodbury_factorized_couplings.clear();
+            self.woodbury_factorized_model = ActiveModelToken(self.active_flow_model);
+            self.woodbury_factorization_valid = false;
+            return Ok(());
+        }
+        let factor_result = {
+            let model = match self.active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            model.factor_column_couplings(&self.coupling_buf, &mut self.woodbury_scratch)
+        };
+        factor_result.map_err(|err| {
+            HaresError::Envelope(format!("woodbury coupling factorization failed: {err}"))
+        })?;
+        self.woodbury_factorized_couplings
+            .clone_from(&self.coupling_buf);
+        self.woodbury_factorized_model = ActiveModelToken(self.active_flow_model);
+        self.woodbury_factorization_valid = true;
+        Ok(())
     }
 
     /// Compute per-step interior convection correction using semi-implicit coupling.
     ///
-    /// For each interior boundary, evaluates `tarp_h_natural(tilt_deg, |T_surface − T_zone|, …)`
-    /// and pushes per-node coupling entries into `self.coupling_buf` for the correction
+    /// For each interior boundary, evaluates `tarp_h_natural(tilt_deg, |T_surface - T_zone|, ...)`
+    /// and pushes per-node coupling entries into `self.diag_coupling_buf` for the correction
     /// Δh = h_tarp − h_static (difference between per-step TARP coefficient and the frozen
     /// ASHRAE Simple value in the A-matrix).
     ///
@@ -829,12 +854,13 @@ impl ThermalSolver {
     ///   `forcing = dt·Δh·A·T_surface / C_zone` (explicit off-diagonal)
     ///
     /// Reference: Walton, G. N. 1983. TARP Reference Manual, NBSSIR 83-2655, Eqs. 90–92.
-    fn apply_convection_forcing(&mut self) {
+    fn apply_convection_forcing(&mut self) -> std::result::Result<(), HaresError> {
         if self.config.film_coefficient_model != FilmCoefficientModel::PerStepTarp
             || self.config.interior_convection_injections.is_empty()
         {
-            return;
+            return Ok(());
         }
+        self.diag_coupling_buf.clear();
 
         let dt = self.dt_s;
         // Per-step count: the injections this coupling build withheld. The
@@ -912,18 +938,18 @@ impl ThermalSolver {
             let forcing_surface = dt * delta_h * area * t_zone / c_surface;
             let forcing_zone = dt * delta_h * area * t_surface / c_zone;
 
-            self.coupling_buf
+            if self.diag_coupling_buf.len() + 2 > self.max_diag_couplings {
+                return Err(HaresError::Envelope(format!(
+                    "legacy diagonal coupling count exceeds preallocated capacity {}",
+                    self.max_diag_couplings
+                )));
+            }
+            self.diag_coupling_buf
                 .push((inj.surface_state_index, d_surface, forcing_surface));
-            if d_surface.to_bits() != 0 {
-                self.coupling_d_buf
-                    .push((inj.surface_state_index, d_surface));
-            }
-            self.coupling_buf
+            self.diag_coupling_buf
                 .push((inj.zone_state_index, d_zone, forcing_zone));
-            if d_zone.to_bits() != 0 {
-                self.coupling_d_buf.push((inj.zone_state_index, d_zone));
-            }
         }
+        Ok(())
     }
 
     /// Ensures `solve_scratch.n_x` holds `N*x` for the current `self.x` and
@@ -1003,7 +1029,7 @@ impl ThermalSolver {
         if self.config.floor_buoyancy_surfaces.is_empty() {
             return Ok(());
         }
-        self.floor_buoyancy_base_next_from_rhs();
+        self.floor_buoyancy_base_next_from_rhs()?;
         self.floor_buoyancy_surface_fluxes(u)?;
         self.apply_floor_buoyancy_flux_buf(u);
         Ok(())
@@ -1014,54 +1040,79 @@ impl ThermalSolver {
     /// leaving the base next-step state in `floor_buoyancy_base_next`.
     ///
     /// Does not mutate `u` or the persistent state. The base next-step state
-    /// carries the production semi-implicit coupling and is advanced by each
+    /// carries the production coupled operator and is advanced by each
     /// sequential contraction, matching the operator the step applies to the
     /// corrected inputs.
     fn floor_buoyancy_fluxes(&mut self, u: &DVector<f64>) -> std::result::Result<(), HaresError> {
-        self.floor_buoyancy_base_next_into(u);
+        self.floor_buoyancy_base_next_into(u)?;
         self.floor_buoyancy_surface_fluxes(u)
     }
 
     /// Computes the base (pre-transfer) next-step state for the input vector
-    /// `u` into `floor_buoyancy_base_next`, and the per-state coupling
-    /// diagonal into `floor_buoyancy_d_agg`, reusing `solve_scratch.n_x()`
+    /// `u` into `floor_buoyancy_base_next`, reusing `solve_scratch.n_x()`
     /// when valid for the active flow model.
-    fn floor_buoyancy_base_next_into(&mut self, u: &DVector<f64>) {
+    fn floor_buoyancy_base_next_into(
+        &mut self,
+        u: &DVector<f64>,
+    ) -> std::result::Result<(), HaresError> {
         self.ensure_n_x(false);
         let n_states = self.model.state_dim();
         if self.floor_buoyancy_d_agg.len() != n_states {
             self.floor_buoyancy_d_agg.resize(n_states, 0.0);
         }
-        // The base (pre-transfer) next-step state: the balance is defined on
-        // the difference this operator produces, not on the current state.
         if self.floor_buoyancy_base_next.len() != n_states {
             self.floor_buoyancy_base_next = DVector::zeros(n_states);
         }
-        let base_next = &mut self.floor_buoyancy_base_next;
-        let d_agg = &mut self.floor_buoyancy_d_agg;
-        let n_x = self.solve_scratch.n_x();
-        let model = match self.active_flow_model {
-            Some(idx) => &self.config.ventilation.flow_models[idx].model,
-            None => &self.model,
-        };
-        if self.coupling_buf.is_empty() {
-            d_agg.fill(0.0);
-            model.step_from_nx_into(n_x, u, base_next);
-        } else {
+        if !self.diag_coupling_buf.is_empty() {
+            self.build_legacy_couplings()?;
+            let base_next = &mut self.floor_buoyancy_base_next;
+            let d_agg = &mut self.floor_buoyancy_d_agg;
+            let n_x = self.solve_scratch.n_x();
+            let model = match self.active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
             model.step_with_identity_coupling_from_nx_into_scratch(
                 &self.x,
                 n_x,
                 u,
                 base_next,
-                &self.coupling_buf,
+                &self.legacy_coupling_buf,
                 d_agg,
             );
+            return Ok(());
         }
+        self.floor_buoyancy_d_agg.fill(0.0);
+        if self.coupling_buf.is_empty() {
+            let n_x = self.solve_scratch.n_x();
+            let model = match self.active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            model.step_from_nx_into(n_x, u, &mut self.floor_buoyancy_base_next);
+            return Ok(());
+        }
+        let result = {
+            let n_x = self.solve_scratch.n_x();
+            let model = match self.active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            model.step_with_column_coupling_from_nx_into(
+                n_x,
+                u,
+                &mut self.floor_buoyancy_base_next,
+                &mut self.woodbury_scratch,
+            )
+        };
+        result.map_err(|err| {
+            HaresError::Envelope(format!("floor buoyancy base next-state step failed: {err}"))
+        })
     }
 
-    /// Builds `floor_buoyancy_base_next` and `floor_buoyancy_d_agg` from an
-    /// already-computed `solve_scratch.rhs() = N*x + B_eff*u` with zero matvecs.
-    fn floor_buoyancy_base_next_from_rhs(&mut self) {
+    /// Builds `floor_buoyancy_base_next` from an already-computed
+    /// `solve_scratch.rhs() = N*x + B_eff*u` with zero matvecs.
+    fn floor_buoyancy_base_next_from_rhs(&mut self) -> std::result::Result<(), HaresError> {
         let n_states = self.model.state_dim();
         if self.floor_buoyancy_d_agg.len() != n_states {
             self.floor_buoyancy_d_agg.resize(n_states, 0.0);
@@ -1069,32 +1120,104 @@ impl ThermalSolver {
         if self.floor_buoyancy_base_next.len() != n_states {
             self.floor_buoyancy_base_next = DVector::zeros(n_states);
         }
-        let base_next = &mut self.floor_buoyancy_base_next;
-        let d_agg = &mut self.floor_buoyancy_d_agg;
-        let rhs = self.solve_scratch.rhs();
-        let model = match self.active_flow_model {
-            Some(idx) => &self.config.ventilation.flow_models[idx].model,
-            None => &self.model,
-        };
-        if self.coupling_buf.is_empty() {
-            d_agg.fill(0.0);
-            base_next.copy_from(rhs);
-        } else {
+        if !self.diag_coupling_buf.is_empty() {
+            self.build_legacy_couplings()?;
+            let base_next = &mut self.floor_buoyancy_base_next;
+            let d_agg = &mut self.floor_buoyancy_d_agg;
+            let rhs = self.solve_scratch.rhs();
+            let model = match self.active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
             model.step_with_identity_coupling_from_rhs_into_scratch(
                 &self.x,
                 rhs,
                 base_next,
-                &self.coupling_buf,
+                &self.legacy_coupling_buf,
                 d_agg,
             );
+            return Ok(());
         }
+        self.floor_buoyancy_d_agg.fill(0.0);
+        if self.coupling_buf.is_empty() {
+            self.floor_buoyancy_base_next
+                .copy_from(self.solve_scratch.rhs());
+            return Ok(());
+        }
+        let result = {
+            let rhs = self.solve_scratch.rhs();
+            let model = match self.active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            model.step_with_column_coupling_from_raw_into(
+                rhs,
+                &mut self.floor_buoyancy_base_next,
+                &mut self.woodbury_scratch,
+            )
+        };
+        result.map_err(|err| {
+            HaresError::Envelope(format!("floor buoyancy base next-state step failed: {err}"))
+        })
+    }
+
+    /// Fills `floor_buoyancy_response_buf` with the next-state response of a
+    /// unit equal-and-opposite surface-to-zone transfer for surface
+    /// `surface_idx` through the active coupled operator.
+    fn floor_buoyancy_transfer_response(
+        &mut self,
+        surface_idx: usize,
+    ) -> std::result::Result<(), HaresError> {
+        let active_flow_model = self.active_flow_model;
+        let response = &self.floor_buoyancy_responses[surface_idx];
+        let raw = match active_flow_model {
+            Some(idx) => response.d_variants.get(idx).ok_or_else(|| {
+                HaresError::Envelope(format!(
+                    "floor buoyancy projection: active ventilation model {idx} has no \
+                     precomputed response ({} variants built)",
+                    response.d_variants.len()
+                ))
+            })?,
+            None => &response.d_base,
+        };
+        if self.diag_coupling_buf.is_empty() && self.coupling_buf.is_empty() {
+            self.floor_buoyancy_response_buf.copy_from(raw);
+            return Ok(());
+        }
+        if !self.diag_coupling_buf.is_empty() {
+            for row in 0..self.model.state_dim() {
+                let damp = self.floor_buoyancy_d_agg[row];
+                self.floor_buoyancy_response_buf[row] = if damp != 0.0 {
+                    raw[row] / (1.0 + damp)
+                } else {
+                    raw[row]
+                };
+            }
+            return Ok(());
+        }
+        let result = {
+            let model = match active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            model.column_coupling_response_into(
+                raw,
+                &mut self.floor_buoyancy_response_buf,
+                &mut self.woodbury_scratch,
+            )
+        };
+        result.map_err(|err| {
+            HaresError::Envelope(format!(
+                "floor buoyancy transfer response failed for surface {surface_idx}: {err}"
+            ))
+        })
     }
 
     /// Runs the sequential per-surface buoyancy balance against the current
     /// `floor_buoyancy_base_next`, filling `floor_buoyancy_flux_buf` and
     /// advancing the base state by each contraction so the next surface sees
     /// the same sources the step will. The caller must have set
-    /// `floor_buoyancy_base_next` and `floor_buoyancy_d_agg` for the same `u`.
+    /// `floor_buoyancy_base_next` for the same `u`.
     fn floor_buoyancy_surface_fluxes(
         &mut self,
         u: &DVector<f64>,
@@ -1110,88 +1233,78 @@ impl ThermalSolver {
         self.floor_buoyancy_flux_buf.clear();
         self.floor_buoyancy_flux_buf.resize(n_surfaces, 0.0);
 
-        let active_flow_model = self.active_flow_model;
         for i in 0..n_surfaces {
-            let surface = &self.config.floor_buoyancy_surfaces[i];
-            let response = &self.floor_buoyancy_responses[i];
-            let u_read = if single_surface {
-                u
-            } else {
-                &self.floor_buoyancy_work_u
-            };
             // Reconstruct the true surface temperature: the source at this
             // surface node, the base next-step reduced states, the fixed
             // external driving temperatures, and the sibling surface sources
             // sharing the star.
-            let mut t_surface = surface.r_th_k_w * u_read[surface.surface_input_col];
-            for &(row, weight) in &surface.temp_from_state {
-                t_surface += weight * self.floor_buoyancy_base_next[row];
-            }
-            for &(col, weight) in &surface.temp_from_ext {
-                t_surface += weight * u_read[col];
-            }
-            for &(col, weight) in &surface.cross_surface_inputs {
-                t_surface += weight * u_read[col];
-            }
-            let x0 = t_surface - self.floor_buoyancy_base_next[surface.zone_state_row];
+            let (
+                surface_input_col,
+                zone_input_col,
+                zone_state_row,
+                x0,
+                x_thresh_k,
+                r_eff,
+                area_m2,
+                c_up_w_m2_k43,
+                h_static_w_m2_k,
+            ) = {
+                let surface = &self.config.floor_buoyancy_surfaces[i];
+                let u_read = if single_surface {
+                    u
+                } else {
+                    &self.floor_buoyancy_work_u
+                };
+                let mut t_surface = surface.r_th_k_w * u_read[surface.surface_input_col];
+                for &(row, weight) in &surface.temp_from_state {
+                    t_surface += weight * self.floor_buoyancy_base_next[row];
+                }
+                for &(col, weight) in &surface.temp_from_ext {
+                    t_surface += weight * u_read[col];
+                }
+                for &(col, weight) in &surface.cross_surface_inputs {
+                    t_surface += weight * u_read[col];
+                }
+                let x0 = t_surface - self.floor_buoyancy_base_next[surface.zone_state_row];
+                (
+                    surface.surface_input_col,
+                    surface.zone_input_col,
+                    surface.zone_state_row,
+                    x0,
+                    surface.x_thresh_k,
+                    surface.r_th_k_w,
+                    surface.area_m2,
+                    surface.c_up_w_m2_k43,
+                    surface.h_static_w_m2_k,
+                )
+            };
             // Non-finite differences skip like the inactive path rather than
             // reaching the solve; the threshold gate is the fast path.
-            if !x0.is_finite() || x0 <= surface.x_thresh_k {
+            if !x0.is_finite() || x0 <= x_thresh_k {
                 continue;
             }
-
-            // The equal-and-opposite transfer's next-state response through the
-            // same operator the production step applies, including the active
-            // ventilation variant and the semi-implicit coupling diagonal.
-            let d = match active_flow_model {
-                Some(idx) => response.d_variants.get(idx).ok_or_else(|| {
-                    HaresError::Envelope(format!(
-                        "floor buoyancy projection: active ventilation model {idx} has no \
-                         precomputed response ({} variants built)",
-                        response.d_variants.len()
-                    ))
-                })?,
-                None => &response.d_base,
-            };
-            let mut r_eff = surface.r_th_k_w;
-            for &(row, weight) in &surface.temp_from_state {
-                let damp = self.floor_buoyancy_d_agg[row];
-                let r_i = if damp != 0.0 {
-                    d[row] / (1.0 + damp)
-                } else {
-                    d[row]
-                };
-                r_eff -= weight * r_i;
+            self.floor_buoyancy_transfer_response(i)?;
+            let mut r_eff = r_eff;
+            for &(row, weight) in &self.config.floor_buoyancy_surfaces[i].temp_from_state {
+                r_eff -= weight * self.floor_buoyancy_response_buf[row];
             }
-            let zone_row = surface.zone_state_row;
-            let damp_zone = self.floor_buoyancy_d_agg[zone_row];
-            r_eff += if damp_zone != 0.0 {
-                d[zone_row] / (1.0 + damp_zone)
-            } else {
-                d[zone_row]
-            };
+            r_eff += self.floor_buoyancy_response_buf[zone_state_row];
             if !(r_eff.is_finite() && r_eff > 0.0) {
                 return Err(HaresError::Envelope(format!(
-                    "floor buoyancy projection for surface input column {} produced a \
-                     non-positive effective resistance {r_eff} K/W",
-                    surface.surface_input_col
+                    "floor buoyancy projection for surface input column {surface_input_col} \
+                     produced a non-positive effective resistance {r_eff} K/W"
                 )));
             }
 
-            let (y, x) = solve_floor_buoyancy(
-                x0,
-                r_eff * surface.area_m2,
-                surface.c_up_w_m2_k43,
-                surface.h_static_w_m2_k,
-            )
-            .map_err(|err| {
-                HaresError::Envelope(format!(
-                    "floor buoyancy projection for surface input column {} failed: {err}",
-                    surface.surface_input_col
-                ))
-            })?;
-            let delta_h = (surface.c_up_w_m2_k43 * y - surface.h_static_w_m2_k).max(0.0);
-            let q = delta_h * surface.area_m2 * x;
+            let (y, x) = solve_floor_buoyancy(x0, r_eff * area_m2, c_up_w_m2_k43, h_static_w_m2_k)
+                .map_err(|err| {
+                    HaresError::Envelope(format!(
+                        "floor buoyancy projection for surface input column {surface_input_col} \
+                     failed: {err}"
+                    ))
+                })?;
+            let delta_h = (c_up_w_m2_k43 * y - h_static_w_m2_k).max(0.0);
+            let q = delta_h * area_m2 * x;
             if q <= 0.0 {
                 continue;
             }
@@ -1200,15 +1313,9 @@ impl ThermalSolver {
                 // Contract the working inputs so the next surface sees the same
                 // sources the step will, then advance the base next-step state by
                 // this transfer's response for the same reason.
-                self.floor_buoyancy_work_u[surface.surface_input_col] -= q;
-                self.floor_buoyancy_work_u[surface.zone_input_col] += q;
-                for (row, &d_row) in d.iter().enumerate() {
-                    let damp = self.floor_buoyancy_d_agg[row];
-                    let r = if damp != 0.0 {
-                        d_row / (1.0 + damp)
-                    } else {
-                        d_row
-                    };
+                self.floor_buoyancy_work_u[surface_input_col] -= q;
+                self.floor_buoyancy_work_u[zone_input_col] += q;
+                for (row, &r) in self.floor_buoyancy_response_buf.iter().enumerate() {
                     self.floor_buoyancy_base_next[row] += r * q;
                 }
             }
@@ -1220,10 +1327,10 @@ impl ThermalSolver {
     /// solve's absolute zone-column result, returning `(pre_transfer_input,
     /// fluxes_valid_for_input)`.
     ///
-    /// Reuses the base next-step reference (`solve_scratch.tail_rhs`), gain
-    /// column, and aggregated damping already computed by the immediately
-    /// preceding scalar solve tail (`solve_uncoupled_tail` or
-    /// `solve_identity_coupled_tail`) with zero matvecs. When a single
+    /// Reuses the base next-step reference (`solve_scratch.tail_rhs`) and
+    /// gain column already computed by the immediately preceding scalar solve
+    /// tail (`solve_uncoupled_tail`, `solve_column_coupled_tail`, or the
+    /// legacy `solve_identity_coupled_tail`) with zero matvecs. When a single
     /// buoyancy surface serves the target zone, the coupled fixed point
     /// `z = total - beta * q(z)` collapses analytically into a single quartic
     /// solve with effective resistance `r_eff_fold = r_eff + alpha * beta`.
@@ -1268,40 +1375,28 @@ impl ThermalSolver {
                     .iter()
                     .any(|&(col, _)| col == zone_col)
             {
-                let response = &self.floor_buoyancy_responses[0];
-                let Some(d) = (match active_flow_model {
-                    Some(idx) => response.d_variants.get(idx),
-                    None => Some(&response.d_base),
-                }) else {
-                    return (total, false);
-                };
                 let model = match active_flow_model {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
-                let base_ref = self.solve_scratch.tail_rhs();
-                let pre_u = &self.floor_buoyancy_pre_u;
                 let gain_col = model.b_eff().column(zone_col);
-                let gain_at = |row: usize| -> f64 {
-                    if coupled {
-                        self.solve_scratch.gain()[row]
-                    } else {
-                        gain_col[row]
-                    }
+                let g_zone = if coupled {
+                    self.solve_scratch.gain()[zone_row]
+                } else {
+                    gain_col[zone_row]
                 };
-                let damp_at = |row: usize| -> f64 {
-                    if coupled {
-                        self.solve_scratch.d_agg()[row]
-                    } else {
-                        0.0
-                    }
-                };
-
+                let base_ref_zone = self.solve_scratch.tail_rhs()[zone_row];
+                let pre_u = &self.floor_buoyancy_pre_u;
+                let surface = &self.config.floor_buoyancy_surfaces[0];
                 let mut t_surface_total = surface.r_th_k_w * pre_u[surface.surface_input_col];
                 let mut alpha = 0.0;
                 for &(row, weight) in &surface.temp_from_state {
-                    let g = gain_at(row);
-                    t_surface_total += weight * (base_ref[row] + g * total);
+                    let g = if coupled {
+                        self.solve_scratch.gain()[row]
+                    } else {
+                        gain_col[row]
+                    };
+                    t_surface_total += weight * (self.solve_scratch.tail_rhs()[row] + g * total);
                     alpha += weight * g;
                 }
                 for &(col, weight) in &surface.temp_from_ext {
@@ -1310,36 +1405,38 @@ impl ThermalSolver {
                 for &(col, weight) in &surface.cross_surface_inputs {
                     t_surface_total += weight * pre_u[col];
                 }
-                let g_zone = gain_at(zone_row);
                 alpha -= g_zone;
-                let x0_total = t_surface_total - (base_ref[zone_row] + g_zone * total);
+                let x0_total = t_surface_total - (base_ref_zone + g_zone * total);
                 if !x0_total.is_finite() || x0_total <= surface.x_thresh_k {
                     self.floor_buoyancy_flux_buf.clear();
                     self.floor_buoyancy_flux_buf.push(0.0);
                     return (total, true);
                 }
 
+                if !(g_zone.is_finite() && g_zone > 0.0) {
+                    return (total, false);
+                }
+                if !self.diag_coupling_buf.is_empty() && coupled {
+                    if self.floor_buoyancy_d_agg.len() != n_states {
+                        self.floor_buoyancy_d_agg.resize(n_states, 0.0);
+                    }
+                    self.floor_buoyancy_d_agg
+                        .copy_from_slice(self.solve_scratch.d_agg().as_slice());
+                }
+                if self.floor_buoyancy_transfer_response(0).is_err() {
+                    return (total, false);
+                }
+                let surface = &self.config.floor_buoyancy_surfaces[0];
                 let mut r_eff = surface.r_th_k_w;
                 for &(row, weight) in &surface.temp_from_state {
-                    let damp = damp_at(row);
-                    let r_i = if damp != 0.0 {
-                        d[row] / (1.0 + damp)
-                    } else {
-                        d[row]
-                    };
-                    r_eff -= weight * r_i;
+                    r_eff -= weight * self.floor_buoyancy_response_buf[row];
                 }
-                let damp_zone = damp_at(zone_row);
-                r_eff += if damp_zone != 0.0 {
-                    d[zone_row] / (1.0 + damp_zone)
-                } else {
-                    d[zone_row]
-                };
+                r_eff += self.floor_buoyancy_response_buf[zone_row];
                 if !(r_eff.is_finite() && r_eff > 0.0) {
                     return (total, false);
                 }
 
-                let beta = d[zone_row] / b_zone;
+                let beta = self.floor_buoyancy_response_buf[zone_row] / g_zone;
                 let r_eff_fold = r_eff + alpha * beta;
                 if r_eff_fold.is_finite() && r_eff_fold > 0.0 {
                     let Ok((y, x)) = solve_floor_buoyancy(
@@ -1366,8 +1463,7 @@ impl ThermalSolver {
 
     /// Multi-surface (and fallback) fixed-point fold for
     /// [`Self::floor_buoyancy_capacity_share`], reading the zero-zone-input
-    /// reference state, gain column, and coupling diagonal from
-    /// `self.solve_scratch`.
+    /// reference state and gain column from `self.solve_scratch`.
     pub(super) fn floor_buoyancy_capacity_share_fixed_point(
         &mut self,
         zone_row: usize,
@@ -1378,6 +1474,9 @@ impl ThermalSolver {
         coupled: bool,
     ) -> (f64, bool) {
         let active_flow_model = self.active_flow_model;
+        if !(b_zone.is_finite() && b_zone > 0.0) {
+            return (total, false);
+        }
         if self.floor_buoyancy_d_agg.len() != n_states {
             self.floor_buoyancy_d_agg.resize(n_states, 0.0);
         }
@@ -1391,8 +1490,12 @@ impl ThermalSolver {
             .copy_from(self.solve_scratch.tail_rhs());
         self.floor_buoyancy_zone_gain.resize(n_states, 0.0);
         if coupled {
-            self.floor_buoyancy_d_agg
-                .copy_from_slice(self.solve_scratch.d_agg().as_slice());
+            if !self.diag_coupling_buf.is_empty() {
+                self.floor_buoyancy_d_agg
+                    .copy_from_slice(self.solve_scratch.d_agg().as_slice());
+            } else {
+                self.floor_buoyancy_d_agg.fill(0.0);
+            }
             self.floor_buoyancy_zone_gain
                 .copy_from_slice(self.solve_scratch.gain().as_slice());
         } else {
@@ -1405,6 +1508,10 @@ impl ThermalSolver {
             for row in 0..n_states {
                 self.floor_buoyancy_zone_gain[row] = b_col[row];
             }
+        }
+        let gain_zone = self.floor_buoyancy_zone_gain[zone_row];
+        if !(gain_zone.is_finite() && gain_zone > 0.0) {
+            return (total, false);
         }
 
         let mut trial_u = std::mem::take(&mut self.floor_buoyancy_trial_u);
@@ -1423,16 +1530,17 @@ impl ThermalSolver {
                 return (total, false);
             }
             let mut q_eff = 0.0;
-            for (i, surface) in self.config.floor_buoyancy_surfaces.iter().enumerate() {
-                if surface.zone_state_row != zone_row {
+            let n_surfaces = self.config.floor_buoyancy_surfaces.len();
+            for i in 0..n_surfaces {
+                if self.config.floor_buoyancy_surfaces[i].zone_state_row != zone_row {
                     continue;
                 }
-                let response = &self.floor_buoyancy_responses[i];
-                let d_zone = match active_flow_model {
-                    Some(idx) => response.d_variants[idx][zone_row],
-                    None => response.d_base[zone_row],
-                };
-                q_eff += (d_zone / b_zone) * self.floor_buoyancy_flux_buf[i];
+                if self.floor_buoyancy_transfer_response(i).is_err() {
+                    self.floor_buoyancy_trial_u = trial_u;
+                    return (total, false);
+                }
+                let d_zone = self.floor_buoyancy_response_buf[zone_row];
+                q_eff += (d_zone / gain_zone) * self.floor_buoyancy_flux_buf[i];
             }
             let next = total - q_eff;
             if (next - z).abs() < FLOOR_BUOYANCY_CAPACITY_TOLERANCE_W {
@@ -1492,7 +1600,10 @@ impl ThermalSolver {
             .copy_from_slice(&self.ext_temps_save_buf);
         let (mut u, latent) = inputs?;
 
-        self.build_coupling();
+        self.build_coupling()?;
+        if let Some(diag) = self.last_diag_coupling.as_mut() {
+            diag.clear();
+        }
         // The ideal-capacity solve reads the pre-buoyancy vector: its absolute
         // zone-column result is the pre-transfer value the integration then
         // projects, so the nonlinear transfer is not counted twice. The raw
@@ -1514,13 +1625,21 @@ impl ThermalSolver {
             self.n_x_valid = true;
             self.n_x_model = token;
             // Identical buoyancy in both phases, after the coupling setup so the
-            // effective resistance sees the same semi-implicit diagonal.
+            // effective resistance sees the same active coupling operator.
             self.apply_floor_buoyancy_forcing_from_rhs(&mut u)?;
             self.shared_prefix_valid = true;
         }
 
         self.last_u.copy_from(&u);
-        self.sync_last_coupling();
+        self.last_coupling.clone_from(&self.coupling_buf);
+        if self.config.film_coefficient_model == FilmCoefficientModel::PerStepTarp {
+            match self.last_diag_coupling.as_mut() {
+                Some(diag) => diag.clone_from(&self.diag_coupling_buf),
+                None => self.last_diag_coupling = Some(self.diag_coupling_buf.clone()),
+            }
+        } else {
+            self.last_diag_coupling = None;
+        }
         self.u_buf = u;
         // Return the latent buffer's allocation to `latent_buf`: the next
         // `build_input_vector` call reuses it instead of allocating a fresh
@@ -1613,7 +1732,7 @@ impl ThermalSolver {
             }
         };
 
-        self.build_coupling();
+        self.build_coupling()?;
         // The step's state product `N*x`, shared across floor buoyancy, the
         // state step, and the balance decomposition below. An ideal-capacity
         // solve or prepare phase for this step may have already filled it from
@@ -1636,7 +1755,13 @@ impl ThermalSolver {
                 // `(x, u, coupling_buf)`. Stage into `rhs_buf` before the
                 // debug port receipt overwrites `floor_buoyancy_base_next`.
                 self.rhs_buf.copy_from(&self.floor_buoyancy_base_next);
-                if !self.coupling_buf.is_empty() {
+                if self.diag_coupling_buf.is_empty() && !self.coupling_buf.is_empty() {
+                    // The base next-state step left the coupled step products
+                    // in the Woodbury scratch; isolate them before the debug
+                    // port receipt's trial buoyancy solve reuses the scratch.
+                    self.woodbury_scratch.commit_step_products();
+                }
+                if !self.coupling_buf.is_empty() || !self.diag_coupling_buf.is_empty() {
                     self.balance_d_agg
                         .copy_from_slice(&self.floor_buoyancy_d_agg);
                 }
@@ -1699,11 +1824,15 @@ impl ThermalSolver {
             u_port
         };
 
-        // Per-step interior convection correction appends entries to coupling_buf
-        // (semi-implicit: the diagonal coupling is added to the identity,
-        // forming I + D; off-diagonal terms act as explicit forcing).
+        // Per-step interior convection correction appends entries to the
+        // legacy diagonal buffer (semi-implicit: the diagonal coupling is
+        // added to the identity, forming I + D; off-diagonal terms act as
+        // explicit forcing). Retained strictly for experimental PerStepTarp.
         let coupling_len_before_conv = self.coupling_buf.len();
-        self.apply_convection_forcing();
+        self.apply_convection_forcing()?;
+        if !self.diag_coupling_buf.is_empty() {
+            self.build_legacy_couplings()?;
+        }
         // The withheld-TARP-correction count is known only now (the forcing
         // ran above): the count the pre-step input assembly carried was the
         // placeholder. This step's own count replaces it.
@@ -1752,32 +1881,48 @@ impl ThermalSolver {
         }
 
         // Reuse the staged floor-buoyancy base state when all buoyancy fluxes
-        // were zero and convection forcing added no couplings; otherwise step
-        // from the already-cached `N*x`.
-        if !(buoyancy_base_next_valid && self.coupling_buf.len() == coupling_len_before_conv) {
-            if !self.coupling_buf.is_empty() {
+        // were zero and convection forcing added no diagonal couplings;
+        // otherwise step from the already-cached `N*x`.
+        if !(buoyancy_base_next_valid
+            && self.coupling_buf.len() == coupling_len_before_conv
+            && self.diag_coupling_buf.is_empty())
+        {
+            if !self.diag_coupling_buf.is_empty() {
                 let model = match self.active_flow_model {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
-                let split = SplitCouplings {
-                    d: &self.coupling_d_buf,
-                    all: &self.coupling_buf,
-                };
-                model.step_with_identity_coupling_from_nx_split_into_scratch(
+                model.step_with_identity_coupling_from_nx_into_scratch(
                     &self.x,
                     self.solve_scratch.n_x(),
                     &u,
                     &mut self.rhs_buf,
-                    split,
+                    &self.legacy_coupling_buf,
                     &mut self.balance_d_agg,
                 );
-            } else {
+            } else if self.coupling_buf.is_empty() {
                 let model = match self.active_flow_model {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
                 model.step_from_nx_into(self.solve_scratch.n_x(), &u, &mut self.rhs_buf);
+            } else {
+                let result = {
+                    let model = match self.active_flow_model {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    model.step_with_column_coupling_from_nx_into(
+                        self.solve_scratch.n_x(),
+                        &u,
+                        &mut self.rhs_buf,
+                        &mut self.woodbury_scratch,
+                    )
+                };
+                result.map_err(|err| {
+                    HaresError::Envelope(format!("woodbury coupled step failed: {err}"))
+                })?;
+                self.woodbury_scratch.commit_step_products();
             }
         }
 
@@ -1949,7 +2094,7 @@ impl ThermalSolver {
         // ── Complete zone air heat-balance residual ───────────────────
         //
         // residual = C_zone·ΔT/dt − (direct air injections + exact matrix
-        // exchange + exact semi-implicit coupling contribution).
+        // exchange + exact coupling contribution).
         //
         // The matrix-exchange term is read from the state
         // equation itself — C/dt·(A_d−I)[zone]·x_prev + C/dt·B_d[zone, env]
@@ -1961,10 +2106,12 @@ impl ThermalSolver {
         // stay as attribution reporting; the residual is computed from the
         // quantities that actually moved the state).
         //
-        // Airflow-isolated zones close to machine precision. On production
-        // zones the port input's within-step discretization and surface-
-        // injection conduction remain reporting terms outside this closure.
-        if let Some((zone_state_idx, c_zone, zone_input_idx)) = self.indoor_zone_balance_indices
+        // The formula absorbs the committed Woodbury corrections into the
+        // effective input vector and includes the zone column's within-step
+        // absorption, so both free-floating and conditioned steps close to
+        // machine precision.
+        if let Some((zone_state_idx, c_zone, zone_input_idx)) =
+            self.indoor_zone_balance_indices
             && !self.active_zone_exchange_row().row_w.is_empty()
             && zone_state_idx < self.x.len()
             && zone_state_idx < self.rhs_buf.len()
@@ -1989,23 +2136,57 @@ impl ThermalSolver {
                     exchange_w += coeff * u[col];
                 }
             }
-            // The semi-implicit coupling's exact contribution to the stored
-            // energy at the zone air node. In the coupled step
-            // `(I + D)·x_next = (N − D)·x_prev + B_eff·u + f`, so each entry
-            // `(idx, d, f)` at this node contributes
-            // `scale·(f − d·(t_prev + t_next))` to `stored_w`. Reading the
-            // operator's own coupling entries (including the forced-flow
-            // variant's residual conductance) avoids the double count and the
-            // pre-step-temperature error that the raw physical gains carried.
             let scale = c_zone / self.dt_s;
-            let coupled_w: f64 = self
-                .coupling_buf
-                .iter()
-                .filter(|&&(idx, _, _)| idx == zone_state_idx)
-                .map(|&(_, d_j, f_j)| scale * (f_j - d_j * (t_prev + t_next)))
-                .sum();
-            let terms_w = u[zone_input_idx] + exchange_w + coupled_w;
-            self.component_gains.zone_air_balance_residual_w = stored_w - terms_w;
+            if self.diag_coupling_buf.is_empty() {
+                // Full-column Woodbury closure. The step is
+                // `x_next = A_d x_prev + B_d (u + sum_k q_k e_{c_k})`, so the
+                // committed coupling corrections are absorbed into the
+                // effective input vector. Splitting the zone's own column out
+                // makes the direct zone-air injection explicit and leaves the
+                // remaining matrix and coupling terms in the exchange.
+                let model = match self.active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                let b_row = model.b_eff().row(zone_state_idx);
+                let committed_q = self.woodbury_scratch.committed_q();
+                let mut q_zone = 0.0;
+                let mut q_other_exchange = 0.0;
+                for (cc, &q_k) in self.coupling_buf.iter().zip(committed_q) {
+                    if cc.input_col == zone_input_idx {
+                        q_zone += q_k;
+                    } else if cc.input_col < b_row.len() {
+                        q_other_exchange += q_k * b_row[cc.input_col];
+                    }
+                }
+                exchange_w += scale * q_other_exchange;
+                let u_eff_zone = u[zone_input_idx] + q_zone;
+                let b_zz = b_row[zone_input_idx];
+                let exchange_total = exchange_w + (scale * b_zz - 1.0) * u_eff_zone;
+                let terms_w = u_eff_zone + exchange_total;
+                self.component_gains.zone_air_balance_residual_w = stored_w - terms_w;
+            } else {
+                // Legacy PerStepTarp diagonal operator:
+                // `(I + D)·x_next = (N − D)·x_prev + B_eff·u + f`, so each
+                // entry `(idx, d, f)` at this node contributes
+                // `scale·(f − d·(t_prev + t_next))` to `stored_w`.
+                let coupled_w: f64 = self
+                    .legacy_coupling_buf
+                    .iter()
+                    .filter(|&&(idx, _, _)| idx == zone_state_idx)
+                    .map(|&(_, d_j, f_j)| scale * (f_j - d_j * (t_prev + t_next)))
+                    .sum();
+                let model = match self.active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                let b_zz = model.b_eff()[(zone_state_idx, zone_input_idx)];
+                // The direct zone input has the same within-step RC absorption
+                // as in the Woodbury branch, alongside the diagonal terms.
+                let direct_input_w = u[zone_input_idx] + (scale * b_zz - 1.0) * u[zone_input_idx];
+                let terms_w = direct_input_w + exchange_w + coupled_w;
+                self.component_gains.zone_air_balance_residual_w = stored_w - terms_w;
+            }
         }
 
         // ── Zone energy balance closure check ────────────────────────────────────
@@ -2130,7 +2311,8 @@ impl ThermalSolver {
         // balance closes to machine precision.
         //
         // Uncoupled:  x_next = A_d·x + B_d·u
-        // Coupled:    x_next = F·x + G·u + h   where h = (I+D)⁻¹·f
+        // Coupled:    x_next = F·x + G·u + h   for the active coupled operator
+        //             (full-column Woodbury or legacy PerStepTarp diagonal)
         //
         // Partition stored (Σ C_i·ΔT_i/dt) into external (G·u), internal
         // ((F−I)·x), and affine coupling (h) contributions.  Without coupling
@@ -2146,40 +2328,34 @@ impl ThermalSolver {
             let n_states = self.x.len();
             let dt_s = self.dt_s;
 
-            if self.coupling_buf.is_empty() {
-                // Uncoupled step: external = B_d·u, internal = (A_d−I)·x_prev.
+            let has_diag = !self.diag_coupling_buf.is_empty();
+            if self.coupling_buf.is_empty() && !has_diag {
+                // Uncoupled step: external = B_d·u, internal = (A_d-I)·x_prev.
                 // The zero-state input product reuses the model's precomputed
-                // `N·0`; the state product reuses the step's `N·x`.
-                let b_d_u = &mut self.balance_buf_a;
+                // `N·0` so the control path stays bitwise with the uncoupled
+                // operator before the Woodbury tail existed.
                 let model = match self.active_flow_model {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
-                model.step_u_only_into(&u, b_d_u);
-
+                model.step_u_only_into(&u, &mut self.balance_buf_a);
                 let mut external_w = 0.0_f64;
                 for &(idx, c_j_k) in &self.balance_node_terms {
-                    external_w += c_j_k * b_d_u[idx] / dt_s;
+                    external_w += c_j_k * self.balance_buf_a[idx] / dt_s;
                 }
                 self.thermal_balance_q_gains.push(external_w);
 
                 // (A_d·x_prev − x_prev) = (A_d − I)·x_prev
                 let a_d_x = &mut self.balance_buf_b;
-                let model = match self.active_flow_model {
-                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                    None => &self.model,
-                };
                 model.step_from_nx_u_zero_into(self.solve_scratch.n_x(), a_d_x);
                 let mut internal_w = 0.0_f64;
                 for &(idx, c_j_k) in &self.balance_node_terms {
                     internal_w += c_j_k * (a_d_x[idx] - self.rhs_buf[idx]) / dt_s;
                 }
                 self.thermal_balance_q_loss = -internal_w;
-            } else {
-                // Coupled step: O(n) diagonal solve.
-                // RHS = (N−D)·x + B_eff·u + f
-                // Solve: x_next[i] = RHS[i] / (1 + d_i)  for coupled rows,
-                //        x_next[i] = RHS[i]              for uncoupled rows.
+            } else if has_diag {
+                // Legacy PerStepTarp diagonal operator:
+                // RHS = (N−D)·x + B_eff·u + f, x_next = RHS / (1 + D).
                 //
                 // Affine decomposition:
                 //   h        = coupled_step(0, 0)         → affine term
@@ -2197,44 +2373,38 @@ impl ThermalSolver {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
-
-                // The step already aggregated `balance_d_agg` from the same
-                // `coupling_buf` (see `apply_identity_coupling_divide`); the
-                // three balance terms divide by the same per-state damping.
                 let d_agg = &self.balance_d_agg;
 
-                let split = SplitCouplings {
-                    d: &self.coupling_d_buf,
-                    all: &self.coupling_buf,
-                };
-                // h  = coupled_step(0, 0): reuses the precomputed N·0 and B·0.
-                model.build_coupled_rhs_zero_split(h, split);
+                model.build_coupled_rhs_zero(h, &self.legacy_coupling_buf);
+                for i in 0..n_states {
+                    if d_agg[i] != 0.0 {
+                        h[i] /= 1.0 + d_agg[i];
+                    }
+                }
 
-                // g_u = coupled_step(0, u) − h: reuses N·0, computes B·u.
-                model.build_coupled_rhs_u_only_split(&u, g_u, split);
+                model.build_coupled_rhs_u_only(&u, g_u, &self.legacy_coupling_buf);
+                for i in 0..n_states {
+                    if d_agg[i] != 0.0 {
+                        g_u[i] /= 1.0 + d_agg[i];
+                    }
+                }
+                for i in 0..n_states {
+                    g_u[i] -= h[i];
+                }
 
-                // f_minus_i_x = coupled_step(x_prev, 0) − h − x_prev: reuses
-                // the step's N·x and the precomputed B·0.
-                model.build_coupled_rhs_from_nx_u_zero_split(
+                model.build_coupled_rhs_from_nx_u_zero(
                     &self.rhs_buf,
                     self.solve_scratch.n_x(),
                     f_minus_i_x,
-                    split,
+                    &self.legacy_coupling_buf,
                 );
-                let h_s = h.as_mut_slice();
-                let g_u_s = g_u.as_mut_slice();
-                let f_s = f_minus_i_x.as_mut_slice();
-                let x_prev_s = self.rhs_buf.as_slice();
                 for i in 0..n_states {
-                    let d_i = d_agg[i];
-                    if d_i != 0.0 {
-                        let denom = 1.0 + d_i;
-                        h_s[i] /= denom;
-                        g_u_s[i] /= denom;
-                        f_s[i] /= denom;
+                    if d_agg[i] != 0.0 {
+                        f_minus_i_x[i] /= 1.0 + d_agg[i];
                     }
-                    g_u_s[i] -= h_s[i];
-                    f_s[i] = f_s[i] - h_s[i] - x_prev_s[i];
+                }
+                for i in 0..n_states {
+                    f_minus_i_x[i] = f_minus_i_x[i] - h[i] - self.rhs_buf[i];
                 }
 
                 let mut external_w = 0.0_f64;
@@ -2248,13 +2418,83 @@ impl ThermalSolver {
                 self.thermal_balance_q_gains.push(external_w);
                 self.thermal_balance_q_gains.push(affine_w);
                 self.thermal_balance_q_loss = -internal_w;
+            } else {
+                // Full-column Woodbury affine decomposition. With the linear
+                // response `R(v) = v + U M^{-1} H (0 - v[I])`, the step is
+                // `step(v) = R(v) + h` with `h = step(0)`, so
+                //   external = R(B_d u)
+                //   internal = R(A_d x) - x
+                //   h        = step(0).
+                // The committed `B_d u` was captured before any trial solve,
+                // so the external term never recomputes the input product.
+                self.balance_buf_a.fill(0.0);
+                let affine_result = {
+                    let model = match self.active_flow_model {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    model.step_with_column_coupling_from_raw_into(
+                        &self.balance_buf_a,
+                        &mut self.balance_buf_b,
+                        &mut self.woodbury_scratch,
+                    )
+                };
+                affine_result.map_err(|err| {
+                    HaresError::Envelope(format!("thermal balance affine step failed: {err}"))
+                })?;
+                self.balance_buf_a
+                    .copy_from(self.woodbury_scratch.committed_b_u());
+                let external_result = {
+                    let model = match self.active_flow_model {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    model.column_coupling_response_into(
+                        &self.balance_buf_a,
+                        &mut self.balance_buf_c,
+                        &mut self.woodbury_scratch,
+                    )
+                };
+                external_result.map_err(|err| {
+                    HaresError::Envelope(format!("thermal balance external response failed: {err}"))
+                })?;
+                let internal_result = {
+                    let model = match self.active_flow_model {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    model.column_coupling_response_into(
+                        self.solve_scratch.n_x(),
+                        &mut self.balance_buf_a,
+                        &mut self.woodbury_scratch,
+                    )
+                };
+                internal_result.map_err(|err| {
+                    HaresError::Envelope(format!("thermal balance internal response failed: {err}"))
+                })?;
+                for i in 0..n_states {
+                    self.balance_buf_a[i] -= self.rhs_buf[i];
+                }
+
+                let mut external_w = 0.0_f64;
+                let mut internal_w = 0.0_f64;
+                let mut affine_w = 0.0_f64;
+                for &(idx, c_j_k) in &self.balance_node_terms {
+                    external_w += c_j_k * self.balance_buf_c[idx] / dt_s;
+                    internal_w += c_j_k * self.balance_buf_a[idx] / dt_s;
+                    affine_w += c_j_k * self.balance_buf_b[idx] / dt_s;
+                }
+                self.thermal_balance_q_gains.push(external_w);
+                self.thermal_balance_q_gains.push(affine_w);
+                self.thermal_balance_q_loss = -internal_w;
             }
 
             // The meter-versus-network reconciliation's read side (test
             // and debug builds): the port-only input vector through the
             // same operator the balance block just applied to the full
-            // vector (`B_d` when uncoupled, `(I + D)⁻¹·B_d` on a coupled
-            // step). For buoyancy, the full-minus-environment corrected
+            // vector (`B_d` when uncoupled, the full-column Woodbury
+            // response on a coupled step, or the legacy diagonal response
+            // under PerStepTarp). For buoyancy, the full-minus-environment corrected
             // input difference restores that linear split. This is the
             // ports' share of the gains term, the delivery the network
             // actually receives, so the ports' meters compare against it
@@ -2263,7 +2503,7 @@ impl ThermalSolver {
             // column beside it explains the meters-minus-receipt residual
             // exactly: the port input total minus the receipt (the
             // within-step boundary conduction and, on a coupled step, the
-            // semi-implicit damping the applied response carries) plus the
+            // coupling response it carries) plus the
             // short-wave pass's glazing back-out (the visible gain's
             // re-transmitted share that never enters `u`). A dropped
             // injection is in neither part.
@@ -2288,19 +2528,16 @@ impl ThermalSolver {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
-                if self.coupling_buf.is_empty() {
+                if self.diag_coupling_buf.is_empty() && self.coupling_buf.is_empty() {
                     model.step_u_only_into(&u_port, &mut b_d_port);
-                } else {
-                    // The port-only response through the same coupled
-                    // operator the step applies: `(I + D)⁻¹·B_d·u`, the
-                    // `u`-dependent half of the balance block's `g_u`. The
-                    // affine term `h` is `u`-independent and is subtracted
-                    // so only the ports' share remains.
-                    let split = SplitCouplings {
-                        d: &self.coupling_d_buf,
-                        all: &self.coupling_buf,
-                    };
-                    model.build_coupled_rhs_u_only_split(&u_port, &mut b_d_port, split);
+                } else if !self.diag_coupling_buf.is_empty() {
+                    // Legacy PerStepTarp response: `(I + D)⁻¹·B_d·u`, the
+                    // `u`-dependent half of the balance block's `g_u`.
+                    model.build_coupled_rhs_u_only(
+                        &u_port,
+                        &mut b_d_port,
+                        &self.legacy_coupling_buf,
+                    );
                     for i in 0..b_d_port.len() {
                         let d = self.balance_d_agg[i];
                         if d != 0.0 {
@@ -2308,6 +2545,31 @@ impl ThermalSolver {
                         }
                         b_d_port[i] -= self.balance_buf_a[i];
                     }
+                } else {
+                    // Full-column Woodbury response R(B_d u_port), the
+                    // port-only share through the same coupled operator the
+                    // step and balance decomposition apply.
+                    {
+                        let model = match self.active_flow_model {
+                            Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                            None => &self.model,
+                        };
+                        model.b_eff().mul_to(&u_port, &mut self.balance_buf_b);
+                    }
+                    let response_result = {
+                        let model = match self.active_flow_model {
+                            Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                            None => &self.model,
+                        };
+                        model.column_coupling_response_into(
+                            &self.balance_buf_b,
+                            &mut b_d_port,
+                            &mut self.woodbury_scratch,
+                        )
+                    };
+                    response_result.map_err(|err| {
+                        HaresError::Envelope(format!("port receipt coupled response failed: {err}"))
+                    })?;
                 }
                 let mut receipt_w = 0.0;
                 for &(idx, c_j_k) in &self.balance_node_terms {
@@ -2337,7 +2599,15 @@ impl ThermalSolver {
         }
 
         self.last_u.copy_from(&u);
-        self.sync_last_coupling();
+        self.last_coupling.clone_from(&self.coupling_buf);
+        if self.config.film_coefficient_model == FilmCoefficientModel::PerStepTarp {
+            match self.last_diag_coupling.as_mut() {
+                Some(diag) => diag.clone_from(&self.diag_coupling_buf),
+                None => self.last_diag_coupling = Some(self.diag_coupling_buf.clone()),
+            }
+        } else {
+            self.last_diag_coupling = None;
+        }
         self.u_buf = u;
 
         self.format_domain_update(&y_next, latent_by_zone, out);
@@ -2370,12 +2640,15 @@ impl ThermalSolver {
     /// design outdoor condition. Outdoor temperature is constant at
     /// `design_outdoor_c` (heating design days have minimal diurnal variation;
     /// constant is worst-case for sizing). Zero solar, zero internal gains,
-    /// zero infiltration.
+    /// zero infiltration. Exterior longwave uses the runtime forcing with the
+    /// missing-sky fallback `T_sky = T_air` because a synthetic design day has
+    /// no sky-temperature input.
     ///
     /// At each timestep the ideal HVAC input that drives zone temperature to
-    /// `target_c` in one step is computed via
-    /// [`crate::state_space::StateSpaceModel::solve_for_output_input`], applied to the input
-    /// vector, and the solver is stepped. The peak HVAC input across the
+    /// `target_c` in one step is computed through the active coupling operator
+    /// (the full-column Woodbury tail when couplings are present, the
+    /// uncoupled tail otherwise), applied to the input vector, and the solver
+    /// is stepped with that same operator. The peak HVAC input across the
     /// recording day timesteps is the sizing capacity.
     ///
     /// Uses the solver's native timestep `dt_s`. Does NOT modify the solver's
@@ -2414,7 +2687,8 @@ impl ThermalSolver {
     /// with a diurnal range of `COOLING_DESIGN_DAY_RANGE_C`. Clear-sky
     /// solar irradiance is computed at hourly intervals using the ASHRAE
     /// clear-sky model and Perez (1990) anisotropic tilted irradiance model
-    /// for each window and opaque surface.
+    /// for each window and opaque surface. Exterior longwave uses the runtime
+    /// forcing with the missing-sky fallback `T_sky = T_air`.
     ///
     /// Internal gains (`internal_gains_w` sensible) are included per ACCA
     /// Manual J-2016 §7.
@@ -2507,139 +2781,189 @@ impl ThermalSolver {
         // scratch copy of the solver so that projection runs against this
         // loop's local state without mutating the live solver. The design day
         // has zero infiltration and no ventilation variant, so the projection
-        // runs uncoupled against the base model.
+        // uses the base model with any exterior-LWR column couplings.
         let mut work = self.clone();
+        work.raw_coupling_buf.clear();
         work.coupling_buf.clear();
-        work.coupling_d_buf.clear();
         work.last_coupling.clear();
+        work.lwr_coupling_buf.clear();
+        work.skin_damping_buf.clear();
+        work.infiltration_buf.clear();
+        work.diag_coupling_buf.clear();
+        work.last_diag_coupling = None;
         work.active_flow_model = None;
+        work.woodbury_factorization_valid = false;
         work.invalidate_shared_prefix();
         // Derive one deterministic window order for the whole sizing run so
         // floating-point accumulation does not depend on HashMap iteration.
         let mut window_ids: Vec<u32> = self.config.window_properties.keys().copied().collect();
         window_ids.sort_unstable();
 
-        // Precompute the 24 hourly solar input deltas once before stepping:
-        // solar position and irradiance on the design day depend only on the
-        // hour index (0..23), not on the timestep within the hour or thermal state.
-        let hourly_solar_deltas: Option<Vec<Vec<(usize, f64)>>> = solar_data.map(|solar| {
-            let mut solar_u = DVector::zeros(n_inputs);
-            let mut per_hour = Vec::with_capacity(24);
-            for hour_idx in 0..24 {
-                let mut deltas = Vec::new();
-                if let Some(sol) = solar.get(hour_idx).and_then(|o| o.as_ref()) {
-                    let ghi = sol.0;
-                    let dni = sol.1;
-                    let dhi = sol.2;
-                    let zenith_deg = sol.3;
-                    let azimuth_deg = sol.4;
-                    if zenith_deg < 90.0 {
-                        let doy: u32 = 202; // July 21 (non-leap year)
-                        solar_u.fill(0.0);
-                        // Window solar: the glass absorbs its inward share;
-                        // transmitted beam and diffuse pools follow the same
-                        // prepared interior distribution as the runtime, so a
-                        // sunlit slab receives the source the buoyancy
-                        // projection reconstructs.
-                        work.solar_beam_stamp = work.solar_beam_stamp.wrapping_add(1);
-                        for surface_id in window_ids.iter().copied() {
-                            let win_props = &self.config.window_properties[&surface_id];
-                            let Some(&solar_idx) = self.wiring.solar_input_indices.get(&surface_id)
-                            else {
-                                continue;
-                            };
-                            if solar_idx >= n_inputs {
-                                continue;
+        // The shared iterative LWR path reads irradiance through these slots.
+        // Use a compact design-day vector containing only iterative opaque
+        // surfaces, in configuration order; other branches do not read it.
+        let mut iterative_solar_slot = 0;
+        for (info, prep) in work
+            .config
+            .exterior_surfaces
+            .iter()
+            .zip(work.prepared_exterior_surfaces.iter_mut())
+        {
+            if info.boundary_category != Some(super::config::BoundaryCategory::Window)
+                && info.rad_frac > 0.0
+            {
+                prep.set_irr_slot(Some(iterative_solar_slot));
+                iterative_solar_slot += 1;
+            } else {
+                prep.set_irr_slot(None);
+            }
+        }
+
+        // Precompute the 24 hourly solar input deltas and iterative-surface
+        // irradiance once before stepping: solar position and irradiance on
+        // the design day depend only on the hour index (0..23), not on the
+        // timestep within the hour or thermal state.
+        let (hourly_solar_deltas, hourly_iterative_solar) = solar_data
+            .map(|solar| {
+                let mut solar_u = DVector::zeros(n_inputs);
+                let mut per_hour = Vec::with_capacity(24);
+                let mut per_hour_iterative = Vec::with_capacity(24);
+                for hour_idx in 0..24 {
+                    let mut deltas = Vec::new();
+                    let mut iterative_irradiance = Vec::new();
+                    if let Some(sol) = solar.get(hour_idx).and_then(|o| o.as_ref()) {
+                        let ghi = sol.0;
+                        let dni = sol.1;
+                        let dhi = sol.2;
+                        let zenith_deg = sol.3;
+                        let azimuth_deg = sol.4;
+                        if zenith_deg < 90.0 {
+                            let doy: u32 = 202; // July 21 (non-leap year)
+                            solar_u.fill(0.0);
+                            // Window solar: the glass absorbs its inward share;
+                            // transmitted beam and diffuse pools follow the same
+                            // prepared interior distribution as the runtime, so a
+                            // sunlit slab receives the source the buoyancy
+                            // projection reconstructs.
+                            work.solar_beam_stamp = work.solar_beam_stamp.wrapping_add(1);
+                            for surface_id in window_ids.iter().copied() {
+                                let win_props = &self.config.window_properties[&surface_id];
+                                let Some(&solar_idx) =
+                                    self.wiring.solar_input_indices.get(&surface_id)
+                                else {
+                                    continue;
+                                };
+                                if solar_idx >= n_inputs {
+                                    continue;
+                                }
+                                let irr = perez_tilted_irradiance_with_overhang(
+                                    surface_id,
+                                    hares_physics::solar::SkyIrradiance { ghi, dni, dhi },
+                                    hares_physics::solar::SunPosition {
+                                        zenith_deg,
+                                        azimuth_deg,
+                                        day_of_year: doy,
+                                    },
+                                    hares_physics::solar::SurfaceOrientation {
+                                        tilt_deg: win_props.tilt_deg,
+                                        azimuth_deg: win_props.azimuth_deg,
+                                    },
+                                    DEFAULT_GROUND_ALBEDO,
+                                    site_elevation_m,
+                                    win_props.overhang,
+                                );
+                                let transmitted_beam_w =
+                                    irr.direct_w_m2 * win_props.transmittance * win_props.area_m2;
+                                let transmitted_diffuse_w = (irr.diffuse_w_m2 + irr.reflected_w_m2)
+                                    * win_props.transmittance
+                                    * win_props.area_m2;
+                                let transmitted_total_w =
+                                    transmitted_beam_w + transmitted_diffuse_w;
+                                let absorbed_zone_w = (win_props.shgc - win_props.transmittance)
+                                    .max(0.0)
+                                    * (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2)
+                                    * win_props.area_m2;
+                                let zone_id = self.config.window_zone_ids.get(&surface_id).copied();
+                                let air_input_index = zone_id
+                                    .and_then(|zone| {
+                                        self.wiring.zone_sensible_input_indices.get(&zone).copied()
+                                    })
+                                    .unwrap_or(solar_idx);
+                                // The inward-absorbed share is zone-air heat, not
+                                // a window-node source. This is the same routing
+                                // as `apply_solar_inputs` in the runtime path.
+                                solar_u[air_input_index] += absorbed_zone_w;
+                                let distributed = zone_id.and_then(|window_zone| {
+                                    work.distribute_transmitted_solar(
+                                        &mut solar_u,
+                                        window_zone,
+                                        false,
+                                        transmitted_beam_w,
+                                        transmitted_diffuse_w,
+                                        90.0 - zenith_deg,
+                                        azimuth_deg,
+                                    )
+                                });
+                                if distributed.is_none() {
+                                    solar_u[air_input_index] += transmitted_total_w;
+                                }
                             }
-                            let irr = perez_tilted_irradiance_with_overhang(
-                                surface_id,
-                                hares_physics::solar::SkyIrradiance { ghi, dni, dhi },
-                                hares_physics::solar::SunPosition {
-                                    zenith_deg,
-                                    azimuth_deg,
-                                    day_of_year: doy,
-                                },
-                                hares_physics::solar::SurfaceOrientation {
-                                    tilt_deg: win_props.tilt_deg,
-                                    azimuth_deg: win_props.azimuth_deg,
-                                },
-                                DEFAULT_GROUND_ALBEDO,
-                                site_elevation_m,
-                                win_props.overhang,
-                            );
-                            let transmitted_beam_w =
-                                irr.direct_w_m2 * win_props.transmittance * win_props.area_m2;
-                            let transmitted_diffuse_w = (irr.diffuse_w_m2 + irr.reflected_w_m2)
-                                * win_props.transmittance
-                                * win_props.area_m2;
-                            let transmitted_total_w = transmitted_beam_w + transmitted_diffuse_w;
-                            let absorbed_zone_w = (win_props.shgc - win_props.transmittance)
-                                .max(0.0)
-                                * (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2)
-                                * win_props.area_m2;
-                            let zone_id = self.config.window_zone_ids.get(&surface_id).copied();
-                            let air_input_index = zone_id
-                                .and_then(|zone| {
-                                    self.wiring.zone_sensible_input_indices.get(&zone).copied()
-                                })
-                                .unwrap_or(solar_idx);
-                            // The inward-absorbed share is zone-air heat, not
-                            // a window-node source. This is the same routing
-                            // as `apply_solar_inputs` in the runtime path.
-                            solar_u[air_input_index] += absorbed_zone_w;
-                            let distributed = zone_id.and_then(|window_zone| {
-                                work.distribute_transmitted_solar(
-                                    &mut solar_u,
-                                    window_zone,
-                                    false,
-                                    transmitted_beam_w,
-                                    transmitted_diffuse_w,
-                                    90.0 - zenith_deg,
-                                    azimuth_deg,
-                                )
-                            });
-                            if distributed.is_none() {
-                                solar_u[air_input_index] += transmitted_total_w;
+                            // Opaque surface solar. Iterative surfaces receive
+                            // irradiance through the shared LWR skin balance,
+                            // which injects their rad_frac share exactly once.
+                            // The linearised rad_frac == 0 branch retains direct
+                            // full-strength solar input.
+                            for info in &self.config.exterior_surfaces {
+                                if info.input_index >= n_inputs {
+                                    continue;
+                                }
+                                if self.config.window_properties.contains_key(&info.surface_id) {
+                                    continue;
+                                }
+                                let irr = perez_tilted_irradiance(
+                                    info.surface_id,
+                                    hares_physics::solar::SkyIrradiance { ghi, dni, dhi },
+                                    hares_physics::solar::SunPosition {
+                                        zenith_deg,
+                                        azimuth_deg,
+                                        day_of_year: doy,
+                                    },
+                                    hares_physics::solar::SurfaceOrientation {
+                                        tilt_deg: info.tilt_deg,
+                                        azimuth_deg: info.azimuth_deg,
+                                    },
+                                    DEFAULT_GROUND_ALBEDO,
+                                    site_elevation_m,
+                                );
+                                if info.rad_frac > 0.0 {
+                                    iterative_irradiance.push(SurfaceIrradiance {
+                                        surface_id: info.surface_id,
+                                        direct_w_m2: irr.direct_w_m2,
+                                        diffuse_w_m2: irr.diffuse_w_m2,
+                                        reflected_w_m2: irr.reflected_w_m2,
+                                        angle_of_incidence_rad: irr.angle_of_incidence_rad,
+                                    });
+                                } else {
+                                    let poa_w_m2 =
+                                        irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2;
+                                    solar_u[info.input_index] +=
+                                        info.absorptance * info.area_m2 * poa_w_m2;
+                                }
                             }
-                        }
-                        // Opaque surface solar
-                        for info in &self.config.exterior_surfaces {
-                            if info.input_index >= n_inputs {
-                                continue;
-                            }
-                            if self.config.window_properties.contains_key(&info.surface_id) {
-                                continue;
-                            }
-                            let irr = perez_tilted_irradiance(
-                                info.surface_id,
-                                hares_physics::solar::SkyIrradiance { ghi, dni, dhi },
-                                hares_physics::solar::SunPosition {
-                                    zenith_deg,
-                                    azimuth_deg,
-                                    day_of_year: doy,
-                                },
-                                hares_physics::solar::SurfaceOrientation {
-                                    tilt_deg: info.tilt_deg,
-                                    azimuth_deg: info.azimuth_deg,
-                                },
-                                DEFAULT_GROUND_ALBEDO,
-                                site_elevation_m,
-                            );
-                            let poa_w_m2 = irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2;
-                            solar_u[info.input_index] += info.absorptance * info.area_m2 * poa_w_m2;
-                        }
-                        for col in 0..n_inputs {
-                            let delta = solar_u[col];
-                            if delta != 0.0 {
-                                deltas.push((col, delta));
+                            for col in 0..n_inputs {
+                                let delta = solar_u[col];
+                                if delta != 0.0 {
+                                    deltas.push((col, delta));
+                                }
                             }
                         }
                     }
+                    per_hour.push(deltas);
+                    per_hour_iterative.push(iterative_irradiance);
                 }
-                per_hour.push(deltas);
-            }
-            per_hour
-        });
+                (per_hour, per_hour_iterative)
+            })
+            .unzip();
 
         let mut peak_load: f64 = 0.0;
         #[cfg(feature = "observe")]
@@ -2686,6 +3010,33 @@ impl ThermalSolver {
                 }
             }
 
+            // Apply the same exterior longwave forcing and full-column
+            // coupling the runtime step uses. The synthetic design day has no
+            // sky-temperature input, so it takes the runtime missing-sky
+            // fallback T_sky = T_air: the sky term collapses onto the outdoor
+            // air temperature while the opaque exterior conductance and
+            // forcing remain active. Design days also have zero infiltration
+            // and no ventilation variant, so only exterior LWR contributes to
+            // the coupling list.
+            let solar_irradiance = hourly_iterative_solar.as_ref().map_or(&[][..], |hours| {
+                let hour_idx = (hour_of_day as usize).min(23);
+                hours[hour_idx].as_slice()
+            });
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            work.ext_surface_diag_buf.clear();
+            work.apply_exterior_longwave_forcing(&mut u, t_out, t_out, solar_irradiance)
+                .map_err(|err| {
+                    ThermalSolverError::Configuration(format!(
+                        "design-day exterior longwave forcing failed at timestep {t}: {err}"
+                    ))
+                })?;
+            work.build_coupling().map_err(|err| {
+                ThermalSolverError::Configuration(format!(
+                    "design-day coupling build failed at timestep {t}: {err}"
+                ))
+            })?;
+            let coupled = !work.coupling_buf.is_empty();
+
             // Solve for ideal HVAC input
             // The pre-transfer background the projection and the ideal-capacity
             // fold read. The zone column can already contain solar heat; the
@@ -2695,26 +3046,43 @@ impl ThermalSolver {
             if has_floor_buoyancy {
                 work.floor_buoyancy_pre_u.copy_from(&u);
             }
-            let total = match work.model.solve_for_output_input(
-                &work.x,
-                &u,
-                target_c,
-                output_idx,
-                input_idx,
-                &mut work.solve_scratch,
-            ) {
+            let total_result = if coupled {
+                work.model
+                    .fill_shared_prefix(&work.x, &u, &mut work.solve_scratch);
+                work.model.solve_column_coupled_tail(
+                    &u,
+                    ScalarSolveTarget {
+                        y_target: target_c,
+                        output_index: output_idx,
+                        input_index: input_idx,
+                    },
+                    &mut work.solve_scratch,
+                    &mut work.woodbury_scratch,
+                )
+            } else {
+                work.model.solve_for_output_input(
+                    &work.x,
+                    &u,
+                    target_c,
+                    output_idx,
+                    input_idx,
+                    &mut work.solve_scratch,
+                )
+            };
+            let total = match total_result {
                 Ok(val) if val.is_finite() => Some(val),
                 _other => {
                     tracing::debug!(
                         timestep = t,
-                        "design-day solve_for_output_input returned non-finite or \
+                        coupled,
+                        "design-day ideal-input solve returned non-finite or \
                          errored; using 0.0 for this timestep"
                     );
                     None
                 }
             };
-            // `solve_for_output_input` unconditionally fills `work.solve_scratch.n_x()`
-            // for `work.x` and the base model before running the tail.
+            // Both scalar solves fill `work.solve_scratch.n_x()` for `work.x`
+            // and the base model before running the tail.
             work.n_x_valid = true;
             work.n_x_model = ActiveModelToken(None);
             // Fold the nonlinear upward floor transfer into the ideal input,
@@ -2727,7 +3095,7 @@ impl ThermalSolver {
                         (total - zone_non_hvac_w, true)
                     } else {
                         let (required, fluxes_ready) =
-                            work.floor_buoyancy_capacity_share(zone, total, false);
+                            work.floor_buoyancy_capacity_share(zone, total, coupled);
                         (required - zone_non_hvac_w, fluxes_ready)
                     }
                 }
@@ -2746,9 +3114,25 @@ impl ThermalSolver {
                 }
             }
 
-            // Step the state-space model forward reusing `work.solve_scratch.n_x()`.
-            work.model
-                .step_from_nx_into(work.solve_scratch.n_x(), &u, &mut x_next);
+            // Step the state-space model forward reusing `work.solve_scratch.n_x()`,
+            // through the active coupling operator when the LWR coupling is present.
+            if coupled {
+                work.model
+                    .step_with_column_coupling_from_nx_into(
+                        work.solve_scratch.n_x(),
+                        &u,
+                        &mut x_next,
+                        &mut work.woodbury_scratch,
+                    )
+                    .map_err(|err| {
+                        ThermalSolverError::Configuration(format!(
+                            "design-day coupled step failed at timestep {t}: {err}"
+                        ))
+                    })?;
+            } else {
+                work.model
+                    .step_from_nx_into(work.solve_scratch.n_x(), &u, &mut x_next);
+            }
             std::mem::swap(&mut work.x, &mut x_next);
             work.invalidate_n_x();
 

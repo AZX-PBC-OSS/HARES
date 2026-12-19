@@ -1349,18 +1349,15 @@ pub enum ThermalSolverError {
         zone_id: ZoneId,
         capacitance_j_k: f64,
     },
-    /// A coupling site's B_eff coefficient does not keep the coupled solve's
-    /// divisor finite and positive. The identity-coupled solve divides a
-    /// coupled state's update by `1 + d_i` where `d_i = h·b` with a
-    /// non-negative per-step conductance `h` (infiltration, linearised
-    /// exterior LWR) and the model's coefficient `b` at that site, so `b`
-    /// must be finite and non-negative; anything else lets `1 + d_i` reach
-    /// zero, go negative or become non-finite. Checked once at construction.
+    /// A coupling site's direct injection is indirect, reversed, or non-finite.
+    /// Scheduled-flow residuals can make `h` signed, but B_eff must remain
+    /// finite and non-negative, and any continuous injection must directly
+    /// drive the observed state. Checked once at construction for the base
+    /// model and every scheduled-flow variant.
     #[error(
-        "{site}: the coupled solve divides state {state_index}'s update by 1 + d_i \
-         where d_i = h·b with a non-negative per-step conductance h and this site's \
-         B_eff coefficient b = {coefficient}, which is not finite and non-negative, \
-         so the divisor is not guaranteed finite and positive"
+        "{site}: state {state_index}'s coupling column has coefficient \
+         b = {coefficient}, which is not a finite, non-negative, direct injection, \
+         so the physical column orientation and legacy diagonal divisor are not guaranteed"
     )]
     CouplingCoefficientInvalid {
         site: String,
@@ -1558,11 +1555,10 @@ pub struct EnvelopeComponentGains {
     /// `C_zone·ΔT/dt − u[zone] − active matrix exchange − exact coupling`.
     /// The matrix exchange uses the active model's discrete state equation
     /// (A_d−I row + environmental B_d columns). The coupling term reads the
-    /// semi-implicit entries that actually stepped, so airflow-isolated zones
-    /// close to machine precision without double-counting a scheduled flow
-    /// variant's folded conductance. On production zones, the port input's
-    /// within-step discretization and surface-injection conduction remain as
-    /// reporting terms outside this airflow-focused closure. Diagnostic only.
+    /// committed corrections that actually stepped, so the zone closes to
+    /// machine precision without double-counting a scheduled flow variant's
+    /// folded conductance or omitting the direct input's within-step RC
+    /// absorption. Diagnostic only.
     pub zone_air_balance_residual_w: f64,
     /// Absorbed opaque exterior solar (W) -- the full skin-absorbed flux
     /// `α·A·POA`, summed over both application paths. The non-iterative

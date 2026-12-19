@@ -16,17 +16,14 @@
 //! The selection never replaces or weakens the drift locks or the general
 //! regression harness: those targets are untouched and keep running.
 //!
-//! RED state at the parent `5d5a73d0` (the post-gains-split baseline,
-//! measured 2026-11-05): exactly four of the five asserted metrics sit
-//! outside their bands - Case 395 annual heating (4385.626148 against the
-//! 4565 floor), Case 900 annual heating (1342.637964 against the 1379
-//! floor), Case 600FF peak zone temperature (70.248155 against the 68.4
-//! ceiling), Case 900FF minimum zone temperature (2.379882 against the
-//! 2.2 ceiling) - and Case 600's annual heating load verifies its
-//! closure in band (4033.911883 in [3993, 4504], the gains-split's
-//! withdrawn baseline). The values are the re-measure the drift-lock
-//! table records; the strict harness prints them at full precision on
-//! every run.
+//! Re-measured post-Woodbury (2026-12-19): all five asserted metrics sit
+//! outside their bands - Case 600 annual heating 4796.915223 against the
+//! 4504 ceiling, Case 395 annual heating 4385.568651 against the 4565
+//! floor, Case 900 annual heating 1974.314459 against the 1814 ceiling,
+//! Case 600FF peak zone temperature 70.273075 against the 68.4 ceiling,
+//! and Case 900FF minimum zone temperature -0.145151 against the 0.6 floor.
+//! The bands and the selection are unchanged; each residual remains the
+//! attribution study's object.
 //!
 //! Band provenance is the standard's, unchanged: ANSI/ASHRAE 140-2023
 //! Annex B8 Tables B8-1, B8-2 and B8-5 (the rows pinned in
@@ -54,11 +51,10 @@ struct StrictCheck {
     metric: BestestMetric,
 }
 
-/// The five asserted metrics: the four out-of-band residuals plus Case
-/// 600's heating closure. Every other metric of every case stays with the
-/// drift-lock harness and the bands it already runs against; 600 cooling's
-/// post-gains-split residual is P1's own record (the closure-hypothesis
-/// kill the drift-lock table carries), not this selection's.
+/// The five asserted metrics, all currently out of band. Every other metric
+/// of every case stays with the drift-lock harness and the bands it already
+/// runs against. Case 600 cooling has its own recorded residual analysis and
+/// is not part of this selection.
 fn strict_checks() -> Vec<StrictCheck> {
     use BestestMetric::*;
     vec![
@@ -236,11 +232,10 @@ fn strict_b8_case_900ff_min_zone_temp_is_in_band() {
     assert_strict(&strict_checks()[4]);
 }
 
-/// The strict selection is exactly the five entries the header names: the
-/// four out-of-band residuals plus Case 600's heating closure. A sixth
-/// entry (Case 600's cooling, out of band at the parent on its own
-/// recorded disposition) would silently grow the strict surface past the
-/// dispatch's RED set; a missing entry would hide a residual.
+/// The strict selection is exactly the five entries the header names. A
+/// sixth entry (Case 600's cooling, out of band on its own recorded
+/// disposition) would silently grow the strict surface past the named
+/// residual set; a missing entry would hide a residual.
 #[test]
 fn strict_selection_is_exactly_the_named_residual_set() {
     use BestestMetric::*;
@@ -256,8 +251,7 @@ fn strict_selection_is_exactly_the_named_residual_set() {
             ("900FF", MinZoneTempC),
         ]
     );
-    // Case 600's heating closure is the one green member: its band assert
-    // ran green at the parent (4033.911883 in [3993, 4504]).
+    // Case 600 enters once, with the annual heating band row.
     let six_hundreds: Vec<&StrictCheck> = checks.iter().filter(|c| c.case_id == "600").collect();
     assert_eq!(
         six_hundreds.len(),

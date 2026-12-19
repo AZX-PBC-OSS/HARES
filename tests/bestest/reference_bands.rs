@@ -212,10 +212,9 @@ pub fn core_reference_bands(case_id: &str) -> Vec<ReferenceBand> {
         // surface (the fixture's `[ventilation] flow_schedule_m3_s` table:
         // the fan's 1703.16 m3/h = 0.4731 m3/s, ON from 1800 to 0700 per
         // 5.2.2.1.5.1.1/5.2.2.1.5.2) carries both cases against their bands
-        // in-band: Case 650 (cooling 4515.3 in [4186, 4945]) since the
-        // vent-surface PR, Case 950 (cooling 648.1 in [586, 707]) since the
-        // airflow coupling joined the discretized RC model. Widening or
-        // ignoring the bands is forbidden either way.
+        // in-band: Case 650 (cooling 4536.8 in [4186, 4945]) and Case 950
+        // (cooling 685.1 in [586, 707]) under full-column Woodbury coupling.
+        // Widening or ignoring the bands is forbidden either way.
         "650" => vec![
             ReferenceBand {
                 case_id: "650",

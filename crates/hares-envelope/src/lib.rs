@@ -44,9 +44,10 @@ pub use longwave_radiation::{
 };
 pub use rc_network::{NodeId, RCNetwork, RCNetworkError, parallel_resistance};
 pub use state_space::{
-    OutputMapping, ScalarSolveTarget, SolveScratch, StabilityResult, StateSpaceError,
-    StateSpaceModel, VentilationFlowModel, ZERO_GAIN_EPSILON, discretize_auto, discretize_zoh,
-    eigenvalue_check, matrix_exp, van_loan_discretize,
+    ColumnCoupling, OutputMapping, ScalarSolveTarget, SolveScratch, StabilityResult,
+    StateSpaceError, StateSpaceModel, VentilationFlowModel, WoodburyScratch, ZERO_GAIN_EPSILON,
+    coalesce_column_couplings, discretize_auto, discretize_zoh, eigenvalue_check, matrix_exp,
+    van_loan_discretize,
 };
 pub use thermal_solver::{
     AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, EnvelopeComponentGains,

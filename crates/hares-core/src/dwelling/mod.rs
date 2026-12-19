@@ -22853,10 +22853,9 @@ latent_gain_fraction = 0.08
     }
 
     /// The tolerance test's candidate is the heavyweight free-float pair's
-    /// 900FF: a day's temperature residual lies in (0.4, 0.5] (the day-7
-    /// daily-max residual 0.408 and daily-min residual 0.484), so the looser
+    /// 900FF: a day's temperature residual lies in (0.4, 0.5], so the looser
     /// tolerance stops one day earlier. The measured day counts are pinned
-    /// exactly.
+    /// exactly for the full-column Woodbury operator.
     #[test]
     fn warmup_tolerance_changes_days_run() {
         let bestest_days = |temperature_tolerance_c: f64| {
@@ -22891,11 +22890,11 @@ latent_gain_fraction = 0.08
         let days_at_04 = bestest_days(0.4);
         assert_eq!(
             days_at_05, 7,
-            "the temperature tolerance 0.5 accepts the day-7 residuals (dmax 0.408, dmin 0.484)"
+            "the temperature tolerance 0.5 accepts the day-7 residuals"
         );
         assert_eq!(
             days_at_04, 8,
-            "the default 0.4 rejects the day-7 daily-min residual 0.484 and runs one more day"
+            "the default 0.4 rejects the day-7 residuals and runs one more day"
         );
         assert!(
             days_at_05 < days_at_04,
@@ -24140,9 +24139,10 @@ occupancy = 1.0
         assert!(
             matches!(
                 &err,
-                HaresError::InvariantViolation { check_name, .. } if check_name == "zone_temperature_nan"
+                HaresError::Envelope(message)
+                    if message.contains("non-finite") && message.contains("NaN")
             ),
-            "got: {err:?}"
+            "the non-finite zone input must fail closed before it corrupts the state: {err:?}"
         );
     }
 
