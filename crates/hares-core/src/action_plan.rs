@@ -12,9 +12,11 @@
 //! `ControlSignal::UsageMultiplier` dispatches, while `@occupancy` and
 //! `@natural_ventilation` apply the dwelling's persistent occupancy
 //! multiplier and operable-window override. Compilation validates what can be
-//! decided without a dwelling (duplicate and case-variant duplicate fields,
-//! removed keys, unknown signal types and reserved targets, a deadband
-//! without a setpoint, target-specific bounds including the
+//! decided without a dwelling across all fifteen signal kinds: duplicate and
+//! case-variant duplicate fields, duplicate aliases of one slot, removed
+//! keys, unknown signal types and reserved targets, unknown fields, required
+//! fields, a deadband without a setpoint, and custom bounds held to each
+//! field's numeric or discrete-code domain (including the
 //! [`NAT_VENT_RELEASE`] sentinel); the per-dwelling checks stay in the
 //! batch's Phase 1.
 //!
@@ -35,7 +37,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hares_types::removed_keys::{KeyScope, removed_key};
-use hares_types::{ControlSignal, DRLevel, HaresError, OperatingMode, UsageGroup};
+use hares_types::{
+    COOLING_SETPOINT_DOMAIN, ControlSignal, DRLevel, FINITE_DOMAIN, HEATING_SETPOINT_DOMAIN,
+    HaresError, NON_NEGATIVE_DOMAIN, NumericDomain, OperatingMode, UNIT_INTERVAL_DOMAIN,
+    UsageGroup,
+};
 
 use crate::dwelling::Dwelling;
 
@@ -48,6 +54,73 @@ pub const MODE_RELEASE: f64 = -1.0;
 /// `@natural_ventilation` columns whose declared lower bound is exactly this
 /// value; every other negative value fails closed.
 pub const NAT_VENT_RELEASE: f64 = -1.0;
+
+/// The lower fallback bound the standalone compatibility lookup returns for
+/// a field outside the canonical schema table.
+pub const BROAD_ACTION_LOW: f64 = -1.0e6;
+
+/// The upper fallback bound the standalone compatibility lookup returns for
+/// a field outside the canonical schema table.
+pub const BROAD_ACTION_HIGH: f64 = 1.0e6;
+
+/// The canonical RL action-field bounds table: one finite `(low, high)` pair
+/// per non-dynamic schema field, alphabetically sorted. The Python gym and
+/// the batch stepping paths all read this table, so the advertised action
+/// space, the clip bounds, and the typed signal's numeric domain cannot
+/// drift apart. `deadband_c` is dynamic and resolved per dwelling from its
+/// thermostat class.
+#[must_use]
+pub fn action_field_bounds_entries() -> &'static [(&'static str, (f64, f64))] {
+    &[
+        ("active_power_w", (-1.0e6, 1.0e6)),
+        ("connected", (0.0, 1.0)),
+        ("cool_c", (0.0, 60.0)),
+        ("cooling_setpoint_c", (0.0, 60.0)),
+        ("duration_s", (0.0, 1.0e6)),
+        ("duration_s_present", (0.0, 1.0)),
+        ("duty_cycle", (0.0, 1.0)),
+        ("enabled", (0.0, 1.0)),
+        ("fraction", (0.0, 1.0)),
+        ("heat_c", (-50.0, 80.0)),
+        ("heating_setpoint_c", (-50.0, 80.0)),
+        ("level", (0.0, 4.0)),
+        ("load_fraction", (0.0, 1.0)),
+        ("max_power_w", (0.0, 1.0e6)),
+        ("max_rh", (0.0, 1.0)),
+        ("max_soc", (0.0, 1.0)),
+        ("min_rh", (0.0, 1.0)),
+        ("min_soc", (0.0, 1.0)),
+        ("mode", (-1.0, 12.0)),
+        ("multiplier", (0.0, 1.0e6)),
+        ("natural_ventilation_open_fraction", (0.0, 1.0)),
+        ("occupancy_multiplier", (0.0, 1.0e6)),
+        ("on_fraction", (0.0, 1.0)),
+        ("open_fraction", (0.0, 1.0)),
+        ("period_s", (0.0, 1.0e6)),
+        ("ramp_rate_w_per_s", (0.0, 1.0e6)),
+        ("reactive_power_var", (-1.0e6, 1.0e6)),
+        ("release", (0.0, 1.0)),
+        ("setpoint_c", (-50.0, 80.0)),
+        ("soc", (0.0, 1.0)),
+        ("solar_only_charging", (0.0, 1.0)),
+        ("target_rh", (0.0, 1.0)),
+        ("target_soc", (0.0, 1.0)),
+        ("usage_multiplier", (0.0, 1.0e6)),
+        ("var", (-1.0e6, 1.0e6)),
+    ]
+}
+
+/// The canonical bounds of one action field, case-insensitively. A field
+/// outside the table falls back to the broad compatibility interval; the
+/// compiled [`ActionPlan`] never uses that fallback because its schema
+/// refuses unknown fields and out-of-domain bounds.
+#[must_use]
+pub fn action_field_bounds(field: &str) -> (f64, f64) {
+    action_field_bounds_entries()
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(field))
+        .map_or((BROAD_ACTION_LOW, BROAD_ACTION_HIGH), |(_, bounds)| *bounds)
+}
 
 /// The source of [`ActionPlan`]'s process-unique identity: every compilation
 /// takes the next value, so two distinct plan instances never share a cache
@@ -228,6 +301,136 @@ impl DiscreteKind {
             Self::DurationPresent | Self::Release => "{0, 1}",
         }
     }
+
+    /// The inclusive outer range a declared bounds pair must lie within.
+    fn outer_range(self) -> (f64, f64) {
+        match self {
+            Self::Mode => (-1.0, 12.0),
+            Self::Level => (0.0, 4.0),
+            Self::DurationPresent | Self::Release => (0.0, 1.0),
+        }
+    }
+
+    /// The domain description a bounds error names.
+    fn domain_description(self) -> &'static str {
+        match self {
+            Self::Mode => "integer codes in [-1, 12]",
+            Self::Level => "integer codes in [0, 4]",
+            Self::DurationPresent | Self::Release => "integer codes in {0, 1}",
+        }
+    }
+}
+
+/// Build one typed [`ControlSignal`] from a per-slot value lookup. Shared by
+/// the compiled [`ActionSignal::build`] hot path (which passes a stack
+/// closure over its prepared row, allocating nothing) and the standalone
+/// [`build_control_signal`] helper (which passes a map lookup). Every
+/// required slot is present by schema validation, so the `expect` calls are
+/// invariants rather than input handling.
+#[inline]
+fn build_signal(
+    kind: SignalKind,
+    mut value: impl FnMut(FieldSlot) -> Option<f64>,
+) -> ControlSignal {
+    match kind {
+        SignalKind::ThermalSetpoint => ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: value(FieldSlot::HeatingSetpoint),
+            cooling_setpoint_c: value(FieldSlot::CoolingSetpoint),
+            deadband_c: value(FieldSlot::Deadband),
+        },
+        SignalKind::PowerSetpoint => ControlSignal::PowerSetpoint {
+            active_power_w: value(FieldSlot::ActivePower)
+                .expect("PowerSetpoint carries a required active_power_w column"),
+            reactive_power_var: value(FieldSlot::ReactivePower),
+            min_soc: value(FieldSlot::MinSoc),
+            max_soc: value(FieldSlot::MaxSoc),
+        },
+        SignalKind::PowerLimit => ControlSignal::PowerLimit {
+            max_power_w: value(FieldSlot::MaxPower)
+                .expect("PowerLimit carries a required max_power_w column"),
+            ramp_rate_w_per_s: value(FieldSlot::RampRate),
+        },
+        SignalKind::SoCTarget => ControlSignal::SOCTarget {
+            target_soc: value(FieldSlot::TargetSoc)
+                .expect("SOCTarget carries a required target_soc column"),
+            min_soc: value(FieldSlot::MinSoc),
+            max_soc: value(FieldSlot::MaxSoc),
+        },
+        SignalKind::LoadFraction => ControlSignal::LoadFraction {
+            fraction: value(FieldSlot::Fraction)
+                .expect("LoadFraction carries a required fraction column"),
+        },
+        SignalKind::DutyCycle => ControlSignal::DutyCycle {
+            on_fraction: value(FieldSlot::OnFraction)
+                .expect("DutyCycle carries a required on_fraction column"),
+            period_s: value(FieldSlot::PeriodS),
+            component: None,
+        },
+        SignalKind::HumiditySetpoint => ControlSignal::HumiditySetpoint {
+            target_rh: value(FieldSlot::TargetRh)
+                .expect("HumiditySetpoint carries a required target_rh column"),
+            min_rh: value(FieldSlot::MinRh),
+            max_rh: value(FieldSlot::MaxRh),
+        },
+        SignalKind::GridConnect => ControlSignal::GridConnect {
+            connected: value(FieldSlot::Connected)
+                .expect("GridConnect carries a required connected column")
+                >= 0.5,
+        },
+        SignalKind::SelfConsumption => ControlSignal::SelfConsumption {
+            enabled: value(FieldSlot::Enabled)
+                .expect("SelfConsumption carries a required enabled column")
+                >= 0.5,
+            solar_only_charging: value(FieldSlot::SolarOnlyCharging).is_some_and(|v| v >= 0.5),
+        },
+        SignalKind::ReactiveSetpoint => {
+            // `release == 1` drops a latched external Q override instead
+            // of commanding one. The row's `var` column is required and
+            // validated even on a release row, so a release cannot smuggle
+            // a non-finite value past the boundary.
+            let release = value(FieldSlot::Release);
+            let var = value(FieldSlot::ReactiveVar)
+                .expect("ReactiveSetpoint carries a required var column");
+            if release == Some(1.0) {
+                ControlSignal::ReactiveModeRelease
+            } else {
+                ControlSignal::ReactiveSetpoint { var }
+            }
+        }
+        SignalKind::ModeOverride => {
+            let raw = value(FieldSlot::Mode).expect("ModeOverride carries a required mode column");
+            if raw == MODE_RELEASE {
+                ControlSignal::ModeOverrideRelease
+            } else {
+                ControlSignal::ModeOverride {
+                    mode: OperatingMode::try_from(raw as u8)
+                        .expect("prepare_row validated the mode code"),
+                }
+            }
+        }
+        SignalKind::DemandResponse => {
+            let level = DRLevel::try_from(
+                value(FieldSlot::Level).expect("DemandResponse carries a required level column")
+                    as u8,
+            )
+            .expect("prepare_row validated the level code");
+            // `duration_s_present == 0` names an absent duration; a missing
+            // presence column means the declared duration column is
+            // authoritative.
+            let duration_s = match value(FieldSlot::DurationPresent) {
+                Some(present) if present < 0.5 => None,
+                _ => value(FieldSlot::Duration),
+            };
+            ControlSignal::DemandResponse { level, duration_s }
+        }
+        SignalKind::UsageMultiplier => ControlSignal::UsageMultiplier {
+            multiplier: value(FieldSlot::Multiplier)
+                .expect("UsageMultiplier carries a required multiplier column"),
+        },
+        SignalKind::OccupancyMultiplier | SignalKind::NaturalVentilationOpenFraction => {
+            unreachable!("dwelling-target signals are applied by the row methods")
+        }
+    }
 }
 
 /// How [`ActionPlan::prepare_row`] decodes one column before dispatch.
@@ -254,98 +457,84 @@ enum SignalTarget {
     NaturalVentilation,
 }
 
-/// The slot a normalized field name feeds for `kind`, with its alias rank
-/// (lower wins). `None` when the field is not part of the signal, matching
-/// the legacy builder, which ignored unrecognized fields.
-///
-/// The rank encodes the alias precedence of the legacy builder: for a
-/// `ThermalSetpoint`, `heating_setpoint_c` beats `heat_c` beats `setpoint_c`
-/// regardless of column order, exactly as the `.or_else` chain did.
-fn slot_for(kind: SignalKind, field: &str) -> Option<(FieldSlot, u8)> {
+/// The canonical slot a normalized field name feeds for `kind`, or `None`
+/// when the field is not part of the signal. Aliases resolve to the same
+/// slot, and the compiler refuses a layout naming two aliases of one slot.
+fn slot_for(kind: SignalKind, field: &str) -> Option<FieldSlot> {
     let slot = match kind {
         SignalKind::ThermalSetpoint => match field {
-            "heating_setpoint_c" => (FieldSlot::HeatingSetpoint, 0),
-            "heat_c" => (FieldSlot::HeatingSetpoint, 1),
-            "setpoint_c" => (FieldSlot::HeatingSetpoint, 2),
-            "cooling_setpoint_c" => (FieldSlot::CoolingSetpoint, 0),
-            "cool_c" => (FieldSlot::CoolingSetpoint, 1),
-            "deadband_c" => (FieldSlot::Deadband, 0),
+            "heating_setpoint_c" | "heat_c" | "setpoint_c" => FieldSlot::HeatingSetpoint,
+            "cooling_setpoint_c" | "cool_c" => FieldSlot::CoolingSetpoint,
+            "deadband_c" => FieldSlot::Deadband,
             _ => return None,
         },
         SignalKind::PowerSetpoint => match field {
-            "active_power_w" => (FieldSlot::ActivePower, 0),
-            "reactive_power_var" => (FieldSlot::ReactivePower, 0),
-            "min_soc" => (FieldSlot::MinSoc, 0),
-            "max_soc" => (FieldSlot::MaxSoc, 0),
+            "active_power_w" => FieldSlot::ActivePower,
+            "reactive_power_var" => FieldSlot::ReactivePower,
+            "min_soc" => FieldSlot::MinSoc,
+            "max_soc" => FieldSlot::MaxSoc,
             _ => return None,
         },
         SignalKind::PowerLimit => match field {
-            "max_power_w" => (FieldSlot::MaxPower, 0),
-            "ramp_rate_w_per_s" => (FieldSlot::RampRate, 0),
+            "max_power_w" => FieldSlot::MaxPower,
+            "ramp_rate_w_per_s" => FieldSlot::RampRate,
             _ => return None,
         },
         SignalKind::SoCTarget => match field {
-            "target_soc" => (FieldSlot::TargetSoc, 0),
-            "soc" => (FieldSlot::TargetSoc, 1),
-            "min_soc" => (FieldSlot::MinSoc, 0),
-            "max_soc" => (FieldSlot::MaxSoc, 0),
+            "target_soc" | "soc" => FieldSlot::TargetSoc,
+            "min_soc" => FieldSlot::MinSoc,
+            "max_soc" => FieldSlot::MaxSoc,
             _ => return None,
         },
         SignalKind::LoadFraction => match field {
-            "fraction" => (FieldSlot::Fraction, 0),
-            "load_fraction" => (FieldSlot::Fraction, 1),
+            "fraction" | "load_fraction" => FieldSlot::Fraction,
             _ => return None,
         },
         SignalKind::DutyCycle => match field {
-            "on_fraction" => (FieldSlot::OnFraction, 0),
-            "duty_cycle" => (FieldSlot::OnFraction, 1),
-            "period_s" => (FieldSlot::PeriodS, 0),
+            "on_fraction" | "duty_cycle" => FieldSlot::OnFraction,
+            "period_s" => FieldSlot::PeriodS,
             _ => return None,
         },
         SignalKind::HumiditySetpoint => match field {
-            "target_rh" => (FieldSlot::TargetRh, 0),
-            "min_rh" => (FieldSlot::MinRh, 0),
-            "max_rh" => (FieldSlot::MaxRh, 0),
+            "target_rh" => FieldSlot::TargetRh,
+            "min_rh" => FieldSlot::MinRh,
+            "max_rh" => FieldSlot::MaxRh,
             _ => return None,
         },
         SignalKind::GridConnect => match field {
-            "connected" => (FieldSlot::Connected, 0),
+            "connected" => FieldSlot::Connected,
             _ => return None,
         },
         SignalKind::SelfConsumption => match field {
-            "enabled" => (FieldSlot::Enabled, 0),
-            "solar_only_charging" => (FieldSlot::SolarOnlyCharging, 0),
+            "enabled" => FieldSlot::Enabled,
+            "solar_only_charging" => FieldSlot::SolarOnlyCharging,
             _ => return None,
         },
         SignalKind::ReactiveSetpoint => match field {
-            "var" => (FieldSlot::ReactiveVar, 0),
-            "reactive_power_var" => (FieldSlot::ReactiveVar, 1),
-            "release" => (FieldSlot::Release, 0),
+            "var" | "reactive_power_var" => FieldSlot::ReactiveVar,
+            "release" => FieldSlot::Release,
             _ => return None,
         },
         SignalKind::ModeOverride => match field {
-            "mode" => (FieldSlot::Mode, 0),
+            "mode" => FieldSlot::Mode,
             _ => return None,
         },
         SignalKind::DemandResponse => match field {
-            "level" => (FieldSlot::Level, 0),
-            "duration_s" => (FieldSlot::Duration, 0),
-            "duration_s_present" => (FieldSlot::DurationPresent, 0),
+            "level" => FieldSlot::Level,
+            "duration_s" => FieldSlot::Duration,
+            "duration_s_present" => FieldSlot::DurationPresent,
             _ => return None,
         },
         SignalKind::UsageMultiplier => match field {
-            "multiplier" => (FieldSlot::Multiplier, 0),
-            "usage_multiplier" => (FieldSlot::Multiplier, 1),
+            "multiplier" | "usage_multiplier" => FieldSlot::Multiplier,
             _ => return None,
         },
         SignalKind::OccupancyMultiplier => match field {
-            "occupancy_multiplier" => (FieldSlot::OccupancyMultiplier, 0),
-            "multiplier" => (FieldSlot::OccupancyMultiplier, 1),
+            "occupancy_multiplier" | "multiplier" => FieldSlot::OccupancyMultiplier,
             _ => return None,
         },
         SignalKind::NaturalVentilationOpenFraction => match field {
-            "open_fraction" => (FieldSlot::OpenFraction, 0),
-            "natural_ventilation_open_fraction" => (FieldSlot::OpenFraction, 1),
+            "open_fraction" | "natural_ventilation_open_fraction" => FieldSlot::OpenFraction,
             _ => return None,
         },
     };
@@ -395,101 +584,7 @@ impl ActionSignal {
     /// legacy map-based builder produced and the discrete conversions
     /// cannot fail.
     fn build(&self, row: &[f64]) -> ControlSignal {
-        let signal = match self.kind {
-            SignalKind::ThermalSetpoint => ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: self.value(row, FieldSlot::HeatingSetpoint),
-                cooling_setpoint_c: self.value(row, FieldSlot::CoolingSetpoint),
-                deadband_c: self.value(row, FieldSlot::Deadband),
-            },
-            SignalKind::PowerSetpoint => ControlSignal::PowerSetpoint {
-                active_power_w: self.value(row, FieldSlot::ActivePower).unwrap_or(0.0),
-                reactive_power_var: self.value(row, FieldSlot::ReactivePower),
-                min_soc: self.value(row, FieldSlot::MinSoc),
-                max_soc: self.value(row, FieldSlot::MaxSoc),
-            },
-            SignalKind::PowerLimit => ControlSignal::PowerLimit {
-                max_power_w: self.value(row, FieldSlot::MaxPower).unwrap_or(0.0),
-                ramp_rate_w_per_s: self.value(row, FieldSlot::RampRate),
-            },
-            SignalKind::SoCTarget => ControlSignal::SOCTarget {
-                target_soc: self.value(row, FieldSlot::TargetSoc).unwrap_or(0.0),
-                min_soc: self.value(row, FieldSlot::MinSoc),
-                max_soc: self.value(row, FieldSlot::MaxSoc),
-            },
-            SignalKind::LoadFraction => ControlSignal::LoadFraction {
-                fraction: self.value(row, FieldSlot::Fraction).unwrap_or(0.0),
-            },
-            SignalKind::DutyCycle => ControlSignal::DutyCycle {
-                on_fraction: self.value(row, FieldSlot::OnFraction).unwrap_or(0.0),
-                period_s: self.value(row, FieldSlot::PeriodS),
-                component: None,
-            },
-            SignalKind::HumiditySetpoint => ControlSignal::HumiditySetpoint {
-                target_rh: self.value(row, FieldSlot::TargetRh).unwrap_or(0.0),
-                min_rh: self.value(row, FieldSlot::MinRh),
-                max_rh: self.value(row, FieldSlot::MaxRh),
-            },
-            SignalKind::GridConnect => ControlSignal::GridConnect {
-                connected: self.value(row, FieldSlot::Connected).unwrap_or(0.0) >= 0.5,
-            },
-            SignalKind::SelfConsumption => ControlSignal::SelfConsumption {
-                enabled: self.value(row, FieldSlot::Enabled).unwrap_or(0.0) >= 0.5,
-                solar_only_charging: self.value(row, FieldSlot::SolarOnlyCharging).unwrap_or(0.0)
-                    >= 0.5,
-            },
-            SignalKind::ReactiveSetpoint => {
-                // `release == 1` drops a latched external Q override instead
-                // of commanding one. The row's `var` column is validated for
-                // finiteness on every row, release or not, so a release row
-                // cannot smuggle a non-finite value past the boundary.
-                if self.value(row, FieldSlot::Release) == Some(1.0) {
-                    ControlSignal::ReactiveModeRelease
-                } else {
-                    ControlSignal::ReactiveSetpoint {
-                        var: self
-                            .value(row, FieldSlot::ReactiveVar)
-                            .expect("compile requires the var column"),
-                    }
-                }
-            }
-            SignalKind::ModeOverride => {
-                let raw = self
-                    .value(row, FieldSlot::Mode)
-                    .expect("ModeOverride carries a required mode column");
-                if raw == MODE_RELEASE {
-                    ControlSignal::ModeOverrideRelease
-                } else {
-                    ControlSignal::ModeOverride {
-                        mode: OperatingMode::try_from(raw as u8)
-                            .expect("prepare_row validated the mode code"),
-                    }
-                }
-            }
-            SignalKind::DemandResponse => {
-                let level = DRLevel::try_from(
-                    self.value(row, FieldSlot::Level)
-                        .expect("DemandResponse carries a required level column")
-                        as u8,
-                )
-                .expect("prepare_row validated the level code");
-                // `duration_s_present == 0` names an absent duration; a
-                // missing presence column means the declared duration
-                // column is authoritative.
-                let duration_s = match self.value(row, FieldSlot::DurationPresent) {
-                    Some(present) if present < 0.5 => None,
-                    _ => self.value(row, FieldSlot::Duration),
-                };
-                ControlSignal::DemandResponse { level, duration_s }
-            }
-            SignalKind::UsageMultiplier => ControlSignal::UsageMultiplier {
-                multiplier: self
-                    .value(row, FieldSlot::Multiplier)
-                    .expect("UsageMultiplier carries a required multiplier column"),
-            },
-            SignalKind::OccupancyMultiplier | SignalKind::NaturalVentilationOpenFraction => {
-                unreachable!("dwelling-target signals are applied by the row methods")
-            }
-        };
+        let signal = build_signal(self.kind, |slot| self.value(row, slot));
         // A prepared row is finite and clamped to finite bounds, so every
         // numeric field is finite; this is the invariant check.
         assert_no_nan_inf_in_signal(&signal);
@@ -623,15 +718,16 @@ impl ActionPlan {
     ///
     /// The static checks run once here rather than on every step: bounds
     /// length and shape, duplicate and case-variant duplicate fields,
-    /// removed action keys, unknown signal types and unknown reserved
-    /// targets, a `ThermalSetpoint` deadband that names no setpoint, an
-    /// unknown `ReactiveSetpoint` field, a `ReactiveSetpoint` without its
-    /// `var` column, a required column that is absent, a `duration_s_present`
-    /// without a `duration_s`, and the target-specific bounds rules of the
-    /// usage-multiplier and natural-ventilation columns. Per-dwelling checks
-    /// (the deadband band range, equipment-group expansion and capability
-    /// checks, the equipment's queue-time acceptance) stay in Phase 1 because
-    /// only a dwelling can decide them.
+    /// duplicate aliases of one canonical slot, removed action keys, unknown
+    /// signal types and unknown reserved targets, unknown fields across all
+    /// fifteen signal kinds, a `ThermalSetpoint` deadband that names no
+    /// setpoint, a missing required field for any signal kind, a
+    /// `duration_s_present` without a `duration_s`, and custom bounds held to
+    /// the field's numeric domain or canonical discrete code domain
+    /// (including the target-specific natural-ventilation release bounds).
+    /// Per-dwelling checks (the deadband band range, equipment-group
+    /// expansion and capability checks, the equipment's queue-time
+    /// acceptance) stay in Phase 1 because only a dwelling can decide them.
     ///
     /// # Errors
     ///
@@ -706,66 +802,17 @@ impl ActionPlan {
             let kind = SignalKind::parse(signal_type)?;
             let target = target_for(equipment, kind, &target_names)?;
 
-            // Resolve each column to its field slot, keeping the lowest alias
-            // rank (the legacy `.or_else` precedence) for the slot. A
-            // `ReactiveSetpoint` accepts only its var/alias and release
-            // columns, the reserved `release` column is refused on every
-            // other signal kind so a release request can never be silently
-            // discarded, and new target kinds reject unrecognized fields.
-            let mut slots: BTreeMap<FieldSlot, (u8, usize)> = BTreeMap::new();
-            for &idx in column_indices {
-                let field = action_layout[idx].1.to_lowercase();
-                match slot_for(kind, &field) {
-                    Some((slot, rank)) => {
-                        slots
-                            .entry(slot)
-                            .and_modify(|winner| {
-                                if rank < winner.0 {
-                                    *winner = (rank, idx);
-                                }
-                            })
-                            .or_insert((rank, idx));
-                    }
-                    None if rejects_unknown_fields(kind) || field == "release" => {
-                        return Err(ActionPlanError::UnknownField {
-                            equipment: (*equipment).to_string(),
-                            field,
-                            signal_type: kind.name().to_string(),
-                        });
-                    }
-                    None => {}
-                }
-            }
-
-            // A deadband on a ThermalSetpoint applies only with a named
-            // setpoint: the release form carries none. Decided here because
-            // it depends only on the layout, not the dwelling.
-            if kind == SignalKind::ThermalSetpoint
-                && slots.contains_key(&FieldSlot::Deadband)
-                && !slots.contains_key(&FieldSlot::HeatingSetpoint)
-                && !slots.contains_key(&FieldSlot::CoolingSetpoint)
-            {
-                return Err(ActionPlanError::DeadbandWithoutSetpoint);
-            }
-
-            if let Some(required) = required_slot(kind)
-                && !slots.contains_key(&required)
-            {
-                return Err(ActionPlanError::MissingField {
-                    equipment: (*equipment).to_string(),
-                    signal_type: kind.name().to_string(),
-                    field: slot_name(required).to_string(),
-                });
-            }
-
-            if kind == SignalKind::DemandResponse
-                && slots.contains_key(&FieldSlot::DurationPresent)
-                && !slots.contains_key(&FieldSlot::Duration)
-            {
-                return Err(ActionPlanError::DurationPresentWithoutDuration {
-                    equipment: (*equipment).to_string(),
-                });
-            }
+            // Resolve each column to its canonical field slot. Unknown
+            // fields fail closed uniformly across every signal kind, and two
+            // aliases of one slot are refused rather than silently ranked.
+            let slots = collect_slots(
+                kind,
+                equipment,
+                column_indices
+                    .iter()
+                    .map(|&idx| (action_layout[idx].1.to_lowercase(), idx)),
+            )?;
+            validate_schema(kind, equipment, &slots)?;
 
             kind_by_equipment.insert(equipment, kind);
             let group_slot = match &target {
@@ -779,10 +826,7 @@ impl ActionPlan {
             signals.push(ActionSignal {
                 target,
                 kind,
-                fields: slots
-                    .into_iter()
-                    .map(|(slot, (_, idx))| (slot, idx))
-                    .collect(),
+                fields: slots.into_iter().collect(),
                 group_slot,
             });
         }
@@ -791,33 +835,39 @@ impl ActionPlan {
         for (idx, (equipment, field)) in action_layout.iter().enumerate() {
             let kind = kind_by_equipment[equipment.as_str()];
             let (low, high) = action_bounds[idx];
-            let encoding = match kind {
-                SignalKind::NaturalVentilationOpenFraction => {
+            let is_deadband = field.eq_ignore_ascii_case("deadband_c");
+            let slot = slot_for(kind, &field.to_lowercase())
+                .expect("compile validated every layout field");
+            if !is_deadband {
+                if kind == SignalKind::NaturalVentilationOpenFraction {
                     validate_natural_ventilation_bounds(equipment, field, low, high)?;
-                    ColumnEncoding::NaturalVentilation {
-                        release_enabled: low == NAT_VENT_RELEASE,
-                    }
-                }
-                SignalKind::UsageMultiplier | SignalKind::OccupancyMultiplier => {
-                    if low < 0.0 {
-                        return Err(ActionPlanError::BoundsMustBeNonNegative {
+                } else if let Some(discrete) = DiscreteKind::for_slot(slot) {
+                    validate_discrete_bounds(discrete, equipment, field, low, high)?;
+                } else {
+                    let domain = slot_domain(slot);
+                    if !domain.contains(low) || !domain.contains(high) {
+                        return Err(ActionPlanError::BoundsOutsideDomain {
                             equipment: equipment.clone(),
                             field: field.clone(),
                             low,
                             high,
+                            domain: domain.description(),
                         });
                     }
-                    ColumnEncoding::Continuous
                 }
-                _ => slot_for(kind, &field.to_lowercase())
-                    .and_then(|(slot, _)| DiscreteKind::for_slot(slot))
+            }
+            let encoding = match kind {
+                SignalKind::NaturalVentilationOpenFraction => ColumnEncoding::NaturalVentilation {
+                    release_enabled: low == NAT_VENT_RELEASE,
+                },
+                _ => DiscreteKind::for_slot(slot)
                     .map_or(ColumnEncoding::Continuous, ColumnEncoding::Discrete),
             };
             columns.push(ActionColumn {
                 equipment: Arc::clone(&target_names[equipment.as_str()]),
                 field: field.clone(),
                 bounds: action_bounds[idx],
-                is_deadband: field.eq_ignore_ascii_case("deadband_c"),
+                is_deadband,
                 encoding,
             });
         }
@@ -1348,32 +1398,396 @@ fn target_for(
     )))
 }
 
-/// Whether a kind refuses unrecognized layout fields instead of ignoring
-/// them like the legacy per-equipment map builder.
-fn rejects_unknown_fields(kind: SignalKind) -> bool {
-    matches!(
-        kind,
-        SignalKind::ReactiveSetpoint
-            | SignalKind::UsageMultiplier
-            | SignalKind::OccupancyMultiplier
-            | SignalKind::NaturalVentilationOpenFraction
-    )
+/// Resolve a signal kind's normalized layout fields to their canonical slots.
+///
+/// Unknown fields fail closed uniformly across every signal kind, and two
+/// aliases of one slot are refused rather than silently ranked.
+fn collect_slots(
+    kind: SignalKind,
+    equipment: &str,
+    columns: impl Iterator<Item = (String, usize)>,
+) -> Result<BTreeMap<FieldSlot, usize>, ActionPlanError> {
+    let mut slots = BTreeMap::new();
+    let mut slot_fields: BTreeMap<FieldSlot, String> = BTreeMap::new();
+    for (field, idx) in columns {
+        let Some(slot) = slot_for(kind, &field) else {
+            return Err(ActionPlanError::UnknownField {
+                equipment: equipment.to_string(),
+                field,
+                signal_type: kind.name().to_string(),
+            });
+        };
+        if let Some(first) = slot_fields.get(&slot) {
+            return Err(ActionPlanError::DuplicateSlotAlias {
+                equipment: equipment.to_string(),
+                first: first.clone(),
+                second: field,
+                canonical: slot_name(slot),
+            });
+        }
+        slot_fields.insert(slot, field);
+        slots.insert(slot, idx);
+    }
+    Ok(slots)
 }
 
-/// The one required field slot a signal kind carries, if any.
-fn required_slot(kind: SignalKind) -> Option<FieldSlot> {
+/// The required field a signal kind is missing, naming the canonical field
+/// (or the setpoint pair for `ThermalSetpoint`), or `None` when complete.
+fn missing_required_field(
+    kind: SignalKind,
+    slots: &BTreeMap<FieldSlot, usize>,
+) -> Option<&'static str> {
+    let has = |slot| slots.contains_key(&slot);
     match kind {
-        SignalKind::ModeOverride => Some(FieldSlot::Mode),
-        SignalKind::DemandResponse => Some(FieldSlot::Level),
-        SignalKind::ReactiveSetpoint => Some(FieldSlot::ReactiveVar),
-        SignalKind::UsageMultiplier => Some(FieldSlot::Multiplier),
-        SignalKind::OccupancyMultiplier => Some(FieldSlot::OccupancyMultiplier),
-        SignalKind::NaturalVentilationOpenFraction => Some(FieldSlot::OpenFraction),
-        _ => None,
+        SignalKind::ThermalSetpoint => {
+            if !has(FieldSlot::HeatingSetpoint) && !has(FieldSlot::CoolingSetpoint) {
+                Some("heating_setpoint_c or cooling_setpoint_c")
+            } else {
+                None
+            }
+        }
+        SignalKind::PowerSetpoint => (!has(FieldSlot::ActivePower)).then_some("active_power_w"),
+        SignalKind::PowerLimit => (!has(FieldSlot::MaxPower)).then_some("max_power_w"),
+        SignalKind::SoCTarget => (!has(FieldSlot::TargetSoc)).then_some("target_soc"),
+        SignalKind::LoadFraction => (!has(FieldSlot::Fraction)).then_some("fraction"),
+        SignalKind::DutyCycle => (!has(FieldSlot::OnFraction)).then_some("on_fraction"),
+        SignalKind::HumiditySetpoint => (!has(FieldSlot::TargetRh)).then_some("target_rh"),
+        SignalKind::GridConnect => (!has(FieldSlot::Connected)).then_some("connected"),
+        SignalKind::SelfConsumption => (!has(FieldSlot::Enabled)).then_some("enabled"),
+        SignalKind::ReactiveSetpoint => (!has(FieldSlot::ReactiveVar)).then_some("var"),
+        SignalKind::ModeOverride => (!has(FieldSlot::Mode)).then_some("mode"),
+        SignalKind::DemandResponse => (!has(FieldSlot::Level)).then_some("level"),
+        SignalKind::UsageMultiplier => (!has(FieldSlot::Multiplier)).then_some("multiplier"),
+        SignalKind::OccupancyMultiplier => {
+            (!has(FieldSlot::OccupancyMultiplier)).then_some("occupancy_multiplier")
+        }
+        SignalKind::NaturalVentilationOpenFraction => {
+            (!has(FieldSlot::OpenFraction)).then_some("open_fraction")
+        }
     }
 }
 
-/// Validates a `@natural_ventilation` column's declared bounds: ordinary
+/// Validate a signal kind's required fields and cross-field layout rules.
+fn validate_schema(
+    kind: SignalKind,
+    equipment: &str,
+    slots: &BTreeMap<FieldSlot, usize>,
+) -> Result<(), ActionPlanError> {
+    // A deadband on a ThermalSetpoint applies only with a named setpoint:
+    // the release form carries none.
+    if kind == SignalKind::ThermalSetpoint
+        && slots.contains_key(&FieldSlot::Deadband)
+        && !slots.contains_key(&FieldSlot::HeatingSetpoint)
+        && !slots.contains_key(&FieldSlot::CoolingSetpoint)
+    {
+        return Err(ActionPlanError::DeadbandWithoutSetpoint);
+    }
+    if let Some(field) = missing_required_field(kind, slots) {
+        return Err(ActionPlanError::MissingField {
+            equipment: equipment.to_string(),
+            signal_type: kind.name().to_string(),
+            field: field.to_string(),
+        });
+    }
+    if kind == SignalKind::DemandResponse
+        && slots.contains_key(&FieldSlot::DurationPresent)
+        && !slots.contains_key(&FieldSlot::Duration)
+    {
+        return Err(ActionPlanError::DurationPresentWithoutDuration {
+            equipment: equipment.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Infer one signal kind from a layout's field set and validate its complete
+/// schema. Used by the Python gym's `sorted_action_layout`
+/// so concrete layouts are validated by the same rules the compiled plan
+/// enforces.
+pub fn infer_signal_type(fields: &[String]) -> Result<&'static str, ActionPlanError> {
+    let normalized: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
+    let unique: BTreeSet<&str> = normalized.iter().map(String::as_str).collect();
+    if unique.len() != normalized.len() {
+        return Err(ActionPlanError::DuplicateFields {
+            unique: unique.len(),
+            total: normalized.len(),
+        });
+    }
+    let has = |name: &str| unique.contains(name);
+    let kind = if has("release") {
+        SignalKind::ReactiveSetpoint
+    } else if has("heating_setpoint_c")
+        || has("heat_c")
+        || has("setpoint_c")
+        || has("cooling_setpoint_c")
+        || has("cool_c")
+        || has("deadband_c")
+    {
+        SignalKind::ThermalSetpoint
+    } else if has("active_power_w") {
+        SignalKind::PowerSetpoint
+    } else if has("max_power_w") || has("ramp_rate_w_per_s") {
+        SignalKind::PowerLimit
+    } else if has("target_soc") || has("soc") || has("min_soc") || has("max_soc") {
+        SignalKind::SoCTarget
+    } else if has("occupancy_multiplier") {
+        SignalKind::OccupancyMultiplier
+    } else if has("multiplier") || has("usage_multiplier") {
+        SignalKind::UsageMultiplier
+    } else if has("open_fraction") || has("natural_ventilation_open_fraction") {
+        SignalKind::NaturalVentilationOpenFraction
+    } else if has("fraction") || has("load_fraction") {
+        SignalKind::LoadFraction
+    } else if has("on_fraction") || has("duty_cycle") || has("period_s") {
+        SignalKind::DutyCycle
+    } else if has("target_rh") || has("min_rh") || has("max_rh") {
+        SignalKind::HumiditySetpoint
+    } else if has("connected") {
+        SignalKind::GridConnect
+    } else if has("enabled") || has("solar_only_charging") {
+        SignalKind::SelfConsumption
+    } else if has("reactive_power_var") || has("var") {
+        SignalKind::ReactiveSetpoint
+    } else if has("mode") {
+        SignalKind::ModeOverride
+    } else if has("level") || has("duration_s") || has("duration_s_present") {
+        SignalKind::DemandResponse
+    } else {
+        return Err(ActionPlanError::UnsupportedActionFields {
+            fields: normalized
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        });
+    };
+    let slots = collect_slots(
+        kind,
+        "",
+        normalized
+            .into_iter()
+            .enumerate()
+            .map(|(idx, field)| (field, idx)),
+    )?;
+    validate_schema(kind, "", &slots)?;
+    Ok(kind.name())
+}
+
+/// Validate a raw discrete action column before any continuous clamping
+/// runs. Only the declared discrete columns of `signal_type` are checked;
+/// continuous columns pass through untouched.
+pub fn validate_discrete_action(
+    signal_type: &str,
+    field: &str,
+    value: f64,
+) -> Result<(), ActionPlanError> {
+    let kind = SignalKind::parse(signal_type)?;
+    let field = field.to_lowercase();
+    let Some(slot) = slot_for(kind, &field) else {
+        return Ok(());
+    };
+    let Some(discrete) = DiscreteKind::for_slot(slot) else {
+        return Ok(());
+    };
+    if !value.is_finite() || value.fract() != 0.0 {
+        return Err(ActionPlanError::DiscreteActionFractional { field, value });
+    }
+    let (low, high) = discrete.outer_range();
+    if value < low || value > high {
+        return Err(ActionPlanError::DiscreteActionOutOfRange {
+            field,
+            value,
+            low,
+            high,
+        });
+    }
+    Ok(())
+}
+
+/// Build a typed [`ControlSignal`] from a signal type name and field values,
+/// sharing the compiled plan's signal builder and strict schema rules.
+pub fn build_control_signal(
+    signal_type: &str,
+    values: &[(String, f64)],
+) -> Result<ControlSignal, ActionPlanError> {
+    let kind = SignalKind::parse(signal_type)?;
+    let normalized: Vec<(String, usize)> = values
+        .iter()
+        .enumerate()
+        .map(|(idx, (field, _))| (field.to_lowercase(), idx))
+        .collect();
+    let unique: BTreeSet<&str> = normalized.iter().map(|(field, _)| field.as_str()).collect();
+    if unique.len() != normalized.len() {
+        return Err(ActionPlanError::DuplicateFields {
+            unique: unique.len(),
+            total: normalized.len(),
+        });
+    }
+    for (field, idx) in &normalized {
+        let value = values[*idx].1;
+        if !value.is_finite() {
+            return Err(ActionPlanError::InvalidSignal {
+                message: format!("{field} must be finite, got {value}"),
+            });
+        }
+    }
+    let slots = collect_slots(
+        kind,
+        "",
+        normalized.iter().map(|(field, idx)| (field.clone(), *idx)),
+    )?;
+    validate_schema(kind, "", &slots)?;
+    for (field, idx) in &normalized {
+        let slot = slot_for(kind, field).expect("schema validation accepted every field");
+        if DiscreteKind::for_slot(slot).is_some() {
+            validate_discrete_action(signal_type, field, values[*idx].1)?;
+            continue;
+        }
+        let value = values[*idx].1;
+        let domain_is_erased = matches!(
+            slot,
+            FieldSlot::Connected | FieldSlot::Enabled | FieldSlot::SolarOnlyCharging
+        ) || (slot == FieldSlot::Duration
+            && slots
+                .get(&FieldSlot::DurationPresent)
+                .is_some_and(|&present| values[present].1 == 0.0));
+        // Boolean conversion and a suppressed duration erase the raw value
+        // before ControlSignal's validator can check it. Validate those
+        // values here; every other field stays on that central validator.
+        if domain_is_erased {
+            let domain = slot_domain(slot);
+            if !domain.contains(value) {
+                return Err(ActionPlanError::InvalidSignal {
+                    message: format!(
+                        "{field} invalid: {value}, expected {}",
+                        domain.description()
+                    ),
+                });
+            }
+        }
+    }
+    if matches!(
+        kind,
+        SignalKind::OccupancyMultiplier | SignalKind::NaturalVentilationOpenFraction
+    ) {
+        return Err(ActionPlanError::UnsupportedSignalType {
+            signal_type: signal_type.to_string(),
+        });
+    }
+    let signal = build_signal(kind, |slot| slots.get(&slot).map(|&idx| values[idx].1));
+    signal
+        .validate_numeric_bounds()
+        .map_err(|err| ActionPlanError::InvalidSignal {
+            message: err.to_string(),
+        })?;
+    Ok(signal)
+}
+
+/// The continuous numeric domain of one field slot. Discrete slots are
+/// validated against their code vocabulary instead and are unreachable here.
+fn slot_domain(slot: FieldSlot) -> NumericDomain {
+    match slot {
+        FieldSlot::HeatingSetpoint => HEATING_SETPOINT_DOMAIN,
+        FieldSlot::CoolingSetpoint => COOLING_SETPOINT_DOMAIN,
+        FieldSlot::ActivePower | FieldSlot::ReactivePower | FieldSlot::ReactiveVar => FINITE_DOMAIN,
+        FieldSlot::MaxPower
+        | FieldSlot::RampRate
+        | FieldSlot::PeriodS
+        | FieldSlot::Duration
+        | FieldSlot::Multiplier
+        | FieldSlot::OccupancyMultiplier => NON_NEGATIVE_DOMAIN,
+        FieldSlot::TargetSoc
+        | FieldSlot::MinSoc
+        | FieldSlot::MaxSoc
+        | FieldSlot::Fraction
+        | FieldSlot::OnFraction
+        | FieldSlot::TargetRh
+        | FieldSlot::MinRh
+        | FieldSlot::MaxRh
+        | FieldSlot::Connected
+        | FieldSlot::Enabled
+        | FieldSlot::SolarOnlyCharging
+        | FieldSlot::OpenFraction => UNIT_INTERVAL_DOMAIN,
+        FieldSlot::Deadband
+        | FieldSlot::Release
+        | FieldSlot::Mode
+        | FieldSlot::Level
+        | FieldSlot::DurationPresent => {
+            unreachable!("slot {slot:?} has a dynamic or discrete bound domain")
+        }
+    }
+}
+
+/// The canonical field name a slot error names.
+fn slot_name(slot: FieldSlot) -> &'static str {
+    match slot {
+        FieldSlot::HeatingSetpoint => "heating_setpoint_c",
+        FieldSlot::CoolingSetpoint => "cooling_setpoint_c",
+        FieldSlot::Deadband => "deadband_c",
+        FieldSlot::ActivePower => "active_power_w",
+        FieldSlot::ReactivePower => "reactive_power_var",
+        FieldSlot::MaxPower => "max_power_w",
+        FieldSlot::RampRate => "ramp_rate_w_per_s",
+        FieldSlot::TargetSoc => "target_soc",
+        FieldSlot::MinSoc => "min_soc",
+        FieldSlot::MaxSoc => "max_soc",
+        FieldSlot::Fraction => "fraction",
+        FieldSlot::OnFraction => "on_fraction",
+        FieldSlot::PeriodS => "period_s",
+        FieldSlot::TargetRh => "target_rh",
+        FieldSlot::MinRh => "min_rh",
+        FieldSlot::MaxRh => "max_rh",
+        FieldSlot::Connected => "connected",
+        FieldSlot::Enabled => "enabled",
+        FieldSlot::SolarOnlyCharging => "solar_only_charging",
+        FieldSlot::ReactiveVar => "var",
+        FieldSlot::Release => "release",
+        FieldSlot::Mode => "mode",
+        FieldSlot::Level => "level",
+        FieldSlot::Duration => "duration_s",
+        FieldSlot::DurationPresent => "duration_s_present",
+        FieldSlot::Multiplier => MULTIPLIER_FIELD,
+        FieldSlot::OccupancyMultiplier => OCCUPANCY_MULTIPLIER_FIELD,
+        FieldSlot::OpenFraction => OPEN_FRACTION_FIELD,
+    }
+}
+
+/// Validate a discrete column's custom bounds: within the kind's canonical
+/// outer range and containing at least one valid integer code.
+fn validate_discrete_bounds(
+    discrete: DiscreteKind,
+    equipment: &str,
+    field: &str,
+    low: f64,
+    high: f64,
+) -> Result<(), ActionPlanError> {
+    let outside = || ActionPlanError::BoundsOutsideDomain {
+        equipment: equipment.to_string(),
+        field: field.to_string(),
+        low,
+        high,
+        domain: discrete.domain_description(),
+    };
+    let (outer_low, outer_high) = discrete.outer_range();
+    if low < outer_low || high > outer_high {
+        return Err(outside());
+    }
+    let first = low.ceil();
+    let last = high.floor();
+    if first > last {
+        return Err(outside());
+    }
+    let mut code = first;
+    while code <= last {
+        if discrete.accepts(code) {
+            return Ok(());
+        }
+        code += 1.0;
+    }
+    Err(outside())
+}
+
+/// Validate a `@natural_ventilation` column's declared bounds: ordinary
 /// `[lo, hi]` inside `[0, 1]`, or a release-enabled `lo == -1.0` with
 /// `0.0 <= hi <= 1.0`.
 fn validate_natural_ventilation_bounds(
@@ -1390,11 +1804,12 @@ fn validate_natural_ventilation_bounds(
     if valid {
         Ok(())
     } else {
-        Err(ActionPlanError::NaturalVentilationBounds {
+        Err(ActionPlanError::BoundsOutsideDomain {
             equipment: equipment.to_string(),
             field: field.to_string(),
             low,
             high,
+            domain: "[-1, 1] with -1.0 release, or [0, 1]",
         })
     }
 }
@@ -1408,19 +1823,6 @@ fn validate_natural_ventilation_override(value: Option<f64>) -> Result<(), Strin
         Some(fraction) => Err(format!(
             "natural_ventilation_open_fraction_override must be finite and in [0, 1], got {fraction}"
         )),
-    }
-}
-
-/// The field name a required-slot error names.
-fn slot_name(slot: FieldSlot) -> &'static str {
-    match slot {
-        FieldSlot::Mode => "mode",
-        FieldSlot::Level => "level",
-        FieldSlot::ReactiveVar => "var",
-        FieldSlot::Multiplier => MULTIPLIER_FIELD,
-        FieldSlot::OccupancyMultiplier => OCCUPANCY_MULTIPLIER_FIELD,
-        FieldSlot::OpenFraction => OPEN_FRACTION_FIELD,
-        other => unreachable!("no required-field error names {other:?}"),
     }
 }
 
@@ -1447,6 +1849,13 @@ pub enum ActionPlanError {
     },
     /// A normalized field appears more than once on one equipment.
     DuplicateFields { unique: usize, total: usize },
+    /// Two aliases of one canonical field slot appear for one equipment.
+    DuplicateSlotAlias {
+        equipment: String,
+        first: String,
+        second: String,
+        canonical: &'static str,
+    },
     /// An equipment in the layout has no signal-type mapping.
     NoSignalType { equipment: String },
     /// A layout field names a removed action key.
@@ -1482,22 +1891,28 @@ pub enum ActionPlanError {
         equipment: String,
         signal_type: &'static str,
     },
-    /// A `@natural_ventilation` bounds pair is neither an ordinary subset of
-    /// `[0, 1]` nor a release-enabled `lo == -1.0` with `0.0 <= hi <= 1.0`.
-    NaturalVentilationBounds {
+    /// A column's declared bounds take an endpoint outside the field's
+    /// canonical domain, or contain no valid discrete code.
+    BoundsOutsideDomain {
         equipment: String,
         field: String,
         low: f64,
         high: f64,
+        domain: &'static str,
     },
-    /// A usage-multiplier or occupancy-multiplier column declares a negative
-    /// lower bound.
-    BoundsMustBeNonNegative {
-        equipment: String,
+    /// A field set names no signal kind that inference can build.
+    UnsupportedActionFields { fields: Vec<String> },
+    /// A standalone discrete action is not an exact integer.
+    DiscreteActionFractional { field: String, value: f64 },
+    /// A standalone discrete action is outside its canonical code range.
+    DiscreteActionOutOfRange {
         field: String,
+        value: f64,
         low: f64,
         high: f64,
     },
+    /// A standalone field value or built signal failed numeric validation.
+    InvalidSignal { message: String },
     /// The raw action row width does not match the plan.
     RowLength { expected: usize, got: usize },
     /// A raw action value is not finite.
@@ -1571,6 +1986,16 @@ impl fmt::Display for ActionPlanError {
                 f,
                 "duplicate action layout entries: {unique} unique fields for {total} total dimensions"
             ),
+            Self::DuplicateSlotAlias {
+                equipment,
+                first,
+                second,
+                canonical,
+            } => write!(
+                f,
+                "duplicate alias for {equipment}.{canonical}: both {first:?} and {second:?} \
+                 resolve to the same field"
+            ),
             Self::NoSignalType { equipment } => {
                 write!(f, "no signal type mapping for equipment {equipment:?}")
             }
@@ -1584,18 +2009,30 @@ impl fmt::Display for ActionPlanError {
                 equipment,
                 field,
                 signal_type,
-            } => write!(
-                f,
-                "unsupported {signal_type} field {field:?} for equipment {equipment:?}"
-            ),
+            } => {
+                if equipment.is_empty() {
+                    write!(f, "unsupported {signal_type} field {field:?}")
+                } else {
+                    write!(
+                        f,
+                        "unsupported {signal_type} field {field:?} for equipment {equipment:?}"
+                    )
+                }
+            }
             Self::MissingField {
                 equipment,
                 signal_type,
                 field,
-            } => write!(
-                f,
-                "{signal_type} for equipment {equipment:?} requires a {field:?} field"
-            ),
+            } => {
+                if equipment.is_empty() {
+                    write!(f, "{signal_type} requires a {field:?} field")
+                } else {
+                    write!(
+                        f,
+                        "{signal_type} for equipment {equipment:?} requires a {field:?} field"
+                    )
+                }
+            }
             Self::DeadbandWithoutSetpoint => write!(
                 f,
                 "ThermalSetpoint carries deadband_c but names no setpoint: the deadband \
@@ -1629,27 +2066,30 @@ impl fmt::Display for ActionPlanError {
                 "signal type {signal_type:?} applies only to its reserved @-target, not \
                  to equipment {equipment:?}"
             ),
-            Self::NaturalVentilationBounds {
+            Self::BoundsOutsideDomain {
                 equipment,
                 field,
                 low,
                 high,
+                domain,
             } => write!(
                 f,
                 "action_bounds for {equipment}.{field} are ({low}, {high}): \
-                 @natural_ventilation bounds must lie within [0, 1], or start at -1.0 \
-                 (release) with the upper bound within [0, 1]"
+                 outside the allowed domain {domain}"
             ),
-            Self::BoundsMustBeNonNegative {
-                equipment,
+            Self::UnsupportedActionFields { fields } => {
+                write!(f, "unsupported action field set: {fields:?}")
+            }
+            Self::DiscreteActionFractional { field, value } => {
+                write!(f, "{field} action must be an exact integer, got {value}")
+            }
+            Self::DiscreteActionOutOfRange {
                 field,
+                value,
                 low,
                 high,
-            } => write!(
-                f,
-                "action_bounds for {equipment}.{field} are ({low}, {high}): \
-                 the lower bound must be non-negative"
-            ),
+            } => write!(f, "{field} action {value} is outside [{low}, {high}]"),
+            Self::InvalidSignal { message } => write!(f, "{message}"),
             Self::RowLength { expected, got } => write!(
                 f,
                 "action row length ({got}) must match the plan's {expected} columns"
@@ -1936,7 +2376,16 @@ mod tests {
     /// Compile one equipment's layout with all-broad bounds, prepare `raw`,
     /// and build its single signal.
     fn build_one(kind: &str, fields: &[&str], raw: &[f64]) -> Result<ControlSignal, String> {
-        let bounds = vec![(-1.0e6, 1.0e6); fields.len()];
+        let bounds: Vec<(f64, f64)> = fields
+            .iter()
+            .map(|field| {
+                if field.eq_ignore_ascii_case("deadband_c") {
+                    (0.1, 10.0)
+                } else {
+                    action_field_bounds(field)
+                }
+            })
+            .collect();
         let plan = compile_one(kind, fields, &bounds).map_err(|err| err.to_string())?;
         let mut prepared = PreparedActionRow::new();
         plan.prepare_row(raw, &mut prepared)
@@ -2303,8 +2752,15 @@ mod tests {
     }
 
     #[test]
-    fn a_mode_override_requires_its_mode_column() {
+    fn a_mode_override_rejects_unknown_fields_and_requires_its_mode() {
+        // `mode` is the only accepted field, so another field is an unknown
+        // field, and a direct build with no fields names the missing mode.
         let err = compile_one("ModeOverride", &["duration_s"], &[(0.0, 1.0e6)]).unwrap_err();
+        assert!(
+            matches!(err, ActionPlanError::UnknownField { ref field, .. } if field == "duration_s"),
+            "{err:?}"
+        );
+        let err = build_control_signal("ModeOverride", &[]).unwrap_err();
         assert!(
             err.to_string().contains("requires a \"mode\" field"),
             "{err}"
@@ -2346,21 +2802,43 @@ mod tests {
 
     /// A discrete value integral but outside the canonical vocabulary is
     /// refused even when the caller declares wider bounds.
+    /// Custom discrete bounds cannot extend past the canonical code domain
+    /// and must contain at least one valid integer code.
     #[test]
-    fn discrete_codes_outside_their_vocabulary_are_refused() {
-        let bounds = vec![(-10.0, 20.0)];
-        let plan = compile_one("ModeOverride", &["mode"], &bounds).unwrap();
-        let mut prepared = PreparedActionRow::new();
-        for raw in [-2.0, 13.0] {
-            let err = plan.prepare_row(&[raw], &mut prepared).unwrap_err();
-            assert!(err.to_string().contains("valid [-1, 12] code"), "{err}");
+    fn discrete_custom_bounds_are_held_to_the_canonical_code_domain() {
+        let compile_mode = |bounds: (f64, f64)| compile_one("ModeOverride", &["mode"], &[bounds]);
+        for rejected in [
+            (-10.0, 20.0),
+            (-1.0, 13.0),
+            (-2.0, 5.0),
+            (0.2, 0.8),
+            (0.5, 0.5),
+        ] {
+            let err = compile_mode(rejected).expect_err("out-of-domain mode bounds fail closed");
+            assert!(
+                matches!(err, ActionPlanError::BoundsOutsideDomain { .. }),
+                "{rejected:?}: {err:?}"
+            );
+            assert!(err.to_string().contains("[-1, 12]"), "{rejected:?}: {err}");
         }
+        // Bounds inside the outer range that contain a valid integer code
+        // are accepted.
+        compile_mode((-1.0, 12.0)).expect("canonical mode bounds compile");
+        compile_mode((0.5, 1.5)).expect("bounds containing code 1 compile");
 
-        let plan = compile_one("DemandResponse", &["level"], &bounds).unwrap();
-        for raw in [-1.0, 5.0] {
-            let err = plan.prepare_row(&[raw], &mut prepared).unwrap_err();
-            assert!(err.to_string().contains("valid [0, 4] code"), "{err}");
-        }
+        let err = compile_one("DemandResponse", &["level"], &[(-1.0, 5.0)])
+            .expect_err("out-of-domain level bounds fail closed");
+        assert!(matches!(err, ActionPlanError::BoundsOutsideDomain { .. }));
+        assert!(err.to_string().contains("[0, 4]"), "{err}");
+
+        let err = compile_one(
+            "ReactiveSetpoint",
+            &["var", "release"],
+            &[(-1.0e6, 1.0e6), (0.5, 0.5)],
+        )
+        .expect_err("release bounds with no valid code fail closed");
+        assert!(matches!(err, ActionPlanError::BoundsOutsideDomain { .. }));
+        assert!(err.to_string().contains("{0, 1}"), "{err}");
     }
 
     /// Every discrete kind is validated the same way: a fractional value is
@@ -2422,17 +2900,18 @@ mod tests {
             "{err}"
         );
 
-        // Caller-declared bounds cannot widen the `{0, 1}` vocabulary.
-        let wide = compile_one(
+        // Caller-declared bounds cannot widen the `{0, 1}` vocabulary:
+        // the compiler refuses them before any row is prepared.
+        let err = compile_one(
             "ReactiveSetpoint",
             &["var", "release"],
             &[(-1.0e6, 1.0e6), (-10.0, 20.0)],
         )
-        .unwrap();
-        for raw in [-1.0, 2.0] {
-            let err = wide.prepare_row(&[250.0, raw], &mut prepared).unwrap_err();
-            assert!(err.to_string().contains("valid {0, 1} code"), "{err}");
-        }
+        .expect_err("out-of-domain release bounds fail closed");
+        assert!(
+            matches!(err, ActionPlanError::BoundsOutsideDomain { .. }),
+            "{err:?}"
+        );
     }
 
     /// The prepared row clamps continuous columns and copies discrete ones
@@ -2495,18 +2974,10 @@ mod tests {
         assert!(err.to_string().contains("action row length"), "{err}");
     }
 
-    /// An absent field takes its default, the legacy map builder's own.
+    /// Optional fields absent from a complete layout take their typed
+    /// defaults, and aliases resolve to the same canonical slot.
     #[test]
-    fn absent_fields_take_their_defaults() {
-        assert_eq!(
-            build_one("PowerSetpoint", &["reactive_power_var"], &[10.0]).unwrap(),
-            ControlSignal::PowerSetpoint {
-                active_power_w: 0.0,
-                reactive_power_var: Some(10.0),
-                min_soc: None,
-                max_soc: None,
-            }
-        );
+    fn absent_optional_fields_take_their_defaults() {
         assert_eq!(
             build_one("LoadFraction", &["load_fraction"], &[0.25]).unwrap(),
             ControlSignal::LoadFraction { fraction: 0.25 }
@@ -2520,63 +2991,97 @@ mod tests {
             }
         );
         assert_eq!(
-            build_one("SelfConsumption", &["ignored"], &[1.0]).unwrap(),
+            build_one("SelfConsumption", &["enabled"], &[1.0]).unwrap(),
             ControlSignal::SelfConsumption {
-                enabled: false,
+                enabled: true,
                 solar_only_charging: false,
+            }
+        );
+        assert_eq!(
+            build_one("PowerSetpoint", &["active_power_w"], &[10.0]).unwrap(),
+            ControlSignal::PowerSetpoint {
+                active_power_w: 10.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
             }
         );
     }
 
-    /// Alias precedence is by rank, not by column order: `heat_c` beats
-    /// `setpoint_c` whichever comes first, and `heating_setpoint_c` beats
-    /// both.
+    /// A missing required field and an unknown field both fail closed
+    /// instead of silently defaulting or being ignored.
     #[test]
-    fn alias_precedence_follows_the_legacy_or_else_chain() {
-        let plan_layout = layout(&[("EQ", "setpoint_c"), ("EQ", "heat_c")]);
-        let plan = ActionPlan::compile(
-            &plan_layout,
-            &signal_types(&[("EQ", "ThermalSetpoint")]),
-            &[(-1.0e6, 1.0e6), (-1.0e6, 1.0e6)],
-        )
-        .expect("the plan compiles");
-        let mut prepared = PreparedActionRow::new();
-        plan.prepare_row(&[18.0, 20.0], &mut prepared).unwrap();
-        plan.try_for_each_signal(&prepared, |_, signal| -> Result<(), String> {
-            assert_eq!(
-                signal,
-                ControlSignal::ThermalSetpoint {
-                    heating_setpoint_c: Some(20.0),
-                    cooling_setpoint_c: None,
-                    deadband_c: None,
-                },
-                "heat_c wins over setpoint_c regardless of column order"
-            );
-            Ok(())
-        })
-        .unwrap();
+    fn required_fields_reject_missing_and_unknown_fields() {
+        let err =
+            compile_one("PowerSetpoint", &["reactive_power_var"], &[(-1.0e6, 1.0e6)]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ActionPlanError::MissingField { ref field, .. } if field == "active_power_w"
+            ),
+            "{err:?}"
+        );
+        let err = compile_one("SelfConsumption", &["ignored"], &[(0.0, 1.0)]).unwrap_err();
+        assert!(
+            matches!(err, ActionPlanError::UnknownField { ref field, .. } if field == "ignored"),
+            "{err:?}"
+        );
+        // `reactive_power_var` alone never synthesizes a PowerSetpoint; the
+        // inference names ReactiveSetpoint, and `active_power_w` plus `var`
+        // fails closed on the unknown `var` field.
+        assert_eq!(
+            infer_signal_type(&["reactive_power_var".to_string()]).unwrap(),
+            "ReactiveSetpoint"
+        );
+        let err =
+            infer_signal_type(&["active_power_w".to_string(), "var".to_string()]).unwrap_err();
+        assert!(
+            matches!(err, ActionPlanError::UnknownField { ref field, .. } if field == "var"),
+            "{err:?}"
+        );
+    }
 
-        let plan_layout = layout(&[("EQ", "heat_c"), ("EQ", "heating_setpoint_c")]);
-        let plan = ActionPlan::compile(
-            &plan_layout,
-            &signal_types(&[("EQ", "ThermalSetpoint")]),
-            &[(-1.0e6, 1.0e6), (-1.0e6, 1.0e6)],
-        )
-        .expect("the plan compiles");
-        plan.prepare_row(&[20.0, 22.0], &mut prepared).unwrap();
-        plan.try_for_each_signal(&prepared, |_, signal| -> Result<(), String> {
-            assert_eq!(
-                signal,
-                ControlSignal::ThermalSetpoint {
-                    heating_setpoint_c: Some(22.0),
-                    cooling_setpoint_c: None,
-                    deadband_c: None,
-                },
-                "heating_setpoint_c wins over heat_c"
+    /// Two aliases of one canonical slot fail closed at compile; a single
+    /// alias resolves case-insensitively.
+    #[test]
+    fn duplicate_aliases_are_refused_and_single_aliases_resolve() {
+        for (fields, first, second) in [
+            (&["setpoint_c", "heat_c"][..], "setpoint_c", "heat_c"),
+            (
+                &["heating_setpoint_c", "setpoint_c"][..],
+                "heating_setpoint_c",
+                "setpoint_c",
+            ),
+        ] {
+            let plan_layout = layout(
+                &fields
+                    .iter()
+                    .map(|field| ("EQ", *field))
+                    .collect::<Vec<_>>(),
             );
-            Ok(())
-        })
-        .unwrap();
+            let bounds = vec![(-50.0, 80.0); fields.len()];
+            let err = ActionPlan::compile(
+                &plan_layout,
+                &signal_types(&[("EQ", "ThermalSetpoint")]),
+                &bounds,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ActionPlanError::DuplicateSlotAlias {
+                        equipment: ref eq,
+                        first: ref f,
+                        second: ref sec,
+                        canonical,
+                    } if eq == "EQ"
+                        && f == first
+                        && sec == second
+                        && canonical == "heating_setpoint_c"
+                ),
+                "{fields:?}: {err:?}"
+            );
+        }
 
         assert_eq!(
             build_one("ThermalSetpoint", &["Setpoint_C"], &[22.0]).unwrap(),
@@ -2686,7 +3191,7 @@ mod tests {
         ActionPlan::compile(
             &layout,
             &signal_types(&[("EQ", "ThermalSetpoint")]),
-            &[(-1.0e6, 1.0e6), (-1.0e6, 1.0e6)],
+            &[(0.1, 10.0), (-50.0, 80.0)],
         )
         .expect("a named setpoint carries the deadband");
     }
@@ -2726,7 +3231,7 @@ mod tests {
         let plan = ActionPlan::compile(
             &layout,
             &signal_types(&[("EQ", "ThermalSetpoint")]),
-            &[(-1.0e6, 1.0e6), (-1.0e6, 1.0e6)],
+            &[(0.1, 10.0), (-50.0, 80.0)],
         )
         .unwrap();
         let deadbands: Vec<&str> = plan
@@ -2744,7 +3249,7 @@ mod tests {
         let plan = ActionPlan::compile(
             &layout,
             &signal_types(&[("Zeta", "LoadFraction"), ("Alpha", "LoadFraction")]),
-            &[(-1.0e6, 1.0e6), (-1.0e6, 1.0e6)],
+            &[(0.0, 1.0), (0.0, 1.0)],
         )
         .unwrap();
         let mut prepared = PreparedActionRow::new();
@@ -2765,7 +3270,7 @@ mod tests {
         let plan = compile_one(
             "ThermalSetpoint",
             &["heat_c", "cool_c"],
-            &[(-50.0, 80.0); 2],
+            &[(-50.0, 80.0), (0.0, 60.0)],
         )
         .unwrap();
         let mut prepared = PreparedActionRow::new();
@@ -3541,5 +4046,641 @@ occupancy = 1.0
         assert_ne!(first.action_plan_id(), second.action_plan_id());
         assert_ne!(first.action_plan_id(), cloned.action_plan_id());
         assert_eq!(first.action_plan_id(), first.action_plan_id());
+    }
+    /// One row of the 15-`SignalKind` schema table.
+    struct SignalKindSchema {
+        kind: &'static str,
+        target: &'static str,
+        required: &'static str,
+        optional: &'static [&'static str],
+        fields: &'static [&'static str],
+        alias: Option<(&'static str, &'static str, &'static str)>,
+        missing_field: &'static str,
+        minimal_value: f64,
+        minimal_signal: Option<ControlSignal>,
+    }
+
+    fn signal_kind_schema_cases() -> Vec<SignalKindSchema> {
+        vec![
+            SignalKindSchema {
+                kind: "ThermalSetpoint",
+                target: "EQ",
+                required: "heating_setpoint_c",
+                optional: &["cooling_setpoint_c", "deadband_c"],
+                fields: &[
+                    "heating_setpoint_c",
+                    "heat_c",
+                    "setpoint_c",
+                    "cooling_setpoint_c",
+                    "cool_c",
+                    "deadband_c",
+                ],
+                alias: Some(("heating_setpoint_c", "heat_c", "heating_setpoint_c")),
+                missing_field: "heating_setpoint_c or cooling_setpoint_c",
+                minimal_value: 21.0,
+                minimal_signal: Some(ControlSignal::ThermalSetpoint {
+                    heating_setpoint_c: Some(21.0),
+                    cooling_setpoint_c: None,
+                    deadband_c: None,
+                }),
+            },
+            SignalKindSchema {
+                kind: "PowerSetpoint",
+                target: "EQ",
+                required: "active_power_w",
+                optional: &["reactive_power_var", "min_soc", "max_soc"],
+                fields: &["active_power_w", "reactive_power_var", "min_soc", "max_soc"],
+                alias: None,
+                missing_field: "active_power_w",
+                minimal_value: 100.0,
+                minimal_signal: Some(ControlSignal::PowerSetpoint {
+                    active_power_w: 100.0,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                }),
+            },
+            SignalKindSchema {
+                kind: "ReactiveSetpoint",
+                target: "EQ",
+                required: "var",
+                optional: &["release"],
+                fields: &["var", "reactive_power_var", "release"],
+                alias: Some(("var", "reactive_power_var", "var")),
+                missing_field: "var",
+                minimal_value: -250.0,
+                minimal_signal: Some(ControlSignal::ReactiveSetpoint { var: -250.0 }),
+            },
+            SignalKindSchema {
+                kind: "PowerLimit",
+                target: "EQ",
+                required: "max_power_w",
+                optional: &["ramp_rate_w_per_s"],
+                fields: &["max_power_w", "ramp_rate_w_per_s"],
+                alias: None,
+                missing_field: "max_power_w",
+                minimal_value: 5000.0,
+                minimal_signal: Some(ControlSignal::PowerLimit {
+                    max_power_w: 5000.0,
+                    ramp_rate_w_per_s: None,
+                }),
+            },
+            SignalKindSchema {
+                kind: "SOCTarget",
+                target: "EQ",
+                required: "target_soc",
+                optional: &["min_soc", "max_soc"],
+                fields: &["target_soc", "soc", "min_soc", "max_soc"],
+                alias: Some(("target_soc", "soc", "target_soc")),
+                missing_field: "target_soc",
+                minimal_value: 0.5,
+                minimal_signal: Some(ControlSignal::SOCTarget {
+                    target_soc: 0.5,
+                    min_soc: None,
+                    max_soc: None,
+                }),
+            },
+            SignalKindSchema {
+                kind: "LoadFraction",
+                target: "EQ",
+                required: "fraction",
+                optional: &[],
+                fields: &["fraction", "load_fraction"],
+                alias: Some(("fraction", "load_fraction", "fraction")),
+                missing_field: "fraction",
+                minimal_value: 0.5,
+                minimal_signal: Some(ControlSignal::LoadFraction { fraction: 0.5 }),
+            },
+            SignalKindSchema {
+                kind: "DutyCycle",
+                target: "EQ",
+                required: "on_fraction",
+                optional: &["period_s"],
+                fields: &["on_fraction", "duty_cycle", "period_s"],
+                alias: Some(("on_fraction", "duty_cycle", "on_fraction")),
+                missing_field: "on_fraction",
+                minimal_value: 0.5,
+                minimal_signal: Some(ControlSignal::DutyCycle {
+                    on_fraction: 0.5,
+                    period_s: None,
+                    component: None,
+                }),
+            },
+            SignalKindSchema {
+                kind: "HumiditySetpoint",
+                target: "EQ",
+                required: "target_rh",
+                optional: &["min_rh", "max_rh"],
+                fields: &["target_rh", "min_rh", "max_rh"],
+                alias: None,
+                missing_field: "target_rh",
+                minimal_value: 0.5,
+                minimal_signal: Some(ControlSignal::HumiditySetpoint {
+                    target_rh: 0.5,
+                    min_rh: None,
+                    max_rh: None,
+                }),
+            },
+            SignalKindSchema {
+                kind: "GridConnect",
+                target: "EQ",
+                required: "connected",
+                optional: &[],
+                fields: &["connected"],
+                alias: None,
+                missing_field: "connected",
+                minimal_value: 1.0,
+                minimal_signal: Some(ControlSignal::GridConnect { connected: true }),
+            },
+            SignalKindSchema {
+                kind: "SelfConsumption",
+                target: "EQ",
+                required: "enabled",
+                optional: &["solar_only_charging"],
+                fields: &["enabled", "solar_only_charging"],
+                alias: None,
+                missing_field: "enabled",
+                minimal_value: 1.0,
+                minimal_signal: Some(ControlSignal::SelfConsumption {
+                    enabled: true,
+                    solar_only_charging: false,
+                }),
+            },
+            SignalKindSchema {
+                kind: "ModeOverride",
+                target: "EQ",
+                required: "mode",
+                optional: &[],
+                fields: &["mode"],
+                alias: None,
+                missing_field: "mode",
+                minimal_value: 2.0,
+                minimal_signal: Some(ControlSignal::ModeOverride {
+                    mode: OperatingMode::Cooling,
+                }),
+            },
+            SignalKindSchema {
+                kind: "DemandResponse",
+                target: "EQ",
+                required: "level",
+                optional: &["duration_s", "duration_s_present"],
+                fields: &["level", "duration_s", "duration_s_present"],
+                alias: None,
+                missing_field: "level",
+                minimal_value: 2.0,
+                minimal_signal: Some(ControlSignal::DemandResponse {
+                    level: DRLevel::High,
+                    duration_s: None,
+                }),
+            },
+            SignalKindSchema {
+                kind: "UsageMultiplier",
+                target: "EQ",
+                required: "multiplier",
+                optional: &[],
+                fields: &["multiplier", "usage_multiplier"],
+                alias: Some(("multiplier", "usage_multiplier", "multiplier")),
+                missing_field: "multiplier",
+                minimal_value: 2.0,
+                minimal_signal: Some(ControlSignal::UsageMultiplier { multiplier: 2.0 }),
+            },
+            SignalKindSchema {
+                kind: "OccupancyMultiplier",
+                target: "@occupancy",
+                required: "occupancy_multiplier",
+                optional: &[],
+                fields: &["occupancy_multiplier", "multiplier"],
+                alias: Some(("occupancy_multiplier", "multiplier", "occupancy_multiplier")),
+                missing_field: "occupancy_multiplier",
+                minimal_value: 2.0,
+                minimal_signal: None,
+            },
+            SignalKindSchema {
+                kind: "NaturalVentilationOpenFraction",
+                target: "@natural_ventilation",
+                required: "open_fraction",
+                optional: &[],
+                fields: &["open_fraction", "natural_ventilation_open_fraction"],
+                alias: Some((
+                    "open_fraction",
+                    "natural_ventilation_open_fraction",
+                    "open_fraction",
+                )),
+                missing_field: "open_fraction",
+                minimal_value: 0.5,
+                minimal_signal: None,
+            },
+        ]
+    }
+
+    fn schema_field_bounds(field: &str) -> (f64, f64) {
+        if field.eq_ignore_ascii_case("deadband_c") {
+            (0.1, 10.0)
+        } else {
+            action_field_bounds(field)
+        }
+    }
+
+    /// Every one of the fifteen signal kinds validates its required field,
+    /// optional defaults, unknown fields, duplicate aliases, inference, and
+    /// direct-build required-field diagnostics through the same schema rules.
+    #[test]
+    fn all_fifteen_signal_kinds_share_the_strict_schema() {
+        let cases = signal_kind_schema_cases();
+        assert_eq!(cases.len(), 15);
+
+        for case in &cases {
+            let minimal_layout = layout(&[(case.target, case.required)]);
+            let types = signal_types(&[(case.target, case.kind)]);
+            let bounds = [schema_field_bounds(case.required)];
+            let plan = ActionPlan::compile(&minimal_layout, &types, &bounds)
+                .unwrap_or_else(|err| panic!("{} minimal layout: {err}", case.kind));
+            let mut prepared = PreparedActionRow::new();
+            plan.prepare_row(&[case.minimal_value], &mut prepared)
+                .unwrap_or_else(|err| panic!("{} minimal row: {err}", case.kind));
+            if let Some(expected) = &case.minimal_signal {
+                let mut built = None;
+                plan.try_for_each_signal(&prepared, |_, signal| -> Result<(), String> {
+                    built = Some(signal);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(built.as_ref(), Some(expected), "{}", case.kind);
+            } else if case.kind == "OccupancyMultiplier" {
+                assert_eq!(
+                    plan.signals[0].occupancy_multiplier(prepared.values()),
+                    2.0,
+                    "{}",
+                    case.kind
+                );
+            } else {
+                assert_eq!(
+                    plan.signals[0].natural_ventilation_override(prepared.values()),
+                    Some(0.5),
+                    "{}",
+                    case.kind
+                );
+            }
+
+            // Every optional field is recognized and compiles alongside the
+            // required field.
+            let mut optional_fields = vec![case.required];
+            optional_fields.extend(case.optional.iter().copied());
+            let optional_layout = layout(
+                &optional_fields
+                    .iter()
+                    .map(|field| (case.target, *field))
+                    .collect::<Vec<_>>(),
+            );
+            let optional_bounds: Vec<(f64, f64)> = optional_fields
+                .iter()
+                .map(|f| schema_field_bounds(f))
+                .collect();
+            ActionPlan::compile(&optional_layout, &types, &optional_bounds)
+                .unwrap_or_else(|err| panic!("{} optional fields: {err}", case.kind));
+
+            // An unknown field fails closed uniformly across all kinds.
+            let unknown_layout =
+                layout(&[(case.target, case.required), (case.target, "mystery_field")]);
+            let unknown_bounds = [schema_field_bounds(case.required), (0.0, 1.0)];
+            let err = ActionPlan::compile(&unknown_layout, &types, &unknown_bounds)
+                .expect_err("an unknown field must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    ActionPlanError::UnknownField { ref field,.. } if field == "mystery_field"
+                ),
+                "{}: {err:?}",
+                case.kind
+            );
+
+            // A case-variant duplicate of the required field is refused.
+            let duplicate_layout =
+                layout(&[(case.target, case.required), (case.target, case.required)]);
+            let duplicate_bounds = [schema_field_bounds(case.required); 2];
+            let err = ActionPlan::compile(&duplicate_layout, &types, &duplicate_bounds)
+                .expect_err("a duplicate field must fail closed");
+            assert!(
+                matches!(err, ActionPlanError::DuplicateFields { .. }),
+                "{}: {err:?}",
+                case.kind
+            );
+
+            if let Some((first, second, canonical)) = case.alias {
+                let alias_layout = layout(&[(case.target, first), (case.target, second)]);
+                let alias_bounds = [schema_field_bounds(first), schema_field_bounds(second)];
+                let err = ActionPlan::compile(&alias_layout, &types, &alias_bounds)
+                    .expect_err("duplicate aliases must fail closed");
+                match &err {
+                    ActionPlanError::DuplicateSlotAlias {
+                        equipment,
+                        first: got_first,
+                        second: got_second,
+                        canonical: got_canonical,
+                    } => {
+                        assert_eq!(equipment, case.target);
+                        assert_eq!(got_first, first);
+                        assert_eq!(got_second, second);
+                        assert_eq!(*got_canonical, canonical);
+                    }
+                    other => panic!("{}: expected DuplicateSlotAlias, got {other:?}", case.kind),
+                }
+            }
+
+            // A direct build with no fields names the missing required field
+            // for every kind, including the dwelling-only targets.
+            let err = build_control_signal(case.kind, &[])
+                .expect_err("an empty direct build must name the missing field");
+            assert!(
+                matches!(
+                    err,
+                    ActionPlanError::MissingField { ref field, .. } if field == case.missing_field
+                ),
+                "{}: {err:?}",
+                case.kind
+            );
+
+            // Inference from the required field names the same kind.
+            assert_eq!(
+                infer_signal_type(&[case.required.to_string()]).unwrap(),
+                case.kind,
+                "{}",
+                case.kind
+            );
+        }
+    }
+
+    /// Every schema field has exactly one explicit bounds entry, the table is
+    /// alphabetically sorted, and every default endpoint lies inside the
+    /// field's canonical numeric domain.
+    #[test]
+    fn every_schema_field_has_a_domain_valid_bounds_entry() {
+        let entries = action_field_bounds_entries();
+        assert!(
+            entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "the bounds table must be alphabetically sorted and unique"
+        );
+        let table_fields: BTreeSet<&str> = entries.iter().map(|(field, _)| *field).collect();
+
+        let mut schema_fields = BTreeSet::new();
+        for case in signal_kind_schema_cases() {
+            for field in case.fields {
+                assert!(
+                    !field.eq_ignore_ascii_case("deadband_c") || case.kind == "ThermalSetpoint"
+                );
+                if field.eq_ignore_ascii_case("deadband_c") {
+                    continue;
+                }
+                schema_fields.insert(*field);
+                let &(_, (low, high)) = entries
+                    .iter()
+                    .find(|(known, _)| known.eq_ignore_ascii_case(field))
+                    .unwrap_or_else(|| panic!("{} has no explicit bounds entry", field));
+                assert!(low.is_finite() && high.is_finite(), "{field}");
+                let slot = slot_for(SignalKind::parse(case.kind).unwrap(), &field.to_lowercase())
+                    .unwrap_or_else(|| panic!("{}.{field} has no slot", case.kind));
+                if let Some(discrete) = DiscreteKind::for_slot(slot) {
+                    let (outer_low, outer_high) = discrete.outer_range();
+                    assert!(low >= outer_low && high <= outer_high, "{field}");
+                    assert!(
+                        validate_discrete_bounds(discrete, "EQ", field, low, high).is_ok(),
+                        "{field}"
+                    );
+                } else {
+                    let domain = slot_domain(slot);
+                    assert!(
+                        domain.contains(low) && domain.contains(high),
+                        "{field}: ({low}, {high}) outside {}",
+                        domain.description()
+                    );
+                }
+            }
+        }
+        assert_eq!(schema_fields, table_fields);
+    }
+
+    #[test]
+    fn custom_continuous_bounds_must_lie_within_the_numeric_domain() {
+        for (kind, field, bounds, expected_domain) in [
+            (
+                "ThermalSetpoint",
+                "heating_setpoint_c",
+                (-50.0, 101.0),
+                "[-50, 100]",
+            ),
+            ("ThermalSetpoint", "cool_c", (-50.0, 80.0), "[0, 60]"),
+            ("PowerLimit", "max_power_w", (-1.0, 100.0), "non-negative"),
+            ("SOCTarget", "target_soc", (0.0, 1.1), "[0, 1]"),
+            ("UsageMultiplier", "multiplier", (-0.1, 2.0), "non-negative"),
+        ] {
+            let err = compile_one(kind, &[field], &[bounds])
+                .expect_err("a continuous bound outside its domain must fail closed");
+            match err {
+                ActionPlanError::BoundsOutsideDomain {
+                    field: ref got,
+                    domain,
+                    ..
+                } => {
+                    assert_eq!(got, field);
+                    assert!(domain.contains(expected_domain), "{kind}.{field}: {domain}");
+                    assert!(err.to_string().contains(expected_domain), "{err}");
+                }
+                other => panic!("{kind}.{field}: expected BoundsOutsideDomain, got {other:?}"),
+            }
+        }
+        // The canonical endpoints themselves are accepted.
+        compile_one("ThermalSetpoint", &["heat_c"], &[(-50.0, 100.0)]).unwrap();
+        compile_one("ThermalSetpoint", &["cool_c"], &[(0.0, 60.0)]).unwrap();
+    }
+
+    #[test]
+    fn natural_ventilation_bounds_report_the_domain_and_keep_release() {
+        let compile_nv = |bounds: (f64, f64)| {
+            ActionPlan::compile(
+                &layout(&[("@natural_ventilation", "open_fraction")]),
+                &signal_types(&[("@natural_ventilation", "NaturalVentilationOpenFraction")]),
+                &[bounds],
+            )
+        };
+        for accepted in [(-1.0, 1.0), (-1.0, 0.0), (0.0, 1.0)] {
+            compile_nv(accepted).expect("the release-enabled or ordinary bounds compile");
+        }
+        for rejected in [(-0.5, 1.0), (-1.0, 1.1), (-2.0, 1.0), (0.0, 1.1)] {
+            let err = compile_nv(rejected).expect_err("invalid natural-ventilation bounds");
+            assert!(
+                matches!(err, ActionPlanError::BoundsOutsideDomain { .. }),
+                "{rejected:?}: {err:?}"
+            );
+            assert!(err.to_string().contains("@natural_ventilation"), "{err}");
+            assert!(err.to_string().contains("[0, 1]"), "{err}");
+        }
+    }
+
+    #[test]
+    fn direct_signal_builder_shares_the_strict_schema_and_numeric_validation() {
+        assert_eq!(
+            build_control_signal(
+                "ReactiveSetpoint",
+                &[("reactive_power_var".to_string(), -250.0)]
+            )
+            .unwrap(),
+            ControlSignal::ReactiveSetpoint { var: -250.0 }
+        );
+        let err = build_control_signal(
+            "ReactiveSetpoint",
+            &[("var".to_string(), f64::NAN), ("release".to_string(), 1.0)],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("var must be finite"), "{err}");
+
+        let err = build_control_signal(
+            "PowerSetpoint",
+            &[
+                ("active_power_w".to_string(), 100.0),
+                ("release".to_string(), 1.0),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ActionPlanError::UnknownField { ref field, .. } if field == "release"),
+            "{err:?}"
+        );
+
+        let err = build_control_signal(
+            "PowerSetpoint",
+            &[
+                ("active_power_w".to_string(), 100.0),
+                ("var".to_string(), 1.0),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ActionPlanError::UnknownField { ref field, .. } if field == "var"),
+            "{err:?}"
+        );
+
+        let err = build_control_signal(
+            "ReactiveSetpoint",
+            &[("var".to_string(), 1.0), ("VAR".to_string(), 2.0)],
+        )
+        .unwrap_err();
+        assert!(matches!(err, ActionPlanError::DuplicateFields { .. }));
+
+        let err = build_control_signal(
+            "ThermalSetpoint",
+            &[
+                ("heat_c".to_string(), 20.0),
+                ("heating_setpoint_c".to_string(), 21.0),
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(err, ActionPlanError::DuplicateSlotAlias { .. }));
+
+        let err = build_control_signal(
+            "DemandResponse",
+            &[
+                ("level".to_string(), 1.0),
+                ("duration_s_present".to_string(), 1.0),
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ActionPlanError::DurationPresentWithoutDuration { .. }
+        ));
+    }
+
+    #[test]
+    fn direct_signal_builder_rejects_values_outside_field_domains() {
+        for (signal_type, fields) in [
+            ("GridConnect", vec![("connected", -0.1)]),
+            ("SelfConsumption", vec![("enabled", 1.1)]),
+            (
+                "SelfConsumption",
+                vec![("enabled", 1.0), ("solar_only_charging", -0.1)],
+            ),
+            (
+                "DemandResponse",
+                vec![
+                    ("level", 1.0),
+                    ("duration_s", -1.0),
+                    ("duration_s_present", 0.0),
+                ],
+            ),
+        ] {
+            let values: Vec<(String, f64)> = fields
+                .into_iter()
+                .map(|(field, value)| (field.to_string(), value))
+                .collect();
+            let err = build_control_signal(signal_type, &values).expect_err(
+                "every declared field must satisfy its domain, even when the built signal drops it",
+            );
+            assert!(
+                matches!(err, ActionPlanError::InvalidSignal { .. }),
+                "{signal_type} {values:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn discrete_action_validation_and_inference_hold_the_domain() {
+        validate_discrete_action("ModeOverride", "mode", 2.0).unwrap();
+        validate_discrete_action("ModeOverride", "heat_c", 2.5).unwrap();
+        let err = validate_discrete_action("ModeOverride", "mode", 2.5).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("mode action must be an exact integer")
+        );
+        let err = validate_discrete_action("ModeOverride", "mode", 13.0).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("mode action 13 is outside [-1, 12]")
+        );
+        let err =
+            validate_discrete_action("DemandResponse", "duration_s_present", 2.0).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("duration_s_present action 2 is outside [0, 1]")
+        );
+        let err = validate_discrete_action("ReactiveSetpoint", "release", 0.5).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("release action must be an exact integer")
+        );
+
+        assert_eq!(
+            infer_signal_type(&["reactive_power_var".to_string()]).unwrap(),
+            "ReactiveSetpoint"
+        );
+        assert_eq!(
+            infer_signal_type(&["reactive_power_var".to_string(), "release".to_string()]).unwrap(),
+            "ReactiveSetpoint"
+        );
+        let err = infer_signal_type(&["min_soc".to_string(), "max_soc".to_string()]).unwrap_err();
+        assert!(
+            matches!(err, ActionPlanError::MissingField { ref field, .. } if field == "target_soc"),
+            "{err:?}"
+        );
+        let err = infer_signal_type(&["release".to_string()]).unwrap_err();
+        assert!(
+            matches!(err, ActionPlanError::MissingField { ref field, .. } if field == "var"),
+            "{err:?}"
+        );
+        let err = infer_signal_type(&["duration_s".to_string()]).unwrap_err();
+        assert!(
+            matches!(err, ActionPlanError::MissingField { ref field, .. } if field == "level"),
+            "{err:?}"
+        );
+        let err =
+            infer_signal_type(&["active_power_w".to_string(), "var".to_string()]).unwrap_err();
+        assert!(
+            matches!(err, ActionPlanError::UnknownField { ref field, .. } if field == "var"),
+            "{err:?}"
+        );
+        let err = infer_signal_type(&[]).unwrap_err();
+        assert!(matches!(
+            err,
+            ActionPlanError::UnsupportedActionFields { .. }
+        ));
     }
 }

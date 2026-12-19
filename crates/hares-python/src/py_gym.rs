@@ -7,7 +7,10 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
-use hares_core::action_plan::NAT_VENT_RELEASE;
+use hares_core::action_plan::{
+    NAT_VENT_RELEASE, action_field_bounds, action_field_bounds_entries, build_control_signal,
+    infer_signal_type, validate_discrete_action,
+};
 use hares_core::{ActionPlan, ActionRowError, PreparedActionRow};
 
 use hares_types::panic_hook::{self, PanicHookGuard};
@@ -15,7 +18,7 @@ use pyo3::Python;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyListMethods, PyMapping, PyMappingMethods};
 use rayon::iter::Either;
 use rayon::prelude::*;
 
@@ -184,55 +187,6 @@ unsafe impl Send for SendDwellingPtr {}
 )]
 unsafe impl Sync for SendDwellingPtr {}
 
-/// The engine's declared action-field bounds: one `(low, high)` pair per
-/// named field. This is the canonical table: the gym's action space is
-/// built from it, every clip path clamps to it, and the gym's Python-side
-/// table is pinned to it in both directions.
-fn field_bounds_entries() -> &'static [(&'static str, (f64, f64))] {
-    &[
-        ("connected", (0.0, 1.0)),
-        ("cool_c", (-50.0, 80.0)),
-        ("cooling_setpoint_c", (-50.0, 80.0)),
-        ("duration_s", (0.0, 1.0e6)),
-        ("duration_s_present", (0.0, 1.0)),
-        ("duty_cycle", (0.0, 1.0)),
-        ("enabled", (0.0, 1.0)),
-        ("fraction", (0.0, 1.0)),
-        ("heat_c", (-50.0, 80.0)),
-        ("heating_setpoint_c", (-50.0, 80.0)),
-        ("level", (0.0, 4.0)),
-        ("load_fraction", (0.0, 1.0)),
-        ("max_rh", (0.0, 1.0)),
-        ("max_soc", (0.0, 1.0)),
-        ("min_rh", (0.0, 1.0)),
-        ("min_soc", (0.0, 1.0)),
-        ("mode", (-1.0, 12.0)),
-        ("multiplier", (0.0, 1.0e6)),
-        ("natural_ventilation_open_fraction", (0.0, 1.0)),
-        ("occupancy_multiplier", (0.0, 1.0e6)),
-        ("on_fraction", (0.0, 1.0)),
-        ("open_fraction", (0.0, 1.0)),
-        ("release", (0.0, 1.0)),
-        ("setpoint_c", (-50.0, 80.0)),
-        ("soc", (0.0, 1.0)),
-        ("solar_only_charging", (0.0, 1.0)),
-        ("target_rh", (0.0, 1.0)),
-        ("target_soc", (0.0, 1.0)),
-        ("usage_multiplier", (0.0, 1.0e6)),
-        ("var", (-1.0e6, 1.0e6)),
-    ]
-}
-
-/// The declared bounds of one action field, the table the gym's action
-/// space is built from and every clip path clamps to.
-fn field_bounds(field: &str) -> (f64, f64) {
-    let name = field.to_lowercase();
-    field_bounds_entries()
-        .iter()
-        .find(|(known, _)| *known == name)
-        .map_or((-1.0e6, 1.0e6), |(_, bounds)| *bounds)
-}
-
 /// Clamp each action value to its column's bounds pair and count the clamped
 /// values. The counting is unconditional: a run's health carries the clamp
 /// count in every build profile.
@@ -276,7 +230,7 @@ fn resolve_action_bounds(
             {
                 Ok((NAT_VENT_RELEASE, 1.0))
             } else {
-                Ok(field_bounds(field))
+                Ok(action_field_bounds(field))
             }
         })
         .collect()
@@ -1353,23 +1307,55 @@ pub fn clip_action_py(
     Ok(values)
 }
 
-/// The declared bounds of one action field, so the gym's Python-side table
-/// can be pinned against this one.
+/// The declared bounds of one action field, the canonical core table's
+/// lookup.
 #[pyfunction(name = "field_bounds")]
 #[pyo3(signature = (field))]
 pub fn field_bounds_py(field: &str) -> (f64, f64) {
-    field_bounds(field)
+    action_field_bounds(field)
 }
 
-/// The engine's whole declared action-field bounds table, so the gym's
-/// Python-side table can be pinned against this one in both directions:
-/// growth on either side fails the pin.
+/// The engine's whole declared action-field bounds table, exposed to Python
+/// callers from the same canonical table as [`field_bounds_py`].
 #[pyfunction(name = "field_bounds_table")]
 pub fn field_bounds_table_py() -> HashMap<String, (f64, f64)> {
-    field_bounds_entries()
+    action_field_bounds_entries()
         .iter()
         .map(|(field, bounds)| (field.to_string(), *bounds))
         .collect()
+}
+
+/// Infer one signal kind from a layout's field set and validate its schema.
+#[pyfunction(name = "infer_signal_type")]
+#[pyo3(signature = (fields))]
+pub fn infer_signal_type_py(fields: Vec<String>) -> PyResult<&'static str> {
+    infer_signal_type(&fields).map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
+/// Validate a raw discrete action column before any continuous clipping.
+#[pyfunction(name = "validate_discrete_action")]
+#[pyo3(signature = (signal_type, field, value))]
+pub fn validate_discrete_action_py(signal_type: &str, field: &str, value: f64) -> PyResult<()> {
+    validate_discrete_action(signal_type, field, value)
+        .map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
+/// Build a typed `ControlSignal` from a signal type name and field values
+/// through the same native builder the compiled action plan uses.
+#[pyfunction(name = "build_control_signal")]
+#[pyo3(signature = (signal_type, values))]
+pub fn build_control_signal_py(
+    signal_type: &str,
+    values: &Bound<'_, PyMapping>,
+) -> PyResult<crate::py_control::PyControlSignal> {
+    let mut pairs = Vec::with_capacity(values.len()?);
+    for item in values.items()?.iter() {
+        pairs.push(item.extract::<(String, f64)>()?);
+    }
+    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+    let signal = build_control_signal(signal_type, &pairs)
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    Ok(crate::py_control::PyControlSignal { signal })
 }
 
 #[cfg(test)]
@@ -2261,12 +2247,75 @@ mod tests {
         let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        assert!(!field_bounds_entries().is_empty(), "the table is not empty");
-        for (field, bounds) in field_bounds_entries() {
-            assert_eq!(field_bounds(field), *bounds, "{field}");
-            assert_eq!(field_bounds(&field.to_uppercase()), *bounds, "{field}");
+        assert!(
+            !action_field_bounds_entries().is_empty(),
+            "the table is not empty"
+        );
+        for (field, bounds) in action_field_bounds_entries() {
+            assert_eq!(action_field_bounds(field), *bounds, "{field}");
+            assert_eq!(
+                action_field_bounds(&field.to_uppercase()),
+                *bounds,
+                "{field}"
+            );
         }
-        assert_eq!(field_bounds("mystery_field"), (-1.0e6, 1.0e6));
+        assert_eq!(action_field_bounds("mystery_field"), (-1.0e6, 1.0e6));
+    }
+
+    /// The thin Python schema wrappers delegate to the canonical core:
+    /// inference, discrete validation, and strict signal building all map
+    /// core errors to `ValueError`.
+    #[test]
+    fn schema_helper_wrappers_delegate_to_the_core() {
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Python::attach(|py| {
+            assert_eq!(
+                infer_signal_type_py(vec!["reactive_power_var".to_string()]).unwrap(),
+                "ReactiveSetpoint"
+            );
+            let err = validate_discrete_action_py("ModeOverride", "mode", 2.5).unwrap_err();
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(
+                err.value(py)
+                    .to_string()
+                    .contains("must be an exact integer"),
+                "{}",
+                err.value(py)
+            );
+
+            let values = PyDict::new(py);
+            values.set_item("active_power_w", 100.0).unwrap();
+            values.set_item("min_soc", 0.1).unwrap();
+            let signal = build_control_signal_py(
+                "PowerSetpoint",
+                values.as_any().cast::<PyMapping>().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                signal.signal,
+                ControlSignal::PowerSetpoint {
+                    active_power_w: 100.0,
+                    reactive_power_var: None,
+                    min_soc: Some(0.1),
+                    max_soc: None,
+                }
+            );
+            let values = PyDict::new(py);
+            values.set_item("reactive_power_var", 1.0).unwrap();
+            let err = build_control_signal_py(
+                "PowerSetpoint",
+                values.as_any().cast::<PyMapping>().unwrap(),
+            )
+            .unwrap_err();
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(
+                err.value(py).to_string().contains("active_power_w"),
+                "{}",
+                err.value(py)
+            );
+        });
     }
 
     // -----------------------------------------------------------------------

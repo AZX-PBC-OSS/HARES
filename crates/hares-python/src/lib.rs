@@ -308,6 +308,9 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_gym::clip_action_py, m)?)?;
     m.add_function(wrap_pyfunction!(py_gym::field_bounds_py, m)?)?;
     m.add_function(wrap_pyfunction!(py_gym::field_bounds_table_py, m)?)?;
+    m.add_function(wrap_pyfunction!(py_gym::infer_signal_type_py, m)?)?;
+    m.add_function(wrap_pyfunction!(py_gym::validate_discrete_action_py, m)?)?;
+    m.add_function(wrap_pyfunction!(py_gym::build_control_signal_py, m)?)?;
     m.add_function(wrap_pyfunction!(py_catalogue::metrics_from_table, m)?)?;
     m.add_function(wrap_pyfunction!(py_result::build_info, m)?)?;
     m.add_function(wrap_pyfunction!(py_inputs::defaults_dir, m)?)?;

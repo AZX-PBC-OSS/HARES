@@ -324,7 +324,7 @@ def test_vec_env_refuses_a_fleet_whose_deadband_bounds_differ():
 
 
 def test_deadband_action_without_a_setpoint_field_is_rejected():
-    with pytest.raises(ValueError, match="no setpoint field"):
+    with pytest.raises(ValueError, match="names no setpoint"):
         sorted_action_layout({"HVAC": ["deadband_c"]})
     layout, _ = sorted_action_layout({"HVAC": ["deadband_c", "heat_c"]})
     assert [f for _, f in layout] == ["deadband_c", "heat_c"]
@@ -366,10 +366,15 @@ def test_infer_signal_type_covers_the_expanded_vocabulary():
         == "DemandResponse"
     )
     # A real power field still names the power setpoint, whose SOC window
-    # rides the same columns; the legacy inference is unchanged.
+    # rides the same columns; the reactive alias alone infers the reactive
+    # setpoint instead of synthesizing a zero active power.
     assert _infer_signal_type(["active_power_w", "min_soc", "max_soc"]) == "PowerSetpoint"
-    assert _infer_signal_type(["reactive_power_var"]) == "PowerSetpoint"
-    assert _infer_signal_type(["min_soc", "max_soc"]) == "SOCTarget"
+    assert _infer_signal_type(["reactive_power_var"]) == "ReactiveSetpoint"
+    assert _infer_signal_type(["active_power_w", "reactive_power_var"]) == "PowerSetpoint"
+    with pytest.raises(ValueError, match='requires a "target_soc" field'):
+        _infer_signal_type(["min_soc", "max_soc"])
+    with pytest.raises(ValueError, match="unsupported PowerSetpoint field"):
+        _infer_signal_type(["active_power_w", "var"])
 
 
 def test_reactive_release_layout_uses_the_var_alias():
@@ -2553,33 +2558,34 @@ def test_vec_gym_rejects_bare_string_observation_fields():
 
 
 # ---------------------------------------------------------------------------
-# Action bounds: the engine's table is the canonical one, the Python-side
-# table pins it, and clamped actions are counted in every build.
+# Action bounds: the engine's table is the canonical one, the Python lookup
+# delegates to it, and clamped actions are counted in every build.
 # ---------------------------------------------------------------------------
 
 
 def test_python_action_bounds_match_the_engine():
-    """The engine's exposed bounds table and the Python-side table name the
-    same fields with the same bounds in both directions, so growth on
-    either side fails the pin, and both fall through to the same broad
-    bounds for a field neither names, case-insensitively."""
+    """Every engine table entry round-trips through the Python lookup, and
+    both lookups fall through to the same broad bounds for an unknown field,
+    case-insensitively. The core schema suite owns table completeness."""
     from hares._hares import field_bounds as rust_field_bounds
     from hares._hares import field_bounds_table as rust_field_bounds_table
-    from hares.rl.gym_env import _ACTION_FIELD_BOUNDS
 
     engine_table = rust_field_bounds_table()
     assert engine_table, "the engine's table must not be empty"
     for field, engine in engine_table.items():
         python = field_bounds(field)
         assert python == engine, f"{field}: python {python}, engine {engine}"
-    for field, python in _ACTION_FIELD_BOUNDS.items():
-        engine = rust_field_bounds(field)
-        assert engine == python, f"{field}: engine {engine}, python {python}"
     for name in ("HEAT_C", "Mystery_Field"):
         assert field_bounds(name) == rust_field_bounds(name), name
     # The reactive release is a 0/1 flag: its space must not fall through to
     # the broad range, or an agent could sample a value the plan must refuse.
     assert field_bounds("release") == (0.0, 1.0)
+    assert field_bounds("cool_c") == (0.0, 60.0)
+    assert field_bounds("cooling_setpoint_c") == (0.0, 60.0)
+    for field in ("max_power_w", "ramp_rate_w_per_s", "period_s"):
+        assert field_bounds(field) == (0.0, 1.0e6), field
+    assert field_bounds("active_power_w") == (-1.0e6, 1.0e6)
+    assert field_bounds("reactive_power_var") == (-1.0e6, 1.0e6)
 
 
 _REPORTED_CONFIG = GymDwellingConfig(
@@ -4165,12 +4171,12 @@ def test_vec_env_failed_row_error_msg_and_exception_match_across_all_paths(
 
 
 def test_single_env_rejects_invalid_row_atomically_without_mutating_earlier_equipment():
-    """When a later equipment signal in an action row fails validation,
-    DwellingGymEnv._apply_action leaves earlier equipment in the same row
-    untouched (no stale queued control on the dwelling)."""
+    """When a later equipment signal in an action row fails cross-column
+    validation, DwellingGymEnv._apply_action leaves earlier equipment in the
+    same row untouched (no stale queued control on the dwelling)."""
     action_config = {
         "Electric Resistance Water Heater": ["setpoint_c"],
-        "Gas Furnace": ["cool_c"],
+        "Gas Furnace": ["cool_c", "deadband_c", "heat_c"],
     }
     env = DwellingGymEnv(
         config=_DWELLING_CONFIG,
@@ -4197,27 +4203,29 @@ def test_single_env_rejects_invalid_row_atomically_without_mutating_earlier_equi
     control_env.reset(seed=0)
     witness_env.reset(seed=0)
 
-    # Confirm alphabetical dispatch order: water heater precedes Gas Furnace.
+    # Confirm alphabetical dispatch order: water heater precedes Gas Furnace,
+    # and the furnace's fields sort cool_c, deadband_c, heat_c.
     assert env._action_layout == [
         ("Electric Resistance Water Heater", "setpoint_c"),
         ("Gas Furnace", "cool_c"),
+        ("Gas Furnace", "deadband_c"),
+        ("Gas Furnace", "heat_c"),
     ]
 
     # Positive witness: raising the water heater setpoint to 75 C turns on the
     # resistance element on step 1, observably changing its electric power
     # relative to the uncontrolled twin.
-    witness_env.step(np.array([75.0, 24.0], dtype=np.float64))
+    witness_env.step(np.array([75.0, 23.0, 1.0, 21.0], dtype=np.float64))
     witness_wh_power = next(
         eq.core_output.electric_w
         for eq in witness_env.dwelling.equipment()
         if eq.name == "Electric Resistance Water Heater"
     )
 
-    # Bad row: valid water-heater setpoint followed by an out-of-range cooling
-    # setpoint (70 C passes (-50, 80) action bounds but fails ThermalSetpoint
-    # validation inside check_control).
-    bad_action = np.array([75.0, 70.0], dtype=np.float64)
-    with pytest.raises(ValueError, match="cooling_setpoint_c"):
+    # Bad row: valid water-heater setpoint followed by a cross-column invalid
+    # furnace tuple: cooling 23 C minus heating 21 C is 2 C, below deadband 4 C.
+    bad_action = np.array([75.0, 23.0, 4.0, 21.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="deadband_c"):
         env.step(bad_action)
 
     assert env.dwelling.telemetry().timestep_index == 0
@@ -4249,6 +4257,85 @@ def test_single_env_rejects_invalid_row_atomically_without_mutating_earlier_equi
         == struct.pack("<d", uncontrolled["net_electric_power_w"])
     )
 
+@pytest.mark.parametrize("path", ["single", "vec_fast", "vec_legacy", "vec_pure"])
+def test_cross_column_invalid_tuple_is_refused_atomically_across_dispatch_paths(
+    monkeypatch: pytest.MonkeyPatch, path: str
+):
+    """A cross-column invalid tuple is refused before stepping, clamp
+    counting, replay recording, or equipment mutation on every RL dispatch
+    path: DwellingGymEnv, VecDwellingGymEnv's compiled and legacy native
+    paths, and its pure-Python fallback."""
+    action_config = {"Gas Furnace": ["cool_c", "deadband_c", "heat_c"]}
+    action = np.array([23.0, 4.0, 21.0], dtype=np.float64)
+    if path == "single":
+        env = DwellingGymEnv(
+            config=_DWELLING_CONFIG,
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+        dwelling = env.dwelling
+        before_state = bytes(dwelling.save_state())
+        with pytest.raises(ValueError, match="deadband_c"):
+            env.step(action)
+    else:
+        import hares.rl.vec_env as vec_module
+
+        dwelling = _make_dwelling(seed=0)
+        env = VecDwellingGymEnv(
+            dwellings=[dwelling],
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+        if path == "vec_legacy":
+            _watch_legacy_batch_step(monkeypatch)
+        elif path == "vec_pure":
+            monkeypatch.setattr(vec_module, "rust_batch_step", None)
+        before_state = bytes(dwelling.save_state())
+        with pytest.raises(ValueError, match="deadband_c"):
+            env.step(action.reshape(1, -1))
+    assert dwelling.telemetry().timestep_index == 0
+    assert dwelling.health().clamped_actions == 0
+    assert bytes(dwelling.save_state()) == before_state
+
+
+@pytest.mark.parametrize(
+    "action_config",
+    [
+        {"Gas Furnace": ["heat_c", "heat_c"]},
+        {"Gas Furnace": ["heat_c", "release"]},
+        {"Gas Furnace": ["duration_s"]},
+        {"Gas Furnace": ["active_power_w", "var"]},
+        {"@occupancy": ["occupancy_multiplier", "multiplier"]},
+    ],
+    ids=["duplicate-field", "unknown-release", "missing-level", "unknown-var", "duplicate-alias"],
+)
+def test_scalar_and_vector_constructors_reject_identical_static_layout_faults(
+    action_config: dict[str, list[str]],
+):
+    """DwellingGymEnv compiles an ActionPlan like VecDwellingGymEnv, so both
+    constructors reject the same static layout faults up front with the same
+    message."""
+    with pytest.raises(ValueError) as single_error:
+        DwellingGymEnv(
+            config=_DWELLING_CONFIG,
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+    with pytest.raises(ValueError) as vector_error:
+        VecDwellingGymEnv(
+            dwellings=[_make_dwelling(seed=0)],
+            observation_fields=_OBS_FIELDS,
+            action_space_config=action_config,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+    assert str(single_error.value) == str(vector_error.value)
 
 _RESERVED_ACTION_CONFIG: dict[str, list[str]] = {
     "@plug_loads": ["multiplier"],

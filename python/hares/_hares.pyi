@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime
 from abc import abstractmethod
-from collections.abc import Buffer, Callable, Iterator, Sequence
+from collections.abc import Buffer, Callable, Iterator, Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, Never, overload
@@ -5517,12 +5517,15 @@ class ActionPlan:
     keys, unknown signal types and unknown reserved targets, a ``deadband_c``
     column with no setpoint, an unknown ``ReactiveSetpoint`` field, a
     ``release`` column on any signal kind other than ``ReactiveSetpoint``, a
-    ``ReactiveSetpoint`` without its ``var`` column, a missing required column,
-    a ``duration_s_present`` without a ``duration_s``, malformed bounds,
-    non-negative multiplier bounds, and operable-window bounds inside ``[0, 1]``
-    or release-enabled ``low == -1.0`` with ``0.0 <= high <= 1.0``) and raises
-    ``ValueError`` on the first fault. A compiled plan is immutable and can be
-    reused for every step of an episode."""
+    ``ReactiveSetpoint`` without its ``var`` column, a missing required column
+    for any of the fifteen signal kinds, duplicate aliases of one canonical
+    slot, an unknown field on any signal kind, a ``duration_s_present``
+    without a ``duration_s``, malformed bounds, continuous bounds outside the
+    field's numeric domain, and discrete bounds outside the canonical code
+    range or containing no valid code, including operable-window bounds inside
+    ``[0, 1]`` or release-enabled ``low == -1.0`` with ``0.0 <= high <= 1.0``)
+    and raises ``ValueError`` on the first fault. A compiled plan is immutable
+    and can be reused for every step of an episode."""
 
     MODE_RELEASE: float
     """The action value (``-1.0``) that releases a stored mode override."""
@@ -5635,9 +5638,26 @@ def clip_action(
 def field_bounds(field: str) -> tuple[float, float]: ...
 
 # field_bounds_table: the engine's whole declared action-field bounds
-# table, one (low, high) pair per named field, the table the gym's
-# Python-side table is pinned against in both directions.
+# table, one (low, high) pair per named non-dynamic field, exposed through
+# the same canonical table as field_bounds.
 def field_bounds_table() -> dict[str, tuple[float, float]]: ...
+
+# infer_signal_type: infer one signal kind from a layout's field set and
+# validate that field set's required/unknown/alias schema, raising ValueError
+# on the first fault.
+def infer_signal_type(fields: Sequence[str]) -> str: ...
+
+# validate_discrete_action: validate a raw discrete action column as an exact
+# integer code in its canonical vocabulary before continuous clipping, raising
+# ValueError when it is fractional or out of range.
+def validate_discrete_action(signal_type: str, field: str, value: float) -> None: ...
+
+# build_control_signal: build a typed ControlSignal from a signal type name and
+# field values through the engine's shared builder and strict schema, raising
+# ValueError on a missing, unknown, duplicate, or out-of-domain field.
+def build_control_signal(
+    signal_type: str, values: Mapping[str, float]
+) -> ControlSignal: ...
 
 # ---------------------------------------------------------------------------
 # Catalogue / metrics from a table

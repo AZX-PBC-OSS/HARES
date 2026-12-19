@@ -1035,26 +1035,63 @@ through the extension's batch entrypoints: the precompiled
 `batch_step` outside them; the vector class is a
 `gymnasium.vector.VectorEnv`, the per-env spaces on
 `single_observation_space`/`single_action_space`, so the standard vector
-wrappers compose). Both paths clip each continuous action value to the
-declared bounds of its column before the value reaches the dwelling, and
-the clipped values are counted on the acting dwelling's run health in every
-build; the count is exposed with the run's `RunResult`, alongside the other
-run-total counters. On every path, a discrete action column (`mode`,
-`level`, `duration_s_present`, `release`) is validated as an exact integer
-within its declared bounds and is never clipped; an invalid value is refused
-before any dwelling steps. Action columns may target equipment names or the
-five reserved `@`-prefixed targets through the same action-field vocabulary as
-`ActionPlan`: `multiplier` / `usage_multiplier` (usage multiplier),
-`occupancy_multiplier` (occupancy multiplier), and `open_fraction` /
-`natural_ventilation_open_fraction` (operable-window override). The Gym action
+wrappers compose). Both environments compile an `ActionPlan` at construction,
+so scalar and vector constructors reject identical static layout and bounds
+faults up front, and both delegate their field bounds, schema inference,
+discrete validation, and signal building to the engine. Both paths clip each
+continuous action value to the declared bounds of its column before the value
+reaches the dwelling, and the clipped values are counted on the acting
+dwelling's run health in every build; the count is exposed with the run's
+`RunResult`, alongside the other run-total counters. On every path, a discrete
+action column (`mode`, `level`, `duration_s_present`, `release`) is validated
+as an exact integer within its declared bounds and is never clipped; an
+invalid value is refused before any dwelling steps. Action columns may target
+equipment names or the five reserved `@`-prefixed targets through the same
+action-field vocabulary as `ActionPlan`: `multiplier` / `usage_multiplier`
+(usage multiplier), `occupancy_multiplier` (occupancy multiplier), and
+`open_fraction` / `natural_ventilation_open_fraction` (operable-window
+override). `field_bounds` and `field_bounds_table` expose the engine's single
+canonical action-field bounds table (`action_field_bounds_entries` in
+`hares-core::action_plan`): heating setpoints `[-50, 80]`, cooling setpoints
+`[0, 60]`, `active_power_w` and `reactive_power_var` `[-1.0e6, 1.0e6]`,
+`max_power_w`, `ramp_rate_w_per_s`, `period_s`, `multiplier`,
+`usage_multiplier`, and `occupancy_multiplier` `[0.0, 1.0e6]`, unit-interval
+fields `[0.0, 1.0]`, and the discrete vocabularies `mode` `[-1, 12]`,
+`level` `[0, 4]`, and `duration_s_present` / `release` `{0, 1}`. The Gym action
 space gives `@natural_ventilation` the release-enabled `[-1.0, 1.0]` interval
 so `ActionPlan.NAT_VENT_RELEASE` is an accepted action, rejects any other
 negative value before clamping, and uses the non-negative multiplier bounds
-for the multiplier fields; `field_bounds` and `field_bounds_table` carry the
-canonical field bounds. The single-dwelling environment and every vector path
-(compiled fast path, legacy batch step, and pure-Python fallback) expand
-equipment groups against the live roster and apply the dwelling targets with
-the same atomic validation and clamp counting as the compiled plan. The reward
+for the multiplier fields.
+
+The layout schema is strict and fails closed across all fifteen signal kinds:
+`ActionPlan` and the Gym layout constructors require every signal's required
+field (`active_power_w` for `PowerSetpoint`, `var` or `reactive_power_var` for
+`ReactiveSetpoint`, `target_soc` or `soc` for `SOCTarget`, and so on), reject
+every unknown field uniformly, reject two aliases resolving to the same
+canonical slot, infer `ReactiveSetpoint` for a `reactive_power_var`-only
+layout rather than synthesizing a zero `PowerSetpoint`, reject
+`active_power_w` combined with `var`, reject an incomplete `DemandResponse` or
+a deadband without a setpoint, and hold custom bounds to the typed signal's
+domain:
+continuous endpoints must satisfy the field's `NumericDomain` (for example
+cooling setpoints must lie inside `[0, 60]` and multipliers must be
+non-negative), while discrete bounds must lie inside the canonical code range
+and contain at least one valid integer code. A `deadband_c` column is
+dynamically bounded by the target thermostat class of each dwelling.
+
+The advertised `Box` is only a Cartesian outer envelope. The central
+`Dwelling.check_control` numeric validation stays authoritative for the
+cross-column ordering constraints after per-column clipping: `min_soc <
+max_soc`, `min_soc < target_soc < max_soc` when both bounds are supplied,
+`min_rh < target_rh < max_rh`, and `cooling_setpoint_c - heating_setpoint_c >=
+deadband_c`. A tuple violating any ordering constraint is refused atomically
+before stepping, clamp counting, replay recording, or equipment mutation on
+every dispatch path: `DwellingGymEnv`, `VecDwellingGymEnv`'s pure-Python
+fallback, legacy `batch_step`, and precompiled `batch_step_with_plan`. The
+single-dwelling environment and every vector path (compiled fast path, legacy
+batch step, and pure-Python fallback) expand equipment groups against the
+live roster and apply the dwelling targets with the same atomic validation and
+clamp counting as the compiled plan. The reward
 contract is one default on both environments: `reward_fn=None` pays minus the
 step's net electric power in **kW**, converted once from the step dict's
 `net_electric_power_w` in **W** (a 1 kW step pays -1.0), and a custom
@@ -1178,15 +1215,16 @@ wording.
 The lower-level `ActionPlan` + `batch_step_with_plan` pair is the
 precompiled action-plan path for the same contract: `ActionPlan(action_layout,
 signal_type_by_equipment, action_bounds)` validates the layout once
-(duplicate and case-variant duplicate fields, removed action keys, unknown
-signal types and unknown reserved `@` targets, a `deadband_c` column with no
-setpoint, an unknown `ReactiveSetpoint` field, a `release` column on any signal
-kind other than `ReactiveSetpoint`, a `ReactiveSetpoint` without its `var`
-column, a missing required `mode`/`level`/`multiplier`/`occupancy_multiplier`/
-`open_fraction` column, a `duration_s_present` without a `duration_s`,
-malformed bounds, negative multiplier bounds, and operable-window bounds
-outside `[0, 1]` unless release-enabled) and `ActionPlan.NAT_VENT_RELEASE`
-exposes the operable-window release sentinel. `batch_step_with_plan(dwellings, actions, plans, plan, obs_out,
+(duplicate and case-variant duplicate fields, duplicate aliases of one
+canonical slot, removed action keys, unknown signal types and unknown reserved
+`@` targets, unknown fields on every signal kind, a `deadband_c` column with no
+setpoint, a `release` column on any signal kind other than `ReactiveSetpoint`,
+a missing required field for any of the fifteen signal kinds, a
+`duration_s_present` without a `duration_s`, malformed bounds, continuous
+bounds outside the field's numeric domain, and discrete or operable-window
+bounds outside their canonical domains or containing no valid code) and
+`ActionPlan.NAT_VENT_RELEASE` exposes the operable-window release sentinel.
+`batch_step_with_plan(dwellings, actions, plans, plan, obs_out,
 include_step_dict=False)` steps with two lock acquisitions per environment on
 the Rayon pool and deterministic target order, reusing a per-dwelling
 `ActionTargetCache` keyed by `(action_plan_id, dwelling_id, roster_epoch)`
