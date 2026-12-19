@@ -697,10 +697,9 @@ impl HvacEquipment {
         update: HvacControllerUpdate,
         supports_remote_dr: bool,
     ) -> crate::Result<ResolvedHvacController> {
-        let candidate = self
-            .hvac_controller()
-            .try_update(update, supports_remote_dr)?;
-        if update.deadband_precision_c.is_some() {
+        let current = self.hvac_controller();
+        let candidate = current.try_update(update, supports_remote_dr)?;
+        if candidate != current && update.deadband_precision_c.is_some() {
             self.thermostat_fsm
                 .validate_configured_hysteresis_candidate(candidate.deadband_precision_c())?;
         }
@@ -6411,6 +6410,34 @@ mod tests {
         hvac.apply_control_signal(&ControlSignal::thermal_release())
             .expect("the release restores the configured band");
         assert_eq!(hvac.thermostat_fsm.thermostat.hysteresis_c, 1.5);
+    }
+
+    #[test]
+    fn unchanged_controller_update_is_a_no_op_after_the_schedule_gap_narrows() {
+        let config = typed_hvac_config(serde_json::json!({"deadband_offset": 0.75}));
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        hvac.init(&config, &env(21.0, 60, 0)).unwrap();
+        hvac.set_schedule_setpoints(ScheduleSetpoints {
+            heating_c: Some(22.0),
+            cooling_c: Some(22.3),
+            ..ScheduleSetpoints::default()
+        });
+        let before = hvac.clone();
+        let unchanged = HvacControllerUpdate {
+            deadband_precision_c: Some(1.0),
+            ..HvacControllerUpdate::default()
+        };
+
+        let prepared = hvac
+            .prepare_hvac_controller_update(unchanged, true)
+            .expect("an unchanged resolved controller needs no new band validation");
+        assert_eq!(prepared, before.hvac_controller());
+        assert!(
+            !hvac
+                .apply_hvac_controller(unchanged, true)
+                .expect("an unchanged resolved controller is a no-op")
+        );
+        assert_eq!(hvac, before);
     }
 
     #[test]

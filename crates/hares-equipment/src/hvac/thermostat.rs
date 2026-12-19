@@ -497,8 +497,9 @@ pub struct ThermostatFsm {
     /// The configured band, which the release form restores after a named
     /// signal set the band for an event.
     configured_hysteresis_c: f64,
-    /// An explicitly configured Ideal HVAC deadband. This is derived from the
-    /// equipment config on every init, so it needs no checkpointed field.
+    /// An explicitly configured Ideal HVAC deadband. Init derives it from the
+    /// equipment config, and a live band mutation establishes it. IdealHvac
+    /// persists whether the rule is active; its value follows the configured band.
     configured_explicit_band_c: Option<f64>,
     /// Count of deadband collisions where `heat_turn_on >= cool_turn_on`
     /// in `update_mode()`. Gated on `observe` for diagnostic CSV output.
@@ -603,9 +604,9 @@ impl ThermostatFsm {
         Ok(())
     }
 
-    /// Records the explicit band from the equipment config. Unlike a
-    /// signal-installed event band, this is reconstructed on every init before
-    /// checkpoint restore, so retaining it outside the checkpoint is lossless.
+    /// Records whether the full configured Ideal band governs setpoint gaps.
+    /// Init derives this from the equipment config; checkpoint restore uses the
+    /// persisted provenance because a live mutation can also establish it.
     pub(crate) fn set_configured_explicit_band_c(&mut self, band_c: Option<f64>) {
         self.configured_explicit_band_c = band_c;
     }
@@ -615,6 +616,13 @@ impl ThermostatFsm {
     #[must_use]
     pub fn configured_hysteresis_c(&self) -> f64 {
         self.configured_hysteresis_c
+    }
+
+    /// Whether the Ideal setpoint rule uses the full configured band rather
+    /// than the analytical hysteresis minimum.
+    #[must_use]
+    pub fn has_explicit_configured_band(&self) -> bool {
+        self.configured_explicit_band_c.is_some()
     }
 
     /// Applies a live configured-band change without displacing an explicit
@@ -627,7 +635,9 @@ impl ThermostatFsm {
     /// newly configured band.
     pub fn apply_configured_hysteresis_c(&mut self, new_hyst: f64) {
         self.configured_hysteresis_c = new_hyst;
-        if self.configured_explicit_band_c.is_some() {
+        if self.thermostat.band_class == ThermostatBandClass::Ideal
+            || self.configured_explicit_band_c.is_some()
+        {
             self.configured_explicit_band_c = Some(new_hyst);
         }
         if self.runtime_setpoints.and_then(|r| r.deadband_c).is_none() {
@@ -654,6 +664,28 @@ impl ThermostatFsm {
         &self,
         candidate_hyst: f64,
     ) -> crate::Result<()> {
+        self.validate_configured_hysteresis_candidate_with_provenance(candidate_hyst, false)
+    }
+
+    /// Validates a live Ideal band update as an explicit configured band even
+    /// when the equipment config originally left the band unspecified.
+    ///
+    /// # Errors
+    ///
+    /// The same band-range and current-setpoint-gap errors as
+    /// [`Self::validate_configured_hysteresis_candidate`].
+    pub fn validate_explicit_configured_hysteresis_candidate(
+        &self,
+        candidate_hyst: f64,
+    ) -> crate::Result<()> {
+        self.validate_configured_hysteresis_candidate_with_provenance(candidate_hyst, true)
+    }
+
+    fn validate_configured_hysteresis_candidate_with_provenance(
+        &self,
+        candidate_hyst: f64,
+        live_ideal_band_is_explicit: bool,
+    ) -> crate::Result<()> {
         validate_thermostat_band_c(
             self.thermostat.band_class,
             self.thermostat.band_field(),
@@ -663,11 +695,12 @@ impl ThermostatFsm {
             hysteresis_c: candidate_hyst,
             ..self.thermostat
         };
-        let required_gap_c = if self.configured_explicit_band_c.is_some() {
-            candidate_hyst
-        } else {
-            candidate_config.min_setpoint_gap_c()
-        };
+        let required_gap_c =
+            if live_ideal_band_is_explicit || self.configured_explicit_band_c.is_some() {
+                candidate_hyst
+            } else {
+                candidate_config.min_setpoint_gap_c()
+            };
         let setpoints = self
             .static_setpoints
             .with_schedule_override(self.schedule_setpoints);
@@ -773,24 +806,36 @@ impl ThermostatFsm {
     }
 
     /// Validates and restores a checkpointed thermostat band state atomically:
-    /// the configured band, the optional explicit event band carried by a
+    /// the configured band, the optional explicit event band carried by the
     /// runtime setpoint override, and the active hysteresis the checkpoint
     /// recorded. The active hysteresis must equal the event band when one is
-    /// present, otherwise the configured band. An explicitly configured Ideal
-    /// setpoint gap follows the restored configured band. Nothing mutates
-    /// unless every check passes.
+    /// present, otherwise the configured band. A release-shaped override with
+    /// neither named setpoint cannot carry an event band. An explicitly
+    /// configured Ideal setpoint gap follows the restored configured band.
+    /// Nothing mutates unless every check passes.
     ///
     /// # Errors
     ///
     /// [`HaresError::ThermostatBand`] when the configured or event band lies
     /// outside the thermostat class's range, and [`HaresError::Equipment`]
-    /// when the recorded active hysteresis disagrees with the restored bands.
+    /// when the recorded active hysteresis disagrees with the restored bands
+    /// or a release-shaped override carries an event band.
     pub fn restore_band_state(
         &mut self,
         configured_c: f64,
         restored_hysteresis_c: f64,
-        event_deadband_c: Option<f64>,
+        runtime_setpoints: Option<RuntimeSetpointOverride>,
     ) -> crate::Result<()> {
+        if runtime_setpoints.is_some_and(|runtime| {
+            runtime.deadband_c.is_some()
+                && runtime.heating_c.is_none()
+                && runtime.cooling_c.is_none()
+        }) {
+            return Err(HaresError::Equipment(
+                "a thermostat release override cannot carry an explicit event deadband".to_string(),
+            ));
+        }
+        let event_deadband_c = runtime_setpoints.and_then(|runtime| runtime.deadband_c);
         validate_thermostat_band_c(
             self.thermostat.band_class,
             self.thermostat.band_field(),
@@ -2924,13 +2969,21 @@ pub(super) mod tests {
     #[test]
     fn restore_band_state_validates_before_mutating() {
         let mut fsm = fsm_20_24();
-        fsm.restore_band_state(1.5, 1.5, None)
-            .expect("a consistent configured band restores");
+        fsm.restore_band_state(1.5, 1.5, Some(RuntimeSetpointOverride::default()))
+            .expect("a consistent release override restores the configured band");
         assert_eq!(fsm.configured_hysteresis_c(), 1.5);
         assert_eq!(fsm.thermostat.hysteresis_c, 1.5);
 
-        fsm.restore_band_state(1.2, 2.0, Some(2.0))
-            .expect("a consistent event band restores");
+        fsm.restore_band_state(
+            1.2,
+            2.0,
+            Some(RuntimeSetpointOverride {
+                heating_c: Some(20.0),
+                cooling_c: None,
+                deadband_c: Some(2.0),
+            }),
+        )
+        .expect("a consistent event band restores");
         assert_eq!(fsm.configured_hysteresis_c(), 1.2);
         assert_eq!(fsm.thermostat.hysteresis_c, 2.0);
 
@@ -2941,8 +2994,13 @@ pub(super) mod tests {
             (1.5, 2.0, None),
             (1.5, 1.2, Some(2.0)),
         ] {
+            let runtime_setpoints = event_c.map(|deadband_c| RuntimeSetpointOverride {
+                heating_c: Some(20.0),
+                cooling_c: None,
+                deadband_c: Some(deadband_c),
+            });
             let err = fsm
-                .restore_band_state(configured_c, active_c, event_c)
+                .restore_band_state(configured_c, active_c, runtime_setpoints)
                 .expect_err("inconsistent or out-of-range bands are rejected");
             assert!(
                 matches!(
@@ -2957,5 +3015,24 @@ pub(super) mod tests {
             );
             assert_eq!(fsm.thermostat.hysteresis_c, before.thermostat.hysteresis_c);
         }
+    }
+
+    #[test]
+    fn restore_band_state_rejects_an_event_band_on_a_release_override() {
+        let mut fsm = fsm_20_24();
+        let before = fsm.clone();
+        let err = fsm
+            .restore_band_state(
+                1.0,
+                2.0,
+                Some(RuntimeSetpointOverride {
+                    heating_c: None,
+                    cooling_c: None,
+                    deadband_c: Some(2.0),
+                }),
+            )
+            .expect_err("a release override cannot retain an event band");
+        assert!(matches!(err, HaresError::Equipment(_)), "{err:?}");
+        assert_eq!(fsm, before);
     }
 }

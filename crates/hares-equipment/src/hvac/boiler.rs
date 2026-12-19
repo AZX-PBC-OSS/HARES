@@ -908,11 +908,10 @@ impl Equipment for ElectricBoiler {
             supports_remote_dr,
             self.descriptor.equipment_type.as_ref(),
         )?;
-        let event_deadband_c = decoded.runtime_setpoints.and_then(|r| r.deadband_c);
         self.hvac.thermostat_fsm.restore_band_state(
             decoded.controller.configured_hysteresis_c(),
             decoded.thermostat_hysteresis_c,
-            event_deadband_c,
+            decoded.runtime_setpoints,
         )?;
         // Every fallible check has passed; commit the decoded state.
         // Sequential-allocation mode is re-applied by the dwelling at roster
@@ -1737,11 +1736,10 @@ impl Equipment for GasBoiler {
             supports_remote_dr,
             self.descriptor.equipment_type.as_ref(),
         )?;
-        let event_deadband_c = decoded.runtime_setpoints.and_then(|r| r.deadband_c);
         self.hvac.thermostat_fsm.restore_band_state(
             decoded.controller.configured_hysteresis_c(),
             decoded.thermostat_hysteresis_c,
-            event_deadband_c,
+            decoded.runtime_setpoints,
         )?;
         // Every fallible check has passed; commit the decoded state.
         // Sequential-allocation mode is re-applied by the dwelling at roster

@@ -7,7 +7,8 @@ use hares_physics::ground::SourceTemperature;
 use hares_types::{
     BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, EndUse,
     EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError,
-    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry,
+    HvacControllerUpdate, OperatingMode, PortContribution, PortDeclaration, PortSlots,
+    ResolvedHvacController, Telemetry,
 };
 
 use crate::{Equipment, EquipmentConfig, ThermostatSetpointState};
@@ -206,6 +207,7 @@ impl HpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
 }
@@ -213,6 +215,25 @@ impl HpCooler {
 impl Equipment for HpCooler {
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
+    }
+
+    fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
+        self.inner.validate_signal(signal)
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        self.inner.hvac_controller()
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        self.inner.prepare_hvac_controller_update(update)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        self.inner.apply_hvac_controller(update)
     }
 
     fn compressor_pair_id(&self) -> Option<&str> {
@@ -599,6 +620,7 @@ impl GshpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
 }
@@ -606,6 +628,25 @@ impl GshpCooler {
 impl Equipment for GshpCooler {
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
+    }
+
+    fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
+        self.inner.validate_signal(signal)
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        self.inner.hvac_controller()
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        self.inner.prepare_hvac_controller_update(update)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        self.inner.apply_hvac_controller(update)
     }
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
@@ -1144,6 +1185,7 @@ impl WshpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
 }
@@ -1151,6 +1193,25 @@ impl WshpCooler {
 impl Equipment for WshpCooler {
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
+    }
+
+    fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
+        self.inner.validate_signal(signal)
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        self.inner.hvac_controller()
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        self.inner.prepare_hvac_controller_update(update)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        self.inner.apply_hvac_controller(update)
     }
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
@@ -1473,8 +1534,11 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::telemetry_keys as tk;
     use hares_types::{
-        ControlCapabilities, ControlSignal, EndUse, EnvironmentState, ExecutionStage, FuelType,
-        GridState, OperatingMode, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
+        ControlCapabilities, ControlSignal, DRLevel, EndUse, EnvironmentState, ExecutionStage,
+        FuelType, GridState, HaresError, HvacControllerConnectivity, HvacControllerMetadata,
+        HvacControllerUpdate, HvacControllerWiring, OperatingMode, PortSlots,
+        RemoteDrAddressability, ResolvedHvacController, ThermalAccumulator, WeatherState, ZoneId,
+        ZoneState,
     };
 
     use super::{
@@ -4183,6 +4247,106 @@ mod tests {
         eq.init(&explicit_cfg, &env)
             .expect("an explicit cooler design airflow above own max is accepted");
         assert_eq!(eq.inner.core.hvac.config.design_airflow_m3_s, explicit);
+    }
+
+    fn cooler_config_with_controller(
+        class: &str,
+        metadata: HvacControllerMetadata,
+    ) -> EquipmentConfig {
+        let mut typed = single_stage_cooler_config(class)
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .expect("cooler config deserializes");
+        if class == "MSHP Cooler" {
+            typed.common.is_mini_split = true;
+        }
+        let mut cfg =
+            EquipmentConfig::from_typed(class.to_string(), class.to_string(), typed).unwrap();
+        cfg.hvac_controller = metadata;
+        cfg
+    }
+
+    fn cooler_for_class(class: &str, cfg: &EquipmentConfig) -> Box<dyn Equipment> {
+        match class {
+            "ASHP Cooler" => Box::new(HpCooler::ashp_cooler(cfg.clone())),
+            "MSHP Cooler" => Box::new(HpCooler::mshp_cooler(cfg.clone())),
+            "GSHP Cooler" => Box::new(GshpCooler::new(cfg.clone())),
+            "WSHP Cooler" => Box::new(WshpCooler::new(cfg.clone())),
+            other => panic!("unknown cooler class {other}"),
+        }
+    }
+
+    #[test]
+    fn cooler_wrappers_forward_controller_metadata_through_init_mutations_and_restore() {
+        let metadata = HvacControllerMetadata::new(
+            HvacControllerConnectivity::Smart {
+                remote_dr_addressable: RemoteDrAddressability::Addressable,
+            },
+            HvacControllerWiring::LineVoltage,
+        );
+        let environment = cooling_env(26.0, 35.0);
+        let active = ControlSignal::DemandResponse {
+            level: DRLevel::GridEmergency,
+            duration_s: Some(120.0),
+        };
+        let release = ControlSignal::DemandResponse {
+            level: DRLevel::Normal,
+            duration_s: None,
+        };
+        for class in ["ASHP Cooler", "MSHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+            let cfg = cooler_config_with_controller(class, metadata);
+            let mut eq = cooler_for_class(class, &cfg);
+            eq.init(&cfg, &environment).unwrap();
+            assert_eq!(
+                eq.hvac_controller(),
+                Some(ResolvedHvacController::new(metadata, 1.0)),
+                "{class}: init must forward cfg.hvac_controller"
+            );
+            let update = HvacControllerUpdate {
+                line_voltage_controller: Some(false),
+                deadband_precision_c: Some(2.0),
+                ..HvacControllerUpdate::default()
+            };
+            let setpoints_before = eq.thermostat_setpoint_state();
+            let prepared = eq
+                .prepare_hvac_controller_update(update)
+                .expect("a valid controller update prepares");
+            assert_eq!(
+                eq.hvac_controller(),
+                Some(ResolvedHvacController::new(metadata, 1.0))
+            );
+            assert!(eq.apply_hvac_controller(update).unwrap(), "{class}");
+            assert_eq!(eq.hvac_controller(), Some(prepared), "{class}");
+            assert_eq!(
+                eq.thermostat_setpoint_state(),
+                setpoints_before,
+                "{class}: a controller mutation never moves setpoints"
+            );
+            assert!(!eq.apply_hvac_controller(update).unwrap(), "{class}");
+            let saved = eq.save_state().unwrap();
+
+            let mut restored = cooler_for_class(class, &cfg);
+            restored.init(&cfg, &environment).unwrap();
+            restored.load_state(&saved).unwrap();
+            assert_eq!(restored.hvac_controller(), eq.hvac_controller(), "{class}");
+
+            eq.apply_hvac_controller(HvacControllerUpdate {
+                smart_thermostat: Some(false),
+                ..HvacControllerUpdate::default()
+            })
+            .expect("a conventional thermostat controller update applies");
+            let err = eq
+                .validate_signal(&active)
+                .expect_err("active curtailment is rejected before dispatch");
+            assert!(matches!(err, HaresError::Control(_)), "{class}: {err:?}");
+            let err = eq
+                .apply_control(&active)
+                .expect_err("active curtailment is rejected at apply");
+            assert!(matches!(err, HaresError::Control(_)), "{class}: {err:?}");
+            eq.validate_signal(&release)
+                .expect("Normal release is accepted by a non-addressable unit");
+            eq.apply_control(&release)
+                .expect("Normal release applies to a non-addressable unit");
+        }
     }
     mod crankcase_tests;
 }
