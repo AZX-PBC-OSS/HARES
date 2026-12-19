@@ -474,6 +474,7 @@ pub fn update_heating_control(
         hvac.thermostat_fsm.runtime_setpoints = Some(super::RuntimeSetpointOverride {
             heating_c: runtime_heating_c,
             cooling_c: None,
+            deadband_c: saved_runtime_setpoints.and_then(|r| r.deadband_c),
         });
     }
 

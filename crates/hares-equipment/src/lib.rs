@@ -44,10 +44,10 @@ pub mod water_heater;
 use std::time::Duration;
 
 use hares_types::{
-    BmsMode, BusId, ChargingStrategy, ControlSignal, CoreCapabilities, ElectricalService,
+    BmsMode, BusId, ChargingStrategy, ControlSignal, CoreCapabilities, DRLevel, ElectricalService,
     EnvironmentState, EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, EvConnectionState,
     GridExportRule, HaresError, OperatingMode, PlugInPolicy, PortDeclaration, PortSlots,
-    UsageGroup, Warning, ensure_signal_supported,
+    UsageGroup, Warning, demand_response_command, ensure_signal_supported,
 };
 
 /// Nameplate pack-preconditioning capability an EV publishes so its driver
@@ -135,6 +135,10 @@ pub use generator::GeneratorConfig;
 pub use generator::GeneratorEfficiencyCurvePoint;
 pub use hares_types::Telemetry;
 pub use hares_types::{CoreFlows, CoreOutput, CorePerformance, CoreState};
+pub use hares_types::{
+    HvacControllerConnectivity, HvacControllerMetadata, HvacControllerSnapshot,
+    HvacControllerUpdate, HvacControllerWiring, RemoteDrAddressability, ResolvedHvacController,
+};
 pub use hvac::cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
 };
@@ -505,6 +509,60 @@ pub enum ComponentRollback {
     Corrupted(HaresError),
 }
 
+/// Whether a control signal commands an active demand-response event after
+/// the zero-length boundary is resolved.
+///
+/// A `DemandResponse` whose level resolves through
+/// [`hares_types::demand_response_command`] to [`DRLevel::Normal`] is a
+/// release, not an active curtailment, so it is accepted even by units that
+/// are not remote DR addressable. Every non-DR signal is inactive.
+#[must_use]
+pub fn is_active_demand_response(signal: &ControlSignal) -> bool {
+    match signal {
+        ControlSignal::DemandResponse { level, duration_s } => {
+            demand_response_command(*level, *duration_s).0 != DRLevel::Normal
+        }
+        _ => false,
+    }
+}
+
+/// Rejects an active demand-response event on a thermostat-owning HVAC unit
+/// that is explicitly not remote DR addressable.
+///
+/// Non-HVAC equipment and legacy `Unspecified` HVAC metadata accept active
+/// events; only explicit `NotAddressable` blocks curtailment. The caller runs
+/// the static capability check and numeric bounds validation before this
+/// gate, so a malformed or unsupported signal reports its own failure first.
+fn ensure_remote_dr_addressable<E: Equipment + ?Sized>(
+    equipment: &E,
+    signal: &ControlSignal,
+) -> Result<()> {
+    if !is_active_demand_response(signal) {
+        return Ok(());
+    }
+    if let Some(controller) = equipment.hvac_controller()
+        && !controller.accepts_remote_dr()
+    {
+        return Err(HaresError::Control(format!(
+            "{}: the unit is not remote demand-response addressable and cannot accept \
+             an active demand-response event",
+            equipment.descriptor().name
+        )));
+    }
+    Ok(())
+}
+
+/// The shared read-only control-signal validation: static capability check,
+/// central numeric bounds, then the remote DR addressability gate.
+fn validate_equipment_signal<E: Equipment + ?Sized>(
+    equipment: &E,
+    signal: &ControlSignal,
+) -> Result<()> {
+    ensure_signal_supported(equipment.descriptor().control_capabilities, signal)?;
+    signal.validate_numeric_bounds()?;
+    ensure_remote_dr_addressable(equipment, signal)
+}
+
 /// Common interface implemented by all equipment models.
 pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
@@ -725,22 +783,25 @@ pub trait Equipment: Send + Sync {
 
     /// Capability-gated control dispatch boundary.
     ///
-    /// Validates capability flags and numeric bounds before dispatching to
-    /// the equipment's [`Self::apply_signal`] arm.  Signals that fail
-    /// numeric bounds are rejected with a typed error — no silent clamping.
+    /// Validates capability flags, numeric bounds, and remote DR addressability
+    /// in that order before dispatching to the equipment's [`Self::apply_signal`]
+    /// arm. Signals that fail validation are rejected with a typed error, never
+    /// silently clamped.
     fn apply_control(&mut self, signal: &ControlSignal) -> Result<()> {
-        ensure_signal_supported(self.descriptor().control_capabilities, signal)?;
-        signal.validate_numeric_bounds()?;
+        validate_equipment_signal(self, signal)?;
         self.apply_signal(signal)
     }
 
-    /// Read-only pre-flight check: validates capability flags and any
-    /// equipment-specific state preconditions without applying side effects.
+    /// Read-only pre-flight check: validates capability flags, central numeric
+    /// bounds, and any equipment-specific state preconditions without applying
+    /// side effects.
     ///
-    /// The default checks only capability flags. Equipment with state-dependent
-    /// preconditions (e.g. EV connection state) must override this method.
+    /// The default enforces the capability gate, the central numeric bounds,
+    /// and the shared remote DR addressability gate in that order. Equipment
+    /// with additional state-dependent preconditions (e.g. EV connection
+    /// state) must override this method.
     fn validate_signal(&self, signal: &ControlSignal) -> Result<()> {
-        ensure_signal_supported(self.descriptor().control_capabilities, signal)
+        validate_equipment_signal(self, signal)
     }
 
     /// Drains pending `(target_name, ControlSignal)` pairs that this
@@ -955,6 +1016,56 @@ pub trait Equipment: Send + Sync {
     /// grid-code layer is not configured.
     fn resolved_der(&self) -> Option<ResolvedDer1547> {
         None
+    }
+
+    /// The live HVAC controller metadata and configured switching band, read
+    /// back for the resolved model. `None` for equipment that is not a
+    /// thermostat-owning HVAC unit.
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        None
+    }
+
+    /// Validates an HVAC controller update against this unit's static
+    /// capabilities, thermostat band constraints, and current setpoints
+    /// without mutating any state, returning the resolved controller the
+    /// update produces.
+    ///
+    /// The default fails closed: equipment that is not a thermostat-owning
+    /// HVAC unit has no controller to update.
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Control` when the equipment has no HVAC controller, when
+    /// the update is empty, when the connectivity/addressability transition is
+    /// unrepresentable or needs demand-response capability the unit lacks, or
+    /// when the candidate band violates the thermostat class range or the
+    /// current setpoint gap.
+    fn prepare_hvac_controller_update(
+        &self,
+        _update: HvacControllerUpdate,
+    ) -> Result<ResolvedHvacController> {
+        Err(hares_types::HaresError::Control(format!(
+            "{}: this equipment has no HVAC controller to update",
+            self.descriptor().name
+        )))
+    }
+
+    /// Commits a previously validated HVAC controller update and returns
+    /// whether the controller state changed.
+    ///
+    /// The update is revalidated in full before anything mutates, so a direct
+    /// caller that skips [`Self::prepare_hvac_controller_update`] still fails
+    /// atomically. The configured band is applied to the active thermostat
+    /// band only when no explicit event band is in force.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Self::prepare_hvac_controller_update`].
+    fn apply_hvac_controller(&mut self, _update: HvacControllerUpdate) -> Result<bool> {
+        Err(hares_types::HaresError::Control(format!(
+            "{}: this equipment has no HVAC controller to update",
+            self.descriptor().name
+        )))
     }
 
     /// The inverter or EVSE's live apparent-power rating, in VA, read back
@@ -1593,8 +1704,10 @@ mod tests {
         ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
         CorePerformance, CoreState, DRLevel, ElectricalService, EndUse, EnvironmentState,
         EquipmentDescriptor, EquipmentId, EvConnectionState, ExecutionStage, FuelType, GridState,
-        IdealCapacityMode, InverterPriority, OperatingMode, PortDeclaration, PortSlots, ProtocolId,
-        SurfaceIrradiance, Telemetry, TelemetryField, WeatherState, ZoneId, ZoneState,
+        HvacControllerConnectivity, HvacControllerMetadata, HvacControllerUpdate,
+        HvacControllerWiring, IdealCapacityMode, InverterPriority, OperatingMode, PortDeclaration,
+        PortSlots, ProtocolId, RemoteDrAddressability, ResolvedHvacController, SurfaceIrradiance,
+        Telemetry, TelemetryField, WeatherState, ZoneId, ZoneState,
     };
     use serde::ser::Error as _;
     use serde::{Deserialize, Serialize};
@@ -1616,6 +1729,10 @@ mod tests {
         rollback_hook_error: bool,
         resolved_der: Option<crate::ResolvedDer1547>,
         der_updates: Vec<crate::DerUpdate>,
+        hvac_controller: Option<ResolvedHvacController>,
+        hvac_controller_updates: Vec<HvacControllerUpdate>,
+        validate_signal_rejection: Option<&'static str>,
+        applied_signals: Vec<ControlSignal>,
     }
 
     impl MockEquipment {
@@ -1648,6 +1765,10 @@ mod tests {
                 rollback_hook_error: false,
                 resolved_der: None,
                 der_updates: Vec::new(),
+                hvac_controller: None,
+                hvac_controller_updates: Vec::new(),
+                validate_signal_rejection: None,
+                applied_signals: Vec::new(),
             }
         }
     }
@@ -1783,11 +1904,49 @@ mod tests {
         }
 
         fn apply_signal(&mut self, signal: &ControlSignal) -> crate::Result<()> {
+            self.applied_signals.push(signal.clone());
             if let ControlSignal::PowerSetpoint { active_power_w, .. } = signal {
                 self.state_value = *active_power_w;
                 self.telemetry.insert("x", self.state_value);
             }
             Ok(())
+        }
+
+        fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
+            if let Some(message) = self.validate_signal_rejection {
+                return Err(hares_types::HaresError::Control(message.to_string()));
+            }
+            super::validate_equipment_signal(self, signal)
+        }
+
+        fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+            self.hvac_controller
+        }
+
+        fn prepare_hvac_controller_update(
+            &self,
+            update: HvacControllerUpdate,
+        ) -> crate::Result<ResolvedHvacController> {
+            let current = self.hvac_controller.ok_or_else(|| {
+                hares_types::HaresError::Control(format!(
+                    "{}: no HVAC controller",
+                    self.descriptor.name
+                ))
+            })?;
+            current.try_update(
+                update,
+                self.descriptor
+                    .control_capabilities
+                    .contains(ControlCapabilities::DEMAND_RESPONSE),
+            )
+        }
+
+        fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+            let candidate = self.prepare_hvac_controller_update(update)?;
+            let changed = self.hvac_controller != Some(candidate);
+            self.hvac_controller_updates.push(update);
+            self.hvac_controller = Some(candidate);
+            Ok(changed)
         }
 
         fn is_initialized(&self) -> bool {
@@ -2891,5 +3050,280 @@ mod tests {
             err.to_string().contains("EventDelay"),
             "expected EventDelay error, got: {err}"
         );
+    }
+
+    fn resolved_controller(
+        connectivity: HvacControllerConnectivity,
+        wiring: HvacControllerWiring,
+    ) -> ResolvedHvacController {
+        ResolvedHvacController::new(HvacControllerMetadata::new(connectivity, wiring), 1.0)
+    }
+
+    fn mock_with_controller(
+        capabilities: ControlCapabilities,
+        controller: Option<ResolvedHvacController>,
+    ) -> MockEquipment {
+        let mut equipment = MockEquipment::new(capabilities);
+        equipment.hvac_controller = controller;
+        equipment
+    }
+
+    fn active_dr_signal(level: DRLevel, duration_s: Option<f64>) -> ControlSignal {
+        ControlSignal::DemandResponse { level, duration_s }
+    }
+
+    #[test]
+    fn active_demand_response_is_rejected_on_a_not_addressable_hvac_unit() {
+        let controller = resolved_controller(
+            HvacControllerConnectivity::Smart {
+                remote_dr_addressable: RemoteDrAddressability::NotAddressable,
+            },
+            HvacControllerWiring::Unspecified,
+        );
+        for duration_s in [None, Some(3600.0)] {
+            let signal = active_dr_signal(DRLevel::Moderate, duration_s);
+            let equipment =
+                mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, Some(controller));
+            let err = equipment
+                .validate_signal(&signal)
+                .expect_err("validate_signal rejects active DR");
+            assert!(
+                matches!(err, hares_types::HaresError::Control(_)),
+                "{err:?}"
+            );
+
+            let mut equipment =
+                mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, Some(controller));
+            let err = equipment
+                .apply_control(&signal)
+                .expect_err("apply_control rejects active DR");
+            assert!(
+                matches!(err, hares_types::HaresError::Control(_)),
+                "{err:?}"
+            );
+            assert!(
+                equipment.applied_signals.is_empty(),
+                "a rejected signal never reaches the equipment arm"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_normal_demand_response_is_accepted_on_a_not_addressable_unit() {
+        let controller = resolved_controller(
+            HvacControllerConnectivity::Conventional,
+            HvacControllerWiring::Unspecified,
+        );
+        for signal in [
+            active_dr_signal(DRLevel::Normal, None),
+            active_dr_signal(DRLevel::Moderate, Some(0.0)),
+            active_dr_signal(DRLevel::Normal, Some(0.0)),
+        ] {
+            let equipment =
+                mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, Some(controller));
+            equipment
+                .validate_signal(&signal)
+                .expect("effective Normal is always accepted");
+
+            let mut equipment =
+                mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, Some(controller));
+            equipment
+                .apply_control(&signal)
+                .expect("effective Normal applies on a not-addressable unit");
+            assert_eq!(equipment.applied_signals, vec![signal]);
+        }
+    }
+
+    #[test]
+    fn addressable_and_unspecified_hvac_units_accept_active_demand_response() {
+        for controller in [
+            resolved_controller(
+                HvacControllerConnectivity::Smart {
+                    remote_dr_addressable: RemoteDrAddressability::Addressable,
+                },
+                HvacControllerWiring::Unspecified,
+            ),
+            ResolvedHvacController::new(HvacControllerMetadata::default(), 1.0),
+        ] {
+            let signal = active_dr_signal(DRLevel::High, None);
+            let equipment =
+                mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, Some(controller));
+            equipment
+                .validate_signal(&signal)
+                .expect("addressable and legacy units accept active DR");
+
+            let mut equipment =
+                mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, Some(controller));
+            equipment
+                .apply_control(&signal)
+                .expect("addressable and legacy units apply active DR");
+            assert_eq!(equipment.applied_signals, vec![signal]);
+        }
+    }
+
+    #[test]
+    fn non_hvac_equipment_and_local_controls_are_unaffected_by_the_remote_dr_gate() {
+        let signal = active_dr_signal(DRLevel::Critical, None);
+        let mut non_hvac = mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, None);
+        non_hvac
+            .validate_signal(&signal)
+            .expect("non-HVAC DR equipment keeps its own handling");
+        non_hvac
+            .apply_control(&signal)
+            .expect("non-HVAC DR equipment keeps its own handling");
+
+        let not_addressable = resolved_controller(
+            HvacControllerConnectivity::Conventional,
+            HvacControllerWiring::Unspecified,
+        );
+        let local = ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(20.0),
+            cooling_setpoint_c: Some(24.0),
+            deadband_c: None,
+        };
+        let mut hvac = mock_with_controller(
+            ControlCapabilities::DEMAND_RESPONSE | ControlCapabilities::THERMAL_SETPOINT,
+            Some(not_addressable),
+        );
+        hvac.validate_signal(&local)
+            .expect("a local control is not a DR curtailment");
+        hvac.apply_control(&local)
+            .expect("a local control applies to a not-addressable unit");
+        assert_eq!(hvac.applied_signals, vec![local]);
+    }
+
+    #[test]
+    fn static_capability_and_numeric_bounds_precede_the_remote_dr_gate() {
+        let not_addressable = resolved_controller(
+            HvacControllerConnectivity::Conventional,
+            HvacControllerWiring::Unspecified,
+        );
+        let active = active_dr_signal(DRLevel::Moderate, None);
+        let mut incapable =
+            mock_with_controller(ControlCapabilities::THERMAL_SETPOINT, Some(not_addressable));
+        let err = incapable
+            .validate_signal(&active)
+            .expect_err("the capability gate runs before addressability");
+        assert!(
+            err.to_string().contains("unsupported control signal"),
+            "{err}"
+        );
+        let err = incapable
+            .apply_control(&active)
+            .expect_err("the capability gate runs before addressability");
+        assert!(
+            err.to_string().contains("unsupported control signal"),
+            "{err}"
+        );
+
+        let malformed = active_dr_signal(DRLevel::Moderate, Some(-1.0));
+        let mut capable =
+            mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, Some(not_addressable));
+        let err = capable
+            .validate_signal(&malformed)
+            .expect_err("numeric bounds run before addressability");
+        assert!(err.to_string().contains("duration_s"), "{err}");
+        let err = capable
+            .apply_control(&malformed)
+            .expect_err("numeric bounds run before addressability");
+        assert!(err.to_string().contains("duration_s"), "{err}");
+    }
+
+    #[test]
+    fn is_active_demand_response_resolves_the_zero_duration_boundary() {
+        assert!(!crate::is_active_demand_response(&active_dr_signal(
+            DRLevel::Normal,
+            None
+        )));
+        assert!(!crate::is_active_demand_response(&active_dr_signal(
+            DRLevel::Moderate,
+            Some(0.0)
+        )));
+        assert!(crate::is_active_demand_response(&active_dr_signal(
+            DRLevel::Moderate,
+            None
+        )));
+        assert!(crate::is_active_demand_response(&active_dr_signal(
+            DRLevel::GridEmergency,
+            Some(60.0)
+        )));
+        assert!(!crate::is_active_demand_response(
+            &ControlSignal::ModeOverride {
+                mode: OperatingMode::Off,
+            }
+        ));
+    }
+
+    #[test]
+    fn delegate_equipment_forwards_validate_signal_and_the_controller_seam() {
+        let inner_controller = resolved_controller(
+            HvacControllerConnectivity::Conventional,
+            HvacControllerWiring::LowVoltage,
+        );
+        let inner = mock_with_controller(
+            ControlCapabilities::DEMAND_RESPONSE | ControlCapabilities::THERMAL_SETPOINT,
+            Some(inner_controller),
+        );
+        let mut wrapper = WrappedMock { inner };
+        assert_eq!(
+            wrapper.hvac_controller(),
+            Some(inner_controller),
+            "the controller read-back reaches the wrapper"
+        );
+        let update = HvacControllerUpdate {
+            smart_thermostat: Some(true),
+            ..HvacControllerUpdate::default()
+        };
+        let prepared = wrapper
+            .prepare_hvac_controller_update(update)
+            .expect("the inner prepares the update");
+        assert_eq!(
+            prepared.connectivity(),
+            HvacControllerConnectivity::Smart {
+                remote_dr_addressable: RemoteDrAddressability::NotAddressable,
+            }
+        );
+        assert!(
+            wrapper
+                .apply_hvac_controller(update)
+                .expect("the inner applies the update"),
+            "upgrading conventional to smart changes the controller"
+        );
+        assert_eq!(wrapper.inner.hvac_controller_updates, vec![update]);
+        assert_eq!(wrapper.hvac_controller(), Some(prepared));
+        assert_eq!(
+            wrapper
+                .hvac_controller()
+                .expect("the wrapper still reports a controller")
+                .wiring(),
+            HvacControllerWiring::LowVoltage
+        );
+
+        let active = active_dr_signal(DRLevel::High, None);
+        let err = wrapper
+            .validate_signal(&active)
+            .expect_err("the forwarded controller blocks active DR");
+        assert!(
+            matches!(err, hares_types::HaresError::Control(_)),
+            "{err:?}"
+        );
+        let err = wrapper
+            .apply_control(&active)
+            .expect_err("the forwarded controller blocks active DR on apply");
+        assert!(
+            matches!(err, hares_types::HaresError::Control(_)),
+            "{err:?}"
+        );
+
+        wrapper.inner.validate_signal_rejection = Some("inner state rejected");
+        let local = ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(20.0),
+            cooling_setpoint_c: Some(24.0),
+            deadband_c: None,
+        };
+        let err = wrapper
+            .validate_signal(&local)
+            .expect_err("the inner state-dependent validation reaches the wrapper");
+        assert!(err.to_string().contains("inner state rejected"), "{err}");
     }
 }

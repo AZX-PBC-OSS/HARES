@@ -24,11 +24,11 @@ graph TD
     end
 
     subgraph "Gating"
-        CAP["ControlCapabilities<br/>(bitflags validation)"]
+        CAP["ControlCapabilities<br/>numeric bounds<br/>remote DR addressability"]
     end
 
     subgraph "Equipment"
-        EQ["apply_control_unchecked()<br/>(equipment-specific handler)"]
+        EQ["apply_signal()<br/>(equipment-specific handler)"]
     end
 
     PY --> Q
@@ -96,7 +96,7 @@ dwelling.set_price_signal(signal)                  // stored for controller acce
 | `NON_HVAC_ZONE_INPUT` | `NonHvacZoneInput` |
 | `USAGE_MULTIPLIER` | `UsageMultiplier` |
 
-Equipment declares capabilities at initialization. `apply_control()` validates the signal's required capability before dispatching to `apply_control_unchecked()`. Rejection is binary: supported (continues) or unsupported (returns Err).
+Equipment declares capabilities at initialization. `apply_control()` validates the signal's required capability, central numeric bounds, and remote DR addressability in that order before dispatching to `apply_signal()`. Rejection is binary: supported (continues) or unsupported (returns Err).
 
 ### Reactive Control Signals
 

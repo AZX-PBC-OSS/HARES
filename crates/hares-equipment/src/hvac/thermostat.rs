@@ -302,6 +302,10 @@ pub struct ScheduleSetpoints {
 pub struct RuntimeSetpointOverride {
     pub heating_c: Option<f64>,
     pub cooling_c: Option<f64>,
+    /// The explicit event band [°C] a `ThermalSetpoint` signal installed, if
+    /// any. `None` means no explicit event band is active, so the thermostat's
+    /// active hysteresis follows the configured band.
+    pub deadband_c: Option<f64>,
 }
 
 /// A unit's setpoint tiers, read without touching the step path: the
@@ -606,6 +610,79 @@ impl ThermostatFsm {
         self.configured_explicit_band_c = band_c;
     }
 
+    /// The configured band [°C] the thermostat restores when no explicit event
+    /// band is active.
+    #[must_use]
+    pub fn configured_hysteresis_c(&self) -> f64 {
+        self.configured_hysteresis_c
+    }
+
+    /// Applies a live configured-band change without displacing an explicit
+    /// event band.
+    ///
+    /// The configured band always updates to `new_hyst`, including an Ideal
+    /// unit's explicit setpoint-gap rule. The active hysteresis follows
+    /// immediately only when the runtime setpoint override carries no explicit
+    /// event band; an event band survives until the release form restores the
+    /// newly configured band.
+    pub fn apply_configured_hysteresis_c(&mut self, new_hyst: f64) {
+        self.configured_hysteresis_c = new_hyst;
+        if self.configured_explicit_band_c.is_some() {
+            self.configured_explicit_band_c = Some(new_hyst);
+        }
+        if self.runtime_setpoints.and_then(|r| r.deadband_c).is_none() {
+            self.thermostat.hysteresis_c = new_hyst;
+        }
+    }
+
+    /// Validates a candidate configured band before it is applied.
+    ///
+    /// The candidate must lie in the thermostat class's band range and leave
+    /// the current scheduled setpoint pair separated by at least the gap the
+    /// candidate band requires: the analytical minimum
+    /// ([`ThermostatConfig::min_setpoint_gap_c`]), or the full band when an
+    /// Ideal unit has an explicitly configured deadband. Nothing is mutated
+    /// and no setpoint moves, so a rejected candidate leaves every state field
+    /// untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::ThermostatBand`] when the candidate is outside the
+    /// thermostat class's range, and [`HaresError::Control`] when the current
+    /// scheduled heating/cooling pair sits below the required separation.
+    pub fn validate_configured_hysteresis_candidate(
+        &self,
+        candidate_hyst: f64,
+    ) -> crate::Result<()> {
+        validate_thermostat_band_c(
+            self.thermostat.band_class,
+            self.thermostat.band_field(),
+            candidate_hyst,
+        )?;
+        let candidate_config = ThermostatConfig {
+            hysteresis_c: candidate_hyst,
+            ..self.thermostat
+        };
+        let required_gap_c = if self.configured_explicit_band_c.is_some() {
+            candidate_hyst
+        } else {
+            candidate_config.min_setpoint_gap_c()
+        };
+        let setpoints = self
+            .static_setpoints
+            .with_schedule_override(self.schedule_setpoints);
+        let gap_c = setpoints.cooling_c - setpoints.heating_c;
+        if gap_c < required_gap_c {
+            return Err(HaresError::Control(format!(
+                "configured hysteresis {candidate_hyst} °C requires a cooling-heating gap \
+                 of at least {required_gap_c} °C, but the current setpoints are {gap_c} °C \
+                 apart (heating {}, cooling {})",
+                setpoints.heating_c, setpoints.cooling_c
+            )));
+        }
+        Ok(())
+    }
+
     /// The setpoint plausibility band at the thermostat boundary: every
     /// setpoint value the FSM carries must lie inside
     /// [`SETPOINT_PLAUSIBILITY_MIN_C`, `SETPOINT_PLAUSIBILITY_MAX_C`] C,
@@ -692,6 +769,48 @@ impl ThermostatFsm {
     pub fn restore_hysteresis(&mut self, hysteresis_c: f64) -> crate::Result<()> {
         self.thermostat.validate_band(hysteresis_c)?;
         self.thermostat.hysteresis_c = hysteresis_c;
+        Ok(())
+    }
+
+    /// Validates and restores a checkpointed thermostat band state atomically:
+    /// the configured band, the optional explicit event band carried by a
+    /// runtime setpoint override, and the active hysteresis the checkpoint
+    /// recorded. The active hysteresis must equal the event band when one is
+    /// present, otherwise the configured band. An explicitly configured Ideal
+    /// setpoint gap follows the restored configured band. Nothing mutates
+    /// unless every check passes.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::ThermostatBand`] when the configured or event band lies
+    /// outside the thermostat class's range, and [`HaresError::Equipment`]
+    /// when the recorded active hysteresis disagrees with the restored bands.
+    pub fn restore_band_state(
+        &mut self,
+        configured_c: f64,
+        restored_hysteresis_c: f64,
+        event_deadband_c: Option<f64>,
+    ) -> crate::Result<()> {
+        validate_thermostat_band_c(
+            self.thermostat.band_class,
+            self.thermostat.band_field(),
+            configured_c,
+        )?;
+        if let Some(event_c) = event_deadband_c {
+            validate_thermostat_band_c(self.thermostat.band_class, "deadband_c", event_c)?;
+        }
+        let expected_hysteresis_c = event_deadband_c.unwrap_or(configured_c);
+        if restored_hysteresis_c != expected_hysteresis_c {
+            return Err(HaresError::Equipment(format!(
+                "restored thermostat hysteresis {restored_hysteresis_c} °C does not match \
+                 the {expected_hysteresis_c} °C held by the restored configured and event bands"
+            )));
+        }
+        self.configured_hysteresis_c = configured_c;
+        if self.configured_explicit_band_c.is_some() {
+            self.configured_explicit_band_c = Some(configured_c);
+        }
+        self.thermostat.hysteresis_c = restored_hysteresis_c;
         Ok(())
     }
 
@@ -1295,20 +1414,24 @@ impl ThermostatFsm {
                 heating_setpoint_c,
                 cooling_setpoint_c,
                 deadband_c,
-            } => (
-                RuntimeSetpointOverride {
-                    heating_c: *heating_setpoint_c,
-                    cooling_c: *cooling_setpoint_c,
-                },
-                thermal_setpoint_band_c(
+            } => {
+                let band_c = thermal_setpoint_band_c(
                     self.thermostat.band_class,
                     *heating_setpoint_c,
                     *cooling_setpoint_c,
                     *deadband_c,
-                )?,
-                heating_setpoint_c.is_some(),
-                cooling_setpoint_c.is_some(),
-            ),
+                )?;
+                (
+                    RuntimeSetpointOverride {
+                        heating_c: *heating_setpoint_c,
+                        cooling_c: *cooling_setpoint_c,
+                        deadband_c: band_c.or(prior.deadband_c),
+                    },
+                    band_c,
+                    heating_setpoint_c.is_some(),
+                    cooling_setpoint_c.is_some(),
+                )
+            }
             ControlSignal::ThermalSetpointDelta {
                 heating_delta_c,
                 cooling_delta_c,
@@ -1320,6 +1443,7 @@ impl ThermostatFsm {
                     cooling_c: cooling_delta_c
                         .map(|d| base.cooling_c + d)
                         .or(prior.cooling_c),
+                    deadband_c: prior.deadband_c,
                 },
                 None,
                 heating_delta_c.is_some(),
@@ -1364,6 +1488,9 @@ impl ThermostatFsm {
         let is_release = matches!(signal, ControlSignal::ThermalSetpoint { .. })
             && !heating_named
             && !cooling_named;
+        if is_release {
+            candidate.deadband_c = None;
+        }
         if let Some(band_c) = band_c {
             self.thermostat.hysteresis_c = band_c;
         } else if is_release {
@@ -1683,6 +1810,7 @@ pub(super) mod tests {
             Some(RuntimeSetpointOverride {
                 heating_c: Some(20.0),
                 cooling_c: Some(21.0),
+                deadband_c: Some(2.0),
             })
         );
     }
@@ -1739,6 +1867,7 @@ pub(super) mod tests {
             Some(RuntimeSetpointOverride {
                 heating_c: Some(21.0),
                 cooling_c: Some(21.5),
+                deadband_c: None,
             })
         );
     }
@@ -2156,6 +2285,7 @@ pub(super) mod tests {
         fsm.runtime_setpoints = Some(RuntimeSetpointOverride {
             heating_c: Some(25.0),
             cooling_c: Some(21.0),
+            deadband_c: None,
         });
         // offset=0.2 (default): heat_turn_on = 25.0 - 1.0*(1.0-0.2) = 24.2
         // cool_turn_on = 21.0 + 1.0*(1.0-0.2) = 21.8
@@ -2258,6 +2388,7 @@ pub(super) mod tests {
         fsm.runtime_setpoints = Some(RuntimeSetpointOverride {
             heating_c: Some(18.0),
             cooling_c: None,
+            deadband_c: None,
         });
         let state = fsm.setpoint_state(
             heating_axes(),
@@ -2274,6 +2405,7 @@ pub(super) mod tests {
         fsm.runtime_setpoints = Some(RuntimeSetpointOverride {
             heating_c: Some(18.0),
             cooling_c: None,
+            deadband_c: None,
         });
         let state = fsm.setpoint_state(
             heating_axes(),
@@ -2568,5 +2700,262 @@ pub(super) mod tests {
             0,
             "the reset rewinds the source and drops the marker"
         );
+    }
+
+    #[test]
+    fn configured_and_event_band_provenance_survives_updates_until_release() {
+        let mut fsm = fsm_20_24();
+        assert_eq!(fsm.configured_hysteresis_c(), 1.0);
+        assert_eq!(fsm.thermostat.hysteresis_c, 1.0);
+
+        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(Some(18.0), None, Some(2.0)))
+            .expect("a banded setpoint applies");
+        assert_eq!(fsm.thermostat.hysteresis_c, 2.0);
+        assert_eq!(
+            fsm.runtime_setpoints
+                .expect("override installed")
+                .deadband_c,
+            Some(2.0)
+        );
+
+        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(Some(19.0), None, None))
+            .expect("an unbanded setpoint preserves the event band");
+        assert_eq!(fsm.thermostat.hysteresis_c, 2.0);
+        assert_eq!(
+            fsm.runtime_setpoints
+                .expect("override installed")
+                .deadband_c,
+            Some(2.0)
+        );
+
+        fsm.apply_thermal_setpoint_signal(&hares_types::ControlSignal::ThermalSetpointDelta {
+            heating_delta_c: Some(0.5),
+            cooling_delta_c: None,
+        })
+        .expect("a delta preserves the event band");
+        assert_eq!(fsm.thermostat.hysteresis_c, 2.0);
+        assert_eq!(
+            fsm.runtime_setpoints
+                .expect("override installed")
+                .deadband_c,
+            Some(2.0)
+        );
+
+        fsm.apply_thermal_setpoint_signal(&hares_types::ControlSignal::thermal_release())
+            .expect("the release clears the event band");
+        assert_eq!(fsm.thermostat.hysteresis_c, 1.0);
+        assert_eq!(
+            fsm.runtime_setpoints
+                .expect("release override installed")
+                .deadband_c,
+            None
+        );
+    }
+
+    #[test]
+    fn live_configured_band_update_follows_provenance() {
+        let mut fsm = fsm_20_24();
+        fsm.apply_configured_hysteresis_c(1.5);
+        assert_eq!(fsm.configured_hysteresis_c(), 1.5);
+        assert_eq!(fsm.thermostat.hysteresis_c, 1.5);
+
+        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(Some(18.0), None, Some(2.5)))
+            .expect("an event band applies");
+        assert_eq!(fsm.thermostat.hysteresis_c, 2.5);
+
+        fsm.apply_configured_hysteresis_c(0.8);
+        assert_eq!(fsm.configured_hysteresis_c(), 0.8);
+        assert_eq!(
+            fsm.thermostat.hysteresis_c, 2.5,
+            "an explicit event band survives a live configured-band change"
+        );
+
+        fsm.apply_thermal_setpoint_signal(&hares_types::ControlSignal::thermal_release())
+            .expect("the release restores the updated configured band");
+        assert_eq!(fsm.thermostat.hysteresis_c, 0.8);
+
+        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(Some(19.0), None, None))
+            .expect("a setpoint-only override carries no event band");
+        fsm.apply_configured_hysteresis_c(1.2);
+        assert_eq!(fsm.configured_hysteresis_c(), 1.2);
+        assert_eq!(
+            fsm.thermostat.hysteresis_c, 1.2,
+            "a setpoint-only override follows the new configured band"
+        );
+    }
+
+    #[test]
+    fn live_configured_band_update_replaces_the_explicit_setpoint_gap() {
+        let mut fsm = fsm_20_24();
+        fsm.thermostat.band_class = ThermostatBandClass::Ideal;
+        fsm.set_configured_explicit_band_c(Some(1.0));
+        fsm.apply_configured_hysteresis_c(2.0);
+
+        let err = assert_rejected_without_state_change(
+            &mut fsm,
+            &thermal_setpoint(Some(20.0), Some(21.5), None),
+        );
+        assert!(
+            err.to_string().contains("required deadband 2"),
+            "the live configured band replaces the old explicit gap: {err}"
+        );
+    }
+
+    #[test]
+    fn restored_configured_band_replaces_the_explicit_setpoint_gap() {
+        let mut fsm = fsm_20_24();
+        fsm.thermostat.band_class = ThermostatBandClass::Ideal;
+        fsm.set_configured_explicit_band_c(Some(1.0));
+        fsm.restore_band_state(2.0, 2.0, None)
+            .expect("a consistent configured band restores");
+
+        let err = assert_rejected_without_state_change(
+            &mut fsm,
+            &thermal_setpoint(Some(20.0), Some(21.5), None),
+        );
+        assert!(
+            err.to_string().contains("required deadband 2"),
+            "the restored configured band replaces the old explicit gap: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_configured_hysteresis_candidate_checks_band_range_and_gap_without_moving_setpoints()
+    {
+        let cycling = fsm_20_24();
+        for invalid in [0.0, 0.05, 11.0, f64::NAN, f64::INFINITY] {
+            let err = cycling
+                .validate_configured_hysteresis_candidate(invalid)
+                .expect_err("a band outside the cycling range is rejected");
+            assert!(
+                matches!(err, HaresError::ThermostatBand { .. }),
+                "{invalid}: {err:?}"
+            );
+        }
+        for valid in [0.1, 1.0, 10.0] {
+            cycling
+                .validate_configured_hysteresis_candidate(valid)
+                .expect("a band inside the cycling range passes");
+        }
+        let before = cycling.clone();
+        assert_band_state_unchanged(&cycling, &before);
+
+        let mut ideal = fsm_20_24();
+        ideal.thermostat.band_class = ThermostatBandClass::Ideal;
+        for valid in [0.0, 1.0, 10.0] {
+            ideal
+                .validate_configured_hysteresis_candidate(valid)
+                .expect("a band inside the ideal range passes");
+        }
+        for invalid in [-0.1, 11.0, f64::NAN] {
+            let err = ideal
+                .validate_configured_hysteresis_candidate(invalid)
+                .expect_err("a band outside the ideal range is rejected");
+            assert!(
+                matches!(err, HaresError::ThermostatBand { .. }),
+                "{invalid}: {err:?}"
+            );
+        }
+
+        let mut narrow = fsm_20_24();
+        narrow.thermostat.deadband_offset = 0.75;
+        narrow.static_setpoints = ThermalSetpoints {
+            heating_c: 21.0,
+            cooling_c: 21.3,
+        };
+        let before = narrow.clone();
+        let err = narrow
+            .validate_configured_hysteresis_candidate(1.0)
+            .expect_err("a candidate requiring 0.5 C rejects a 0.3 C pair");
+        assert!(matches!(err, HaresError::Control(_)), "{err:?}");
+        assert_band_state_unchanged(&narrow, &before);
+
+        narrow
+            .validate_configured_hysteresis_candidate(0.5)
+            .expect("a candidate requiring 0.25 C accepts the 0.3 C pair");
+        assert_band_state_unchanged(&narrow, &before);
+
+        let mut scheduled_narrow = fsm_20_24();
+        scheduled_narrow.thermostat.deadband_offset = 0.75;
+        scheduled_narrow.schedule_setpoints = Some(ScheduleSetpoints {
+            heating_c: Some(22.0),
+            cooling_c: Some(22.3),
+            ..ScheduleSetpoints::default()
+        });
+        let before = scheduled_narrow.clone();
+        let err = scheduled_narrow
+            .validate_configured_hysteresis_candidate(1.0)
+            .expect_err("the scheduled pair participates in the gap check");
+        assert!(matches!(err, HaresError::Control(_)), "{err:?}");
+        assert_band_state_unchanged(&scheduled_narrow, &before);
+    }
+
+    #[test]
+    fn configured_candidate_respects_an_explicit_ideal_setpoint_gap() {
+        let mut fsm = fsm_20_24();
+        fsm.thermostat.band_class = ThermostatBandClass::Ideal;
+        fsm.set_configured_explicit_band_c(Some(1.0));
+        fsm.static_setpoints = ThermalSetpoints {
+            heating_c: 20.0,
+            cooling_c: 21.5,
+        };
+        let before = fsm.clone();
+
+        let err = fsm
+            .validate_configured_hysteresis_candidate(2.0)
+            .expect_err(
+                "the candidate must not make the current Ideal pair narrower than its band",
+            );
+        assert!(matches!(err, HaresError::Control(_)), "{err:?}");
+        assert_band_state_unchanged(&fsm, &before);
+    }
+
+    fn assert_band_state_unchanged(fsm: &ThermostatFsm, before: &ThermostatFsm) {
+        assert_eq!(fsm.static_setpoints, before.static_setpoints);
+        assert_eq!(fsm.schedule_setpoints, before.schedule_setpoints);
+        assert_eq!(fsm.runtime_setpoints, before.runtime_setpoints);
+        assert_eq!(fsm.thermostat, before.thermostat);
+        assert_eq!(
+            fsm.configured_hysteresis_c(),
+            before.configured_hysteresis_c()
+        );
+    }
+
+    #[test]
+    fn restore_band_state_validates_before_mutating() {
+        let mut fsm = fsm_20_24();
+        fsm.restore_band_state(1.5, 1.5, None)
+            .expect("a consistent configured band restores");
+        assert_eq!(fsm.configured_hysteresis_c(), 1.5);
+        assert_eq!(fsm.thermostat.hysteresis_c, 1.5);
+
+        fsm.restore_band_state(1.2, 2.0, Some(2.0))
+            .expect("a consistent event band restores");
+        assert_eq!(fsm.configured_hysteresis_c(), 1.2);
+        assert_eq!(fsm.thermostat.hysteresis_c, 2.0);
+
+        let before = fsm.clone();
+        for (configured_c, active_c, event_c) in [
+            (0.05, 0.05, None),
+            (1.5, 1.5, Some(0.05)),
+            (1.5, 2.0, None),
+            (1.5, 1.2, Some(2.0)),
+        ] {
+            let err = fsm
+                .restore_band_state(configured_c, active_c, event_c)
+                .expect_err("inconsistent or out-of-range bands are rejected");
+            assert!(
+                matches!(
+                    err,
+                    HaresError::ThermostatBand { .. } | HaresError::Equipment(_)
+                ),
+                "{configured_c} {active_c} {event_c:?}: {err:?}"
+            );
+            assert_eq!(
+                fsm.configured_hysteresis_c(),
+                before.configured_hysteresis_c()
+            );
+            assert_eq!(fsm.thermostat.hysteresis_c, before.thermostat.hysteresis_c);
+        }
     }
 }

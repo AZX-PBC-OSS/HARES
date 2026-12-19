@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use hares_types::rng::RngStream;
-use hares_types::{BusId, HaresError, ZoneId};
+use hares_types::{BusId, HaresError, HvacControllerMetadata, ZoneId};
 use serde::{Deserialize, Serialize};
 
 mod finite_walk;
@@ -522,6 +522,13 @@ pub struct EquipmentConfig {
     /// sees it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hvac_is_backup: bool,
+    /// HVAC controller capability metadata for this equipment instance.
+    /// Carried outside the typed payload like [`Self::zip`] so that
+    /// `#[serde(deny_unknown_fields)]` typed config structs never see it.
+    /// Defaults to fully unspecified connectivity and wiring on configs that
+    /// carry no controller declaration.
+    #[serde(default)]
+    pub hvac_controller: HvacControllerMetadata,
     #[cfg(test)]
     #[serde(skip, default)]
     test_extras: HashMap<String, ConfigValue>,
@@ -579,6 +586,7 @@ impl EquipmentConfig {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            hvac_controller: HvacControllerMetadata::default(),
             #[cfg(test)]
             test_extras: HashMap::new(),
         }
@@ -819,6 +827,7 @@ impl EquipmentConfig {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            hvac_controller: HvacControllerMetadata::default(),
             #[cfg(test)]
             test_extras: HashMap::new(),
         })
@@ -841,6 +850,7 @@ impl EquipmentConfig {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            hvac_controller: HvacControllerMetadata::default(),
             #[cfg(test)]
             test_extras: HashMap::new(),
         }
@@ -2202,5 +2212,40 @@ mod tests {
         let cfg: EquipmentConfig = serde_json::from_str(json).expect("legacy deserialize");
         assert_eq!(cfg.zip, None);
         assert_eq!(cfg.get_f64("power_constant_w"), Some(1500.0));
+    }
+
+    #[test]
+    fn equipment_config_defaults_absent_hvac_controller_to_unspecified() {
+        let json = r#"{
+            "name": "ASHP Heater",
+            "ochre_class": "ASHP Heater",
+            "payload": {"kind": "raw", "data": {}}
+        }"#;
+        let cfg: EquipmentConfig = serde_json::from_str(json).expect("legacy deserialize");
+        let expected = hares_types::HvacControllerMetadata::new(
+            hares_types::HvacControllerConnectivity::Unspecified {
+                remote_dr_addressable: hares_types::RemoteDrAddressability::Unspecified,
+            },
+            hares_types::HvacControllerWiring::Unspecified,
+        );
+        assert_eq!(cfg.hvac_controller, expected);
+        assert_eq!(cfg.hvac_controller.smart_thermostat(), None);
+        assert_eq!(cfg.hvac_controller.line_voltage_controller(), None);
+        assert_eq!(cfg.hvac_controller.remote_dr_addressable(), None);
+    }
+
+    #[test]
+    fn equipment_config_round_trips_hvac_controller_sidecar_json() {
+        let mut cfg = raw_cfg("ASHP Heater", &[]);
+        cfg.hvac_controller = hares_types::HvacControllerMetadata::new(
+            hares_types::HvacControllerConnectivity::Smart {
+                remote_dr_addressable: hares_types::RemoteDrAddressability::Addressable,
+            },
+            hares_types::HvacControllerWiring::LineVoltage,
+        );
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let back: EquipmentConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, cfg);
+        assert_eq!(back.hvac_controller, cfg.hvac_controller);
     }
 }

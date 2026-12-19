@@ -100,6 +100,28 @@ macro_rules! delegate_equipment {
                 self.$inner.apply_signal(signal)
             }
 
+            fn validate_signal(&self, signal: &hares_types::ControlSignal) -> $crate::Result<()> {
+                self.$inner.validate_signal(signal)
+            }
+
+            fn hvac_controller(&self) -> Option<hares_types::ResolvedHvacController> {
+                self.$inner.hvac_controller()
+            }
+
+            fn prepare_hvac_controller_update(
+                &self,
+                update: hares_types::HvacControllerUpdate,
+            ) -> $crate::Result<hares_types::ResolvedHvacController> {
+                self.$inner.prepare_hvac_controller_update(update)
+            }
+
+            fn apply_hvac_controller(
+                &mut self,
+                update: hares_types::HvacControllerUpdate,
+            ) -> $crate::Result<bool> {
+                self.$inner.apply_hvac_controller(update)
+            }
+
             fn take_health_counts(&mut self) -> hares_types::EquipmentHealthCounts {
                 self.$inner.take_health_counts()
             }
