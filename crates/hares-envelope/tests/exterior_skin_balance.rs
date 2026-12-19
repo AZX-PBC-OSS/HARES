@@ -1,13 +1,14 @@
 //! Exterior skin balance: first-principles steady-state validation of the
-//! exterior solar + longwave pathway through a real assembled RC wall.
+//! exterior solar + longwave + live-convection pathway through a real assembled RC wall.
 //!
 //! Topology under test (as assembled by `boundary_rc::assemble_building_rc`):
 //! the outdoor driving node connects to the outermost mass node through
 //! `R_film_ext + R_outer_half` in series (the film is folded into the edge),
 //! the absorbed solar and net T⁴ longwave are injected at the mass node
 //! scaled by the current divider `rad_frac = R_film/(R_film + R_outer_half)`,
-//! and the skin temperature used for the T⁴ exchange is solved iteratively
-//! from `t_skin = t_init + (solar + q_lwr) · rad_res`, where
+//! and the skin temperature used for the T⁴ exchange is solved with safeguarded
+//! Newton from `t_skin = t_init + (solar + q_lwr + delta_q_conv) · rad_res`,
+//! where `delta_q_conv = (G_live(t_skin) − G_base)·(T_air − t_skin)` and
 //! `t_init = rad_frac·T_node + (1 − rad_frac)·T_air` is the exact no-flux
 //! skin temperature.
 //!
@@ -15,13 +16,13 @@
 //! (EnergyPlus `CalcOutsideSurfTemp` solves it with every path in parallel —
 //! convection, sky, ground, absorbed solar, and conduction each carry their
 //! own conductance) gives
-//!   T_skin = t_init + (solar + q_lwr) · R_parallel,
+//!   T_skin = t_init + (solar + q_lwr + delta_q_conv) · R_parallel,
 //!   R_parallel = R_film · R_outer_half / (R_film + R_outer_half).
 //! With `rad_res = R_parallel` the scheme is exact for any resistance ratio;
 //! with `rad_res = R_film` (OCHRE `Envelope.py:257`, whose own source keeps
 //! the exact parallel form commented out under a `res_material >> res_film`
 //! assumption) the skin is over-driven by
-//!   (solar + q_lwr) · R_film² / (R_film + R_outer_half),
+//!   (solar + q_lwr + delta_q_conv) · R_film² / (R_film + R_outer_half),
 //! which is negligible for insulated outer layers and material for
 //! conducting skins (wood siding, stucco, metal).
 //!
@@ -41,7 +42,7 @@
 //! is isothermal with the wall at steady state, so the zone temperature must
 //! converge to the skin-balance temperature
 //!   α·POA + ε·σ·[(1−β·F_sky)·T_air⁴ + β·F_sky·T_sky⁴ − T⁴]
-//!             + (T_air − T)/R_film = 0,
+//!             + h_live(T)·(T_air − T) = 0,
 //! independent of the wall's interior construction.
 
 use std::collections::HashMap;
@@ -61,6 +62,7 @@ use hares_envelope::{
     EMISSIVITY_DEFAULT, InteriorLwrMethod, SOLAR_ABSORPTANCE_DEFAULT, STEFAN_BOLTZMANN,
     skin_rad_coupling,
 };
+use hares_physics::film_coefficients::doe2_exterior_convection_and_derivative;
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, SurfaceIrradiance, WeatherState, ZoneId,
     ZoneState,
@@ -78,8 +80,21 @@ const ABSORPTANCE: f64 = SOLAR_ABSORPTANCE_DEFAULT;
 const EMISSIVITY: f64 = EMISSIVITY_DEFAULT;
 const KELVIN: f64 = 273.15;
 
-/// Exact steady-state skin-balance temperature [°C]: Newton solve of
-/// α·POA + ε·σ·[(1−βF)T_air⁴ + βF·T_sky⁴ − T⁴] + (T_air − T)/R_film = 0.
+/// Live vertical-wall exterior convection coefficient at zero wind.
+fn live_wall_h(t_surface_c: f64, t_air_c: f64) -> f64 {
+    doe2_exterior_convection_and_derivative(
+        TILT_DEG,
+        libm::cos(TILT_DEG.to_radians()),
+        0.0,
+        1.67,
+        t_surface_c,
+        t_air_c,
+    )
+    .h_w_m2_k
+}
+
+/// Exact steady-state skin-balance temperature [°C]: bisection solve of
+/// α·POA + ε·σ·[(1−βF)T_air⁴ + βF·T_sky⁴ − T⁴] + h_live(T)·(T_air − T) = 0.
 fn exact_skin_balance_temp_c() -> f64 {
     let f_sky = sky_view_factor(TILT_DEG);
     let beta = beta_factor(TILT_DEG);
@@ -88,21 +103,23 @@ fn exact_skin_balance_temp_c() -> f64 {
     let h_lwr_in_per_m2 = EMISSIVITY
         * STEFAN_BOLTZMANN
         * ((1.0 - beta * f_sky) * t_air_k.powi(4) + beta * f_sky * t_sky_k.powi(4));
-
-    let mut t = T_AIR_C + 10.0;
-    for _ in 0..100 {
+    let balance = |t: f64| {
         let t_k = t + KELVIN;
-        let f = ABSORPTANCE * POA_W_M2 + h_lwr_in_per_m2
-            - EMISSIVITY * STEFAN_BOLTZMANN * t_k.powi(4)
-            + (T_AIR_C - t) / R_FILM_EXTERIOR_M2_K_W;
-        let df = -4.0 * EMISSIVITY * STEFAN_BOLTZMANN * t_k.powi(3) - 1.0 / R_FILM_EXTERIOR_M2_K_W;
-        let step = f / df;
-        t -= step;
-        if step.abs() < 1e-10 {
-            break;
+        ABSORPTANCE * POA_W_M2 + h_lwr_in_per_m2 - EMISSIVITY * STEFAN_BOLTZMANN * t_k.powi(4)
+            + live_wall_h(t, T_AIR_C) * (T_AIR_C - t)
+    };
+    let mut lo = -100.0_f64;
+    let mut hi = 200.0_f64;
+    assert!(balance(lo) * balance(hi) < 0.0);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if balance(lo) * balance(mid) <= 0.0 {
+            hi = mid;
+        } else {
+            lo = mid;
         }
     }
-    t
+    0.5 * (lo + hi)
 }
 
 fn layer(thickness_m: f64, k_w_m_k: f64, density: f64, cp: f64) -> LayerInput {
@@ -181,13 +198,11 @@ fn base_env() -> EnvironmentState {
 
 /// Builds a solver for a single exterior wall from the REAL assembly, wiring
 /// the exterior surface exactly as production does (current-divider rad_frac,
-/// production rad_res formula), and runs it to steady state under constant
-/// conditions. Returns the converged free-float zone temperature and the
-/// final-step exterior-skin diagnostics.
-fn run_to_steady_state(
+/// production rad_res formula, live DOE-2 convection scalars).
+fn single_wall_solver(
+    env: &EnvironmentState,
     layers_exterior_first: Vec<LayerInput>,
-) -> (f64, hares_envelope::thermal_solver::EnvelopeComponentGains) {
-    let mut env = base_env();
+) -> ThermalSolver {
     let zone_caps = derive_zone_capacitances(
         &[ZoneInput {
             floor_area_m2: Some(48.0),
@@ -277,7 +292,9 @@ fn run_to_steady_state(
             azimuth_deg: 180.0,
             rad_frac,
             rad_res_k_w: rad_res_exact,
-            n_iter: 3,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.67,
+            baseline_conductance_w_k: AREA_M2 / R_FILM_EXTERIOR_M2_K_W,
             absorptance: ABSORPTANCE,
             boundary_category: Some(BoundaryCategory::Wall),
             u_factor_w_m2_k: 0.0,
@@ -287,8 +304,17 @@ fn run_to_steady_state(
         ..ThermalSolverConfig::new(ZoneId(1))
     };
 
-    let mut solver =
-        ThermalSolver::new(model, wiring, config, DT_S, &env, T_AIR_C).expect("solver");
+    ThermalSolver::new(model, wiring, config, DT_S, env, T_AIR_C).expect("solver")
+}
+
+/// Runs a single-wall solver to steady state under the given environment.
+/// Returns the converged free-float zone temperature and final-step
+/// exterior-skin diagnostics.
+fn run_to_steady_state_with_env(
+    mut env: EnvironmentState,
+    layers_exterior_first: Vec<LayerInput>,
+) -> (f64, hares_envelope::thermal_solver::EnvelopeComponentGains) {
+    let mut solver = single_wall_solver(&env, layers_exterior_first);
     let ports = PortSlots::default();
 
     let mut t_zone = T_AIR_C;
@@ -308,13 +334,27 @@ fn run_to_steady_state(
         t_zone = t_next;
         env.zones[0].temperature_c = t_zone;
         gains = solver.component_gains().clone();
-        // Steady state: 1000 consecutive steps (≈ 69 days) with sub-1e-7 drift.
+        // Steady state: 1000 consecutive steps with sub-1e-7 drift.
         calm_steps = if delta < 1e-7 { calm_steps + 1 } else { 0 };
         if calm_steps > 1_000 {
             break;
         }
     }
     (t_zone, gains)
+}
+
+fn run_to_steady_state(
+    layers_exterior_first: Vec<LayerInput>,
+) -> (f64, hares_envelope::thermal_solver::EnvelopeComponentGains) {
+    run_to_steady_state_with_env(base_env(), layers_exterior_first)
+}
+
+fn conducting_wall_layers() -> Vec<LayerInput> {
+    vec![
+        layer(0.010, 0.09, 540.0, 1210.0),
+        layer(0.100, 0.04, 12.0, 840.0),
+        layer(0.012, 0.16, 950.0, 840.0),
+    ]
 }
 
 /// Closed-form exterior-skin diagnostics at the exact steady-state skin
@@ -340,7 +380,7 @@ fn exact_exterior_diagnostics() -> (f64, f64, f64) {
 /// land at the same zone temperature at a fixed absolute time, within a
 /// tight tolerance. The ZOH state advance is exact for the linear network;
 /// the only dt-dependent machinery is the iterative exterior skin solve
-/// (n_iter scales as dt/300+1 per OCHRE) and the semi-implicit couplings —
+/// and the semi-implicit couplings:
 /// this test bounds that dependence so a future change to the iteration or
 /// coupling cannot silently make results timestep-sensitive.
 #[test]
@@ -418,9 +458,6 @@ fn skin_solve_is_timestep_independent_across_dt() {
         let rad_res_exact = R_FILM_EXTERIOR_M2_K_W * r_outer_half
             / (R_FILM_EXTERIOR_M2_K_W + r_outer_half)
             / AREA_M2;
-        // OCHRE's production iteration-budget formula.
-        let n_iter = (dt_s / 300.0).floor() as u32 + 1;
-
         let config = ThermalSolverConfig {
             indoor_zone_id: ZONE,
             exterior_surfaces: vec![ExteriorSurfaceInfo {
@@ -433,7 +470,9 @@ fn skin_solve_is_timestep_independent_across_dt() {
                 azimuth_deg: 180.0,
                 rad_frac,
                 rad_res_k_w: rad_res_exact,
-                n_iter,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: AREA_M2 / R_FILM_EXTERIOR_M2_K_W,
                 absorptance: ABSORPTANCE,
                 boundary_category: Some(BoundaryCategory::Wall),
                 u_factor_w_m2_k: 0.0,
@@ -472,14 +511,21 @@ fn skin_solve_is_timestep_independent_across_dt() {
         "[dt-convergence] 6h zone temp: dt=300 → {t_300:.4}°C, \
          dt=900 → {t_900:.4}°C, dt=3600 → {t_3600:.4}°C"
     );
-    let spread = t_300.max(t_900).max(t_3600) - t_300.min(t_900).min(t_3600);
-    // Tolerance 0.25 K over a ~25 K transient: bounds the skin-iteration and
-    // coupling dt-dependence at ~1% of the swing. Measured values printed
-    // above; tighten only with a measured cause.
+    let fine_spread = t_300.max(t_900) - t_300.min(t_900);
+    let coarse_drift = (t_3600 - t_900).abs();
+    // The exact skin solve removes dt from the skin iteration itself, so the
+    // 5 and 15 minute steps agree tightly. The remaining 1 hour drift is the
+    // first-order explicit evaluation of the nonlinear live convection and
+    // longwave balance at step start over the ~33 K solar transient.
     assert!(
-        spread < 0.25,
-        "skin solve is timestep-dependent beyond tolerance: spread {spread:.4} K \
-         across dt ∈ {{300, 900, 3600}} s (values above)"
+        fine_spread < 0.25,
+        "fine-step skin solve is timestep-dependent beyond tolerance: \
+         dt 300 vs 900 s differ by {fine_spread:.4} K (values above)"
+    );
+    assert!(
+        coarse_drift < 1.0,
+        "coarse-step drift beyond the explicit coupling tolerance: \
+         dt 3600 vs 900 s differ by {coarse_drift:.4} K (values above)"
     );
 }
 
@@ -605,6 +651,119 @@ fn skin_balance_holds_across_film_to_layer_resistance_ratios() {
 }
 
 #[test]
+fn live_exterior_convection_tracks_wind_speed_and_direction() {
+    let calm_env = base_env();
+    let (t_calm, _) = run_to_steady_state_with_env(calm_env, conducting_wall_layers());
+
+    let mut windy_env = base_env();
+    windy_env.weather.wind_speed_m_s = 8.0;
+    windy_env.weather.wind_dir_deg = 180.0;
+    let (t_windward, _) = run_to_steady_state_with_env(windy_env.clone(), conducting_wall_layers());
+
+    windy_env.weather.wind_dir_deg = 0.0;
+    let (t_leeward, _) = run_to_steady_state_with_env(windy_env, conducting_wall_layers());
+
+    assert!(
+        t_windward < t_leeward - 0.1,
+        "windward wall must cool below leeward at the same wind speed: \
+         windward {t_windward:.4} C, leeward {t_leeward:.4} C"
+    );
+    assert!(
+        t_leeward < t_calm - 0.1,
+        "forced wind must cool below calm natural convection: \
+         leeward {t_leeward:.4} C, calm {t_calm:.4} C"
+    );
+}
+
+#[test]
+fn zero_delta_temperature_crossover_converges_through_real_wall() {
+    // The solver seeds the exterior skin at the outdoor air temperature, so
+    // both a solar-heated root above T_air and a sky-cooled root below T_air
+    // start exactly on the cube-root derivative singularity.
+    let ports = PortSlots::default();
+    let mut heated_env = base_env();
+    heated_env.weather.solar_irradiance[0].direct_w_m2 = 900.0;
+    heated_env.weather.solar_irradiance[0].diffuse_w_m2 = 0.0;
+    let mut solver = single_wall_solver(&heated_env, conducting_wall_layers());
+    let update = solver
+        .resolve_new(&ports, &heated_env, Duration::from_secs(DT_S as u64))
+        .expect("solar-heated skin root above T_air must certify from a zero-delta seed");
+    let t_heated = update.zone_temperatures_c[0].1;
+    assert!(t_heated.is_finite());
+
+    let mut cooled_env = base_env();
+    cooled_env.weather.solar_irradiance.clear();
+    cooled_env.weather.ghi_w_m2 = 0.0;
+    cooled_env.weather.dni_w_m2 = 0.0;
+    cooled_env.weather.dhi_w_m2 = 0.0;
+    cooled_env.weather.sky_temp_c = -60.0;
+    let mut solver = single_wall_solver(&cooled_env, conducting_wall_layers());
+    let update = solver
+        .resolve_new(&ports, &cooled_env, Duration::from_secs(DT_S as u64))
+        .expect("sky-cooled skin root below T_air must certify from a zero-delta seed");
+    let t_cooled = update.zone_temperatures_c[0].1;
+    assert!(t_cooled.is_finite());
+    assert!(
+        t_cooled < t_heated,
+        "sky-cooled wall must end below the solar-heated wall: {t_cooled} vs {t_heated}"
+    );
+}
+
+#[test]
+fn extreme_solar_and_sky_transients_converge() {
+    let ports = PortSlots::default();
+    let mut env = base_env();
+    env.weather.outdoor_temp_c = 42.0;
+    env.zones[0].temperature_c = 26.0;
+    env.weather.sky_temp_c = -70.0;
+    env.weather.solar_irradiance[0].direct_w_m2 = 1400.0;
+    env.weather.solar_irradiance[0].diffuse_w_m2 = 200.0;
+    let mut solver = single_wall_solver(&env, conducting_wall_layers());
+    for _ in 0..4 {
+        env.weather.sky_temp_c -= 25.0;
+        env.weather.solar_irradiance[0].direct_w_m2 += 400.0;
+        let update = solver
+            .resolve_new(&ports, &env, Duration::from_secs(DT_S as u64))
+            .expect("extreme transients must still certify a bracketed skin root");
+        let t_zone = update.zone_temperatures_c[0].1;
+        assert!(t_zone.is_finite(), "zone temperature must stay finite");
+    }
+}
+
+#[test]
+fn unbracketable_and_non_finite_skin_inputs_fail_closed_with_surface_context() {
+    let ports = PortSlots::default();
+
+    let mut unbracketable = base_env();
+    unbracketable.weather.solar_irradiance[0].direct_w_m2 = 1.0e8;
+    let mut solver = single_wall_solver(&unbracketable, conducting_wall_layers());
+    let err = solver
+        .resolve_new(&ports, &unbracketable, Duration::from_secs(DT_S as u64))
+        .expect_err("an unbracketable skin balance must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("exterior skin 1")
+            && message.contains("safeguarded-Newton")
+            && (message.contains("straddle") || message.contains("bracket")),
+        "unbracketable failure must carry surface and solve context, got: {message}"
+    );
+
+    let mut non_finite = base_env();
+    non_finite.weather.wind_speed_m_s = f64::NAN;
+    let mut solver = single_wall_solver(&non_finite, conducting_wall_layers());
+    let err = solver
+        .resolve_new(&ports, &non_finite, Duration::from_secs(DT_S as u64))
+        .expect_err("a non-finite live convection evaluation must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("exterior skin 1")
+            && message.contains("safeguarded-Newton")
+            && message.contains("non-finite"),
+        "non-finite failure must carry surface and solve context, got: {message}"
+    );
+}
+
+#[test]
 fn fallback_r_exterior_wall_steady_state_matches_exact_skin_balance() {
     // Fallback-R exterior boundary (no construction data): the skin sits
     // between the exterior film and the fallback resistance leading to zone
@@ -698,7 +857,9 @@ fn fallback_r_exterior_wall_steady_state_matches_exact_skin_balance() {
             azimuth_deg: 180.0,
             rad_frac: coupling.rad_frac,
             rad_res_k_w: coupling.rad_res_k_w,
-            n_iter: 3,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.67,
+            baseline_conductance_w_k: AREA_M2 / R_FILM_EXTERIOR_M2_K_W,
             absorptance: ABSORPTANCE,
             boundary_category: Some(BoundaryCategory::Wall),
             u_factor_w_m2_k: 0.0,

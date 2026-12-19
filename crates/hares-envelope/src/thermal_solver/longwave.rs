@@ -12,21 +12,26 @@ use crate::longwave_radiation::{
     exterior_longwave_w, fourth_power, interior_longwave_linearised_w_into, sky_view_factor,
 };
 
-use hares_physics::film_coefficients::H_OUT_ASHRAE_PEAK;
+use hares_physics::film_coefficients::{
+    H_OUT_ASHRAE_PEAK, doe2_exterior_convection_and_derivative, doe2_live_forced_h,
+};
+use hares_physics::scalar_solver::{ScalarSample, safeguarded_newton_with_stats};
 
 use super::ThermalSolver;
 
-/// The skin-lag warning's threshold [K]: the first exterior-skin residual
-/// beyond it warns once per solver. The converged solve's own bound is
-/// 0.5 K (the fixed-point invariant below), so only a cap exit can cross
-/// this - and by more than the converged bound's 2x when it does.
-#[cfg(feature = "observe")]
-const SKIN_LAG_WARN_THRESHOLD_K: f64 = 1.0;
+/// Exterior-skin safeguarded-Newton bracket lower bound [°C].
+const SKIN_SOLVE_MIN_TEMP_C: f64 = -100.0;
+/// Exterior-skin safeguarded-Newton bracket upper bound [°C].
+const SKIN_SOLVE_MAX_TEMP_C: f64 = 200.0;
+/// Certified bracket-width tolerance [K] for the exterior-skin solve.
+const SKIN_SOLVE_X_TOL_K: f64 = 1e-10;
+/// Iteration budget for the exterior-skin safeguarded-Newton solve.
+const SKIN_SOLVE_MAX_ITER: u32 = 64;
 
 /// Solver-owned, construction-time preparation of one exterior surface's
-/// longwave view factors. Surface tilt and any window overhang fix these at
-/// construction; `irr_slot` is refreshed with the solar slot map by
-/// [`super::ThermalSolver::resolve_solar_windows`].
+/// longwave view factors and live-convection scalars. Surface tilt and any
+/// window overhang fix these at construction; `irr_slot` is refreshed with the
+/// solar slot map by [`super::ThermalSolver::resolve_solar_windows`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PreparedExteriorSurface {
     /// Unshaded sky view factor from tilt, consumed by the iterative exterior
@@ -43,6 +48,21 @@ pub(super) struct PreparedExteriorSurface {
     /// branch: the overhang shrinks the sky dome the window sees, leaving the
     /// opaque branches' `f_sky`, `beta` and `beta_f_sky` untouched.
     window_sky_coeff: f64,
+    /// Surface tilt from horizontal [°] for the TARP branch selection.
+    tilt_deg: f64,
+    /// Signed outward `cos(tilt)` precomputed once: the sign selects the
+    /// enhanced/reduced TARP branch with the live surface-to-air delta.
+    cos_tilt: f64,
+    /// Surface azimuth [°] used with the wind direction for windward/leeward
+    /// branch selection.
+    azimuth_deg: f64,
+    /// Terrain- and height-corrected local wind factor [-].
+    local_wind_factor: f64,
+    /// DOE-2 surface roughness factor `r_f` scaling the forced excess.
+    roughness_factor: f64,
+    /// Baseline exterior film conductance `G_base` baked into the RC network
+    /// [W/K]; live convection deltas are measured relative to it.
+    baseline_conductance_w_k: f64,
     /// Pre-resolved irradiance slot for the iterative branch; `None` when the
     /// weather vector has no entry for this surface.
     pub(super) irr_slot: Option<usize>,
@@ -62,23 +82,59 @@ impl PreparedExteriorSurface {
             beta_f_sky: beta * f_sky,
             e_factor: info.emissivity * STEFAN_BOLTZMANN * info.area_m2,
             window_sky_coeff: info.emissivity * STEFAN_BOLTZMANN * beta * f_sky_window,
+            tilt_deg: info.tilt_deg,
+            cos_tilt: libm::cos(info.tilt_deg.to_radians()),
+            azimuth_deg: info.azimuth_deg,
+            local_wind_factor: info.local_wind_factor,
+            roughness_factor: info.roughness_factor,
+            baseline_conductance_w_k: info.baseline_conductance_w_k,
             irr_slot: None,
             is_window,
         }
     }
+
+    /// Live smooth forced convection coefficient for the current wind.
+    fn live_forced_h(&self, wind_speed_m_s: f64, wind_dir_deg: f64) -> f64 {
+        doe2_live_forced_h(
+            self.tilt_deg,
+            self.azimuth_deg,
+            wind_dir_deg,
+            wind_speed_m_s,
+            self.local_wind_factor,
+        )
+    }
+
+    /// Live exterior convection coefficient and analytic temperature derivative.
+    fn live_convection(
+        &self,
+        forced_smooth_h: f64,
+        surface_temp_c: f64,
+        air_temp_c: f64,
+    ) -> hares_physics::film_coefficients::ExteriorConvectionSample {
+        doe2_exterior_convection_and_derivative(
+            self.tilt_deg,
+            self.cos_tilt,
+            forced_smooth_h,
+            self.roughness_factor,
+            surface_temp_c,
+            air_temp_c,
+        )
+    }
 }
 
 impl ThermalSolver {
-    /// Iterative exterior longwave radiation solver.
+    /// Exterior longwave radiation and live convection solver.
     ///
-    /// For each exterior surface, converges on the true exterior surface temperature
-    /// by coupling the RC node temperature with an iterative LWR balance, then
-    /// injects the fraction of the net flux that reaches the RC node.
+    /// For each exterior surface, solves the true exterior surface temperature
+    /// against the RC node temperature, absorbed solar, longwave exchange, and
+    /// live DOE-2 exterior convection, then injects the fraction of the net
+    /// flux that reaches the RC node. Eliminated-skin opaque surfaces close
+    /// the balance with the allocation-free safeguarded-Newton kernel; direct
+    /// node surfaces inject the live convection delta explicitly and route
+    /// linearised longwave exchange through the semi-implicit coupling.
     ///
-    /// Structurally matches OCHRE `_solve_exterior_radiation` with heavy-ball
-    /// damping, with one deliberate divergence: `rad_res_k_w` is the exact
-    /// parallel (Thévenin) form, not OCHRE's bare film — see
-    /// docs/alignment/DIVERGENCES.md.
+    /// `rad_res_k_w` is the exact parallel (Thévenin) form, not OCHRE's bare
+    /// film; see docs/alignment/DIVERGENCES.md.
     pub(super) fn apply_exterior_longwave_inputs_iterative(
         &mut self,
         u: &mut DVector<f64>,
@@ -102,12 +158,13 @@ impl ThermalSolver {
         self.opaque_exterior_lwr_w = 0.0;
         self.opaque_exterior_solar_w = 0.0;
         self.lwr_coupling_buf.clear();
+        let wind_speed_m_s = env.weather.wind_speed_m_s;
+        let wind_dir_deg = env.weather.wind_dir_deg;
         #[cfg(feature = "observe")]
         {
-            // Per-step counters: the cap-exit count and the max residual
-            // describe THIS step's skin solve; the warn latch below is
-            // the only state that persists across steps.
-            self.skin_iteration_cap_exits = 0;
+            // Per-step solver diagnostics describe THIS step's skin solves.
+            self.skin_solver_iterations = 0;
+            self.max_skin_bracket_k = 0.0;
             self.max_skin_residual_k = 0.0;
         }
 
@@ -211,6 +268,19 @@ impl ThermalSolver {
                 continue;
             }
 
+            if !wind_speed_m_s.is_finite() || !wind_dir_deg.is_finite() {
+                let (surface_label, solve_path) = if info.rad_frac > 0.0 {
+                    ("exterior skin", "safeguarded-Newton skin")
+                } else {
+                    ("exterior surface", "direct-node")
+                };
+                return Err(HaresError::Envelope(format!(
+                    "{surface_label} {} {solve_path} live convection received non-finite \
+                     wind input (wind_speed={} m/s, wind_dir={} deg)",
+                    info.surface_id, wind_speed_m_s, wind_dir_deg
+                )));
+            }
+
             // ── Simple (non-iterative) branch: rad_frac == 0 ────────────────
             //
             // These surfaces have no separate RC node for the exterior film
@@ -291,6 +361,33 @@ impl ThermalSolver {
                     t_node_c
                 };
 
+                // Live DOE-2 convection delta against the static baseline
+                // baked into the RC network. Evaluated at the current node
+                // temperature and injected explicitly into `u`, so a negative
+                // delta never enters the semi-implicit diagonal: that coupling
+                // carries only positive radiative damping.
+                let forced_smooth_h = prep.live_forced_h(wind_speed_m_s, wind_dir_deg);
+                let h_live = prep
+                    .live_convection(forced_smooth_h, t_node_c, t_ext)
+                    .h_w_m2_k;
+                let delta_g = h_live * info.area_m2 - prep.baseline_conductance_w_k;
+                let delta_q_conv_w = delta_g * (t_ext - t_node_c);
+                if !delta_q_conv_w.is_finite() {
+                    return Err(HaresError::Envelope(format!(
+                        "exterior surface {} live convection produced non-finite heat input \
+                         (wind_speed={} m/s, wind_dir={} deg, t_node={} C, t_air={} C, \
+                         h_live={} W/(m2 K), baseline_conductance={} W/K)",
+                        info.surface_id,
+                        wind_speed_m_s,
+                        wind_dir_deg,
+                        t_node_c,
+                        t_ext,
+                        h_live,
+                        prep.baseline_conductance_w_k
+                    )));
+                }
+                u[info.input_index] += delta_q_conv_w;
+
                 // Push coupling data for build_coupling.
                 // The coupling entry adds:
                 //   d = h_rad * b_coeff         (diagonal damping)
@@ -314,7 +411,7 @@ impl ThermalSolver {
                         solar_absorbed_w: 0.0,
                         lwr_gain_w: q_lw_full,
                         surface_temp_c: t_node_c,
-                        injected_w: h_rad * (t_eff_c - t_node_c),
+                        injected_w: h_rad * (t_eff_c - t_node_c) + delta_q_conv_w,
                         h_out_computed_w_m2_k: info.h_out_w_m2_k,
                         h_out_effective_w_m2_k: info.h_out_w_m2_k,
                         h_out_fallback_triggered: false,
@@ -322,16 +419,13 @@ impl ThermalSolver {
                 continue;
             }
 
-            // ── Iterative branch: rad_frac > 0 ──────────────────────────────
+            // ── Eliminated-skin branch: rad_frac > 0 ────────────────────────
             //
-            // Converges on the exterior surface temperature by coupling the RC
-            // node temperature with an iterative T⁴ LWR balance, then injects
-            // the fraction of the net flux that reaches the RC node.
-            //
-            // Structurally matches OCHRE `_solve_exterior_radiation`
-            // (Envelope.py:125-163) with heavy-ball damping; rad_res is the
-            // exact parallel form, deliberately divergent from OCHRE's bare
-            // film (docs/alignment/DIVERGENCES.md).
+            // Closes the exterior skin temperature against the live solar,
+            // T⁴ longwave, and dynamic DOE-2 convection balance, then injects
+            // the fraction of the net flux that reaches the RC node. `rad_res`
+            // is the exact parallel form, deliberately divergent from OCHRE's
+            // bare film (docs/alignment/DIVERGENCES.md).
             let e_factor = prep.e_factor;
             let t_node_c = self.x[info.state_index];
 
@@ -362,102 +456,84 @@ impl ThermalSolver {
             // Initial surface temperature estimate from linear interpolation.
             let t_surf_init = info.rad_frac * t_node_c + (1.0 - info.rad_frac) * t_ext;
 
-            // Iterative solve with heavy-ball damping (matches OCHRE).
-            // `converged` records whether the loop exited on its 0.01 K
-            // tolerance rather than the iteration cap: mid-transient, the
-            // ±2 K clamp and damping legitimately leave the skin short of
-            // its fixed point within one timestep's budget — convergence
-            // happens across timesteps via the warm start (OCHRE's designed
-            // behavior). The fixed-point invariant below is only asserted
-            // where convergence is claimed.
-            let mut t_surf = self.exterior_surface_temps[i];
-            let mut t_surf_prev = self.exterior_surface_temps[i];
-            let mut converged = false;
-
-            for _ in 0..info.n_iter {
-                let lwr = h_lwr_inj - e_factor * fourth_power(t_surf + CELSIUS_TO_KELVIN);
-                let t_new = t_surf_init + (solar_w + lwr) * info.rad_res_k_w;
-                let t_new = t_new.clamp(t_surf - 2.0, t_surf + 2.0);
-                let t_next = t_surf + 0.5 * (t_new - t_surf) + 0.1 * (t_surf - t_surf_prev);
-                if !t_next.is_finite() {
-                    break;
+            // Live DOE-2 convection recomputed at the solved skin temperature.
+            // The elevated exterior-skin balance is
+            //
+            //   f(T_s) = T_s - t_surf_init
+            //            - (Q_solar + Q_lwr(T_s) + DeltaQ_conv(T_s)) * rad_res
+            //
+            // with DeltaQ_conv(T_s) = (G_live(T_s) - G_base) * (T_air - T_s),
+            // which corrects the static baseline film already in the A-matrix
+            // without rebuilding any matrix.
+            let forced_smooth_h = prep.live_forced_h(wind_speed_m_s, wind_dir_deg);
+            let air_temp_c = t_ext;
+            let rad_res_k_w = info.rad_res_k_w;
+            let area_m2 = info.area_m2;
+            let g_base = prep.baseline_conductance_w_k;
+            let eval = |t_surface_c: f64| -> ScalarSample {
+                let t_surface_k = t_surface_c + CELSIUS_TO_KELVIN;
+                let q_lwr = h_lwr_inj - e_factor * fourth_power(t_surface_k);
+                let convection = prep.live_convection(forced_smooth_h, t_surface_c, air_temp_c);
+                let g_live = convection.h_w_m2_k * area_m2;
+                let delta_q_conv = (g_live - g_base) * (air_temp_c - t_surface_c);
+                let residual =
+                    t_surface_c - t_surf_init - (solar_w + q_lwr + delta_q_conv) * rad_res_k_w;
+                let dq_lwr_dt = -4.0 * e_factor * (t_surface_k * t_surface_k * t_surface_k);
+                let d_delta_q_conv_dt =
+                    area_m2 * convection.dh_dt_surface_w_m2_k2 * (air_temp_c - t_surface_c)
+                        - (g_live - g_base);
+                let derivative = 1.0 - (dq_lwr_dt + d_delta_q_conv_dt) * rad_res_k_w;
+                ScalarSample {
+                    residual,
+                    derivative,
                 }
-                t_surf_prev = t_surf;
-                t_surf = t_next;
-                if (t_surf - t_surf_prev).abs() < 0.01 {
-                    converged = true;
-                    break;
-                }
-            }
+            };
 
+            // Warm start seeds the Newton step only; the certified solve
+            // returns the exact bracket root regardless of the seed.
+            let outcome = safeguarded_newton_with_stats(
+                SKIN_SOLVE_MIN_TEMP_C,
+                SKIN_SOLVE_MAX_TEMP_C,
+                self.exterior_surface_temps[i],
+                SKIN_SOLVE_X_TOL_K,
+                SKIN_SOLVE_MAX_ITER,
+                eval,
+            )
+            .map_err(|err| {
+                HaresError::Envelope(format!(
+                    "exterior skin {} safeguarded-Newton solve failed: {err} \
+                     (bracket [{SKIN_SOLVE_MIN_TEMP_C}, {SKIN_SOLVE_MAX_TEMP_C}] C, \
+                     x_tol={SKIN_SOLVE_X_TOL_K} K, max_iter={SKIN_SOLVE_MAX_ITER}, \
+                     t_node={t_node_c:.3} C, t_air={air_temp_c:.3} C, \
+                     wind_speed={wind_speed_m_s} m/s, wind_dir={wind_dir_deg} deg, \
+                     t_init={t_surf_init:.3} C, solar={solar_w:.3} W, \
+                     rad_res={rad_res_k_w:.6} K/W, area={area_m2:.3} m2)",
+                    info.surface_id
+                ))
+            })?;
+
+            let t_surf = outcome.root;
             self.exterior_surface_temps[i] = t_surf;
 
-            let q_lw = h_lwr_inj - e_factor * fourth_power(t_surf + CELSIUS_TO_KELVIN);
-            let injected = (solar_w + q_lw) * info.rad_frac;
+            let t_surf_k = t_surf + CELSIUS_TO_KELVIN;
+            let q_lw = h_lwr_inj - e_factor * fourth_power(t_surf_k);
+            let convection = prep.live_convection(forced_smooth_h, t_surf, air_temp_c);
+            let g_live = convection.h_w_m2_k * area_m2;
+            let delta_q_conv = (g_live - g_base) * (air_temp_c - t_surf);
+            let injected = (solar_w + q_lw + delta_q_conv) * info.rad_frac;
             u[info.input_index] += injected;
 
-            // Skin-balance closure invariant. Where the iteration CONVERGED
-            // (tolerance break, not the iteration cap), the skin must satisfy
-            // its own fixed point. The check is unconditional and free (one
-            // subtraction), and holds exactly under the parallel (Thévenin)
-            // rad_res: the fixed-point check fails by ~3.9 K under the
-            // bare-film form in the thin-skin regime, i.e. it would have
-            // caught that defect the day it was written. A violation is a
-            // typed error in every build profile.
-            let q_total = solar_w + q_lw;
-            // The skin's distance from its own fixed point: the lag the
-            // warm-start acceptance leaves. Computed for every
-            // iterative-path surface (one subtraction); where the
-            // iteration CONVERGED the same quantity is the fixed-point
-            // invariant's input below.
-            let skin_residual_k = (t_surf - (t_surf_init + q_total * info.rad_res_k_w)).abs();
             #[cfg(feature = "observe")]
             {
-                if !converged {
-                    self.skin_iteration_cap_exits += 1;
+                self.skin_solver_iterations = self
+                    .skin_solver_iterations
+                    .saturating_add(u64::from(outcome.iterations));
+                if outcome.bracket_width > self.max_skin_bracket_k {
+                    self.max_skin_bracket_k = outcome.bracket_width;
                 }
-                if skin_residual_k > self.max_skin_residual_k {
-                    self.max_skin_residual_k = skin_residual_k;
-                }
-                // Warn once per solver on a skin lag beyond 1 K: the
-                // warm-start acceptance is designed to lag mid-transient,
-                // so the warning fires on the first LARGE lag only - a
-                // skin that never closes its balance within a step's
-                // budget by more than the converged bound's 2x.
-                if !self.skin_lag_warned && skin_residual_k > SKIN_LAG_WARN_THRESHOLD_K {
-                    self.skin_lag_warned = true;
-                    tracing::warn!(
-                        surface_id = info.surface_id,
-                        skin_residual_k = skin_residual_k,
-                        converged = converged,
-                        "exterior skin {} lags its fixed point by {:.3} K after this step's \
-                         iteration (cap exit: {}); the warm start is accepted and the lag is \
-                         counted in the step's envelope component gains",
-                        info.surface_id,
-                        skin_residual_k,
-                        if converged { "no" } else { "yes" },
-                    );
-                }
-            }
-            if converged {
-                // Tolerance 0.5 K: the derived bound, not a guess. At
-                // the break, |0.5·(F − t_prev) + 0.1·Δ_prev| < 0.01 with
-                // Δ_prev (the previous step) bounded by the ±2 K clamp,
-                // so |t_prev − F| ≤ (0.01 + 0.2)/0.5 = 0.42 and the
-                // residual |t_surf − F| = |0.5(t_prev − F) + 0.1·Δ_prev|
-                // ≤ 0.41 K. Observed: 0.051 K (warmup reproducibility)
-                // and 0.223 K (batch-step synthetic dwelling). The
-                // defect class this guards is multi-kelvin (3.9 K under
-                // the bare-film rad_res), so the bound-derived tolerance
-                // keeps ≈8× sensitivity margin.
-                if skin_residual_k > 0.5 {
-                    return Err(HaresError::Envelope(format!(
-                        "invariant violation: exterior skin {} off its fixed point by \
-                         {skin_residual_k:.4} K (t_skin={t_surf:.3}, \
-                         t_init={t_surf_init:.3}, Q={q_total:.1} W, \
-                         rad_res={} K/W)",
-                        info.surface_id, info.rad_res_k_w
-                    )));
+                let residual_k = outcome.residual.abs();
+                if residual_k > self.max_skin_residual_k {
+                    self.max_skin_residual_k = residual_k;
                 }
             }
 
@@ -1081,7 +1157,9 @@ mod tests {
                 azimuth_deg: 180.0,
                 rad_frac: 0.0,
                 rad_res_k_w: 0.0,
-                n_iter: 1,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 0.0,
                 absorptance: 0.0,
                 boundary_category: Some(BoundaryCategory::Window),
                 u_factor_w_m2_k: 3.0,
@@ -1145,7 +1223,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac: 0.0,
                     rad_res_k_w: 0.0,
-                    n_iter: 1,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 0.0,
                     absorptance: 0.0,
                     boundary_category: Some(BoundaryCategory::Window),
                     u_factor_w_m2_k: 3.0,
@@ -1162,7 +1242,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac: 0.0,
                     rad_res_k_w: 0.0,
-                    n_iter: 1,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 0.0,
                     absorptance: 0.0,
                     boundary_category: Some(BoundaryCategory::Wall),
                     u_factor_w_m2_k: 0.0,
@@ -1357,12 +1439,9 @@ mod tests {
 
     /// Build a minimal one-zone `ThermalSolver` with a single OPAQUE
     /// exterior surface on the iterative skin-solve path (rad_frac > 0),
-    /// with the caller's iteration budget and parallel rad_res.
-    ///
-    fn iterative_wall_solver(
-        n_iter: u32,
-        env: &EnvironmentState,
-    ) -> crate::thermal_solver::ThermalSolver {
+    /// with the exact parallel rad_res and the static baseline conductance
+    /// consistent with its `r_film`.
+    fn iterative_wall_solver(env: &EnvironmentState) -> crate::thermal_solver::ThermalSolver {
         use std::collections::HashMap;
 
         use crate::state_space::{OutputMapping, StateSpaceModel};
@@ -1403,11 +1482,13 @@ mod tests {
                 azimuth_deg: 180.0,
                 rad_frac: 0.5,
                 rad_res_k_w: 0.05,
-                n_iter,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 12.0 / 0.03,
                 absorptance: 0.8,
                 boundary_category: Some(BoundaryCategory::Wall),
                 u_factor_w_m2_k: 0.0,
-                h_out_w_m2_k: 0.0,
+                h_out_w_m2_k: 1.0 / 0.03,
                 sky_dome_factor: 1.0,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
@@ -1417,9 +1498,7 @@ mod tests {
     }
 
     /// An environment like `window_lwr_env` with the sky and air
-    /// temperatures the caller picks: the mild case settles the warm start,
-    /// the swung case displaces the skin's fixed point far past what one
-    /// damped iteration can cross.
+    /// temperatures the caller picks.
     fn iterative_wall_env(t_air_c: f64, t_sky_c: f64) -> EnvironmentState {
         let mut env = window_lwr_env();
         env.weather.outdoor_temp_c = t_air_c;
@@ -1427,11 +1506,11 @@ mod tests {
         env
     }
 
-    /// The prepared iterative branch must preserve the original skin solve's
-    /// arithmetic and irradiance-slot selection bit for bit, including its
-    /// warm-start update and component diagnostics.
+    /// The safeguarded-Newton skin solve closes the live solar + longwave +
+    /// dynamic-convection balance and uses the warm start only as an initial
+    /// guess: a different seed reaches the same fixed point.
     #[test]
-    fn prepared_iterative_exterior_lwr_matches_direct_computation_bit_for_bit() {
+    fn iterative_skin_solve_closes_live_balance_and_ignores_warm_start() {
         let mut env = iterative_wall_env(-15.0, -30.0);
         env.weather.solar_irradiance = vec![hares_types::SurfaceIrradiance {
             surface_id: 200,
@@ -1440,12 +1519,13 @@ mod tests {
             reflected_w_m2: 25.0,
             angle_of_incidence_rad: 0.4,
         }];
-        let mut solver = iterative_wall_solver(3, &env);
+        let mut solver = iterative_wall_solver(&env);
         solver.refresh_solar_slot_map(&env);
 
         let info = solver.config.exterior_surfaces[0];
         let t_node_c = solver.x[0];
-        let t_air_k4 = (env.weather.outdoor_temp_c + CELSIUS_TO_KELVIN).powi(4);
+        let t_air_c = env.weather.outdoor_temp_c;
+        let t_air_k4 = (t_air_c + CELSIUS_TO_KELVIN).powi(4);
         let t_sky_k4 = (env.weather.sky_temp_c + CELSIUS_TO_KELVIN).powi(4);
         let f_sky = sky_view_factor(info.tilt_deg);
         let beta = beta_factor(info.tilt_deg);
@@ -1455,133 +1535,91 @@ mod tests {
             * info.area_m2
             * (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2);
         let h_lwr_inj = e_factor * ((1.0 - beta * f_sky) * t_air_k4 + beta * f_sky * t_sky_k4);
-        let t_surf_init =
-            info.rad_frac * t_node_c + (1.0 - info.rad_frac) * env.weather.outdoor_temp_c;
-
-        let mut expected_t_surf = solver.exterior_surface_temps[0];
-        let mut expected_t_prev = expected_t_surf;
-        for _ in 0..info.n_iter {
-            let lwr = h_lwr_inj - e_factor * (expected_t_surf + CELSIUS_TO_KELVIN).powi(4);
-            let t_new = t_surf_init + (solar_w + lwr) * info.rad_res_k_w;
-            let t_new = t_new.clamp(expected_t_surf - 2.0, expected_t_surf + 2.0);
-            let t_next = expected_t_surf
-                + 0.5 * (t_new - expected_t_surf)
-                + 0.1 * (expected_t_surf - expected_t_prev);
-            if !t_next.is_finite() {
-                break;
-            }
-            expected_t_prev = expected_t_surf;
-            expected_t_surf = t_next;
-            if (expected_t_surf - expected_t_prev).abs() < 0.01 {
-                break;
-            }
-        }
-        let expected_q_lw = h_lwr_inj - e_factor * (expected_t_surf + CELSIUS_TO_KELVIN).powi(4);
-        let expected_injected = (solar_w + expected_q_lw) * info.rad_frac;
+        let t_surf_init = info.rad_frac * t_node_c + (1.0 - info.rad_frac) * t_air_c;
+        let cos_tilt = libm::cos(info.tilt_deg.to_radians());
+        let forced = doe2_live_forced_h(
+            info.tilt_deg,
+            info.azimuth_deg,
+            env.weather.wind_dir_deg,
+            env.weather.wind_speed_m_s,
+            info.local_wind_factor,
+        );
 
         let mut u = DVector::zeros(solver.model.input_dim());
         solver
             .apply_exterior_longwave_inputs_iterative(&mut u, &env)
             .unwrap();
-        assert_eq!(u[info.input_index].to_bits(), expected_injected.to_bits());
-        assert_eq!(
-            solver.exterior_surface_temps[0].to_bits(),
-            expected_t_surf.to_bits()
+        let solved_t_surf = solver.exterior_surface_temps[0];
+
+        let h_live = doe2_exterior_convection_and_derivative(
+            info.tilt_deg,
+            cos_tilt,
+            forced,
+            info.roughness_factor,
+            solved_t_surf,
+            t_air_c,
+        )
+        .h_w_m2_k;
+        let delta_q_conv =
+            (h_live * info.area_m2 - info.baseline_conductance_w_k) * (t_air_c - solved_t_surf);
+        let q_lwr = h_lwr_inj - e_factor * (solved_t_surf + CELSIUS_TO_KELVIN).powi(4);
+        let residual =
+            solved_t_surf - t_surf_init - (solar_w + q_lwr + delta_q_conv) * info.rad_res_k_w;
+        assert!(
+            residual.abs() < 1e-8,
+            "solved skin must close the live balance, residual {residual:.3e} K"
+        );
+        let expected_injected = (solar_w + q_lwr + delta_q_conv) * info.rad_frac;
+        assert!(
+            (u[info.input_index] - expected_injected).abs() < 1e-6,
+            "injected flux {:.6} W must match the live balance share {:.6} W",
+            u[info.input_index],
+            expected_injected
         );
         assert_eq!(solver.opaque_exterior_solar_w.to_bits(), solar_w.to_bits());
-        assert_eq!(
-            solver.opaque_exterior_lwr_w.to_bits(),
-            expected_q_lw.to_bits()
+        assert!((solver.opaque_exterior_lwr_w - q_lwr).abs() < 1e-6);
+
+        // A different warm start seeds Newton differently but reaches the same
+        // certified root.
+        solver.exterior_surface_temps[0] = 80.0;
+        let mut u2 = DVector::zeros(solver.model.input_dim());
+        solver
+            .apply_exterior_longwave_inputs_iterative(&mut u2, &env)
+            .unwrap();
+        assert!(
+            (solver.exterior_surface_temps[0] - solved_t_surf).abs() < 1e-8,
+            "warm start must be an initial guess only: {} vs {solved_t_surf}",
+            solver.exterior_surface_temps[0]
         );
+        assert!((u2[info.input_index] - u[info.input_index]).abs() < 1e-6);
     }
 
-    /// The convergence self-report: an iteration run out its budget (the
-    /// 60 s production budget is one damped iteration, and a sky swing
-    /// that far displaces the fixed point) must be COUNTED in the step's
-    /// component gains with the skin's residual visible - never a silent
-    /// exit. Observe-gated like the rest of the diagnostics: the fields
-    /// do not exist without the feature.
+    /// The observe diagnostics report the iteration count and the certified
+    /// bracket width and residual of the safeguarded-Newton solve.
     #[cfg(feature = "observe")]
     #[test]
-    fn forced_iteration_cap_exit_is_counted_with_its_residual() {
-        // One iteration at 60 s (the production budget), warm start at the
-        // construction outdoor temperature (-15 C), then a sky swing that
-        // displaces the fixed point by tens of K: the single damped
-        // iteration cannot cross it, the loop exits on the cap.
+    fn skin_solver_reports_iterations_and_certified_diagnostics() {
         let mild = iterative_wall_env(-15.0, -15.0);
-        let mut solver = iterative_wall_solver(1, &mild);
+        let mut solver = iterative_wall_solver(&mild);
         let swung = iterative_wall_env(-15.0, 40.0);
         solver
             .prepare_inputs(&hares_types::PortSlots::default(), &swung)
             .unwrap();
 
         let gains = solver.component_gains();
-        assert_eq!(
-            gains.skin_iteration_cap_exits, 1,
-            "the one-iteration budget against a far fixed point must exit on the cap and count the exit"
+        assert!(
+            gains.skin_solver_iterations > 0,
+            "a solved iterative skin must report its safeguarded-Newton iterations"
         );
         assert!(
-            gains.max_skin_residual_k > 1.0,
-            "the reported skin residual must carry the lag the cap exit left, got {}",
+            gains.max_skin_bracket_k <= 1e-10,
+            "the certified bracket must close within x_tol, got {}",
+            gains.max_skin_bracket_k
+        );
+        assert!(
+            gains.max_skin_residual_k < 1e-5,
+            "the certified residual must be tiny, got {}",
             gains.max_skin_residual_k
-        );
-    }
-
-    /// The counter's specificity: a converged skin solve counts no cap
-    /// exit and reports a residual inside the converged bound.
-    #[cfg(feature = "observe")]
-    #[test]
-    fn converged_skin_solve_counts_no_cap_exit() {
-        let mild = iterative_wall_env(-15.0, -15.0);
-        // The budget is the caller's knob: 60 damped iterations close the
-        // ~18 K warm-start-to-fixed-point gap this surface's constants
-        // give (movement < 0.01 K breaks the loop well inside it).
-        let mut solver = iterative_wall_solver(60, &mild);
-        solver
-            .prepare_inputs(&hares_types::PortSlots::default(), &mild)
-            .unwrap();
-
-        let gains = solver.component_gains();
-        assert_eq!(
-            gains.skin_iteration_cap_exits, 0,
-            "a solve that reached the tolerance must not count a cap exit"
-        );
-        assert!(
-            gains.max_skin_residual_k < 0.5,
-            "a converged skin's residual stays inside the invariant's own 0.5 K bound, got {}",
-            gains.max_skin_residual_k
-        );
-    }
-
-    /// The warn-once latch: the first step whose skin residual crosses the
-    /// 1 K report threshold sets it, and it never resets - a run whose
-    /// skins lag is one warning, not one per step.
-    #[cfg(feature = "observe")]
-    #[test]
-    fn skin_lag_warning_latches_once() {
-        let mild = iterative_wall_env(-15.0, -15.0);
-        let mut solver = iterative_wall_solver(1, &mild);
-        assert!(
-            !solver.skin_lag_warned,
-            "no warning before any lagging step"
-        );
-        let swung = iterative_wall_env(-15.0, 40.0);
-        for _ in 0..2 {
-            solver
-                .prepare_inputs(&hares_types::PortSlots::default(), &swung)
-                .unwrap();
-        }
-        assert!(
-            solver.skin_lag_warned,
-            "the first lagging step latches the warning"
-        );
-        let calm = iterative_wall_env(-15.0, -15.0);
-        solver
-            .prepare_inputs(&hares_types::PortSlots::default(), &calm)
-            .unwrap();
-        assert!(
-            solver.skin_lag_warned,
-            "the latch never resets: the warning fired once for the run"
         );
     }
 
@@ -1647,8 +1685,12 @@ mod tests {
 
     /// Build a minimal one-zone solver with a single opaque exterior surface
     /// having rad_frac == 0 (no RC film node). The surface is a 20 m² wall
-    /// at emissivity 0.9, tilt 90° (vertical), with convection-only film.
-    fn opaque_lwr_solver(env: &EnvironmentState) -> crate::thermal_solver::ThermalSolver {
+    /// at emissivity 0.9, tilt 90° (vertical), with the caller's baseline
+    /// exterior film conductance [W/K].
+    fn opaque_lwr_solver(
+        baseline_conductance_w_k: f64,
+        env: &EnvironmentState,
+    ) -> crate::thermal_solver::ThermalSolver {
         use std::collections::HashMap;
 
         use crate::state_space::{OutputMapping, StateSpaceModel};
@@ -1689,7 +1731,9 @@ mod tests {
                 azimuth_deg: 180.0,
                 rad_frac: 0.0,
                 rad_res_k_w: 0.0,
-                n_iter: 1,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k,
                 absorptance: 0.0,
                 boundary_category: Some(BoundaryCategory::Wall),
                 u_factor_w_m2_k: 0.0,
@@ -1702,28 +1746,57 @@ mod tests {
         crate::thermal_solver::ThermalSolver::new(model, wiring, config, 60.0, env, 20.0).unwrap()
     }
 
-    /// Verify that the opaque rad_frac == 0 branch:
-    /// - Does NOT inject into B·u (u[input_index] is unchanged)
-    /// - Populates lwr_coupling_buf with the correct h_rad and T_eff
-    /// - The linearised flux `h_rad·(T_eff − T_surf)` equals the full T⁴ flux
+    /// Verify that the opaque rad_frac == 0 branch routes radiative exchange
+    /// through the semi-implicit coupling and injects the live convection
+    /// delta explicitly into `u` for both negative and positive `DeltaG`.
     #[test]
-    fn opaque_lwr_rad_frac_zero_routes_through_coupling_not_bu() {
+    fn opaque_lwr_rad_frac_zero_routes_through_coupling_and_injects_convection_delta() {
         let env = window_lwr_env();
-        let mut solver = opaque_lwr_solver(&env);
+        let t_air_c = env.weather.outdoor_temp_c;
+        let forced = doe2_live_forced_h(90.0, 180.0, env.weather.wind_dir_deg, 0.0, 1.0);
 
-        // Apply exterior LWR inputs.
+        for label in ["negative delta G", "positive delta G"] {
+            let reference = opaque_lwr_solver(100.0, &env);
+            let t_node_c = reference.x[0];
+            let h_live = doe2_exterior_convection_and_derivative(
+                90.0,
+                libm::cos(90.0_f64.to_radians()),
+                forced,
+                1.67,
+                t_node_c,
+                t_air_c,
+            )
+            .h_w_m2_k;
+            let g_live = h_live * 20.0;
+            let baseline = if label == "negative delta G" {
+                g_live + 50.0
+            } else {
+                (g_live - 50.0).max(0.0)
+            };
+            let mut solver = opaque_lwr_solver(baseline, &env);
+            let mut u = nalgebra::DVector::zeros(2);
+            u[0] = t_air_c;
+            solver
+                .apply_exterior_longwave_inputs_iterative(&mut u, &env)
+                .unwrap();
+            let expected_delta_q = (g_live - baseline) * (t_air_c - t_node_c);
+            assert!(
+                (u[1] - expected_delta_q).abs() < 1e-6,
+                "{label}: u[input_index] must carry the explicit convection delta {expected_delta_q:.6} W, got {:.6} W",
+                u[1]
+            );
+            assert!(
+                u[1].abs() > 1.0,
+                "{label}: the case must exercise a nonzero convection delta"
+            );
+        }
+
+        let mut solver = opaque_lwr_solver(100.0, &env);
         let mut u = nalgebra::DVector::zeros(2);
-        u[0] = env.weather.outdoor_temp_c;
+        u[0] = t_air_c;
         solver
             .apply_exterior_longwave_inputs_iterative(&mut u, &env)
             .unwrap();
-
-        // 1. u[input_index] (index 1) must be unchanged — no B·u injection.
-        assert_eq!(
-            u[1], 0.0,
-            "opaque rad_frac==0: u[input_index] must be 0 (LWR through coupling, not B·u), got {}",
-            u[1]
-        );
 
         // 2. lwr_coupling_buf must have one entry.
         assert_eq!(
@@ -1757,12 +1830,9 @@ mod tests {
             q_lw_full.to_bits(),
             "the prepared view factors must preserve the full-flux diagnostic bit for bit"
         );
-
         assert!(
             (q_lw_full - q_lw_linearised).abs() < 1e-3,
-            "linearised flux ({q_lw_linearised:.6} W) must equal full T⁴ flux ({q_lw_full:.6} W) \
-             at the linearisation point (within floating-point tolerance from different \
-             powi(3)/powi(4) computation paths)"
+            "linearised flux ({q_lw_linearised:.6} W) must equal full T⁴ flux ({q_lw_full:.6} W)"
         );
 
         // 4. h_rad must match the analytical formula 4·ε·σ·A·T_surf³.
@@ -1785,6 +1855,41 @@ mod tests {
         );
     }
 
+    /// A direct-node surface must reject a non-finite live convection
+    /// evaluation just as the eliminated-skin solve does, rather than
+    /// accepting a NaN input vector as a successful prepare.
+    #[test]
+    fn direct_node_non_finite_convection_fails_closed_with_surface_context() {
+        let mut env = window_lwr_env();
+        env.weather.wind_speed_m_s = f64::NAN;
+        let mut solver = opaque_lwr_solver(100.0, &env);
+        let err = solver
+            .prepare_inputs(&hares_types::PortSlots::default(), &env)
+            .expect_err("a non-finite direct-node convection delta must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("exterior surface 200") && message.contains("non-finite"),
+            "the failure must name the surface and its non-finite convection, got: {message}"
+        );
+    }
+
+    /// A NaN wind direction must not silently select the leeward branch on
+    /// either opaque application path.
+    #[test]
+    fn non_finite_wind_direction_fails_closed_on_both_opaque_paths() {
+        let mut env = window_lwr_env();
+        env.weather.wind_dir_deg = f64::NAN;
+        for mut solver in [opaque_lwr_solver(100.0, &env), iterative_wall_solver(&env)] {
+            let err = solver
+                .prepare_inputs(&hares_types::PortSlots::default(), &env)
+                .expect_err("a non-finite wind direction must fail closed");
+            assert!(
+                err.to_string().contains("wind_dir"),
+                "the failure must name the invalid wind direction, got: {err}"
+            );
+        }
+    }
+
     /// Verify that the semi-implicit LWR coupling produces the correct
     /// next-step temperature: x_next = (N·x + B·u + b·h_rad·T_eff) / (1 + b·h_rad).
     /// The semi-implicit scheme is unconditionally stable for any timestep;
@@ -1793,7 +1898,7 @@ mod tests {
     #[test]
     fn opaque_lwr_coupling_next_step_matches_semi_implicit_closed_form() {
         let env = window_lwr_env();
-        let mut solver = opaque_lwr_solver(&env);
+        let mut solver = opaque_lwr_solver(100.0, &env);
 
         // Apply LWR and build coupling.
         let mut u = nalgebra::DVector::zeros(2);
@@ -1932,7 +2037,9 @@ mod tests {
                 azimuth_deg: 180.0,
                 rad_frac,
                 rad_res_k_w,
-                n_iter: 100, // fully converge the fixed point
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: area_m2 / r_film,
                 absorptance,
                 boundary_category: Some(BoundaryCategory::Roof),
                 u_factor_w_m2_k: 0.0,
@@ -1969,26 +2076,37 @@ mod tests {
             .unwrap();
         let t_skin_solver = solver.exterior_surface_temps[0];
 
-        // Exact skin balance by Newton iteration on
-        //   f(T) = (T−T_air)/R_f + (T−T_node)/R_h − S − q_lwr(T) = 0
+        // Exact live skin balance: the static film cancels against the
+        // convection delta, leaving conduction plus live convection balanced
+        // by absorbed solar and net longwave:
+        //   (T−T_node)/R_h + h_live(T)·A·(T−T_air) − S − q_lwr(T) = 0
         // (horizontal roof: f_sky = 1, beta = 1, so q_lwr = εσA(T_sky⁴ − T⁴)).
-        let r_f = r_film / area_m2; // K/W
         let r_h = r_half / area_m2; // K/W
         let solar_w = absorptance * area_m2 * poa_w_m2;
         let e_factor = emissivity * STEFAN_BOLTZMANN * area_m2;
         let t_sky_k4 = (t_sky + CELSIUS_TO_KELVIN).powi(4);
         let q_lwr = |t_c: f64| -> f64 { e_factor * (t_sky_k4 - (t_c + CELSIUS_TO_KELVIN).powi(4)) };
-        let balance =
-            |t_c: f64| -> f64 { (t_c - t_air) / r_f + (t_c - t_node) / r_h - solar_w - q_lwr(t_c) };
-        let mut t_exact = t_air;
-        for _ in 0..80 {
-            let f = balance(t_exact);
-            let df = 1.0 / r_f + 1.0 / r_h + 4.0 * e_factor * (t_exact + CELSIUS_TO_KELVIN).powi(3);
-            t_exact -= f / df;
+        let live_h = |t_c: f64| -> f64 {
+            doe2_exterior_convection_and_derivative(0.0, 1.0, 0.0, 1.67, t_c, t_air).h_w_m2_k
+        };
+        let balance = |t_c: f64| -> f64 {
+            (t_c - t_node) / r_h + live_h(t_c) * area_m2 * (t_c - t_air) - solar_w - q_lwr(t_c)
+        };
+        let mut lo = -100.0_f64;
+        let mut hi = 200.0_f64;
+        assert!(balance(lo) * balance(hi) < 0.0);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if balance(lo) * balance(mid) <= 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
         }
+        let t_exact = 0.5 * (lo + hi);
         assert!(
-            balance(t_exact).abs() < 1e-3,
-            "Newton solve of the exact skin balance did not converge: residual={:.2e} W",
+            balance(t_exact).abs() < 1e-5,
+            "bisection of the exact skin balance did not converge: residual={:.2e} W",
             balance(t_exact)
         );
 
@@ -2002,9 +2120,10 @@ mod tests {
         );
 
         // (2) The injection into the outer RC node must equal the exact
-        // divider share of the total skin flux: Q·rad_frac, evaluated at the
-        // exact skin temperature.
-        let q_total_exact = solar_w + q_lwr(t_exact);
+        // divider share of the total live skin flux (solar + LWR + dynamic
+        // convection delta), evaluated at the exact skin temperature.
+        let delta_q_conv_exact = (live_h(t_exact) * area_m2 - area_m2 / r_film) * (t_air - t_exact);
+        let q_total_exact = solar_w + q_lwr(t_exact) + delta_q_conv_exact;
         let injected_expected = q_total_exact * rad_frac;
         assert!(
             (u[1] - injected_expected).abs() / injected_expected.abs() < 0.01,
@@ -2451,7 +2570,9 @@ mod tests {
             azimuth_deg: 180.0,
             rad_frac: 0.0, // non-iterative path: no skin wiring needed
             rad_res_k_w: 0.0,
-            n_iter: 1,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.67,
+            baseline_conductance_w_k: 0.0,
             absorptance: 0.7,
             boundary_category: Some(BoundaryCategory::Wall),
             u_factor_w_m2_k: 0.0,
@@ -2510,7 +2631,9 @@ mod tests {
                 azimuth_deg: 180.0,
                 rad_frac: 0.0,
                 rad_res_k_w: 0.0,
-                n_iter: 1,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 0.0,
                 absorptance: 0.0,
                 boundary_category: Some(BoundaryCategory::Wall),
                 u_factor_w_m2_k: 0.0,

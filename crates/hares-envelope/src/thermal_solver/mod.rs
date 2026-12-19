@@ -301,22 +301,20 @@ pub struct ThermalSolver {
     /// Accumulator for window exterior LWR beyond U-factor assumption [W].
     /// Set during `apply_exterior_longwave_inputs_iterative`.
     window_exterior_lwr_w: f64,
-    /// Exterior-skin iteration-cap exits this step (observe-gated):
-    /// counted per surface in `apply_exterior_longwave_inputs_iterative`,
+    /// Total exterior-skin safeguarded-Newton iterations this step
+    /// (observe-gated): summed over iterative-path surfaces in
+    /// `apply_exterior_longwave_inputs_iterative`, reported through
+    /// `component_gains`.
+    #[cfg(feature = "observe")]
+    skin_solver_iterations: u64,
+    /// Largest certified exterior-skin bracket width this step [K]
+    /// (observe-gated), reported through `component_gains`.
+    #[cfg(feature = "observe")]
+    max_skin_bracket_k: f64,
+    /// Largest exterior-skin residual this step [K] (observe-gated),
     /// reported through `component_gains`.
     #[cfg(feature = "observe")]
-    skin_iteration_cap_exits: u64,
-    /// The largest exterior-skin residual this step [K] (observe-gated):
-    /// the greatest |t_skin − F| against the surface's fixed point over
-    /// the iterative-path surfaces, reported through `component_gains`.
-    #[cfg(feature = "observe")]
     max_skin_residual_k: f64,
-    /// The skin-lag warning's once-only latch (observe-gated): the first
-    /// step whose max skin residual exceeds the 1 K report threshold
-    /// warns once per solver and the latch never resets - a run whose
-    /// skins lag is one warning, not one per step.
-    #[cfg(feature = "observe")]
-    skin_lag_warned: bool,
     /// Net exterior LWR at opaque exterior skins [W], both application
     /// paths: the non-iterative path (rad_frac == 0, flux routed through the
     /// semi-implicit coupling, not `u`) and the iterative path (rad_frac > 0,
@@ -803,7 +801,9 @@ struct EnvInputSnapshot {
     opaque_solar_w: f64,
     exterior_lwr_w: f64,
     #[cfg(feature = "observe")]
-    skin_iteration_cap_exits: u64,
+    skin_solver_iterations: u64,
+    #[cfg(feature = "observe")]
+    max_skin_bracket_k: f64,
     #[cfg(feature = "observe")]
     max_skin_residual_k: f64,
     #[cfg(any(debug_assertions, feature = "observe_detailed"))]
@@ -814,9 +814,10 @@ struct EnvInputSnapshot {
 
 /// Per-component breakdown of zone air sensible contributions.
 ///
-/// Captures both the production path stages (outdoor, solar, LWR) and the
-/// port contributions split by routing path so the convective, radiant and
-/// short-wave attribution is explicit. The zone-air port total equals
+/// Captures both the production path stages (outdoor, solar, LWR, and live
+/// exterior convection) and the port contributions split by routing path so
+/// the convective, radiant and short-wave attribution is explicit. The
+/// zone-air port total equals
 /// `convective_direct_w + radiant_to_air_residual_w + shortwave_to_air_w`.
 ///
 /// Energy balance invariant (within floating-point rounding):
@@ -831,7 +832,7 @@ pub struct ZoneSensibleBreakdown {
     pub after_window_solar_w: f64,
     /// `u[zone_air]` after exterior solar inputs (W).
     pub after_ext_solar_w: f64,
-    /// `u[zone_air]` after exterior LWR inputs (W).
+    /// `u[zone_air]` after exterior LWR and live-convection inputs (W).
     pub after_ext_lwr_w: f64,
     /// `u[zone_air]` after interior LWR inputs (ScriptF) (W).
     pub after_int_lwr_w: f64,
@@ -2116,7 +2117,9 @@ impl ThermalSolver {
                 opaque_solar_w: 0.0,
                 exterior_lwr_w: 0.0,
                 #[cfg(feature = "observe")]
-                skin_iteration_cap_exits: 0,
+                skin_solver_iterations: 0,
+                #[cfg(feature = "observe")]
+                max_skin_bracket_k: 0.0,
                 #[cfg(feature = "observe")]
                 max_skin_residual_k: 0.0,
                 #[cfg(any(debug_assertions, feature = "observe_detailed"))]
@@ -2153,11 +2156,11 @@ impl ThermalSolver {
             lwr_by_zone_buf: Vec::with_capacity(n_lwr_zones),
             window_exterior_lwr_w: 0.0,
             #[cfg(feature = "observe")]
-            skin_iteration_cap_exits: 0,
+            skin_solver_iterations: 0,
+            #[cfg(feature = "observe")]
+            max_skin_bracket_k: 0.0,
             #[cfg(feature = "observe")]
             max_skin_residual_k: 0.0,
-            #[cfg(feature = "observe")]
-            skin_lag_warned: false,
             opaque_exterior_lwr_w: 0.0,
             tarp_negative_delta_skips: 0,
             solar_irr_slot_buf: HashMap::with_capacity(n_ext_surfaces),
@@ -2290,7 +2293,8 @@ impl ThermalSolver {
         cache.exterior_lwr_w = exterior_lwr_w;
         #[cfg(feature = "observe")]
         {
-            cache.skin_iteration_cap_exits = self.skin_iteration_cap_exits;
+            cache.skin_solver_iterations = self.skin_solver_iterations;
+            cache.max_skin_bracket_k = self.max_skin_bracket_k;
             cache.max_skin_residual_k = self.max_skin_residual_k;
         }
         #[cfg(any(debug_assertions, feature = "observe_detailed"))]
@@ -2415,7 +2419,8 @@ impl ThermalSolver {
             exterior_lwr_w = self.env_cache.exterior_lwr_w;
             #[cfg(feature = "observe")]
             {
-                self.skin_iteration_cap_exits = self.env_cache.skin_iteration_cap_exits;
+                self.skin_solver_iterations = self.env_cache.skin_solver_iterations;
+                self.max_skin_bracket_k = self.env_cache.max_skin_bracket_k;
                 self.max_skin_residual_k = self.env_cache.max_skin_residual_k;
             }
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
@@ -2774,7 +2779,9 @@ impl ThermalSolver {
             #[cfg(feature = "observe")]
             natural_ventilation_hvac_delivery_call: hvac_delivery_call,
             #[cfg(feature = "observe")]
-            skin_iteration_cap_exits: self.skin_iteration_cap_exits,
+            skin_solver_iterations: self.skin_solver_iterations,
+            #[cfg(feature = "observe")]
+            max_skin_bracket_k: self.max_skin_bracket_k,
             #[cfg(feature = "observe")]
             max_skin_residual_k: self.max_skin_residual_k,
             // The airflow solve's already-validated density: it screened the
@@ -5751,7 +5758,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac: 0.0,
                     rad_res_k_w: 0.0,
-                    n_iter: 1,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 0.0,
                     absorptance: 1.0,
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
@@ -5925,7 +5934,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac: 0.0,
                     rad_res_k_w: 0.0,
-                    n_iter: 1,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 0.0,
                     absorptance,
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
@@ -6111,7 +6122,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac: 0.0,
                     rad_res_k_w: 0.0,
-                    n_iter: 1,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 0.0,
                     absorptance,
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
@@ -6485,7 +6498,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac: 0.0,
                     rad_res_k_w: 0.0,
-                    n_iter: 1,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 0.0,
                     absorptance: 1.0,
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
@@ -6782,7 +6797,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac: 0.0, // no film resistance → use node temp directly
                     rad_res_k_w: 0.0,
-                    n_iter: 1,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 0.0,
                     absorptance: SOLAR_ABSORPTANCE_DEFAULT,
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
@@ -7370,7 +7387,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac,
                     rad_res_k_w,
-                    n_iter: 4,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 0.0,
                     absorptance: SOLAR_ABSORPTANCE_DEFAULT,
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
@@ -11088,7 +11107,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac: 0.0,
                     rad_res_k_w: 0.0,
-                    n_iter: 1,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 0.0,
                     absorptance: 0.7,
                     boundary_category: Some(BoundaryCategory::Wall),
                     u_factor_w_m2_k: 0.0,
@@ -11703,7 +11724,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac: r_film / (r_film + r_half),
                     rad_res_k_w: (r_film * r_half / (r_film + r_half)) / 40.0,
-                    n_iter: 4,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 40.0 / r_film,
                     absorptance: 0.7,
                     boundary_category: Some(BoundaryCategory::Wall),
                     u_factor_w_m2_k: 0.0,
@@ -11720,7 +11743,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac: 0.0,
                     rad_res_k_w: 0.0,
-                    n_iter: 4,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 40.0 / r_film,
                     absorptance: 0.0,
                     boundary_category: Some(BoundaryCategory::Window),
                     u_factor_w_m2_k: 2.5,
@@ -11737,7 +11762,9 @@ mod tests {
                     azimuth_deg: 180.0,
                     rad_frac: 0.0,
                     rad_res_k_w: 0.0,
-                    n_iter: 4,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 40.0 / r_film,
                     absorptance: 0.0,
                     boundary_category: Some(BoundaryCategory::Floor),
                     u_factor_w_m2_k: 0.0,
@@ -12703,6 +12730,104 @@ mod tests {
             format!("{:?}", solver_ref.component_gains),
             "the component diagnostics must carry the post-dispatch ports' \
              contributions exactly once"
+        );
+    }
+
+    /// A wind-direction change between the phases invalidates the capture:
+    /// the live windward/leeward exterior convection branch reads it.
+    #[test]
+    fn wind_direction_change_between_phases_rebuilds() {
+        assert_event_rebuilds(
+            |_, env, _| {
+                env.weather.wind_dir_deg = 0.0;
+            },
+            |_, _, _| {},
+            "wind direction change",
+        );
+    }
+
+    /// Windward and leeward wind directions produce different live exterior
+    /// convection and miss the environment reuse cache when the direction
+    /// changes.
+    #[test]
+    fn wind_direction_switches_live_convection_and_invalidates_cache() {
+        let env = env_cache_env();
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut windward_solver = env_cache_solver(&env);
+        windward_solver.prepare_inputs(&ports, &env).unwrap();
+
+        let mut leeward_env = env.clone();
+        leeward_env.weather.wind_dir_deg = 0.0;
+        assert!(
+            !windward_solver.env_cache_reusable(&leeward_env),
+            "a wind-direction change must invalidate the environment capture"
+        );
+        let mut leeward_solver = env_cache_solver(&leeward_env);
+        leeward_solver.prepare_inputs(&ports, &leeward_env).unwrap();
+
+        assert_ne!(
+            windward_solver
+                .last_u
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            leeward_solver
+                .last_u
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "windward and leeward directions must change the exterior convection input"
+        );
+    }
+
+    /// The observe-gated skin solver diagnostics survive prepare-to-integrate
+    /// reuse bit for bit: the adopted capture reports the same iteration
+    /// count, certified bracket, and residual as the prepare solve.
+    #[cfg(feature = "observe")]
+    #[test]
+    fn env_cache_adopts_skin_solver_diagnostics_bitwise() {
+        let env = env_cache_env();
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut solver = env_cache_solver(&env);
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let prepared = solver.component_gains().clone();
+        assert!(
+            prepared.skin_solver_iterations > 0,
+            "the iterative exterior surface must report its solver iterations"
+        );
+        assert!(
+            prepared.max_skin_bracket_k <= 1e-10,
+            "certified bracket must close within tolerance, got {}",
+            prepared.max_skin_bracket_k
+        );
+        assert!(
+            prepared.max_skin_residual_k < 1e-5,
+            "certified residual must be tiny, got {}",
+            prepared.max_skin_residual_k
+        );
+
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver.integrate(&ports, &env, &mut out).unwrap();
+        let adopted = solver.component_gains();
+        assert_eq!(
+            adopted.skin_solver_iterations, prepared.skin_solver_iterations,
+            "adopted capture must keep the iteration count"
+        );
+        assert_eq!(
+            adopted.max_skin_bracket_k.to_bits(),
+            prepared.max_skin_bracket_k.to_bits(),
+            "adopted capture must keep the certified bracket"
+        );
+        assert_eq!(
+            adopted.max_skin_residual_k.to_bits(),
+            prepared.max_skin_residual_k.to_bits(),
+            "adopted capture must keep the certified residual"
         );
     }
 
