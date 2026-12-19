@@ -5102,3 +5102,146 @@ coil and damper flow, while the cooling coil's entering-air shaft heat
 routes through the cubic `fan_power_w`. `design_airflow_m3_s` is immutable
 initialization config and adds no checkpoint state; `CHECKPOINT_VERSION`
 and every per-equipment version stay unchanged.
+
+## Ceiling fans follow the OpenStudio-HPXML cooling-month duty rule
+
+A ceiling fan's nominal annual energy is resolved from the HPXML `<CeilingFan>`
+entry and then scaled by the climate's cooling months. OpenStudio-HPXML
+`hvac.rb` and `defaults.rb` define the fan algebra and the cooling-month rule:
+the fan runs at full monthly shape only in months whose mean dry-bulb is
+strictly above 63.0 F, and the annual duty factor is the unweighted mean of
+the twelve monthly mask values, `sum(months) / 12.0`. Scaling the annual
+energy by that duty factor before schedule normalization keeps the daily shape
+intact while removing the months the climate does not cool (a 0/12 climate
+yields a clean `0.0 W` design level with no divide-by-zero). The rule applies
+to the regional climate, not to the run window, so a short winter simulation
+still sees the home's true cooling-season fan power.
+
+The weather side derives the mask from the dwelling's full-year weather
+series. `WeatherTimeSeries::monthly_avg_dry_bulb_c` returns twelve calendar
+month means: unstamped full-year native-step series reuse the shared EPW
+monthly aggregator, while stamped series group each record by the calendar
+month of the interval it covers, handling leap years, sub-hourly records, and
+`IntervalEnd` records whose closing instant falls on a month boundary. A
+series with fewer than twelve populated calendar months returns `None`;
+climate is never inferred from a partial run slice or an annual mean
+substitution. `ceiling_fan_months_from_monthly_dry_bulb` then applies the
+strict `temperature_c_to_f(t_c) > 63.0` threshold to each monthly mean.
+
+Schedule injection applies the duty factor once for `Ceiling Fan` across all
+three resolution tiers: the detailed CSV column, the HPXML simple profile
+(explicit twelve month multipliers when present, else the climate mask), and
+a cloned default profile carrying the climate mask. The mask travels in a
+small schedule-injection context built by `Dwelling::build_from_blueprint`
+from the dwelling's weather, so the shared `Arc<ParsedDefaults>` is never
+mutated; a climate-dependent fan whose weather lacks full-year monthly
+averages fails assembly closed with an error naming `Ceiling Fan`. An explicit
+`max_electric_power_w` remains authoritative, `UsageMultiplier` stays
+runtime-only and is applied once by `ScheduledLoad`, and the runtime
+`month_multiplier_*` controls of D-013 are unchanged. No sibling scheduled
+load, `ScheduledLoad`, or `Default Schedule Parameters.csv` entry receives
+the climate rule.
+
+HPXML ceiling fan resolution also follows OpenStudio-HPXML's input priority.
+`<LabelEnergyUse>` wins over `<Airflow><Efficiency>`: with label energy use
+`p_w` the annual energy is `count * p_w * 10.5 * 365.0 / 1000.0` kWh, and
+without it the fan's airflow efficiency gives
+`count * (3000.0 / efficiency_cfm_per_w) * 10.5 * 365.0 / 1000.0`, defaulting
+to 42.6 W (equivalently `3000.0 / 42.6 cfm/W`) when both are omitted.
+`NumberofResidents == 0` emits a zero-energy `Ceiling Fan` spec so a CSV column
+cannot resurrect an active fan. An omitted `<Count>` defaults to raw
+`NumberofBedrooms + 1.0`, using a dedicated raw-bedroom helper so sibling
+appliance formulas keep their occupant-adjusted bedroom count. An absent
+`Lighting/extension/CeilingFanMonthlyScheduleMultipliers` array is not
+inserted as an empty `month_multipliers` parameter, so the schedule resolver
+can see its absence and fall back to the climate mask.
+
+Measured direction of the delta: the 2/12, 5/12, and 9/12 month regimes match
+the OpenStudio-HPXML design levels (27.22, 68.05, and 122.49 kWh/yr at
+70.4 cfm/W). The committed `fleet_mixed_offset` and `fleet_same_offset_300s`
+manifests re-capture with lower ceiling fan energy and second-order thermal
+coupling to heating, cooling, internal gains, peak power, comfort, and unmet
+hours. `resstock_2025_fleet` re-captures with bitwise identical products:
+the affected home's pre-existing attic-geometry warning marks it degraded,
+so the fleet excludes the whole home from the aggregate fold and its fan
+changes do not reach the products. The other manifests, including
+`full_year_900s_dst` under the `dst` feature, remain
+0-ULP unchanged, and `CHECKPOINT_VERSION` stays at `36`.
+
+## HPXML PV systems resolve to roof or ground NOCT, physical IAM, and the PVWatts part-load inverter
+
+HPXML `<PVSystem>` entries previously resolved with no array type (so a roof
+array silently took the open-rack 45 C NOCT), no incidence-angle modifier, and
+a flat scalar inverter efficiency with a 1:1 DC:AC rating, overpredicting
+generation relative to OpenStudio-HPXML and EnergyPlus PVWatts. The resolver
+now applies the HPXML defaults while leaving direct `PvConfig`, `DcPvConfig`,
+and Python `PV(...)` defaults untouched.
+
+- **Array type and NOCT:** `Roof` (explicit or omitted `<Location>`) resolves
+  to `array_type: "RoofMounted"` (derived NOCT 49 C) and `Ground` or `Other`
+  resolves to `array_type: "OpenRack"` (derived NOCT 45 C), with `noct_c` left
+  unset so the array type remains authoritative. OpenStudio-HPXML branches
+  only on roof versus ground, so HPXML `Other` takes the open-rack mapping.
+- **Optical IAM:** every HPXML array enables the existing
+  `PvIamConfig::Physical` modifier with `n = 1.526` for `Standard`, `ThinFilm`,
+  or omitted `<ModuleType>` and `n = 1.3` for `Premium`, `k_per_m = 4.0`, and
+  `thickness_m = 0.002`. De Soto Fresnel beam transmittance plus the
+  Brandemuehl-Beckman effective diffuse and ground angles matches the PVWatts
+  v7/v8 optical approach; its diffuse and ground incidence-angle attenuation
+  sits about 0.5 % below PVWatts v5's diffuse modifier, and the Premium index
+  approximates the antireflective glazing Sjerps-Koomen value. No new IAM
+  variant or harvest branch was added.
+- **Thermal residual:** cell temperature stays the steady-state SAM-NOCT model
+  rather than PVWatts's transient `pvwatts_celltemp` filter. That steady-state
+  versus transient residual is deliberate and unchanged.
+- **Inverter:** a resolved HPXML efficiency at or below 0.995 (including the
+  default 0.96 when `<InverterEfficiency>` is omitted) emits
+  `inverter_model: PvWatts { nominal_efficiency, dc_ac_ratio: 1.10 }` with
+  `inverter_efficiency: None`. The PVWatts curve
+  `eta = (A * plr + B / plr + C) * nominal_efficiency / eta_ref`
+  (`A = -0.0162`, `B = -0.0059`, `C = 0.9858`, `eta_ref = 0.9637`) is lowered
+  algebraically at initialization into the existing Sandia quadratic
+  (`P_dc0 = P_ac0 / nominal_efficiency`, `P_s0 = r0 * P_dc0`,
+  `C0 = (nominal_efficiency / eta_ref) * A / P_dc0`), so runtime evaluation
+  adds no curve variant or hot-loop branch and `dc_from_ac` stays an exact
+  allocation-free inverse. `nominal_efficiency` is bounded at 0.995 because
+  the curve's peak efficiency ratio exceeds unity above that bound, which
+  would violate the First Law.
+- **Rating and overrides:** the resolver keeps `inverter_capacity_w` as
+  explicit `<Inverter><MaxPowerOutput>` or `None`, never pre-baking
+  `capacity_w / 1.10`. `PvConfig::effective_inverter_capacity_w` resolves an
+  omitted rating to `total_dc / dc_ac_ratio` on the PVWatts path and to
+  `total_dc` otherwise (preserving the direct API 1:1 default).
+  On the active electrical path and whenever an explicit rating is
+  configured, `PV::init_typed` unifies the curve's `P_ac0`, the stored
+  `inverter_capacity_w`, the omitted `inverter_capacity_va`, and the IEEE
+  1547 Volt-Watt and frequency-Watt active-power base on that one rating.
+  The inactive legacy scalar path with no explicit rating retains its
+  nameplate-times-efficiency droop base so direct API behavior stays
+  unchanged. Dwelling-level `capacity_w` overrides therefore rescale the
+  derived rating, while explicit inverter ratings and overrides stay
+  authoritative.
+- **Idealized efficiencies and fail-closed values:** an explicit HPXML
+  `<InverterEfficiency>` in `(0.995, 1.0]` cannot be represented by the
+  PVWatts curve, so resolution emits the flat scalar `inverter_efficiency`
+  with `inverter_model` unset and pushes a structured warning naming the PV
+  system, the declared value, and the 0.995 First-Law bound. Non-finite,
+  non-positive, above-one, or unparseable values fail closed with an
+  `InvalidField` naming the inverter element.
+- **Shared multi-PV-system inverter residual:** HPXML can attach multiple
+  `<PVSystem>` entries to one `<Inverter>` (`base-pv-battery.xml`). HARES
+  resolves each system into its own typed PV equipment, so each derives its
+  own inverter rating from its own DC capacity when `<MaxPowerOutput>` is
+  omitted. A shared-inverter residual against one aggregated inverter remains
+  and is pinned by `der_pv_battery_900s`.
+
+Measured direction of the delta: `consumer_shape_900s`,
+`der_pv_battery_900s`, `der_pv_battery_ev_900s`, and `fleet_mixed_offset`
+home 2 re-capture with lower PV generation and shifted net energy, peak
+export, battery throughput, and renewable fraction; `resstock_2025_fleet`
+re-captures with bitwise identical products because the affected home's
+pre-existing attic-geometry warning marks it degraded and excludes the whole
+home from the aggregate fold. The six remaining manifests, including
+`full_year_900s_dst` under the `dst` feature, stay 0-ULP unchanged. All 13
+Rust OCHRE parity fixtures and the Python OCHRE parity suite pass with zero
+regressions and no tolerance widening, and `CHECKPOINT_VERSION` stays at `36`.

@@ -10,7 +10,7 @@ The PV model supports multi-array systems with per-surface irradiance tracking, 
 
 **Source**: `crates/hares-input/src/hpxml/resolve_der.rs`
 
-HPXML resolution applies the OpenStudio-HPXML defaults to every `<PVSystem>` and its linked `<Inverter>`.
+HPXML resolution applies the OpenStudio-HPXML / EnergyPlus PVWatts defaults to every `<PVSystem>` and its linked `<Inverter>`.
 These defaults are resolver policy and leave the direct `PvConfig`, `DcPvConfig`, and Python `PV(...)` defaults
 unchanged.
 
@@ -128,6 +128,7 @@ T_cell = T_amb + (E_POA / 800) * (NOCT - 20) * (9.5 / (5.7 + 3.8 * wind_speed))
 - Default NOCT = 45C for the default open-rack array type (configurable per array); HPXML roof arrays resolve `RoofMounted` (49C) and ground or other mounts resolve `OpenRack` (45C) as described in [HPXML PV Defaults](#hpxml-pv-defaults)
 - At wind speed = 1.0 m/s, wind correction = 1.0 (baseline)
 - Higher wind reduces cell temperature, increasing efficiency
+- The expression is steady-state SAM-NOCT. PVWatts's transient cell-temperature filter is not modeled; that residual and the HPXML defaults above are recorded in [PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md) and D-056 in [DIVERGENCES.md](../alignment/DIVERGENCES.md).
 
 ## DC Power Calculation
 
@@ -325,12 +326,17 @@ response. An omitted value resolves to the effective active-power rating (the
 explicit `inverter_capacity_w`, else the array's DC capacity divided by the
 `pv_watts` `dc_ac_ratio` when configured, else the array's DC capacity at the
 model's 1:1 DC/AC default); a supplied value below it is rejected at the
-config boundary, because it cannot describe an inverter. The same effective
-active-power rating is the part-load curve's `P_ac0`, the stored
-`inverter_capacity_w`, and the IEEE 1547 Volt-Watt and frequency-Watt
-active-power base, so active-power droop targets never exceed `P_ac0`.
-Volt-VAR uses the apparent-power rating described above. A VA-oversized
-inverter (for example 1.11x, the common Category B case) is modelled by this
+config boundary, because it cannot describe an inverter. On the active
+electrical path (an `inverter_model` or `export_limit_w`) and whenever an
+explicit active-power rating is configured, the same effective active-power
+rating is the part-load curve's `P_ac0`, the stored `inverter_capacity_w`,
+and the IEEE 1547 Volt-Watt and frequency-Watt active-power base, so
+active-power droop targets never exceed `P_ac0`. With neither condition, the
+legacy scalar path retains its nameplate-times-efficiency droop base for
+backward compatibility; its stored active and omitted apparent ratings still
+resolve as described above. Volt-VAR uses the apparent-power rating described
+above. A VA-oversized inverter (for example 1.11x, the common Category B case)
+is modelled by this
 rating alone: the DC/AC ratio bounds and the Sandia inverter resolution stay
 active-power quantities.
 

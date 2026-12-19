@@ -3697,6 +3697,52 @@ mod tests {
     }
 
     #[test]
+    fn ceiling_fan_zero_cooling_months_produce_zero_power_on_profile_tiers() {
+        let default_profile = DefaultScheduleProfile {
+            weekday_fractions: [1.0; 24],
+            weekend_fractions: [1.0; 24],
+            month_multipliers: [1.0; 12],
+        };
+        let mut default_profiles = DefaultProfiles::default();
+        default_profiles.insert_for_test("Ceiling Fan", default_profile);
+        let inject = |spec, profiles: Option<&DefaultProfiles>| {
+            let mut schedule = make_schedule_with_column("occupants", &[1.0]);
+            let mut specs = vec![spec];
+            inject_schedule_into_specs_with_pre_period(
+                &mut specs,
+                &mut schedule,
+                None,
+                1,
+                profiles,
+                &DefaultsStore::empty(),
+                ScheduleInjectionContext {
+                    ceiling_fan_months: Some([0.0; 12]),
+                },
+                &mut Vec::new(),
+            )
+            .expect("a climate with no cooling months resolves to zero fan power");
+            specs.remove(0)
+        };
+
+        for spec in [
+            inject(flat_fan_hpxml_spec(None), None),
+            inject(
+                make_spec("Ceiling Fan", 163.316_761_363_636_35),
+                Some(&default_profiles),
+            ),
+        ] {
+            assert_eq!(fan_month_multipliers(&spec), vec![0.0; 12]);
+            assert_eq!(fan_profile_max_w(&spec), 0.0);
+            assert_eq!(
+                spec.parameters
+                    .get("annual_electric_j")
+                    .and_then(Value::as_f64),
+                Some(0.0)
+            );
+        }
+    }
+
+    #[test]
     fn ceiling_fan_explicit_months_shape_the_default_profile_without_weather() {
         let mask = cooling_mask();
         let duty = 5.0 / 12.0;
