@@ -208,6 +208,7 @@ fn sample_central_ac_config() -> CentralAirConditionerConfig {
 fn sample_room_ac_config() -> RoomAcConfig {
     RoomAcConfig {
         design_airflow_m3_s: None,
+        fan_power_w_per_m3_s: None,
         plf_cd: None,
         equipment_id: Some(8),
         zone_id: Some(1),

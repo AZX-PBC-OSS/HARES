@@ -1113,6 +1113,13 @@ impl CoolingCore {
 
             self.hvac.config.eir_by_stage = vec![cfg.eir];
 
+            // Room AC nameplate EER/CEER ratings already include the
+            // evaporator and condenser fan power, so an absent override
+            // carries no separate blower draw; an explicit SI value wins.
+            // Assigned unconditionally so re-initialization clears any prior
+            // override.
+            self.hvac.config.fan_power_w_per_m3_s = cfg.fan_power_w_per_m3_s.unwrap_or(0.0);
+
             self.hvac.config.airflow_m3_s_per_w = cfg
                 .airflow_m3_s_per_w
                 .unwrap_or(super::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W);
@@ -3962,6 +3969,7 @@ mod tests {
             "Room AC".to_string(),
             RoomAcConfig {
                 design_airflow_m3_s: None,
+                fan_power_w_per_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -4404,6 +4412,7 @@ mod tests {
     fn room_ac_defaults() -> RoomAcConfig {
         RoomAcConfig {
             design_airflow_m3_s: None,
+            fan_power_w_per_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: Some(1),
@@ -4616,13 +4625,18 @@ mod tests {
         let registry = EquipmentRegistry::new();
         let environment = env(28.0, 0.010, 19.0, 35.0);
         let fixtures: [Fixture; 3] = [
-            ("central AC", "Air Conditioner", central_ac_at, &[]),
+            (
+                "central AC",
+                "Air Conditioner",
+                central_ac_at,
+                &["FAN_KW", "FAN_HEAT_W"],
+            ),
             ("room AC", "Room AC", room_ac_at, &[]),
             (
                 "ducted central AC",
                 "Air Conditioner",
                 ducted_ac_at,
-                &["DUCT_LOSS_W"],
+                &["DUCT_LOSS_W", "FAN_KW", "FAN_HEAT_W"],
             ),
         ];
         for (label, class, config_for, must_be_nonzero) in fixtures {
@@ -5472,6 +5486,150 @@ mod tests {
             (fracs[0].1 - 1.0).abs() < f64::EPSILON,
             "Room AC zone heat fraction must be 1.0, got {}",
             fracs[0].1
+        );
+    }
+
+    #[test]
+    fn room_ac_default_fan_power_is_zero_without_phantom_blower() {
+        let cfg = room_ac_config();
+        let mut eq = RoomAC::new(cfg.clone());
+        let environment = env(28.0, 0.012, 20.0, 35.0);
+        eq.init(&cfg, &environment).unwrap();
+        assert_eq!(
+            eq.core.hvac.config.fan_power_w_per_m3_s, 0.0,
+            "an absent RoomAcConfig specific fan power must inject no separate blower draw"
+        );
+
+        let zone = &environment.zones[0];
+        let (_, entering_db_c) = eq
+            .core
+            .coil_entering_flow_and_db(3_500.0, zone, &environment);
+        assert_eq!(
+            entering_db_c.to_bits(),
+            zone.temperature_c.to_bits(),
+            "a zero-fan Room AC must not heat the coil entering air"
+        );
+
+        assert_eq!(eq.update_control(&environment), OperatingMode::Cooling);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        let tel = eq.telemetry();
+        assert_eq!(
+            tel.get(tk::FAN_KW),
+            Some(0.0),
+            "FAN_KW must be published as zero"
+        );
+        assert_eq!(
+            tel.get(tk::FAN_HEAT_W),
+            Some(0.0),
+            "FAN_HEAT_W must be published as zero"
+        );
+        let coil_sensible = tel
+            .get(tk::COIL_SENSIBLE_COOLING_W)
+            .expect("coil sensible cooling published");
+        assert!(
+            coil_sensible > 1.0,
+            "the room AC must deliver coil sensible cooling, got {coil_sensible}"
+        );
+        let served_sensible = tel
+            .get(tk::SENSIBLE_COOLING_W)
+            .expect("served sensible cooling published");
+        assert!(
+            (served_sensible - coil_sensible).abs() < 1e-12,
+            "at DSE 1.0 net sensible {served_sensible} must equal coil sensible {coil_sensible}"
+        );
+        assert!(
+            (ports.thermal[0].sensible_gain_w + coil_sensible).abs() < 1e-9,
+            "the zone's net sensible gain {} must equal the coil sensible cooling \
+             -{coil_sensible}: no phantom fan heat may reduce it",
+            ports.thermal[0].sensible_gain_w
+        );
+        let core_sensible = eq
+            .core_output()
+            .flows
+            .sensible_cooling_w
+            .expect("core output sensible cooling");
+        assert!(
+            (core_sensible + coil_sensible).abs() < 1e-9,
+            "core output sensible cooling {core_sensible} must equal -{coil_sensible}"
+        );
+    }
+
+    #[test]
+    fn room_ac_explicit_specific_fan_power_drives_blower_and_heats_entering_air() {
+        let cfg = room_ac_config_with(|typed| typed.fan_power_w_per_m3_s = Some(500.0));
+        let mut eq = RoomAC::new(cfg.clone());
+        let environment = env(28.0, 0.012, 20.0, 35.0);
+        eq.init(&cfg, &environment).unwrap();
+        assert_eq!(eq.core.hvac.config.fan_power_w_per_m3_s, 500.0);
+
+        let zone = &environment.zones[0];
+        let (_, entering_db_c) = eq
+            .core
+            .coil_entering_flow_and_db(3_500.0, zone, &environment);
+        assert!(
+            entering_db_c > zone.temperature_c,
+            "an explicit fan power must warm the coil entering air above zone {:.6} C, \
+             got {entering_db_c}",
+            zone.temperature_c
+        );
+
+        assert_eq!(eq.update_control(&environment), OperatingMode::Cooling);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        let tel = eq.telemetry();
+        let fan_kw = tel.get(tk::FAN_KW).expect("fan power published");
+        let fan_heat_w = tel.get(tk::FAN_HEAT_W).expect("fan heat published");
+        assert!(fan_kw > 0.0, "explicit fan override must draw power");
+        assert_eq!(fan_heat_w, fan_kw, "fan shaft heat equals the fan draw");
+        let coil_sensible = tel
+            .get(tk::COIL_SENSIBLE_COOLING_W)
+            .expect("coil sensible cooling published");
+        let expected_net = -coil_sensible + fan_heat_w;
+        assert!(
+            (ports.thermal[0].sensible_gain_w - expected_net).abs() < 1e-6,
+            "the zone net sensible gain {} must net the fan heat {fan_heat_w} \
+             against coil sensible {coil_sensible}",
+            ports.thermal[0].sensible_gain_w
+        );
+    }
+
+    #[test]
+    fn room_ac_reinit_resets_explicit_fan_power_to_zero() {
+        let environment = env(28.0, 0.012, 20.0, 35.0);
+        let explicit_cfg = room_ac_config_with(|typed| typed.fan_power_w_per_m3_s = Some(500.0));
+        let default_cfg = room_ac_config();
+        let mut eq = RoomAC::new(explicit_cfg.clone());
+        eq.init(&explicit_cfg, &environment).unwrap();
+        assert_eq!(eq.core.hvac.config.fan_power_w_per_m3_s, 500.0);
+
+        eq.init(&default_cfg, &environment).unwrap();
+        assert_eq!(
+            eq.core.hvac.config.fan_power_w_per_m3_s, 0.0,
+            "re-initialization with an absent override must clear the previous fan power"
+        );
+        assert_eq!(eq.update_control(&environment), OperatingMode::Cooling);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        assert_eq!(
+            eq.telemetry().get(tk::FAN_KW),
+            Some(0.0),
+            "the re-initialized room AC must publish zero separate fan power"
         );
     }
 
@@ -8425,6 +8583,7 @@ mod tests {
             "Room AC".to_string(),
             RoomAcConfig {
                 design_airflow_m3_s: None,
+                fan_power_w_per_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -9114,6 +9273,7 @@ mod tests {
             "Room AC".to_string(),
             RoomAcConfig {
                 design_airflow_m3_s: None,
+                fan_power_w_per_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -12280,6 +12440,7 @@ mod ideal_capacity_tests {
             "Room AC".to_string(),
             RoomAcConfig {
                 design_airflow_m3_s: None,
+                fan_power_w_per_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -12353,6 +12514,7 @@ mod ideal_capacity_tests {
             "Room AC".to_string(),
             RoomAcConfig {
                 design_airflow_m3_s: None,
+                fan_power_w_per_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -12466,6 +12628,7 @@ mod ideal_capacity_tests {
             "Room AC".to_string(),
             RoomAcConfig {
                 design_airflow_m3_s: None,
+                fan_power_w_per_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -13936,6 +14099,7 @@ mod speed_selection_parity_tests {
             "Room AC".to_string(),
             RoomAcConfig {
                 design_airflow_m3_s: None,
+                fan_power_w_per_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -13988,6 +14152,7 @@ mod speed_selection_parity_tests {
             "Room AC".to_string(),
             RoomAcConfig {
                 design_airflow_m3_s: None,
+                fan_power_w_per_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -14043,6 +14208,7 @@ mod speed_selection_parity_tests {
             "Room AC".to_string(),
             RoomAcConfig {
                 design_airflow_m3_s: None,
+                fan_power_w_per_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),

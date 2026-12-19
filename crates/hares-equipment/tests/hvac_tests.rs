@@ -6071,6 +6071,58 @@ fn secondary_pf_air_conditioner_fan_override_alters_reactive_power_only() {
     );
 }
 
+/// A default room AC built from the shipped sample config and the registry
+/// runs with no separate blower draw, no fan shaft heat, and net sensible
+/// cooling equal to coil sensible cooling at DSE 1.0.
+#[test]
+fn room_ac_default_zero_fan_power_runs_without_phantom_blower() {
+    let mut typed: RoomAcConfig = typed_from_sample("Room AC");
+    typed.zone_id = Some(1);
+    let cfg =
+        EquipmentConfig::from_typed("room-ac".to_string(), "Room AC".to_string(), typed).unwrap();
+    let registry = EquipmentRegistry::new();
+    let mut eq = registry.create("Room AC", cfg.clone()).unwrap();
+    let env = env_with_zone_temp_hot(28.0);
+    eq.init(&cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::ThermalSetpoint {
+        heating_setpoint_c: Some(20.0),
+        cooling_setpoint_c: Some(24.0),
+        deadband_c: Some(1.0),
+    })
+    .unwrap();
+    eq.update_control(&env);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+    let tel = eq.telemetry();
+    assert_eq!(
+        tel.get(tk::FAN_KW),
+        Some(0.0),
+        "FAN_KW must be published as zero"
+    );
+    assert_eq!(
+        tel.get(tk::FAN_HEAT_W),
+        Some(0.0),
+        "FAN_HEAT_W must be published as zero"
+    );
+    let coil_sensible = tel
+        .get(tk::COIL_SENSIBLE_COOLING_W)
+        .expect("coil sensible cooling published");
+    let net_sensible = tel
+        .get(tk::SENSIBLE_COOLING_W)
+        .expect("net sensible cooling published");
+    assert!(
+        coil_sensible > 1.0,
+        "the room AC must cool: {coil_sensible}"
+    );
+    assert!((net_sensible - coil_sensible).abs() < 1e-12);
+    assert!(
+        (ports.thermal[0].sensible_gain_w + coil_sensible).abs() < 1e-9,
+        "the zone net sensible gain {} must match -{coil_sensible}",
+        ports.thermal[0].sensible_gain_w
+    );
+}
+
 /// The room AC reads the same physical fan row through its own typed config
 /// branch, rather than dropping the override when the central AC config is absent.
 #[test]
@@ -6078,6 +6130,7 @@ fn secondary_pf_room_ac_fan_override_alters_reactive_power_only() {
     let config = |fan_pf: Option<f64>| {
         let mut typed: RoomAcConfig = typed_from_sample("Room AC");
         typed.zone_id = Some(1);
+        typed.fan_power_w_per_m3_s = Some(500.0);
         typed.secondary_pf = fan_pf.map(|fan| SecondaryMotorPfConfig {
             fan: Some(fan),
             pump: None,

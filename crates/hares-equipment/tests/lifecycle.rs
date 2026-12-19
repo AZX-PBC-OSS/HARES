@@ -789,6 +789,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
             class,
             RoomAcConfig {
                 design_airflow_m3_s: None,
+                fan_power_w_per_m3_s: None,
                 plf_cd: None,
                 equipment_id: None,
                 zone_id: None,

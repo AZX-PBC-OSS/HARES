@@ -435,6 +435,12 @@ pub struct RoomAcConfig {
     /// maximum primary-stage airflow when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub design_airflow_m3_s: Option<f64>,
+    /// Specific fan power [W/(m^3/s)]: the blower's rated watts per unit
+    /// supply airflow. Room AC nameplate EER/CEER ratings already account for
+    /// the evaporator and condenser fans, so an absent value injects no
+    /// separate blower power (`0.0`); an explicit value overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_power_w_per_m3_s: Option<f64>,
     /// Fraction of zone load served by this equipment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_load_served: Option<f64>,
@@ -554,6 +560,11 @@ impl RoomAcConfig {
             ));
         }
         super::core_config::validate_design_airflow_m3_s("RoomAcConfig", self.design_airflow_m3_s)?;
+        super::core_config::validate_specific_fan_power(
+            "RoomAcConfig",
+            "fan_power_w_per_m3_s",
+            self.fan_power_w_per_m3_s,
+        )?;
         if let Some(v) = self.startup_cd
             && v < 0.0
         {
@@ -1247,6 +1258,15 @@ impl hares_types::DescribeFields for RoomAcConfig {
                 },
             ),
             (
+                "fan_power_w_per_m3_s",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the blower's specific fan power, W/(m^3/s); absent means no separate blower draw",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
                 "fraction_load_served",
                 hares_types::FieldMeta {
                     description: Some("the fraction of the load the equipment serves"),
@@ -1935,6 +1955,7 @@ mod tests {
     fn room_ac_config_round_trips() {
         let cfg = RoomAcConfig {
             design_airflow_m3_s: None,
+            fan_power_w_per_m3_s: None,
             plf_cd: None,
             equipment_id: Some(2),
             zone_id: Some(1),
@@ -1972,6 +1993,7 @@ mod tests {
     fn room_ac_rejects_zero_eer() {
         let cfg = RoomAcConfig {
             design_airflow_m3_s: None,
+            fan_power_w_per_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -2005,6 +2027,7 @@ mod tests {
     fn room_ac_rejects_nan_capacity() {
         let cfg = RoomAcConfig {
             design_airflow_m3_s: None,
+            fan_power_w_per_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -2040,6 +2063,7 @@ mod tests {
         let eir = BTU_PER_HR_PER_W / 14.0;
         let cfg = RoomAcConfig {
             design_airflow_m3_s: None,
+            fan_power_w_per_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -2075,6 +2099,7 @@ mod tests {
         let eir = BTU_PER_HR_PER_W / 9.0;
         let cfg = RoomAcConfig {
             design_airflow_m3_s: None,
+            fan_power_w_per_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -2109,6 +2134,7 @@ mod tests {
         let eir = BTU_PER_HR_PER_W / 14.0;
         let cfg = RoomAcConfig {
             design_airflow_m3_s: None,
+            fan_power_w_per_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -2142,6 +2168,7 @@ mod tests {
     fn room_ac_derived_cd_returns_none_for_invalid_eir() {
         let cfg = RoomAcConfig {
             design_airflow_m3_s: None,
+            fan_power_w_per_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -2513,6 +2540,7 @@ mod tests {
     fn room_ac_rejects_nan_startup_cd() {
         let cfg = RoomAcConfig {
             design_airflow_m3_s: None,
+            fan_power_w_per_m3_s: None,
             plf_cd: None,
             startup_cd: Some(f64::NAN),
             equipment_id: None,
@@ -2546,6 +2574,7 @@ mod tests {
     fn room_ac_rejects_negative_startup_cd() {
         let cfg = RoomAcConfig {
             design_airflow_m3_s: None,
+            fan_power_w_per_m3_s: None,
             plf_cd: None,
             startup_cd: Some(-0.5),
             equipment_id: None,
@@ -2633,6 +2662,7 @@ mod tests {
         let eir = BTU_PER_HR_PER_W / 14.0;
         let cfg = RoomAcConfig {
             design_airflow_m3_s: None,
+            fan_power_w_per_m3_s: None,
             plf_cd: None,
             equipment_id: None,
             zone_id: None,
@@ -2815,6 +2845,77 @@ mod tests {
             assert!(
                 cfg.validate().is_ok(),
                 "load fraction {good:?} must validate"
+            );
+        }
+    }
+
+    /// A room AC's optional SI specific fan power defaults to absent, omits
+    /// the field when unset, and round-trips an explicit override unchanged.
+    #[test]
+    fn room_ac_config_round_trips_specific_fan_power() {
+        let mut cfg: RoomAcConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 3_500.0,
+            "eir": 10.0,
+        }))
+        .expect("minimal room AC config deserializes");
+        assert_eq!(cfg.fan_power_w_per_m3_s, None);
+
+        let absent = serde_json::to_value(&cfg).expect("serialize");
+        assert!(
+            absent.get("fan_power_w_per_m3_s").is_none(),
+            "an absent specific fan power is omitted: {absent}"
+        );
+
+        cfg.fan_power_w_per_m3_s = Some(500.0);
+        let present = serde_json::to_value(&cfg).expect("serialize");
+        assert_eq!(
+            present
+                .get("fan_power_w_per_m3_s")
+                .and_then(serde_json::Value::as_f64),
+            Some(500.0),
+            "an explicit specific fan power is serialised: {present}"
+        );
+        let recovered: RoomAcConfig =
+            serde_json::from_value(present).expect("deserialize a present specific fan power");
+        assert_eq!(recovered.fan_power_w_per_m3_s, Some(500.0));
+    }
+
+    /// A room AC's specific fan power accepts absent, zero, and positive SI
+    /// values and rejects negative or non-finite ones fail-closed, naming the
+    /// field.
+    #[test]
+    fn room_ac_validate_specific_fan_power_fails_closed() {
+        let mut cfg: RoomAcConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 3_500.0,
+            "eir": 10.0,
+        }))
+        .expect("minimal room AC config deserializes");
+
+        for good in [None, Some(0.0), Some(0.5), Some(500.0)] {
+            cfg.fan_power_w_per_m3_s = good;
+            assert!(
+                cfg.validate().is_ok(),
+                "specific fan power {good:?} must validate"
+            );
+        }
+
+        for bad in [
+            Some(-0.5),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            cfg.fan_power_w_per_m3_s = bad;
+            let err = cfg
+                .validate()
+                .expect_err("an invalid specific fan power must be rejected");
+            assert!(
+                matches!(err, hares_types::HaresError::Equipment(_)),
+                "expected HaresError::Equipment, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("fan_power_w_per_m3_s"),
+                "error must name the field, got: {err}"
             );
         }
     }

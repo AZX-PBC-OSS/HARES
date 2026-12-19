@@ -2692,9 +2692,9 @@ mod tests {
         let registry = EquipmentRegistry::new();
         let environment = cooling_env(28.0, 35.0);
         let fixtures: [(&'static str, &'static [&'static str]); 3] = [
-            ("ASHP Cooler", &[]),
-            ("GSHP Cooler", &["PUMP_POWER_KW"]),
-            ("WSHP Cooler", &["PUMP_POWER_KW"]),
+            ("ASHP Cooler", &["FAN_KW", "FAN_HEAT_W"]),
+            ("GSHP Cooler", &["PUMP_POWER_KW", "FAN_KW", "FAN_HEAT_W"]),
+            ("WSHP Cooler", &["PUMP_POWER_KW", "FAN_KW", "FAN_HEAT_W"]),
         ];
         for (class, must_be_nonzero) in fixtures {
             let config_for = |sf: f64| heat_pump_cooler_at(class, sf);

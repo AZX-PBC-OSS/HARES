@@ -159,6 +159,9 @@ pub(crate) fn assert_cooling_delivers_full_nameplate(
     // The full-fraction reference must actually serve cooling and draw power
     // on every principal meter and telemetry surface, or the invariance and
     // zero-fraction assertions would pass vacuously on all-zero surfaces.
+    // Fan channels are fixture-specific: a zero-fan unit validly leaves them
+    // zero, while fixtures whose units have fans assert them through
+    // `must_be_nonzero` before calling this helper.
     assert_eq!(
         reference.mode,
         Some(OperatingMode::Cooling),
@@ -173,10 +176,8 @@ pub(crate) fn assert_cooling_delivers_full_nameplate(
         "SENSIBLE_COOLING_W",
         "LATENT_COOLING_W",
         "LATENT_GAINS_W",
-        "FAN_HEAT_W",
         "ELECTRIC_KW",
         "COMPRESSOR_KW",
-        "FAN_KW",
         "MAIN_POWER_KW",
         "PORT_ELECTRIC_W",
         "PORT_REACTIVE_VAR",
