@@ -249,8 +249,8 @@ apply_solar_inputs            Window SHGC × IAM × POA → zone inputs
 apply_exterior_solar_inputs   Opaque absorptance × irradiance (non-iterative path)
  ↓
 apply_exterior_longwave_inputs_iterative
-                              Iterative surface temp solver with heavy-ball damping
-                              Couples solar + LWR to RC node via film resistance
+                              Safeguarded-Newton exterior skin solve (cube-root coordinate)
+                              Couples live solar + LWR + DOE-2 convection to the RC node
  ↓
 apply_interior_longwave_inputs
                               Linearized multi-surface radiation exchange
@@ -329,17 +329,44 @@ View factors (linear, not raised to 1.5):
 - F_gnd = 1 − F_sky
 - β = √F_sky (splits sky hemisphere into true-sky and near-horizon)
 
-**Iterative** (rad_frac > 0): Couples surface temperature to RC node:
+**Iterative** (rad_frac > 0): Closes the exact live solar, longwave, and
+dynamic DOE-2 convection skin balance with the allocation-free
+`safeguarded_newton_with_stats` kernel:
 
-1. Estimate surface temp: `T_surf = rad_frac·T_node + (1−rad_frac)·T_ext`
-2. Iterate (n_iter = ⌈dt/300⌉ sub-iterations):
-   - Compute net LWR at current T_surf
-   - Solve: `T_new = T_surf_init + (solar + q_lw)·R_film`
-   - Clamp step to ±2°C (stability)
-   - Heavy-ball update: `T = T + 0.5·(T_new − T) + 0.1·(T − T_prev)`
-   - Converge when ΔT < 0.01°C
-3. Persist converged T_surf as warm-start for next timestep
-4. Inject: `u[idx] += (solar + q_lw) · rad_frac`
+1. Hoist construction-derived scalars on `PreparedExteriorSurface`
+   (`ExteriorConvectionPrepared` precomputes the natural-convection slopes and
+   roughness factor), the per-step `T_air^4`, `T_sky^4`, wind-bits forced
+   MoWITT coefficient, and air-temperature-bits y-bracket `cbrt(-100 - T_air)`
+   / `cbrt(200 - T_air)`.
+2. Solve `f(y) = T_s - t_init - (Q_solar + Q_lwr(T_s) + DeltaQ_conv(T_s)) *
+   rad_res = 0` in the signed cube-root coordinate `y = cbrt(T_s - T_air)`,
+   seeding from the deterministic signed cube root of the persisted warm
+   surface temperature minus the outdoor air temperature. An exact-input skin
+   point and outcome memo skips recomputation only when the environment bits,
+   node temperature bits, and warm surface temperature bits all repeat; its
+   presence cannot change the certified result, so a fresh checkpoint restore
+   reproduces the continuous trajectory bitwise. Local Newton attempts, with
+   a second refinement when the first tolerance bracket misses, certify nearby
+   roots with tolerance-width brackets of exact Kelvin width `<= 1e-10 K`;
+   when they cannot certify promptly, the allocation-free
+   `safeguarded_newton_with_stats` kernel solves the `[-100, 200] C` bracket
+   with `x_tol = 1e-10 K` and `max_iter = 64`, analytic residual and
+   derivative with the dynamic-convection derivative, and bisection fallback
+   at the zero-difference cube-root derivative singularity. Unbracketable or
+   non-converged solves fail closed naming the surface and solve context.
+3. Store the solved surface temperature as the persisted warm start (the next
+   step derives the signed cube-root seed from it) and certify the bracket
+   width and residual diagnostics.
+4. Inject: `u[idx] += (solar + q_lw + DeltaQ_conv) * rad_frac` without
+   rebuilding any A-matrix or allocating in the hot loop.
+
+Direct-node surfaces (`rad_frac <= 0`) evaluate the live exterior convection
+coefficient at the current node temperature with a deterministic
+polynomial-seeded signed cube root and add `DeltaG * (T_air - T_node)`
+explicitly to `u[input_index]`; their semi-implicit coupling carries only
+positive radiative damping. Window `U`-factor sky correction and the Step-1
+`r_glass + Ri + Ro = 1 / U`
+decomposition are unchanged.
 
 ### Interior Longwave Radiation
 

@@ -1372,9 +1372,12 @@ impl ThermalSolver {
 
         self.ext_temps_save_buf
             .copy_from_slice(&self.exterior_surface_temps);
-        let (mut u, latent) = self.build_input_vector(ports, env, true, control)?;
+        let inputs = self.build_input_vector(ports, env, true, control);
+        // A fail-closed environment build is still a prepare attempt: do not
+        // let solves completed before the error advance the pre-step snapshot.
         self.exterior_surface_temps
             .copy_from_slice(&self.ext_temps_save_buf);
+        let (mut u, latent) = inputs?;
 
         self.build_coupling();
         // The ideal-capacity solve reads the pre-buoyancy vector: its absolute

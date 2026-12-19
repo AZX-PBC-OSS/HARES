@@ -62,7 +62,9 @@ use hares_envelope::{
     EMISSIVITY_DEFAULT, InteriorLwrMethod, SOLAR_ABSORPTANCE_DEFAULT, STEFAN_BOLTZMANN,
     skin_rad_coupling,
 };
-use hares_physics::film_coefficients::doe2_exterior_convection_and_derivative;
+use hares_physics::film_coefficients::{
+    SurfaceRoughness, ZoneLabel, doe2_exterior_convection_and_derivative, film_resistances,
+};
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, SurfaceIrradiance, WeatherState, ZoneId,
     ZoneState,
@@ -79,6 +81,28 @@ const DT_S: f64 = 600.0;
 const ABSORPTANCE: f64 = SOLAR_ABSORPTANCE_DEFAULT;
 const EMISSIVITY: f64 = EMISSIVITY_DEFAULT;
 const KELVIN: f64 = 273.15;
+/// Representative annual-average meteorological wind [m/s] for deriving the
+/// static exterior baseline film through the production `film_resistances`
+/// composition, matching the solver builder's construction-time baseline.
+const STATIC_AVG_WIND_M_S: f64 = 3.0;
+/// DOE-2 roughness class of the wood-siding exterior skin under test.
+const ROUGHNESS: SurfaceRoughness = SurfaceRoughness::Rough;
+
+/// Static exterior baseline film resistance [m²·K/W] from the production
+/// composition, so the fixture exercises the same baseline-to-live contrast
+/// as a real boundary rather than a combined air-film constant.
+fn static_exterior_film_m2_k_w() -> f64 {
+    film_resistances(
+        TILT_DEG,
+        ZoneLabel::Conditioned,
+        ZoneLabel::Outdoor,
+        STATIC_AVG_WIND_M_S,
+        T_AIR_C,
+        T_AIR_C,
+        ROUGHNESS,
+    )
+    .1
+}
 
 /// Live vertical-wall exterior convection coefficient at zero wind.
 fn live_wall_h(t_surface_c: f64, t_air_c: f64) -> f64 {
@@ -213,6 +237,7 @@ fn single_wall_solver(
     )
     .expect("zone capacitances");
 
+    let r_film_ext = static_exterior_film_m2_k_w();
     let bd = BoundaryInput {
         area_m2: AREA_M2,
         interior_zone_idx: 0,
@@ -221,7 +246,7 @@ fn single_wall_solver(
         precomputed_rc: Vec::new(),
         fallback_r_m2_k_w: 0.0,
         r_film_interior_m2_k_w: 0.12,
-        r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
+        r_film_exterior_m2_k_w: r_film_ext,
         framing_factor: None,
         interior_emissivity: EMISSIVITY_DEFAULT,
         exterior_emissivity: EMISSIVITY_DEFAULT,
@@ -276,9 +301,7 @@ fn single_wall_solver(
     // against production by `skin_rad_coupling_uses_parallel_resistance`
     // in hares-core).
     let r_outer_half = diag.boundaries[0].r_outer_half_m2_k_w.expect("outer half");
-    let rad_frac = R_FILM_EXTERIOR_M2_K_W / (R_FILM_EXTERIOR_M2_K_W + r_outer_half);
-    let rad_res_exact =
-        R_FILM_EXTERIOR_M2_K_W * r_outer_half / (R_FILM_EXTERIOR_M2_K_W + r_outer_half) / AREA_M2;
+    let coupling = skin_rad_coupling(r_film_ext, r_outer_half, AREA_M2).expect("rad coupling");
 
     let config = ThermalSolverConfig {
         indoor_zone_id: ZONE,
@@ -290,15 +313,15 @@ fn single_wall_solver(
             emissivity: EMISSIVITY,
             tilt_deg: TILT_DEG,
             azimuth_deg: 180.0,
-            rad_frac,
-            rad_res_k_w: rad_res_exact,
+            rad_frac: coupling.rad_frac,
+            rad_res_k_w: coupling.rad_res_k_w,
             local_wind_factor: 1.0,
-            roughness_factor: 1.67,
-            baseline_conductance_w_k: AREA_M2 / R_FILM_EXTERIOR_M2_K_W,
+            roughness_factor: ROUGHNESS.factor(),
+            baseline_conductance_w_k: AREA_M2 / r_film_ext,
             absorptance: ABSORPTANCE,
             boundary_category: Some(BoundaryCategory::Wall),
             u_factor_w_m2_k: 0.0,
-            h_out_w_m2_k: 1.0 / R_FILM_EXTERIOR_M2_K_W,
+            h_out_w_m2_k: 1.0 / r_film_ext,
             sky_dome_factor: 1.0,
         }],
         ..ThermalSolverConfig::new(ZoneId(1))
@@ -379,9 +402,9 @@ fn exact_exterior_diagnostics() -> (f64, f64, f64) {
 /// cold clear night step change, no solar) run at dt = 300/900/3600 s must
 /// land at the same zone temperature at a fixed absolute time, within a
 /// tight tolerance. The ZOH state advance is exact for the linear network;
-/// the only dt-dependent machinery is the iterative exterior skin solve
-/// and the semi-implicit couplings:
-/// this test bounds that dependence so a future change to the iteration or
+/// the only dt-dependent machinery is the exterior skin solve and the
+/// semi-implicit couplings:
+/// this test bounds that dependence so a future change to the solve or
 /// coupling cannot silently make results timestep-sensitive.
 #[test]
 fn skin_solve_is_timestep_independent_across_dt() {
@@ -397,6 +420,7 @@ fn skin_solve_is_timestep_independent_across_dt() {
         )
         .expect("zone capacitances");
 
+        let r_film_ext = static_exterior_film_m2_k_w();
         let bd = BoundaryInput {
             area_m2: AREA_M2,
             interior_zone_idx: 0,
@@ -406,7 +430,7 @@ fn skin_solve_is_timestep_independent_across_dt() {
             precomputed_rc: Vec::new(),
             fallback_r_m2_k_w: 0.0,
             r_film_interior_m2_k_w: 0.12,
-            r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
+            r_film_exterior_m2_k_w: r_film_ext,
             framing_factor: None,
             interior_emissivity: EMISSIVITY_DEFAULT,
             exterior_emissivity: EMISSIVITY_DEFAULT,
@@ -454,10 +478,7 @@ fn skin_solve_is_timestep_independent_across_dt() {
         wiring.node_capacitances = rc.node_capacitances.clone();
 
         let r_outer_half = diag.boundaries[0].r_outer_half_m2_k_w.expect("outer half");
-        let rad_frac = R_FILM_EXTERIOR_M2_K_W / (R_FILM_EXTERIOR_M2_K_W + r_outer_half);
-        let rad_res_exact = R_FILM_EXTERIOR_M2_K_W * r_outer_half
-            / (R_FILM_EXTERIOR_M2_K_W + r_outer_half)
-            / AREA_M2;
+        let coupling = skin_rad_coupling(r_film_ext, r_outer_half, AREA_M2).expect("rad coupling");
         let config = ThermalSolverConfig {
             indoor_zone_id: ZONE,
             exterior_surfaces: vec![ExteriorSurfaceInfo {
@@ -468,15 +489,15 @@ fn skin_solve_is_timestep_independent_across_dt() {
                 emissivity: EMISSIVITY,
                 tilt_deg: TILT_DEG,
                 azimuth_deg: 180.0,
-                rad_frac,
-                rad_res_k_w: rad_res_exact,
+                rad_frac: coupling.rad_frac,
+                rad_res_k_w: coupling.rad_res_k_w,
                 local_wind_factor: 1.0,
-                roughness_factor: 1.67,
-                baseline_conductance_w_k: AREA_M2 / R_FILM_EXTERIOR_M2_K_W,
+                roughness_factor: ROUGHNESS.factor(),
+                baseline_conductance_w_k: AREA_M2 / r_film_ext,
                 absorptance: ABSORPTANCE,
                 boundary_category: Some(BoundaryCategory::Wall),
                 u_factor_w_m2_k: 0.0,
-                h_out_w_m2_k: 1.0 / R_FILM_EXTERIOR_M2_K_W,
+                h_out_w_m2_k: 1.0 / r_film_ext,
                 sky_dome_factor: 1.0,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
@@ -511,21 +532,14 @@ fn skin_solve_is_timestep_independent_across_dt() {
         "[dt-convergence] 6h zone temp: dt=300 → {t_300:.4}°C, \
          dt=900 → {t_900:.4}°C, dt=3600 → {t_3600:.4}°C"
     );
-    let fine_spread = t_300.max(t_900) - t_300.min(t_900);
-    let coarse_drift = (t_3600 - t_900).abs();
-    // The exact skin solve removes dt from the skin iteration itself, so the
-    // 5 and 15 minute steps agree tightly. The remaining 1 hour drift is the
-    // first-order explicit evaluation of the nonlinear live convection and
-    // longwave balance at step start over the ~33 K solar transient.
+    let spread = t_300.max(t_900).max(t_3600) - t_300.min(t_900).min(t_3600);
+    // Tolerance 0.25 K over a ~33 K transient: bounds the skin-solve and
+    // coupling dt-dependence at ~1% of the swing. Measured values printed
+    // above; tighten only with a measured cause.
     assert!(
-        fine_spread < 0.25,
-        "fine-step skin solve is timestep-dependent beyond tolerance: \
-         dt 300 vs 900 s differ by {fine_spread:.4} K (values above)"
-    );
-    assert!(
-        coarse_drift < 1.0,
-        "coarse-step drift beyond the explicit coupling tolerance: \
-         dt 3600 vs 900 s differ by {coarse_drift:.4} K (values above)"
+        spread < 0.25,
+        "skin solve is timestep-dependent beyond tolerance: spread {spread:.4} K \
+         across dt ∈ {{300, 900, 3600}} s (values above)"
     );
 }
 

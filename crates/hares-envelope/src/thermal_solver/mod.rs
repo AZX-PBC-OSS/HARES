@@ -315,6 +315,15 @@ pub struct ThermalSolver {
     /// reported through `component_gains`.
     #[cfg(feature = "observe")]
     max_skin_residual_k: f64,
+    /// Exact outdoor-air-temperature bits and signed-cube-root skin bracket
+    /// endpoints [cube-root °C] the endpoints were derived from. The bracket
+    /// cube roots depend only on `T_air`, so they are recomputed only when its
+    /// bits change (zero `libm::cbrt` calls on unchanged weather).
+    skin_bracket_air_bits: u64,
+    skin_y_lo: f64,
+    skin_y_hi: f64,
+    skin_max_slope: f64,
+    skin_x_tol_y: f64,
     /// Net exterior LWR at opaque exterior skins [W], both application
     /// paths: the non-iterative path (rad_frac == 0, flux routed through the
     /// semi-implicit coupling, not `u`) and the iterative path (rad_frac > 0,
@@ -2155,6 +2164,11 @@ impl ThermalSolver {
             solar_absorbed_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_by_zone_buf: Vec::with_capacity(n_lwr_zones),
             window_exterior_lwr_w: 0.0,
+            skin_bracket_air_bits: u64::MAX,
+            skin_y_lo: 0.0,
+            skin_y_hi: 0.0,
+            skin_max_slope: 0.0,
+            skin_x_tol_y: 0.0,
             #[cfg(feature = "observe")]
             skin_solver_iterations: 0,
             #[cfg(feature = "observe")]
@@ -2432,7 +2446,6 @@ impl ThermalSolver {
             }
             self.env_cache_valid = capture_env;
         } else {
-            self.env_cache_valid = false;
             // Counted once per evaluation: an ordinary step evaluates the
             // half once (the prepare capture) and the integrate build
             // reuses it; the count is the deduplication's instrument. The

@@ -523,7 +523,7 @@ The `ThermalSolver::resolve()` method builds the input vector `u[k]` from multip
 
 1. **Outdoor boundary conditions** -- dry-bulb temperature, ground temperature
 2. **Exterior solar gains** -- per-surface absorbed solar (Perez tilted irradiance x absorptance x area)
-3. **Exterior longwave radiation** -- iterative convergence with heavy-ball damping (0.5 relaxation + 0.1 momentum)
+3. **Exterior longwave radiation** -- live DOE-2 convection and an allocation-free safeguarded-Newton exterior skin solve in the signed cube-root coordinate, with explicit direct-node convection deltas
 4. **Interior longwave radiation** -- linearized radiative exchange: `h_r = 4·epsilon·sigma·T_avg³`
 5. **Window transmitted solar** -- beam + diffuse with EnergyPlus IAM correction per glazing
 6. **Infiltration & ventilation** -- ASHRAE wind-stack model, ELA, or ACH method; HRV/ERV recovery
@@ -805,21 +805,40 @@ latent_by_zone.clear();  // resets without deallocating bucket storage
 self.latent_buf = latent_by_zone;
 ```
 
-### Exterior Surface Warm-Start
+### Exterior Surface Skin Solve
 
-Iterative longwave radiation convergence stores the previous step's converged surface temperature in each `ExteriorSurfaceInfo`:
+The exterior longwave pass derives each eliminated-skin seed deterministically
+from the persisted warm surface temperature and current outdoor air
+temperature:
 
 ```rust
-for info in &mut self.config.exterior_surfaces {
-    let mut t_surf = info.t_prev_c;  // warm-start from last step
-    for _ in 0..info.n_iter {
-        // heavy-ball damping iteration (local scalars only)
-    }
-    info.t_prev_c = t_surf;  // store for next step
-}
+let warm_surface_temp_c = self.exterior_surface_temps[i];
+let y_guess = fast_signed_cbrt(warm_surface_temp_c - air_temp_c);
+let outcome = solve_exterior_skin(
+    &balance,
+    skin_y_lo,
+    skin_y_hi,
+    y_guess,
+    skin_x_tol_y,
+    skin_max_slope,
+    cached_guess_point,
+)?;
 ```
 
-This avoids cold-start divergence and reduces iteration count (typically 4-5 iterations to converge).
+An exact-input skin point and outcome memo skips recomputation only when the
+environment bits, node temperature bits, and persisted warm surface temperature
+bits all repeat. Its presence cannot change the certified result, so a
+fresh-process checkpoint restore reproduces the continuous trajectory bitwise.
+Local Newton attempts, with a second refinement when the first tolerance
+bracket misses, certify nearby roots with tolerance-width brackets; when they
+cannot certify promptly, the certified `[-100, 200] C` bracket is solved with
+the analytic residual and derivative including live DOE-2 convection,
+`x_tol = 1e-10 K`, and a bisection fallback at the zero-difference cube-root
+singularity. Solves fail closed with surface and context on unbracketable or
+non-converged inputs. Direct-node surfaces bypass the root solve, evaluate the
+live coefficient with a deterministic polynomial-seeded signed cube root, and
+add the live convection delta explicitly to their node input. The hot loop
+performs zero heap allocations and never rebuilds the A-matrix.
 
 ### Allocation Summary
 

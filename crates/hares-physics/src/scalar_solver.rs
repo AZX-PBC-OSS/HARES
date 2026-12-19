@@ -89,10 +89,9 @@ const MAX_NON_HALVING_ITERS: u32 = 10;
 /// current estimate, narrows the sign-change bracket to the side that still
 /// straddles the root, and takes a Newton step when it lands strictly inside
 /// the updated bracket and continues to contract. When a Newton step is
-/// sub-ULP (`x - dx == x`), or stalls while already within `0.5 * x_tol`, the
-/// kernel takes a certification step of `0.5 * x_tol` (or one ULP) across the
-/// root to enclose it within `x_tol` in a single extra evaluation on one-sided
-/// convex or concave curves.
+/// within `0.5 * x_tol`, the kernel takes a certification step of
+/// `0.5 * x_tol` (or one ULP) across the root to enclose it within `x_tol`
+/// in a single extra evaluation on one-sided convex or concave curves.
 /// When a Newton step is unusable, fails to contract, fails a certification
 /// step, or leaves the bracket un-halved across consecutive iterations, the
 /// kernel falls back to bisection with backoff so worst-case progress remains
@@ -110,6 +109,7 @@ const MAX_NON_HALVING_ITERS: u32 = 10;
 /// when a residual is non-finite; [`ScalarSolveError::NoSignChange`] when the
 /// endpoints share a sign; and [`ScalarSolveError::IterationLimit`] when
 /// `max_iter` is exhausted.
+#[inline]
 pub fn safeguarded_newton<F>(
     lo: f64,
     hi: f64,
@@ -137,6 +137,7 @@ where
 /// Same as [`safeguarded_newton`]: [`ScalarSolveError::InvalidBracket`],
 /// [`ScalarSolveError::NonFiniteEvaluation`],
 /// [`ScalarSolveError::NoSignChange`], or [`ScalarSolveError::IterationLimit`].
+#[inline]
 pub fn safeguarded_newton_with_stats<F>(
     lo: f64,
     hi: f64,
@@ -307,12 +308,14 @@ where
         }
         let stalled = slow_steps >= 3 || iters_since_halving >= MAX_NON_HALVING_ITERS;
 
-        // One-step interior bracket certification: once the Newton step reaches
-        // machine precision (`newton == x`) or stalls while inside `0.5 * x_tol`
-        // (residual noise floor), step `0.5 * x_tol` (at least 1 ULP) across
-        // the root to certify a `<= x_tol` bracket in one evaluation without
-        // stalling on one-sided curves or cutting off a polishing Newton step.
-        if points_inward && (newton == x || (abs_step <= half_tol && stalled)) {
+        // One-step interior bracket certification: once the Newton step is
+        // inside `0.5 * x_tol`, step `0.5 * x_tol` (at least 1 ULP) across the
+        // root to certify a `<= x_tol` bracket in one evaluation. This closes
+        // a warm-started solve in one certification step rather than waiting
+        // for the non-halving watchdog while Newton creeps between adjacent
+        // floats. If the certification step does not cross the root, the
+        // next iteration forces bisection, so the shortcut stays fail closed.
+        if points_inward && abs_step <= half_tol {
             let cert_x = if updated_lo {
                 (lo + half_tol).max(lo.next_up())
             } else {
