@@ -3383,52 +3383,54 @@ the references' differing scopes.
   declared assembly R includes; HARES's `FallbackR` convention also
   subtracted the wrong film basis and clamped a physically impossible
   remainder instead of rejecting it. HARES follows the deeper reference.
-- **Measured impact:** all 12 committed golden manifests moved and were
-  re-captured with no unchanged manifest: the 11 default-selected
+- **Measured impact:** all 12 committed golden manifests moved against
+  `11f7344a2` and were re-captured with `git_dirty: false` and no unchanged
+  manifest: the 11 default-selected
   `consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
   `economizer_shoulder_season`, `fleet_mixed_offset`,
   `fleet_same_offset_300s`, `full_year_hourly`,
   `leap_year_february_900s`, `month_boundary_billing_3600s`,
   `resstock_2025_fleet`, and `weather_wrap_900s`, plus the `-F dst`
   `full_year_900s_dst`. Representative movements: `full_year_hourly`
-  heating `8340.4168` to `8336.5312 kWh`, cooling `622.5279` to `622.1355
-  kWh`, opaque conduction `-3270.4090` to `-3267.6087 kWh`, and gross
-  consumption `9244.2059` to `9243.8714 kWh`; `full_year_900s_dst` heating
-  `10185.5814` to `10183.6394 kWh`, cooling `414.7206` to `426.2191 kWh`,
-  gross consumption `11413.9896` to `11417.0133 kWh`, cooling COP
-  `1.0457` to `1.0648`, comfort hours `8679.5` to `8676.75`, and unmet
-  load hours `80.5` to `83.25`; `consumer_shape_900s` heating `2247.4414`
-  to `2354.3086 kWh`, cooling `3358.0484` to `3299.0977 kWh`, comfort
-  hours `8672` to `8683`, and unmet load hours `88` to `77`;
-  `fleet_mixed_offset` home heating `924.0768` to `923.0790` (home 0),
-  `68.0764` to `68.2969` (home 1, comfort `164` to `165` hours and unmet
-  `4` to `3`), and `84.7411` to `89.0479 kWh` (home 2);
-  `fleet_same_offset_300s` heating moved on all three homes (`49.0198` to
-  `48.9412`, `42.8468` to `42.7864`, `37.7826` to `37.7170 kWh`);
-  `economizer_shoulder_season` heating `226.5454` to `226.4278 kWh` and
-  cooling `21.7195` to `21.7280 kWh`; `der_pv_battery_900s` cooling
-  `2.5791` to `2.5788 kWh`; `der_pv_battery_ev_900s` heating `8.0941` to
-  `8.0905 kWh` and cooling `20.1920` to `20.1678 kWh`;
-  `leap_year_february_900s` heating `195.7125` to `195.6431 kWh`;
+  heating `8340.5386` to `8336.6529 kWh`, cooling `624.7902` to `624.3959
+  kWh`, opaque conduction `-3269.4690` to `-3266.6695 kWh`, and gross
+  consumption `9225.4731` to `9225.1502 kWh`; `full_year_900s_dst` heating
+  `10173.1431` to `10160.3584 kWh`, cooling `422.6149` to `411.7567 kWh`,
+  gross consumption `11165.6299` to `11159.1019 kWh`, cooling COP
+  `2.6779` to `2.6868`, comfort hours `8674.5` to `8671.5`, and unmet
+  load hours `85.5` to `88.5`; `consumer_shape_900s` heating `2245.4728`
+  to `2352.2412 kWh`, cooling `3358.0484` to `3299.0977 kWh`, gross
+  consumption `12158.8139` to `12140.6761 kWh`, comfort hours `8670.0` to
+  `8680.5`, and unmet load hours `90.0` to `79.5`;
+  `fleet_mixed_offset` home heating `925.5424` to `924.5449` (home 0),
+  `69.0156` to `69.2354` (home 1), and `84.5400` to `88.8350 kWh` (home 2);
+  `fleet_same_offset_300s` heating moved on all three homes (`49.2433` to
+  `49.1648`, `43.0216` to `42.9610`, `38.0917` to `38.0261 kWh`);
+  `economizer_shoulder_season` heating `226.5990` to `226.4815 kWh` and
+  cooling `21.8243` to `21.8329 kWh`; `der_pv_battery_900s` cooling
+  `2.5876` to `2.5873 kWh`; `der_pv_battery_ev_900s` heating `8.0770` to
+  `8.0734 kWh` and cooling `20.1884` to `20.1643 kWh`;
+  `leap_year_february_900s` heating `195.3672` to `195.2981 kWh`;
   `month_boundary_billing_3600s` heating `679.6496` to `679.3453 kWh`;
-  `weather_wrap_900s` heating `288.2655` to `288.0992 kWh` and gross
-  consumption `239.5919` to `239.6346 kWh`; and `resstock_2025_fleet`
+  `weather_wrap_900s` heating `287.7305` to `287.6099 kWh` and gross
+  consumption `232.4428` to `232.3767 kWh`; and `resstock_2025_fleet`
   moved its aggregate product columns (indoor temperature, electric and
-  reactive power, cooling, water heating, and unmet load). All 13 Rust parity fixtures pass their
-  70 derived checks with no tolerance or reference change; the
-  `resstock_bldg0112631_24h` recorded pair moved within its unchanged 2%
-  record (`59.3228` to `59.4227 kWh` HVAC energy, `13.3640` to `13.5399
-  kWh` annual water-heater energy, peak HVAC power unchanged at `1.0703
-  kW`). Python OCHRE parity passes with 64 passed and the 7 existing
+  reactive power, cooling, water heating, and unmet load). All 13 Rust parity
+  fixtures pass their 70 derived checks with no tolerance or reference change;
+  the `resstock_bldg0112631_24h` recorded checks stay within their unchanged
+  2% records (`59.2372` to `59.3380 kWh` HVAC energy, `13.3640` to `13.5399
+  kWh` annual water-heater energy, peak HVAC power unchanged at `0.9210
+  kW`). Python OCHRE parity passes with 62 passed and the 10 existing
   declared xfails; its 24 h HARES records stay within the unchanged 2%
-  bound (heating `24.4770` to `24.4715 kWh`, total `46.8344` to `46.8289
+  bound (heating `24.3841` to `24.3788 kWh`, total `45.7915` to `45.7862
   kWh`, water heating `11.3668` unchanged). All 10 active BESTEST cases
   are 0-ULP bitwise unchanged (explicit material layers) and pinned in
   `tests/bestest/mod.rs`; `CHECKPOINT_VERSION` stays at `36`. The
   `cz4a_ashp_hpwh` pinned diagnostics snapshot
   (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) re-captures
   with the same declared-R movement (60 of 60 data rows move; first step
-  `zone1_temp_c` 17.9885 to 17.9886, `zone2_temp_c` -4.0957 to -4.0977).
+  `zone1_temp_c` 17.9885 to 17.9886, `zone2_temp_c` -4.0957 to -4.0977,
+  last step `electrical_net_w` 3194.8876 to 3194.0698 W).
 - **Pinning tests:** `crates/hares-physics/src/film_coefficients.rs`
   (`openstudio_hpxml_standard_air_film_oracles`,
   `standard_air_film_dispatches_by_boundary_type_and_exterior_adjacency`,
