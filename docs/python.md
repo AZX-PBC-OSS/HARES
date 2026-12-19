@@ -1790,30 +1790,30 @@ Maturin builds against the Python in the active virtualenv. Verify with
   failures with the direct-load path.
 
   Eight golden manifests re-captured cleanly with `git_dirty=false`:
-  `consumer_shape_900s` (cooling 3358.0484 to 3383.1329 kWh, gross
-  12158.8139 to 12170.6918 kWh, cooling COP 2.3967 to 2.3943, seasonal EER
-  8.1779 to 8.1697, comfort 8670.0 to 8671.0 h, unmet 90.0 to 89.0 h),
-  `der_pv_battery_900s` (cooling 2.5876 to 2.5988 kWh, gross 159.2089 to
-  159.2126 kWh, cooling COP 2.7609 to 2.7620, seasonal EER 9.4204 to 9.4242),
-  `der_pv_battery_ev_900s` (cooling 20.1884 to 20.4990 kWh, heating 8.0770
-  to 8.0841 kWh, gross 231.3516 to 231.4907 kWh, cooling COP 2.6960 to
-  2.6892, comfort 162.0 to 162.25 h, unmet 6.0 to 5.75 h),
-  `economizer_shoulder_season` (cooling 21.8243 to 22.3264 kWh, heating
-  226.5990 to 226.8500 kWh, gross 344.8227 to 344.9034 kWh, cooling COP
-  1.5301 to 1.5579, seasonal EER 5.2209 to 5.3157),
-  `fleet_same_offset_300s` (home 0 cooling 3.9442 to 4.3886 kWh, cooling
-  COP 1.6639 to 1.8230; home 1 cooling 21.9423 to 23.2153 kWh, gross
-  48.3172 to 47.9289 kWh, cooling COP 1.5904 to 1.7315; home 2 cooling
-  8.7630 to 10.2981 kWh, gross 40.0369 to 40.3917 kWh, cooling COP 1.5749
-  to 1.7400; heating rises slightly on all three),
-  `full_year_900s_dst` under `-F dst` (heating 10173.1431 to 10172.4863
-  kWh, cooling 422.6149 to 422.3735 kWh, gross 11165.6299 to 11165.0801
-  kWh, cooling COP 2.6779 to 2.6820, comfort 8674.5 to 8676.0 h, unmet
-  85.5 to 84.0 h), `full_year_hourly` (cooling 624.7902 to 642.4214 kWh,
-  heating 8340.5386 to 8341.4475 kWh, duct loss 2057.3271 to 2053.4984
-  kWh, gross 9225.4731 to 9233.3976 kWh, cooling COP 1.3084 to 1.3238,
-  seasonal EER 4.4643 to 4.5171, comfort 8441.0 to 8551.0 h, unmet 319.0 to
-  209.0 h), and `resstock_2025_fleet` (aggregate `Room AC Electric Power
+  `consumer_shape_900s` (cooling 3299.0977 to 3326.9990 kWh, gross
+  12140.6761 to 12153.7531 kWh, cooling COP 2.3887 to 2.3863, seasonal EER
+  8.1505 to 8.1423),
+  `der_pv_battery_900s` (cooling 2.5873 to 2.5985 kWh, gross 159.3634 to
+  159.3671 kWh, cooling COP 2.7608 to 2.7619, seasonal EER 9.4203 to 9.4241),
+  `der_pv_battery_ev_900s` (cooling 20.1643 to 20.4241 kWh, heating 8.0734
+  to 8.0806 kWh, gross 231.4868 to 231.6014 kWh, cooling COP 2.6959 to
+  2.6911, seasonal EER 9.1989 to 9.1823),
+  `economizer_shoulder_season` (cooling 21.8329 to 22.3350 kWh, heating
+  226.4815 to 226.7326 kWh, gross 344.8185 to 344.8993 kWh, cooling COP
+  1.5306 to 1.5583, seasonal EER 5.2225 to 5.3173),
+  `fleet_same_offset_300s` (home 0 cooling 3.9120 to 4.3523 kWh, gross
+  36.5633 to 36.6002 kWh, cooling COP 1.6636 to 1.8226; home 1 cooling
+  21.8445 to 23.1121 kWh, gross 47.8327 to 47.4467 kWh, cooling COP 1.5897
+  to 1.7306; home 2 cooling 8.6778 to 10.1748 kWh, gross 39.3725 to 39.7078
+  kWh, cooling COP 1.5741 to 1.7400; heating rises slightly on all three),
+  `full_year_900s_dst` under `-F dst` (heating 10163.8604 to 10168.6002
+  kWh, cooling 411.7567 to 422.0161 kWh, gross 11090.5451 to 11097.4653
+  kWh, cooling COP 2.6868 to 2.6820, comfort 8671.5 to 8677.0 h, unmet
+  88.5 to 83.0 h), `full_year_hourly` (cooling 624.3959 to 642.0140 kWh,
+  heating 8336.6529 to 8337.5601 kWh, duct loss 2056.3924 to 2052.5664
+  kWh, gross 9225.1502 to 9233.0695 kWh, cooling COP 1.3079 to 1.3234,
+  seasonal EER 4.4629 to 4.5156, comfort 8441.0 to 8552.0 h, unmet 319.0 to
+  208.0 h), and `resstock_2025_fleet` (aggregate `Room AC Electric Power
   (kW)`, `HVAC Cooling End Use Electric Power (kW)`, `Temperature - Indoor
   (C)`, `Unmet HVAC Load (C)`, `Total Electric Power (kW)`, `Total Reactive
   Power (kVAR)`, and the coupled water-heating columns re-capture; the
