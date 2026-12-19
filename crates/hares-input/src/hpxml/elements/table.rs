@@ -729,6 +729,14 @@ pub static CONNECTED_CHARGER: HpxmlElement = HpxmlElement {
     description: "the EV charger a vehicle connects to (idref to its SystemIdentifier)",
 };
 
+/// the `<ConnectedDevice>` element the parser reads under its parent
+pub static CONNECTED_DEVICE: HpxmlElement = HpxmlElement {
+    name: "ConnectedDevice",
+    context: "BuildingDetails/Systems/HVAC/HVACControl/ConnectedDevice",
+    unit: None,
+    description: "the HVACControl connected-device declaration the controller metadata reads",
+};
+
 /// the `<CookingRange>` element the parser reads under its parent
 pub static COOKING_RANGE: HpxmlElement = HpxmlElement {
     name: "CookingRange",
@@ -839,6 +847,14 @@ pub static DEFROST_MODEL_TYPE: HpxmlElement = HpxmlElement {
     context: "SoftwareInfo/extension/SimulationControl/AdvancedResearchFeatures/DefrostModelType",
     unit: None,
     description: "the <DefrostModelType> element the parser reads under its parent",
+};
+
+/// the `<DemandResponseCapability>` element the parser reads under its parent
+pub static DEMAND_RESPONSE_CAPABILITY: HpxmlElement = HpxmlElement {
+    name: "DemandResponseCapability",
+    context: "BuildingDetails/Systems/HVAC/HVACControl/ConnectedDevice/DemandResponseCapability",
+    unit: None,
+    description: "whether the connected device is enrolled in a utility demand-response program",
 };
 
 /// the `<Dehumidifier>` element the parser reads under its parent
@@ -2028,6 +2044,14 @@ pub static INVERTER_EFFICIENCY: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Systems/Photovoltaics/Inverter/InverterEfficiency",
     unit: None,
     description: "the <InverterEfficiency> element the parser reads under its parent",
+};
+
+/// the `<IsConnected>` element the parser reads under its parent
+pub static IS_CONNECTED: HpxmlElement = HpxmlElement {
+    name: "IsConnected",
+    context: "BuildingDetails/Systems/HVAC/HVACControl/ConnectedDevice/IsConnected",
+    unit: None,
+    description: "whether the HVACControl's thermostat is a connected (smart) device",
 };
 
 /// the `<IsInduction>` element the parser reads under its parent
@@ -3569,6 +3593,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &CONDITIONED_FLOOR_AREA,
     &CONDUCTIVITY,
     &CONNECTED_CHARGER,
+    &CONNECTED_DEVICE,
     &COOKING_RANGE,
     &COOLDOWN_DURATION_S,
     &COOLING_AIRFLOW_CFM,
@@ -3584,6 +3609,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &CRANKCASE_HEATER_WATTS,
     &CRAWLSPACE,
     &DEFROST_MODEL_TYPE,
+    &DEMAND_RESPONSE_CAPABILITY,
     &DEHUMIDIFIER,
     &DEHUMIDISTAT_SETPOINT,
     &DENSITY,
@@ -3732,6 +3758,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &INTERIOR_SHADING,
     &INVERTER,
     &INVERTER_EFFICIENCY,
+    &IS_CONNECTED,
     &IS_INDUCTION,
     &IS_SHARED_APPLIANCE,
     &JACKET,

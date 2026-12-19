@@ -5,8 +5,10 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use hares_physics::units as conv;
-use hares_types::FuelType;
-use hares_types::{normalize_ascii, parse_trimmed_f64};
+use hares_types::{
+    FuelType, HvacControllerConnectivity, HvacControllerMetadata, HvacControllerWiring,
+    RemoteDrAddressability, normalize_ascii, parse_trimmed_f64,
+};
 
 use super::building::XmlNode;
 use super::elements::*;
@@ -293,7 +295,7 @@ pub(crate) fn child_temperature_c(node: &XmlNode) -> Result<Option<f64>, super::
             unit = %units,
             value,
             "unrecognized temperature unit in child_temperature_c; HPXML spec units \
-             are F, C, degF, degC, Fahrenheit, Celsius — ignoring value"
+             are F, C, degF, degC, Fahrenheit, Celsius; ignoring value"
         );
         Ok(None)
     }
@@ -629,6 +631,85 @@ pub(crate) fn find_hvac_control(details: &XmlNode) -> Option<&XmlNode> {
                 .find_map(|p| p.child(&HVAC_CONTROL))
         })
         .or_else(|| details.first_descendant(&HVAC_CONTROL))
+}
+
+/// Parse the `<ConnectedDevice>` declaration an `HVACControl` node carries
+/// into controller metadata, fail-closed.
+///
+/// HPXML 4.0-4.2 grounds the mapping (`HVACControlType` -> `ConnectedDevice`
+/// -> required `IsConnected`, optional `DemandResponseCapability`): a missing
+/// `<ConnectedDevice>` resolves to fully unspecified metadata;
+/// `IsConnected=false` (with an absent or false `<DemandResponseCapability>`)
+/// is a conventional thermostat; and `IsConnected=true` is a smart thermostat
+/// whose remote demand-response addressability is `true`, `false`, or
+/// unspecified. A `<ConnectedDevice>` without `<IsConnected>`, a non-boolean
+/// lexical form, or the contradictory `IsConnected=false` with
+/// `DemandResponseCapability=true` is a parse error naming the element and
+/// the text received: the declaration's meaning is never guessed.
+/// `<ControlType>` is not read and the wiring class is never inferred from
+/// the equipment or its distribution system, so it stays unspecified.
+pub(crate) fn parse_connected_device(
+    details: &XmlNode,
+) -> Result<HvacControllerMetadata, super::HpxmlError> {
+    const CONNECTED_DEVICE_PATH: &str = "Systems/HVAC/HVACControl/ConnectedDevice";
+    let Some(control) = find_hvac_control(details) else {
+        return Ok(HvacControllerMetadata::default());
+    };
+    let Some(device) = control.child(&CONNECTED_DEVICE) else {
+        return Ok(HvacControllerMetadata::default());
+    };
+    let read_boolean =
+        |element: &'static super::elements::HpxmlElement| -> Result<Option<bool>, super::HpxmlError> {
+            let Some(node) = device.child(element) else {
+                return Ok(None);
+            };
+            match node.text.trim() {
+                "true" | "1" => Ok(Some(true)),
+                "false" | "0" => Ok(Some(false)),
+                other => Err(super::HpxmlError::Parse(
+                    format!(
+                        "{CONNECTED_DEVICE_PATH}/{} has non-boolean text '{}'; \
+                         an xs:boolean is one of true, false, 1 or 0",
+                        element.name, other
+                    )
+                    .into(),
+                )),
+            }
+        };
+    let Some(is_connected) = read_boolean(&IS_CONNECTED)? else {
+        return Err(super::HpxmlError::Parse(
+            format!(
+                "{CONNECTED_DEVICE_PATH} declares no <IsConnected>; a connected-device \
+                 declaration must state whether its thermostat is connected"
+            )
+            .into(),
+        ));
+    };
+    let demand_response = read_boolean(&DEMAND_RESPONSE_CAPABILITY)?;
+    match (is_connected, demand_response) {
+        (false, Some(true)) => Err(super::HpxmlError::Parse(
+            format!(
+                "{CONNECTED_DEVICE_PATH} declares IsConnected=false with \
+                 DemandResponseCapability=true; a conventional thermostat cannot be \
+                 enrolled in remote demand response"
+            )
+            .into(),
+        )),
+        (false, _) => Ok(HvacControllerMetadata::new(
+            HvacControllerConnectivity::Conventional,
+            HvacControllerWiring::Unspecified,
+        )),
+        (true, demand_response) => Ok(HvacControllerMetadata::new(
+            HvacControllerConnectivity::Smart {
+                remote_dr_addressable: match demand_response {
+                    Some(true) => RemoteDrAddressability::Addressable,
+                    Some(false) => RemoteDrAddressability::NotAddressable,
+                    None => RemoteDrAddressability::Unspecified,
+                },
+            },
+            HvacControllerWiring::Unspecified,
+        )),
+    }
 }
 
 /// Parse a single HVAC setpoint schedule (24h array in °C) from an `HVACControl` node.

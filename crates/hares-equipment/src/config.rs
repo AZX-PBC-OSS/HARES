@@ -613,6 +613,13 @@ impl EquipmentConfig {
         self
     }
 
+    /// Attach the HVAC controller capability metadata parsed from the
+    /// dwelling's `HVACControl` declaration.
+    pub fn with_hvac_controller(mut self, controller: HvacControllerMetadata) -> Self {
+        self.hvac_controller = controller;
+        self
+    }
+
     /// Attach the random stream stochastic equipment draws from.
     pub fn with_rng_stream(mut self, stream: RngStream) -> Self {
         self.rng_stream = Some(stream);

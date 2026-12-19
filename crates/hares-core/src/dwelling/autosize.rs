@@ -3083,11 +3083,18 @@ mod tests {
             pf: 0.91,
             ..hares_physics::zip::ZipLoad::constant_power()
         };
+        let controller = hares_types::HvacControllerMetadata::new(
+            hares_types::HvacControllerConnectivity::Smart {
+                remote_dr_addressable: hares_types::RemoteDrAddressability::Addressable,
+            },
+            hares_types::HvacControllerWiring::Unspecified,
+        );
         {
             let config = spec.typed_config.as_mut().expect("typed config");
             config.setpoints_reconciled = Some(vec![reconciliation.clone()]);
             config.zip = Some(zip);
             config.electrical_bus_id = hares_types::BusId(7);
+            config.hvac_controller = controller;
         }
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
             .expect("the shipped defaults tree loads");
@@ -3145,6 +3152,7 @@ mod tests {
             config.setpoints_reconciled = Some(vec![reconciliation.clone()]);
             config.zip = Some(zip);
             config.electrical_bus_id = hares_types::BusId(9);
+            config.hvac_controller = controller;
         }
         let mut specs = vec![spec, raw_spec];
         autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE)
@@ -3193,6 +3201,7 @@ mod tests {
         );
         assert_eq!(config.zip, Some(zip));
         assert_eq!(config.electrical_bus_id, hares_types::BusId(7));
+        assert_eq!(config.hvac_controller, controller);
         let raw_config = specs[1]
             .typed_config
             .as_ref()
@@ -3200,6 +3209,7 @@ mod tests {
         assert_eq!(raw_config.setpoints_reconciled, Some(vec![reconciliation]));
         assert_eq!(raw_config.zip, Some(zip));
         assert_eq!(raw_config.electrical_bus_id, hares_types::BusId(9));
+        assert_eq!(raw_config.hvac_controller, controller);
     }
 
     /// A direct `eir` carried only by a typed, autosized resistance-heating
@@ -4834,6 +4844,53 @@ mod tests {
         assert!(
             (capacity_w - expected).abs() < 1e-6,
             "capacity {capacity_w} should equal raw {raw_capacity} × Manual S factor {HEATING_OVERSIZE_FACTOR} = {expected}"
+        );
+    }
+
+    #[test]
+    fn autosize_pipeline_preserves_connected_device_controller_metadata() {
+        let xml = furnace_without_heating_capacity_hpxml().replace(
+            "<HeatingSystem>",
+            "<HVACControl><ConnectedDevice>\
+             <IsConnected>true</IsConnected>\
+             <DemandResponseCapability>true</DemandResponseCapability>\
+             </ConnectedDevice></HVACControl><HeatingSystem>",
+        );
+        let spec = resolve_furnace_spec(&xml);
+        assert!(
+            spec.typed_config.is_none(),
+            "the missing capacity defers the initial typed config"
+        );
+
+        let env = one_zone_env(20.0, -5.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let building = minimal_building();
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -15.0,
+                cooling_design_db_c: 38.0,
+            }),
+            weather_lat: 39.74,
+            weather_lon: -104.87,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        let mut specs = vec![spec];
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE)
+            .expect("the connected furnace autosizes");
+
+        let config = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing builds the deferred typed config");
+        assert_eq!(
+            config.hvac_controller.connectivity(),
+            hares_types::HvacControllerConnectivity::Smart {
+                remote_dr_addressable: hares_types::RemoteDrAddressability::Addressable,
+            },
+            "the deferred rebuild retains the controller parsed from HPXML"
         );
     }
 
