@@ -3372,7 +3372,7 @@ the references' differing scopes.
   closed naming the boundary and value; a non-positive remainder fails
   closed with an error that also names the film sum. The legacy LUT
   `lookup`, `lookup_with_policy`, and `convention_films` wrappers keep the old
-  two-constant convention for existing callers only. Explicit material
+  two-constant convention for existing callers only. Usable explicit material
   layers, fenestration Step 1, ISO 13370 slabs, and typed or ground-coupled
   foundation walls remain untouched; the stale `boundary_rc.rs` comment now
   states `fallback_r_m2_k_w` is material-only with runtime films added
@@ -3412,10 +3412,9 @@ the references' differing scopes.
   `leap_year_february_900s` heating `195.7125` to `195.6431 kWh`;
   `month_boundary_billing_3600s` heating `679.6496` to `679.3453 kWh`;
   `weather_wrap_900s` heating `288.2655` to `288.0992 kWh` and gross
-  consumption `239.5919` to `239.6346 kWh`; and `resstock_2025_fleet` kept
-  its metrics bitwise unchanged while its aggregate product columns
-  (indoor temperature, electric and reactive power, cooling, water
-  heating, and unmet load) moved. All 13 Rust parity fixtures pass their
+  consumption `239.5919` to `239.6346 kWh`; and `resstock_2025_fleet`
+  moved its aggregate product columns (indoor temperature, electric and
+  reactive power, cooling, water heating, and unmet load). All 13 Rust parity fixtures pass their
   70 derived checks with no tolerance or reference change; the
   `resstock_bldg0112631_24h` recorded pair moved within its unchanged 2%
   record (`59.3228` to `59.4227 kWh` HVAC energy, `13.3640` to `13.5399

@@ -373,8 +373,8 @@ resistance: it is a construction error naming the boundary, the declared
 R and the film sum. The old `FallbackR` clamp
 (`(r - r_film_int - r_film_ext).max(1e-6)`) hid a non-positive material
 remainder behind a near-zero resistance instead of rejecting it.
-Slab boundaries (the ISO 13370 ground model), boundaries with explicit
-material layers, fenestration, typed foundation walls and boundaries
+Slab boundaries (the ISO 13370 ground model), boundaries with usable
+explicit material layers, fenestration, typed foundation walls and boundaries
 without a declared R are unchanged.
 
 OCHRE uses the LUT row as is: the declared `AssemblyEffectiveRValue`

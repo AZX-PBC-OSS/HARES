@@ -22,8 +22,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   convection-only films. `NominalRValue` layer sums remain material-only
   during LUT row selection. A declared value at or below the standard film
   sum now fails closed naming the boundary, declared value, and film sum
-  instead of clamping. Explicit material layers, fenestration, ISO 13370
-  slabs, and typed foundation walls are unchanged. `CHECKPOINT_VERSION`
+  instead of clamping. Usable explicit material layers, fenestration, ISO
+  13370 slabs, and typed foundation walls are unchanged. `CHECKPOINT_VERSION`
   stays at `36`, and BESTEST remains bitwise identical.
 
 - Added: the `pv_watts` PV inverter model on the typed Rust configuration and

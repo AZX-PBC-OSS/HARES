@@ -184,12 +184,14 @@ selection or boundary fallback and records a structured `envelope` warning
 naming the HPXML boundary, the construction, the filter context and any
 selected CSV row; on, an unmatched filter, ambiguity, an unknown or unresolved
 name, or a minimal-R clamp that would discard matched filters fails the build
-naming the boundary. A missing material stack, a non-finite declared R-value,
-and a declared assembly R at or below its standard film sum fail closed in
-both modes. On the LUT and `FallbackR` paths a declared assembly R is
-material-only after subtracting the standard film sum; runtime convection-only
-films are added once by the RC assembly, so `fallback_r_m2_k_w` never includes
-a film.
+naming the boundary. A missing material stack fails closed in both modes, and on
+standard-film-owned LUT and `FallbackR` boundaries (excluding usable explicit
+material layers, fenestration, ISO 13370 slabs, and typed or ground-coupled
+foundation walls) a non-finite declared R-value or a declared assembly R at or
+below its standard film sum also fails closed in both modes. On those LUT and
+`FallbackR` paths a declared assembly R is material-only after subtracting the
+standard film sum; runtime convection-only films are added once by the RC
+assembly, so `fallback_r_m2_k_w` never includes a film.
 Fenestration (`Window`/`Skylight`) bypasses the table above name resolution,
 and the selected provenance reaches `ResolvedBoundary.lut`.
 

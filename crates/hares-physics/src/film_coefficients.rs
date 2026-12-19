@@ -1,16 +1,22 @@
-//! ASHRAE Simple interior + DOE-2 exterior film coefficient calculations.
+//! ASHRAE Simple interior, DOE-2 exterior, and OpenStudio-HPXML standard
+//! combined air-film resistance calculations.
 //!
-//! Interior convection uses the ASHRAE "Simple" algorithm — fixed h_conv
-//! values by surface orientation (convection-only, with radiative component
+//! Interior convection uses the ASHRAE "Simple" algorithm (fixed h_conv
+//! values by surface orientation, convection-only, with radiative component
 //! already subtracted per ASHRAE 1985 Table 1). Exterior forced convection
 //! follows the DOE-2 model with a surface-roughness correction factor.
+//! Declared HPXML assembly R-value stripping uses the OpenStudio-HPXML v1.9
+//! combined standard `AirFilm` table (`materials.rb`), keyed by boundary type,
+//! tilt, `FloorOrCeiling`, and exterior adjacency.
 //!
 //! All inputs and outputs are in SI units.
 //!
 //! # References
-//! - EnergyPlus ERM 26.1 — Inside Surface Heat Balance: TARP Algorithm.
+//! - EnergyPlus ERM 26.1: Inside Surface Heat Balance: TARP Algorithm.
 //! - EnergyPlus ConvectionCoefficients.cc `CalcASHRAESimpleIntConvCoeff`.
-//! - EnergyPlus ERM 26.1 — Outside Surface Heat Balance: DOE-2 Exterior Convection.
+//! - EnergyPlus ERM 26.1: Outside Surface Heat Balance: DOE-2 Exterior Convection.
+//! - OpenStudio-HPXML v1.9 `HPXMLtoOpenStudio/resources/materials.rb`
+//!   (`AirFilm` standard combined film constants and sloped-roof correlations).
 //! - OCHRE reference implementation `calculate_film_resistances`.
 //! - Walton, G. N. 1983. TARP Reference Manual, NBSSIR 83-2655, pp 79.
 //! - ASHRAE Handbook of Fundamentals 1985, p. 23.2, Table 1.
