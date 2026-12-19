@@ -274,9 +274,8 @@ fn build_1r1c_solver_at(
 ///
 ///   |C × (T_next - T_curr) / dt  −  (Q_hvac + Q_solar − Q_cond)| < 0.01 W
 ///
-/// This is the closure criterion from ticket 048. The test exercises the code
-/// path that ticket 048 proposes to instrument — if the B_d wiring or port
-/// injection is wrong, the per-step residual will be systematically nonzero.
+/// If the B_d wiring or port injection is wrong, the per-step residual will
+/// be systematically nonzero.
 ///
 /// Note: "solar" gain is delivered as convective sensible via the port
 /// (input index 1 in the 1R1C model), identical to how the real solver
@@ -320,7 +319,7 @@ fn test_energy_balance_closure_hvac_solar_100_steps() {
         t_zone = zone_temp(&update);
         env.zones[0].temperature_c = t_zone;
 
-        // Per-step energy balance closure check (ticket 048 criterion).
+        // Per-step energy balance closure check.
         //
         // First law for the zone air node over one timestep:
         //   C × (T_next − T_prev) / dt  ≈  Q_net_injected − Q_cond
@@ -334,7 +333,7 @@ fn test_energy_balance_closure_hvac_solar_100_steps() {
         // (verified analytically). We therefore use a 0.1 W threshold, which
         // is tight enough to catch sign errors or missing port injections
         // (which would yield residuals of hundreds of watts) while tolerating
-        // the known ZOH–trapezoid discretisation difference.
+        // the known ZOH-trapezoid discretisation difference.
         let delta_stored_w = C * (t_zone - t_before) / DT_S;
         let t_avg = 0.5 * (t_before + t_zone);
         let q_cond_trap = UA * (t_avg - t_outdoor);
@@ -767,6 +766,138 @@ fn multi_node_airflow_step_tracks_independent_exact_zoh_oracle() {
          production {:.5}%, diagonal-only {:.5}%",
         production_error * 100.0,
         diagonal_error * 100.0
+    );
+    assert!(solver.component_gains().zone_air_balance_residual_w.abs() < 1e-10);
+}
+
+/// A scheduled-flow variant built at a higher air density than the runtime
+/// weather carries a negative residual conductance. The production coupling
+/// path must preserve that sign and track the exact ZOH operator more closely
+/// than the legacy diagonal split, including the mass node's within-step response.
+#[test]
+fn negative_scheduled_flow_residual_preserves_dc_and_improves_dynamics() {
+    let dt_s = 900.0;
+    let flow_m3_s = 0.4731;
+    let construction_env = one_zone_env(22.0, -10.0);
+    let mut runtime_env = construction_env.clone();
+    runtime_env.time_res = chrono::Duration::seconds(dt_s as i64);
+    runtime_env.weather.pressure_kpa = 85.0;
+    runtime_env.weather.outdoor_temp_c = 35.0;
+    runtime_env.domains.schedule.payload_mut().push(flow_m3_s);
+
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let mut solver =
+        build_airflow_solver_at(&construction_env, 22.0, dt_s, config, true, Some(flow_m3_s));
+    let previous = DVector::from_vec(solver.state_vector().to_vec());
+    solver
+        .resolve_new(
+            &one_zone_ports(),
+            &runtime_env,
+            Duration::from_secs(dt_s as u64),
+        )
+        .unwrap();
+
+    let snapshot = solver.snapshot_state();
+    assert_eq!(snapshot.active_flow_model, Some(0));
+    assert_eq!(snapshot.last_coupling.len(), 1);
+    let residual = snapshot.last_coupling[0].conductance_w_k;
+    assert!(
+        residual < 0.0,
+        "the lower runtime density must leave a negative residual, got {residual} W/K"
+    );
+
+    let c_air = 129_262.0;
+    let c_mass = 1.0e6;
+    let g_film = 300.0;
+    let a_c = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            -g_film / c_air,
+            g_film / c_air,
+            g_film / c_mass,
+            -g_film / c_mass,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(2, 2, &[0.0, 1.0 / c_air, 0.0, 0.0]);
+    let rho = hares_physics::air_properties::moist_air_density_kg_m3(
+        runtime_env.weather.pressure_pa(),
+        runtime_env.weather.outdoor_temp_c,
+        runtime_env.weather.outdoor_humidity_ratio,
+    );
+    let runtime_airflow_w_k = rho * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K;
+    let forced = solver.config().ventilation.flow_models[0].forced_conductance_w_k;
+    assert!(
+        (residual - (runtime_airflow_w_k - forced)).abs() < 1e-12,
+        "the emitted residual must be the runtime total minus the variant's baked share"
+    );
+
+    let mut a_exact = a_c.clone();
+    a_exact[(0, 0)] -= runtime_airflow_w_k / c_air;
+    let mut b_exact = b_c.clone();
+    b_exact[(0, 0)] += runtime_airflow_w_k / c_air;
+    let a_d_exact = matrix_exp(&(a_exact.clone() * dt_s)).unwrap();
+    let b_d_exact = a_exact
+        .clone()
+        .lu()
+        .solve(&((&a_d_exact - DMatrix::identity(2, 2)) * &b_exact))
+        .expect("the independent exact-ZOH operator solves");
+    let input = DVector::from_vec(vec![runtime_env.weather.outdoor_temp_c, 0.0]);
+    // Exact ZOH is the independent dynamic reference, not a bitwise target:
+    // the production operator has an exact DC fixed point but first-order dynamics.
+    let expected = &a_d_exact * &previous + &b_d_exact * &input;
+    let x_dc = (-a_exact)
+        .lu()
+        .solve(&(&b_exact * &input))
+        .expect("the runtime coupled DC fixed point solves");
+    let active_model = &solver.config().ventilation.flow_models[0].model;
+    let mut dc_next = DVector::zeros(previous.len());
+    let mut dc_scratch = hares_envelope::WoodburyScratch::new(previous.len(), 1);
+    active_model
+        .step_with_column_coupling_into(
+            &x_dc,
+            &input,
+            &snapshot.last_coupling,
+            &mut dc_scratch,
+            &mut dc_next,
+        )
+        .expect("the negative-residual DC step succeeds");
+    let dc_scale = x_dc.iter().fold(1.0_f64, |acc, v| acc.max(v.abs()));
+    let dc_error = (0..x_dc.len())
+        .map(|row| (dc_next[row] - x_dc[row]).abs() / dc_scale * 100.0)
+        .fold(0.0_f64, f64::max);
+    assert!(
+        dc_error < 1e-9,
+        "the negative-residual step must preserve the exact DC fixed point: \
+         next={dc_next:?}, expected={x_dc:?}, relative error {dc_error:.3e}%"
+    );
+
+    let b_zone = active_model.b_eff()[(0, 1)];
+    let damping = residual * b_zone;
+    let forcing = residual * runtime_env.weather.outdoor_temp_c * b_zone + damping * previous[0];
+    let mut diagonal = DVector::zeros(previous.len());
+    active_model.step_with_identity_coupling_into(
+        &previous,
+        &input,
+        &mut diagonal,
+        &[(0, damping, forcing)],
+    );
+    let scale = expected.iter().fold(1.0_f64, |acc, v| acc.max(v.abs()));
+    let production_error = (0..expected.len())
+        .map(|row| (solver.state_vector()[row] - expected[row]).abs() / scale)
+        .fold(0.0_f64, f64::max);
+    let diagonal_error = (0..expected.len())
+        .map(|row| (diagonal[row] - expected[row]).abs() / scale)
+        .fold(0.0_f64, f64::max);
+    assert!(
+        production_error < diagonal_error,
+        "full-column production {:?} vs exact-ZOH {expected:?} (max relative error \
+         {production_error:.3e}) must improve on the legacy diagonal result {diagonal:?} \
+         (max relative error {diagonal_error:.3e})",
+        solver.state_vector()
     );
     assert!(solver.component_gains().zone_air_balance_residual_w.abs() < 1e-10);
 }

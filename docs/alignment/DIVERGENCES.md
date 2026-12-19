@@ -3728,3 +3728,50 @@ the references' differing scopes.
 - **Justification:** class (b). Applying outdoor makeup on a pressurized duct zone is non-conservative and double-counts outdoor air in the zone heat balance; the direction-aware form follows the physical flow sign and preserves the First Law at both signs.
 - **Measured impact:** the direction-aware behavior is pinned by the symmetric pressurized and depressurized duct-model cases (`direction_aware_makeup_is_zero_when_pressurized_and_exact_when_depressurized`); its energy effect is folded into the dynamic-duct movement and the re-captured golden manifests listed in `docs/python.md` under "Numeric changes". No schema or checkpoint format changes.
 - **Pinning tests:** `crates/hares-physics/src/duct_model.rs` (the First-Law closure, pressurized zero-makeup, depressurized exact-makeup, PLR/RTF composition, general mechanical imbalance, inverse round-trip, and negative-delivery cold-snap tests), `crates/hares-core/tests/duct_step_context_plumbing.rs`, and the assembled dynamic-duct integration tests in `crates/hares-core/tests/duct_leakage_percent.rs` and `crates/hares-core/tests/ducted_ideal_capacity.rs`.
+
+---
+
+## D-063: Zone airflow and exterior longwave conductances couple exactly through the step operator
+
+- **Quantity:** how the state-dependent airflow conductances (infiltration,
+  natural ventilation, the scheduled-ventilation residual) and the
+  linearized exterior longwave conductance of `rad_frac == 0` surfaces enter
+  the discrete thermal step.
+- **Reference behavior:** OCHRE evaluates infiltration and ventilation heat
+  gain from the zone's pre-step temperature and injects it as an explicit
+  gain (`Envelope.py update_infiltration`, called with `zone.temperature` at
+  `Envelope.py:1231-1235` and summed into the zone's inputs at `:1236`),
+  with an opt-in `linearize_infiltration` mode that folds a linearized
+  EXT-to-zone resistor into the RC network before discretization
+  (`Envelope.py add_infiltration_resistances`); exterior longwave uses the
+  previous step's surface temperature (option 1, `Envelope.py:287`).
+- **HARES behavior (since this change):** the same conductances ride
+  `ColumnCoupling` records applied through the full-column Woodbury exact
+  zero-order-hold operator (exact DC fixed point, first-order dynamic
+  order, pivoted-LU factorization without a Cholesky assumption, exact
+  zone-air balance closure), see `docs/PHYSICS_DECISIONS.md`, "Zone airflow
+  and exterior longwave conductances couple through the full-column Woodbury
+  exact zero-order-hold operator".
+- **Justification:** class (b) at the root: HARES's previous per-step blend
+  rode the zone air row's post-step diagonal, left every surface row
+  integrating against a partially coupled air node within the step, and
+  produced the coarse-timestep load contraction documented in
+  `docs/PHYSICS_DECISIONS.md`, "The scheduled ventilation flow's
+  conductance joins the discretized RC model"; class (a) against OCHRE, whose explicit pre-step
+  gain carries the same within-step splitting error the deeper coupling
+  removes.
+- **Measured impact:** on the committed `bldg0112631-up00.xml` fixture the
+  3600 s versus 300 s heating drift moves from `-17.1` percent to `+1.5`
+  percent and cooling drift from `-4.5` to `-1.3` percent; all twelve golden
+  manifests re-capture with `git_dirty=false` (movements in `docs/python.md`
+  under "Numeric changes"); BESTEST Cases 195/395 hold their zero-ULP pins,
+  the 900FF peak returns inside its ASHRAE 140 band and retires its drift
+  lock, and the remaining moved cases pin at freshly measured baselines.
+  The 13 Rust OCHRE parity fixtures and the rebuilt-release Python OCHRE
+  suite pass without tolerance changes.
+- **Pinning tests:** `crates/hares-envelope/tests/state_space_tests.rs`
+  (exact DC fixed point, 30-day benchmark, stiff vented attic, coalescing
+  guard, singular fail-closed, committed-buffer isolation),
+  `crates/hares-envelope/tests/solver_energy_conservation.rs`,
+  `tests/bestest/timestep_sweep.rs`, `tests/bestest/mod.rs`, and
+  `frame_golden compare-all` (default and `-F dst`).

@@ -129,6 +129,31 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   validate the decoded controller, band, hysteresis and any duration before
   mutating any field.
 
+- Fixed: the thermal step couples its state-dependent conductances exactly
+  through the discrete operator. Infiltration, natural ventilation, the
+  scheduled-ventilation residual, and the linearized exterior longwave
+  conductance of `rad_frac == 0` surfaces ride `ColumnCoupling` records
+  applied through a full-column Woodbury exact zero-order-hold operator,
+  replacing the zone air row's post-step diagonal blend that left every
+  surface row integrating against a partially coupled air node within the
+  step. The zone air balance closes to `zone_air_balance_residual_w < 1e-10
+  W` on the coupled and legacy paths alike, zero-coupling steps keep the
+  previous bitwise path, and the coarse-timestep (3600 s versus 300 s)
+  load contraction is gone (committed-fixture drift `+1.5` percent heating
+  and `-1.3` percent cooling, from `-17.1` and `-4.5` percent). The
+  factorization is pivoted LU without a Cholesky assumption and fails
+  closed on singular or non-finite coupling records, including at snapshot
+  restore. `ThermalSnapshot.last_coupling` is retyped to the coupling
+  records with an optional `last_diag_coupling` beside it:
+  `CHECKPOINT_VERSION` advances from `36` to `37` and
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `6`, with no per-equipment
+  checkpoint or Python API changes. All twelve golden manifests are
+  re-captured with `git_dirty=false`; the numeric log is in
+  [docs/python.md](docs/python.md) under "Numeric changes", the physics
+  rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md), and
+  the divergence record in
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-063.
+
 - Fixed: partial-fraction Room AC cooling, cooling ideal-capacity
   net-sensible delivery, and residual ideal cooling condensation. A virtual
   cooling residual now condenses against its 10 C supply air with exact

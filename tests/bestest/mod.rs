@@ -94,7 +94,7 @@ fn run_single_case(case: &BestestCase) {
         );
         if !check.passed {
             // Drift lock: out-of-band metrics must sit on their measured
-            // baseline (±1%) — a drift-LOCK, not a conformance claim. Any
+            // baseline (±1%): a drift-LOCK, not a conformance claim. Any
             // physics change moves these numbers deliberately and
             // reviewably; silent drift is what the lock exists to prevent.
             match drift_baseline(check.case_id, check.metric) {
@@ -387,7 +387,7 @@ fn annex_a3_acceptance_contract_is_selected() {
 // BESTEST Case 600: lightweight conditioned building, annual loads.
 // Wood-frame walls (no significant thermal mass), insulated floor over
 // crawlspace, double-pane south-facing glazing. Low thermal capacitance means
-// zone air responds almost instantaneously to solar gains and infiltration —
+// zone air responds almost instantaneously to solar gains and infiltration:
 // heating and cooling loads are dominated by steady-state U-value heat
 // transfer rather than transient storage. This makes Case 600 the baseline
 // against which high-mass Case 900 is compared: the load difference between
@@ -410,7 +410,7 @@ fn bestest_case_600() {
 // BESTEST Case 900: heavyweight conditioned building, annual loads.
 // 100 mm concrete walls, 80 mm concrete floor slab, 1.007 m floor insulation
 // (R≈25 m²·K/W). The floor slab's time constant τ≈33 days means annual results
-// are acutely sensitive to initialization — the slab carries thermal memory
+// are acutely sensitive to initialization: the slab carries thermal memory
 // across seasons; concrete inner nodes retain excess heat long after zone air
 // has equilibrated, shifting the seasonal load balance. Denver TMY3 climate
 // (large diurnal swing, cold winter) drives both heating and cooling loads.
@@ -427,7 +427,7 @@ fn bestest_case_900() {
 }
 
 // BESTEST Case 600FF: lightweight free-float envelope (no HVAC).
-// Same wood-frame construction as Case 600 but with the thermostat removed —
+// Same wood-frame construction as Case 600 but with the thermostat removed:
 // zone temperature floats freely under solar, infiltration, and internal gain
 // driving. Low thermal mass → short time constant (minutes to an hour), so
 // the zone air temperature tracks the outdoor dry-bulb closely with only
@@ -450,7 +450,7 @@ fn bestest_case_600ff() {
 
 // BESTEST Case 900FF: heavyweight free-float envelope (no HVAC).
 // 100 mm concrete walls and 80 mm concrete floor slab on 1.007 m insulation
-// (R≈25 m²·K/W) create a long thermal time constant — concrete stores heat
+// (R≈25 m²·K/W) create a long thermal time constant: concrete stores heat
 // during the day and releases it overnight, damping the diurnal swing. With
 // no HVAC to mask modeling errors, this is the most demanding BESTEST case:
 // the minimum zone temperature is acutely sensitive to how the model handles
@@ -463,11 +463,11 @@ fn bestest_case_600ff() {
 // mass effect. Metrics: peak zone temperature [43.3, 46.0]°C, minimum zone
 // temperature [0.6, 2.2]°C (ASHRAE 140-2023 Annex B8 Table B8-5). ASHRAE 140
 // bands are published oracles and must NOT be widened.
-// Root-cause fixes applied (T-0301): free-float init now uses outdoor temp
+// Root-cause fixes applied: free-float init now uses outdoor temp
 // and internal gains use the standard's radiant fraction (ASHRAE 140-2017
-// Addendum a Section 5.2.1.7: 60% radiative, 40% convective).  T-0352
+// Addendum a Section 5.2.1.7: 60% radiative, 40% convective). A follow-up
 // corrected a TOML parse bug that silently dropped the radiant fraction
-// before T-0301's fix could take effect.  However, the 21-day warmup already
+// before that fix could take effect. However, the 21-day warmup already
 // washes out initial-condition effects, and the radiant fraction alone is
 // insufficient to restore min_zone_temp into the ASHRAE band.
 // IGNORED at the 140-2017 pins: peak_zone_temp=46.2 vs band
@@ -485,13 +485,13 @@ fn bestest_case_900ff() {
 // BESTEST Case 640: setback thermostat on lightweight building.
 // Identical to Case 600 construction (wood-frame, low thermal mass) but with
 // a 10 °C night setback: heating setpoint drops from 20 °C to 10 °C from
-// 23:00–07:00. The thermostat schedule means the building is allowed to
-// cool overnight, and must recover each morning — the pick-up load during
+// 23:00-07:00. The thermostat schedule means the building is allowed to
+// cool overnight, and must recover each morning: the pick-up load during
 // the morning warm-up is a significant fraction of annual heating energy.
 // Low thermal mass is critical here: in a lightweight building the zone
 // temperature drops quickly during setback and rises quickly on recovery,
 // so the annual heating energy reduction from setback is modest but
-// predictable. Comparing Case 640 heating energy (~30–45% below Case 600)
+// predictable. Comparing Case 640 heating energy (~30-45% below Case 600)
 // against the reference band validates that the model correctly handles
 // thermostat scheduling, setpoint switching, and the transient thermal
 // response during recovery. Metric: annual heating energy [2403, 2682] kWh
@@ -1006,8 +1006,8 @@ fn case_600ff_zone_air_balance_residual_bounded() {
     }
     let mean_abs = sum_abs / n.max(1) as f64;
     eprintln!(
-        "[residual-ff] 600FF zone air balance residual: max |r| = {max_abs:.3} W \
-         (step {max_step}), mean |r| = {mean_abs:.3} W over {n} steps"
+        "[residual-ff] 600FF zone air balance residual: max |r| = {max_abs:.6e} W \
+         (step {max_step}), mean |r| = {mean_abs:.6e} W over {n} steps"
     );
     // The simulated year: the 600FF fixture runs 2024, a leap year whose
     // Feb 29 is not simulated over this typical file, so the engine's own
@@ -1020,13 +1020,13 @@ fn case_600ff_zone_air_balance_residual_bounded() {
     // zone-column within-step absorption into the balance terms, so the
     // discrete operator closure is machine precision on the free-float year.
     assert!(
-        max_abs < 1e-8,
+        max_abs < 1e-10,
         "freefloat zone air balance residual max {max_abs:.3e} W at step {max_step} \
          (mean {mean_abs:.3e} W) exceeds the discrete operator closure; suspect \
          a mis-wired or mislabeled gain"
     );
     assert!(
-        mean_abs < 1e-8,
+        mean_abs < 1e-10,
         "freefloat zone air balance residual mean {mean_abs:.3e} W exceeds the \
          discrete operator closure"
     );

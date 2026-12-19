@@ -2511,9 +2511,14 @@ couples every surface), so the stored and conduction terms have no zone
 addressing a per-zone first law could use. The per-zone rows carry the
 terms the zones' own wiring addresses: the port delivery into the zone and
 the zone air node's own storage (`zones[].zone_air_stored_wh`). A per-zone
-residual computed from the zone air balance alone would be the semi-implicit
+residual computed from the zone air balance alone read the semi-implicit
 coupling split's artifact (legitimately order 100-900 W on freefloat-class
-swings at hourly steps), not a closure violation, so none is reported.
+swings at hourly steps) until the full-column Woodbury coupling closed the
+zone air balance to machine precision (see "Zone airflow and exterior
+longwave conductances couple through the full-column Woodbury exact
+zero-order-hold operator" below); the report keeps the system row because
+the shared-mass terms have no zone addressing, not because the zone balance
+is off.
 
 Why the report exists at all: the per-step tolerance `max(1 W, 1e-6*gross)`
 admits each step's residual silently, and integrated over a year the
@@ -6006,3 +6011,70 @@ multi-location warning and fallback, autosize rebuild preservation),
 `crates/hares-core/src/dwelling/autosize.rs`, and the assembled HPXML
 integration tests in `crates/hares-core/tests/ducted_ideal_capacity.rs`,
 `duct_leakage_percent.rs`, and `equipment_zone_resolution.rs`.
+
+---
+
+## Zone airflow and exterior longwave conductances couple through the full-column Woodbury exact zero-order-hold operator
+
+The thermal step's state-dependent conductances are coupled exactly through
+the discrete operator instead of a post-step diagonal blend. Each per-step
+conductance between a state node and a fixed driving temperature enters the
+step as a `ColumnCoupling` record (state index, direct input column,
+conductance, driving temperature) in `crates/hares-envelope/src/state_space.rs`;
+`stepping.rs::build_coupling` collects them from the airflow paths
+(infiltration, natural ventilation, and the scheduled-ventilation residual
+that the active flow variant's discretized matrices do not already carry)
+and from the linearized exterior longwave conductance of `rad_frac == 0`
+surfaces. Records sharing a `(state, column)` site coalesce additively with
+signed-cancellation safety: groups merge only on bitwise-identical driving
+temperatures, and a group drops only when both its net conductance and its
+net `h * T_drive` sums are zero, so opposite-sign records never cancel
+silently.
+
+The coupled step applies a full-column Woodbury correction to the
+zero-order-hold base step: with `x_raw = A_d x + B_d u` computed once, the
+correction solves `M q = H (T_drive - x_raw[I])` with `M = I + H B_d[I, C]`
+and applies `x_next = x_raw + U q` in deterministic saxpy order. This is a
+full-column Woodbury exponential-backward-Euler coupling (`theta = 1.0`),
+not an exact matrix exponential of the newly coupled system. Its steady
+state is the continuous network's exact DC fixed point (the coupled step
+maps the coupled equilibrium to itself, measured below `1e-9` percent
+across conductances `50..5000 W/K` and timesteps `60..36000 s`), but its
+dynamic response is first-order in `dt`. Treating the conductance as
+step-constant does not remove that dynamic error, and no result should be
+read as more accurate than first order on a single step.
+
+The factorization never assumes a Cholesky form. `B_d[I, C]` is symmetric
+positive semidefinite in general, not definite, and scheduled-flow variants
+carry signed residual conductances (the variant's discretized matrices
+withhold their share of the zone's airflow conductance, and the coupling
+carries the remainder, which can be negative) that can leave `M` indefinite.
+The scratch factors `M` through closed-form `m = 0/1/2` fast paths (the
+two-by-two determinant path falls back to LU on a badly scaled or non-finite
+determinant) and deterministic partial-pivoting LU for `m >= 3`, every path
+checking finite pivots against a scale-aware singularity threshold and
+failing closed with a typed error naming the pivot and scale. The per-step
+validation applies the same checks to the restored snapshot records, so a
+singular or non-finite persisted coupling fails closed at restore.
+
+The zone air balance closes exactly on the coupled paths:
+`zone_air_balance_residual_w` reads the committed step's own discrete
+operator rows with the committed coupling corrections absorbed into the
+effective input vector and stays below `1e-10 W` on free-float and
+conditioned steps, on both the Woodbury and the legacy `PerStepTarp`
+diagonal paths. Airflow diagnostics report the same split they always did
+(residual plus the variant's baked share summing to the committed total),
+evaluated at the committed post-step temperature.
+
+Persisted state follows the operator: `ThermalSnapshot.last_coupling` is
+retyped to the coupling records with an optional `last_diag_coupling` beside
+it for the `PerStepTarp` diagonal records, `THERMAL_SNAPSHOT_SCHEMA_VERSION`
+advances from `5` to `6`, and `CHECKPOINT_VERSION` advances from `36` to
+`37`. Zero-coupling steps keep the previous bitwise path (BESTEST Cases 195
+and 395 hold their zero-ULP pins), the coarse-timestep contraction is gone
+(the committed-fixture 3600 s versus 300 s heating drift moves from
+`-17.1` percent to `+1.5` percent and cooling from `-4.5` to `-1.3` percent,
+`tests/bestest/timestep_sweep.rs`), and all twelve golden manifests are
+re-captured with `git_dirty=false` (the movements are in `docs/python.md`
+under "Numeric changes", and the alignment record in
+`docs/alignment/DIVERGENCES.md` D-063).

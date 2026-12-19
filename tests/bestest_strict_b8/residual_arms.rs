@@ -58,12 +58,12 @@ const T_REF_K: f64 = 293.15;
 /// The production free-float closure bound: full-column Woodbury coupling
 /// closes the discrete operator exactly, so the residual stays at machine
 /// precision on every case.
-const PRODUCTION_CLOSURE_MAX_W: f64 = 1e-8;
+const PRODUCTION_CLOSURE_MAX_W: f64 = 1e-10;
 /// The explicit interior-LWR arm injects its per-surface exchange into the
 /// input vector; the same closure identity absorbs it, so its residual is
 /// also machine precision.
-const SCRIPTF_ARM_CLOSURE_MAX_W: f64 = 1e-8;
-const CLOSURE_MEAN_MAX_W: f64 = 1e-8;
+const SCRIPTF_ARM_CLOSURE_MAX_W: f64 = 1e-10;
+const CLOSURE_MEAN_MAX_W: f64 = 1e-10;
 
 /// Full-precision production controls, `(heating kWh, cooling kWh, peak C,
 /// min C)`, printed at round-trip precision. Re-based 2026-12-19 for the
@@ -411,7 +411,7 @@ fn print_arm_delta(control: &ArmRecord, arm: &ArmRecord) {
     );
     eprintln!(
         "[arm-a] case={} side effects: interior_lwr_activity control={:.6} arm={:.6} kWh; \
-         closure residual max control={:.3} arm={:.3} W; steps control={} arm={}",
+         closure residual max control={:.6e} arm={:.6e} W; steps control={} arm={}",
         control.case_id,
         control.interior_lwr_activity_kwh,
         arm.interior_lwr_activity_kwh,
