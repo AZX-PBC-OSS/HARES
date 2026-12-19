@@ -297,19 +297,91 @@ Startup ramp (Winkler 2009): exponential degradation over first ~5-6 minutes per
 
 ### Defrost Model (Heating Only)
 
-Two modes, both activated when OAT <= 4.4C:
+Defrost weather is evaluated below `defrost_max_oat_c` (default 4.4445 C).
+Continuous defrost activates when the compressor delivers positive heating
+capacity; an already-running discrete event continues through its elapsed-time
+phase. `DefrostControl` selects `OnDemand`, `Timed`, or `Disabled`;
+`DefrostStrategy` selects `ReverseCycle` or `Resistive`. Typed and programmatic
+configs default to `OnDemand`, while HPXML air-source heat pumps resolve the
+EnergyPlus/OpenStudio-HPXML timed reverse-cycle policy (see below).
 
-**OnDemand** (humidity-based, default):
+**OnDemand** (humidity-based):
 - Defrost fraction = `1 / (1 + 0.01446/delta_humidity)`
 - Coil outlet temp: `T_coil = 0.82*OAT - 8.589C`
 - Capacity multiplier: `0.875 * (1 - time_fraction)`
+- Power multiplier: `0.954 * (1 - time_fraction)`
 
 **Timed** (DOE-2 / EnergyPlus):
-- Fixed defrost fraction (~3.5 min/hr)
-- Capacity multiplier: `0.909 - 107.33*delta_omega`
-- Power multiplier: `0.90 - 36.45*delta_omega`
+- Fixed defrost fraction `defrost_time_fraction`, default `0.058333`
+  (3.5 min/hr; EnergyPlus `Energy+.idd.in` and `OpenStudio.idd`)
+- Capacity multiplier: `0.909 - 107.33*delta_omega`, clamped to `[0, 1]`
+- Power multiplier: `0.90 - 36.45*delta_omega`, clamped to `[0, 1]`
 
-Both support ReverseCycle or Resistive heat delivery.
+**Disabled** applies neither multiplier and meters no defrost draw. The
+defrost capacity multiplier is additionally scaled by
+`defrost_capacity_reduction_factor` (default `1.0`).
+
+Reverse-cycle defrost evaluates a shared EIR modifier in both `Timed` and
+`OnDemand`. When `defrost_eir_coeffs` is absent, the modifier is the
+OpenStudio-HPXML `Defrosteir` scalar `0.1528`. When six coefficients are
+supplied they are a standard `Curve:Biquadratic` in `(wb, db)`,
+`c0 + c1*wb + c2*wb^2 + c3*db + c4*db^2 + c5*wb*db`, with both inputs floored
+at `15.555 C` and the result clamped non-negative; the inlet wet-bulb is
+solved only when the curve has a nonzero wet-bulb coefficient (`c1`, `c2`,
+or `c5`). The reverse-cycle draw is
+`DefrostEIRFT * (rated_capacity_w / 1.01667) * time_fraction * runtime_fraction`
+plus the fixed-power contribution (`defrost_power_w` for OnDemand and
+`defrost_power_w * time_fraction` for Timed), and the melt term
+`q_defrost_w = 0.01 * time_fraction * (7.222 - OAT) * (rated_capacity_w / 1.01667)`
+is subtracted from delivered compressor capacity for First-Law conservation;
+telemetry exposes the post-melt `hp_capacity_w`, the melt term `defrost_q_w`,
+the defrost draw `defrost_extra_power_w`, and the unit's component and total
+powers. Resistive defrost uses the configured
+`resistive_defrost_capacity_w` (with `resistive_defrost_zone_fraction` as
+cabinet leakage) and carries no reverse-cycle melt term.
+
+**Discrete frost cycle**: `defrost_discrete_cycle` (default `true`) resolves
+the time-averaged penalty into explicit zero-capacity `Defrosting` events of
+`cycle_duration_s` (210 s default) on steps short enough to resolve the event
+(`DefrostCycleTracker::resolves_event_at`); longer steps select the continuous
+model and keep the tracker dormant. The Accumulating phase carries the bare
+de-averaged frost derate (`0.875` for `OnDemand`, and
+`(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)` for `Timed`), and
+the Defrosting event concentrates the continuous averaged defrost draw into its
+window. Whenever `capacity_multiplier <= 1 - time_fraction` (which holds
+unconditionally for `time_fraction <= 0.091`, including the EnergyPlus/OpenStudio
+IDD default `0.058333` where `0.909 / (1 - 0.058333) = 0.9653 <= 1.0`), the
+upper capacity cap never engages and fine-step discrete delivered heat converges
+to the coarse-step continuous model. At elevated `time_fraction > 0.091` (such
+as an explicit `0.166667` override) in dry winter air where
+`capacity_multiplier > 1 - time_fraction`, the `1.0` physical ceiling prevents a
+frosted coil from delivering above 100% of its frost-free steady capacity during
+Accumulating steps, bounding the discrete cycle's average capacity at
+`1 - time_fraction`. Compressor input-power de-averaging is shared by commit and
+previews through `defrost_power_multiplier`: continuous steps use the mode
+multiplier above, discrete `OnDemand` uses the bare `0.954`, discrete `Timed`
+uses `power_multiplier / (1 - time_fraction)` with no upper clamp to `1.0` (so
+high-duty fractions such as `0.166667` exceed unity in the accumulating phase
+and compressor electricity still converges to the continuous model), and
+`Disabled` uses `1.0`.
+
+**HPXML policy**: an absent or `standard`
+`SoftwareInfo/extension/SimulationControl/AdvancedResearchFeatures/DefrostModelType`
+resolves `air-to-air` and `mini-split` heat pumps to `Timed + ReverseCycle +
+0.058333` with no curve (`0.1528`), insert-if-absent so explicit parameters
+win and surviving the autosize rebuild. `advanced` fails closed on air-source
+heat pumps (`air-to-air` and `mini-split`), naming the XML path, `heat pump`,
+and system id. For ground- and water-source heat pumps, HPXML leaves the typed
+config at `DefrostConfig::default()` (`OnDemand`), while runtime construction
+supplies `Disabled` for default `OnDemand` loop-source units and preserves
+explicit non-`OnDemand` overrides (such as explicit `Timed`); typed and
+programmatic `DefrostConfig::default()` stays `OnDemand`. ResStock
+2025.1 single-speed heat pump IDFs carry `0.166667` because OpenStudio
+`v3.9.0` hardcodes that value in contradiction of the EnergyPlus and
+OpenStudio IDD defaults; callers matching those IDFs can set
+`defrost_time_fraction = 0.166667` explicitly. See
+[DIVERGENCES.md](../alignment/DIVERGENCES.md) D-053 for the measured impacts
+and provenance.
 
 ### Crankcase Heater and Companion Interlock
 

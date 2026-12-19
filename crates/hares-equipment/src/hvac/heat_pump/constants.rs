@@ -10,15 +10,18 @@ pub const DEFROST_POWER_MULTIPLIER_NUMERATOR: f64 = 0.954;
 pub const DEFROST_Q_MULTIPLIER: f64 = 0.01;
 pub const DEFROST_REFERENCE_TEMP_C: f64 = 7.222;
 pub const DEFROST_CAPACITY_UNIT_FACTOR: f64 = 1.01667;
-/// Dimensionless defrost EIR modifier applied to (capacity_w / DEFROST_CAPACITY_UNIT_FACTOR).
-/// Sourced from EnergyPlus OnDemand defrost formula. Despite the legacy OCHRE comment
-/// "# in kW", dimensional analysis of OCHRE's update_eir (line 1172 of HVAC.py) confirms
-/// the result is in watts: `(eir * capacity_W * mult + power_defrost) / capacity_W`.
+/// Dimensionless defrost EIR modifier applied to (capacity_w / DEFROST_CAPACITY_UNIT_FACTOR)
+/// when no reverse-cycle defrost EIR curve is configured.
+/// OpenStudio-HPXML `Defrosteir = 0.1528` (`hvac.rb:3401`); OCHRE applies the same scalar
+/// (`HVAC.py:1161`). Despite the legacy OCHRE comment "# in kW", dimensional analysis of
+/// OCHRE's update_eir confirms the result is in watts:
+/// `(eir * capacity_W * mult + power_defrost) / capacity_W`.
 pub const DEFROST_EIR_TEMP_MODIFIER: f64 = 0.1528;
 
 // Timed defrost mode constants (EnergyPlus / DOE-2)
-/// Default timed defrost fraction: ~3.5 min/hr (EnergyPlus default).
-pub const DEFAULT_DEFROST_TIME_FRACTION: f64 = 0.058;
+/// Default timed defrost fraction: 0.058333 (3.5 min/hr).
+/// EnergyPlus `Energy+.idd.in:57479, 57635` and `OpenStudio.idd` default.
+pub const DEFAULT_DEFROST_TIME_FRACTION: f64 = 0.058_333;
 /// Timed mode capacity multiplier: C0 - C1 * outdoor_coil_dw
 pub const TIMED_DEFROST_CAP_MULT_BASE: f64 = 0.909;
 pub const TIMED_DEFROST_CAP_MULT_SLOPE: f64 = 107.33;

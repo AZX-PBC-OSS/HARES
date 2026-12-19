@@ -833,6 +833,14 @@ pub static CRANKCASE_HEATER_WATTS: HpxmlElement = HpxmlElement {
     description: "the <CrankcaseHeaterWatts> element the parser reads under its parent",
 };
 
+/// the `<DefrostModelType>` element the parser reads under its parent
+pub static DEFROST_MODEL_TYPE: HpxmlElement = HpxmlElement {
+    name: "DefrostModelType",
+    context: "SoftwareInfo/extension/SimulationControl/AdvancedResearchFeatures/DefrostModelType",
+    unit: None,
+    description: "the <DefrostModelType> element the parser reads under its parent",
+};
+
 /// the `<Dehumidifier>` element the parser reads under its parent
 pub static DEHUMIDIFIER: HpxmlElement = HpxmlElement {
     name: "Dehumidifier",
@@ -3575,6 +3583,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &CRANKCASE_HEATER_POWER_WATTS,
     &CRANKCASE_HEATER_WATTS,
     &CRAWLSPACE,
+    &DEFROST_MODEL_TYPE,
     &DEHUMIDIFIER,
     &DEHUMIDISTAT_SETPOINT,
     &DENSITY,

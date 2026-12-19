@@ -136,6 +136,16 @@ impl HeatPumpHeaterCore {
         Ok(Some(weather))
     }
 
+    /// Whether this step's defrost evaluation needs the inlet wet-bulb: the
+    /// defrost model reads it below the activation threshold, or a continuing
+    /// discrete defrost event still evaluates its curve after outdoor
+    /// conditions crossed above `max_oat_defrost_c`. Pure.
+    pub(super) fn defrost_needs_inlet_wb(&self, outdoor_db_c: f64) -> bool {
+        self.defrost_config.uses_inlet_wet_bulb(outdoor_db_c)
+            || (self.defrost_cycle_tracker.is_defrosting()
+                && self.defrost_config.uses_inlet_wet_bulb_when_active())
+    }
+
     /// The defrost state the current step faces, predicting the discrete FSM's
     /// post-advance phase from the same inputs `step_inner` advances with.
     /// Weather-driven capacity remains available under curtailment, but new
@@ -143,10 +153,7 @@ impl HeatPumpHeaterCore {
     /// compressor cannot be the heat source (no rated capacity or an unreadable
     /// zone for a required wet-bulb). Pure.
     pub(super) fn step_defrost(&self, env: &EnvironmentState, dt_s: f64) -> Option<StepDefrost> {
-        let inlet_wb_c = if self
-            .defrost_config
-            .uses_inlet_wet_bulb(env.weather.outdoor_temp_c)
-        {
+        let inlet_wb_c = if self.defrost_needs_inlet_wb(env.weather.outdoor_temp_c) {
             let zone_id = self.hvac.config.served_zone().ok()?;
             let zone = lookup_zone(env, zone_id).ok()?;
             Some(hares_physics::psychrometrics::zone_wet_bulb_c(
@@ -158,7 +165,7 @@ impl HeatPumpHeaterCore {
         };
         // `evaluate_defrost_weather` can only fail when the configuration
         // requires the inlet wet-bulb and none was supplied; the branch above
-        // supplies it whenever `uses_inlet_wet_bulb` holds, so the error is
+        // supplies it whenever `defrost_needs_inlet_wb` holds, so the error is
         // unreachable here. The committing pass surfaces it if it ever fires;
         // a preview that cannot evaluate degrades to no defrost prediction.
         let weather = self.defrost_weather_eval(env, inlet_wb_c).ok()??;
@@ -191,10 +198,18 @@ impl HeatPumpHeaterCore {
     /// time-averaged continuous multiplier:
     /// - `OnDemand`: `0.875` (`DEFROST_CAPACITY_MULTIPLIER_BASE`), removing
     ///   `(1 - time_fraction)` analytically.
-    /// - `Timed`: `(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)`,
-    ///   so the long-run discrete average `(1 - tf) * accumulating_multiplier`
-    ///   converges to the continuous DOE-2/EnergyPlus multiplier instead of
-    ///   double-counting the defrost downtime.
+    /// - `Timed`: `(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)`.
+    ///   Whenever `capacity_multiplier <= 1 - time_fraction` (which holds
+    ///   unconditionally for `time_fraction <= 0.091`, including the
+    ///   EnergyPlus/OpenStudio IDD default `0.058333` where
+    ///   `0.909 / (1 - 0.058333) = 0.9653 <= 1.0`), the upper cap never
+    ///   engages and the discrete long-run average converges to the continuous
+    ///   DOE-2/EnergyPlus multiplier. At elevated `time_fraction > 0.091`
+    ///   (such as an explicit `0.166667` override) in dry winter air where
+    ///   `capacity_multiplier > 1 - time_fraction`, the `1.0` physical ceiling
+    ///   prevents a frosted coil from exceeding 100% of its frost-free steady
+    ///   capacity during `Accumulating` steps, bounding the discrete cycle's
+    ///   average capacity at `1 - time_fraction`.
     ///
     /// Shared by `post_defrost_capacity_w` and `compute_step` so delivered
     /// capacity and `DEFROST_CAPACITY_MULTIPLIER` telemetry stay aligned. Pure.
@@ -723,39 +738,32 @@ impl HeatPumpHeaterCore {
                 None => pre_defrost_delivered_w,
             }
         };
-        let defrost_active =
-            step_defrost.is_some_and(|step| step.weather.active || step.discrete_defrosting);
-        let (runtime_fraction, stage_eir, eir_ratio) = if defrost_active {
-            let plf = self.hvac.part_load_factor_at(part_load_ratio, speed_index);
-            let runtime_fraction = if plf > 0.0 {
-                (part_load_ratio / plf).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let stage_eir = if matches!(
-                self.hvac.config.speed_control_mode,
-                SpeedControlMode::MultiSpeedInterpolated | SpeedControlMode::VariableSpeedIdeal
-            ) {
-                self.hvac.interpolated_eir(speed_index, speed_frac)
-            } else {
-                self.hvac.eir_at_stage(speed_index)
-            };
-            let eir_eval = self.hvac.interpolated_biquadratic(
-                speed_index * 2 + 1,
-                self.hvac.curve_interpolation_frac(speed_frac),
-                self.hvac.config.heating_capacities_w.len().max(1),
-                zone_temp_c,
-                self.source_temp.compute(env),
-                1.0,
-            );
-            let eir_ratio = if plf > 0.0 {
-                eir_eval.flow_adjusted / plf
-            } else {
-                eir_eval.flow_adjusted
-            };
-            (runtime_fraction, stage_eir, eir_ratio)
+        let plf = self.hvac.part_load_factor_at(part_load_ratio, speed_index);
+        let runtime_fraction = if plf > 0.0 {
+            (part_load_ratio / plf).clamp(0.0, 1.0)
         } else {
-            (1.0, 1.0, 1.0)
+            1.0
+        };
+        let stage_eir = if matches!(
+            self.hvac.config.speed_control_mode,
+            SpeedControlMode::MultiSpeedInterpolated | SpeedControlMode::VariableSpeedIdeal
+        ) {
+            self.hvac.interpolated_eir(speed_index, speed_frac)
+        } else {
+            self.hvac.eir_at_stage(speed_index)
+        };
+        let eir_eval = self.hvac.interpolated_biquadratic(
+            speed_index * 2 + 1,
+            self.hvac.curve_interpolation_frac(speed_frac),
+            self.hvac.config.heating_capacities_w.len().max(1),
+            zone_temp_c,
+            self.source_temp.compute(env),
+            1.0,
+        );
+        let eir_ratio = if plf > 0.0 {
+            eir_eval.flow_adjusted / plf
+        } else {
+            eir_eval.flow_adjusted
         };
         HpOperatingPoint {
             capacity_w,
@@ -771,23 +779,36 @@ impl HeatPumpHeaterCore {
         }
     }
 
-    /// The defrost input-power multiplier the ideal path applies. EnergyPlus
-    /// scales the coil power by its `InputPowerMultiplier` (DXCoils.cc:11338):
-    /// the OnDemand form is `0.954 * (1 - time_fraction)`. The discrete
-    /// Accumulating phase carries the bare `0.954` because the FSM's events
-    /// own the duty factor. The non-ideal OCHRE cycling path keeps OCHRE's
-    /// `0.954 / 0.875` multiplier from `evaluate_defrost`. Pure.
-    pub(super) fn ideal_defrost_power_multiplier(
+    /// The defrost input-power multiplier for the step's compressor draw.
+    ///
+    /// EnergyPlus scales the pre-defrost coil power by its
+    /// `InputPowerMultiplier` (`DXCoils.cc:11338`). The continuous model
+    /// (`!discrete_cycle`) carries the result's own average multiplier. The
+    /// discrete model's Defrosting events already own the `time_fraction`
+    /// duty, so the Accumulating phase carries the de-averaged multiplier:
+    /// `OnDemand` uses the bare `0.954`, and `Timed` divides by `1 - tf`
+    /// without an upper clamp to `1.0` (high-duty cycles such as `tf = 0.166667`
+    /// exceed the continuous multiplier). A degenerate `tf >= 1.0` has no
+    /// active accumulating phase and returns `0.0`. `Disabled` applies no
+    /// defrost penalty (`1.0`). Pure.
+    pub(super) fn defrost_power_multiplier(
         &self,
         discrete_cycle: bool,
         defrost: &DefrostResult,
     ) -> f64 {
         match self.defrost_config.control {
+            DefrostControl::Disabled => 1.0,
             DefrostControl::OnDemand if discrete_cycle => DEFROST_POWER_MULTIPLIER_NUMERATOR,
-            DefrostControl::OnDemand => {
-                (DEFROST_POWER_MULTIPLIER_NUMERATOR * (1.0 - defrost.time_fraction)).clamp(0.0, 1.0)
+            DefrostControl::OnDemand => defrost.power_multiplier,
+            DefrostControl::Timed if !discrete_cycle => defrost.power_multiplier,
+            DefrostControl::Timed => {
+                let active_fraction = 1.0 - defrost.time_fraction;
+                if active_fraction > 0.0 {
+                    (defrost.power_multiplier / active_fraction).max(0.0)
+                } else {
+                    0.0
+                }
             }
-            DefrostControl::Timed | DefrostControl::Disabled => defrost.power_multiplier,
         }
     }
 
@@ -797,7 +818,10 @@ impl HeatPumpHeaterCore {
     /// compressor's pre-defrost operating point. Pure.
     pub(super) fn step_defrost_delivery(&self, point: &HpOperatingPoint) -> StepDefrostDelivery {
         let Some(step) = point.defrost else {
-            return StepDefrostDelivery::default();
+            return StepDefrostDelivery {
+                motor_electric_w: compressor_motor_electric_w(point, 1.0, 0.0),
+                ..StepDefrostDelivery::default()
+            };
         };
         if step.discrete_defrosting {
             // A discrete defrost event needs a compressor power basis: with a
@@ -837,18 +861,19 @@ impl HeatPumpHeaterCore {
             };
         }
         if !step.weather.active || point.power_capacity_w <= 0.0 {
-            return StepDefrostDelivery::default();
+            // Defrost is inactive on this step, so only the ordinary
+            // compressor motor draws power and no defrost multiplier applies.
+            return StepDefrostDelivery {
+                motor_electric_w: compressor_motor_electric_w(point, 1.0, 0.0),
+                ..StepDefrostDelivery::default()
+            };
         }
         let defrost = step.weather.resolve(
             &self.defrost_config,
             point.power_capacity_w,
             point.runtime_fraction,
         );
-        let power_multiplier = if self.use_ideal {
-            self.ideal_defrost_power_multiplier(step.discrete_cycle, &defrost)
-        } else {
-            defrost.power_multiplier
-        };
+        let power_multiplier = self.defrost_power_multiplier(step.discrete_cycle, &defrost);
         let extra_power_w = if step.discrete_cycle {
             0.0
         } else {
@@ -865,13 +890,22 @@ impl HeatPumpHeaterCore {
         };
         StepDefrostDelivery {
             zone_heat_w,
-            motor_electric_w: point.power_capacity_w
-                * point.stage_eir
-                * point.eir_ratio
-                * power_multiplier
-                + motor_extra_w,
+            motor_electric_w: compressor_motor_electric_w(point, power_multiplier, motor_extra_w),
             continuous_resistive_electric_w,
             ..StepDefrostDelivery::default()
         }
     }
+}
+
+/// Compressor motor electric for an operating point: pre-defrost power scaled
+/// by the defrost input-power multiplier plus any defrost draw.
+fn compressor_motor_electric_w(
+    point: &HpOperatingPoint,
+    power_multiplier: f64,
+    extra_w: f64,
+) -> f64 {
+    if point.power_capacity_w <= 0.0 {
+        return 0.0;
+    }
+    point.power_capacity_w * point.stage_eir * point.eir_ratio * power_multiplier + extra_w
 }

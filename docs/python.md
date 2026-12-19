@@ -1758,6 +1758,60 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-18: Unified air-source heat pump defrost physics and the HPXML
+  timed reverse-cycle defrost policy. Reverse-cycle defrost evaluates one
+  shared EIR modifier for both `Timed` and `OnDemand`: `defrost_eir_coeffs:
+  None` uses the OpenStudio-HPXML `Defrosteir` scalar `0.1528` (never `1.0`),
+  supplied coefficients evaluate as a standard `Curve:Biquadratic` in
+  `(wb, db)` with `15.555 C` floors and the `c4*db^2 + c5*wb*db` ordering,
+  and wet-bulb solves run only for wet-bulb-dependent curves (including
+  continuing discrete events above the activation threshold). The `OnDemand`
+  continuous power multiplier follows the EnergyPlus pre-defrost basis
+  `0.954 * (1 - time_fraction)`, and a single mode-independent
+  `defrost_power_multiplier` applies to ideal and non-ideal commit and preview
+  paths (`0.954` for discrete `OnDemand`, unclamped
+  `power_multiplier / (1 - time_fraction)` for discrete `Timed`, `1.0` for
+  `Disabled`), while discrete `Timed` accumulating capacity keeps the physical
+  `(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)` ceiling (never
+  engaging for `time_fraction <= 0.091`, including `0.058_333`, and bounding
+  discrete average capacity at `1 - time_fraction` in dry air at elevated
+  `time_fraction`). `DefrostConfig::validate` rejects negative or non-finite
+  `defrost_power_w`. `DEFAULT_DEFROST_TIME_FRACTION` is `0.058_333` (EnergyPlus
+  and OpenStudio IDD default; OpenStudio `v3.9.0` single-speed IDFs emit
+  `0.166667` and can be matched by an explicit override). HPXML
+  `<DefrostModelType>` parses fail-closed: absent or `standard` resolves
+  `air-to-air` and `mini-split` heat pumps to `Timed + ReverseCycle +
+  0.058_333` with `defrost_eir_coeffs: None`, `advanced` fails closed on
+  air-source heat pumps (`air-to-air` and `mini-split`) naming
+  the XML path, `heat pump`, and system id, ground- and water-source heat
+  pumps stay at `DefrostConfig::default()` (`OnDemand`, for which runtime
+  construction supplies `Disabled` while preserving explicit non-`OnDemand`
+  overrides such as `Timed`), and typed `DefrostConfig::default()` stays
+  `OnDemand`. Four golden manifests re-captured cleanly with `git_dirty=false`:
+  `fleet_mixed_offset` (home 1 gross 189.14 to 188.34 kWh, heating COP 1.736
+  to 1.772), `leap_year_february_900s` (gross 162.85 to 162.60 kWh, heating
+  COP 2.044 to 2.049), `weather_wrap_900s` (gross 232.38 to 229.37 kWh,
+  heating COP 1.713 to 1.749), and `full_year_900s_dst` under `-F dst` (gross
+  11159.10 to 11090.55 kWh, heating COP 1.976 to 2.002). The other eight
+  manifests (`consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_same_offset_300s`, `full_year_hourly`,
+  `month_boundary_billing_3600s`, and `resstock_2025_fleet`) stay bitwise
+  identical. On the OCHRE parity runs the 24 h HARES heating record moves
+  24.3788 to 22.8496 kWh and total 45.7862 to 44.2570 kWh, and the 48 h
+  thermal-trace HARES heating record moves 23.3257 to 22.4363 kWh (the OCHRE
+  sides are unchanged); all 13 Rust parity fixtures pass without a band
+  change. The cz4a per-step diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  with the same physics: zone 1 temperature moves by up to 0.0315 C, zone 1
+  thermal gain rises by up to 829.9 W at step 7, and net electrical draw falls
+  by up to 623.1 W at step 8. `CHECKPOINT_VERSION` stays `36`,
+  `HEATER_CHECKPOINT_VERSION` stays
+  `8`, `AC_CHECKPOINT_VERSION` stays `7`, no telemetry key is added, and the
+  steady-state step remains allocation-free. See
+  `docs/PHYSICS_DECISIONS.md`, "Unified defrost physics and the HPXML timed
+  reverse-cycle policy", and `docs/alignment/DIVERGENCES.md` D-053.
+
 - 2026-12-18: OpenStudio-HPXML v1.9 combined standard `AirFilm` stripping
   for declared HPXML `AssemblyEffectiveRValue` boundaries, and `FallbackR`
   material-R stripping. LUT row selection and layer scaling now use the

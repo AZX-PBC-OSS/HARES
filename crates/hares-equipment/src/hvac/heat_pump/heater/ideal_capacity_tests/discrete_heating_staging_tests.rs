@@ -11,6 +11,7 @@ use super::*;
 use crate::hvac::SpeedControlMode;
 use crate::hvac::heat_pump::constants::DEFROST_POWER_MULTIPLIER_NUMERATOR;
 use crate::hvac::heat_pump::defrost::{DefrostControl, DefrostCycleState, DefrostStrategy};
+use crate::hvac::heat_pump::heater::defrost_availability::HpCurveSelection;
 
 const TOP_FAN_POWER_W: f64 = 200.0;
 const AIRFLOW_M3_S_PER_W: f64 = 4.0e-5;
@@ -1226,6 +1227,78 @@ fn discrete_ideal_compressor_power_uses_the_pre_defrost_extensive_basis() {
         (compressor_w - expected_compressor_w).abs() < 1e-6,
         "compressor power must use the pre-defrost extensive basis: got {compressor_w}, expected {expected_compressor_w}"
     );
+}
+
+#[test]
+fn discrete_ideal_preview_motor_power_matches_commit_across_defrost_weather() {
+    let curve_ratios = [(1.2, 1.0), (0.8, 1.5)];
+    for outdoor_c in [0.0, 8.0] {
+        for request_w in [2_000.0, 5_600.0] {
+            let cfg = discrete_heating_config_with(
+                SpeedControlMode::TwoSpeedSetpoint,
+                &[4_000.0, 8_000.0],
+                &[0.33, 0.25],
+                &curve_ratios,
+                true,
+                |typed| {
+                    typed.common.fan_power_w = Some(0.0);
+                    typed.common.backup_capacity_w = Some(0.0);
+                    typed.defrost.control = DefrostControl::OnDemand;
+                    typed.defrost.strategy = DefrostStrategy::ReverseCycle;
+                    typed.defrost.defrost_discrete_cycle = false;
+                },
+            );
+            let mut env = cold_defrost_env(18.0, 900);
+            env.weather.outdoor_temp_c = outdoor_c;
+            let mut eq = ASHPHeater::new(cfg.clone());
+            eq.init(&cfg, &env).expect("heater init");
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .expect("ideal capacity signal");
+            eq.update_control(&env);
+
+            let point = eq.core.hp_available_operating_point(
+                &env,
+                HpCurveSelection {
+                    curve_capacity_w: 0.0,
+                    stage_capacity_w: 0.0,
+                    speed_index: 0,
+                    speed_frac: 0.0,
+                    zone_temp_c: env.zones[0].temperature_c,
+                    selected_plr: None,
+                    discrete_ideal_bracket: true,
+                },
+                Some(request_w),
+            );
+            let bracket = point
+                .discrete
+                .expect("ideal request selects a discrete bracket");
+            assert_eq!(
+                bracket.full_on,
+                request_w == 5_600.0,
+                "the requests must exercise cycling and full-on brackets"
+            );
+            assert_eq!(
+                point.defrost.is_some_and(|step| step.weather.active),
+                outdoor_c == 0.0,
+                "the weather cases must exercise active and inactive defrost"
+            );
+            let preview_w = eq.core.step_defrost_delivery(&point).motor_electric_w;
+
+            eq.step(&env, Duration::from_secs(900), &mut make_ports())
+                .expect("heater step");
+            let committed_w = eq.telemetry().get(tk::COMPRESSOR_KW).unwrap();
+            assert!(committed_w > 0.0);
+            assert_eq!(
+                preview_w.to_bits(),
+                committed_w.to_bits(),
+                "OAT={outdoor_c}, request={request_w}: preview {preview_w} W must match \
+                 committed {committed_w} W"
+            );
+        }
+    }
 }
 
 #[test]

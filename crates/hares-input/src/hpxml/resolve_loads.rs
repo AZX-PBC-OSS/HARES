@@ -3818,6 +3818,7 @@ mod tests {
             conditioned_garage_merged: false,
             residential_facility_type: None,
             temperature_capacitance_multiplier: 7.0,
+            defrost_model_type: None,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
             unavailable_periods: Vec::new(),

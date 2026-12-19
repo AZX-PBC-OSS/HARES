@@ -67,8 +67,9 @@ pub struct DefrostConfig {
     #[serde(default)]
     pub defrost_power_w: f64,
     /// Control mode: OnDemand (humidity-based) or Timed.
-    /// Default OnDemand: matches OCHRE default and the previous hardcoded path.
-    /// EnergyPlus defaults to Timed, but HARES follows the OCHRE physics-based approach.
+    /// Typed and programmatic configs default to OnDemand, matching OCHRE and the
+    /// previous hardcoded path. HPXML air-source resolution supplies EnergyPlus's
+    /// Timed default explicitly.
     #[serde(default, rename = "defrost_control")]
     pub control: DefrostControl,
     /// Defrost strategy: ReverseCycle or Resistive.
@@ -78,9 +79,9 @@ pub struct DefrostConfig {
     #[serde(default, rename = "defrost_strategy")]
     pub strategy: DefrostStrategy,
     /// For Timed mode: fraction of hour spent in defrost [0..1].
-    /// Typical value: 0.058 (~3.5 min/hr). Ignored in OnDemand mode.
-    /// EnergyPlus I/O Reference: default 0.058333 (3.5/60).
-    /// HARES uses 0.058 (truncated), matching DEFAULT_DEFROST_TIME_FRACTION.
+    /// Typical value: 0.058333 (~3.5 min/hr). Ignored in OnDemand mode.
+    /// EnergyPlus I/O Reference and OpenStudio IDD default: 0.058333 (3.5/60),
+    /// matching [`DEFAULT_DEFROST_TIME_FRACTION`].
     #[serde(default = "default_defrost_time_fraction")]
     pub defrost_time_fraction: f64,
     /// Maximum OAT for defrost activation [°C].
@@ -88,9 +89,14 @@ pub struct DefrostConfig {
     /// HARES follows OCHRE's 40°F threshold.
     #[serde(default = "default_max_oat_defrost_c", rename = "defrost_max_oat_c")]
     pub max_oat_defrost_c: f64,
-    /// For ReverseCycle + Timed strategy: optional biquadratic EIR curve coefficients
-    /// `[c0, c1, c2, c3, c4, c5]` evaluated at `(wb, db)` with a 15.555°C floor.
-    /// `None` means no EIR adjustment (factor = 1.0).
+    /// For ReverseCycle strategy in either Timed or OnDemand control: optional
+    /// standard `Curve:Biquadratic` coefficients `[c0, c1, c2, c3, c4, c5]`
+    /// evaluated at `(wb, db)` as
+    /// `c0 + c1*wb + c2*wb^2 + c3*db + c4*db^2 + c5*wb*db`, with both inputs
+    /// floored at 15.555 C and the result clamped non-negative.
+    /// `None` uses [`DEFROST_EIR_TEMP_MODIFIER`] (0.1528, OpenStudio-HPXML
+    /// `Defrosteir`), never 1.0. The inlet wet-bulb is required only when the
+    /// curve actually reads it (`c1`, `c2`, or `c5` nonzero).
     /// EnergyPlus `Coil:Heating:DX` field: `Defrost Energy Input Ratio Function of
     /// Temperature Curve Name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,38 +162,69 @@ impl DefrostConfig {
         }
     }
 
-    /// Whether the reverse-cycle defrost EIR curve reads the inlet wet-bulb at
-    /// `outdoor_db_c`.
+    /// Whether ordinary (non-continuing) reverse-cycle defrost evaluation reads
+    /// the inlet wet-bulb at `outdoor_db_c`.
     ///
-    /// The EIR curve is evaluated only in the Timed + ReverseCycle branch with
-    /// coefficients configured, below `max_oat_defrost_c`, and with a positive
-    /// defrost time fraction. Callers use this predicate to compute the inlet
-    /// wet-bulb lazily: when it is `false` the defrost model never reads it, so
-    /// the iterative psychrometrics call would be wasted work.
+    /// True for either active control mode (`OnDemand`, or `Timed` with a
+    /// positive time fraction) under `ReverseCycle`, below
+    /// `max_oat_defrost_c`, when the configured curve has a nonzero wet-bulb
+    /// coefficient. Ordinary non-continuing evaluation callers use this
+    /// predicate to compute the inlet wet-bulb lazily: when it is `false`,
+    /// `evaluate_defrost` never reads the wet-bulb. Callers driving a
+    /// continuing discrete defrost event that may cross at or above
+    /// `max_oat_defrost_c` cannot rely on this threshold-gated predicate alone
+    /// and must also check `uses_inlet_wet_bulb_when_active` (as
+    /// `HeatPumpHeaterCore::defrost_needs_inlet_wb` does), because the
+    /// continuing event still evaluates its curve and fails closed if the
+    /// wet-bulb is omitted.
     #[must_use]
     pub fn uses_inlet_wet_bulb(&self, outdoor_db_c: f64) -> bool {
-        matches!(self.control, DefrostControl::Timed)
+        self.uses_inlet_wet_bulb_when_active() && outdoor_db_c < self.max_oat_defrost_c
+    }
+
+    /// Whether an active defrost configuration evaluates a wet-bulb-dependent
+    /// reverse-cycle EIR curve, independent of the current outdoor temperature.
+    ///
+    /// Callers use this for a continuing discrete defrost event whose outdoor
+    /// conditions have crossed above `max_oat_defrost_c`: the event still
+    /// evaluates the curve, so it still needs the inlet wet-bulb.
+    #[must_use]
+    pub(crate) fn uses_inlet_wet_bulb_when_active(&self) -> bool {
+        let control_active = match self.control {
+            DefrostControl::OnDemand => true,
+            DefrostControl::Timed => self.defrost_time_fraction > 0.0,
+            DefrostControl::Disabled => false,
+        };
+        control_active
             && matches!(self.strategy, DefrostStrategy::ReverseCycle)
-            && self.defrost_eir_coeffs.is_some()
-            && outdoor_db_c < self.max_oat_defrost_c
-            && self.defrost_time_fraction > 0.0
+            && self
+                .defrost_eir_coeffs
+                .is_some_and(|c| curve_reads_inlet_wet_bulb(&c))
     }
 
     /// Validate defrost configuration ranges and logical constraints.
     ///
     /// Returns `Err` with a descriptive message for:
     /// - `capacity_reduction_factor` outside [0.0, 1.0]
+    /// - `defrost_power_w` negative or non-finite
     /// - `defrost_time_fraction` outside [0.0, 1.0]
     /// - `max_oat_defrost_c` outside [-30.0, 21.0]
     /// - `resistive_defrost_capacity_w` < 0
     /// - `resistive_defrost_zone_fraction` outside [0.0, 1.0]
     /// - `Resistive` strategy with `resistive_defrost_capacity_w == 0.0`
     ///   (a resistive defrost heater with zero capacity is a config error)
+    /// - `defrost_eir_coeffs` containing a non-finite coefficient
     pub fn validate(&self) -> Result<(), String> {
         if !(0.0..=1.0).contains(&self.capacity_reduction_factor) {
             return Err(format!(
                 "defrost_capacity_reduction_factor must be in [0.0, 1.0], got {}",
                 self.capacity_reduction_factor
+            ));
+        }
+        if !self.defrost_power_w.is_finite() || self.defrost_power_w < 0.0 {
+            return Err(format!(
+                "defrost_power_w must be finite and >= 0, got {}",
+                self.defrost_power_w
             ));
         }
         if !(0.0..=1.0).contains(&self.defrost_time_fraction) {
@@ -654,9 +691,11 @@ pub struct DefrostInputs {
     /// Outdoor air pressure (Pa).
     pub pressure_pa: f64,
     /// Indoor inlet wet-bulb temperature [°C]; used for the optional
-    /// biquadratic EIR curve in Timed + ReverseCycle mode. `None` is valid
-    /// whenever [`DefrostConfig::uses_inlet_wet_bulb`] is `false`; when the
-    /// predicate holds the curve needs it and a missing value fails closed.
+    /// biquadratic EIR curve in reverse-cycle defrost under either control
+    /// mode. Ordinary evaluation requires it when
+    /// [`DefrostConfig::uses_inlet_wet_bulb`] holds. A continuing discrete event
+    /// can require it even above that predicate's outdoor-temperature threshold;
+    /// a missing value then fails closed rather than substituting a default EIR.
     pub inlet_wb_c: Option<f64>,
     /// Heat pump rated (maximum) heating capacity (W).
     pub rated_capacity_w: f64,
@@ -669,10 +708,45 @@ pub struct DefrostInputs {
 
 fn missing_inlet_wet_bulb_error() -> HaresError {
     HaresError::Equipment(
-        "defrost: the Timed reverse-cycle EIR curve requires the inlet wet-bulb, but none was \
-         supplied"
+        "defrost: the reverse-cycle EIR curve requires the inlet wet-bulb, but none was supplied"
             .to_string(),
     )
+}
+
+/// Whether a biquadratic defrost EIR curve reads the inlet wet-bulb (`x1`).
+/// The curve is `c0 + c1*wb + c2*wb^2 + c3*db + c4*db^2 + c5*wb*db`, so only
+/// the `wb`, `wb^2`, and `wb*db` terms depend on it.
+fn curve_reads_inlet_wet_bulb(c: &[f64; 6]) -> bool {
+    c[1] != 0.0 || c[2] != 0.0 || c[5] != 0.0
+}
+
+/// Evaluate the reverse-cycle defrost EIR modifier for both `Timed` and
+/// `OnDemand` control.
+///
+/// `None` uses the OpenStudio-HPXML `Defrosteir` scalar (0.1528). Any
+/// configured curve is evaluated with both inputs floored at
+/// `DEFROST_EIR_CURVE_TEMP_MIN_C` and its result clamped non-negative; the
+/// curve never falls back to the scalar. A wet-bulb-dependent curve fails
+/// closed when `inlet_wb_c` is absent.
+fn eval_reverse_cycle_defrost_eir(
+    config: &DefrostConfig,
+    outdoor_db_c: f64,
+    inlet_wb_c: Option<f64>,
+) -> crate::Result<f64> {
+    let Some(c) = config.defrost_eir_coeffs else {
+        return Ok(DEFROST_EIR_TEMP_MODIFIER);
+    };
+    let wb = if curve_reads_inlet_wet_bulb(&c) {
+        inlet_wb_c
+            .ok_or_else(missing_inlet_wet_bulb_error)?
+            .max(DEFROST_EIR_CURVE_TEMP_MIN_C)
+    } else {
+        // Every wet-bulb coefficient is zero, so the floored wet-bulb cannot
+        // move the curve.
+        DEFROST_EIR_CURVE_TEMP_MIN_C
+    };
+    let db = outdoor_db_c.max(DEFROST_EIR_CURVE_TEMP_MIN_C);
+    Ok(hares_physics::biquadratic::biquadratic(&c, wb, db).max(0.0))
 }
 
 /// Evaluate defrost adjustments for the current timestep.
@@ -732,11 +806,11 @@ pub(crate) fn evaluate_defrost_weather(
                 (1.0 / (1.0 + DEFROST_TIME_FRACTION_NUMERATOR / delta_omega)).clamp(0.0, 1.0);
             let capacity_multiplier =
                 (DEFROST_CAPACITY_MULTIPLIER_BASE * (1.0 - time_fraction)).clamp(0.0, 1.0);
-            // power_multiplier is a fixed ratio (≈1.09) intentionally > 1.0 in the
-            // OCHRE-derived OnDemand model; it is not subject to the negative-value
-            // defect and must not be clamped.
+            // EnergyPlus DXCoils.cc:11338, 11354: the input-power multiplier applies
+            // to pre-defrost compressor power, so the continuous penalty carries
+            // `0.954 * (1 - time_fraction)`.
             let power_multiplier =
-                DEFROST_POWER_MULTIPLIER_NUMERATOR / DEFROST_CAPACITY_MULTIPLIER_BASE;
+                (DEFROST_POWER_MULTIPLIER_NUMERATOR * (1.0 - time_fraction)).clamp(0.0, 1.0);
 
             let (q_defrost_w, runtime_scaled_power_w) = match config.strategy {
                 DefrostStrategy::ReverseCycle => {
@@ -748,7 +822,9 @@ pub(crate) fn evaluate_defrost_weather(
                     // EnergyPlus DXCoils.cc:11354, 11501: the reverse-cycle defrost draw
                     // is `DefrostEIRTempModFac * (RatedCap / 1.01667) * FractionalDefrostTime`
                     // and is later scaled by the compressor runtime fraction.
-                    let power = DEFROST_EIR_TEMP_MODIFIER
+                    let defrost_eir =
+                        eval_reverse_cycle_defrost_eir(config, outdoor_db_c, inlet_wb_c)?;
+                    let power = defrost_eir
                         * (rated_capacity_w / DEFROST_CAPACITY_UNIT_FACTOR)
                         * time_fraction;
                     (q, power)
@@ -801,25 +877,13 @@ pub(crate) fn evaluate_defrost_weather(
 
             let (q_defrost_w, runtime_scaled_power_w) = match config.strategy {
                 DefrostStrategy::ReverseCycle => {
-                    let q = 0.01
+                    let q = DEFROST_Q_MULTIPLIER
                         * time_fraction
                         * (DEFROST_REFERENCE_TEMP_C - outdoor_db_c)
                         * (rated_capacity_w / DEFROST_CAPACITY_UNIT_FACTOR);
 
-                    let defrost_eir = match config.defrost_eir_coeffs {
-                        Some(c) if config.uses_inlet_wet_bulb(outdoor_db_c) => {
-                            let inlet_wb_c = inlet_wb_c.ok_or_else(missing_inlet_wet_bulb_error)?;
-                            let wb = inlet_wb_c.max(DEFROST_EIR_CURVE_TEMP_MIN_C);
-                            let db = outdoor_db_c.max(DEFROST_EIR_CURVE_TEMP_MIN_C);
-                            c[0] + c[1] * wb
-                                + c[2] * wb * wb
-                                + c[3] * db
-                                + c[4] * wb * db
-                                + c[5] * db * db
-                        }
-                        _ => 1.0,
-                    };
-
+                    let defrost_eir =
+                        eval_reverse_cycle_defrost_eir(config, outdoor_db_c, inlet_wb_c)?;
                     let power = defrost_eir
                         * (rated_capacity_w / DEFROST_CAPACITY_UNIT_FACTOR)
                         * time_fraction;
@@ -889,7 +953,153 @@ mod defrost_tests {
             .expect("test inputs supply every defrost input the configuration requires")
     }
 
-    /// Test 1: OnDemand mode is unchanged from current HARES implementation.
+    /// A missing EIR curve uses the OpenStudio-HPXML `Defrosteir` scalar
+    /// (0.1528), never 1.0, under both control modes, and needs no wet-bulb.
+    #[test]
+    fn missing_eir_curve_uses_the_defrosteir_scalar_in_both_controls() {
+        for (label, cfg) in [("OnDemand", on_demand_config()), ("Timed", timed_config())] {
+            let inputs = DefrostInputs {
+                outdoor_db_c: 0.0,
+                outdoor_humidity_ratio: 0.005,
+                pressure_pa: P_PA,
+                inlet_wb_c: None,
+                rated_capacity_w: 8_000.0,
+                current_capacity_w: 6_000.0,
+                runtime_fraction: 1.0,
+            };
+            assert!(!cfg.uses_inlet_wet_bulb(inputs.outdoor_db_c));
+            let result = evaluate_defrost(&cfg, inputs);
+            let per_capacity_w = 8_000.0 / DEFROST_CAPACITY_UNIT_FACTOR;
+            let expected = DEFROST_EIR_TEMP_MODIFIER * per_capacity_w * result.time_fraction;
+            assert!(
+                (result.extra_power_w - expected).abs() < 1e-9,
+                "{label}: extra_power_w {} != 0.1528 draw {expected}",
+                result.extra_power_w
+            );
+            let one_eir_w = per_capacity_w * result.time_fraction;
+            assert!(
+                (result.extra_power_w - one_eir_w).abs() > 1.0,
+                "{label}: a missing curve must not fall back to EIR 1.0"
+            );
+        }
+    }
+
+    /// A configured curve that does not read the wet-bulb is still evaluated
+    /// in both control modes and needs no inlet wet-bulb solve.
+    #[test]
+    fn constant_and_outdoor_only_eir_curves_evaluate_without_the_wet_bulb() {
+        let cases = [
+            ("constant", [0.25, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            ("outdoor-only", [0.10, 0.0, 0.0, 0.02, 0.001, 0.0]),
+        ];
+        for (label, coeffs) in cases {
+            for (mode_label, base_cfg) in
+                [("OnDemand", on_demand_config()), ("Timed", timed_config())]
+            {
+                let cfg = DefrostConfig {
+                    defrost_eir_coeffs: Some(coeffs),
+                    ..base_cfg
+                };
+                let inputs = DefrostInputs {
+                    outdoor_db_c: 2.0,
+                    outdoor_humidity_ratio: 0.005,
+                    pressure_pa: P_PA,
+                    inlet_wb_c: None,
+                    rated_capacity_w: 8_000.0,
+                    current_capacity_w: 6_000.0,
+                    runtime_fraction: 1.0,
+                };
+                assert!(
+                    !cfg.uses_inlet_wet_bulb_when_active(),
+                    "{mode_label}/{label}: curve must not read the wet-bulb"
+                );
+                assert!(
+                    !cfg.uses_inlet_wet_bulb(inputs.outdoor_db_c),
+                    "{mode_label}/{label}: curve must not read the wet-bulb"
+                );
+                let result = evaluate_defrost(&cfg, inputs);
+                let wb = DEFROST_EIR_CURVE_TEMP_MIN_C;
+                let db = inputs.outdoor_db_c.max(DEFROST_EIR_CURVE_TEMP_MIN_C);
+                let expected_eir =
+                    hares_physics::biquadratic::biquadratic(&coeffs, wb, db).max(0.0);
+                let per_capacity_w = 8_000.0 / DEFROST_CAPACITY_UNIT_FACTOR;
+                let expected = expected_eir * per_capacity_w * result.time_fraction;
+                assert!(
+                    (result.extra_power_w - expected).abs() < 1e-9,
+                    "{mode_label}/{label}: configured curve must be evaluated, got {} != {expected}",
+                    result.extra_power_w
+                );
+                assert!(
+                    (result.extra_power_w
+                        - DEFROST_EIR_TEMP_MODIFIER * per_capacity_w * result.time_fraction)
+                        .abs()
+                        > 1.0,
+                    "{mode_label}/{label}: curve must not fall back to the 0.1528 scalar"
+                );
+            }
+        }
+    }
+
+    /// A configured curve uses the standard Curve:Biquadratic ordering
+    /// `c4*db^2 + c5*wb*db`, floors both inputs at 15.555 C, and clamps the
+    /// result non-negative in both control modes.
+    #[test]
+    fn configured_eir_curve_uses_standard_ordering_and_floors() {
+        let coeffs = [0.0, 0.0, 0.0, 0.0, 0.002, 0.0005];
+        for (mode_label, base_cfg) in [("OnDemand", on_demand_config()), ("Timed", timed_config())]
+        {
+            let cfg = DefrostConfig {
+                defrost_eir_coeffs: Some(coeffs),
+                ..base_cfg
+            };
+            let inputs = |inlet_wb_c: f64| DefrostInputs {
+                outdoor_db_c: 2.0,
+                outdoor_humidity_ratio: 0.005,
+                pressure_pa: P_PA,
+                inlet_wb_c: Some(inlet_wb_c),
+                rated_capacity_w: 8_000.0,
+                current_capacity_w: 6_000.0,
+                runtime_fraction: 1.0,
+            };
+            assert!(cfg.uses_inlet_wet_bulb(2.0));
+            let result = evaluate_defrost(&cfg, inputs(20.0));
+            let db = DEFROST_EIR_CURVE_TEMP_MIN_C;
+            let expected_eir = coeffs[4] * db * db + coeffs[5] * 20.0 * db;
+            let swapped_eir = coeffs[4] * 20.0 * db + coeffs[5] * db * db;
+            assert!((expected_eir - swapped_eir).abs() > 0.01);
+            let per_capacity_w = 8_000.0 / DEFROST_CAPACITY_UNIT_FACTOR;
+            let expected_w = expected_eir * per_capacity_w * result.time_fraction;
+            assert!(
+                (result.extra_power_w - expected_w).abs() < 1e-9,
+                "{mode_label}: curve must evaluate c4*db^2 + c5*wb*db: got {} != {expected_w}",
+                result.extra_power_w
+            );
+
+            // Both inputs floor at 15.555 C: two different sub-floor wet-bulbs
+            // collapse to the same floored evaluation.
+            let floored = evaluate_defrost(&cfg, inputs(5.0));
+            let floored_higher = evaluate_defrost(&cfg, inputs(10.0));
+            assert_eq!(
+                floored.extra_power_w.to_bits(),
+                floored_higher.extra_power_w.to_bits()
+            );
+            let floored_wb = DEFROST_EIR_CURVE_TEMP_MIN_C;
+            let floored_eir = coeffs[4] * db * db + coeffs[5] * floored_wb * db;
+            let floored_expected_w = floored_eir * per_capacity_w * result.time_fraction;
+            assert!(
+                (floored.extra_power_w - floored_expected_w).abs() < 1e-9,
+                "{mode_label}: sub-floor wet-bulb must evaluate at the 15.555 C floor"
+            );
+
+            // Curve output clamps non-negative instead of returning a negative EIR.
+            let negative_cfg = DefrostConfig {
+                defrost_eir_coeffs: Some([-10.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                ..base_cfg
+            };
+            let negative = evaluate_defrost(&negative_cfg, inputs(20.0));
+            assert_eq!(negative.extra_power_w, 0.0);
+        }
+    }
     #[test]
     fn on_demand_regression() {
         let cfg = on_demand_config();
@@ -920,13 +1130,99 @@ mod defrost_tests {
             result.extra_power_w >= 0.0,
             "extra_power must be non-negative"
         );
-        // power_multiplier is constant in OnDemand mode.
-        let expected_pwr = DEFROST_POWER_MULTIPLIER_NUMERATOR / DEFROST_CAPACITY_MULTIPLIER_BASE;
+        // power_multiplier follows EnergyPlus DXCoils.cc:11338's pre-defrost
+        // basis: 0.954 * (1 - time_fraction).
+        let expected_pwr =
+            (DEFROST_POWER_MULTIPLIER_NUMERATOR * (1.0 - result.time_fraction)).clamp(0.0, 1.0);
         assert!(
             (result.power_multiplier - expected_pwr).abs() < 1e-12,
             "power_multiplier {:.6} != expected {expected_pwr:.6}",
             result.power_multiplier
         );
+    }
+
+    /// The default timed defrost fraction matches EnergyPlus and OpenStudio
+    /// IDD's 0.058333 (3.5 min/hr) rather than a truncated 0.058.
+    #[test]
+    fn default_defrost_time_fraction_matches_the_idd_default() {
+        assert_eq!(DEFAULT_DEFROST_TIME_FRACTION, 0.058_333);
+        assert_eq!(timed_config().defrost_time_fraction, 0.058_333);
+        assert_eq!(DefrostConfig::default().defrost_time_fraction, 0.058_333);
+    }
+
+    #[test]
+    fn defrost_config_rejects_negative_and_non_finite_defrost_power_w() {
+        for bad_power in [-1.0, -0.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for base in [on_demand_config(), timed_config()] {
+                let config = DefrostConfig {
+                    defrost_power_w: bad_power,
+                    ..base
+                };
+                let error = config
+                    .validate()
+                    .expect_err("negative or non-finite defrost_power_w must be rejected");
+                assert!(
+                    error.contains("defrost_power_w") && error.contains("finite"),
+                    "the error must name defrost_power_w, got: {error}"
+                );
+            }
+        }
+        for valid_power in [0.0, 250.0] {
+            let config = DefrostConfig {
+                defrost_power_w: valid_power,
+                ..timed_config()
+            };
+            assert!(
+                config.validate().is_ok(),
+                "finite non-negative defrost_power_w={valid_power} must pass validation"
+            );
+        }
+    }
+
+    #[test]
+    fn defrost_config_rejects_non_finite_eir_curve_coefficients() {
+        for (index, value) in [(0, f64::NAN), (2, f64::INFINITY), (5, f64::NEG_INFINITY)] {
+            let mut coeffs = [0.1528, 0.0, 0.0, 0.0, 0.0, 0.0];
+            coeffs[index] = value;
+            let config = DefrostConfig {
+                defrost_eir_coeffs: Some(coeffs),
+                ..timed_config()
+            };
+            let error = config
+                .validate()
+                .expect_err("every non-finite curve coefficient must be rejected");
+            assert!(
+                error.contains(&format!("defrost_eir_coeffs[{index}]")) && error.contains("finite"),
+                "the error names the invalid coefficient, got: {error}"
+            );
+        }
+    }
+
+    /// OnDemand's continuous input-power multiplier applies the pre-defrost
+    /// EnergyPlus form `(0.954 * (1 - tf)).clamp(0.0, 1.0)` rather than the
+    /// old post-defrost-capacity ratio `0.954 / 0.875`.
+    #[test]
+    fn on_demand_continuous_power_multiplier_applies_the_pre_defrost_duty() {
+        let cfg = on_demand_config();
+        for outdoor_hr in [0.002, 0.004, 0.006, 0.01] {
+            let result = evaluate_defrost(
+                &cfg,
+                DefrostInputs {
+                    outdoor_db_c: 0.0,
+                    outdoor_humidity_ratio: outdoor_hr,
+                    pressure_pa: P_PA,
+                    inlet_wb_c: None,
+                    rated_capacity_w: 8_000.0,
+                    current_capacity_w: 6_000.0,
+                    runtime_fraction: 1.0,
+                },
+            );
+            let tf = result.time_fraction;
+            assert!(tf > 0.0 && tf < 1.0);
+            let expected = (DEFROST_POWER_MULTIPLIER_NUMERATOR * (1.0 - tf)).clamp(0.0, 1.0);
+            assert_eq!(result.power_multiplier.to_bits(), expected.to_bits());
+            assert!(result.power_multiplier < 0.954);
+        }
     }
 
     /// OnDemand defrost extra power follows the EnergyPlus `DXCoils.cc:11367,
@@ -1448,16 +1744,11 @@ mod defrost_tests {
         );
     }
 
-    /// Test 15: OnDemand capacity multiplier stays in [0.0, 1.0] and power
-    /// multiplier stays non-negative even at extreme humidity that drives
-    /// time_fraction toward 1.0.
+    /// OnDemand capacity and power multipliers stay in [0.0, 1.0] even at
+    /// extreme humidity that drives time_fraction toward 1.0.
     ///
-    /// As delta_omega → ∞, time_fraction → 1.0 and capacity_multiplier → 0.0.
-    /// The capacity clamp guards against floating-point edge cases going below 0.
-    ///
-    /// Note: OnDemand power_multiplier is a fixed ratio (≈1.09) derived from the
-    /// OCHRE/EnergyPlus formula. It is intentionally > 1.0 and is not subject to
-    /// the negative-value defect fixed in Timed mode.
+    /// As delta_omega -> infinity, time_fraction -> 1.0, both multipliers go to
+    /// 0.0, and the clamps guard against floating-point edge cases going below 0.
     #[test]
     fn on_demand_multipliers_clamped_when_time_fraction_approaches_one() {
         let cfg = on_demand_config();
@@ -1486,8 +1777,8 @@ mod defrost_tests {
             result.capacity_multiplier
         );
         assert!(
-            result.power_multiplier >= 0.0,
-            "OnDemand power_multiplier must be non-negative, got {:.6}",
+            result.power_multiplier >= 0.0 && result.power_multiplier <= 1.0,
+            "OnDemand power_multiplier must be in [0.0, 1.0], got {:.6}",
             result.power_multiplier
         );
         // time_fraction must be strictly in (0, 1).
@@ -2113,17 +2404,20 @@ mod defrost_tests {
         );
     }
 
-    /// `uses_inlet_wet_bulb` is the single authority for whether the
-    /// reverse-cycle EIR curve reads the inlet wet-bulb. It is true only when
-    /// all five conditions hold, and false when any one fails, including the
-    /// exact `outdoor_db_c == max_oat_defrost_c` and `defrost_time_fraction ==
-    /// 0.0` boundaries.
+    /// `uses_inlet_wet_bulb` governs ordinary (non-continuing) reverse-cycle
+    /// evaluation: it is true only when the configuration is active (`OnDemand`,
+    /// or `Timed` with a positive time fraction), reverse-cycle, below
+    /// `max_oat_defrost_c`, and the curve has a nonzero wet-bulb coefficient.
+    /// Continuing discrete events above `max_oat_defrost_c` additionally check
+    /// `uses_inlet_wet_bulb_when_active` (via
+    /// `HeatPumpHeaterCore::defrost_needs_inlet_wb`).
     #[test]
     fn uses_inlet_wet_bulb_truth_matrix() {
+        let wet_bulb_curve = Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
         let base = DefrostConfig {
             control: DefrostControl::Timed,
             strategy: DefrostStrategy::ReverseCycle,
-            defrost_eir_coeffs: Some([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            defrost_eir_coeffs: wet_bulb_curve,
             defrost_time_fraction: 0.05,
             max_oat_defrost_c: 4.0,
             ..DefrostConfig::on_demand(1.0, 0.0)
@@ -2132,17 +2426,16 @@ mod defrost_tests {
 
         assert!(
             base.uses_inlet_wet_bulb(cold_oat),
-            "Timed + ReverseCycle + EIR below the OAT threshold with a positive \
-             time fraction must read the wet-bulb"
+            "Timed + ReverseCycle + wet-bulb curve below the threshold must read the wet-bulb"
         );
-
+        assert!(base.uses_inlet_wet_bulb_when_active());
         assert!(
-            !DefrostConfig {
+            DefrostConfig {
                 control: DefrostControl::OnDemand,
                 ..base
             }
             .uses_inlet_wet_bulb(cold_oat),
-            "OnDemand must not read the wet-bulb"
+            "OnDemand + ReverseCycle + wet-bulb curve must read the wet-bulb"
         );
         assert!(
             !DefrostConfig {
@@ -2160,14 +2453,32 @@ mod defrost_tests {
             .uses_inlet_wet_bulb(cold_oat),
             "Resistive must not read the wet-bulb"
         );
-        assert!(
-            !DefrostConfig {
-                defrost_eir_coeffs: None,
+        for (label, coeffs) in [
+            ("None", None),
+            ("constant", Some([0.1528, 0.0, 0.0, 0.0, 0.0, 0.0])),
+            ("outdoor-only", Some([0.0, 0.0, 0.0, 0.01, 0.001, 0.0])),
+        ] {
+            let cfg = DefrostConfig {
+                defrost_eir_coeffs: coeffs,
                 ..base
-            }
-            .uses_inlet_wet_bulb(cold_oat),
-            "no EIR curve means the wet-bulb is unused"
-        );
+            };
+            assert!(
+                !cfg.uses_inlet_wet_bulb_when_active(),
+                "{label} curve must not require the wet-bulb"
+            );
+            assert!(
+                !cfg.uses_inlet_wet_bulb(cold_oat),
+                "{label} curve must not require the wet-bulb"
+            );
+            assert!(
+                !DefrostConfig {
+                    control: DefrostControl::OnDemand,
+                    ..cfg
+                }
+                .uses_inlet_wet_bulb(cold_oat),
+                "OnDemand + {label} curve must not require the wet-bulb"
+            );
+        }
 
         assert!(
             base.uses_inlet_wet_bulb(3.999),
@@ -2180,6 +2491,10 @@ mod defrost_tests {
         assert!(
             !base.uses_inlet_wet_bulb(4.001),
             "above the threshold must not read the wet-bulb"
+        );
+        assert!(
+            base.uses_inlet_wet_bulb_when_active(),
+            "the active predicate is independent of the outdoor threshold"
         );
 
         assert!(
@@ -2198,38 +2513,60 @@ mod defrost_tests {
             .uses_inlet_wet_bulb(cold_oat),
             "any positive time fraction reads the wet-bulb"
         );
+        assert!(
+            DefrostConfig {
+                control: DefrostControl::OnDemand,
+                defrost_time_fraction: 0.0,
+                ..base
+            }
+            .uses_inlet_wet_bulb(cold_oat),
+            "OnDemand ignores defrost_time_fraction and remains active"
+        );
     }
 
     /// When the configuration requires the inlet wet-bulb and the caller
-    /// supplies none, evaluation fails closed with an error naming the missing
-    /// input rather than substituting a default EIR.
+    /// supplies none, evaluation fails closed in both control modes with an
+    /// error naming the missing input rather than substituting a default EIR.
     #[test]
     fn evaluate_defrost_fails_closed_when_required_inlet_wb_missing() {
-        let cfg = DefrostConfig {
-            defrost_eir_coeffs: Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
-            ..timed_config()
-        };
-        assert!(cfg.uses_inlet_wet_bulb(-5.0));
-
-        for current_capacity_w in [6_000.0, 0.0] {
-            let err = super::evaluate_defrost(
-                &cfg,
-                DefrostInputs {
-                    outdoor_db_c: -5.0,
-                    outdoor_humidity_ratio: 0.005,
-                    pressure_pa: P_PA,
-                    inlet_wb_c: None,
-                    rated_capacity_w: 8_000.0,
-                    current_capacity_w,
-                    runtime_fraction: 1.0,
+        for (label, cfg) in [
+            (
+                "Timed",
+                DefrostConfig {
+                    defrost_eir_coeffs: Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+                    ..timed_config()
                 },
-            )
-            .expect_err("a required inlet wet-bulb must fail closed when absent");
-            assert!(
-                err.to_string().contains("inlet wet-bulb"),
-                "the error must name the missing input at current capacity \
-                 {current_capacity_w}, got: {err}"
-            );
+            ),
+            (
+                "OnDemand",
+                DefrostConfig {
+                    defrost_eir_coeffs: Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+                    ..on_demand_config()
+                },
+            ),
+        ] {
+            assert!(cfg.uses_inlet_wet_bulb(-5.0), "{label}");
+
+            for current_capacity_w in [6_000.0, 0.0] {
+                let err = super::evaluate_defrost(
+                    &cfg,
+                    DefrostInputs {
+                        outdoor_db_c: -5.0,
+                        outdoor_humidity_ratio: 0.005,
+                        pressure_pa: P_PA,
+                        inlet_wb_c: None,
+                        rated_capacity_w: 8_000.0,
+                        current_capacity_w,
+                        runtime_fraction: 1.0,
+                    },
+                )
+                .expect_err("a required inlet wet-bulb must fail closed when absent");
+                assert!(
+                    err.to_string().contains("inlet wet-bulb"),
+                    "{label}: the error must name the missing input at current capacity \
+                     {current_capacity_w}, got: {err}"
+                );
+            }
         }
     }
 
@@ -2266,13 +2603,31 @@ mod defrost_tests {
 
         // Every configuration for which the predicate is false must accept
         // `None` and produce exactly the same result with a supplied value.
-        // This includes inactive and non-EIR branches, not only OnDemand.
-        let eir = Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        // This includes inactive and non-EIR branches as well as OnDemand
+        // curves that do not read the wet-bulb.
+        let wet_bulb_eir = Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        let outdoor_only_eir = Some([0.10, 0.0, 0.0, 0.02, 0.001, 0.0]);
         let cases = [
             (
-                "OnDemand",
+                "OnDemand without EIR",
                 DefrostConfig {
-                    defrost_eir_coeffs: eir,
+                    defrost_eir_coeffs: None,
+                    ..on_demand_config()
+                },
+                inputs,
+            ),
+            (
+                "OnDemand constant EIR",
+                DefrostConfig {
+                    defrost_eir_coeffs: Some([0.25, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                    ..on_demand_config()
+                },
+                inputs,
+            ),
+            (
+                "OnDemand outdoor-only EIR",
+                DefrostConfig {
+                    defrost_eir_coeffs: outdoor_only_eir,
                     ..on_demand_config()
                 },
                 inputs,
@@ -2281,7 +2636,7 @@ mod defrost_tests {
                 "Disabled",
                 DefrostConfig {
                     control: DefrostControl::Disabled,
-                    defrost_eir_coeffs: eir,
+                    defrost_eir_coeffs: wet_bulb_eir,
                     ..timed_config()
                 },
                 inputs,
@@ -2291,7 +2646,7 @@ mod defrost_tests {
                 "Timed Resistive",
                 DefrostConfig {
                     strategy: DefrostStrategy::Resistive,
-                    defrost_eir_coeffs: eir,
+                    defrost_eir_coeffs: wet_bulb_eir,
                     resistive_defrost_capacity_w: 1_000.0,
                     ..timed_config()
                 },
@@ -2300,7 +2655,7 @@ mod defrost_tests {
             (
                 "warm OAT",
                 DefrostConfig {
-                    defrost_eir_coeffs: eir,
+                    defrost_eir_coeffs: wet_bulb_eir,
                     ..timed_config()
                 },
                 DefrostInputs {
@@ -2312,7 +2667,7 @@ mod defrost_tests {
                 "zero time fraction",
                 DefrostConfig {
                     defrost_time_fraction: 0.0,
-                    defrost_eir_coeffs: eir,
+                    defrost_eir_coeffs: wet_bulb_eir,
                     ..timed_config()
                 },
                 inputs,
@@ -2428,5 +2783,103 @@ mod defrost_tests {
             "part-load zone heat must scale with RTF; got {}",
             part_load.q_defrost_w
         );
+    }
+
+    /// A continuing discrete defrost event crossing above
+    /// `max_oat_defrost_c` still evaluates its wet-bulb-dependent EIR curve:
+    /// supplying the wet-bulb succeeds with inactive weather, and omitting it
+    /// fails closed instead of silently substituting a default EIR.
+    #[test]
+    fn continuing_defrost_event_above_the_threshold_evaluates_the_wet_bulb_curve() {
+        for (label, base_cfg) in [("OnDemand", on_demand_config()), ("Timed", timed_config())] {
+            let cfg = DefrostConfig {
+                defrost_eir_coeffs: Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+                ..base_cfg
+            };
+            let warm_oat = cfg.max_oat_defrost_c + 2.0;
+            assert!(!cfg.uses_inlet_wet_bulb(warm_oat));
+            assert!(cfg.uses_inlet_wet_bulb_when_active());
+
+            let inputs = |inlet_wb_c| DefrostInputs {
+                outdoor_db_c: warm_oat,
+                outdoor_humidity_ratio: 0.005,
+                pressure_pa: P_PA,
+                inlet_wb_c,
+                rated_capacity_w: 8_000.0,
+                current_capacity_w: 6_000.0,
+                runtime_fraction: 1.0,
+            };
+            let weather = super::evaluate_defrost_weather(&cfg, inputs(Some(20.0)), true)
+                .expect("a continuing event with the wet-bulb supplied must evaluate");
+            assert!(!weather.active);
+            assert!(
+                weather.power_at_runtime(1.0) > 0.0,
+                "{label}: the continuing event must retain its defrost draw"
+            );
+
+            let err = super::evaluate_defrost_weather(&cfg, inputs(None), true)
+                .expect_err("a wet-bulb-dependent continuing event must fail closed");
+            assert!(
+                err.to_string().contains("inlet wet-bulb"),
+                "{label}: the error must name the missing inlet wet-bulb, got: {err}"
+            );
+        }
+    }
+
+    /// Component-by-component scalar breakdown of a reverse-cycle defrost
+    /// point against independent literal expectations computed directly from
+    /// the published EnergyPlus `DXCoils.cc:11300-11354`, `Energy+.idd.in`
+    /// (`0.058333`), OpenStudio-HPXML `Defrosteir` (`0.1528`), and ASHRAE
+    /// Hyland-Wexler ice-saturation equations at `OAT = 0 C`, `w = 0.004 kg/kg`,
+    /// `P = 101325 Pa`, `Q0 = 10000 W`, `P0 = 3500 W`:
+    /// - `T_coil = 0.82 * 0 - 8.589 = -8.589 C`
+    /// - `w_sat(-8.589 C, 101325 Pa) = 0.001812259952 kg/kg`
+    /// - `delta_w = 0.004 - w_sat = 0.002187740048 kg/kg`
+    /// - `M_cap = 0.909 - 107.33 * delta_w = 0.674189860600`
+    /// - `M_pwr = 0.90 - 36.45 * delta_w = 0.820256875234`
+    /// - `q_defrost = 0.01 * 0.058333 * (7.222 - 0) * (10000 / 1.01667) = 41.437332271 W`
+    /// - `P_defrost = 0.1528 * (10000 / 1.01667) * 0.058333 = 87.671342717 W`
+    ///
+    /// Asserting literal source-anchored numbers without importing production
+    /// constants catches any shared coefficient drift as well as offsetting
+    /// errors a combined COP check could hide.
+    #[test]
+    fn defrost_scalar_breakdown_separates_capacity_and_power_terms() {
+        const Q0_W: f64 = 10_000.0;
+        const P0_W: f64 = 3_500.0;
+        let cfg = timed_config();
+        let inputs = DefrostInputs {
+            outdoor_db_c: 0.0,
+            outdoor_humidity_ratio: 0.004,
+            pressure_pa: P_PA,
+            inlet_wb_c: None,
+            rated_capacity_w: Q0_W,
+            current_capacity_w: Q0_W,
+            runtime_fraction: 1.0,
+        };
+        let result = evaluate_defrost(&cfg, inputs);
+
+        let m_cap = result.capacity_multiplier;
+        let m_pwr = result.power_multiplier;
+        let q_defrost_w = result.q_defrost_w;
+        let raw_coil_heat_w = Q0_W * m_cap;
+        let post_melt_heat_w = raw_coil_heat_w - q_defrost_w;
+        let ordinary_compressor_power_w = P0_W * m_pwr;
+        let defrost_power_w = result.extra_power_w;
+        let total_power_w = ordinary_compressor_power_w + defrost_power_w;
+        let cop = post_melt_heat_w / total_power_w;
+
+        assert!((result.time_fraction - 0.058_333).abs() < 1e-12);
+        assert!((m_cap - 0.674_189_860_600).abs() < 1e-9);
+        assert!((m_pwr - 0.820_256_875_234).abs() < 1e-9);
+        assert!((q_defrost_w - 41.437_332_271).abs() < 1e-6);
+        assert!((raw_coil_heat_w - 6_741.898_606).abs() < 1e-5);
+        assert!((post_melt_heat_w - 6_700.461_274).abs() < 1e-5);
+        assert!((ordinary_compressor_power_w - 2_870.899_063).abs() < 1e-5);
+        assert!((defrost_power_w - 87.671_342_717).abs() < 1e-6);
+        assert!((total_power_w - 2_958.570_406).abs() < 1e-5);
+        assert!((cop - 2.264_763_164).abs() < 1e-6);
+        assert!(raw_coil_heat_w > post_melt_heat_w);
+        assert!(total_power_w > ordinary_compressor_power_w);
     }
 }

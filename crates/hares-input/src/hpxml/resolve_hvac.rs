@@ -15,6 +15,7 @@ use hares_equipment::hvac::crankcase::{
     HPXML_CRANKCASE_HEATER_THRESHOLD_C, MSHP_CRANKCASE_HEATER_THRESHOLD_C,
 };
 use hares_equipment::hvac::heat_pump::CapacityRetention;
+use hares_equipment::hvac::heat_pump::constants::DEFAULT_DEFROST_TIME_FRACTION;
 use hares_equipment::hvac::heat_pump::defrost::{DefrostConfig, DefrostControl, DefrostStrategy};
 use hares_equipment::hvac::heat_pump_config::{
     HeatPumpCommonConfig, HeatPumpCoolerConfig, HeatPumpHeaterConfig,
@@ -29,8 +30,8 @@ use hares_types::{FuelType, HaresError, ScheduleSourceConfig, Warning};
 
 use super::HpxmlError;
 use super::building::{
-    Boundary, BoundaryType, Building, DuctLocation, DuctSystem, ValueKind, XmlNode, Zone, ZoneType,
-    parse_value_with_units,
+    Boundary, BoundaryType, Building, DefrostModelType, DuctLocation, DuctSystem, ValueKind,
+    XmlNode, Zone, ZoneType, parse_value_with_units,
 };
 use super::equipment::{EquipmentSpec, build_spec, fuel_type_label};
 use super::hvac_sequence::{
@@ -3161,6 +3162,76 @@ fn resolve_heat_pump_heating_eir(
     Ok(heating_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6)))
 }
 
+/// Read the optional reverse-cycle defrost EIR curve coefficients fail-closed:
+/// a present value must be an array of exactly six finite numbers.
+fn defrost_eir_coeffs_from_params(
+    params: &Map<String, Value>,
+    name: &str,
+) -> std::result::Result<Option<[f64; 6]>, HpxmlError> {
+    let Some(raw) = params.get("defrost_eir_coeffs") else {
+        return Ok(None);
+    };
+    let invalid = |value_received: String, reason: String| HpxmlError::InvalidField {
+        path: "defrost_eir_coeffs",
+        system_kind: "heat pump",
+        system_id: name.to_string(),
+        value_received,
+        reason: reason.into(),
+    };
+    let Value::Array(items) = raw else {
+        return Err(invalid(
+            raw.to_string(),
+            "defrost_eir_coeffs must be an array of exactly 6 finite numbers".to_string(),
+        ));
+    };
+    if items.len() != 6 {
+        return Err(invalid(
+            raw.to_string(),
+            format!(
+                "defrost_eir_coeffs must contain exactly 6 coefficients, got {}",
+                items.len()
+            ),
+        ));
+    }
+    let mut coeffs = [0.0; 6];
+    for (index, item) in items.iter().enumerate() {
+        let Some(value) = item.as_f64() else {
+            return Err(invalid(
+                raw.to_string(),
+                format!("defrost_eir_coeffs[{index}] must be a finite number"),
+            ));
+        };
+        if !value.is_finite() {
+            return Err(invalid(
+                raw.to_string(),
+                format!("defrost_eir_coeffs[{index}] must be finite, got {value}"),
+            ));
+        }
+        coeffs[index] = value;
+    }
+    Ok(Some(coeffs))
+}
+
+/// Read the optional discrete-defrost toggle fail-closed: a present value must
+/// be a boolean.
+fn defrost_discrete_cycle_from_params(
+    params: &Map<String, Value>,
+    name: &str,
+) -> std::result::Result<Option<bool>, HpxmlError> {
+    let Some(raw) = params.get("defrost_discrete_cycle") else {
+        return Ok(None);
+    };
+    raw.as_bool()
+        .map(Some)
+        .ok_or_else(|| HpxmlError::InvalidField {
+            path: "defrost_discrete_cycle",
+            system_kind: "heat pump",
+            system_id: name.to_string(),
+            value_received: raw.to_string(),
+            reason: "defrost_discrete_cycle must be a boolean".into(),
+        })
+}
+
 /// Build a `HeatPumpHeaterConfig` typed config from combined heat-pump params.
 fn try_build_heat_pump_heater_config(
     name: &str,
@@ -3413,6 +3484,12 @@ fn try_build_heat_pump_heater_config(
                     });
                 }
                 d.resistive_defrost_zone_fraction = v;
+            }
+            if let Some(coeffs) = defrost_eir_coeffs_from_params(params, name)? {
+                d.defrost_eir_coeffs = Some(coeffs);
+            }
+            if let Some(discrete_cycle) = defrost_discrete_cycle_from_params(params, name)? {
+                d.defrost_discrete_cycle = discrete_cycle;
             }
             d
         },
@@ -3927,6 +4004,41 @@ fn check_primary_designation_invariant(
         }
     }
     Ok(())
+}
+
+/// Apply the HPXML defrost policy to an air-source heat pump heater's
+/// parameters. An absent or standard model inserts the EnergyPlus timed
+/// reverse-cycle defaults only where the caller has not already specified them;
+/// the advanced model is not implemented and fails closed with the system's
+/// identity.
+fn apply_air_source_defrost_policy(
+    heater_params: &mut Map<String, Value>,
+    model: Option<DefrostModelType>,
+    system_id: &str,
+) -> std::result::Result<(), HpxmlError> {
+    match model {
+        Some(DefrostModelType::Advanced) => Err(HpxmlError::InvalidField {
+            path: "SoftwareInfo/extension/SimulationControl/AdvancedResearchFeatures/DefrostModelType",
+            system_kind: "heat pump",
+            system_id: system_id.to_string(),
+            value_received: "advanced".to_string(),
+            reason: "DefrostModelType 'advanced' is not implemented; use 'standard' or omit \
+                     the element"
+                .into(),
+        }),
+        None | Some(DefrostModelType::Standard) => {
+            heater_params
+                .entry("defrost_control".to_string())
+                .or_insert_with(|| json!("Timed"));
+            heater_params
+                .entry("defrost_strategy".to_string())
+                .or_insert_with(|| json!("ReverseCycle"));
+            heater_params
+                .entry("defrost_time_fraction".to_string())
+                .or_insert_with(|| json!(DEFAULT_DEFROST_TIME_FRACTION));
+            Ok(())
+        }
+    }
 }
 
 pub(super) fn resolve_hvac(
@@ -4762,6 +4874,13 @@ pub(super) fn resolve_hvac(
             (Some(0.0), None, Some(0.0), None)
         };
         let mut heater_params = params.clone();
+        if is_air_source {
+            apply_air_source_defrost_policy(
+                &mut heater_params,
+                building.defrost_model_type,
+                hp_sys_id.as_deref().unwrap_or(heater_name),
+            )?;
+        }
         let mut cooler_params = params;
         let insert_crankcase =
             |params: &mut Map<String, Value>, watts: Option<f64>, threshold_c: Option<f64>| {
@@ -8940,6 +9059,7 @@ mod tests {
             conditioned_garage_merged: false,
             residential_facility_type: None,
             temperature_capacitance_multiplier: 7.0,
+            defrost_model_type: None,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
             unavailable_periods: Vec::new(),
@@ -16813,4 +16933,5 @@ mod tests {
         );
     }
     mod crankcase_tests;
+    mod defrost_tests;
 }

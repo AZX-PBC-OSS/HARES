@@ -903,6 +903,109 @@ from the RFC 3339 strings to the naive local timestamps in the
 `fleet_report` products carry no `Time` column and are unchanged); no
 energy, power or weather number moves.
 
+## Unified defrost physics and the HPXML timed reverse-cycle policy
+
+Both defrost control modes now share one reverse-cycle EIR evaluator and one
+power de-averaging rule, and HPXML air-source heat pumps resolve the
+EnergyPlus/OpenStudio timed reverse-cycle policy.
+
+The reverse-cycle EIR modifier is evaluated by one
+`eval_reverse_cycle_defrost_eir` for both `Timed` and `OnDemand`. With no
+configured curve (`defrost_eir_coeffs: None`), the modifier is the
+OpenStudio-HPXML `Defrosteir` scalar `0.1528` (`hvac.rb:3401`), never the
+legacy `1.0` fallback; a configured curve is always evaluated with the
+standard `Curve:Biquadratic` term ordering
+`c0 + c1*wb + c2*wb^2 + c3*db + c4*db^2 + c5*wb*db`, both inputs floored at
+`15.555 C`, and the result clamped non-negative. The inlet wet-bulb is
+required only when the curve has a nonzero wet-bulb coefficient (`c1`, `c2`,
+or `c5`), so constant and outdoor-only curves and the `None` default skip the
+inlet wet-bulb solve (coil saturation `humidity_ratio_from_twb` still runs);
+a continuing discrete defrost event whose outdoor
+conditions have crossed above `max_oat_defrost_c` still receives the
+wet-bulb its curve needs in both preview and commit. The `OnDemand`
+continuous compressor-power multiplier follows the EnergyPlus pre-defrost
+basis `0.954 * (1 - time_fraction)` (`DXCoils.cc:11338, 11354, 11484,
+11501`), replacing the post-defrost-capacity ratio `0.954 / 0.875`.
+
+One mode-independent `defrost_power_multiplier` serves committing and
+previewing steps on both the ideal and non-ideal paths: a continuous step
+applies `defrost.power_multiplier`; a discrete Accumulating step applies the
+bare `0.954` for `OnDemand`, and for `Timed` the unclamped
+`power_multiplier / (1 - time_fraction)` (or `0.0` when `time_fraction` is
+`1.0`), so high-duty overrides such as `0.166667` exceed unity in the
+accumulating phase (for example `M_pwr_acc = 1.043081` at `-5 C`, `w = 0.0021`
+and `1.064951` at `-5 C`, `w = 0.0016`) and fine-step discrete compressor
+electricity and defrost extra power match the coarse-step continuous integral;
+`Disabled` applies `1.0`. Discrete Accumulating capacity keeps the physical
+`(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)` ceiling so a
+frosted coil never delivers more than 100% of its frost-free steady capacity.
+Whenever `capacity_multiplier <= 1 - time_fraction` (which holds
+unconditionally for `time_fraction <= 0.091`, including the EnergyPlus/OpenStudio
+IDD default `0.058333` where `0.909 / (1 - 0.058333) = 0.9653 <= 1.0`, and for
+`0.166667` at `-5 C`, `w = 0.0021`), the cap never engages and discrete
+delivered heat converges to the continuous model; at elevated
+`time_fraction > 0.091` in dry winter air where
+`capacity_multiplier > 1 - time_fraction` (such as `0.166667` at `-5 C`,
+`w = 0.0016`), the `1.0` ceiling bounds the discrete cycle's average capacity
+at `1 - time_fraction`. `DefrostConfig::validate` also rejects negative or
+non-finite `defrost_power_w`. The old
+`if self.use_ideal` forks are gone, so preview and commit agree bit for bit
+and the non-ideal discrete path de-averages compressor input power too.
+Raw coil heat at full runtime remains `Q0 * M_cap`; HARES subtracts the melt
+term `q_defrost_w` from delivered capacity for First-Law conservation, so tests
+pin the raw coil heat, post-melt delivered capacity, fan heat, ordinary
+compressor power, defrost power, total
+power, and COP separately rather than asserting COP alone. Telemetry exposes
+the post-melt `hp_capacity_w`, the melt term `defrost_q_w`, the defrost draw
+`defrost_extra_power_w`, and the unit's component and total powers.
+
+The timed default frequency is the EnergyPlus/OpenStudio IDD value
+`0.058_333` (3.5 min/hr; `Energy+.idd.in:57479, 57635` and `OpenStudio.idd`).
+ResStock 2025.1 single-speed heat pump IDFs emit `0.166667` solely because
+OpenStudio `v3.9.0` `CoilHeatingDXSingleSpeed.cpp:711` hardcodes that value in
+contradiction of both IDD defaults, while the multi-speed coil emits
+`0.058333`; HARES keeps the IDD default and callers matching those single-speed
+IDFs can set `defrost_time_fraction = 0.166667` explicitly (the high-duty test
+covers that value).
+
+HPXML resolution reads
+`SoftwareInfo/extension/SimulationControl/AdvancedResearchFeatures/DefrostModelType`
+fail-closed: `standard` or absent maps `air-to-air` and `mini-split` heat
+pumps to `Timed + ReverseCycle + 0.058333` with `defrost_eir_coeffs: None`
+(`0.1528`), insert-if-absent so explicit overrides win, and surviving the
+autosize rebuild; `advanced` fails closed on air-source heat pumps
+(`air-to-air` and `mini-split`), naming the XML path, `heat pump`, and system
+id. For ground- and water-source heat pumps, HPXML leaves the typed config at
+`DefrostConfig::default()` (`OnDemand`), while runtime construction supplies
+`Disabled` for default `OnDemand` loop-source units and preserves explicit
+non-`OnDemand` overrides (such as explicit `Timed`); typed and programmatic
+`DefrostConfig::default()` stays `OnDemand`.
+
+Direction of the delta: the ASHP-bearing goldens re-captured with
+`git_dirty=false` (`full_year_900s_dst` under `-F dst`, `weather_wrap_900s`,
+`leap_year_february_900s`, and `fleet_mixed_offset`), while the other eight
+manifests stay bitwise identical. Gross consumption moves
+`fleet_mixed_offset` home 1 189.14 to 188.34 kWh, `leap_year_february_900s`
+162.85 to 162.60 kWh, `weather_wrap_900s` 232.38 to 229.37 kWh, and
+`full_year_900s_dst` 11159.10 to 11090.55 kWh, with heating COP rising at
+each. The 24 h OCHRE parity HARES heating record moved 24.3788 to 22.8496
+kWh and the total 45.7862 to 44.2570 kWh; the 48 h thermal-trace HARES
+heating record moved 23.3257 to 22.4363 kWh (the OCHRE sides are the
+vendor's own, unmoved). The cz4a per-step diagnostics snapshot
+(`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+with the same physics: zone 1 temperature moves by up to 0.0315 C, zone 1
+thermal gain rises by up to 829.9 W at step 7, and net electrical draw falls
+by up to 623.1 W at step 8. All 13 Rust parity fixtures pass without a
+`RecordedDivergence` change, both Python OCHRE suites pass with zero hidden
+`OnDemand` overrides, `CHECKPOINT_VERSION` stays `36`,
+`HEATER_CHECKPOINT_VERSION` stays `8`, `AC_CHECKPOINT_VERSION` stays `7`, and
+no telemetry key is added. See `docs/alignment/DIVERGENCES.md` D-053.
+
+Source: EnergyPlus `DXCoils.cc:11338, 11354, 11484, 11501` and
+`Energy+.idd.in:57479, 57635`; OpenStudio-HPXML `hvac.rb:3401` and
+`v3.9.0` `CoilHeatingDXSingleSpeed.cpp:711`; OCHRE `Equipment/HVAC.py:1150,
+1172` for the older cycling equations HARES does not follow.
+
 ## The defrost penalty is applied by one model
 
 A heat pump's defrost penalty exists in the engine as two models of the
@@ -921,13 +1024,21 @@ trigger also under-fired its own documented duty).
 
 The rule now: the discrete frost cycle owns the penalty and the
 continuous model feeds only the frost accumulator. The cycle's
-Accumulating phase carries the bare frost derate (0.875) and the melt
-term without the continuous model's duty factor - the duty is the cycle's
-own events - and its Defrosting phase draws the continuous average
-concentrated into the event window (the draw is `extra_power_w / tf`), so
-the cycle's averages reproduce the continuous model's: the discrete and
-continuous-alone runs deliver the same heat within 1 percent and meter
-the same defrost-electric integral. The cycle trigger honors its
+Accumulating phase carries the bare frost derate (0.875 for OnDemand, and
+`capacity_multiplier / (1 - time_fraction)` clamped to [0, 1] for Timed)
+and the melt term without the continuous model's duty factor - the duty is
+the cycle's own events - and its Defrosting phase draws the continuous
+average concentrated into the event window (the draw is
+`extra_power_w / tf`), so the cycle's averages reproduce the continuous
+model's: the discrete and continuous-alone runs deliver the same heat
+within 1 percent whenever the accumulating-capacity ceiling does not engage
+(always for OnDemand and for Timed with `time_fraction <= 0.091`, including
+the `0.058333` default; see the ceiling qualification above for elevated Timed
+duty fractions in dry air) and meter the same defrost-electric integral. Power
+de-averaging follows the unified `defrost_power_multiplier` in the
+"Unified defrost physics and the HPXML timed reverse-cycle policy" entry
+above (bare `0.954` for OnDemand, unclamped `power_multiplier / (1 - tf)`
+for Timed). The cycle trigger honors its
 documented duty: the trigger fires at
 `cycle_duration_s * (1 - ewma_time_fraction)` frost-seconds, which gives
 one `cycle_duration_s` event per `cycle_duration_s / tf` seconds (duty
@@ -1154,14 +1265,19 @@ denominator. The variable-speed arm keeps its selected bracket while
 solving its duty from the same balance and pricing compressor power from
 the selected pre-defrost capacity. Neither
 demand-response curtailment nor frost loss therefore creates a saturation
-discontinuity. The OnDemand defrost electric draw follows
-EnergyPlus (`DXCoils.cc:11354, 11501`),
-`0.1528 * (rated_capacity_w / 1.01667) * time_fraction * rtf +
-config.defrost_power_w`, with `rtf = (plr / plf).clamp(0.0, 1.0)`; the
-ideal OnDemand input-power multiplier is `(0.954 * (1 - time_fraction))`
-(`DXCoils.cc:11338`), the discrete Accumulating phase carries the bare
-`0.954`, and the non-ideal OCHRE cycling path keeps its own equations so
-the OCHRE cycling parity is undisturbed. A step whose emergency-resistance
+discontinuity. The reverse-cycle defrost electric draw follows EnergyPlus
+(`DXCoils.cc:11354, 11501`) for both `Timed` and `OnDemand`:
+`DefrostEIRFT * (rated_capacity_w / 1.01667) * time_fraction * rtf`, with
+`rtf = (plr / plf).clamp(0.0, 1.0)`. The fixed-power contribution is
+`config.defrost_power_w` for OnDemand and
+`config.defrost_power_w * time_fraction` for Timed. `DefrostEIRFT = 0.1528`
+when no curve is configured, and the standard
+`Curve:Biquadratic` evaluation with `15.555 C` floors otherwise. The
+`OnDemand` continuous input-power multiplier is `0.954 * (1 - time_fraction)`
+(`DXCoils.cc:11338`); the unified `defrost_power_multiplier` de-averages the
+discrete Accumulating phase across both ideal and non-ideal commit and
+preview paths (see the "Unified defrost physics and the HPXML timed
+reverse-cycle policy" entry above). A step whose emergency-resistance
 residual is zero canonicalizes its operating mode to `HeatingHP` before
 the idle resolution.
 

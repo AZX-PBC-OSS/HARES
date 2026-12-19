@@ -13,6 +13,48 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: air-source heat pump defrost physics and the HPXML timed
+  reverse-cycle defrost policy. `Timed` and `OnDemand` now share one
+  reverse-cycle EIR evaluator: a missing `defrost_eir_coeffs` uses the
+  OpenStudio-HPXML `0.1528` `Defrosteir` scalar instead of `1.0`, supplied
+  coefficients use the standard `Curve:Biquadratic` ordering with `15.555 C`
+  floors and the standard `c4*db^2 + c5*wb*db` terms, and the inlet wet-bulb
+  solve runs only for wet-bulb-dependent curves. The `OnDemand` continuous
+  power multiplier follows EnergyPlus's pre-defrost `0.954 * (1 - tf)` basis,
+  and a single mode-independent `defrost_power_multiplier` de-averages the
+  discrete Accumulating phase for both ideal and non-ideal commit and preview
+  paths (`0.954` for `OnDemand`, unclamped `power_multiplier / (1 - tf)` for
+  `Timed`, `1.0` for `Disabled`), so high-duty timed fractions exceed unity in
+  the accumulating phase and fine-step discrete compressor electricity and
+  defrost draw converge to the coarse-step continuous model (discrete `Timed`
+  accumulating capacity keeps the physical
+  `(capacity_multiplier / (1 - tf)).clamp(0.0, 1.0)` ceiling, which never
+  engages for `tf <= 0.091` including `0.058333` and bounds discrete average
+  capacity at `1 - tf` in dry winter air at elevated `tf`).
+  `DefrostConfig::validate` rejects negative or non-finite `defrost_power_w`.
+  `DEFAULT_DEFROST_TIME_FRACTION` moves to `0.058333`
+  (EnergyPlus/OpenStudio IDD); ResStock 2025.1 single-speed IDFs carrying
+  OpenStudio `v3.9.0`'s `0.166667` provenance can override the fraction
+  explicitly. HPXML `<DefrostModelType>` parses fail-closed and resolves
+  absent or `standard` `air-to-air` and `mini-split` heat pumps to
+  `Timed + ReverseCycle + 0.058333` with no curve (`0.1528`), fails closed on
+  `advanced` for air-source heat pumps (`air-to-air` and `mini-split`), leaves
+  ground- and water-source heat pumps at `DefrostConfig::default()` (`OnDemand`,
+  for which runtime construction supplies `Disabled` while preserving explicit
+  non-`OnDemand` overrides such as `Timed`), and keeps typed
+  `DefrostConfig::default()` at `OnDemand`. `defrost_eir_coeffs` and
+  `defrost_discrete_cycle` round-trip fail-closed through equipment parameter
+  resolution, and the policy survives autosizing. Four golden manifests
+  re-captured with `git_dirty=false`, the cz4a per-step diagnostics snapshot
+  is re-captured, and the 24 h and 48 h OCHRE HARES heating records moved; the
+  numeric log is in
+  [docs/python.md](docs/python.md) under "Numeric changes", the physics
+  rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md), and the
+  divergence record in
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-053.
+  `CHECKPOINT_VERSION` stays `36`, `HEATER_CHECKPOINT_VERSION` stays `8`,
+  `AC_CHECKPOINT_VERSION` stays `7`, and no telemetry key is added.
+
 - Changed: RL action spaces, `ActionPlan`, and both Gymnasium constructors
   share one strict action schema and one canonical field-bounds table.
   Every one of the fifteen signal kinds requires its required fields, rejects

@@ -42,9 +42,9 @@ use hares_types::Warning;
 use validation::{ValidationError, validate_building_ranges, validate_hpxml_schema_node};
 
 pub use building::{
-    Boundary, BoundaryType, Building, DuctLocation, DuctSystem, DuctType, MaterialLayer,
-    MultipleConditionedZones, ShieldingOfHome, Site, SiteType, Window, WindowHeight, Zone,
-    ZoneType, read_site,
+    Boundary, BoundaryType, Building, DefrostModelType, DuctLocation, DuctSystem, DuctType,
+    MaterialLayer, MultipleConditionedZones, ShieldingOfHome, Site, SiteType, Window, WindowHeight,
+    Zone, ZoneType, read_site,
 };
 pub use data_patches::HpxmlDataPatches;
 pub use electric_panels::ElectricPanel;

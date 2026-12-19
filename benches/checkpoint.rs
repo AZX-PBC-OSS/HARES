@@ -35,8 +35,20 @@ use std::time::Duration;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use hares_core::DwellingCheckpoint;
 
+/// Place the checkpoint benchmark's temp files on RAM-backed `/dev/shm` when
+/// available on Linux so repeated `fs::write` + atomic `fs::rename` cycles
+/// inside the timed loop measure checkpoint serialization and VFS overhead
+/// without disk journal flush stalls on cloud CI runners.
+fn checkpoint_bench_dir() -> tempfile::TempDir {
+    #[cfg(target_os = "linux")]
+    if let Ok(dir) = tempfile::tempdir_in("/dev/shm") {
+        return dir;
+    }
+    tempfile::tempdir().expect("benchmark directory")
+}
+
 fn bench_checkpoint(c: &mut Criterion) {
-    let temp = tempfile::tempdir().expect("benchmark directory");
+    let temp = checkpoint_bench_dir();
     let dir = temp.path();
     let mut group = c.benchmark_group("checkpoint");
     group.sample_size(10);

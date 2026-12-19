@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::hvac::heat_pump::defrost::{DefrostControl, DefrostStrategy};
+use crate::hvac::heat_pump::heater::defrost_availability::HpCurveSelection;
 
 /// Variable-speed defrost power uses the pre-defrost request and selected
 /// operating point even when the post-defrost ceiling clips delivered heat.
@@ -191,6 +192,86 @@ fn variable_speed_ideal_continuous_resistive_defrost_zero_coil_closes_request() 
             (element_heat_w - 1_000.0 * tf * rtf * 0.5).abs() < 1e-6,
             "{control:?}: published RTF must reconcile the delivered element heat"
         );
+    }
+}
+
+/// Variable-speed preview and commit share the selected curve bracket and
+/// pre-defrost power basis in both active and inactive defrost weather.
+#[test]
+fn variable_speed_preview_motor_power_matches_commit() {
+    for control in [
+        DefrostControl::Timed,
+        DefrostControl::OnDemand,
+        DefrostControl::Disabled,
+    ] {
+        for strategy in [DefrostStrategy::ReverseCycle, DefrostStrategy::Resistive] {
+            for outdoor_c in [-5.0, 8.0] {
+                let cfg = variable_speed_heating_config_with(|typed| {
+                    typed.common.fan_power_w = Some(0.0);
+                    typed.defrost.control = control;
+                    typed.defrost.strategy = strategy;
+                    typed.defrost.defrost_discrete_cycle = false;
+                    if strategy == DefrostStrategy::Resistive {
+                        typed.defrost.resistive_defrost_capacity_w = 1_000.0;
+                        typed.defrost.resistive_defrost_zone_fraction = 0.5;
+                    }
+                });
+                let mut env = make_env(18.0, 900);
+                env.weather.outdoor_temp_c = outdoor_c;
+                env.weather.outdoor_humidity_ratio = 0.004;
+                let mut eq = ASHPHeater::new(cfg.clone());
+                eq.init(&cfg, &env).unwrap();
+                let request_w = 4_000.0;
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: request_w,
+                    degraded: false,
+                })
+                .unwrap();
+                eq.update_control(&env);
+
+                let zone_temp_c = env.zones[0].temperature_c;
+                let gross_request_w = eq.core.hvac.pre_dse_capacity_w(request_w);
+                let source_temp_c = eq.core.source_temp.compute(&env);
+                let (selection, ceiling_w) = eq.core.hvac.curve_corrected_selection(
+                    true,
+                    gross_request_w,
+                    zone_temp_c,
+                    source_temp_c,
+                    1.0,
+                );
+                let point = eq.core.hp_available_operating_point(
+                    &env,
+                    HpCurveSelection {
+                        curve_capacity_w: ceiling_w,
+                        stage_capacity_w: eq
+                            .core
+                            .stage_nominal_capacity_w(selection.speed_index, selection.speed_frac),
+                        speed_index: selection.speed_index,
+                        speed_frac: selection.speed_frac,
+                        zone_temp_c,
+                        selected_plr: Some(selection.part_load_ratio),
+                        discrete_ideal_bracket: false,
+                    },
+                    Some(gross_request_w),
+                );
+                let preview_w = eq.core.step_defrost_delivery(&point).motor_electric_w;
+
+                eq.step(&env, Duration::from_secs(900), &mut make_ports())
+                    .unwrap();
+                let committed_w = eq
+                    .core_output()
+                    .performance
+                    .main_power_w
+                    .expect("the running compressor publishes its power");
+                assert!(committed_w > 0.0);
+                assert_eq!(
+                    preview_w.to_bits(),
+                    committed_w.to_bits(),
+                    "{control:?}/{strategy:?}/OAT={outdoor_c}: preview {preview_w:.9} W \
+                     must match committed {committed_w:.9} W bit-for-bit"
+                );
+            }
+        }
     }
 }
 

@@ -3643,7 +3643,7 @@ fn defrost_config_defaults_to_on_demand_reverse_cycle() {
     assert_eq!(cfg.defrost.strategy, DefrostStrategy::ReverseCycle);
     assert!((cfg.defrost.capacity_reduction_factor - 1.0).abs() < 1e-9);
     assert!((cfg.defrost.defrost_power_w - 0.0).abs() < 1e-9);
-    assert!((cfg.defrost.defrost_time_fraction - 0.058).abs() < 1e-9);
+    assert!((cfg.defrost.defrost_time_fraction - 0.058_333).abs() < 1e-9);
     assert!((cfg.defrost.max_oat_defrost_c - 4.4445).abs() < 1e-4);
     assert_eq!(cfg.defrost.defrost_eir_coeffs, None);
     assert!((cfg.defrost.resistive_defrost_capacity_w - 0.0).abs() < 1e-9);

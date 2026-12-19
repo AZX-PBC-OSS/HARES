@@ -657,8 +657,9 @@ the references' differing scopes.
   (`0.813 + 0.02244·To`, exact at the anchors and by extrapolation), and
   the default EIR curve is the quadratic through the reference's three
   points (1.0 at 8.333 °C, 1.356 at -8.333 °C, 1.785449 at -17 °C).
-  Defrost keeps the E+ on-demand model (constants shared:
-  `heat_pump/constants.rs:7-12`), and the curve machinery already
+  Typed `DefrostConfig::default()` keeps the E+ on-demand model (constants
+  shared: `heat_pump/constants.rs:7-12`), HPXML air-source heat pumps resolve
+  the timed reverse-cycle policy (D-053), and the curve machinery already
   mirrors the E+ CurveManager clamping (`hares-physics`
   `biquadratic.rs:23-30`).
 - **Justification:** OCHRE 0.9.2's default curves
@@ -2887,63 +2888,126 @@ the references' differing scopes.
 
 ---
 
-## D-053: HARES honors `<HeatingCapacityRetention>`; OCHRE ignores the element
+## D-053: HARES honors `<HeatingCapacityRetention>` and the HPXML timed defrost policy; OCHRE ignores both
 
 - **Quantity:** the cold-weather heating capacity curve a declared HPXML
-  `<HeatingCapacityRetention>` fraction/temperature pair implies, and the
-  ideal-mode OnDemand defrost electric draw.
+  `<HeatingCapacityRetention>` fraction/temperature pair implies, the unified
+  reverse-cycle defrost EIR and power-conservation model for both `Timed` and
+  `OnDemand` control, and the HPXML `<DefrostModelType>` policy.
 - **Reference behavior:** OpenStudio-HPXML v1.8.1 `calc_heat_cap_ft_spec`
   (`HPXMLtoOpenStudio/resources/hvac.rb:2348-2370`) builds the capacity
-  curve from the pair with a slope linear in outdoor temperature and zero
-  outdoor-quadratic and indoor-outdoor cross terms, anchored so the curve
-  holds the 47 F rated capacity exactly and hits the declared fraction at
-  the declared temperature. EnergyPlus (`DXCoils.cc:11354, 11501`) meters
-  the on-demand reverse-cycle defrost draw as
-  `0.1528 * (RatedCap / 1.01667) * FractionalDefrostTime * RTF` and scales
-  the coil power by `0.954 * (1 - FractionalDefrostTime)`
-  (`DXCoils.cc:11338`). OCHRE 0.9.2 reads neither
+  curve from the retention pair with a slope linear in outdoor temperature
+  and zero outdoor-quadratic and indoor-outdoor cross terms, anchored so the
+  curve holds the 47 F rated capacity exactly and hits the declared fraction
+  at the declared temperature. EnergyPlus (`Energy+.idd.in:57479, 57635` and
+  `OpenStudio.idd`, whose default is `0.058333`) defaults the
+  `Coil:Heating:DX` timed defrost fraction to `0.058333` (3.5 min/hr), and
+  `DXCoils.cc:11338, 11354, 11484, 11501` applies
+  `0.954 * (1 - FractionalDefrostTime)` to the pre-defrost compressor power
+  while metering the reverse-cycle defrost draw as
+  `DefrostEIRFT * (RatedCap / 1.01667) * FractionalDefrostTime * RTF`, where
+  `DefrostEIRFT` is a standard `Curve:Biquadratic` in `(wb, db)` floored at
+  `15.555 C` (`c0 + c1*wb + c2*wb^2 + c3*db + c4*db^2 + c5*wb*db`).
+  OpenStudio-HPXML sets `Defrosteir = 0.1528` (`hvac.rb:3401`) when no curve
+  is declared. ResStock 2025.1 single-speed heat pump IDFs emit `0.166667`
+  solely because OpenStudio `v3.9.0` `CoilHeatingDXSingleSpeed.cpp:711`
+  hardcodes that value in contradiction of both `Energy+.idd.in` and
+  `OpenStudio.idd` (default `0.058333`), while `CoilHeatingDXMultiSpeed`
+  emits `0.058333`; HARES follows the EnergyPlus/OpenStudio IDD default and
+  callers matching those single-speed IDFs can set
+  `defrost_time_fraction = 0.166667` explicitly. OCHRE 0.9.2 reads neither
   `<HeatingCapacityRetention>` nor `<HeatingCapacity17F>`: its own shipped
-  `defaults/Input Files/bldg0112631-up11.xml:1310` declares a retention
-  pair the parser never reads, and its defrost path applies the cycling
-  ratio `0.954 / 0.875` to the pre-defrost capacity rather than the
-  EnergyPlus input-power multiplier (`Equipment/HVAC.py:1150, 1172`).
-- **HARES behavior (since this change):** both retention forms narrow to
-  one anchor and re-anchor the heating capacity biquadratic to the
+  `defaults/Input Files/bldg0112631-up11.xml:1310` declares a retention pair
+  the parser never reads, its defrost path applies the cycling ratio
+  `0.954 / 0.875` to the post-defrost capacity rather than the EnergyPlus
+  input-power multiplier (`Equipment/HVAC.py:1150, 1172`), and it has no
+  `<DefrostModelType>` policy.
+- **HARES behavior (since this change):** both retention forms narrow to one
+  anchor and re-anchor the heating capacity biquadratic to the
   OpenStudio-HPXML line (a multi-stage ladder as a whole, so the runtime's
-  strictly ascending stage invariant survives), and the ideal-mode
-  OnDemand path uses the EnergyPlus draw and input-power multiplier while
-  the non-ideal OCHRE cycling path keeps its own equations.
+  strictly ascending stage invariant survives). Reverse-cycle defrost uses
+  one `eval_reverse_cycle_defrost_eir` for both `Timed` and `OnDemand`: no
+  configured curve uses the `0.1528` `Defrosteir` scalar (never `1.0`), a
+  configured curve is always evaluated with standard Curve:Biquadratic term
+  ordering and `15.555 C` floors and clamped non-negative, and the inlet
+  wet-bulb is solved only when the curve reads it (including a continuing
+  discrete event that crosses above `max_oat_defrost_c`). The `OnDemand`
+  continuous power multiplier is `0.954 * (1 - FractionalDefrostTime)`, and
+  a single mode-independent `defrost_power_multiplier` applies to both ideal
+  and non-ideal commit and preview paths: continuous runs use
+  `defrost.power_multiplier`, discrete `OnDemand` uses the bare `0.954`,
+  discrete `Timed` uses `power_multiplier / (1 - time_fraction)` with no
+  upper clamp to `1.0` (and `0.0` at `time_fraction = 1.0`), and `Disabled`
+  uses `1.0`; discrete `Timed` accumulating capacity keeps the physical
+  `(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)` ceiling so a
+  frosted coil never exceeds 100% of frost-free steady capacity (never engaging
+  for `time_fraction <= 0.091`, including the `0.058333` IDD default, and
+  bounding average discrete capacity at `1 - time_fraction` when
+  `capacity_multiplier > 1 - time_fraction` at elevated `time_fraction`).
+  `DefrostConfig::validate` rejects negative or non-finite `defrost_power_w`.
+  HPXML resolution maps an absent or `standard`
+  `<DefrostModelType>` on `air-to-air` and `mini-split` heat pumps to
+  `Timed + ReverseCycle + 0.058333` with `defrost_eir_coeffs = None`
+  (`0.1528`), fails closed on `advanced` for air-source heat pumps
+  (`air-to-air` and `mini-split`) naming the XML path, `heat pump`, and system
+  id, leaves ground- and water-source heat pumps at `DefrostConfig::default()`
+  (`OnDemand`, for which runtime construction supplies `Disabled` while
+  preserving explicit non-`OnDemand` overrides such as `Timed`),
+  and keeps the typed/programmatic `DefrostConfig::default()` at `OnDemand`.
 - **Justification:** class (a). OpenStudio-HPXML and EnergyPlus are the
-  authoritative upstream references for the HPXML extension and the DX
-  coil defrost; OCHRE's controls-first scope leaves the element unread and
-  keeps its older cycling equations, and HARES follows the deeper
-  reference.
+  authoritative upstream references for the HPXML extension, the DX coil
+  defrost power conservation, and the timed policy; OCHRE's controls-first
+  scope leaves the element unread and keeps its older cycling equations, and
+  HARES follows the deeper reference. The discrete cycle's high-duty
+  `0.166667` tests pin both regimes: below the capacity clamp (`-5 C`,
+  `w = 0.0021`, `M_pwr_acc = 1.043081`) where both heat and power converge to
+  the continuous model, and above the capacity clamp (`-5 C`, `w = 0.0016`,
+  `M_pwr_acc = 1.064951`) where accumulating capacity caps at `1.0` (bounding
+  discrete heat at `1 - time_fraction`) while power still converges.
 - **Measured impact:** the retention-declaring ResStock 2025.1 fixtures
   (`2025.1/bldg0000004/home.xml`, exercised by the committed
   `fleet_mixed_offset` golden manifest and the `resolve_hvac.rs` parser test,
   and `2025.1/bldg0442669/home.xml`, which declares the pair without a
   committed golden manifest) resolve a pivoted cold capacity HARES would
-  otherwise miss. The ASHP-bearing
-  goldens re-captured (`full_year_900s_dst`, `weather_wrap_900s`,
-  `leap_year_february_900s`, `fleet_mixed_offset`); the other eight
-  manifests stay bitwise identical. The 24 h OCHRE parity heating record
-  moved 23.7491 to 24.4770 kWh and the 48 h thermal-trace heating record
-  22.7786 to 23.3257 kWh (the OCHRE side is the vendor's own, unmoved).
+  otherwise miss. The ASHP-bearing goldens re-captured with `git_dirty=false`
+  (`full_year_900s_dst` under `-F dst`, `weather_wrap_900s`,
+  `leap_year_february_900s`, `fleet_mixed_offset`); the other eight manifests
+  stay bitwise identical. Gross consumption moves `fleet_mixed_offset` home 1
+  189.14 to 188.34 kWh (heating COP 1.7362 to 1.7717),
+  `leap_year_february_900s` 162.85 to 162.60 kWh (heating COP 2.0435 to
+  2.0490), `weather_wrap_900s` 232.38 to 229.37 kWh (heating COP 1.7132 to
+  1.7487), and `full_year_900s_dst` 11159.10 to 11090.55 kWh (heating COP
+  1.9764 to 2.0021). The 24 h OCHRE parity HARES heating record moved 24.3788
+  to 22.8496 kWh and the total 45.7862 to 44.2570 kWh; the 48 h thermal-trace
+  HARES heating record moved 23.3257 to 22.4363 kWh (the OCHRE sides are the
+  vendor's own, unmoved). The cz4a per-step diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  with the same physics: zone 1 temperature moves by up to 0.0315 C, zone 1
+  thermal gain rises by up to 829.9 W at step 7, and net electrical draw falls
+  by up to 623.1 W at step 8. All 13 Rust parity fixtures pass without a
+  `RecordedDivergence` change and both Python OCHRE suites pass with zero
+  hidden `OnDemand` overrides. `CHECKPOINT_VERSION` stays `36`,
+  `HEATER_CHECKPOINT_VERSION` stays `8`, `AC_CHECKPOINT_VERSION` stays `7`,
+  and no telemetry key is added.
 - **Pinning tests:**
   `crates/hares-equipment/src/hvac/heat_pump/capacity_retention.rs` (the
   pivot, ladder, and domain tests),
-  `crates/hares-equipment/src/hvac/heat_pump/heater.rs`
-  (`ideal_mode_defrost_clamps_to_post_defrost_ceiling`),
+  `crates/hares-input/src/hpxml/resolve_hvac.rs` (`<HeatingCapacityRetention>`
+  parse and fail-closed tests),
+  `crates/hares-equipment/src/hvac/heat_pump/defrost.rs` (unified curve
+  evaluation, curve ordering and floors, validation, mode truth tables, scalar
+  component breakdown),
   `crates/hares-equipment/src/hvac/heat_pump/heater/tests/defrost_power_tests.rs`
-  (`ideal_mode_frost_triggers_backup_when_available_capacity_drops_below_the_request`,
-  `ideal_mode_on_demand_defrost_uses_the_energyplus_input_power_multiplier`,
-  `ideal_mode_zero_backup_residual_canonicalizes_to_heating_hp`),
-  `crates/hares-input/src/hpxml/resolve_hvac.rs` (the retention parse and
-  fail-closed tests), `crates/hares-core/tests/hvac_continuous_resolution.rs`
-  (the assembled proof), `tests/python/test_ochre_parity.py` and
+  (fine vs coarse convergence, high-duty unclamped de-averaging, preview and
+  commit equality),
+  `crates/hares-input/src/hpxml/resolve_hvac/tests/defrost_tests.rs` (policy,
+  fail-closed advanced, autosize rebuild, parameter round trips),
+  `crates/hares-core/tests/hvac_continuous_resolution.rs`
+  (`ashp_ideal_defrost_derates_capacity_and_fires_backup_with_energyplus_power`,
+  `autosized_hpxml_ashp_resolves_timed_reverse_cycle_defrost_and_resumes_from_checkpoint`),
+  `tests/python/test_ochre_parity.py` and
   `tests/python/test_thermal_trace.py` (the measured records), and
   `frame_golden compare-all` (default and `-F dst`).
-
 ---
 
 ## D-054: Ideal-mode discrete multi-stage DX blends stages extensively; OCHRE forbids discrete selectors in ideal mode

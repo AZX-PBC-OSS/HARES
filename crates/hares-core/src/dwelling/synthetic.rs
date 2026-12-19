@@ -1866,6 +1866,7 @@ pub(crate) fn build_synthetic_building(
             .geometry
             .mass_multiplier
             .unwrap_or(hares_envelope::boundary_rc::TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT),
+        defrost_model_type: None,
         hvac_deadband_c: config.hvac.deadband_c,
         climate_zone_iecc: None,
         soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
