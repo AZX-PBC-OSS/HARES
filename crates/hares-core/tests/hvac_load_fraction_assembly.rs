@@ -31,15 +31,23 @@ use std::sync::Arc;
 use chrono::{Duration, TimeZone};
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_core::actor::Actor;
-use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
+use hares_core::{Dwelling, DwellingBlueprintBuilder, DwellingConfig, DwellingSettings};
+use hares_envelope::humidity_solver::HumiditySolverConfig;
 use hares_equipment::{
     ElectricBaseboardConfig, EquipmentConfig, EquipmentRegistry, HvacSetpointConfig,
-    IdealHvacConfig,
+    IdealHvacConfig, RoomAcConfig,
 };
 use hares_input::{
     DefaultsSource, InputSource, SimulationConfig, SiteLocationOverride, WeatherInput,
 };
-use hares_types::{ControlSignal, CoreOutput, EnvironmentState, HaresError, TelemetryField};
+use hares_physics::air_properties::moist_air_density_kg_m3;
+use hares_physics::constants::{
+    CP_DRY_AIR_KJ_KG_K, CP_WATER_VAPOUR_KJ_KG_K, KJ_TO_J, LATENT_HEAT_VAPORISATION_0C_J_KG,
+};
+use hares_physics::psychrometrics::humidity_ratio_from_tdp;
+use hares_types::{
+    ControlSignal, CoreOutput, EnvironmentState, HaresError, TelemetryField, ZoneId, ZoneState,
+};
 
 mod common;
 #[path = "../../../tests/support/denver_offset.rs"]
@@ -354,6 +362,123 @@ fn assert_scales_by(partial: f64, full: f64, fraction: f64, surface: &str) {
         "the {fraction} load fraction must scale '{surface}': \
          full={full}, partial={partial}, ratio={ratio}"
     );
+}
+
+/// Supply-air temperature of the virtual residual ideal cooling coil [C].
+const RESIDUAL_IDEAL_SUPPLY_TEMP_C: f64 = 10.0;
+
+/// Expected latent power [W] of a residual ideal cooling request condensing
+/// against a `10 C` supply air, derived independently from the psychrometric
+/// constants the moisture solver uses.
+fn expected_residual_latent_w(
+    q_residual_sens_w: f64,
+    zone_temp_c: f64,
+    zone_humidity_ratio: f64,
+    pressure_pa: f64,
+) -> f64 {
+    assert!(
+        q_residual_sens_w < 0.0,
+        "residual cooling request must be negative: {q_residual_sens_w}"
+    );
+    let delta_t_c = zone_temp_c - RESIDUAL_IDEAL_SUPPLY_TEMP_C;
+    let w_sat_supply = humidity_ratio_from_tdp(RESIDUAL_IDEAL_SUPPLY_TEMP_C, pressure_pa);
+    assert!(
+        delta_t_c > 0.0 && zone_humidity_ratio > w_sat_supply,
+        "the cooling residual must condense: T={zone_temp_c}, W={zone_humidity_ratio}, \
+         W_sat={w_sat_supply}"
+    );
+    let cp_moist_j_kg_k =
+        (CP_DRY_AIR_KJ_KG_K + zone_humidity_ratio * CP_WATER_VAPOUR_KJ_KG_K) * KJ_TO_J;
+    let supply_mass_flow_kg_s = (-q_residual_sens_w) / (cp_moist_j_kg_k * delta_t_c);
+    -supply_mass_flow_kg_s * (zone_humidity_ratio - w_sat_supply) * LATENT_HEAT_VAPORISATION_0C_J_KG
+}
+
+/// The thermal domain's moisture coupling payload for `zone`:
+/// `(latent_w, m_dot_inf_kg_s, w_outdoor)`. The five-float record layout is
+/// `[zone_id, latent_w, m_dot_inf_kg_s, w_outdoor, energy_balance_residual_w]`.
+fn thermal_moisture_coupling(dwelling: &Dwelling, zone: ZoneId) -> (f64, f64, f64) {
+    let update = dwelling
+        .latest_env()
+        .domains
+        .thermal
+        .get()
+        .expect("the thermal domain update is present after a step");
+    let payload = update
+        .custom_payload
+        .as_ref()
+        .expect("the thermal domain carries its moisture coupling payload");
+    payload
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .find_map(|record| {
+            (record[0] == f64::from(zone.0)).then_some((record[1], record[2], record[3]))
+        })
+        .unwrap_or_else(|| panic!("the thermal payload carries zone {}", zone.0))
+}
+
+/// The humidity ratio the explicit or semi-implicit moisture solver commits
+/// for a step with the given total thermal latent input.
+fn expected_zone_humidity_after_step(
+    pre_zone: &ZoneState,
+    post_temp_c: f64,
+    pressure_pa: f64,
+    dt_s: f64,
+    total_latent_w: f64,
+    m_dot_inf_kg_s: f64,
+    w_outdoor: f64,
+) -> f64 {
+    let w_old = pre_zone.humidity_ratio;
+    let config = HumiditySolverConfig::default();
+    let rho_air = moist_air_density_kg_m3(pressure_pa, post_temp_c, w_old);
+    let m_eff = rho_air * pre_zone.volume_m3 * config.moisture_buffering_multiplier;
+    let c_eff = config.h_fg_j_kg * m_eff;
+    if m_dot_inf_kg_s > 0.0 {
+        let alpha = m_dot_inf_kg_s * dt_s / m_eff;
+        let q_inf_latent_w = m_dot_inf_kg_s * config.h_fg_j_kg * (w_outdoor - w_old);
+        let q_other_w = total_latent_w - q_inf_latent_w;
+        (w_old + alpha * w_outdoor + dt_s / c_eff * q_other_w) / (1.0 + alpha)
+    } else {
+        w_old + total_latent_w * dt_s / c_eff
+    }
+}
+
+/// A synthetic single-zone dwelling with one partial-fraction Room AC and a
+/// controlled infiltration rate, so the first cooling step's moisture balance
+/// exercises either the explicit (`ach = 0`) or semi-implicit (`ach > 0`)
+/// moisture solver branch without other latent sources.
+fn synthetic_partial_room_ac_dwelling(infiltration_ach: f64) -> (tempfile::TempDir, Dwelling) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("home.toml");
+    let toml = common::synthetic_dwelling_toml(0, 3600, None)
+        .replace("outdoor_temp_c = 20.0", "outdoor_temp_c = 24.0")
+        .replace("dew_point_c = 10.0", "dew_point_c = 16.0")
+        .replace(
+            "[infiltration]\nach = 0.0",
+            &format!("[infiltration]\nach = {infiltration_ach}"),
+        );
+    std::fs::write(&path, toml).expect("the synthetic home writes");
+    let mut dwelling = Dwelling::from_toml_config(&path).expect("the synthetic home builds");
+    let room_ac: RoomAcConfig = serde_json::from_value(serde_json::json!({
+        "zone_id": 1,
+        "capacity_w": 8_000.0,
+        "eir": 0.33,
+        "fraction_load_served": 0.4,
+        "setpoint": {"heating_setpoint_c": 15.0, "cooling_setpoint_c": 22.0}
+    }))
+    .expect("the Room AC typed config deserializes");
+    let config = EquipmentConfig::from_typed("Room AC".to_string(), "Room AC".to_string(), room_ac)
+        .expect("the Room AC config builds");
+    let mut equipment = EquipmentRegistry::new()
+        .create("Room AC", config.clone())
+        .expect("the Room AC creates");
+    equipment
+        .init(&config, dwelling.latest_env())
+        .expect("the Room AC initializes");
+    dwelling
+        .add_equipment(equipment)
+        .expect("the Room AC joins the roster");
+    (dir, dwelling)
 }
 
 /// A January step built from a partial `FractionHeatLoadServed` delivers
@@ -1387,6 +1512,8 @@ fn partial_fraction_room_ac_conserves_served_cooling_and_moisture() {
         .expect("the partial-fraction dwelling builds");
 
     for _ in 0..24 {
+        let pre_full = full.latest_env().zones[0].clone();
+        let pre_partial = partial.latest_env().zones[0].clone();
         full.step().expect("the full-fraction dwelling steps");
         partial.step().expect("the partial-fraction dwelling steps");
         let full_electric = electric_w(&full, "Room AC");
@@ -1394,6 +1521,10 @@ fn partial_fraction_room_ac_conserves_served_cooling_and_moisture() {
             continue;
         }
 
+        assert_eq!(
+            pre_full, pre_partial,
+            "the twin dwellings must enter their first active cooling step from the same state"
+        );
         let full_flows = core_output(&full, "Room AC");
         let partial_flows = core_output(&partial, "Room AC");
         let full_thermal = full_flows
@@ -1471,9 +1602,470 @@ fn partial_fraction_room_ac_conserves_served_cooling_and_moisture() {
             "the partial Room AC's coil COP must not be inflated: \
              full={full_cop}, partial={partial_cop}"
         );
+
+        // The unserved 0.6 share condenses against the 10 C ideal supply air:
+        // its sensible share is the unserved fraction of the full solved load
+        // and its latent share removes exactly the moisture the moisture
+        // solver attributes to it, without double counting the served coil.
+        let residual_sensible_w = partial
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w;
+        assert!(
+            residual_sensible_w < 0.0,
+            "the partial cooling residual must deliver sensible cooling: \
+             residual={residual_sensible_w}"
+        );
+        let expected_residual_sensible_w = 0.6 * (full_sensible + full_latent);
+        assert!(
+            (residual_sensible_w - expected_residual_sensible_w).abs()
+                <= 1e-9 * expected_residual_sensible_w.abs(),
+            "the residual sensible share must be the unserved 0.6 of the solved coil load: \
+             residual={residual_sensible_w}, expected={expected_residual_sensible_w}"
+        );
+        let pressure_pa = partial.latest_env().weather.pressure_pa();
+        let residual_latent_w = expected_residual_latent_w(
+            residual_sensible_w,
+            pre_partial.temperature_c,
+            pre_partial.humidity_ratio,
+            pressure_pa,
+        );
+        assert!(
+            residual_latent_w < 0.0,
+            "the residual sensible cooling must condense moisture: \
+             latent={residual_latent_w}"
+        );
+
+        // Derive the non-HVAC latent power (occupants, appliances, and the
+        // thermal domain's infiltration coupling) from the full-fraction
+        // twin's own moisture balance, then predict the partial twin's
+        // committed humidity ratio from its served coil latent plus the
+        // residual condensation. Both twins share the same non-HVAC sources
+        // on this step, so a missing residual latent would break the match.
+        let dt_s = partial.latest_env().time_step_secs();
+        let (full_payload_latent_w, full_m_dot_inf, full_w_outdoor) =
+            thermal_moisture_coupling(&full, ZoneId(1));
+        let (partial_payload_latent_w, partial_m_dot_inf, partial_w_outdoor) =
+            thermal_moisture_coupling(&partial, ZoneId(1));
+        assert!(
+            partial_m_dot_inf > 0.0,
+            "the ResStock home must exercise the semi-implicit moisture branch"
+        );
+        let config = HumiditySolverConfig::default();
+        let full_zone_after = &full.latest_env().zones[0];
+        let full_rho = moist_air_density_kg_m3(
+            pressure_pa,
+            full_zone_after.temperature_c,
+            pre_full.humidity_ratio,
+        );
+        let full_m_eff = full_rho * pre_full.volume_m3 * config.moisture_buffering_multiplier;
+        let full_c_eff = config.h_fg_j_kg * full_m_eff;
+        let full_alpha = full_m_dot_inf * dt_s / full_m_eff;
+        let full_q_inf_latent_w =
+            full_m_dot_inf * config.h_fg_j_kg * (full_w_outdoor - pre_full.humidity_ratio);
+        let full_total_latent_w = ((full_zone_after.humidity_ratio * (1.0 + full_alpha)
+            - pre_full.humidity_ratio
+            - full_alpha * full_w_outdoor)
+            * full_c_eff
+            / dt_s)
+            + full_q_inf_latent_w;
+        let common_non_hvac_latent_w = full_total_latent_w - full_latent - full_payload_latent_w;
+
+        let partial_zone_after = &partial.latest_env().zones[0];
+        let partial_served_latent_w = partial_flows
+            .flows
+            .latent_cooling_w
+            .expect("the partial Room AC publishes latent cooling");
+        let total_latent_with_residual_w = partial_served_latent_w
+            + residual_latent_w
+            + partial_payload_latent_w
+            + common_non_hvac_latent_w;
+        let predicted_humidity_ratio = expected_zone_humidity_after_step(
+            &pre_partial,
+            partial_zone_after.temperature_c,
+            pressure_pa,
+            dt_s,
+            total_latent_with_residual_w,
+            partial_m_dot_inf,
+            partial_w_outdoor,
+        );
+        assert!(
+            (partial_zone_after.humidity_ratio - predicted_humidity_ratio).abs() < 1e-10,
+            "the partial cooling step must conserve the residual's moisture removal: \
+             actual={}, predicted={}, residual_latent={residual_latent_w}",
+            partial_zone_after.humidity_ratio,
+            predicted_humidity_ratio
+        );
+        let predicted_without_residual_ratio = expected_zone_humidity_after_step(
+            &pre_partial,
+            partial_zone_after.temperature_c,
+            pressure_pa,
+            dt_s,
+            total_latent_with_residual_w - residual_latent_w,
+            partial_m_dot_inf,
+            partial_w_outdoor,
+        );
+        assert!(
+            (partial_zone_after.humidity_ratio - predicted_without_residual_ratio).abs() > 1e-6,
+            "omitting the residual latent share must visibly break the moisture balance: \
+             actual={}, without_residual={predicted_without_residual_ratio}",
+            partial_zone_after.humidity_ratio
+        );
         return;
     }
     panic!("the full-fraction Room AC must draw power over the July day");
+}
+
+/// The cooling residual is a phase-level virtual contribution, not part of
+/// the next thermal equipment's observed step. The idle baseboard steps after
+/// the Room AC, so its observed thermal contribution must be empty rather than
+/// carrying the residual's sensible and latent heat.
+#[cfg(feature = "observe")]
+#[test]
+fn cooling_residual_is_not_attributed_to_the_next_equipment_observation() {
+    let (_dir, mut dwelling) = synthetic_partial_room_ac_dwelling(0.0);
+    let config = EquipmentConfig::from_typed(
+        "Idle Baseboard".to_string(),
+        "Electric Baseboard".to_string(),
+        ElectricBaseboardConfig {
+            zone_id: Some(1),
+            capacity_w: 5_000.0,
+            eir: 1.0,
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: Some(5.0),
+                cooling_setpoint_c: Some(35.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("the idle baseboard config builds");
+    let mut baseboard = EquipmentRegistry::new()
+        .create("Electric Baseboard", config.clone())
+        .expect("the idle baseboard creates");
+    baseboard
+        .init(&config, dwelling.latest_env())
+        .expect("the idle baseboard initializes");
+    dwelling
+        .add_equipment(baseboard)
+        .expect("the idle baseboard joins the roster");
+
+    dwelling.enable_observer(1);
+    dwelling
+        .step()
+        .expect("the observed partial cooling step runs");
+    let residual_sensible_w = dwelling
+        .thermal_solver()
+        .component_gains()
+        .residual_ideal_hvac_w;
+    assert!(
+        residual_sensible_w < 0.0,
+        "the observed step must inject a sensible cooling residual: {residual_sensible_w}"
+    );
+    let snapshots = dwelling.drain_observations();
+    let equipment = &snapshots[0]
+        .phases
+        .post_thermal_equipment
+        .as_ref()
+        .expect("the thermal phase is captured")
+        .equipment;
+    let baseboard_observation = equipment
+        .iter()
+        .find(|observation| observation.name == "Idle Baseboard")
+        .expect("the idle baseboard is observed after the Room AC");
+    assert!(
+        baseboard_observation.contribution.thermal.is_empty(),
+        "the cooling residual leaked into the next equipment observation: {:?}",
+        baseboard_observation.contribution.thermal
+    );
+}
+
+/// Both `HumiditySolver` branches - the explicit no-infiltration branch and
+/// the semi-implicit infiltration-coupled branch - conserve the residual
+/// cooling latent exactly: the zone moisture change matches the served coil's
+/// latent plus the `10 C` residual condensation with no double counting, and
+/// omitting the residual share would materially change the result.
+#[test]
+fn partial_cooling_residual_conserves_moisture_in_both_humidity_solver_branches() {
+    for (infiltration_ach, expects_semi_implicit) in [(0.0, false), (0.5, true)] {
+        let (_dir, mut dwelling) = synthetic_partial_room_ac_dwelling(infiltration_ach);
+        let pre_zone = dwelling.latest_env().zones[0].clone();
+        let pressure_pa = dwelling.latest_env().weather.pressure_pa();
+        let dt_s = dwelling.latest_env().time_step_secs();
+
+        dwelling.step().expect("the partial cooling dwelling steps");
+
+        let ac_latent_w = core_output(&dwelling, "Room AC")
+            .flows
+            .latent_cooling_w
+            .expect("the Room AC publishes latent cooling");
+        assert!(
+            ac_latent_w < 0.0,
+            "the served Room AC must condense moisture: latent={ac_latent_w}"
+        );
+        let residual_sensible_w = dwelling
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w;
+        assert!(
+            residual_sensible_w < 0.0,
+            "the partial cooling residual must deliver sensible cooling: \
+             residual={residual_sensible_w}"
+        );
+        let residual_latent_w = expected_residual_latent_w(
+            residual_sensible_w,
+            pre_zone.temperature_c,
+            pre_zone.humidity_ratio,
+            pressure_pa,
+        );
+        assert!(
+            residual_latent_w < 0.0,
+            "the residual sensible cooling must condense moisture: \
+             latent={residual_latent_w}"
+        );
+
+        let (payload_latent_w, m_dot_inf_kg_s, w_outdoor) =
+            thermal_moisture_coupling(&dwelling, ZoneId(1));
+        assert_eq!(
+            m_dot_inf_kg_s > 0.0,
+            expects_semi_implicit,
+            "infiltration {infiltration_ach} ACH must select the expected moisture branch: \
+             m_dot_inf={m_dot_inf_kg_s}"
+        );
+        let post_zone = &dwelling.latest_env().zones[0];
+        let total_latent_w = ac_latent_w + residual_latent_w + payload_latent_w;
+        let expected_humidity_ratio = expected_zone_humidity_after_step(
+            &pre_zone,
+            post_zone.temperature_c,
+            pressure_pa,
+            dt_s,
+            total_latent_w,
+            m_dot_inf_kg_s,
+            w_outdoor,
+        );
+        let w_sat = humidity_ratio_from_tdp(post_zone.temperature_c, pressure_pa);
+        assert!(
+            expected_humidity_ratio > 0.0 && expected_humidity_ratio < w_sat,
+            "the expected moisture state must sit inside the physical clamp range"
+        );
+        assert!(
+            (post_zone.humidity_ratio - expected_humidity_ratio).abs() < 1e-11,
+            "infiltration {infiltration_ach} ACH must conserve the residual latent: \
+             actual={}, expected={expected_humidity_ratio}, residual_latent={residual_latent_w}",
+            post_zone.humidity_ratio
+        );
+        let without_residual = expected_zone_humidity_after_step(
+            &pre_zone,
+            post_zone.temperature_c,
+            pressure_pa,
+            dt_s,
+            total_latent_w - residual_latent_w,
+            m_dot_inf_kg_s,
+            w_outdoor,
+        );
+        assert!(
+            (post_zone.humidity_ratio - without_residual).abs() > 1e-6,
+            "infiltration {infiltration_ach} ACH: omitting the residual latent must change \
+             the zone moisture materially: actual={}, without_residual={without_residual}",
+            post_zone.humidity_ratio
+        );
+    }
+}
+
+/// The residual reads psychrometric state and writes moisture by `ZoneId`,
+/// not by positional coincidence between the environment and port vectors.
+/// An attic-only thermal declaration puts Zone 2 before the conditioned zone
+/// in the port table, while the environment keeps its canonical zone order.
+#[test]
+fn cooling_residual_uses_served_zone_state_across_port_and_environment_ordering() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let edited = base
+        .replace(
+            "<FractionCoolLoadServed>1.0</FractionCoolLoadServed>",
+            "<FractionCoolLoadServed>0.4</FractionCoolLoadServed>",
+        )
+        .replace(
+            "<SetpointTempCoolingSeason>78.0</SetpointTempCoolingSeason>",
+            "<SetpointTempCoolingSeason>60.0</SetpointTempCoolingSeason>",
+        )
+        .replace(
+            "<AirLeakage>3.0</AirLeakage>",
+            "<AirLeakage>0.0</AirLeakage>",
+        );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("home.xml");
+    std::fs::write(&path, edited).expect("the partial-cooling HPXML writes");
+    let config = config(
+        &path,
+        7,
+        20,
+        0,
+        24,
+        Some(serde_json::json!({
+            "Air Conditioner": {"duct": {"dse_cool": 1.0, "duct_zone_id": null}}
+        })),
+    );
+    let mut baseline = Dwelling::from_config(config.clone()).expect("the baseline dwelling builds");
+    let mut builder =
+        DwellingBlueprintBuilder::from_config(config).expect("the reordered blueprint builds");
+
+    let names = builder
+        .equipment_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let specs = names
+        .into_iter()
+        .map(|name| {
+            builder
+                .remove_equipment(&name)
+                .expect("the original equipment leaves the blueprint")
+        })
+        .collect::<Vec<_>>();
+    let furnace = specs
+        .iter()
+        .position(|spec| spec.effective_instance_name() == "Gas Furnace")
+        .expect("the host furnace is present");
+    let mut attic = specs[furnace].clone();
+    attic.name = "Electric Baseboard".to_string();
+    attic.instance_name = Some("Attic Baseboard".to_string());
+    attic.parameters.clear();
+    attic.typed_overrides.clear();
+    attic.zip_params = None;
+    attic.distribution_system_idref = None;
+    attic.primary_role = None;
+    attic.hvac_sequence_rank = None;
+    attic.heating_setpoint_source = None;
+    attic.typed_config = Some(
+        EquipmentConfig::from_typed(
+            "Attic Baseboard".to_string(),
+            "Electric Baseboard".to_string(),
+            ElectricBaseboardConfig {
+                zone_id: Some(2),
+                capacity_w: 5_000.0,
+                eir: 1.0,
+                fraction_load_served: Some(0.0),
+                setpoint: HvacSetpointConfig {
+                    heating_setpoint_c: Some(5.0),
+                    cooling_setpoint_c: Some(35.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("the attic baseboard config builds"),
+    );
+
+    // Zone 2 is declared first and has no humidity port. Zone 1 therefore has
+    // thermal slot 1 but humidity slot 0, while remaining environment zone 0.
+    builder
+        .add_equipment_spec(attic)
+        .expect("the attic-only thermal declaration leads the roster");
+    for spec in specs {
+        builder
+            .add_equipment_spec(spec)
+            .expect("the remaining equipment rejoins in its original order");
+    }
+    let mut reordered = builder.build().expect("the reordered dwelling builds");
+    assert_eq!(
+        reordered
+            .latest_env()
+            .zones
+            .iter()
+            .take(2)
+            .map(|zone| zone.id)
+            .collect::<Vec<_>>(),
+        [ZoneId(1), ZoneId(2)]
+    );
+    let mut thermal_order = Vec::new();
+    let mut humidity_order = Vec::new();
+    for declaration in reordered
+        .equipment()
+        .iter()
+        .flat_map(|equipment| equipment.ports())
+    {
+        let order = match declaration.port_type {
+            hares_types::PortType::Thermal => &mut thermal_order,
+            hares_types::PortType::Humidity => &mut humidity_order,
+            _ => continue,
+        };
+        let zone = declaration.zone.expect("zone ports name a zone");
+        if !order.contains(&zone) {
+            order.push(zone);
+        }
+    }
+    assert_eq!(thermal_order, [ZoneId(2), ZoneId(1)]);
+    assert_eq!(
+        humidity_order,
+        [ZoneId(1)],
+        "Zone 1 must be the only humidity accumulator so thermal slot 1 cannot index it"
+    );
+
+    for _ in 0..24 {
+        let pre_zone = baseline.latest_env().zones[0].clone();
+        let pressure_pa = baseline.latest_env().weather.pressure_pa();
+        baseline.step().expect("the baseline dwelling steps");
+        reordered.step().expect("the reordered dwelling steps");
+
+        let baseline_latent_w = core_output(&baseline, "Air Conditioner")
+            .flows
+            .latent_cooling_w
+            .unwrap_or(0.0);
+        assert_eq!(
+            core_output(&reordered, "Air Conditioner")
+                .flows
+                .latent_cooling_w
+                .unwrap_or(0.0)
+                .to_bits(),
+            baseline_latent_w.to_bits(),
+            "port ordering must not change the real coil's latent delivery"
+        );
+        let baseline_residual_w = baseline
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w;
+        assert_eq!(
+            reordered
+                .thermal_solver()
+                .component_gains()
+                .residual_ideal_hvac_w
+                .to_bits(),
+            baseline_residual_w.to_bits(),
+            "port ordering must not change residual sensible delivery"
+        );
+        for (reordered_zone, baseline_zone) in reordered
+            .latest_env()
+            .zones
+            .iter()
+            .zip(&baseline.latest_env().zones)
+        {
+            assert_eq!(reordered_zone.id, baseline_zone.id);
+            let humidity_delta =
+                (reordered_zone.humidity_ratio - baseline_zone.humidity_ratio).abs();
+            assert!(
+                humidity_delta < 1e-11,
+                "port ordering must not change zone {:?}'s committed moisture: \
+                 reordered={}, baseline={}, delta={humidity_delta}",
+                reordered_zone.id,
+                reordered_zone.humidity_ratio,
+                baseline_zone.humidity_ratio,
+            );
+        }
+
+        if baseline_latent_w < 0.0
+            && baseline_residual_w < 0.0
+            && pre_zone.temperature_c > 10.0 + 1e-5
+            && pre_zone.humidity_ratio > humidity_ratio_from_tdp(10.0, pressure_pa)
+        {
+            let (_, m_dot_inf_kg_s, _) = thermal_moisture_coupling(&reordered, ZoneId(1));
+            assert_eq!(
+                m_dot_inf_kg_s, 0.0,
+                "the comparison must exercise the explicit moisture branch"
+            );
+            return;
+        }
+    }
+    panic!("the July day must produce an active condensing residual");
 }
 
 /// A partial `FractionHeatLoadServed` air-source heat pump assembled from the
