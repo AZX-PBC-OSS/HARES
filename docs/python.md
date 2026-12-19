@@ -1682,6 +1682,62 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-18: OpenStudio-HPXML v1.9 combined standard `AirFilm` stripping
+  for declared HPXML `AssemblyEffectiveRValue` boundaries, and `FallbackR`
+  material-R stripping. LUT row selection and layer scaling now use the
+  boundary's single-source combined standard `AirFilm` sum (keyed by
+  boundary type, tilt, `FloorOrCeiling`, and exterior adjacency) instead of
+  the legacy two-constant 0.1585 / 0.2642 m²·K/W convention, and
+  `RCPath::FallbackR` strips that same standard sum
+  (`fallback_r = declared - standard_films`). A non-finite declared R
+  fails closed naming the boundary and value; a non-positive remainder
+  fails closed with an error that also names the film sum. Explicit
+  material layers, fenestration Step 1, ISO 13370 slabs, and typed
+  foundation walls are unchanged. All 12 committed golden manifests were re-captured against
+  `429e335bb`; every manifest moved, with no unchanged golden:
+  `consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`,
+  `resstock_2025_fleet`, and `weather_wrap_900s`. Representative
+  movements: `full_year_hourly` heating `8340.4168` to `8336.5312 kWh`,
+  cooling `622.5279` to `622.1355 kWh`, opaque conduction `-3270.4090` to
+  `-3267.6087 kWh`, and gross consumption `9244.2059` to `9243.8714 kWh`;
+  `full_year_900s_dst` heating `10185.5814` to `10183.6394 kWh`, cooling
+  `414.7206` to `426.2191 kWh`, gross consumption `11413.9896` to
+  `11417.0133 kWh`, cooling COP `1.0457` to `1.0648`, comfort hours
+  `8679.5` to `8676.75`, and unmet load hours `80.5` to `83.25`;
+  `consumer_shape_900s` heating `2247.4414` to `2354.3086 kWh`, cooling
+  `3358.0484` to `3299.0977 kWh`, comfort hours `8672` to `8683`, and
+  unmet load hours `88` to `77`; `fleet_mixed_offset` heating `924.0768`
+  to `923.0790` (home 0), `68.0764` to `68.2969` (home 1, comfort `164`
+  to `165` hours and unmet `4` to `3`), and `84.7411` to `89.0479 kWh`
+  (home 2); `fleet_same_offset_300s` heating on all three homes
+  `49.0198` to `48.9412`, `42.8468` to `42.7864`, and `37.7826` to
+  `37.7170 kWh`; `economizer_shoulder_season` heating `226.5454` to
+  `226.4278 kWh` and cooling `21.7195` to `21.7280 kWh`;
+  `der_pv_battery_900s` cooling `2.5791` to `2.5788 kWh`;
+  `der_pv_battery_ev_900s` heating `8.0941` to `8.0905 kWh` and cooling
+  `20.1920` to `20.1678 kWh`; `leap_year_february_900s` heating
+  `195.7125` to `195.6431 kWh`; `month_boundary_billing_3600s` heating
+  `679.6496` to `679.3453 kWh`; `weather_wrap_900s` heating `288.2655`
+  to `288.0992 kWh` and gross consumption `239.5919` to `239.6346 kWh`;
+  and `resstock_2025_fleet` kept its metrics bitwise unchanged while its
+  aggregate product columns (indoor temperature, electric and reactive
+  power, cooling, water heating, and unmet load) moved. All 13 Rust parity
+  fixtures pass their 70 derived checks with no tolerance or reference
+  change (the `resstock_bldg0112631_24h` recorded pair moved within its
+  unchanged 2% record: `59.3228` to `59.4227 kWh` HVAC energy and
+  `13.3640` to `13.5399 kWh` annual water-heater energy), and Python OCHRE
+  parity passes with 64 passed and the 7 existing declared xfails (24 h
+  HARES heating `24.4770` to `24.4715 kWh` and total `46.8344` to
+  `46.8289 kWh`, water heating `11.3668` unchanged, all within the 2%
+  records). All 10 active BESTEST cases are 0-ULP bitwise unchanged and
+  pinned in `tests/bestest/mod.rs`; `CHECKPOINT_VERSION` stays at `36`.
+  See `docs/PHYSICS_DECISIONS.md`, "The standard AirFilm table is the
+  single source for declared assembly R stripping", and
+  `docs/alignment/DIVERGENCES.md` D-059.
+
 - 2026-12-18: ceiling fan climate cooling-month duty scaling and HPXML
   resolver corrections, plus HPXML PV defaults and the `pv_watts` inverter
   model. Ceiling fan annual energy now resolves `<LabelEnergyUse>` ahead of

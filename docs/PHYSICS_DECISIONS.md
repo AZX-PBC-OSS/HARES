@@ -335,40 +335,45 @@ and keeps the positive-capacity floor while runtime stays in `Standby`.
 For an opaque boundary matched to an envelope LUT row, the declared
 `AssemblyEffectiveRValue` (or the older `RValue`) sets the construction's
 resistance: the row selection is unchanged (the construction and finish
-filters, then the row whose `Assembly R Value` plus the convention films
-is nearest the declared R), and every layer resistance of the matched row
-is then multiplied by `k = (declared R - convention films) / sum(row
-layer resistances)`, so the layers plus the convention films equal the
-declared R exactly. The row's layer capacitances are kept: they are mass,
-not resistance. A declared R between two rows now moves the resolved
-resistance continuously instead of leaving it at the row's until it
-crosses a row boundary - the declared resistance is the boundary's
-resistance, not a staircase over it. The envelope scales compose after
-it: a layer's resolved resistance is the row's times `k` times
-`opaque_r_scale`, its capacitance the row's times `thermal_mass_scale`.
+filters, then the row whose `Assembly R Value` plus the computed
+OpenStudio-HPXML v1.9 standard `AirFilm` sum is nearest the declared R),
+and every layer resistance of the matched row is then multiplied by
+`k = (declared R - standard films) / sum(row layer resistances)`, so the
+layers plus the standard films equal the declared R exactly. The row's
+layer capacitances are kept: they are mass, not resistance. A declared R
+between two rows now moves the resolved resistance continuously instead
+of leaving it at the row's until it crosses a row boundary - the declared
+resistance is the boundary's resistance, not a staircase over it. The
+envelope scales compose after it: a layer's resolved resistance is the
+row's times `k` times `opaque_r_scale`, its capacitance the row's times
+`thermal_mass_scale`.
 
-The films in the equation are the row-selection convention's films (the
-constants the LUT's row match adds to the row's assembly R: 0.1585
-m²·K/W for walls and roofs, 0.2642 m²·K/W for floor/ceiling boundaries),
-because that is the convention the declared R speaks: HPXML's assembly
-R-value includes the standard films, and the row selection already
-measures both the row and the declaration against the same constants.
-HARES's own film resistances are convection-only (the radiative part
-rides the interior LWR network), and their weather-computed sums exceed
-legitimate declared assembly R values - an uninsulated roof at R-2.3 IP
-(0.405 m²·K/W) sits below its convection-only film sum on the reference
-corpus - so the network's films cannot be the measure of either the
-scaling or the error below. The boundary's total conduction resistance is
-the declared R in the declaration's convention plus the film-convention
-difference.
+The films in the equation are the boundary's single-source combined
+standard `AirFilm` sum, keyed by its actual boundary type, tilt,
+`FloorOrCeiling`, and exterior adjacency (see "The standard AirFilm table
+is the single source for declared assembly R stripping" below), because
+that is the convention the declared R speaks: HPXML's assembly R-value
+includes the standard films. HARES's own film resistances are
+convection-only (the radiative part rides the interior LWR network), and
+their weather-computed sums exceed legitimate declared assembly R values -
+an uninsulated roof at R-2.3 IP (0.405 m²·K/W) sits below its
+convection-only film sum on the reference corpus - so the network's films
+cannot be the measure of either the scaling or the error below. The
+boundary's total conduction resistance is the declared R in the
+declaration's convention plus the film-convention difference. The legacy
+`convention_films` two-constant OCHRE wrapper (0.1585 m²·K/W for walls and
+roofs, 0.2642 m²·K/W for floor/ceiling boundaries) remains only for the
+compatibility `lookup` and `lookup_with_policy` callers; production
+assembly uses `lookup_with_standard_films`.
 
-A declared R at or below the convention film sum leaves no material
+A declared R at or below the standard film sum leaves no material
 resistance: it is a construction error naming the boundary, the declared
 R and the film sum. The clamp the old code applied
 (`(r - r_film_int - r_film_ext).max(1e-6)`) would otherwise scale the LUT
-layers to almost no resistance without a word. Slab boundaries (the
-ISO 13370 ground model), boundaries with explicit material layers and
-boundaries without a declared R are unchanged.
+layers or the `FallbackR` resistor to almost no resistance without a word.
+Slab boundaries (the ISO 13370 ground model), boundaries with explicit
+material layers, fenestration, typed foundation walls and boundaries
+without a declared R are unchanged.
 
 OCHRE uses the LUT row as is: the declared `AssemblyEffectiveRValue`
 selects the row (`get_boundary_rc_values`, the nearest-row match HARES
@@ -5248,3 +5253,56 @@ under the `dst` feature, `full_year_hourly`, `leap_year_february_900s`,
 `weather_wrap_900s`) stay 0-ULP unchanged. All 13 Rust OCHRE parity
 fixtures and the Python OCHRE parity suite pass with zero regressions and
 no tolerance widening, and `CHECKPOINT_VERSION` stays at `36`.
+
+## The standard AirFilm table is the single source for declared assembly R stripping
+
+The OpenStudio-HPXML v1.9 combined standard `AirFilm` resistance
+(`HPXMLtoOpenStudio/resources/materials.rb`) is the one film convention
+HARES uses when a declared HPXML `AssemblyEffectiveRValue` is turned into
+material resistance. `crates/hares-physics/src/film_coefficients.rs`
+exposes it as `standard_combined_air_film_r(StandardAirFilmBoundary)`,
+keyed by the boundary's actual `AirFilmBoundaryType`, tilt, `FloorOrCeiling`,
+and `exterior_adjacent` flag rather than a `ZoneLabel` or boundary-name
+list. The IP constants are 0.197 (`Outside`), 0.68 (`Vertical`), 0.61
+(`FlatEnhanced`), and 0.92 (`FlatReduced`); sloped roofs average the exact
+exponential correlations `0.002 * exp(0.0398 * pitch_deg) + 0.608` and
+`0.32 * exp(-0.0154 * pitch_deg) + 0.6` in IP before conversion. Each IP
+quantity is converted to SI per face (`r_value_ip_to_si`) and the faces
+are then summed: vertical walls and windows get `Vertical` inside plus
+either `Outside` or `Vertical` outside; roofs and skylights get the
+averaged slope correlation inside plus `Outside` outside; `Floor` takes
+`FloorAverage` on both faces when `FloorOrCeiling::Ceiling` and
+`FlatReduced` plus `Outside` or `FlatReduced` when `FloorOrCeiling::Floor`;
+and a slab takes `FlatReduced` on the interior face only. The exponential
+terms use `libm::exp` for deterministic arithmetic. The verified SI oracles
+are 0.15445 for an exterior wall, 0.23951 for an inter-zone vertical wall,
+0.26945 for an attic ceiling, 0.32404 for a floor over a garage, 0.16942
+for a flat roof, and 0.160288 for a 6:12 sloped roof (m^2*K/W).
+
+Production boundary assembly (`crates/hares-core/src/dwelling/envelope_lut.rs`)
+computes this standard film sum once per boundary. Both LUT row selection
+and the layer scaling pass it explicitly through
+`EnvelopeLookup::lookup_with_standard_films`, so a declared assembly R
+selects the nearest row in the same standard-film convention and scales
+the matched row by `k = (declared R - standard_films) / sum(row layer
+resistances)`. The legacy `EnvelopeLookup::lookup`,
+`lookup_with_policy`, and `convention_films` entry points remain
+compatibility wrappers over the old OCHRE two-constant convention (0.1585
+m^2*K/W for walls and roofs, 0.2642 m^2*K/W for floor/ceiling names) for
+existing callers; production assembly never uses them. On `RCPath::FallbackR`
+the material-only resistance is `declared - standard_films` rather than
+the old runtime convection-only `declared - r_film_int - r_film_ext`, and
+the `.max(1e-6)` clamp is gone: a non-finite declared R fails closed with
+an error naming the boundary and declared value, and a declared R at or
+below the standard film sum fails closed with an error that also names the
+film sum. `boundary_rc.rs` adds the runtime convection-only films once to
+that material-only fallback resistance.
+
+The standard-film ownership predicate leaves usable explicit material
+layers, fenestration Step 1, ISO 13370 slabs, and typed or ground-coupled
+foundation walls untouched. `CHECKPOINT_VERSION` stays 36 and no persisted
+state changes. BESTEST boundaries carry explicit material layers, so all
+ten active BESTEST cases remain bitwise identical; `tests/bestest/mod.rs`
+pins every `run_case` metric's exact `f64::to_bits()` value as the
+explicit-material zero-ULP lock, to be re-measured deliberately whenever
+exterior or ground physics change.

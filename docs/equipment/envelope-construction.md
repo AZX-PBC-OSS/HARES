@@ -153,10 +153,17 @@ HPXML zone-pair adjacency maps to OCHRE boundary names:
 
 1. **Progressive filtering** by construction_type, finish_type, insulation_details
 2. **R-value matching** when multiple candidates remain:
-   - Adjusts assembly R-value by adding film resistance (boundary-type dependent)
-   - Floor/ceiling: `FILM_R = 0.2642 m2*K/W`
-   - Wall/roof: `FILM_R = 0.1585 m2*K/W`
+   - Adjusts assembly R-value by adding the boundary's single-source
+     OpenStudio-HPXML v1.9 combined standard `AirFilm` sum, keyed by boundary
+     type, tilt, `FloorOrCeiling`, and exterior adjacency (see
+     `docs/PHYSICS_DECISIONS.md`, "The standard AirFilm table is the single
+     source for declared assembly R stripping")
    - Selects closest R-value match (clamped to ~88 m2*K/W for "Minimal" boundaries)
+   - Production assembly passes the same standard film sum into
+     `EnvelopeLookup::lookup_with_standard_films`; the legacy `lookup`,
+     `lookup_with_policy`, and `convention_films` wrappers retain OCHRE's
+     two-constant films (`0.2642` floor/ceiling, `0.1585` wall/roof) for
+     existing callers only
 3. **Returns** ordered list of `PrecomputedRCLayer` for the matched assembly
 
 ### Fallback Behavior
@@ -175,8 +182,12 @@ selection or boundary fallback and records a structured `envelope` warning
 naming the HPXML boundary, the construction, the filter context and any
 selected CSV row; on, an unmatched filter, ambiguity, an unknown or unresolved
 name, or a minimal-R clamp that would discard matched filters fails the build
-naming the boundary. A missing material stack and a non-finite declared R-value
-fail closed in both modes.
+naming the boundary. A missing material stack, a non-finite declared R-value,
+and a declared assembly R at or below its standard film sum fail closed in
+both modes. On the LUT and `FallbackR` paths a declared assembly R is
+material-only after subtracting the standard film sum; runtime convection-only
+films are added once by the RC assembly, so `fallback_r_m2_k_w` never includes
+a film.
 Fenestration (`Window`/`Skylight`) bypasses the table above name resolution,
 and the selected provenance reaches `ResolvedBoundary.lut`.
 
@@ -193,7 +204,7 @@ pub struct BoundaryInput {
     pub exterior: ExteriorTarget,              // Outdoor, Ground, or Zone(idx)
     pub material_layers: Vec<LayerInput>,       // Raw material properties
     pub precomputed_rc: Vec<PrecomputedRCLayer>, // OCHRE LUT results (takes priority)
-    pub fallback_r_m2_k_w: f64,                // Assembly R-value fallback
+    pub fallback_r_m2_k_w: f64,                // Material-only resistance fallback (no films)
     pub r_film_interior_m2_k_w: f64,
     pub r_film_exterior_m2_k_w: f64,
 }
@@ -205,9 +216,9 @@ pub struct BoundaryInput {
 2. Other opaque boundaries attempt a LUT lookup using boundary name +
    construction metadata + assembly R-value
 3. If the LUT returns a row: populate `precomputed_rc`
-4. Under the relaxed policy, a lookup miss uses `fallback_r_m2_k_w` (assembly
-   R, nominal-layer R, or default 2.5 m2*K/W); under the strict policy, it
-   fails assembly
+4. Under the relaxed policy, a lookup miss uses `fallback_r_m2_k_w` (the
+   declared assembly R minus the standard film sum, nominal-layer R, or
+   default 2.5 m2*K/W); under the strict policy, it fails assembly
 
 ---
 
@@ -244,12 +255,18 @@ Volume resolution: direct `volume_m3` > `floor_area_m2 * DEFAULT_HEIGHT_M` > `DE
 
 ### Film Resistances
 
-| Film | Value (m2*K/W) | Scaled |
-|------|---------------|--------|
-| `R_FILM_EXTERIOR` | 0.03 | `R / area` [K/W] |
-| `R_FILM_INTERIOR` | 0.12 | `R / area` [K/W] |
+`BoundaryInput` carries area-specific interior and exterior film resistances
+[m2*K/W], computed by `hares_physics::film_coefficients::film_resistances`.
+The interior film is convection-only, using the ASHRAE Simple/TARP orientation
+and zone-temperature rules. An outdoor exterior face adds DOE-2 forced
+convection; an adjacent-zone face uses its interior film, and a ground face has
+no air film. Fenestration instead uses the EnergyPlus Simple Window Model Step
+1 films described below. Each film resistance is divided by boundary area when
+it is added to the first (interior) or last (exterior) resistor of the RC chain.
 
-Added to the first (interior) and last (exterior) resistors of each boundary's RC chain.
+These runtime convection-only films are distinct from the combined standard
+`AirFilm` sum stripped from a declared assembly R-value; they are not fixed
+0.12 / 0.03 m2*K/W constants.
 
 ---
 

@@ -18,6 +18,14 @@ struct CaseObservation {
     values: BTreeMap<BestestMetric, f64>,
 }
 
+const RUN_CASE_METRICS: [BestestMetric; 5] = [
+    BestestMetric::AnnualHeatingLoadKwh,
+    BestestMetric::AnnualCoolingLoadKwh,
+    BestestMetric::AnnualHeatingEnergyKwh,
+    BestestMetric::PeakZoneTempC,
+    BestestMetric::MinZoneTempC,
+];
+
 #[derive(Debug, Clone)]
 struct BandCheck {
     case_id: &'static str,
@@ -40,6 +48,34 @@ fn run_single_case(case: &BestestCase) {
         case.id, case.tier, case.description
     );
     let mut failures = Vec::new();
+    for metric in RUN_CASE_METRICS {
+        if !observation.values.contains_key(&metric) {
+            failures.push(format!(
+                "case={} metric={} is missing from run_case's observation",
+                case.id, metric
+            ));
+        }
+    }
+    for (metric, value) in &observation.values {
+        let bits = value.to_bits();
+        match zero_ulp_pin(case.id, *metric) {
+            Some(pinned) if bits == pinned => {}
+            Some(pinned) => failures.push(format!(
+                "case={} metric={} moved off its explicit-material zero-ULP pin: \
+                 expected 0x{pinned:016x} ({}), got 0x{bits:016x} ({}). \
+                 Re-measure the pin deliberately only when exterior or ground \
+                 physics change.",
+                case.id,
+                metric,
+                f64::from_bits(pinned),
+                value
+            )),
+            None => failures.push(format!(
+                "case={} metric={} has no explicit-material zero-ULP pin",
+                case.id, metric
+            )),
+        }
+    }
     for check in evaluate_bands(&observation, &bands) {
         let status = if check.passed { "PASS" } else { "FAIL" };
         // Signed distance to the band: 0 when inside; otherwise the
@@ -93,10 +129,84 @@ fn run_single_case(case: &BestestCase) {
 
     assert!(
         failures.is_empty(),
-        "BESTEST drift-lock violations (drift beyond baseline ±1%; bands remain \
-         the target — see distances above):\n{}",
+        "BESTEST drift-lock or zero-ULP violations (drift beyond baseline \
+         +/-1%; bands remain the target - see distances above):\n{}",
         failures.join("\n")
     );
+}
+
+/// The explicit-material zero-ULP lock: every metric `run_case` produces for
+/// the ten active BESTEST cases, pinned to its exact `f64::to_bits()` value
+/// measured before the OpenStudio-HPXML standard `AirFilm` change. BESTEST
+/// boundaries carry explicit `material_layers`, so declared-assembly-R film
+/// stripping never reaches them and every metric must stay bitwise identical.
+/// Re-measure these pins deliberately whenever exterior or ground physics
+/// change.
+fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
+    use BestestMetric::*;
+    Some(match (case_id, metric) {
+        // Case 600
+        ("600", AnnualHeatingLoadKwh) => 0x40af4914cc8ca476,
+        ("600", AnnualCoolingLoadKwh) => 0x40b64c2aa95f8fa4,
+        ("600", AnnualHeatingEnergyKwh) => 0x40af4914cc8ca476,
+        ("600", PeakZoneTempC) => 0x4042a610a3669910,
+        ("600", MinZoneTempC) => 0x40341448c04402dc,
+        // Case 900
+        ("900", AnnualHeatingLoadKwh) => 0x40939da29bf223c3,
+        ("900", AnnualCoolingLoadKwh) => 0x40a47b720053046e,
+        ("900", AnnualHeatingEnergyKwh) => 0x40939da29bf223c3,
+        ("900", PeakZoneTempC) => 0x403f73229009c356,
+        ("900", MinZoneTempC) => 0x4033ff1592b4e7db,
+        // Case 600FF
+        ("600FF", AnnualHeatingLoadKwh) => 0x0000000000000000,
+        ("600FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
+        ("600FF", AnnualHeatingEnergyKwh) => 0x0000000000000000,
+        ("600FF", PeakZoneTempC) => 0x405250534ac4fd89,
+        ("600FF", MinZoneTempC) => 0xc027e46047662291,
+        // Case 900FF
+        ("900FF", AnnualHeatingLoadKwh) => 0x0000000000000000,
+        ("900FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
+        ("900FF", AnnualHeatingEnergyKwh) => 0x0000000000000000,
+        ("900FF", PeakZoneTempC) => 0x40477fd6ce8f7cf5,
+        ("900FF", MinZoneTempC) => 0x40061ded6afc9fef,
+        // Case 640
+        ("640", AnnualHeatingLoadKwh) => 0x40a3a6db3a450350,
+        ("640", AnnualCoolingLoadKwh) => 0x40b5963ccfb42834,
+        ("640", AnnualHeatingEnergyKwh) => 0x40a3a6db3a450350,
+        ("640", PeakZoneTempC) => 0x4042abd066b682fd,
+        ("640", MinZoneTempC) => 0x402430a20f73fd8d,
+        // Case 650
+        ("650", AnnualHeatingLoadKwh) => 0x0000000000000000,
+        ("650", AnnualCoolingLoadKwh) => 0x40b283a3ec1ef84a,
+        ("650", AnnualHeatingEnergyKwh) => 0x0000000000000000,
+        ("650", PeakZoneTempC) => 0x4043264083bd679a,
+        ("650", MinZoneTempC) => 0xc02f322ea6d8ca95,
+        // Case 950
+        ("950", AnnualHeatingLoadKwh) => 0x0000000000000000,
+        ("950", AnnualCoolingLoadKwh) => 0x408551a781461cfd,
+        ("950", AnnualHeatingEnergyKwh) => 0x0000000000000000,
+        ("950", PeakZoneTempC) => 0x4041026cbc8e9c88,
+        ("950", MinZoneTempC) => 0xc029872e2170f1e7,
+        // Case 195
+        ("195", AnnualHeatingLoadKwh) => 0x40af17ef3d2b5f3b,
+        ("195", AnnualCoolingLoadKwh) => 0x4082ce8d8980d1a5,
+        ("195", AnnualHeatingEnergyKwh) => 0x40af17ef3d2b5f3b,
+        ("195", PeakZoneTempC) => 0x4034000000000003,
+        ("195", MinZoneTempC) => 0x4033fffffffffffd,
+        // Case 395
+        ("395", AnnualHeatingLoadKwh) => 0x40b12191931b0d4f,
+        ("395", AnnualCoolingLoadKwh) => 0x4026298d3edd80cf,
+        ("395", AnnualHeatingEnergyKwh) => 0x40b12191931b0d4f,
+        ("395", PeakZoneTempC) => 0x403ced7ed4e48fba,
+        ("395", MinZoneTempC) => 0x4033fffffffffffd,
+        // Case 920
+        ("920", AnnualHeatingLoadKwh) => 0x40a872fde207c531,
+        ("920", AnnualCoolingLoadKwh) => 0x40a64ab25f85c299,
+        ("920", AnnualHeatingEnergyKwh) => 0x40a872fde207c531,
+        ("920", PeakZoneTempC) => 0x403fe55671e84b39,
+        ("920", MinZoneTempC) => 0x4033fc9be9bfd11d,
+        _ => return None,
+    })
 }
 
 /// Drift-lock baselines, measured 2026-09-11

@@ -19,6 +19,7 @@ mod tests {
         derive_zone_capacitances,
     };
     use hares_input::envelope_lut::resolve_boundary_name;
+    use hares_input::hpxml::building::FloorOrCeiling;
     use hares_input::hpxml::{BoundaryType, ZoneType};
     use hares_input::{DefaultsStore, parse_hpxml};
     use hares_physics::air_properties::standard_pressure_pa;
@@ -26,6 +27,41 @@ mod tests {
     /// Compute site pressure from building elevation, falling back to sea level.
     fn site_pressure_for_building(building: &hares_input::Building) -> f64 {
         standard_pressure_pa(building.site.elevation_m.unwrap_or(0.0))
+    }
+
+    /// The declared assembly R's standard films, calculated independently
+    /// from the boundary geometry rather than read back from the conversion
+    /// whose RC output this suite checks.
+    fn declared_assembly_standard_films(bd: &hares_input::hpxml::Boundary) -> f64 {
+        use hares_physics::film_coefficients::{
+            AirFilmBoundaryType, AirFilmFloorOrCeiling, StandardAirFilmBoundary,
+            standard_combined_air_film_r,
+        };
+
+        let boundary_type = match &bd.boundary_type {
+            BoundaryType::Wall
+            | BoundaryType::Door
+            | BoundaryType::FoundationWall
+            | BoundaryType::RimJoist => AirFilmBoundaryType::Wall,
+            BoundaryType::Roof => AirFilmBoundaryType::Roof,
+            BoundaryType::Floor => AirFilmBoundaryType::Floor,
+            other => panic!("declared-R oracle does not cover {other:?}"),
+        };
+        let floor_or_ceiling = bd.floor_or_ceiling.map(|orientation| match orientation {
+            FloorOrCeiling::Floor => AirFilmFloorOrCeiling::Floor,
+            FloorOrCeiling::Ceiling => AirFilmFloorOrCeiling::Ceiling,
+        });
+        let tilt_deg = bd.tilt_deg.unwrap_or(match &bd.boundary_type {
+            BoundaryType::Roof => 0.0,
+            BoundaryType::Floor => 180.0,
+            _ => 90.0,
+        });
+        standard_combined_air_film_r(StandardAirFilmBoundary {
+            boundary_type,
+            tilt_deg,
+            floor_or_ceiling,
+            exterior_adjacent: bd.exterior_zone.as_ref() == Some(&ZoneType::Outdoor),
+        })
     }
 
     fn project_root() -> PathBuf {
@@ -780,20 +816,15 @@ mod tests {
             // The opaque-R precedence (the numeric-fixes ledger's
             // opaque-R precedence entry):
             // whether any member declares an assembly R-value, and the
-            // group's expected UA under it: the declared members'
-            // R_total is the conversion's material-only fallback_r plus the
-            // boundary's own films, the undeclared members' is the row's.
+            // group's expected UA under it: the declared members' R_total
+            // is declared R minus the independently computed standard films,
+            // plus the boundary's runtime films; undeclared members use the row's.
             any_declared_r: bool,
             expected_ua_w_k: f64,
         }
         let mut hares_by_name: std::collections::HashMap<String, AggregatedBoundary> =
             std::collections::HashMap::new();
-        for ((bd, bd_input), diag_bd) in building
-            .boundaries
-            .iter()
-            .zip(&boundary_inputs)
-            .zip(diag.boundaries.iter())
-        {
+        for (bd, diag_bd) in building.boundaries.iter().zip(diag.boundaries.iter()) {
             let name = bd
                 .lut_boundary_name
                 .clone()
@@ -827,13 +858,10 @@ mod tests {
             entry.capacitance_j_k += diag_bd.capacitance_j_k;
             entry.n_rc_nodes += diag_bd.n_rc_nodes;
             entry.count += 1;
-            let declared_ua = bd.assembly_r_value_m2_k_w.map(|_declared| {
-                // The declared assembly R's stripped material part is the
-                // conversion's fallback_r, with the runtime films added once.
+            let declared_ua = bd.assembly_r_value_m2_k_w.map(|declared| {
+                let material_r = declared - declared_assembly_standard_films(bd);
                 diag_bd.area_m2
-                    / (bd_input.fallback_r_m2_k_w
-                        + diag_bd.r_film_int_m2_k_w
-                        + diag_bd.r_film_ext_m2_k_w)
+                    / (material_r + diag_bd.r_film_int_m2_k_w + diag_bd.r_film_ext_m2_k_w)
             });
             if let Some(ua) = declared_ua {
                 entry.any_declared_r = true;
