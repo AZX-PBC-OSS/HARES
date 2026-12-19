@@ -422,7 +422,7 @@ def test_parity_records(
 #   40.6 C delivery temperature is 8.1 kWh of delivered enthalpy, plus the
 #   tank's standby and the appliances' draws (whose daily volumes follow
 #   OpenStudio-HPXML's cycles rule, not OCHRE's older equations).
-# - HVAC Heating: HARES 22.855 kWh against OCHRE's 30.997 kWh (-26.3%).
+# - HVAC Heating: HARES 22.850 kWh against OCHRE's 30.997 kWh (-26.3%).
 #   HARES resolves the single-speed HSPF to its 47 F gross rated compressor
 #   COP through the OpenStudio-HPXML regression, while OCHRE 0.9.2 keeps the
 #   seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is
@@ -510,24 +510,24 @@ def test_parity_records(
 # power, so the heating draw falls 24.4770 to 24.3841 kWh, the cooling
 # end-use draw falls 0.9500 to 0.0000 kWh, and the total falls 46.8344 to
 # 45.7915 kWh (the OCHRE side and the water heating record are unchanged).
-# Re-captured 2026-12-18 for the unified defrost physics and the HPXML timed
-# reverse-cycle defrost policy: the OnDemand pre-defrost power basis, the
-# 0.1528 reverse-cycle DefrostEIRFT fallback, and the de-averaged discrete
-# defrost power lower the heating draw 24.3841 to 22.8546 kWh and the total
-# 45.7915 to 44.2620 kWh (the OCHRE side and the water heating record are
-# unchanged).
+# Re-captured 2026-12-19 for the unified defrost physics and the HPXML timed
+# reverse-cycle defrost policy on top of the AirFilm baseline: the OnDemand
+# pre-defrost power basis, the 0.1528 reverse-cycle DefrostEIRFT fallback, and
+# the de-averaged discrete defrost power lower the heating draw 24.3788 to
+# 22.8496 kWh and the total 45.7862 to 44.2570 kWh (the OCHRE side and the
+# water heating record are unchanged).
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
-PARITY_24H_HEATING_HARES_KWH = 22.8546
+PARITY_24H_HEATING_HARES_KWH = 22.8496
 PARITY_24H_COOLING_OCHRE_KWH = 0.9500
 PARITY_24H_COOLING_HARES_KWH = 0.0000
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
 PARITY_24H_WATER_HEATING_HARES_KWH = 11.3668
 PARITY_24H_TOTAL_OCHRE_KWH = 43.0500
-PARITY_24H_TOTAL_HARES_KWH = 44.2620
+PARITY_24H_TOTAL_HARES_KWH = 44.2570
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 22.855 kWh over 24 h (-26.3%): HARES "
+        "OCHRE 30.997 kWh against HARES 22.850 kWh over 24 h (-26.3%): HARES "
         "converts the single-speed HSPF to its 47 F gross rated compressor COP "
         "through the OpenStudio-HPXML regression while OCHRE 0.9.2 keeps the "
         "seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is "
@@ -559,7 +559,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 44.262 kWh over 24 h: the sum of the "
+        "OCHRE 43.050 kWh against HARES 44.257 kWh over 24 h: the sum of the "
         "four declared end-use divergences above"
     ),
 }

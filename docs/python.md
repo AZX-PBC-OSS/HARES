@@ -1788,24 +1788,24 @@ Maturin builds against the Python in the active virtualenv. Verify with
   construction supplies `Disabled` while preserving explicit non-`OnDemand`
   overrides such as `Timed`), and typed `DefrostConfig::default()` stays
   `OnDemand`. Four golden manifests re-captured cleanly with `git_dirty=false`:
-  `fleet_mixed_offset` (home 1 gross 189.96 to 189.18 kWh, heating COP 1.730
-  to 1.766), `leap_year_february_900s` (gross 162.88 to 162.63 kWh, heating
-  COP 2.044 to 2.049), `weather_wrap_900s` (gross 232.44 to 229.44 kWh,
+  `fleet_mixed_offset` (home 1 gross 189.14 to 188.34 kWh, heating COP 1.736
+  to 1.772), `leap_year_february_900s` (gross 162.85 to 162.60 kWh, heating
+  COP 2.044 to 2.049), `weather_wrap_900s` (gross 232.38 to 229.37 kWh,
   heating COP 1.713 to 1.749), and `full_year_900s_dst` under `-F dst` (gross
-  11165.63 to 11099.94 kWh, heating COP 1.977 to 2.002). The other eight
+  11159.10 to 11090.55 kWh, heating COP 1.976 to 2.002). The other eight
   manifests (`consumer_shape_900s`, `der_pv_battery_900s`,
   `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
   `fleet_same_offset_300s`, `full_year_hourly`,
   `month_boundary_billing_3600s`, and `resstock_2025_fleet`) stay bitwise
   identical. On the OCHRE parity runs the 24 h HARES heating record moves
-  24.3841 to 22.8546 kWh and total 45.7915 to 44.2620 kWh, and the 48 h
-  thermal-trace HARES heating record moves 23.3257 to 22.4438 kWh (the OCHRE
+  24.3788 to 22.8496 kWh and total 45.7862 to 44.2570 kWh, and the 48 h
+  thermal-trace HARES heating record moves 23.3257 to 22.4363 kWh (the OCHRE
   sides are unchanged); all 13 Rust parity fixtures pass without a band
   change. The cz4a per-step diagnostics snapshot
   (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
-  with the same physics: zone 1 temperature moves by up to 0.0316 C, zone 1
+  with the same physics: zone 1 temperature moves by up to 0.0315 C, zone 1
   thermal gain rises by up to 829.9 W at step 7, and net electrical draw falls
-  by up to 623.3 W at step 8. `CHECKPOINT_VERSION` stays `36`,
+  by up to 623.1 W at step 8. `CHECKPOINT_VERSION` stays `36`,
   `HEATER_CHECKPOINT_VERSION` stays
   `8`, `AC_CHECKPOINT_VERSION` stays `7`, no telemetry key is added, and the
   steady-state step remains allocation-free. See

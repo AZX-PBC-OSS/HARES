@@ -985,17 +985,17 @@ Direction of the delta: the ASHP-bearing goldens re-captured with
 `git_dirty=false` (`full_year_900s_dst` under `-F dst`, `weather_wrap_900s`,
 `leap_year_february_900s`, and `fleet_mixed_offset`), while the other eight
 manifests stay bitwise identical. Gross consumption moves
-`fleet_mixed_offset` home 1 189.96 to 189.18 kWh, `leap_year_february_900s`
-162.88 to 162.63 kWh, `weather_wrap_900s` 232.44 to 229.44 kWh, and
-`full_year_900s_dst` 11165.63 to 11099.94 kWh, with heating COP rising at
-each. The 24 h OCHRE parity HARES heating record moved 24.3841 to 22.8546
-kWh and the total 45.7915 to 44.2620 kWh; the 48 h thermal-trace HARES
-heating record moved 23.3257 to 22.4438 kWh (the OCHRE sides are the
+`fleet_mixed_offset` home 1 189.14 to 188.34 kWh, `leap_year_february_900s`
+162.85 to 162.60 kWh, `weather_wrap_900s` 232.38 to 229.37 kWh, and
+`full_year_900s_dst` 11159.10 to 11090.55 kWh, with heating COP rising at
+each. The 24 h OCHRE parity HARES heating record moved 24.3788 to 22.8496
+kWh and the total 45.7862 to 44.2570 kWh; the 48 h thermal-trace HARES
+heating record moved 23.3257 to 22.4363 kWh (the OCHRE sides are the
 vendor's own, unmoved). The cz4a per-step diagnostics snapshot
 (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
-with the same physics: zone 1 temperature moves by up to 0.0316 C, zone 1
+with the same physics: zone 1 temperature moves by up to 0.0315 C, zone 1
 thermal gain rises by up to 829.9 W at step 7, and net electrical draw falls
-by up to 623.3 W at step 8. All 13 Rust parity fixtures pass without a
+by up to 623.1 W at step 8. All 13 Rust parity fixtures pass without a
 `RecordedDivergence` change, both Python OCHRE suites pass with zero hidden
 `OnDemand` overrides, `CHECKPOINT_VERSION` stays `36`,
 `HEATER_CHECKPOINT_VERSION` stays `8`, `AC_CHECKPOINT_VERSION` stays `7`, and
