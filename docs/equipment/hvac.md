@@ -345,22 +345,37 @@ the time-averaged penalty into explicit zero-capacity `Defrosting` events of
 `cycle_duration_s` (210 s default) on steps short enough to resolve the event
 (`DefrostCycleTracker::resolves_event_at`); longer steps select the continuous
 model and keep the tracker dormant. The Accumulating phase carries the bare
-de-averaged frost derate and the Defrosting event concentrates the continuous
-averaged defrost draw into its window, so fine-step discrete and coarse-step
-continuous runs converge. Compressor input-power de-averaging is shared by
-commit and previews through `defrost_power_multiplier`: continuous steps use
-the mode multiplier above, discrete `OnDemand` uses the bare `0.954`, discrete
-`Timed` uses `power_multiplier / (1 - time_fraction)` with no upper clamp to
-`1.0` (so high-duty fractions such as `0.166667` exceed unity in the
-accumulating phase), and `Disabled` uses `1.0`.
+de-averaged frost derate (`0.875` for `OnDemand`, and
+`(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)` for `Timed`), and
+the Defrosting event concentrates the continuous averaged defrost draw into its
+window. Whenever `capacity_multiplier <= 1 - time_fraction` (which holds
+unconditionally for `time_fraction <= 0.091`, including the EnergyPlus/OpenStudio
+IDD default `0.058333` where `0.909 / (1 - 0.058333) = 0.9653 <= 1.0`), the
+upper capacity cap never engages and fine-step discrete delivered heat converges
+to the coarse-step continuous model. At elevated `time_fraction > 0.091` (such
+as an explicit `0.166667` override) in dry winter air where
+`capacity_multiplier > 1 - time_fraction`, the `1.0` physical ceiling prevents a
+frosted coil from delivering above 100% of its frost-free steady capacity during
+Accumulating steps, bounding the discrete cycle's average capacity at
+`1 - time_fraction`. Compressor input-power de-averaging is shared by commit and
+previews through `defrost_power_multiplier`: continuous steps use the mode
+multiplier above, discrete `OnDemand` uses the bare `0.954`, discrete `Timed`
+uses `power_multiplier / (1 - time_fraction)` with no upper clamp to `1.0` (so
+high-duty fractions such as `0.166667` exceed unity in the accumulating phase
+and compressor electricity still converges to the continuous model), and
+`Disabled` uses `1.0`.
 
 **HPXML policy**: an absent or `standard`
 `SoftwareInfo/extension/SimulationControl/AdvancedResearchFeatures/DefrostModelType`
 resolves `air-to-air` and `mini-split` heat pumps to `Timed + ReverseCycle +
 0.058333` with no curve (`0.1528`), insert-if-absent so explicit parameters
-win and surviving the autosize rebuild. `advanced` fails closed naming the XML
-path, `heat pump`, and system id. Ground- and water-source heat pumps stay
-`Disabled`, and typed `DefrostConfig::default()` stays `OnDemand`. ResStock
+win and surviving the autosize rebuild. `advanced` fails closed on air-source
+heat pumps (`air-to-air` and `mini-split`), naming the XML path, `heat pump`,
+and system id. For ground- and water-source heat pumps, HPXML leaves the typed
+config at `DefrostConfig::default()` (`OnDemand`), while runtime construction
+supplies `Disabled` for default `OnDemand` loop-source units and preserves
+explicit non-`OnDemand` overrides (such as explicit `Timed`); typed and
+programmatic `DefrostConfig::default()` stays `OnDemand`. ResStock
 2025.1 single-speed heat pump IDFs carry `0.166667` because OpenStudio
 `v3.9.0` hardcodes that value in contradiction of the EnergyPlus and
 OpenStudio IDD defaults; callers matching those IDFs can set

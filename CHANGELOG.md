@@ -25,16 +25,25 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   discrete Accumulating phase for both ideal and non-ideal commit and preview
   paths (`0.954` for `OnDemand`, unclamped `power_multiplier / (1 - tf)` for
   `Timed`, `1.0` for `Disabled`), so high-duty timed fractions exceed unity in
-  the accumulating phase and fine-step discrete and coarse-step continuous
-  runs converge. `DEFAULT_DEFROST_TIME_FRACTION` moves to `0.058333`
+  the accumulating phase and fine-step discrete compressor electricity and
+  defrost draw converge to the coarse-step continuous model (discrete `Timed`
+  accumulating capacity keeps the physical
+  `(capacity_multiplier / (1 - tf)).clamp(0.0, 1.0)` ceiling, which never
+  engages for `tf <= 0.091` including `0.058333` and bounds discrete average
+  capacity at `1 - tf` in dry winter air at elevated `tf`).
+  `DefrostConfig::validate` rejects negative or non-finite `defrost_power_w`.
+  `DEFAULT_DEFROST_TIME_FRACTION` moves to `0.058333`
   (EnergyPlus/OpenStudio IDD); ResStock 2025.1 single-speed IDFs carrying
   OpenStudio `v3.9.0`'s `0.166667` provenance can override the fraction
   explicitly. HPXML `<DefrostModelType>` parses fail-closed and resolves
   absent or `standard` `air-to-air` and `mini-split` heat pumps to
   `Timed + ReverseCycle + 0.058333` with no curve (`0.1528`), fails closed on
-  `advanced`, leaves GSHP/WSHP `Disabled`, and keeps typed
+  `advanced` for air-source heat pumps (`air-to-air` and `mini-split`), leaves
+  ground- and water-source heat pumps at `DefrostConfig::default()` (`OnDemand`,
+  for which runtime construction supplies `Disabled` while preserving explicit
+  non-`OnDemand` overrides such as `Timed`), and keeps typed
   `DefrostConfig::default()` at `OnDemand`. `defrost_eir_coeffs` and
-  `defrost_discrete_cycle` round-trip fail-closed through HPXML parameter
+  `defrost_discrete_cycle` round-trip fail-closed through equipment parameter
   resolution, and the policy survives autosizing. Four golden manifests
   re-captured with `git_dirty=false`, the cz4a per-step diagnostics snapshot
   is re-captured, and the 24 h and 48 h OCHRE HARES heating records moved; the

@@ -162,15 +162,21 @@ impl DefrostConfig {
         }
     }
 
-    /// Whether the reverse-cycle defrost EIR curve reads the inlet wet-bulb at
-    /// `outdoor_db_c`.
+    /// Whether ordinary (non-continuing) reverse-cycle defrost evaluation reads
+    /// the inlet wet-bulb at `outdoor_db_c`.
     ///
     /// True for either active control mode (`OnDemand`, or `Timed` with a
     /// positive time fraction) under `ReverseCycle`, below
     /// `max_oat_defrost_c`, when the configured curve has a nonzero wet-bulb
-    /// coefficient. Callers use this predicate to compute the inlet wet-bulb
-    /// lazily: when it is `false` the defrost model never reads it, so the
-    /// iterative psychrometrics call would be wasted work.
+    /// coefficient. Ordinary non-continuing evaluation callers use this
+    /// predicate to compute the inlet wet-bulb lazily: when it is `false`,
+    /// `evaluate_defrost` never reads the wet-bulb. Callers driving a
+    /// continuing discrete defrost event that may cross at or above
+    /// `max_oat_defrost_c` cannot rely on this threshold-gated predicate alone
+    /// and must also check `uses_inlet_wet_bulb_when_active` (as
+    /// `HeatPumpHeaterCore::defrost_needs_inlet_wb` does), because the
+    /// continuing event still evaluates its curve and fails closed if the
+    /// wet-bulb is omitted.
     #[must_use]
     pub fn uses_inlet_wet_bulb(&self, outdoor_db_c: f64) -> bool {
         self.uses_inlet_wet_bulb_when_active() && outdoor_db_c < self.max_oat_defrost_c
@@ -200,6 +206,7 @@ impl DefrostConfig {
     ///
     /// Returns `Err` with a descriptive message for:
     /// - `capacity_reduction_factor` outside [0.0, 1.0]
+    /// - `defrost_power_w` negative or non-finite
     /// - `defrost_time_fraction` outside [0.0, 1.0]
     /// - `max_oat_defrost_c` outside [-30.0, 21.0]
     /// - `resistive_defrost_capacity_w` < 0
@@ -212,6 +219,12 @@ impl DefrostConfig {
             return Err(format!(
                 "defrost_capacity_reduction_factor must be in [0.0, 1.0], got {}",
                 self.capacity_reduction_factor
+            ));
+        }
+        if !self.defrost_power_w.is_finite() || self.defrost_power_w < 0.0 {
+            return Err(format!(
+                "defrost_power_w must be finite and >= 0, got {}",
+                self.defrost_power_w
             ));
         }
         if !(0.0..=1.0).contains(&self.defrost_time_fraction) {
@@ -1135,6 +1148,35 @@ mod defrost_tests {
         assert_eq!(DEFAULT_DEFROST_TIME_FRACTION, 0.058_333);
         assert_eq!(timed_config().defrost_time_fraction, 0.058_333);
         assert_eq!(DefrostConfig::default().defrost_time_fraction, 0.058_333);
+    }
+
+    #[test]
+    fn defrost_config_rejects_negative_and_non_finite_defrost_power_w() {
+        for bad_power in [-1.0, -0.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for base in [on_demand_config(), timed_config()] {
+                let config = DefrostConfig {
+                    defrost_power_w: bad_power,
+                    ..base
+                };
+                let error = config
+                    .validate()
+                    .expect_err("negative or non-finite defrost_power_w must be rejected");
+                assert!(
+                    error.contains("defrost_power_w") && error.contains("finite"),
+                    "the error must name defrost_power_w, got: {error}"
+                );
+            }
+        }
+        for valid_power in [0.0, 250.0] {
+            let config = DefrostConfig {
+                defrost_power_w: valid_power,
+                ..timed_config()
+            };
+            assert!(
+                config.validate().is_ok(),
+                "finite non-negative defrost_power_w={valid_power} must pass validation"
+            );
+        }
     }
 
     #[test]
@@ -2362,11 +2404,13 @@ mod defrost_tests {
         );
     }
 
-    /// `uses_inlet_wet_bulb` is the single authority for whether the
-    /// reverse-cycle EIR curve reads the inlet wet-bulb. It is true only when
-    /// the configuration is active (`OnDemand`, or `Timed` with a positive
-    /// time fraction), reverse-cycle, below the outdoor threshold, and the
-    /// curve has a nonzero wet-bulb coefficient.
+    /// `uses_inlet_wet_bulb` governs ordinary (non-continuing) reverse-cycle
+    /// evaluation: it is true only when the configuration is active (`OnDemand`,
+    /// or `Timed` with a positive time fraction), reverse-cycle, below
+    /// `max_oat_defrost_c`, and the curve has a nonzero wet-bulb coefficient.
+    /// Continuing discrete events above `max_oat_defrost_c` additionally check
+    /// `uses_inlet_wet_bulb_when_active` (via
+    /// `HeatPumpHeaterCore::defrost_needs_inlet_wb`).
     #[test]
     fn uses_inlet_wet_bulb_truth_matrix() {
         let wet_bulb_curve = Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
@@ -2783,9 +2827,22 @@ mod defrost_tests {
     }
 
     /// Component-by-component scalar breakdown of a reverse-cycle defrost
-    /// point: each capacity, melt, and power term is asserted separately so a
-    /// combined COP check cannot mask offsetting errors. `Q0` is the
-    /// pre-defrost coil capacity and `P0` its ordinary compressor power.
+    /// point against independent literal expectations computed directly from
+    /// the published EnergyPlus `DXCoils.cc:11300-11354`, `Energy+.idd.in`
+    /// (`0.058333`), OpenStudio-HPXML `Defrosteir` (`0.1528`), and ASHRAE
+    /// Hyland-Wexler ice-saturation equations at `OAT = 0 C`, `w = 0.004 kg/kg`,
+    /// `P = 101325 Pa`, `Q0 = 10000 W`, `P0 = 3500 W`:
+    /// - `T_coil = 0.82 * 0 - 8.589 = -8.589 C`
+    /// - `w_sat(-8.589 C, 101325 Pa) = 0.001812259952 kg/kg`
+    /// - `delta_w = 0.004 - w_sat = 0.002187740048 kg/kg`
+    /// - `M_cap = 0.909 - 107.33 * delta_w = 0.674189860600`
+    /// - `M_pwr = 0.90 - 36.45 * delta_w = 0.820256875234`
+    /// - `q_defrost = 0.01 * 0.058333 * (7.222 - 0) * (10000 / 1.01667) = 41.437332271 W`
+    /// - `P_defrost = 0.1528 * (10000 / 1.01667) * 0.058333 = 87.671342717 W`
+    ///
+    /// Asserting literal source-anchored numbers without importing production
+    /// constants catches any shared coefficient drift as well as offsetting
+    /// errors a combined COP check could hide.
     #[test]
     fn defrost_scalar_breakdown_separates_capacity_and_power_terms() {
         const Q0_W: f64 = 10_000.0;
@@ -2810,40 +2867,18 @@ mod defrost_tests {
         let ordinary_compressor_power_w = P0_W * m_pwr;
         let defrost_power_w = result.extra_power_w;
         let total_power_w = ordinary_compressor_power_w + defrost_power_w;
+        let cop = post_melt_heat_w / total_power_w;
 
-        let coil_t = DEFROST_COIL_TEMP_SLOPE * inputs.outdoor_db_c + DEFROST_COIL_TEMP_OFFSET_C;
-        let omega_sat = humidity_ratio_from_twb(coil_t, coil_t, P_PA);
-        let delta_omega =
-            (inputs.outdoor_humidity_ratio - omega_sat).max(DEFROST_MIN_DELTA_HUMIDITY_RATIO);
-        let expected_m_cap = (TIMED_DEFROST_CAP_MULT_BASE
-            - TIMED_DEFROST_CAP_MULT_SLOPE * delta_omega)
-            .clamp(0.0, 1.0);
-        let expected_m_pwr = (TIMED_DEFROST_PWR_MULT_BASE
-            - TIMED_DEFROST_PWR_MULT_SLOPE * delta_omega)
-            .clamp(0.0, 1.0);
-        let tf = DEFAULT_DEFROST_TIME_FRACTION;
-        let expected_q = DEFROST_Q_MULTIPLIER
-            * tf
-            * (DEFROST_REFERENCE_TEMP_C - inputs.outdoor_db_c)
-            * (Q0_W / DEFROST_CAPACITY_UNIT_FACTOR);
-        let expected_defrost_power =
-            DEFROST_EIR_TEMP_MODIFIER * (Q0_W / DEFROST_CAPACITY_UNIT_FACTOR) * tf;
-        let expected_raw_heat = Q0_W * expected_m_cap;
-        let expected_post_melt = expected_raw_heat - expected_q;
-        let expected_ordinary_power = P0_W * expected_m_pwr;
-        let expected_total_power = expected_ordinary_power + expected_defrost_power;
-        let expected_cop = expected_post_melt / expected_total_power;
-
-        assert!((tf - result.time_fraction).abs() < 1e-15);
-        assert!((m_cap - expected_m_cap).abs() < 1e-12);
-        assert!((m_pwr - expected_m_pwr).abs() < 1e-12);
-        assert!((q_defrost_w - expected_q).abs() < 1e-9);
-        assert!((raw_coil_heat_w - expected_raw_heat).abs() < 1e-9);
-        assert!((post_melt_heat_w - expected_post_melt).abs() < 1e-9);
-        assert!((ordinary_compressor_power_w - expected_ordinary_power).abs() < 1e-9);
-        assert!((defrost_power_w - expected_defrost_power).abs() < 1e-9);
-        assert!((total_power_w - expected_total_power).abs() < 1e-9);
-        assert!((post_melt_heat_w / total_power_w - expected_cop).abs() < 1e-15);
+        assert!((result.time_fraction - 0.058_333).abs() < 1e-12);
+        assert!((m_cap - 0.674_189_860_600).abs() < 1e-9);
+        assert!((m_pwr - 0.820_256_875_234).abs() < 1e-9);
+        assert!((q_defrost_w - 41.437_332_271).abs() < 1e-6);
+        assert!((raw_coil_heat_w - 6_741.898_606).abs() < 1e-5);
+        assert!((post_melt_heat_w - 6_700.461_274).abs() < 1e-5);
+        assert!((ordinary_compressor_power_w - 2_870.899_063).abs() < 1e-5);
+        assert!((defrost_power_w - 87.671_342_717).abs() < 1e-6);
+        assert!((total_power_w - 2_958.570_406).abs() < 1e-5);
+        assert!((cop - 2.264_763_164).abs() < 1e-6);
         assert!(raw_coil_heat_w > post_melt_heat_w);
         assert!(total_power_w > ordinary_compressor_power_w);
     }

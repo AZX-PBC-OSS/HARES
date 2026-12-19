@@ -1771,14 +1771,22 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `defrost_power_multiplier` applies to ideal and non-ideal commit and preview
   paths (`0.954` for discrete `OnDemand`, unclamped
   `power_multiplier / (1 - time_fraction)` for discrete `Timed`, `1.0` for
-  `Disabled`). `DEFAULT_DEFROST_TIME_FRACTION` is `0.058_333` (EnergyPlus
+  `Disabled`), while discrete `Timed` accumulating capacity keeps the physical
+  `(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)` ceiling (never
+  engaging for `time_fraction <= 0.091`, including `0.058_333`, and bounding
+  discrete average capacity at `1 - time_fraction` in dry air at elevated
+  `time_fraction`). `DefrostConfig::validate` rejects negative or non-finite
+  `defrost_power_w`. `DEFAULT_DEFROST_TIME_FRACTION` is `0.058_333` (EnergyPlus
   and OpenStudio IDD default; OpenStudio `v3.9.0` single-speed IDFs emit
   `0.166667` and can be matched by an explicit override). HPXML
   `<DefrostModelType>` parses fail-closed: absent or `standard` resolves
   `air-to-air` and `mini-split` heat pumps to `Timed + ReverseCycle +
-  0.058_333` with `defrost_eir_coeffs: None`, `advanced` fails closed naming
+  0.058_333` with `defrost_eir_coeffs: None`, `advanced` fails closed on
+  air-source heat pumps (`air-to-air` and `mini-split`) naming
   the XML path, `heat pump`, and system id, ground- and water-source heat
-  pumps stay `Disabled`, and typed `DefrostConfig::default()` stays
+  pumps stay at `DefrostConfig::default()` (`OnDemand`, for which runtime
+  construction supplies `Disabled` while preserving explicit non-`OnDemand`
+  overrides such as `Timed`), and typed `DefrostConfig::default()` stays
   `OnDemand`. Four golden manifests re-captured cleanly with `git_dirty=false`:
   `fleet_mixed_offset` (home 1 gross 189.96 to 189.18 kWh, heating COP 1.730
   to 1.766), `leap_year_february_900s` (gross 162.88 to 162.63 kWh, heating

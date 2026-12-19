@@ -2938,19 +2938,32 @@ the references' differing scopes.
   `defrost.power_multiplier`, discrete `OnDemand` uses the bare `0.954`,
   discrete `Timed` uses `power_multiplier / (1 - time_fraction)` with no
   upper clamp to `1.0` (and `0.0` at `time_fraction = 1.0`), and `Disabled`
-  uses `1.0`. HPXML resolution maps an absent or `standard`
+  uses `1.0`; discrete `Timed` accumulating capacity keeps the physical
+  `(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)` ceiling so a
+  frosted coil never exceeds 100% of frost-free steady capacity (never engaging
+  for `time_fraction <= 0.091`, including the `0.058333` IDD default, and
+  bounding average discrete capacity at `1 - time_fraction` when
+  `capacity_multiplier > 1 - time_fraction` at elevated `time_fraction`).
+  `DefrostConfig::validate` rejects negative or non-finite `defrost_power_w`.
+  HPXML resolution maps an absent or `standard`
   `<DefrostModelType>` on `air-to-air` and `mini-split` heat pumps to
   `Timed + ReverseCycle + 0.058333` with `defrost_eir_coeffs = None`
-  (`0.1528`), fails closed on `advanced` naming the XML path, `heat pump`,
-  and system id, leaves ground- and water-source heat pumps at `Disabled`,
+  (`0.1528`), fails closed on `advanced` for air-source heat pumps
+  (`air-to-air` and `mini-split`) naming the XML path, `heat pump`, and system
+  id, leaves ground- and water-source heat pumps at `DefrostConfig::default()`
+  (`OnDemand`, for which runtime construction supplies `Disabled` while
+  preserving explicit non-`OnDemand` overrides such as `Timed`),
   and keeps the typed/programmatic `DefrostConfig::default()` at `OnDemand`.
 - **Justification:** class (a). OpenStudio-HPXML and EnergyPlus are the
   authoritative upstream references for the HPXML extension, the DX coil
   defrost power conservation, and the timed policy; OCHRE's controls-first
   scope leaves the element unread and keeps its older cycling equations, and
   HARES follows the deeper reference. The discrete cycle's high-duty
-  `0.166667` case exercises the unclamped `M_pwr_acc > 1.0`
-  (`1.0464518385807355`) de-averaging and converges with the continuous run.
+  `0.166667` tests pin both regimes: below the capacity clamp (`-5 C`,
+  `w = 0.0021`, `M_pwr_acc = 1.043081`) where both heat and power converge to
+  the continuous model, and above the capacity clamp (`-5 C`, `w = 0.0016`,
+  `M_pwr_acc = 1.064951`) where accumulating capacity caps at `1.0` (bounding
+  discrete heat at `1 - time_fraction`) while power still converges.
 - **Measured impact:** the retention-declaring ResStock 2025.1 fixtures
   (`2025.1/bldg0000004/home.xml`, exercised by the committed
   `fleet_mixed_offset` golden manifest and the `resolve_hvac.rs` parser test,
@@ -2979,8 +2992,10 @@ the references' differing scopes.
 - **Pinning tests:**
   `crates/hares-equipment/src/hvac/heat_pump/capacity_retention.rs` (the
   pivot, ladder, and domain tests),
+  `crates/hares-input/src/hpxml/resolve_hvac.rs` (`<HeatingCapacityRetention>`
+  parse and fail-closed tests),
   `crates/hares-equipment/src/hvac/heat_pump/defrost.rs` (unified curve
-  evaluation, curve ordering and floors, mode truth tables, scalar
+  evaluation, curve ordering and floors, validation, mode truth tables, scalar
   component breakdown),
   `crates/hares-equipment/src/hvac/heat_pump/heater/tests/defrost_power_tests.rs`
   (fine vs coarse convergence, high-duty unclamped de-averaging, preview and

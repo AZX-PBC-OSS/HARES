@@ -919,7 +919,8 @@ standard `Curve:Biquadratic` term ordering
 `15.555 C`, and the result clamped non-negative. The inlet wet-bulb is
 required only when the curve has a nonzero wet-bulb coefficient (`c1`, `c2`,
 or `c5`), so constant and outdoor-only curves and the `None` default skip the
-psychrometric solve; a continuing discrete defrost event whose outdoor
+inlet wet-bulb solve (coil saturation `humidity_ratio_from_twb` still runs);
+a continuing discrete defrost event whose outdoor
 conditions have crossed above `max_oat_defrost_c` still receives the
 wet-bulb its curve needs in both preview and commit. The `OnDemand`
 continuous compressor-power multiplier follows the EnergyPlus pre-defrost
@@ -931,9 +932,23 @@ previewing steps on both the ideal and non-ideal paths: a continuous step
 applies `defrost.power_multiplier`; a discrete Accumulating step applies the
 bare `0.954` for `OnDemand`, and for `Timed` the unclamped
 `power_multiplier / (1 - time_fraction)` (or `0.0` when `time_fraction` is
-`1.0`), so the high-duty `0.166667` case reaches `M_pwr_acc =
-1.0464518385807355` and fine-step discrete integration matches the
-coarse-step continuous integral; `Disabled` applies `1.0`. The old
+`1.0`), so high-duty overrides such as `0.166667` exceed unity in the
+accumulating phase (for example `M_pwr_acc = 1.043081` at `-5 C`, `w = 0.0021`
+and `1.064951` at `-5 C`, `w = 0.0016`) and fine-step discrete compressor
+electricity and defrost extra power match the coarse-step continuous integral;
+`Disabled` applies `1.0`. Discrete Accumulating capacity keeps the physical
+`(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)` ceiling so a
+frosted coil never delivers more than 100% of its frost-free steady capacity.
+Whenever `capacity_multiplier <= 1 - time_fraction` (which holds
+unconditionally for `time_fraction <= 0.091`, including the EnergyPlus/OpenStudio
+IDD default `0.058333` where `0.909 / (1 - 0.058333) = 0.9653 <= 1.0`, and for
+`0.166667` at `-5 C`, `w = 0.0021`), the cap never engages and discrete
+delivered heat converges to the continuous model; at elevated
+`time_fraction > 0.091` in dry winter air where
+`capacity_multiplier > 1 - time_fraction` (such as `0.166667` at `-5 C`,
+`w = 0.0016`), the `1.0` ceiling bounds the discrete cycle's average capacity
+at `1 - time_fraction`. `DefrostConfig::validate` also rejects negative or
+non-finite `defrost_power_w`. The old
 `if self.use_ideal` forks are gone, so preview and commit agree bit for bit
 and the non-ideal discrete path de-averages compressor input power too.
 Raw coil heat at full runtime remains `Q0 * M_cap`; HARES subtracts the melt
@@ -958,9 +973,13 @@ HPXML resolution reads
 fail-closed: `standard` or absent maps `air-to-air` and `mini-split` heat
 pumps to `Timed + ReverseCycle + 0.058333` with `defrost_eir_coeffs: None`
 (`0.1528`), insert-if-absent so explicit overrides win, and surviving the
-autosize rebuild; `advanced` fails closed naming the XML path, `heat pump`,
-and system id; ground- and water-source heat pumps stay `Disabled`; typed
-and programmatic `DefrostConfig::default()` stays `OnDemand`.
+autosize rebuild; `advanced` fails closed on air-source heat pumps
+(`air-to-air` and `mini-split`), naming the XML path, `heat pump`, and system
+id. For ground- and water-source heat pumps, HPXML leaves the typed config at
+`DefrostConfig::default()` (`OnDemand`), while runtime construction supplies
+`Disabled` for default `OnDemand` loop-source units and preserves explicit
+non-`OnDemand` overrides (such as explicit `Timed`); typed and programmatic
+`DefrostConfig::default()` stays `OnDemand`.
 
 Direction of the delta: the ASHP-bearing goldens re-captured with
 `git_dirty=false` (`full_year_900s_dst` under `-F dst`, `weather_wrap_900s`,
@@ -1012,7 +1031,10 @@ the cycle's own events - and its Defrosting phase draws the continuous
 average concentrated into the event window (the draw is
 `extra_power_w / tf`), so the cycle's averages reproduce the continuous
 model's: the discrete and continuous-alone runs deliver the same heat
-within 1 percent and meter the same defrost-electric integral. Power
+within 1 percent whenever the accumulating-capacity ceiling does not engage
+(always for OnDemand and for Timed with `time_fraction <= 0.091`, including
+the `0.058333` default; see the ceiling qualification above for elevated Timed
+duty fractions in dry air) and meter the same defrost-electric integral. Power
 de-averaging follows the unified `defrost_power_multiplier` in the
 "Unified defrost physics and the HPXML timed reverse-cycle policy" entry
 above (bare `0.954` for OnDemand, unclamped `power_multiplier / (1 - tf)`

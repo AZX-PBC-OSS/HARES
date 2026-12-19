@@ -198,10 +198,18 @@ impl HeatPumpHeaterCore {
     /// time-averaged continuous multiplier:
     /// - `OnDemand`: `0.875` (`DEFROST_CAPACITY_MULTIPLIER_BASE`), removing
     ///   `(1 - time_fraction)` analytically.
-    /// - `Timed`: `(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)`,
-    ///   so the long-run discrete average `(1 - tf) * accumulating_multiplier`
-    ///   converges to the continuous DOE-2/EnergyPlus multiplier instead of
-    ///   double-counting the defrost downtime.
+    /// - `Timed`: `(capacity_multiplier / (1 - time_fraction)).clamp(0.0, 1.0)`.
+    ///   Whenever `capacity_multiplier <= 1 - time_fraction` (which holds
+    ///   unconditionally for `time_fraction <= 0.091`, including the
+    ///   EnergyPlus/OpenStudio IDD default `0.058333` where
+    ///   `0.909 / (1 - 0.058333) = 0.9653 <= 1.0`), the upper cap never
+    ///   engages and the discrete long-run average converges to the continuous
+    ///   DOE-2/EnergyPlus multiplier. At elevated `time_fraction > 0.091`
+    ///   (such as an explicit `0.166667` override) in dry winter air where
+    ///   `capacity_multiplier > 1 - time_fraction`, the `1.0` physical ceiling
+    ///   prevents a frosted coil from exceeding 100% of its frost-free steady
+    ///   capacity during `Accumulating` steps, bounding the discrete cycle's
+    ///   average capacity at `1 - time_fraction`.
     ///
     /// Shared by `post_defrost_capacity_w` and `compute_step` so delivered
     /// capacity and `DEFROST_CAPACITY_MULTIPLIER` telemetry stay aligned. Pure.

@@ -4,18 +4,13 @@
 
 use super::*;
 use crate::hvac::heat_pump::constants::{
-    DEFAULT_DEFROST_TIME_FRACTION, DEFROST_CAPACITY_UNIT_FACTOR, DEFROST_COIL_TEMP_OFFSET_C,
-    DEFROST_COIL_TEMP_SLOPE, DEFROST_EIR_CURVE_TEMP_MIN_C, DEFROST_EIR_TEMP_MODIFIER,
-    DEFROST_MIN_DELTA_HUMIDITY_RATIO, DEFROST_Q_MULTIPLIER, DEFROST_REFERENCE_TEMP_C,
-    TIMED_DEFROST_CAP_MULT_BASE, TIMED_DEFROST_CAP_MULT_SLOPE, TIMED_DEFROST_PWR_MULT_BASE,
-    TIMED_DEFROST_PWR_MULT_SLOPE,
+    DEFROST_CAPACITY_UNIT_FACTOR, DEFROST_EIR_CURVE_TEMP_MIN_C,
 };
 use crate::hvac::heat_pump::defrost::{
     DefrostControl, DefrostCycleState, DefrostInputs, DefrostResult, DefrostStrategy,
     evaluate_defrost,
 };
 use crate::hvac::heat_pump::heater::defrost_availability::HpCurveSelection;
-use hares_physics::psychrometrics::humidity_ratio_from_twb;
 
 /// Build an ideal-mode ASHP heater config using the shared typed builder.
 fn ideal_heater_config(mutate: impl FnOnce(&mut HeatPumpHeaterConfig)) -> EquipmentConfig {
@@ -1510,34 +1505,43 @@ fn discrete_and_continuous_defrost_integrals_converge_across_modes_and_strategie
     }
 }
 
-/// High-duty Timed defrost (`tf = 0.166667`): the discrete accumulating power
-/// multiplier divides the continuous Timed multiplier by `1 - tf` and stays
-/// unclamped above 1.0, so energy still converges against the continuous model.
+/// High-duty Timed defrost (`tf = 0.166667`) below the physical capacity
+/// ceiling (`capacity_multiplier <= 1 - tf`): the operating point (`OAT = -5 C`,
+/// `w = 0.0021 kg/kg`, `P = 101325 Pa`) is specified directly as literal weather
+/// inputs independent of production constants. From EnergyPlus `DXCoils.cc`
+/// and ASHRAE Hyland-Wexler saturation over ice (`T_coil = -12.689 C`,
+/// `w_sat = 0.0012559382 kg/kg`, `delta_w = 0.0008440618 kg/kg`):
+/// - `M_cap = 0.909 - 107.33 * delta_w = 0.8184068471 <= 1 - tf (0.833333)`
+/// - `M_cap_acc = M_cap / (1 - tf) = 0.9820886093 <= 1.0` (unclamped)
+/// - `M_pwr = 0.90 - 36.45 * delta_w = 0.8692339474`
+/// - `M_pwr_acc = M_pwr / (1 - tf) = 1.0430811541 > 1.0` (unclamped)
+///
+/// Both compressor electricity and delivered heat converge between the
+/// fine-step discrete cycle and the coarse-step continuous model.
 #[test]
 fn high_duty_timed_discrete_power_deaverages_above_one_and_converges() {
-    let tf = 0.166_667_f64;
-    let target_accumulating_multiplier = 1.046_451_838_580_735_5_f64;
-    let delta_omega = (TIMED_DEFROST_PWR_MULT_BASE - target_accumulating_multiplier * (1.0 - tf))
-        / TIMED_DEFROST_PWR_MULT_SLOPE;
-    let outdoor_db_c = -5.0;
-    let coil_out_c = DEFROST_COIL_TEMP_SLOPE * outdoor_db_c + DEFROST_COIL_TEMP_OFFSET_C;
-    let omega_sat = humidity_ratio_from_twb(coil_out_c, coil_out_c, 101_325.0);
-    let outdoor_humidity_ratio = omega_sat + delta_omega;
+    const TF: f64 = 0.166_667;
+    const OUTDOOR_DB_C: f64 = -5.0;
+    const OUTDOOR_HR: f64 = 0.0021;
+    const EXPECTED_M_CAP: f64 = 0.818_406_847_058;
+    const EXPECTED_M_CAP_ACC: f64 = 0.982_088_609_305;
+    const EXPECTED_M_PWR: f64 = 0.869_233_947_408;
+    const EXPECTED_M_PWR_ACC: f64 = 1.043_081_154_122;
 
     let cfg = saturated_defrost_config(
         DefrostControl::Timed,
         DefrostStrategy::ReverseCycle,
         true,
-        Some(tf),
+        Some(TF),
     );
-    let env = env(15.0, outdoor_db_c, outdoor_humidity_ratio);
+    let env = env(15.0, OUTDOOR_DB_C, OUTDOOR_HR);
 
     let typed = cfg.typed::<HeatPumpHeaterConfig>().unwrap();
     let continuous = evaluate_defrost(
         &typed.defrost,
         DefrostInputs {
-            outdoor_db_c,
-            outdoor_humidity_ratio,
+            outdoor_db_c: OUTDOOR_DB_C,
+            outdoor_humidity_ratio: OUTDOOR_HR,
             pressure_pa: env.weather.pressure_pa(),
             inlet_wb_c: None,
             rated_capacity_w: 10_000.0,
@@ -1546,15 +1550,13 @@ fn high_duty_timed_discrete_power_deaverages_above_one_and_converges() {
         },
     )
     .unwrap();
-    let expected_accumulating_multiplier = continuous.power_multiplier / (1.0 - tf);
-    assert!(continuous.power_multiplier < 1.0);
-    assert!(expected_accumulating_multiplier > 1.0);
-    assert!(
-        (expected_accumulating_multiplier - target_accumulating_multiplier).abs() < 1e-9,
-        "fixture must land on the anchor multiplier: got {expected_accumulating_multiplier}"
-    );
+    assert!((continuous.capacity_multiplier - EXPECTED_M_CAP).abs() < 1e-9);
+    assert!((continuous.power_multiplier - EXPECTED_M_PWR).abs() < 1e-9);
+    assert!(continuous.capacity_multiplier < 1.0 - TF);
+    assert!(continuous.power_multiplier / (1.0 - TF) > 1.0);
 
-    // One discrete accumulating step exposes the unclamped de-averaged power.
+    // One discrete accumulating step exposes the unclamped power multiplier
+    // above 1.0 alongside the below-ceiling capacity multiplier.
     let mut eq = ASHPHeater::new(cfg.clone());
     eq.init(&cfg, &env).unwrap();
     eq.apply_control(&ControlSignal::IdealCapacity {
@@ -1570,14 +1572,18 @@ fn high_duty_timed_discrete_power_deaverages_above_one_and_converges() {
         Some(0.0),
         "the first discrete step must be in the accumulating phase"
     );
-    let pre_defrost_power_w = 10_000.0 * 0.33;
-    let expected_compressor_w = pre_defrost_power_w * expected_accumulating_multiplier;
+    let committed_cap_mult = eq.telemetry().get(tk::DEFROST_CAPACITY_MULTIPLIER).unwrap();
+    assert!(
+        (committed_cap_mult - EXPECTED_M_CAP_ACC).abs() < 1e-9,
+        "below-clamp accumulating capacity multiplier must equal {EXPECTED_M_CAP_ACC}, got \
+         {committed_cap_mult}"
+    );
+    let expected_compressor_w = 10_000.0 * 0.33 * EXPECTED_M_PWR_ACC;
     let committed_compressor_w = compressor_w(&eq);
     assert!(
-        (committed_compressor_w - expected_compressor_w).abs() < 1e-6,
+        (committed_compressor_w - expected_compressor_w).abs() < 1e-5,
         "discrete accumulating power must retain the unclamped multiplier \
-         {expected_accumulating_multiplier}: got {committed_compressor_w} W, \
-         expected {expected_compressor_w} W"
+         {EXPECTED_M_PWR_ACC}: got {committed_compressor_w} W, expected {expected_compressor_w} W"
     );
 
     for use_ideal in [false, true] {
@@ -1585,7 +1591,7 @@ fn high_duty_timed_discrete_power_deaverages_above_one_and_converges() {
             DefrostControl::Timed,
             DefrostStrategy::ReverseCycle,
             use_ideal,
-            Some(tf),
+            Some(TF),
         );
         let ideal_request_w = use_ideal.then_some(20_000.0);
         let fine = integrate_discrete_defrost(&cfg, &env, 1, 2, ideal_request_w);
@@ -1600,6 +1606,104 @@ fn high_duty_timed_discrete_power_deaverages_above_one_and_converges() {
              extra: compressor {:.3}%, heat {:.3}%, extra {:.3}%",
             compressor_rel * 100.0,
             thermal_rel * 100.0,
+            extra_rel * 100.0
+        );
+    }
+}
+
+/// High-duty Timed defrost (`tf = 0.166667`) above the physical capacity
+/// ceiling (`capacity_multiplier > 1 - tf`): in dry winter air (`OAT = -5 C`,
+/// `w = 0.0016 kg/kg`, `P = 101325 Pa`), EnergyPlus's continuous correlation
+/// gives `M_cap = 0.8720718471 > 1 - tf (0.833333)`. Because a frosted coil
+/// cannot physically deliver more than 100% of its frost-free steady capacity
+/// during the `Accumulating` phase, `accumulating_capacity_multiplier` caps at
+/// `1.0` and bounds the discrete cycle's average delivered capacity at
+/// `(1 - tf) * (Q0 - q_defrost)` (~4.15% below the continuous correlation on
+/// identity curves). Compressor electricity and defrost extra power remain
+/// unclamped and still converge to the continuous model within 0.5% and 1.0%.
+#[test]
+fn high_duty_timed_discrete_capacity_ceiling_caps_accumulating_output_at_low_humidity() {
+    const TF: f64 = 0.166_667;
+    const OUTDOOR_DB_C: f64 = -5.0;
+    const OUTDOOR_HR: f64 = 0.0016;
+    const EXPECTED_M_CAP: f64 = 0.872_071_847_058;
+    const EXPECTED_M_PWR_ACC: f64 = 1.064_951_162_870;
+    const EXPECTED_Q_DEFROST_W: f64 = 200.360_399_540;
+    const EXPECTED_CONTINUOUS_HEAT_W: f64 = 8_520.358_071;
+    const EXPECTED_PHYSICAL_CEILING_HEAT_W: f64 = (1.0 - TF) * (10_000.0 - EXPECTED_Q_DEFROST_W);
+
+    let env = env(15.0, OUTDOOR_DB_C, OUTDOOR_HR);
+
+    for use_ideal in [false, true] {
+        let cfg = saturated_defrost_config(
+            DefrostControl::Timed,
+            DefrostStrategy::ReverseCycle,
+            use_ideal,
+            Some(TF),
+        );
+        let ideal_request_w = use_ideal.then_some(20_000.0);
+
+        // Single discrete accumulating step: capacity multiplier caps at 1.0
+        // while compressor power uses the unclamped >1.0 multiplier.
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        if let Some(request_w) = ideal_request_w {
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+        }
+        eq.update_control(&env);
+        let mut ports = thermal_ports();
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        assert_eq!(eq.telemetry().get(tk::DEFROST_CYCLE_STATE), Some(0.0));
+        assert_eq!(
+            eq.telemetry().get(tk::DEFROST_CAPACITY_MULTIPLIER),
+            Some(1.0),
+            "ideal={use_ideal}: accumulating capacity multiplier must cap at 1.0 when \
+             M_cap ({EXPECTED_M_CAP:.4}) exceeds 1 - tf"
+        );
+        let expected_compressor_w = 10_000.0 * 0.33 * EXPECTED_M_PWR_ACC;
+        assert!(
+            (compressor_w(&eq) - expected_compressor_w).abs() < 1e-5,
+            "ideal={use_ideal}: accumulating power must remain unclamped at {expected_compressor_w} W, \
+             got {} W",
+            compressor_w(&eq)
+        );
+
+        let fine = integrate_discrete_defrost(&cfg, &env, 1, 2, ideal_request_w);
+        let coarse = integrate_continuous_defrost(&cfg, &env, ideal_request_w);
+
+        assert!(
+            (coarse.thermal_w - EXPECTED_CONTINUOUS_HEAT_W).abs() < 1e-4,
+            "ideal={use_ideal}: continuous heat {:.4} W != {EXPECTED_CONTINUOUS_HEAT_W:.4} W",
+            coarse.thermal_w
+        );
+        let ceiling_rel = relative_error(fine.thermal_w, EXPECTED_PHYSICAL_CEILING_HEAT_W);
+        assert!(
+            ceiling_rel < 0.01,
+            "ideal={use_ideal}: discrete delivered heat ({:.3} W) must match the physical \
+             (1 - tf) ceiling ({EXPECTED_PHYSICAL_CEILING_HEAT_W:.3} W) within 1.0%, got {:.3}%",
+            fine.thermal_w,
+            ceiling_rel * 100.0
+        );
+        assert!(
+            fine.thermal_w < coarse.thermal_w,
+            "ideal={use_ideal}: capped discrete heat ({:.3} W) must stay strictly below \
+             unclipped continuous correlation ({:.3} W)",
+            fine.thermal_w,
+            coarse.thermal_w
+        );
+
+        // Compressor electricity and defrost extra power still converge.
+        let compressor_rel = relative_error(fine.compressor_w, coarse.compressor_w);
+        let extra_rel = relative_error(fine.defrost_extra_w, coarse.defrost_extra_w);
+        assert!(
+            compressor_rel < 0.005 && extra_rel < 0.01,
+            "ideal={use_ideal}: power must still converge under the capacity ceiling: \
+             compressor {:.3}%, extra {:.3}%",
+            compressor_rel * 100.0,
             extra_rel * 100.0
         );
     }
@@ -1950,20 +2054,33 @@ fn continuing_defrost_event_crossing_warm_weather_keeps_the_wet_bulb_curve() {
 }
 
 /// Component-by-component scalar breakdown of a continuous Timed reverse-cycle
-/// defrost step at full compressor runtime fraction. Every term is asserted
-/// individually: pre-defrost capacity and power (Q0, P0), the configured
-/// multipliers (M_cap, M_pwr), the melt term (q_defrost), raw coil heat,
-/// post-melt heat, ordinary compressor power, defrost power, total power, and
-/// COP. The raw coil heat deliberately differs from HARES's post-melt heat by
-/// q_defrost: EnergyPlus reports `Q0 * M_cap` once PLR caps at 1.0, while HARES
-/// subtracts the indoor reverse-cycle melt load for First-Law conservation.
+/// defrost step at full compressor runtime fraction against independent
+/// literal expectations from EnergyPlus `DXCoils.cc:11300-11354`,
+/// `Energy+.idd.in` (`0.058333`), OpenStudio-HPXML `Defrosteir` (`0.1528`),
+/// and ASHRAE Hyland-Wexler saturation over ice (`OAT = 0 C`, `w = 0.004 kg/kg`,
+/// `P = 101325 Pa`, `Q0 = 10000 W`, `EIR = 0.35`, `P0 = 3500 W`). Every term
+/// is asserted individually without referencing production constants. The raw
+/// coil heat (`6741.8986 W`) deliberately differs from HARES's post-melt heat
+/// (`6700.4613 W`) by `q_defrost` (`41.4373 W`): EnergyPlus reports `Q0 * M_cap`
+/// once PLR caps at 1.0, while HARES subtracts the indoor reverse-cycle melt
+/// load for First-Law conservation.
 #[test]
 fn defrost_step_scalar_breakdown_pins_each_energy_term() {
     const Q0_W: f64 = 10_000.0;
     const EIR: f64 = 0.35;
+    const P0_W: f64 = 3_500.0;
     const OUTDOOR_DB_C: f64 = 0.0;
     const OUTDOOR_HR: f64 = 0.004;
-    const PRESSURE_PA: f64 = 101_325.0;
+
+    const EXPECTED_TF: f64 = 0.058_333;
+    const EXPECTED_M_CAP: f64 = 0.674_189_860_600;
+    const EXPECTED_M_PWR: f64 = 0.820_256_875_234;
+    const EXPECTED_Q_DEFROST_W: f64 = 41.437_332_271;
+    const EXPECTED_RAW_COIL_HEAT_W: f64 = 6_741.898_606;
+    const EXPECTED_POST_MELT_HEAT_W: f64 = 6_700.461_274;
+    const EXPECTED_DEFROST_POWER_W: f64 = 87.671_342_717;
+    const EXPECTED_TOTAL_POWER_W: f64 = 2_958.570_406;
+    const EXPECTED_COP: f64 = 2.264_763_164;
 
     let cfg = ideal_heater_config(|typed| {
         typed.common.heating_capacity_w = Some(Q0_W);
@@ -1987,26 +2104,6 @@ fn defrost_step_scalar_breakdown_pins_each_energy_term() {
     let mut ports = thermal_ports();
     eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
 
-    let coil_out_c = DEFROST_COIL_TEMP_SLOPE * OUTDOOR_DB_C + DEFROST_COIL_TEMP_OFFSET_C;
-    let omega_sat = humidity_ratio_from_twb(coil_out_c, coil_out_c, PRESSURE_PA);
-    let delta_omega = (OUTDOOR_HR - omega_sat).max(DEFROST_MIN_DELTA_HUMIDITY_RATIO);
-    let m_cap =
-        (TIMED_DEFROST_CAP_MULT_BASE - TIMED_DEFROST_CAP_MULT_SLOPE * delta_omega).clamp(0.0, 1.0);
-    let m_pwr =
-        (TIMED_DEFROST_PWR_MULT_BASE - TIMED_DEFROST_PWR_MULT_SLOPE * delta_omega).clamp(0.0, 1.0);
-    let tf = DEFAULT_DEFROST_TIME_FRACTION;
-    let q_defrost_w = DEFROST_Q_MULTIPLIER
-        * tf
-        * (DEFROST_REFERENCE_TEMP_C - OUTDOOR_DB_C)
-        * (Q0_W / DEFROST_CAPACITY_UNIT_FACTOR);
-    let raw_coil_heat_w = Q0_W * m_cap;
-    let post_melt_heat_w = raw_coil_heat_w - q_defrost_w;
-    let p0_w = Q0_W * EIR;
-    let ordinary_compressor_power_w = p0_w * m_pwr;
-    let defrost_power_w = DEFROST_EIR_TEMP_MODIFIER * (Q0_W / DEFROST_CAPACITY_UNIT_FACTOR) * tf;
-    let total_power_w = ordinary_compressor_power_w + defrost_power_w;
-    let cop = post_melt_heat_w / total_power_w;
-
     let tel = eq.telemetry();
     let committed_tf = tel.get(tk::DEFROST_TIME_FRACTION).unwrap();
     let committed_cap_mult = tel.get(tk::DEFROST_CAPACITY_MULTIPLIER).unwrap();
@@ -2023,39 +2120,41 @@ fn defrost_step_scalar_breakdown_pins_each_energy_term() {
         .cop
         .expect("the compressor-running step publishes its coefficient of performance");
 
-    assert!((committed_tf - tf).abs() < 1e-12);
-    assert!((committed_cap_mult - m_cap).abs() < 1e-12);
-    assert!((committed_q - q_defrost_w).abs() < 1e-9);
+    assert!((committed_tf - EXPECTED_TF).abs() < 1e-12);
+    assert!((committed_cap_mult - EXPECTED_M_CAP).abs() < 1e-9);
+    assert!((committed_q - EXPECTED_Q_DEFROST_W).abs() < 1e-6);
     assert!(
-        (committed_hp_heat - post_melt_heat_w).abs() < 1e-6,
+        (committed_hp_heat - EXPECTED_POST_MELT_HEAT_W).abs() < 1e-5,
         "post-melt heat must equal raw coil heat minus q_defrost: got \
-         {committed_hp_heat} W, expected {post_melt_heat_w} W"
+         {committed_hp_heat} W, expected {EXPECTED_POST_MELT_HEAT_W} W"
     );
     assert_eq!(
         committed_fan, 0.0,
         "the fixture disables fan power, so fan heat must not enter delivered heat"
     );
-    assert!((committed_thermal - (post_melt_heat_w + committed_fan)).abs() < 1e-6);
-    assert!(raw_coil_heat_w > post_melt_heat_w);
+    assert!((committed_thermal - EXPECTED_POST_MELT_HEAT_W).abs() < 1e-5);
+    assert!((Q0_W * committed_cap_mult - EXPECTED_RAW_COIL_HEAT_W).abs() < 1e-5);
+    assert!(EXPECTED_RAW_COIL_HEAT_W > committed_hp_heat);
     assert!(
-        (committed_extra - defrost_power_w).abs() < 1e-9,
+        (committed_extra - EXPECTED_DEFROST_POWER_W).abs() < 1e-6,
         "defrost power must follow the 0.1528 DefrostEIR draw: got \
-         {committed_extra} W, expected {defrost_power_w} W"
+         {committed_extra} W, expected {EXPECTED_DEFROST_POWER_W} W"
     );
-    let observed_m_pwr = (committed_compressor - committed_extra) / p0_w;
+    let observed_m_pwr = (committed_compressor - committed_extra) / P0_W;
     assert!(
-        (observed_m_pwr - m_pwr).abs() < 1e-12,
+        (observed_m_pwr - EXPECTED_M_PWR).abs() < 1e-9,
         "ordinary compressor power must equal P0 * M_pwr: got M_pwr {observed_m_pwr}, \
-         expected {m_pwr}"
+         expected {EXPECTED_M_PWR}"
     );
     assert!(
-        (committed_compressor - total_power_w).abs() < 1e-6,
+        (committed_compressor - EXPECTED_TOTAL_POWER_W).abs() < 1e-5,
         "total compressor power must equal ordinary plus defrost: got \
-         {committed_compressor} W, expected {total_power_w} W"
+         {committed_compressor} W, expected {EXPECTED_TOTAL_POWER_W} W"
     );
-    assert!((committed_electric - total_power_w).abs() < 1e-6);
+    assert!((committed_electric - EXPECTED_TOTAL_POWER_W).abs() < 1e-5);
     assert!(
-        (committed_cop - cop).abs() < 1e-9,
-        "COP must be post-melt heat over total power: got {committed_cop}, expected {cop}"
+        (committed_cop - EXPECTED_COP).abs() < 1e-6,
+        "COP must be post-melt heat over total power: got {committed_cop}, \
+         expected {EXPECTED_COP}"
     );
 }

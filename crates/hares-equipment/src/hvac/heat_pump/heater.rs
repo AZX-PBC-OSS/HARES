@@ -6426,14 +6426,14 @@ mod tests {
                     "{label}: defrost power must match the documented model (dt={dt:?})"
                 );
 
-                // Pin the complete stepped result to the pre-optimization
-                // implementation, including the applied heat and power and
-                // the FSM's visible state. The direct-model assertions above
-                // alone would not catch a shared numerical change.
+                // Pin the complete stepped result (including applied heat,
+                // power, and visible FSM state) to exact bit patterns for the
+                // current unified defrost model. The direct-model assertions
+                // above alone would not catch a shared numerical drift.
                 assert_eq!(
                     out.bits(),
                     expected_bits,
-                    "{label}: the optimization must preserve the reference step bit-for-bit \
+                    "{label}: stepped defrost output must match the pinned reference bit-for-bit \
                      (dt={dt:?})"
                 );
             }
