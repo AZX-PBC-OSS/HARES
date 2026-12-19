@@ -3295,10 +3295,11 @@ the references' differing scopes.
   9938.3143 kWh, net energy 1708.2591 to 2262.8064 kWh, peak export 4.8326
   to 4.7676 kW, and renewable fraction 0.8600 to 0.8145.
   `der_pv_battery_900s` PV generation 214.8801 to 206.8020 kWh, net energy
-  -55.5937 to -47.3612 kWh, battery throughput 2.4544 to 2.6089 kWh, and
-  round-trip efficiency 0.94984 to 0.94855. `der_pv_battery_ev_900s` PV
-  generation 155.0391 to 148.7685 kWh, net energy 76.4511 to 82.8672 kWh,
-  and battery throughput 2.4677 to 2.6132 kWh. `fleet_mixed_offset` home 2
+  -55.5937 to -47.3612 kWh, net battery end-use energy (positive net charging,
+  `total_energy_kwh.per_end_use.battery`) 2.4544 to 2.6089 kWh, and round-trip
+  efficiency 0.94984 to 0.94855. `der_pv_battery_ev_900s` PV generation
+  155.0391 to 148.7685 kWh, net energy 76.4511 to 82.8672 kWh, and net battery
+  end-use energy 2.4677 to 2.6132 kWh. `fleet_mixed_offset` home 2
   PV generation 63.7838 to 56.9125 kWh and net energy 175.2194 to 182.0906
   kWh. `resstock_2025_fleet` is re-captured with bitwise identical products
   (provenance only): its affected home is excluded from the aggregate fold

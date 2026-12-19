@@ -131,8 +131,8 @@ pub use unavailable_periods::{
     check_schedule_flag_columns, row_zeroed_by, rows_zeroed_by_kind, unavailable_period_flags,
 };
 pub use weather::{
-    DataPeriod, FirstHour, PressureSource, RecordLabel, RecordStamp, WeatherAddressing,
-    WeatherDstDates, WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
+    DataPeriod, FirstHour, PressureSource, RecordLabel, RecordStamp, StampConvention,
+    WeatherAddressing, WeatherDstDates, WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
     ceiling_fan_months_from_monthly_dry_bulb,
 };
 pub use weather::{

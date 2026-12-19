@@ -73,6 +73,7 @@ fn empty_weather_meta() -> WeatherMeta {
         wf_allows_leap_years: true,
         source_step_secs: 3600,
         record_label: hares_input::RecordLabel::IntervalEnd,
+        stamp_convention: hares_input::StampConvention::Standard,
         data_period: hares_input::DataPeriod::complete_year(),
         has_embedded_location: false,
         station_wmo: None,

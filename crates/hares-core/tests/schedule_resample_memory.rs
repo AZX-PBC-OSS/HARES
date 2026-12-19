@@ -273,6 +273,7 @@ fn minute_weather() -> WeatherTimeSeries {
             wf_allows_leap_years: true,
             source_step_secs: 60,
             record_label: RecordLabel::IntervalEnd,
+            stamp_convention: hares_input::StampConvention::Standard,
             data_period: DataPeriod::complete_year(),
             has_embedded_location: true,
             station_wmo: None,

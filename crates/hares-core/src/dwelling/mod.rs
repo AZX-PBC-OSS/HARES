@@ -3394,12 +3394,17 @@ fn assemble_from_blueprint_with_seed(
     )?;
     let schedule_upsample_factor = environment.schedule_upsample_factor();
     let pre_injection_len = equipment_specs.len();
-    let ceiling_fan_months = bp
-        .inputs
-        .weather
-        .series()
-        .monthly_avg_dry_bulb_c()
-        .map(|monthly_c| ceiling_fan_months_from_monthly_dry_bulb(&monthly_c));
+    let needs_ceiling_fan_climate = equipment_specs.iter().any(|spec| {
+        spec.name == "Ceiling Fan" && !spec.parameters.contains_key("max_electric_power_w")
+    });
+    let ceiling_fan_months = needs_ceiling_fan_climate
+        .then(|| {
+            bp.inputs
+                .weather
+                .monthly_avg_dry_bulb_c()
+                .map(|monthly_c| ceiling_fan_months_from_monthly_dry_bulb(&monthly_c))
+        })
+        .flatten();
     hares_input::inject_schedule_into_specs_with_pre_period(
         &mut equipment_specs,
         environment.schedule_mut(),

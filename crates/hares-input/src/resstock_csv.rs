@@ -54,7 +54,8 @@ use crate::epw::{
     doe2_ground_temp_from_monthly_avg, interpolate_ground_temp_c, monthly_average_dry_bulb,
 };
 use crate::weather::{
-    PressureSource, RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries,
+    PressureSource, RecordLabel, StampConvention, WeatherDstDates, WeatherError, WeatherMeta,
+    WeatherTimeSeries,
 };
 
 /// Magnus formula dew point [°C] from dry-bulb [°C] and relative humidity [%].
@@ -329,10 +330,11 @@ pub fn parse_resstock_csv_str(
             record_times.push(dt);
         }
 
-        // ResStock uses end-of-interval timestamps (01:00 = hour 1).
-        // EPW convention: hour 1..=24. ResStock 00:00 → hour 24 of prev day.
+        // ResStock uses end-of-interval timestamps (01:00 = hour 1,
+        // 00:00 = hour 24 of the previous day). A sub-hourly stamp in the
+        // midnight hour (e.g. 00:30) closes an interval on its own date.
         let hour_0based = dt.hour();
-        let (year, month, day, hour) = if hour_0based == 0 {
+        let (year, month, day, hour) = if hour_0based == 0 && dt.minute() == 0 {
             let prev = dt.date() - chrono::Days::new(1);
             (prev.year(), prev.month(), prev.day(), 24u32)
         } else {
@@ -500,7 +502,7 @@ pub fn parse_resstock_csv_str(
             &monthly_ground_temps,
             u32::from(stamp.month),
             u32::from(stamp.day),
-            u32::from(stamp.hour),
+            u32::from(stamp.hour).max(1),
             is_leap_year,
         )?;
         dew_point_c.push(t_dp);
@@ -522,6 +524,7 @@ pub fn parse_resstock_csv_str(
         // real NREL ResStock AMY 2018 CSV files (G0100630_2018.csv,
         // G5107750_2018.csv).
         record_label: RecordLabel::IntervalEnd,
+        stamp_convention: StampConvention::Standard,
         // The record count the parser validated decides the period: the
         // 8760/8784 counts are complete years.
         data_period: crate::weather::DataPeriod::complete_year(),
@@ -1217,8 +1220,65 @@ Diffuse Horizontal Radiation [W/m2]
             "30-min sub-hourly leap-year file should infer 1800 s step, got {} s",
             result.meta.source_step_secs
         );
+        assert_eq!(result.meta.stamp_convention, StampConvention::Standard);
         assert_eq!(result.stamps[0].minute, 30);
         assert_eq!(result.monthly_avg_dry_bulb_c(), Some([10.0; 12]));
+    }
+
+    /// Sub-hourly 30-minute leap-year ResStock CSV timestamps resolve
+    /// consistently across `find_stamp`, `file_year`, `WeatherAddressing::actual_range`,
+    /// `record_at` (from the first step at `00:00` through the final step at
+    /// `23:30`), and `check_actual_run`.
+    #[test]
+    fn leap_year_30min_actual_addressing_and_stamp_queries_align() {
+        let csv = build_test_csv_leap_year(30);
+        let series = parse_resstock_csv_str(&csv, 0.0, 39.7, -105.0, -7.0)
+            .expect("should parse 17568-row leap-year CSV");
+        let dt = |y, m, d, h, min| {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .expect("valid date")
+                .and_hms_opt(h, min, 0)
+                .expect("valid time")
+        };
+
+        assert_eq!(series.find_stamp(dt(2004, 1, 1, 0, 30)), Some(0));
+        assert_eq!(series.find_stamp(dt(2004, 1, 1, 1, 0)), Some(1));
+        assert_eq!(
+            series.find_stamp(dt(2005, 1, 1, 0, 0)),
+            Some(series.len() - 1)
+        );
+        assert_eq!(series.file_year(), Some(2004));
+
+        let addr =
+            crate::weather::WeatherAddressing::new(&series, crate::weather::WeatherYear::Actual)
+                .expect("actual addressing succeeds for 30-min leap-year ResStock CSV");
+        assert_eq!(
+            addr.actual_range(),
+            Some((dt(2004, 1, 1, 0, 0), dt(2005, 1, 1, 0, 0)))
+        );
+        assert_eq!(
+            addr.record_at(dt(2004, 1, 1, 0, 0))
+                .expect("first step of year"),
+            0,
+            "the 00:00 step must read the first coverage record"
+        );
+        assert_eq!(
+            addr.record_at(dt(2004, 1, 1, 0, 30))
+                .expect("second step of year"),
+            1
+        );
+        assert_eq!(
+            addr.record_at(dt(2004, 2, 29, 0, 0))
+                .expect("leap day start"),
+            59 * 48
+        );
+        assert_eq!(
+            addr.record_at(dt(2004, 12, 31, 23, 30))
+                .expect("final step of year is inside the file's dated records"),
+            series.len() - 1
+        );
+        addr.check_actual_run(dt(2004, 1, 1, 0, 0), dt(2005, 1, 1, 0, 0), 1800)
+            .expect("full leap-year run is covered");
     }
 
     // Hourly leap-year file (8784 rows) infers 3600 s with leap-year-aware math.

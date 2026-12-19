@@ -174,7 +174,7 @@ fn validate_pvwatts_parameters(
 /// `A / eta_ref`; anchoring the Sandia curve at that zero (`p_s0 = r0 p_dc0`)
 /// with `c0 = (eta_nom / eta_ref) * A / p_dc0` reproduces the same quadratic.
 /// For `plr` in `[0, 1.5]`, delivered AC matches PVWatts,
-/// including clipping at `p_ac0` above `p_dc0`. Farther above `p_dc0`, the
+/// including clipping at `p_ac0` above `p_dc0`. Immediately above `p_dc0`, the
 /// Sandia curve's rated-efficiency linear extension computes the raw pre-clip
 /// AC rather than evaluating the PVWatts polynomial.
 fn resolve_pvwatts(nominal_efficiency: f64, p_ac0_w: f64) -> Result<InverterCurve, HaresError> {

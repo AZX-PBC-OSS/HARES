@@ -18,7 +18,8 @@ use crate::epw::{
     interpolate_ground_temp_c,
 };
 use crate::weather::{
-    PressureSource, RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries,
+    PressureSource, RecordLabel, StampConvention, WeatherDstDates, WeatherError, WeatherMeta,
+    WeatherTimeSeries,
 };
 
 /// Valid PSM3 timestep intervals in seconds.
@@ -141,6 +142,7 @@ fn parse_header_meta(names_line: &str, values_line: &str) -> Result<WeatherMeta,
         // PSM3 stamps every record at its interval's start: the hour
         // field runs 0 to 23 and the record stamped h covers [h, h + 1 h).
         record_label: RecordLabel::IntervalStart,
+        stamp_convention: StampConvention::Standard,
         // The count check validates a complete year (365 or 366 days at
         // the file's interval).
         data_period: crate::weather::DataPeriod::complete_year(),

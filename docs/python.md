@@ -1711,11 +1711,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
   (`-554.5473 kWh`), net energy 1708.2591 to 2262.8064 kWh, peak export
   4.8326 to 4.7676 kW, and renewable fraction 0.8600 to 0.8145.
   `der_pv_battery_900s`: PV generation 214.8801 to 206.8020 kWh, net energy
-  -55.5937 to -47.3612 kWh, battery throughput 2.4544 to 2.6089 kWh,
-  round-trip efficiency 0.94984 to 0.94855, and peak export 3.5693 to
-  3.4602 kW. `der_pv_battery_ev_900s`: PV generation 155.0391 to 148.7685
-  kWh, net energy 76.4511 to 82.8672 kWh, battery throughput 2.4677 to
-  2.6132 kWh, and round-trip efficiency 0.93348 to 0.93257.
+  -55.5937 to -47.3612 kWh, net battery end-use energy (positive net charging,
+  `total_energy_kwh.per_end_use.battery`) 2.4544 to 2.6089 kWh, round-trip
+  efficiency 0.94984 to 0.94855, and peak export 3.5693 to 3.4602 kW.
+  `der_pv_battery_ev_900s`: PV generation 155.0391 to 148.7685 kWh, net energy
+  76.4511 to 82.8672 kWh, net battery end-use energy 2.4677 to 2.6132 kWh, and
+  round-trip efficiency 0.93348 to 0.93257.
   `fleet_mixed_offset`: home 0 ceiling fan 2.5193 to 0.8398 kWh, gross
   consumption 138.3199 to 136.6543 kWh, and heating 8.8039 to 8.8178 kWh;
   home 1 ceiling fan 2.4260 to 1.0109 kWh, gross consumption 193.2506 to

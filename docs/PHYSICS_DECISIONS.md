@@ -5238,7 +5238,8 @@ and Python `PV(...)` defaults untouched.
 Measured direction of the delta: `consumer_shape_900s`,
 `der_pv_battery_900s`, `der_pv_battery_ev_900s`, and `fleet_mixed_offset`
 home 2 re-capture with lower PV generation and shifted net energy, peak
-export, battery throughput, and renewable fraction; `resstock_2025_fleet`
+export, net battery end-use energy (positive net charging), and renewable
+fraction; `resstock_2025_fleet`
 re-captures with bitwise identical products because the affected home's
 pre-existing attic-geometry warning marks it degraded and excludes the whole
 home from the aggregate fold. The six remaining manifests, including

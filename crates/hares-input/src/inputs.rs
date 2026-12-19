@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDateTime};
 
@@ -346,6 +346,10 @@ pub struct ParsedWeather {
     /// one copy. The four most recently used grids stay resident.
     resampled: Mutex<VecDeque<(ResampleKey, Arc<WeatherTimeSeries>)>>,
     forcing: ForcingCache,
+    /// Full-year monthly mean dry-bulb temperatures (°C), computed on first
+    /// demand and shared lock-free across every dwelling built from this
+    /// handle.
+    monthly_avg_dry_bulb_c: OnceLock<Option<[f64; 12]>>,
     source: WeatherInput,
     /// The weather input's record (the bytes read and their SHA-256) and
     /// the resolved format, computed once from the parse's own read. A
@@ -427,6 +431,7 @@ impl ParsedWeather {
             series: Arc::new(series),
             resampled: Mutex::new(VecDeque::new()),
             forcing: ForcingCache::default(),
+            monthly_avg_dry_bulb_c: OnceLock::new(),
             source: source.clone(),
             provenance,
         })
@@ -440,6 +445,7 @@ impl ParsedWeather {
             series: Arc::new(series),
             resampled: Mutex::new(VecDeque::new()),
             forcing: ForcingCache::default(),
+            monthly_avg_dry_bulb_c: OnceLock::new(),
             source: WeatherInput::Path(PathBuf::new()),
             provenance: None,
         }
@@ -464,6 +470,17 @@ impl ParsedWeather {
     #[must_use]
     pub fn meta(&self) -> &WeatherMeta {
         &self.series.meta
+    }
+
+    /// Full-year monthly mean dry-bulb temperatures (°C), computed at most once
+    /// per weather handle and memoized for subsequent dwellings sharing this
+    /// handle. Returns `None` when the underlying series does not cover all
+    /// twelve calendar months.
+    #[must_use]
+    pub fn monthly_avg_dry_bulb_c(&self) -> Option<[f64; 12]> {
+        *self
+            .monthly_avg_dry_bulb_c
+            .get_or_init(|| self.series.monthly_avg_dry_bulb_c())
     }
 
     /// The series resolved to the run's step, cached on the handle:
@@ -782,6 +799,7 @@ fn weather_meta_from_lines(
             wf_allows_leap_years: true,
             source_step_secs: 3600,
             record_label: crate::weather::RecordLabel::IntervalEnd,
+            stamp_convention: crate::weather::StampConvention::Standard,
             data_period: crate::weather::DataPeriod::complete_year(),
             has_embedded_location: false,
             station_wmo: None,

@@ -741,6 +741,67 @@ fn usage_multiplier_path(prefix: &str) -> &'static str {
     }
 }
 
+/// The `InvalidField` path for the `*MonthlyScheduleMultipliers` element a
+/// schedule extension prefix selects.
+fn month_multipliers_path(prefix: &str) -> &'static str {
+    match prefix {
+        "Interior" => "extension/InteriorMonthlyScheduleMultipliers",
+        "Exterior" => "extension/ExteriorMonthlyScheduleMultipliers",
+        "Garage" => "extension/GarageMonthlyScheduleMultipliers",
+        "CeilingFan" => "Lighting/extension/CeilingFanMonthlyScheduleMultipliers",
+        _ => "extension/MonthlyScheduleMultipliers",
+    }
+}
+
+/// Parse a `*MonthlyScheduleMultipliers` element into twelve finite
+/// non-negative monthly multipliers.
+///
+/// An empty element returns `Ok(None)`. A twelve-element list where any value
+/// is malformed, non-finite, or negative fails closed with an `InvalidField`
+/// naming `path`, `system_kind`, and `system_id`. A non-empty list with a
+/// count other than 12 logs a warning and returns `Ok(None)`.
+pub(crate) fn parse_month_multipliers(
+    node: &XmlNode,
+    path: &'static str,
+    system_kind: &'static str,
+    system_id: &str,
+) -> Result<Option<[f64; 12]>, super::HpxmlError> {
+    let raw = node.text.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let tokens: Vec<&str> = raw.split(',').collect();
+    if tokens.len() == 12 {
+        let mut months = [0.0_f64; 12];
+        for (slot, token) in months.iter_mut().zip(tokens) {
+            let Some(value) = parse_trimmed_f64(token).filter(|v| *v >= 0.0) else {
+                return Err(super::HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    system_id: system_id.to_string(),
+                    value_received: raw.to_string(),
+                    reason: "monthly schedule multipliers must be 12 finite non-negative numbers"
+                        .into(),
+                });
+            };
+            *slot = value;
+        }
+        return Ok(Some(months));
+    }
+    let parsed_count = tokens
+        .iter()
+        .filter_map(|token| parse_trimmed_f64(token))
+        .count();
+    if parsed_count > 0 {
+        tracing::warn!(
+            key = %node.name,
+            count = parsed_count,
+            "MonthlyScheduleMultipliers has unexpected number of values (expected 12); ignoring"
+        );
+    }
+    Ok(None)
+}
+
 /// Parse schedule extension parameters from an `<extension>` child.
 ///
 /// Extracts `WeekdayScheduleFractions`, `WeekendScheduleFractions`,
@@ -824,22 +885,15 @@ pub(crate) fn parse_schedule_extension_params(
         out.push(("usage_multiplier".to_string(), json!(mult)));
     }
 
-    if let Some(node) = ext_child(ext, prefix, &MONTHLY_SCHEDULE_MULTIPLIERS) {
-        let key = format!("{prefix}{}", MONTHLY_SCHEDULE_MULTIPLIERS.name);
-        let vals: Vec<f64> = node
-            .text
-            .trim()
-            .split(',')
-            .filter_map(parse_trimmed_f64)
-            .collect();
-        if vals.len() == 12 {
+    if let Some(mult_node) = ext_child(ext, prefix, &MONTHLY_SCHEDULE_MULTIPLIERS) {
+        let system_id = element_id(node).unwrap_or_else(|| "unknown".to_string());
+        if let Some(vals) = parse_month_multipliers(
+            mult_node,
+            month_multipliers_path(prefix),
+            system_kind,
+            &system_id,
+        )? {
             out.push(("month_multipliers".to_string(), json!(vals)));
-        } else if !vals.is_empty() {
-            tracing::warn!(
-                key = %key,
-                count = vals.len(),
-                "MonthlyScheduleMultipliers has unexpected number of values (expected 12); ignoring"
-            );
         }
     }
 

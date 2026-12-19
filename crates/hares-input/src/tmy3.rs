@@ -37,7 +37,8 @@ use crate::epw::{
     SkyTempModel, compute_sky_temp_c, doe2_ground_temp_monthly, interpolate_ground_temp_c,
 };
 use crate::weather::{
-    PressureSource, RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries,
+    PressureSource, RecordLabel, StampConvention, WeatherDstDates, WeatherError, WeatherMeta,
+    WeatherTimeSeries,
 };
 
 const EXPECTED_RECORDS_STANDARD: usize = 8760;
@@ -270,6 +271,7 @@ fn parse_station_header(line: &str) -> Result<WeatherMeta, WeatherError> {
         // each measurement interval (e.g., hour 1 = 00:01-01:00).
         // See Wilcox & Marion 2008, NREL/TP-581-43156. Consistent with EPW.
         record_label: RecordLabel::IntervalEnd,
+        stamp_convention: StampConvention::Standard,
         // The count check above validated a complete year.
         data_period: crate::weather::DataPeriod::complete_year(),
         has_embedded_location: true,

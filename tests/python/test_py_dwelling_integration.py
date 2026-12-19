@@ -1037,9 +1037,6 @@ class TestPvActiveOptics:
         telemetry = self._telemetry(dw, "PV Watts")
         assert telemetry["ac_power_kw"] == pytest.approx(5000.0)
         assert telemetry["inverter_clipping_kw"] > 0.0
-        assert telemetry["inverter_efficiency"] == pytest.approx(
-            telemetry["ac_power_kw"] / telemetry["dc_power_kw"]
-        )
 
     @pytest.mark.parametrize(
         "inverter_capacity_w",

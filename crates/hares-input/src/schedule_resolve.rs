@@ -794,6 +794,12 @@ pub struct ScheduleInjectionContext {
 /// caller's defaults handle: the injection reads the shared handle's
 /// table, never the file again. `None` runs with no default profiles (the
 /// config's no-defaults-directory rule).
+///
+/// This convenience wrapper forwards [`ScheduleInjectionContext::default()`]
+/// with no weather-derived ceiling-fan cooling-month mask. Callers whose specs
+/// include a climate-scaled `"Ceiling Fan"` load must use
+/// [`inject_schedule_into_specs_with_pre_period`] and pass the weather mask in
+/// [`ScheduleInjectionContext`].
 pub fn inject_schedule_into_specs(
     specs: &mut Vec<EquipmentSpec>,
     schedule: &mut ScheduleTimeSeries,
@@ -2272,6 +2278,15 @@ fn twelve_month_multipliers(spec: &EquipmentSpec) -> Option<[f64; 12]> {
     Some(months)
 }
 
+fn validate_ceiling_fan_months(months: &[f64; 12]) -> Result<(), HaresError> {
+    if months.iter().all(|m| m.is_finite() && *m >= 0.0) {
+        return Ok(());
+    }
+    Err(HaresError::Equipment(
+        "equipment 'Ceiling Fan' month_multipliers must be finite and non-negative".to_string(),
+    ))
+}
+
 fn missing_ceiling_fan_climate_error() -> HaresError {
     let msg = "equipment 'Ceiling Fan' requires full-year weather monthly averages to derive \
                its cooling-month duty factor, but the weather series does not provide all \
@@ -2314,6 +2329,7 @@ fn resolve_power_schedule_tier(
 
         let ceiling_fan_duty_factor = if climate_scaled_fan {
             let months = ceiling_fan_months.ok_or_else(missing_ceiling_fan_climate_error)?;
+            validate_ceiling_fan_months(&months)?;
             Some(unweighted_duty_factor(&months))
         } else {
             None
@@ -2351,9 +2367,11 @@ fn resolve_power_schedule_tier(
         );
         let ceiling_fan_duty_factor = if climate_scaled_fan {
             if let Some(months) = twelve_month_multipliers(spec) {
+                validate_ceiling_fan_months(&months)?;
                 Some(unweighted_duty_factor(&months))
             } else {
                 let months = ceiling_fan_months.ok_or_else(missing_ceiling_fan_climate_error)?;
+                validate_ceiling_fan_months(&months)?;
                 profile.month_multipliers = months;
                 Some(unweighted_duty_factor(&months))
             }
@@ -2384,10 +2402,12 @@ fn resolve_power_schedule_tier(
             && !climate_scaled_fan
             && let Some(months) = twelve_month_multipliers(spec)
         {
+            validate_ceiling_fan_months(&months)?;
             profile.month_multipliers = months;
         }
         let ceiling_fan_duty_factor = if climate_scaled_fan {
             let months = ceiling_fan_months.ok_or_else(missing_ceiling_fan_climate_error)?;
+            validate_ceiling_fan_months(&months)?;
             profile.month_multipliers = months;
             Some(unweighted_duty_factor(&months))
         } else {
@@ -3631,6 +3651,42 @@ mod tests {
             (fan_profile_max_w(&fallback_specs[0]) - expected_w).abs() <= 1e-8,
             "climate-fallback design level {} W, wanted {expected_w}",
             fan_profile_max_w(&fallback_specs[0])
+        );
+    }
+
+    #[test]
+    fn ceiling_fan_tier2_rejects_negative_month_multipliers_without_mutating_annual_energy() {
+        let base_spec = flat_fan_hpxml_spec(Some([-1.0; 12]));
+        let original_annual_j = base_spec
+            .parameters
+            .get("annual_electric_j")
+            .and_then(Value::as_f64)
+            .expect("annual energy");
+        let mut schedule = make_schedule_with_column("occupants", &[1.0]);
+        let mut specs = vec![base_spec];
+        let err = inject_schedule_into_specs_with_pre_period(
+            &mut specs,
+            &mut schedule,
+            None,
+            1,
+            None,
+            &DefaultsStore::empty(),
+            ScheduleInjectionContext::default(),
+            &mut Vec::new(),
+        )
+        .expect_err("negative ceiling fan month multipliers must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("Ceiling Fan") && message.contains("non-negative"),
+            "error must name Ceiling Fan and the non-negative constraint: {message}"
+        );
+        assert_eq!(
+            specs[0]
+                .parameters
+                .get("annual_electric_j")
+                .and_then(Value::as_f64),
+            Some(original_annual_j),
+            "annual_electric_j must not be mutated before rejection"
         );
     }
 

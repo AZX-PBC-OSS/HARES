@@ -149,12 +149,16 @@ impl RecordStamp {
         self.month == 2 && self.day == 29
     }
 
-    /// The stamp fields as an absolute naive datetime: the date at midnight
-    /// plus the hour (24 ends the day at the next midnight) and minute.
-    /// EPW's minute 60 names the end of the stamped hour; it does not add
-    /// another hour. EPW's other sub-hourly closing minutes are relative to
-    /// the start of the stamped hour and need the series-aware conversion
-    /// used by [`WeatherTimeSeries::find_stamp`].
+    /// Evaluates the raw stamp fields as a naive datetime: the date at
+    /// midnight plus the hour (24 ends the day at the next midnight) and
+    /// minute (minute 60 names the end of the stamped hour rather than adding
+    /// another hour).
+    ///
+    /// This method interprets only the raw [`RecordStamp`] fields without
+    /// applying a format's [`StampConvention`]. For a series record's true
+    /// absolute instant, including EPW's sub-hourly closing-minute convention
+    /// where `hour = 1, minute = 15` denotes `00:15`, use
+    /// [`WeatherTimeSeries::record_stamp_datetime`].
     #[must_use]
     pub fn stamp_datetime(&self) -> Option<chrono::NaiveDateTime> {
         let minute = if self.minute == 60 { 0 } else { self.minute };
@@ -367,6 +371,7 @@ pub fn read_weather_meta(path: impl AsRef<Path>) -> Result<WeatherMeta, WeatherE
             wf_allows_leap_years: true,
             source_step_secs: 3600,
             record_label: RecordLabel::IntervalEnd,
+            stamp_convention: StampConvention::Standard,
             data_period: DataPeriod::complete_year(),
             has_embedded_location: false,
             station_wmo: None,
@@ -632,6 +637,27 @@ pub enum RecordLabel {
     IntervalStart,
 }
 
+/// How a [`RecordStamp`]'s hour and minute fields map to an absolute clock
+/// instant.
+///
+/// ResStock CSV, TMY3, PSM3, and synthetic series store direct clock fields
+/// whose absolute instant is `date + hour * 1 h + (minute % 60) * 1 min`.
+/// EPW instead stamps sub-hourly closing minutes inside the 1..=24 hour that
+/// contains the interval: `hour = 1, minute = 15` closes `(00:00, 00:15]` at
+/// `00:15`, whereas `hour = 1, minute = 60` (or `0`) closes the hour at
+/// `01:00`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StampConvention {
+    /// Direct clock fields (`date + hour + minute`, with minute 60 as the top
+    /// of the stamped hour): ResStock CSV, TMY3, PSM3, and synthetic series.
+    #[default]
+    Standard,
+    /// EPW closing-minute convention: `minute` in `1..=59` closes a sub-hourly
+    /// interval inside `hour - 1`, while `minute` `0` or `60` closes `hour`.
+    EpwClosingMinute,
+}
+
 /// Which hour's record the run's first hour interpolates from, when the
 /// weather file is hourly and the run's step is shorter than an hour.
 ///
@@ -810,6 +836,12 @@ pub struct WeatherMeta {
     /// TMY3 and ResStock CSV are hour-ending (`IntervalEnd`); PSM3 is
     /// hour-beginning (`IntervalStart`). See [`RecordLabel`].
     pub record_label: RecordLabel,
+    /// How each [`RecordStamp`]'s hour and minute fields map to an absolute
+    /// instant. Set explicitly by each weather parser at parse time:
+    /// [`StampConvention::EpwClosingMinute`] for EPW files and
+    /// [`StampConvention::Standard`] for ResStock CSV, TMY3, PSM3, and
+    /// synthetic series.
+    pub stamp_convention: StampConvention,
     /// The file's declared data period (the EPW DATA PERIODS header's
     /// start and end day/month; the count-derived period for the formats
     /// without the header). Every file a run reads must declare a
@@ -958,22 +990,38 @@ impl WeatherTimeSeries {
         self.stamps.iter().any(RecordStamp::is_feb29)
     }
 
-    /// A record stamp's absolute datetime under this series' format.
+    /// A record stamp's absolute naive datetime under this series'
+    /// [`StampConvention`].
     ///
-    /// EPW's sub-hourly hour h, minute 1..59 stamp closes a sub-interval
-    /// inside hour h - 1. ResStock's stamps are already absolute clock times,
-    /// and PSM3 is interval-start, so neither takes that adjustment.
-    fn record_stamp_datetime(&self, stamp: &RecordStamp) -> Option<chrono::NaiveDateTime> {
+    /// Under [`StampConvention::EpwClosingMinute`], a sub-hourly closing
+    /// minute (`1..=59`) inside hour `h` closes an interval in hour `h - 1`,
+    /// whereas minute `0` or `60` closes hour `h`. Under
+    /// [`StampConvention::Standard`] (ResStock CSV, TMY3, PSM3, and synthetic
+    /// series), the raw stamp fields are already absolute clock times.
+    #[must_use]
+    pub fn record_stamp_datetime(&self, stamp: &RecordStamp) -> Option<chrono::NaiveDateTime> {
         let stamp_time = stamp.stamp_datetime()?;
-        if self.meta.has_embedded_location
-            && self.meta.record_label == RecordLabel::IntervalEnd
-            && self.meta.source_step_secs < 3600
-            && stamp.minute != 0
-            && stamp.minute != 60
-        {
-            stamp_time.checked_sub_signed(chrono::Duration::hours(1))
-        } else {
-            Some(stamp_time)
+        match self.meta.stamp_convention {
+            StampConvention::Standard => Some(stamp_time),
+            StampConvention::EpwClosingMinute => {
+                if stamp.minute != 0 && stamp.minute != 60 {
+                    stamp_time.checked_sub_signed(chrono::Duration::hours(1))
+                } else {
+                    Some(stamp_time)
+                }
+            }
+        }
+    }
+
+    /// The start instant of the interval covered by `stamp` under this series'
+    /// [`StampConvention`] and [`RecordLabel`].
+    #[must_use]
+    pub fn record_interval_start(&self, stamp: &RecordStamp) -> Option<chrono::NaiveDateTime> {
+        let stamp_time = self.record_stamp_datetime(stamp)?;
+        let interval = chrono::Duration::seconds(i64::from(self.meta.source_step_secs.max(1)));
+        match self.meta.record_label {
+            RecordLabel::IntervalEnd => stamp_time.checked_sub_signed(interval),
+            RecordLabel::IntervalStart => Some(stamp_time),
         }
     }
 
@@ -1002,19 +1050,11 @@ impl WeatherTimeSeries {
     pub fn file_year(&self) -> Option<i32> {
         use chrono::Datelike;
 
-        let covered_start = self.record_stamp_datetime(self.stamps.first()?)?;
-        let covered_end = self.record_stamp_datetime(self.stamps.last()?)?;
-        let interval = i64::from(self.meta.source_step_secs.max(1));
-        let (covered_start, covered_end) = match self.meta.record_label {
-            RecordLabel::IntervalEnd => (
-                covered_start - chrono::Duration::seconds(interval),
-                covered_end,
-            ),
-            RecordLabel::IntervalStart => (
-                covered_start,
-                covered_end + chrono::Duration::seconds(interval),
-            ),
-        };
+        let interval = chrono::Duration::seconds(i64::from(self.meta.source_step_secs.max(1)));
+        let covered_start = self.record_interval_start(self.stamps.first()?)?;
+        let covered_end = self
+            .record_interval_start(self.stamps.last()?)?
+            .checked_add_signed(interval)?;
         // The covered interval's seconds per calendar year; the majority
         // year is the file's own year. A complete-year file covers one
         // calendar year exactly, so this loop is two iterations there.
@@ -1079,17 +1119,10 @@ impl WeatherTimeSeries {
                 return None;
             };
             let day_counts = crate::epw::monthly_day_counts(is_leap);
-            let interval_secs = i64::from(step);
             let mut sums = [0.0_f64; 12];
             let mut counts = [0_usize; 12];
             for (value, stamp) in self.dry_bulb_c.iter().zip(&self.stamps) {
-                let end = self.record_stamp_datetime(stamp)?;
-                let covered_start = match self.meta.record_label {
-                    RecordLabel::IntervalEnd => {
-                        end.checked_sub_signed(chrono::Duration::seconds(interval_secs))?
-                    }
-                    RecordLabel::IntervalStart => end,
-                };
+                let covered_start = self.record_interval_start(stamp)?;
                 let month = covered_start.month0() as usize;
                 if month >= 12 {
                     return None;
@@ -1275,6 +1308,7 @@ impl WeatherTimeSeries {
                 meta: WeatherMeta {
                     source_step_secs: target_step_secs,
                     record_label: RecordLabel::IntervalEnd,
+                    stamp_convention: StampConvention::Standard,
                     ..self.meta.clone()
                 },
                 design_conditions: self.design_conditions,
@@ -1381,6 +1415,7 @@ impl WeatherTimeSeries {
             meta: WeatherMeta {
                 source_step_secs: u32::try_from(3600 / n).expect("the steps per hour divide 3600"),
                 record_label: RecordLabel::IntervalEnd,
+                stamp_convention: StampConvention::Standard,
                 ..self.meta.clone()
             },
             design_conditions: self.design_conditions,
@@ -1641,33 +1676,32 @@ impl WeatherAddressing {
                             .to_string(),
                     ));
                 }
+                use chrono::Timelike;
+
                 let mut index = std::collections::HashMap::with_capacity(series.len());
-                let mut day_start = 0usize;
-                let mut current_date = series.stamps[0].date();
+                let interval_secs = file_interval_secs.max(1);
                 for (i, stamp) in series.stamps.iter().enumerate() {
-                    if stamp.date() != current_date {
-                        current_date = stamp.date();
-                        day_start = i;
-                    }
-                    index.insert((current_date, (i - day_start) as u32), i);
+                    let covered_start = series.record_interval_start(stamp).ok_or_else(|| {
+                        WeatherError::Validation(format!(
+                            "weather record {i} has an invalid timestamp: \
+                             {:04}-{:02}-{:02} {:02}:{:02}",
+                            stamp.year, stamp.month, stamp.day, stamp.hour, stamp.minute
+                        ))
+                    })?;
+                    let secs_of_day = covered_start.hour() * 3600
+                        + covered_start.minute() * 60
+                        + covered_start.second();
+                    let slot = secs_of_day / interval_secs;
+                    index.insert((covered_start.date(), slot), i);
                 }
-                let interval = i64::from(file_interval_secs);
-                let stamp_time = |stamp: &RecordStamp| {
-                    series
-                        .record_stamp_datetime(stamp)
-                        .expect("weather parsers produce valid record stamps")
-                };
-                let range = match series.meta.record_label {
-                    RecordLabel::IntervalEnd => (
-                        stamp_time(&series.stamps[0]) - chrono::Duration::seconds(interval),
-                        stamp_time(series.stamps.last().expect("non-empty")),
-                    ),
-                    RecordLabel::IntervalStart => (
-                        stamp_time(&series.stamps[0]),
-                        stamp_time(series.stamps.last().expect("non-empty"))
-                            + chrono::Duration::seconds(interval),
-                    ),
-                };
+                let interval = chrono::Duration::seconds(i64::from(interval_secs));
+                let first_start = series
+                    .record_interval_start(&series.stamps[0])
+                    .expect("validated first stamp above");
+                let last_start = series
+                    .record_interval_start(series.stamps.last().expect("non-empty"))
+                    .expect("validated last stamp above");
+                let range = (first_start, last_start + interval);
                 (Some(index), Some(range))
             }
         };
@@ -1876,8 +1910,8 @@ fn sum_downsample(values: &[f64], ratio: usize) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DataPeriod, FirstHour, PressureSource, RecordLabel, WeatherDstDates, WeatherError,
-        WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
+        DataPeriod, FirstHour, PressureSource, RecordLabel, StampConvention, WeatherDstDates,
+        WeatherError, WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
         ceiling_fan_months_from_monthly_dry_bulb, solar_interpolation_weight,
     };
     use chrono::NaiveDate;
@@ -1901,6 +1935,7 @@ mod tests {
             wf_allows_leap_years: true,
             source_step_secs: 3600,
             record_label: RecordLabel::IntervalEnd,
+            stamp_convention: StampConvention::Standard,
             data_period: DataPeriod::complete_year(),
             has_embedded_location: true,
             station_wmo: None,
@@ -3148,12 +3183,7 @@ Year,Month,Day,Hour,Minute,DHI,DNI,GHI,Temperature,Pressure,Dew Point,Relative H
         let mut series = hourly_series(&[0.0; 24]);
         series.meta.source_step_secs = step_secs;
         series.meta.record_label = label;
-        // The generator's interval-end stamps are absolute clock times, the
-        // ResStock convention. The EPW convention test rewrites the raw
-        // fields and restores the embedded-location metadata.
-        if label == RecordLabel::IntervalEnd && step_secs < 3600 {
-            series.meta.has_embedded_location = false;
-        }
+        series.meta.stamp_convention = StampConvention::Standard;
         set_series_len(&mut series, n);
         series.stamps = stamps;
         series.dry_bulb_c = dry_bulb;
@@ -3270,7 +3300,7 @@ Year,Month,Day,Hour,Minute,DHI,DNI,GHI,Temperature,Pressure,Dew Point,Relative H
         let mut epw = stamped_full_year(2020, true, RecordLabel::IntervalEnd, 900, |m| {
             10.0 + m as f64
         });
-        epw.meta.has_embedded_location = true;
+        epw.meta.stamp_convention = StampConvention::EpwClosingMinute;
         for stamp in &mut epw.stamps {
             let end = stamp.stamp_datetime().expect("a valid synthetic stamp");
             let covered_start = end - chrono::Duration::seconds(900);
@@ -3288,6 +3318,7 @@ Year,Month,Day,Hour,Minute,DHI,DNI,GHI,Temperature,Pressure,Dew Point,Relative H
             .expect("valid date")
             .and_hms_opt(0, 15, 0)
             .expect("valid time");
+        assert_eq!(epw.record_stamp_datetime(&epw.stamps[0]), Some(first_stamp));
         assert_eq!(epw.find_stamp(first_stamp), Some(0));
         assert_eq!(epw.file_year(), Some(2020));
         assert_monthly(&epw, |m| 10.0 + m as f64);

@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use hares_equipment::hvac::cooling_config::{DehumidifierConfig, DehumidifierType};
 use hares_equipment::{EquipmentConfig, EvConfig, VentilationConfig};
-use hares_types::{FuelType, Warning, parse_trimmed_f64};
+use hares_types::{FuelType, Warning};
 
 use super::HpxmlError;
 use super::building::{Building, XmlNode, ZoneType};
@@ -1319,7 +1319,7 @@ pub(super) fn resolve_scheduled_loads(
                 return Err(HpxmlError::InvalidField {
                     path: "CeilingFan/Count",
                     system_kind: "Ceiling Fan",
-                    system_id,
+                    system_id: system_id.clone(),
                     value_received: n_fans.to_string(),
                     reason: "the ceiling fan count must be non-negative".into(),
                 });
@@ -1335,7 +1335,7 @@ pub(super) fn resolve_scheduled_loads(
                 return Err(HpxmlError::InvalidField {
                     path: "CeilingFan/Airflow/Efficiency",
                     system_kind: "Ceiling Fan",
-                    system_id,
+                    system_id: system_id.clone(),
                     value_received: efficiency.to_string(),
                     reason: "the ceiling fan airflow efficiency must be positive".into(),
                 });
@@ -1346,7 +1346,7 @@ pub(super) fn resolve_scheduled_loads(
                 return Err(HpxmlError::InvalidField {
                     path: "CeilingFan/LabelEnergyUse",
                     system_kind: "Ceiling Fan",
-                    system_id,
+                    system_id: system_id.clone(),
                     value_received: label.to_string(),
                     reason: "the ceiling fan label energy use must be non-negative".into(),
                 });
@@ -1377,9 +1377,13 @@ pub(super) fn resolve_scheduled_loads(
             // absent array must not be inserted as an empty one: the schedule
             // resolver reads its absence to fall back to the climate mask.
             if !params.contains_key("month_multipliers")
-                && let Some(fallback) =
-                    read_extension_month_multipliers(lighting.child(&EXTENSION), "CeilingFan")
-                && !fallback.is_empty()
+                && let Some(fallback) = read_extension_month_multipliers(
+                    lighting.child(&EXTENSION),
+                    "CeilingFan",
+                    "Lighting/extension/CeilingFanMonthlyScheduleMultipliers",
+                    "Ceiling Fan",
+                    &system_id,
+                )?
             {
                 params.insert(
                     "month_multipliers".to_string(),
@@ -1928,31 +1932,25 @@ fn lighting_extension_prefix(location: &str) -> &'static str {
     }
 }
 
-fn read_extension_month_multipliers(ext: Option<&XmlNode>, prefix: &str) -> Option<Vec<f64>> {
-    let ext = ext?;
-    fn month_child<'a>(ext: &'a XmlNode, prefix: &str) -> Option<&'a XmlNode> {
-        let name = if prefix.is_empty() {
-            MONTHLY_SCHEDULE_MULTIPLIERS.name.to_string()
-        } else {
-            format!("{prefix}{}", MONTHLY_SCHEDULE_MULTIPLIERS.name)
-        };
-        ext.children.iter().find(|n| n.name == name)
-    }
-    let raw = month_child(ext, prefix)?.text.trim().to_string();
-    let raw = raw.trim();
-    let vals: Vec<f64> = raw.split(',').filter_map(parse_trimmed_f64).collect();
-    if vals.len() == 12 {
-        Some(vals)
+fn read_extension_month_multipliers(
+    ext: Option<&XmlNode>,
+    prefix: &str,
+    path: &'static str,
+    system_kind: &'static str,
+    system_id: &str,
+) -> Result<Option<[f64; 12]>, HpxmlError> {
+    let Some(ext) = ext else {
+        return Ok(None);
+    };
+    let name = if prefix.is_empty() {
+        MONTHLY_SCHEDULE_MULTIPLIERS.name.to_string()
     } else {
-        if !vals.is_empty() {
-            tracing::warn!(
-                key = %raw,
-                count = vals.len(),
-                "MonthlyScheduleMultipliers has unexpected number of values (expected 12); ignoring"
-            );
-        }
-        None
-    }
+        format!("{prefix}{}", MONTHLY_SCHEDULE_MULTIPLIERS.name)
+    };
+    let Some(child) = ext.children.iter().find(|n| n.name == name) else {
+        return Ok(None);
+    };
+    super::xml_helpers::parse_month_multipliers(child, path, system_kind, system_id)
 }
 
 fn conditioned_floor_area_m2(building: &Building) -> f64 {
@@ -5261,6 +5259,68 @@ mod tests {
                 } if id == "cf1"
             ),
             "the error must locate the invalid fan count: {err}"
+        );
+    }
+
+    #[test]
+    fn ceiling_fan_rejects_negative_month_multipliers() {
+        let negative = "-1.0,-1.0,-1.0,-1.0,-1.0,-1.0,-1.0,-1.0,-1.0,-1.0,-1.0,-1.0";
+        let summary =
+            "<BuildingConstruction><NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction>";
+
+        let own_details = ceiling_fan_details(
+            summary,
+            &format!(
+                "<Count>1</Count><extension><MonthlyScheduleMultipliers>{negative}</MonthlyScheduleMultipliers></extension>"
+            ),
+        );
+        let own_building = building_with_details(&own_details, vec![conditioned_zone()]);
+        let own_err = resolve_scheduled_loads(
+            &own_building,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("negative CeilingFan/extension month multipliers must fail closed");
+        assert!(
+            matches!(
+                own_err,
+                HpxmlError::InvalidField {
+                    path: "extension/MonthlyScheduleMultipliers",
+                    system_kind: "Ceiling Fan",
+                    system_id: ref id,
+                    ..
+                } if id == "cf1"
+            ),
+            "expected located InvalidField for ceiling fan extension multipliers, got {own_err}"
+        );
+
+        let fallback_xml = format!(
+            "<BuildingDetails>\
+             <BuildingSummary>{summary}</BuildingSummary>\
+             <Lighting><CeilingFan><SystemIdentifier id=\"cf1\"/><Count>1</Count></CeilingFan>\
+             <extension><CeilingFanMonthlyScheduleMultipliers>{negative}</CeilingFanMonthlyScheduleMultipliers></extension>\
+             </Lighting></BuildingDetails>"
+        );
+        let fallback_building = building_with_details(&fallback_xml, vec![conditioned_zone()]);
+        let fallback_err = resolve_scheduled_loads(
+            &fallback_building,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("negative Lighting/extension ceiling fan month multipliers must fail closed");
+        assert!(
+            matches!(
+                fallback_err,
+                HpxmlError::InvalidField {
+                    path: "Lighting/extension/CeilingFanMonthlyScheduleMultipliers",
+                    system_kind: "Ceiling Fan",
+                    system_id: ref id,
+                    ..
+                } if id == "cf1"
+            ),
+            "expected located InvalidField for lighting fallback multipliers, got {fallback_err}"
         );
     }
 

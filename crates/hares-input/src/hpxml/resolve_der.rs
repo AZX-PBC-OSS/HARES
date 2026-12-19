@@ -143,6 +143,7 @@ pub(super) fn resolve_pv(
         return Ok(());
     };
 
+    let mut inverter_ids: HashSet<String> = HashSet::new();
     let mut inverter_eff_by_id: HashMap<String, f64> = HashMap::new();
     let mut inverter_cap_w_by_id: HashMap<String, f64> = HashMap::new();
     for inverter in photovoltaics.children_named(&INVERTER) {
@@ -155,6 +156,7 @@ pub(super) fn resolve_pv(
         let Some(id) = id else {
             continue;
         };
+        inverter_ids.insert(id.clone());
         // The inverter's MaxPowerOutput enters in W, stored in W: no
         // conversion on either side.
         if let Some(max_power_w) = child_f64(inverter, &MAX_POWER_OUTPUT)? {
@@ -174,9 +176,25 @@ pub(super) fn resolve_pv(
                 ).into()));
         }
 
-        let inverter_id = pv
-            .child(&ATTACHED_TO_INVERTER)
-            .and_then(|n| n.attrs.get("idref"));
+        let inverter_id = if let Some(attached) = pv.child(&ATTACHED_TO_INVERTER) {
+            let idref = attached.attrs.get("idref");
+            let Some(resolved) = idref
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && inverter_ids.contains(*id))
+            else {
+                return Err(HpxmlError::InvalidField {
+                    path: "PVSystem/AttachedToInverter",
+                    system_kind: "PV",
+                    system_id: pv_id,
+                    value_received: idref.cloned().unwrap_or_default(),
+                    reason: "the AttachedToInverter idref must name a declared Inverter".into(),
+                });
+            };
+            Some(resolved)
+        } else {
+            None
+        };
         let explicit_inverter_eff = inverter_id
             .and_then(|id| inverter_eff_by_id.get(id))
             .copied();
@@ -2746,6 +2764,64 @@ mod tests {
             })
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// A present `AttachedToInverter` whose `idref` is missing, empty, or does
+    /// not match any declared `<Inverter>` fails closed with `InvalidField`
+    /// instead of silently falling back to the 0.96 default and dropping a
+    /// declared `MaxPowerOutput`.
+    #[test]
+    fn pv_dangling_attached_to_inverter_fails_closed() {
+        for (attached_xml, expected_received) in [
+            (
+                "<AttachedToInverter idref=\"MissingInverter\"/>",
+                "MissingInverter",
+            ),
+            ("<AttachedToInverter idref=\"\"/>", ""),
+            ("<AttachedToInverter/>", ""),
+        ] {
+            let xml = format!(
+                "<HPXML><Building><BuildingDetails><Systems><Photovoltaics>\
+                 <PVSystem>\
+                   <SystemIdentifier id=\"PVSystem1\"/>\
+                   <MaxPowerOutput>5000</MaxPowerOutput>\
+                   <ArrayTilt>30</ArrayTilt>\
+                   <ArrayAzimuth>180</ArrayAzimuth>\
+                   {attached_xml}\
+                 </PVSystem>\
+                 <Inverter>\
+                   <SystemIdentifier id=\"Inverter1\"/>\
+                   <InverterEfficiency>0.98</InverterEfficiency>\
+                   <MaxPowerOutput>4000</MaxPowerOutput>\
+                 </Inverter>\
+                 </Photovoltaics></Systems></BuildingDetails></Building></HPXML>"
+            );
+            let root = parse_xml_document(&xml).expect("XML must parse");
+            let details = root
+                .path(&[&BUILDING, &BUILDING_DETAILS])
+                .expect("details must exist");
+            let mut specs = Vec::new();
+            let mut warnings = Vec::new();
+            let err = resolve_pv(details, &DefaultsStore::empty(), &mut specs, &mut warnings)
+                .expect_err("a dangling AttachedToInverter must fail closed");
+            match err {
+                HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    system_id,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, "PVSystem/AttachedToInverter");
+                    assert_eq!(system_kind, "PV");
+                    assert_eq!(system_id, "PVSystem1");
+                    assert_eq!(value_received, expected_received);
+                }
+                other => panic!(
+                    "{attached_xml}: expected InvalidField for dangling AttachedToInverter, got {other:?}"
+                ),
+            }
+        }
     }
 
     /// An explicit HPXML inverter keeps its MaxPowerOutput as
