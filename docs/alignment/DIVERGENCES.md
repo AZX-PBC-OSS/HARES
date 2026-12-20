@@ -3567,3 +3567,138 @@ the references' differing scopes.
 - **Justification:** class (c). HPXML 4.x is the authoritative input contract for the input fields, and OCHRE's control layer has no notion of per-unit remote enrollment or its broadcast partial-delivery semantics. Treating an explicitly not-addressable unit as an expected non-participant instead of a recurring equipment fault follows the OpenADR partial-delivery model, while legacy unspecified metadata keeps existing homes bitwise unchanged.
 - **Measured impact:** no physics changes: every pre-existing fixture used by the golden manifests lacks `<ConnectedDevice>` and resolves to unspecified metadata, all golden manifests remain 0-ULP identical in the default and `-F dst` runs, and all pre-existing parity fixtures are unchanged. Global `CHECKPOINT_VERSION` stays `36`, while the six per-equipment HVAC checkpoint versions advance for the persisted controller and band fields (`BASEBOARD` `3 -> 4`, `FURNACE` `4 -> 5`, `BOILER` `5 -> 6`, `AC` `7 -> 8`, `HEATER` `8 -> 9`, `IDEAL_HVAC` `3 -> 4`). Python exposes the live controller read-back, mutation methods, broadcast `queue_end_use_control`, strict TypedDicts and telemetry readers.
 - **Pinning tests:** `crates/hares-input/src/hpxml/resolve_hvac/tests/connected_device_tests.rs`, `crates/hares-types/src/hvac_controller.rs`, `crates/hares-core/src/dwelling/controller.rs`, `crates/hares-core/tests/{resolved_model,blueprint_validate,checkpoint_resume,thermostat_band,dr_event_compliance,dispatch_ordering_regressions,observation_alloc,named_control_wiring_regressions,replay}.rs`, `crates/hares-equipment/src/hvac/` controller and checkpoint tests, and `tests/python/{test_py_equipment_mutation,test_resolved_model,test_blueprint_validate,test_py_control,test_py_dwelling,test_checkpoint_resume,test_py_public_api}.py`.
+
+---
+
+## D-064: Exterior opaque surfaces use terrain- and height-corrected dynamic DOE-2 convection with a certified skin solve
+
+- **Quantity:** the exterior convective film and exterior skin temperature of
+  outdoor-facing opaque surfaces, and the resulting envelope and HVAC loads.
+- **Reference behavior:** OCHRE freezes the exterior film from its construction
+  table and uses a clamped iterative skin solve; the terrain and surface centroid
+  height do not enter its exterior convection. EnergyPlus resolves the exterior
+  film per timestep from terrain-corrected local wind, windward/leeward MoWITT
+  forced convection, TARP buoyancy, and surface roughness, and closes the outside
+  face heat balance with a bounded root solve.
+- **HARES behavior (since this change):** the site terrain class is resolved
+  before boundary conversion (`D-008`), each surface's exterior centroid height
+  follows OpenStudio-HPXML geometry and EnergyPlus `DataSurfaces.cc` semantics,
+  and the static baseline exterior film uses the terrain- and height-corrected
+  annual-average local wind with DOE-2 MoWITT/TARP composition and the ASHRAE
+  2005 material roughness mapping (`D-010`). Per step the solver evaluates
+  live DOE-2 convection (`3.26 * V^0.89` windward/horizontal, `3.55 * V^0.617`
+  leeward, with EnergyPlus's inclusive 90.001 degree windward-incidence
+  boundary, dynamic TARP buoyancy from signed `cos(tilt)` and live
+  surface-to-air difference, and the roughness multiplier). Eliminated-skin
+  surfaces solve the exact solar, longwave, and convection balance with the
+  allocation-free `safeguarded_newton_with_stats_early_certification` kernel in
+  the signed cube-root coordinate `y = cbrt(T_s - T_air)` via pinned
+  deterministic `libm::cbrt`, with `DeltaQ_conv(T_s)` in both the residual and
+  the injected flux, zero A-matrix rebuilds, and zero hot-loop allocations;
+  eliminated-skin damping above the 0.15 dimensionless feedback-gain threshold
+  (evaluated in `build_coupling` against the active flow model's `B_eff`)
+  enters the semi-implicit diagonal as a zero-at-fixed-point coupling so steady
+  injection is unchanged while high-wind light nodes stay linearly stable;
+  direct-node surfaces evaluate full `T^4` LWR diagnostics, linearised
+  radiative coupling, and live convection via `libm::cbrt` (with exact-bit
+  memoization on `(t_ext, t_sky, wind_speed, wind_dir, t_node)`), inject
+  `DeltaG * (T_air - T_node)` explicitly, and keep only positive radiative
+  damping in the semi-implicit coupling. Per-step infiltration coupling spreads
+  over the full zone-input `B_eff` column (`stepping.rs`), removing the `O(dt)`
+  bias on small-capacitance zones. Window Step-1 decomposition, the `T_sky`
+  estimation, exterior LWR emissivity 0.9, and the checkpoint, snapshot, and
+  fleet envelope versions (`36`, `5`, `3`) are unchanged. The ground models
+  (`D-018`, `D-043`, `D-048`) and the declared assembly-R film convention
+  (`D-059`) are unchanged.
+- **Justification:** class (a). EnergyPlus and OpenStudio-HPXML are the
+  authoritative residential envelope references for the exterior face heat
+  balance, while OCHRE's frozen film ignores live wind direction, height, and
+  surface temperature; HARES follows the live reference and keeps the static
+  baseline consistent with the same composition.
+- **Measured impact:** all 12 committed golden manifests moved relative to
+  `dd5cd4c8a` and were re-captured from a clean detached worktree at
+  `59c7892db` (`git_dirty: false`, with all 12 identical under default and
+  `-F dst` `compare-all`): the 11 default-selected `consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`, and
+  `weather_wrap_900s`, plus the `-F dst` `full_year_900s_dst`. Representative
+  movements from `dd5cd4c8a`: `full_year_hourly` gross consumption `9233.0695`
+  to `9332.7577 kWh` and cooling COP `1.3234` to `1.4565` (comfort `8552.0`
+  and unmet `208.0 h` unchanged); `full_year_900s_dst` gross consumption
+  `11097.4653` to `11281.3761 kWh`, cooling COP `2.6820` to `2.6960`, heating
+  COP `2.0020` to `2.0024`, comfort `8677.0` to `8665.5 h`, and unmet `83.0`
+  to `94.5 h`; `consumer_shape_900s` gross consumption `12153.7531` to
+  `12291.6335 kWh`, cooling COP `2.3863` to `2.4299`, comfort `8680.5` to
+  `8671.0 h`, and unmet `79.5` to `89.0 h`; `fleet_same_offset_300s` home net
+  energy `36.6002` to `38.3815`, `47.4467` to `48.4733`, and `39.7078` to
+  `41.5391 kWh`; and `resstock_2025_fleet` moved its 8 aggregate product
+  columns. All 13 Rust parity fixtures pass; `cz4a_ashp_hpwh_active`
+  unconditioned attic residual moved `1.017` to `1.251 C`, inside the fixture's
+  `1.4 C` measured-residual band for the calm-wind TARP natural branch at 0.0
+  m/s first-hour wind versus the static wind-averaged film (D-064), and the
+  `resstock_bldg0112631_24h` recorded HVAC actual moved `59.2372` to `57.1752
+  kWh` with peak HVAC power moving `0.9210` to `0.9207 kW` and water heating
+  unchanged. The conditioned comparison against OCHRE is diagnostic for the
+  attic: OCHRE freezes the attic-roof exterior film at `0.067285 m^2*K/W`
+  (`h_ext = 14.8622 W/(m^2*K)`), so the warm-season attic MAE against that
+  reference moved from 1.62 to 3.73 C in spring and from 2.07 to 4.57 C in
+  summer; the remaining baseline residual also carries the deliberate
+  divergences recorded in D-008, D-009, D-010, D-025, and D-031.
+  `tests/conditioned_oracle.rs` no longer gates on an OCHRE attic MAE: it
+  enforces ideal-mode scheduled comfort-band and setpoint tracking,
+  dynamic-mode setpoint telemetry, seasonal HVAC activation, and physical attic
+  coupling invariants, while the attic equations are pinned against an
+  independent EnergyPlus/ASHRAE steady-state balance in
+  `attic_steady_state_matches_energyplus_surface_and_zone_balances`. That check
+  claims equation-level fidelity to EnergyPlus and OpenStudio-HPXML
+  correlations plus independent balance closure; no whole-house EnergyPlus
+  simulation was run for comparison. All 10 active BESTEST cases are re-pinned
+  exactly; the ASHRAE 140 Annex B8 bands are unchanged. Out-of-band metrics
+  carry measured drift baselines: case 195 heating `3806.9` against floor
+  `3951`, case 395 heating `4521.7` against floor `4565`, case 600 heating
+  `4862.9` against ceiling `4504`, case 640 heating energy `3104.3` against
+  ceiling `2682`, case 900 heating `1937.7` against ceiling `1814`, case 920
+  heating `4001.1` against ceiling `3607`, case 950 cooling `784.7` against
+  ceiling `707`, case 600FF peak `72.52` against ceiling `68.4`, and case 900FF
+  minimum `-0.267` against floor `0.6`; cases 600, 640, and 920 cooling, 650
+  cooling, 900 cooling, and 900FF peak are in band. Python OCHRE parity passes
+  (62 passed, 10 strict xfails across `-m ochre`): the 24 h HARES records move
+  `22.8496` to `21.8109 kWh` heating and `44.2570` to `43.2183 kWh` total with
+  water heating `11.3668 kWh` unchanged, and the 48 h thermal trace moves
+  `22.4363` to `20.4142 kWh` heating. The cz4a diagnostics snapshot moves first
+  step `zone1_temp_c` `17.9886` to `17.9895`, `zone2_temp_c` `-4.0977` to
+  `-4.0088`, and `opaque_solar_lwr_w` `-10145.9` to `-10195.6 W`, with last
+  step `electrical_net_w` `2820.0071` to `2810.4949 W`. The paired release
+  benchmark against `dd5cd4c8a` (three interleaved rounds, median head/base
+  ratios) measures `thermal_step/full_step_6_surfaces_15min` `1.1528` (`406.9`
+  to `469.1 ns`), `prepare_solve_integrate/six_surfaces_15min` `1.1629`
+  (`406.6` to `471.0 ns`), `window_distribution/four_window_zone_15min`
+  `0.9900` (`452.4` to `447.0 ns`), `single_building/30_day` `1.1289` (`388.6`
+  to `435.8 ms`), and `single_building/1_year` `1.1380` (`4.332` to `4.926 s`),
+  all within the 20 percent release ceiling. `CHECKPOINT_VERSION` stays at `36`
+  and the thermal snapshot and fleet envelope versions are unchanged.
+- **Pinning tests:** `crates/hares-physics/src/film_coefficients.rs`
+  (`live_exterior_convection_matches_finite_difference_derivative`,
+  `live_exterior_convection_uses_signed_cos_tilt_for_buoyancy_branch`,
+  `live_exterior_convection_zero_delta_handles_derivative_singularity`,
+  `live_forced_convection_switches_between_windward_and_leeward`,
+  `grazing_wind_at_the_windward_boundary_uses_the_windward_branch`),
+  `crates/hares-envelope/tests/exterior_skin_balance.rs` (the real-wall
+  balance, wind sensitivity, crossover, transient, and fail-closed tests),
+  `crates/hares-core/src/dwelling/solver_builder.rs`
+  (`exterior_surface_info_carries_terrain_wind_roughness_and_baseline_film`),
+  `crates/hares-core/src/dwelling/envelope_lut.rs` (terrain/height baseline
+  tests), `crates/hares-envelope/src/thermal_solver/longwave.rs` (skin solver,
+  direct-node exact-bit memo, and observe diagnostics tests),
+  `crates/hares-envelope/tests/multi_zone_coupling.rs`
+  (`attic_steady_state_matches_energyplus_surface_and_zone_balances`,
+  `attic_infiltration_balance_is_timestep_independent`,
+  `multi_zone_infiltration_balance_is_timestep_independent`),
+  `crates/hares-envelope/src/thermal_solver/mod.rs`
+  (`infiltration_coupling_spreads_the_input_column_response_and_snapshots`),
+  `tests/structural_envelope_oracle.rs`
+  (`beopt_attic_roofs_wire_suburban_centroid_wind_and_roughness`),
+  `tests/bestest/mod.rs` (`zero_ulp_pin` and `drift_baseline`), and
+  `frame_golden compare-all` (default and `-F dst`).

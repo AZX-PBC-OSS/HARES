@@ -13,6 +13,25 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: outdoor opaque envelope surfaces now evaluate live, terrain- and
+  height-corrected DOE-2 exterior convection per timestep instead of the frozen
+  construction-time exterior film, and per-step infiltration coupling spreads
+  over the full zone-input `B_eff` column. The static baseline film is built
+  from the site terrain class and each surface's OpenStudio-HPXML/EnergyPlus
+  centroid height and annual-average local wind; per step the solver composes
+  MoWITT forced convection (windward/horizontal and leeward), dynamic TARP
+  buoyancy from the signed tilt and live surface-to-air difference, and the
+  material roughness multiplier. Eliminated-skin surfaces solve the exact solar,
+  longwave, and convection balance with an allocation-free safeguarded-Newton
+  solver using `libm::cbrt`; direct-node surfaces inject the live convection
+  delta explicitly. HVAC cold-start thermostat seeding is gated by equipment
+  axis so cooling-only units do not seed `Heating` and heating-only units do
+  not seed `Cooling`. Window Step-1 decomposition, sky-temperature estimation,
+  exterior longwave emissivity, and the checkpoint, snapshot, and fleet
+  envelope versions (`36`, `5`, `3`) are unchanged. All 12 golden manifests,
+  BESTEST bitwise pins, parity records, the diagnostics snapshot, and public
+  physics and solver docs are reconciled with the measured movements.
+
 - Added: persistent HVAC controller capabilities and remote demand-response
   addressability. HPXML 4.x `<HVACControl><ConnectedDevice>` is parsed once
   under `find_hvac_control` (`<IsConnected>` with optional

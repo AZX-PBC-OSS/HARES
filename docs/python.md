@@ -1884,6 +1884,107 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-20: terrain- and height-corrected dynamic DOE-2 exterior convection,
+  safeguarded-Newton exterior-skin balance, and full-column infiltration
+  coupling. Outdoor opaque surfaces now evaluate live DOE-2 convection per step
+  (MoWITT forced windward/horizontal and leeward correlations with the surface
+  local wind factor and EnergyPlus's inclusive 90.001 degree windward-incidence
+  boundary, dynamic TARP buoyancy from signed `cos(tilt)` and live
+  surface-to-air difference via pinned deterministic `libm::cbrt`, and the
+  roughness multiplier) on top of a static baseline film derived from the site
+  terrain class, each surface's OpenStudio-HPXML/EnergyPlus centroid height,
+  and terrain/height-corrected annual-average local wind. Eliminated-skin
+  surfaces solve the exact solar, longwave, and convection balance in the
+  signed cube-root coordinate with the allocation-free
+  `safeguarded_newton_with_stats_early_certification` companion
+  (`[-100, 200] C`, `1e-10 K`, `max_iter = 64`) and zero matrix rebuilds or
+  hot-loop allocations; eliminated-skin damping above the 0.15 dimensionless
+  feedback-gain threshold (evaluated in `build_coupling` against the active
+  flow model's `B_eff`) enters the semi-implicit diagonal as a
+  zero-at-fixed-point coupling so steady injection is unchanged while high-wind
+  light nodes stay linearly stable; direct-node surfaces inject the live
+  convection delta explicitly (with exact-bit memoization on `(t_ext, t_sky,
+  wind_speed, wind_dir, t_node)`). Per-step infiltration heat transfer spreads
+  over the full zone-input `B_eff` column (the zone-air row keeps the
+  semi-implicit diagonal; every other coupled state receives the explicit
+  zero-damping input-column forcing), removing the `O(dt)` steady-state bias on
+  small-capacitance zones (`54.4574295 C` at 600 s vs `54.4574296 C` at 3600 s
+  against the `54.457429 C` independent EnergyPlus/ASHRAE attic balance). HVAC
+  cold-start thermostat seeding in `HvacEquipment::init` is gated by equipment
+  axis. Window Step-1 decomposition, sky-temperature estimation, exterior LWR
+  emissivity 0.9, and the checkpoint, snapshot, and fleet envelope formats
+  (`36`, `5`, `3`) are unchanged.
+
+  All 12 committed golden manifests moved relative to `dd5cd4c8a` and were
+  re-captured cleanly from a detached worktree at `59c7892db` (`git_dirty:
+  false`, identical under default and `-F dst` `compare-all`):
+  `consumer_shape_900s` (gross `12153.7531` to `12291.6335 kWh`, net
+  `2215.4388` to `2353.3192 kWh`, cooling COP `2.3863` to `2.4299`, comfort
+  `8680.5` to `8671.0 h`, unmet `79.5` to `89.0 h`), `der_pv_battery_900s`
+  (gross `159.3671` to `160.8068 kWh`, net `-47.4350` to `-45.9953 kWh`,
+  cooling COP `2.7619` to `2.7174`, comfort `161.75` to `163.75 h`, unmet
+  `6.25` to `4.25 h`), `der_pv_battery_ev_900s` (gross `231.6014` to `234.9200
+  kWh`, net `82.8329` to `86.1515 kWh`, cooling COP `2.6911` to `2.6570`,
+  comfort `162.0` to `163.75 h`, unmet `6.0` to `4.25 h`),
+  `economizer_shoulder_season` (gross and net `344.8993` to `345.1760 kWh`,
+  cooling COP `1.5583` to `1.5777`), `fleet_mixed_offset` (home net energy
+  `136.6448` to `138.2294` home 0, `188.3425` to `186.2785` home 1 with heating
+  COP `1.7717` to `1.7313`, `180.5667` to `181.0032` home 2),
+  `fleet_same_offset_300s` (home net energy `36.6002` to `38.3815`, `47.4467`
+  to `48.4733`, and `39.7078` to `41.5391 kWh`), `full_year_900s_dst` under
+  `-F dst` (gross `11097.4653` to `11281.3761 kWh`, cooling COP `2.6820` to
+  `2.6960`, heating COP `2.0020` to `2.0024`, comfort `8677.0` to `8665.5 h`,
+  unmet `83.0` to `94.5 h`), `full_year_hourly` (gross `9233.0695` to
+  `9332.7577 kWh`, cooling COP `1.3234` to `1.4565`, comfort `8552.0` and unmet
+  `208.0 h` unchanged), `leap_year_february_900s` (gross and net `162.5965` to
+  `163.8624 kWh`, heating COP `2.0490` to `2.0469`),
+  `month_boundary_billing_3600s` (gross and net `357.5529` to `361.1697 kWh`),
+  `resstock_2025_fleet` (moved its 8 aggregate product columns), and
+  `weather_wrap_900s` (gross and net `229.3746` to `235.9341 kWh`, heating COP
+  `1.7487` to `1.7513`).
+
+  All 10 active BESTEST cases are re-pinned exactly in `tests/bestest/mod.rs`
+  with measured physical attribution; ASHRAE 140 Annex B8 bands are unchanged
+  and out-of-band metrics carry measured drift baselines (`195` heating
+  `3806.9`, `395` heating `4521.7`, `600` heating `4862.9`, `640` heating
+  energy `3104.3`, `900` heating `1937.7`, `920` heating `4001.1`, `950`
+  cooling `784.7`, `600FF` peak `72.52`, `900FF` min `-0.267`; `650` cooling,
+  `900` cooling, and `900FF` peak are in band). All 13 Rust parity fixtures
+  pass: `cz4a_ashp_hpwh_active` unconditioned attic residual moves `1.017` to
+  `1.251 C` inside its `1.4 C` measured-residual band, and
+  `resstock_bldg0112631_24h` recorded HVAC actual moves `59.2372` to `57.1752
+  kWh` with peak HVAC power `0.9210` to `0.9207 kW` and water heating
+  unchanged. `tests/conditioned_oracle.rs` no longer gates on OCHRE attic MAE
+  (diagnostic warm-season MAE is `3.73 C` in spring and `4.57 C` in summer
+  against OCHRE's frozen `0.067285 m^2*K/W` roof film); it enforces ideal-mode
+  comfort-band and setpoint tracking, dynamic-mode setpoint telemetry, seasonal
+  HVAC activation, and physical attic coupling invariants, while
+  `attic_steady_state_matches_energyplus_surface_and_zone_balances` pins the
+  attic equations against an independent EnergyPlus/ASHRAE balance and
+  `beopt_attic_roofs_wire_suburban_centroid_wind_and_roughness` pins the real
+  HPXML roof wiring. Python OCHRE parity passes (62 passed, 10 strict xfails
+  across `-m ochre`): the 24 h HARES heating record moves `22.8496` to
+  `21.8109 kWh` and total `44.2570` to `43.2183 kWh` (water heating `11.3668
+  kWh` unchanged), and the 48 h thermal trace moves `22.4363` to `20.4142 kWh`
+  heating, `2.1654` to `2.1927 C` worst-6 h, `0.4102` to `0.4461 C` mean,
+  `1.0704` to `1.0684 C` overnight worst, and `0.4112` to `0.4235 C` overnight
+  mean. The cz4a diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) re-captures
+  (`17.9886` to `17.9895 C` zone 1, `-4.0977` to `-4.0088 C` zone 2,
+  `-10145.9` to `-10195.6 W` opaque solar plus longwave, last step
+  `electrical_net_w` `2820.0071` to `2810.4949 W`). The paired release
+  benchmark against `dd5cd4c8a` (three interleaved rounds, median head/base
+  ratios) measures `thermal_step/full_step_6_surfaces_15min` `1.1528`
+  (`406.9` to `469.1 ns`), `prepare_solve_integrate/six_surfaces_15min`
+  `1.1629` (`406.6` to `471.0 ns`),
+  `window_distribution/four_window_zone_15min` `0.9900` (`452.4` to `447.0
+  ns`), `single_building/30_day` `1.1289` (`388.6` to `435.8 ms`), and
+  `single_building/1_year` `1.1380` (`4.332` to `4.926 s`), all within the 20
+  percent release ceiling. See `docs/PHYSICS_DECISIONS.md`, "Terrain- and
+  height-corrected dynamic DOE-2 exterior convection with a certified skin
+  solve" and "Infiltration coupling spreads over the full input column", and
+  `docs/alignment/DIVERGENCES.md` D-064.
+
 - 2026-12-19: Room AC partial-fraction cooling, residual 10 C condensation,
   and class-wide cooling ideal-capacity inversion. A virtual cooling residual
   now condenses against a 10 C supply-air state (`hvac.rb:1445-1464`,
