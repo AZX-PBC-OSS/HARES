@@ -2290,8 +2290,8 @@ pub struct FuelCell {
     core: Generator,
 }
 
-delegate_equipment!(GasGenerator, core);
-delegate_equipment!(FuelCell, core);
+delegate_equipment!(GasGenerator, core, Generator);
+delegate_equipment!(FuelCell, core, Generator);
 
 // ---------------------------------------------------------------------------
 // Registry registration

@@ -12,6 +12,9 @@ Primary upstream project: <https://github.com/NREL/OpenStudio-HPXML>
 ## Curated Set
 
 - `ochre_samples/base.xml`: baseline single-family building.
+- `ochre_samples/base-hvac-connected-device.xml`: locally derived variant of
+  `ochre_samples/base.xml` adding `<HVACControl><ConnectedDevice>` metadata for
+  HPXML 4.x controller-capability tests (not copied from `vendors/OCHRE`).
 - `ochre_samples/base-enclosure-garage.xml`: garage/enclosure topology.
 - `ochre_samples/base-enclosure-windows-physical-properties.xml`: detailed window properties.
 - `ochre_samples/base-foundation-basement-garage.xml`: foundation + garage zones.

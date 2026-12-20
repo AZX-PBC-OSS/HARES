@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use chrono::Duration as ChronoDuration;
 use hares_physics::biquadratic::BiquadraticCurve;
 use hares_physics::constants::CFM_PER_M3_S;
-use hares_types::{ControlSignal, EnvironmentState, HaresError, ScheduleSource, Warning, ZoneId};
+use hares_types::{
+    ControlSignal, EnvironmentState, HaresError, HvacControllerMetadata, HvacControllerUpdate,
+    ResolvedHvacController, ScheduleSource, Warning, ZoneId,
+};
 
 use crate::EquipmentConfig;
 
@@ -617,6 +620,10 @@ pub struct HvacEquipment {
     /// multi-system group has one contract across `60 s..3600 s`. Set at
     /// roster freeze and cleared on `load_state`; never checkpointed.
     pub force_ideal_capacity: bool,
+    /// The persistent HVAC controller metadata. The configured band is not
+    /// duplicated here: it is derived on demand from
+    /// `thermostat_fsm.configured_hysteresis_c()`.
+    pub(crate) controller: HvacControllerMetadata,
 }
 
 impl HvacConfig {
@@ -660,6 +667,72 @@ impl HvacEquipment {
     /// Enables or disables sequential-allocation mode (transient).
     pub fn set_sequential_allocation_mode(&mut self, enabled: bool) {
         self.force_ideal_capacity = enabled;
+    }
+
+    /// The live HVAC controller metadata and configured switching band.
+    ///
+    /// The band is derived from the thermostat's configured hysteresis, the
+    /// single source of truth a live mutation and a checkpoint restore both
+    /// update.
+    #[must_use]
+    pub fn hvac_controller(&self) -> ResolvedHvacController {
+        ResolvedHvacController::new(
+            self.controller,
+            self.thermostat_fsm.configured_hysteresis_c(),
+        )
+    }
+
+    /// Validates an HVAC controller update against this unit's static
+    /// demand-response capability, the controller transition invariants, and
+    /// the thermostat's band and setpoint-gap constraints without mutating
+    /// any state.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Control`] for an empty or invalid update transition, and
+    /// the thermostat band errors when the candidate configured band violates
+    /// the thermostat class range or the current setpoint gap.
+    pub fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+        supports_remote_dr: bool,
+    ) -> crate::Result<ResolvedHvacController> {
+        let current = self.hvac_controller();
+        let candidate = current.try_update(update, supports_remote_dr)?;
+        if candidate.deadband_precision_c() != current.deadband_precision_c() {
+            self.thermostat_fsm
+                .validate_configured_hysteresis_candidate(candidate.deadband_precision_c())?;
+        }
+        Ok(candidate)
+    }
+
+    /// Applies an HVAC controller update atomically and returns whether the
+    /// controller state changed.
+    ///
+    /// The update is validated in full before any state mutates. A band change
+    /// updates the configured switching band and the active thermostat band
+    /// unless an explicit event band is in force; every other thermal and
+    /// electrical state field is untouched.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Self::prepare_hvac_controller_update`].
+    pub fn apply_hvac_controller(
+        &mut self,
+        update: HvacControllerUpdate,
+        supports_remote_dr: bool,
+    ) -> crate::Result<bool> {
+        let current = self.hvac_controller();
+        let candidate = self.prepare_hvac_controller_update(update, supports_remote_dr)?;
+        if candidate == current {
+            return Ok(false);
+        }
+        self.controller = candidate.metadata();
+        if candidate.deadband_precision_c() != current.deadband_precision_c() {
+            self.thermostat_fsm
+                .apply_configured_hysteresis_c(candidate.deadband_precision_c());
+        }
+        Ok(true)
     }
 
     /// The cooling capacity fractions (`cap[i] / cap[last]`), read by the
@@ -781,6 +854,7 @@ impl HvacEquipment {
             hvac_sequence_rank: None,
             hvac_is_backup: false,
             force_ideal_capacity: false,
+            controller: HvacControllerMetadata::default(),
         }
     }
 
@@ -879,6 +953,7 @@ impl HvacEquipment {
 
     pub fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.thermostat_fsm.clear_control_preparation();
+        self.controller = config.hvac_controller;
         self.hvac_sequence_rank = config.hvac_sequence_rank;
         self.hvac_is_backup = config.hvac_is_backup;
         self.force_ideal_capacity = false;
@@ -6232,5 +6307,202 @@ mod tests {
                 b.evaluate_biquadratic(1, t_in, t_out)
             );
         }
+    }
+
+    #[test]
+    fn init_consumes_hvac_controller_metadata_and_reports_the_configured_band() {
+        let mut config = typed_hvac_config(serde_json::json!({"hysteresis_c": 1.25}));
+        let metadata = HvacControllerMetadata::new(
+            hares_types::HvacControllerConnectivity::Smart {
+                remote_dr_addressable: hares_types::RemoteDrAddressability::Addressable,
+            },
+            hares_types::HvacControllerWiring::LineVoltage,
+        );
+        config.hvac_controller = metadata;
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        hvac.init(&config, &env(21.0, 60, 0)).unwrap();
+        assert_eq!(
+            hvac.hvac_controller(),
+            ResolvedHvacController::new(metadata, 1.25)
+        );
+
+        let mut default_hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        default_hvac
+            .init(&EquipmentConfig::default(), &env(21.0, 60, 0))
+            .unwrap();
+        assert_eq!(
+            default_hvac.hvac_controller(),
+            ResolvedHvacController::new(HvacControllerMetadata::default(), 1.0)
+        );
+    }
+
+    #[test]
+    fn hvac_controller_update_applies_band_with_event_provenance() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        hvac.init(&EquipmentConfig::default(), &env(21.0, 60, 0))
+            .unwrap();
+        let before = hvac.clone();
+        let band_update = HvacControllerUpdate {
+            deadband_precision_c: Some(2.0),
+            ..HvacControllerUpdate::default()
+        };
+        let prepared = hvac
+            .prepare_hvac_controller_update(band_update, true)
+            .expect("a valid band update prepares");
+        assert_eq!(prepared.deadband_precision_c(), 2.0);
+        assert_eq!(hvac, before, "prepare must not mutate any state");
+
+        assert!(
+            hvac.apply_hvac_controller(band_update, true)
+                .expect("the prepared band update applies"),
+            "a real update reports a change"
+        );
+        assert_eq!(hvac.thermostat_fsm.configured_hysteresis_c(), 2.0);
+        assert_eq!(hvac.thermostat_fsm.thermostat.hysteresis_c, 2.0);
+        assert_eq!(hvac.hvac_controller().deadband_precision_c(), 2.0);
+        assert!(
+            !hvac
+                .apply_hvac_controller(band_update, true)
+                .expect("a repeated update is valid"),
+            "an update that changes nothing reports no change"
+        );
+
+        hvac.apply_control_signal(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(18.0),
+            cooling_setpoint_c: None,
+            deadband_c: Some(3.0),
+        })
+        .expect("an event band applies");
+        assert_eq!(
+            hvac.thermostat_fsm
+                .runtime_setpoints
+                .expect("override installed")
+                .deadband_c,
+            Some(3.0)
+        );
+        let combined_update = HvacControllerUpdate {
+            line_voltage_controller: Some(true),
+            deadband_precision_c: Some(1.5),
+            ..HvacControllerUpdate::default()
+        };
+        assert!(
+            hvac.apply_hvac_controller(combined_update, true)
+                .expect("a wiring and band update applies")
+        );
+        assert_eq!(hvac.thermostat_fsm.configured_hysteresis_c(), 1.5);
+        assert_eq!(
+            hvac.thermostat_fsm.thermostat.hysteresis_c, 3.0,
+            "an explicit event band survives a live configured-band change"
+        );
+        assert_eq!(
+            hvac.hvac_controller().wiring(),
+            hares_types::HvacControllerWiring::LineVoltage
+        );
+        assert_eq!(
+            hvac.thermostat_fsm.static_setpoints,
+            ThermalSetpoints {
+                heating_c: 20.0,
+                cooling_c: 24.0,
+            },
+            "a controller update never moves setpoints"
+        );
+
+        hvac.apply_control_signal(&ControlSignal::thermal_release())
+            .expect("the release restores the configured band");
+        assert_eq!(hvac.thermostat_fsm.thermostat.hysteresis_c, 1.5);
+    }
+
+    #[test]
+    fn unchanged_controller_update_is_a_no_op_after_the_schedule_gap_narrows() {
+        let config = typed_hvac_config(serde_json::json!({"deadband_offset": 0.75}));
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        hvac.init(&config, &env(21.0, 60, 0)).unwrap();
+        hvac.set_schedule_setpoints(ScheduleSetpoints {
+            heating_c: Some(22.0),
+            cooling_c: Some(22.3),
+            ..ScheduleSetpoints::default()
+        });
+        let before = hvac.clone();
+        let unchanged = HvacControllerUpdate {
+            deadband_precision_c: Some(1.0),
+            ..HvacControllerUpdate::default()
+        };
+
+        let prepared = hvac
+            .prepare_hvac_controller_update(unchanged, true)
+            .expect("an unchanged resolved controller needs no new band validation");
+        assert_eq!(prepared, before.hvac_controller());
+        assert!(
+            !hvac
+                .apply_hvac_controller(unchanged, true)
+                .expect("an unchanged resolved controller is a no-op")
+        );
+        assert_eq!(hvac, before);
+
+        let repeated_band_with_wiring = HvacControllerUpdate {
+            line_voltage_controller: Some(true),
+            deadband_precision_c: Some(1.0),
+            ..HvacControllerUpdate::default()
+        };
+        let prepared = hvac
+            .prepare_hvac_controller_update(repeated_band_with_wiring, true)
+            .expect("repeating the unchanged band beside another capability needs no gap check");
+        assert_eq!(
+            prepared.wiring(),
+            hares_types::HvacControllerWiring::LineVoltage
+        );
+        assert!(
+            hvac.apply_hvac_controller(repeated_band_with_wiring, true)
+                .expect("metadata change with repeated unchanged band applies")
+        );
+        assert_eq!(hvac.hvac_controller(), prepared);
+    }
+
+    #[test]
+    fn rejected_hvac_controller_updates_leave_the_unit_unchanged() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        hvac.init(&EquipmentConfig::default(), &env(21.0, 60, 0))
+            .unwrap();
+        let before = hvac.clone();
+
+        let err = hvac
+            .prepare_hvac_controller_update(HvacControllerUpdate::default(), true)
+            .expect_err("an empty update is rejected");
+        assert!(matches!(err, HaresError::Control(_)), "{err:?}");
+        assert_eq!(hvac, before);
+
+        let addressable = HvacControllerUpdate {
+            remote_dr_addressable: Some(true),
+            ..HvacControllerUpdate::default()
+        };
+        let err = hvac
+            .prepare_hvac_controller_update(addressable, false)
+            .expect_err("addressability needs DEMAND_RESPONSE capability");
+        assert!(matches!(err, HaresError::Control(_)), "{err:?}");
+        let err = hvac
+            .apply_hvac_controller(addressable, false)
+            .expect_err("apply rejects addressability without capability");
+        assert!(matches!(err, HaresError::Control(_)), "{err:?}");
+        assert_eq!(hvac, before);
+
+        let bad_band = HvacControllerUpdate {
+            deadband_precision_c: Some(0.05),
+            ..HvacControllerUpdate::default()
+        };
+        let err = hvac
+            .prepare_hvac_controller_update(bad_band, true)
+            .expect_err("a band below the cycling range is rejected");
+        assert!(
+            matches!(err, hares_types::HaresError::ThermostatBand { .. }),
+            "{err:?}"
+        );
+        let err = hvac
+            .apply_hvac_controller(bad_band, true)
+            .expect_err("apply rejects an out-of-range band");
+        assert!(
+            matches!(err, hares_types::HaresError::ThermostatBand { .. }),
+            "{err:?}"
+        );
+        assert_eq!(hvac, before);
     }
 }

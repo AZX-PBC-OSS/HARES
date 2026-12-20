@@ -4902,3 +4902,12 @@ def test_single_env_natural_ventilation_release_and_clamp_count():
     env.step(np.array([float(env.action_space.high[0]) + 0.5], dtype=np.float64))
     assert env.dwelling.natural_ventilation_open_fraction_override == 1.0
     assert env.dwelling.health().clamped_actions == 1
+
+
+def test_observation_field_bounds_demand_response_channels():
+    """The addressability channels carry their own finite bands: the
+    transient non-delivery count is non-negative and the per-equipment flag
+    is bounded to the Boolean interval."""
+    assert observation_field_bounds("dr_non_addressable_signals") == (0.0, 1.0e6)
+    assert observation_field_bounds("remote_dr_addressable[Gas Furnace]") == (0.0, 1.0)
+    assert observation_field_bounds("Remote_Dr_Addressable[Gas Furnace]") == (0.0, 1.0)

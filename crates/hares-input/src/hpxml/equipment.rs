@@ -595,9 +595,10 @@ fn set_spec_loop_id<T: hares_equipment::EquipmentTypedConfig>(
         .typed_config
         .as_mut()
         .expect("typed config checked present above");
-    let electrical_bus_id = cfg.electrical_bus_id;
-    *cfg = EquipmentConfig::from_typed(cfg.name.clone(), cfg.ochre_class.clone(), typed)?;
-    cfg.electrical_bus_id = electrical_bus_id;
+    // Replace only the payload so controller metadata and every other
+    // instance sidecar survive the loop-id rewrite.
+    let rebuilt = EquipmentConfig::from_typed(cfg.name.clone(), cfg.ochre_class.clone(), typed)?;
+    cfg.payload = rebuilt.payload;
     Ok(())
 }
 
@@ -636,9 +637,10 @@ fn set_indirect_tank_boiler_loop_id(
         .typed_config
         .as_mut()
         .expect("typed config checked present above");
-    let electrical_bus_id = cfg.electrical_bus_id;
-    *cfg = EquipmentConfig::from_typed(cfg.name.clone(), cfg.ochre_class.clone(), typed)?;
-    cfg.electrical_bus_id = electrical_bus_id;
+    // Replace only the payload so every instance sidecar survives the
+    // boiler-loop-id rewrite.
+    let rebuilt = EquipmentConfig::from_typed(cfg.name.clone(), cfg.ochre_class.clone(), typed)?;
+    cfg.payload = rebuilt.payload;
     Ok(())
 }
 
@@ -3084,7 +3086,7 @@ mod tests {
     }
 
     #[test]
-    fn combi_boiler_indirect_tank_get_consistent_loop_id_via_related_hvac_system() {
+    fn combi_boiler_indirect_tank_preserves_loop_id_and_controller_metadata() {
         let xml = minimal_combi_xml(
             r#"<HVAC>
               <HeatingSystem>
@@ -3096,6 +3098,12 @@ mod tests {
                   <Units>AFUE</Units><Value>0.95</Value>
                 </AnnualHeatingEfficiency>
               </HeatingSystem>
+              <HVACControl>
+                <ConnectedDevice>
+                  <IsConnected>true</IsConnected>
+                  <DemandResponseCapability>true</DemandResponseCapability>
+                </ConnectedDevice>
+              </HVACControl>
             </HVAC>
             <WaterHeating>
               <WaterHeatingSystem>
@@ -3152,6 +3160,18 @@ mod tests {
             Some(1),
             "indirect tank boiler_loop_id must be 1, got {:?}",
             tank_cfg.boiler_loop_id
+        );
+        assert_eq!(
+            boiler
+                .typed_config
+                .as_ref()
+                .expect("boiler typed config")
+                .hvac_controller
+                .connectivity(),
+            hares_types::HvacControllerConnectivity::Smart {
+                remote_dr_addressable: hares_types::RemoteDrAddressability::Addressable,
+            },
+            "loop wiring must not discard the boiler's controller metadata"
         );
     }
 

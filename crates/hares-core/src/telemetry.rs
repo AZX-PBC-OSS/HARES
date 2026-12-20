@@ -91,9 +91,10 @@ pub struct BusTelemetry {
 
 /// Dense telemetry snapshot for one dwelling timestep.
 ///
-/// Matching `NaN` panel-headroom channels compare equal, so an initialized
-/// dwelling without a breaker rating remains comparable in state-equality
-/// checks. Every other field keeps its ordinary `PartialEq` semantics.
+/// Matching `NaN` panel-headroom and remote-DR-addressability channels compare
+/// equal, so an initialized dwelling without a breaker rating or with
+/// unspecified addressability remains comparable in state-equality checks.
+/// Every other field keeps its ordinary `PartialEq` semantics.
 #[derive(Debug, Clone)]
 pub struct DwellingTelemetry {
     pub timestep_index: u64,
@@ -118,6 +119,17 @@ pub struct DwellingTelemetry {
     /// contract: the pre-1547 behavior, the excursion counted in the
     /// equipment's own telemetry).
     pub equipment_der1547_tripped: Vec<f64>,
+    /// Per-equipment remote demand-response addressability aligned with
+    /// `equipment_names`: `1.0` when addressable, `0.0` when explicitly not
+    /// addressable, and `NaN` for unspecified HVAC metadata and non-HVAC
+    /// equipment.
+    pub equipment_remote_dr_addressable: Vec<f64>,
+    /// Number of matched HVAC units skipped this step during broadcast
+    /// `ByEndUse` active demand-response dispatch as structured expected
+    /// non-delivery because the unit is explicitly not remote demand-response
+    /// addressable. Transient per-step state: reset at assembly, on warm-up
+    /// restore, on checkpoint restore, and every step.
+    pub dr_non_addressable_signals: f64,
     pub setpoint_heat_c: Vec<f64>,
     pub setpoint_cool_c: Vec<f64>,
     /// Per-zone energy balance residual (W) from the zone-air first-law check.
@@ -264,6 +276,29 @@ pub struct DwellingTelemetry {
     pub initialized: bool,
 }
 
+/// Element-wise float equality treating two `NaN` entries as equal, so a
+/// telemetry snapshot carrying a `NaN` addressability placeholder stays
+/// reflexive under structural equality.
+fn nan_aware_slice_eq(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(&x, &y)| x == y || (x.is_nan() && y.is_nan()))
+}
+
+/// The observation value for one HVAC controller's remote DR addressability:
+/// `1.0` addressable, `0.0` not addressable, and `NaN` when the equipment is
+/// not an HVAC unit or its addressability is unspecified.
+pub(crate) fn remote_dr_addressable_value(
+    controller: Option<hares_types::ResolvedHvacController>,
+) -> f64 {
+    match controller.and_then(|controller| controller.remote_dr_addressable()) {
+        Some(true) => 1.0,
+        Some(false) => 0.0,
+        None => f64::NAN,
+    }
+}
+
 impl PartialEq for DwellingTelemetry {
     fn eq(&self, other: &Self) -> bool {
         let Self {
@@ -279,6 +314,8 @@ impl PartialEq for DwellingTelemetry {
             equipment_soc,
             equipment_power_w,
             equipment_der1547_tripped,
+            equipment_remote_dr_addressable,
+            dr_non_addressable_signals,
             setpoint_heat_c,
             setpoint_cool_c,
             energy_balance_residuals,
@@ -326,6 +363,8 @@ impl PartialEq for DwellingTelemetry {
             equipment_soc: other_equipment_soc,
             equipment_power_w: other_equipment_power_w,
             equipment_der1547_tripped: other_equipment_der1547_tripped,
+            equipment_remote_dr_addressable: other_equipment_remote_dr_addressable,
+            dr_non_addressable_signals: other_dr_non_addressable_signals,
             setpoint_heat_c: other_setpoint_heat_c,
             setpoint_cool_c: other_setpoint_cool_c,
             energy_balance_residuals: other_energy_balance_residuals,
@@ -373,6 +412,11 @@ impl PartialEq for DwellingTelemetry {
             && equipment_soc == other_equipment_soc
             && equipment_power_w == other_equipment_power_w
             && equipment_der1547_tripped == other_equipment_der1547_tripped
+            && nan_aware_slice_eq(
+                equipment_remote_dr_addressable,
+                other_equipment_remote_dr_addressable,
+            )
+            && dr_non_addressable_signals == other_dr_non_addressable_signals
             && setpoint_heat_c == other_setpoint_heat_c
             && setpoint_cool_c == other_setpoint_cool_c
             && energy_balance_residuals == other_energy_balance_residuals
@@ -512,6 +556,8 @@ mod tests {
             equipment_soc: vec![0.5],
             equipment_power_w: vec![1.2],
             equipment_der1547_tripped: vec![0.0],
+            equipment_remote_dr_addressable: vec![f64::NAN],
+            dr_non_addressable_signals: 0.0,
             setpoint_heat_c: vec![20.0],
             setpoint_cool_c: vec![24.0],
             energy_balance_residuals: vec![0.0],
@@ -618,6 +664,80 @@ mod tests {
         telemetry.panel_headroom_w = f64::NAN;
         telemetry.panel_headroom_va = f64::NAN;
         assert_eq!(telemetry, telemetry.clone());
+    }
+
+    #[test]
+    fn remote_dr_addressability_nan_entries_preserve_snapshot_equality() {
+        let mut telemetry = sample();
+        telemetry.equipment_remote_dr_addressable = vec![1.0, 0.0, f64::NAN];
+        assert_eq!(telemetry, telemetry.clone());
+        let mut different = telemetry.clone();
+        different.equipment_remote_dr_addressable[2] = 1.0;
+        assert_ne!(telemetry, different);
+    }
+
+    #[test]
+    fn dr_non_addressable_and_remote_dr_observation_channels_read_their_fields() {
+        let mut t = sample();
+        t.equipment_names = vec![
+            "Addressable".to_string(),
+            "NotAddressable".to_string(),
+            "Unspecified".to_string(),
+            "Load".to_string(),
+        ];
+        t.equipment_remote_dr_addressable = vec![1.0, 0.0, f64::NAN, f64::NAN];
+        t.dr_non_addressable_signals = 3.0;
+        let fields = [
+            "dr_non_addressable_signals",
+            "remote_dr_addressable[Addressable]",
+            "remote_dr_addressable[NotAddressable]",
+            "remote_dr_addressable[Unspecified]",
+            "remote_dr_addressable[Load]",
+        ];
+        let obs = t.to_observation_vec(&fields).unwrap();
+        assert_eq!(obs[0], 3.0);
+        assert_eq!(obs[1], 1.0);
+        assert_eq!(obs[2], 0.0);
+        assert!(obs[3].is_nan());
+        assert!(obs[4].is_nan());
+
+        let mut warned = ObservationWarnOnce::default();
+        let plan = crate::observation::ObservationPlan::from_telemetry(
+            &t,
+            &fields,
+            &mut warned,
+            MissingFieldPolicy::Error,
+        )
+        .expect("the new channels plan");
+        assert_eq!(
+            plan.field_units(),
+            vec![
+                hares_types::Unit::Count,
+                hares_types::Unit::Boolean,
+                hares_types::Unit::Boolean,
+                hares_types::Unit::Boolean,
+                hares_types::Unit::Boolean,
+            ]
+        );
+        let mut planned = vec![0.0; fields.len()];
+        crate::observation::telemetry_observe_into(&t, &plan, &mut planned)
+            .expect("the snapshot executor reads the new channels");
+        for (a, b) in obs.iter().zip(&planned) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test binary installs the counting allocator");
+        for _ in 0..96 {
+            crate::observation::telemetry_observe_into(&t, &plan, &mut planned)
+                .expect("every snapshot read succeeds");
+        }
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test binary installs the counting allocator");
+        assert_eq!(
+            after, before,
+            "steady-state snapshot reads of the new channels allocate nothing"
+        );
     }
 
     #[test]
@@ -795,6 +915,7 @@ mod tests {
         t.equipment_soc = vec![0.4, 0.5];
         t.equipment_power_w = vec![0.0, 0.0];
         t.equipment_der1547_tripped = vec![0.0, 0.0];
+        t.equipment_remote_dr_addressable = vec![f64::NAN, f64::NAN];
         t.equipment_ev_connected = vec![Some(1.0), Some(1.0)];
         t.equipment_ev_connected_soc = vec![Some(0.4), Some(0.5)];
         for field in ["ev_connected", "ev_connected_soc"] {
@@ -1122,6 +1243,7 @@ mod tests {
         t.equipment_modes = vec![1.0, 0.0];
         t.equipment_power_w = vec![1.2, 0.0];
         t.equipment_der1547_tripped = vec![0.0, 0.0];
+        t.equipment_remote_dr_addressable = vec![f64::NAN, f64::NAN];
         t
     }
 

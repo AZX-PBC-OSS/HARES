@@ -1,0 +1,622 @@
+//! Table-driven registry-level behavioral contract for HVAC controller
+//! capabilities, remote demand-response addressability, simple-heating finite
+//! demand-response expiration, and checkpoint round trips across all
+//! thermostat-owning HVAC equipment classes.
+//!
+//! Per-class persisted-state corruption cases and checkpoint version pins stay
+//! in each equipment module's unit tests where private checkpoint state types
+//! live.
+
+mod common;
+
+use std::time::Duration;
+
+use common::hvac::env_with_zone_temp;
+use hares_equipment::sample_config::sample_config_for_class;
+use hares_equipment::{
+    CANONICAL_EQUIPMENT_NAMES, Equipment, EquipmentConfig, EquipmentRegistry,
+    HvacControllerConnectivity, HvacControllerMetadata, HvacControllerUpdate, HvacControllerWiring,
+    RemoteDrAddressability, ResolvedHvacController,
+};
+use hares_types::{
+    ControlCapabilities, ControlSignal, DRLevel, EnvironmentState, HaresError, OperatingMode,
+    PortSlots,
+};
+
+#[derive(Clone, Copy)]
+struct HvacClassSpec {
+    class: &'static str,
+    supports_remote_dr: bool,
+    simple_heating_dr_timer: bool,
+    cooling_unit: bool,
+}
+
+const THERMOSTAT_HVAC_CLASSES: &[HvacClassSpec] = &[
+    HvacClassSpec {
+        class: "Electric Baseboard",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: true,
+        cooling_unit: false,
+    },
+    HvacClassSpec {
+        class: "Electric Furnace",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: true,
+        cooling_unit: false,
+    },
+    HvacClassSpec {
+        class: "Gas Furnace",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: true,
+        cooling_unit: false,
+    },
+    HvacClassSpec {
+        class: "Electric Boiler",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: true,
+        cooling_unit: false,
+    },
+    HvacClassSpec {
+        class: "Gas Boiler",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: true,
+        cooling_unit: false,
+    },
+    HvacClassSpec {
+        class: "Air Conditioner",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: true,
+    },
+    HvacClassSpec {
+        class: "Room AC",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: true,
+    },
+    HvacClassSpec {
+        class: "Heat Pump Heater",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: false,
+    },
+    HvacClassSpec {
+        class: "ASHP Heater",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: false,
+    },
+    HvacClassSpec {
+        class: "MSHP Heater",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: false,
+    },
+    HvacClassSpec {
+        class: "GSHP Heater",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: false,
+    },
+    HvacClassSpec {
+        class: "WSHP Heater",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: false,
+    },
+    HvacClassSpec {
+        class: "ASHP Cooler",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: true,
+    },
+    HvacClassSpec {
+        class: "MSHP Cooler",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: true,
+    },
+    HvacClassSpec {
+        class: "GSHP Cooler",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: true,
+    },
+    HvacClassSpec {
+        class: "WSHP Cooler",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: true,
+    },
+    HvacClassSpec {
+        class: "Ideal HVAC",
+        supports_remote_dr: false,
+        simple_heating_dr_timer: false,
+        cooling_unit: false,
+    },
+];
+
+fn hvac_env(zone_temp_c: f64, cooling_unit: bool) -> EnvironmentState {
+    let mut env = env_with_zone_temp(zone_temp_c);
+    if cooling_unit {
+        env.weather.outdoor_temp_c = 35.0;
+        env.weather.outdoor_wet_bulb_c = 24.0;
+    } else {
+        env.weather.outdoor_temp_c = 5.0;
+        env.weather.outdoor_wet_bulb_c = 3.0;
+    }
+    env
+}
+
+fn hvac_config(class: &str, metadata: HvacControllerMetadata) -> EquipmentConfig {
+    let mut cfg = sample_config_for_class(class)
+        .unwrap_or_else(|| panic!("missing sample config for HVAC class '{class}'"));
+    let mut zone_map = hares_types::ZoneMap::new();
+    zone_map.insert(hares_types::ZoneRole::Indoor, hares_types::ZoneId(1));
+    cfg.zone_map = Some(zone_map);
+    cfg.hvac_controller = metadata;
+    cfg
+}
+
+fn init_unit(
+    registry: &EquipmentRegistry,
+    class: &str,
+    cfg: &EquipmentConfig,
+    env: &EnvironmentState,
+) -> Box<dyn Equipment> {
+    let mut eq = registry
+        .create(class, cfg.clone())
+        .unwrap_or_else(|err| panic!("registry failed to create '{class}': {err}"));
+    eq.init(cfg, env)
+        .unwrap_or_else(|err| panic!("init failed for '{class}': {err}"));
+    eq
+}
+
+fn step_unit(eq: &mut dyn Equipment, env: &EnvironmentState, secs: u64) {
+    let mut ports = PortSlots::from_declarations(eq.ports());
+    eq.step(env, Duration::from_secs(secs), &mut ports)
+        .unwrap_or_else(|err| panic!("step failed for '{}': {err}", eq.descriptor().name));
+}
+
+#[test]
+fn thermostat_hvac_classes_delegate_controller_init_prepare_apply_and_restore() {
+    let registry = EquipmentRegistry::new();
+    for spec in THERMOSTAT_HVAC_CLASSES {
+        let env = hvac_env(
+            if spec.cooling_unit { 26.0 } else { 20.0 },
+            spec.cooling_unit,
+        );
+        let init_remote = if spec.supports_remote_dr {
+            RemoteDrAddressability::Addressable
+        } else {
+            RemoteDrAddressability::NotAddressable
+        };
+        let init_metadata = HvacControllerMetadata::new(
+            HvacControllerConnectivity::Smart {
+                remote_dr_addressable: init_remote,
+            },
+            HvacControllerWiring::LowVoltage,
+        );
+        let cfg = hvac_config(spec.class, init_metadata);
+        let mut eq = init_unit(&registry, spec.class, &cfg, &env);
+
+        assert_eq!(
+            eq.descriptor()
+                .control_capabilities
+                .contains(ControlCapabilities::DEMAND_RESPONSE),
+            spec.supports_remote_dr,
+            "{}: static DEMAND_RESPONSE capability",
+            spec.class
+        );
+        assert_eq!(
+            eq.hvac_controller(),
+            Some(ResolvedHvacController::new(init_metadata, 1.0)),
+            "{}: init must forward cfg.hvac_controller with default configured band",
+            spec.class
+        );
+
+        let update = HvacControllerUpdate {
+            smart_thermostat: Some(true),
+            line_voltage_controller: Some(true),
+            deadband_precision_c: Some(2.0),
+            remote_dr_addressable: Some(spec.supports_remote_dr),
+        };
+        let before_prepare_state = eq.save_state().unwrap();
+        let setpoints_before = eq.thermostat_setpoint_state();
+        let prepared = eq
+            .prepare_hvac_controller_update(update)
+            .unwrap_or_else(|err| panic!("{}: valid update must prepare: {err}", spec.class));
+        assert_eq!(
+            prepared.connectivity(),
+            HvacControllerConnectivity::Smart {
+                remote_dr_addressable: init_remote,
+            },
+            "{}",
+            spec.class
+        );
+        assert_eq!(
+            prepared.wiring(),
+            HvacControllerWiring::LineVoltage,
+            "{}",
+            spec.class
+        );
+        assert_eq!(prepared.deadband_precision_c(), 2.0, "{}", spec.class);
+        assert_eq!(
+            eq.hvac_controller(),
+            Some(ResolvedHvacController::new(init_metadata, 1.0)),
+            "{}: prepare must not mutate live controller",
+            spec.class
+        );
+        assert_eq!(
+            eq.save_state().unwrap(),
+            before_prepare_state,
+            "{}: prepare must not mutate persisted state",
+            spec.class
+        );
+
+        assert!(
+            eq.apply_hvac_controller(update)
+                .unwrap_or_else(|err| panic!("{}: prepared update must apply: {err}", spec.class)),
+            "{}: first apply must report a change",
+            spec.class
+        );
+        assert_eq!(eq.hvac_controller(), Some(prepared), "{}", spec.class);
+        assert_eq!(
+            eq.thermostat_setpoint_state(),
+            setpoints_before,
+            "{}: controller mutation must never move setpoints",
+            spec.class
+        );
+        assert!(
+            !eq.apply_hvac_controller(update)
+                .expect("repeating an identical update is a valid no-op"),
+            "{}: repeating the update must report no change",
+            spec.class
+        );
+
+        let err = eq
+            .prepare_hvac_controller_update(HvacControllerUpdate::default())
+            .expect_err("an empty controller update must be rejected");
+        assert!(
+            matches!(err, HaresError::Control(_)),
+            "{}: {err:?}",
+            spec.class
+        );
+
+        let saved = eq.save_state().unwrap();
+        let default_cfg = hvac_config(spec.class, HvacControllerMetadata::default());
+        let mut restored = init_unit(&registry, spec.class, &default_cfg, &env);
+        restored
+            .load_state(&saved)
+            .unwrap_or_else(|err| panic!("{}: checkpoint load failed: {err}", spec.class));
+        assert_eq!(
+            restored.hvac_controller(),
+            Some(prepared),
+            "{}: checkpoint restore must preserve controller metadata and configured band",
+            spec.class
+        );
+        assert_eq!(
+            restored.save_state().unwrap(),
+            saved,
+            "{}: re-saved checkpoint must be byte-identical",
+            spec.class
+        );
+    }
+
+    // Every non-HVAC canonical equipment class (including Dehumidifier) must
+    // report no HVAC controller.
+    let hvac_names: std::collections::HashSet<&str> = THERMOSTAT_HVAC_CLASSES
+        .iter()
+        .map(|spec| spec.class)
+        .collect();
+    for &class in CANONICAL_EQUIPMENT_NAMES {
+        if hvac_names.contains(class) {
+            continue;
+        }
+        let Some(cfg) = sample_config_for_class(class) else {
+            continue;
+        };
+        let Ok(eq) = registry.create(class, cfg) else {
+            continue;
+        };
+        assert_eq!(
+            eq.hvac_controller(),
+            None,
+            "non-thermostat class '{class}' must not expose an HVAC controller"
+        );
+    }
+}
+
+#[test]
+fn dr_capable_hvac_classes_gate_active_curtailment_and_allow_releases_after_downgrade() {
+    let registry = EquipmentRegistry::new();
+    let active_finite = ControlSignal::DemandResponse {
+        level: DRLevel::GridEmergency,
+        duration_s: Some(120.0),
+    };
+    let active_indefinite = ControlSignal::DemandResponse {
+        level: DRLevel::High,
+        duration_s: None,
+    };
+    let normal_release = ControlSignal::DemandResponse {
+        level: DRLevel::Normal,
+        duration_s: None,
+    };
+    let zero_duration_release = ControlSignal::DemandResponse {
+        level: DRLevel::GridEmergency,
+        duration_s: Some(0.0),
+    };
+
+    for spec in THERMOSTAT_HVAC_CLASSES
+        .iter()
+        .filter(|spec| spec.supports_remote_dr)
+    {
+        let env = hvac_env(
+            if spec.cooling_unit { 27.0 } else { 18.0 },
+            spec.cooling_unit,
+        );
+        let cfg = hvac_config(spec.class, HvacControllerMetadata::default());
+        let mut eq = init_unit(&registry, spec.class, &cfg, &env);
+
+        eq.apply_control(&active_finite).unwrap_or_else(|err| {
+            panic!("{}: default unspecified unit accepts DR: {err}", spec.class)
+        });
+        if spec.simple_heating_dr_timer {
+            assert_eq!(
+                eq.update_control(&env),
+                OperatingMode::Off,
+                "{}",
+                spec.class
+            );
+        }
+
+        eq.apply_hvac_controller(HvacControllerUpdate {
+            smart_thermostat: Some(false),
+            ..HvacControllerUpdate::default()
+        })
+        .unwrap_or_else(|err| panic!("{}: downgrade to conventional failed: {err}", spec.class));
+        assert_eq!(
+            eq.hvac_controller().unwrap().remote_dr_addressable(),
+            Some(false),
+            "{}",
+            spec.class
+        );
+
+        for active in [&active_finite, &active_indefinite] {
+            let err = eq
+                .validate_signal(active)
+                .expect_err("active curtailment must be rejected before dispatch");
+            assert!(
+                matches!(err, HaresError::Control(_)),
+                "{}: {active:?} -> {err:?}",
+                spec.class
+            );
+            let err = eq
+                .apply_control(active)
+                .expect_err("active curtailment must be rejected at apply");
+            assert!(
+                matches!(err, HaresError::Control(_)),
+                "{}: {active:?} -> {err:?}",
+                spec.class
+            );
+        }
+
+        for release in [&normal_release, &zero_duration_release] {
+            eq.validate_signal(release)
+                .unwrap_or_else(|err| panic!("{}: release must validate: {err}", spec.class));
+            eq.apply_control(release)
+                .unwrap_or_else(|err| panic!("{}: release must apply: {err}", spec.class));
+        }
+        if spec.simple_heating_dr_timer {
+            assert_eq!(
+                eq.update_control(&env),
+                OperatingMode::Heating,
+                "{}: released simple heating unit returns to thermostat control",
+                spec.class
+            );
+        }
+    }
+}
+
+#[test]
+fn simple_heating_classes_expire_finite_dr_and_release_zero_duration_immediately() {
+    let registry = EquipmentRegistry::new();
+    // Base thermostat calls for heat, while the High DR setback shifts it off.
+    let env = hvac_env(18.5, false);
+
+    for spec in THERMOSTAT_HVAC_CLASSES
+        .iter()
+        .filter(|spec| spec.simple_heating_dr_timer)
+    {
+        let cfg = hvac_config(spec.class, HvacControllerMetadata::default());
+        let mut eq = init_unit(&registry, spec.class, &cfg, &env);
+        eq.apply_control(&ControlSignal::DemandResponse {
+            level: DRLevel::High,
+            duration_s: Some(90.0),
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&env),
+            OperatingMode::Off,
+            "{}",
+            spec.class
+        );
+        step_unit(eq.as_mut(), &env, 60);
+        assert_eq!(
+            eq.update_control(&env),
+            OperatingMode::Off,
+            "{}: event remains active while timer has time left",
+            spec.class
+        );
+        step_unit(eq.as_mut(), &env, 60);
+        assert_eq!(
+            eq.update_control(&env),
+            OperatingMode::Heating,
+            "{}: event expires after its duration",
+            spec.class
+        );
+
+        let mut immediate = init_unit(&registry, spec.class, &cfg, &env);
+        immediate
+            .apply_control(&ControlSignal::DemandResponse {
+                level: DRLevel::GridEmergency,
+                duration_s: Some(0.0),
+            })
+            .unwrap();
+        assert_eq!(
+            immediate.update_control(&env),
+            OperatingMode::Heating,
+            "{}: zero duration releases immediately to Normal",
+            spec.class
+        );
+    }
+}
+
+#[test]
+fn checkpoint_round_trip_preserves_event_band_configured_band_and_dr_timer() {
+    let registry = EquipmentRegistry::new();
+
+    for spec in THERMOSTAT_HVAC_CLASSES {
+        let neutral_env = hvac_env(22.0, spec.cooling_unit);
+        // Zone temperature inside the 3.0 C event band (turn-on 17.6 C / 26.4 C)
+        // but outside the 1.5 C configured band (turn-on 18.8 C / 25.2 C).
+        let band_test_env = hvac_env(
+            if spec.cooling_unit { 25.8 } else { 18.0 },
+            spec.cooling_unit,
+        );
+        let deep_env = hvac_env(
+            if spec.cooling_unit { 28.0 } else { 17.0 },
+            spec.cooling_unit,
+        );
+        let cfg = hvac_config(spec.class, HvacControllerMetadata::default());
+
+        let mut continuous = init_unit(&registry, spec.class, &cfg, &neutral_env);
+        let event_signal = if spec.cooling_unit {
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: None,
+                cooling_setpoint_c: Some(24.0),
+                deadband_c: Some(3.0),
+            }
+        } else {
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: None,
+                deadband_c: Some(3.0),
+            }
+        };
+        continuous
+            .apply_control(&event_signal)
+            .unwrap_or_else(|err| panic!("{}: event band must apply: {err}", spec.class));
+
+        let controller_update = HvacControllerUpdate {
+            smart_thermostat: Some(true),
+            line_voltage_controller: Some(true),
+            deadband_precision_c: Some(1.5),
+            remote_dr_addressable: Some(spec.supports_remote_dr),
+        };
+        continuous
+            .apply_hvac_controller(controller_update)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{}: controller update during event failed: {err}",
+                    spec.class
+                )
+            });
+
+        if spec.supports_remote_dr {
+            continuous
+                .apply_control(&ControlSignal::DemandResponse {
+                    level: DRLevel::GridEmergency,
+                    duration_s: Some(120.0),
+                })
+                .unwrap();
+        }
+        if spec.simple_heating_dr_timer {
+            assert_eq!(
+                continuous.update_control(&neutral_env),
+                OperatingMode::Off,
+                "{}",
+                spec.class
+            );
+            step_unit(continuous.as_mut(), &neutral_env, 30);
+        }
+
+        let saved = continuous.save_state().unwrap();
+
+        let mut restored = init_unit(&registry, spec.class, &cfg, &neutral_env);
+        restored.load_state(&saved).unwrap();
+        assert_eq!(
+            restored.hvac_controller(),
+            continuous.hvac_controller(),
+            "{}: controller metadata and configured band must round-trip",
+            spec.class
+        );
+        assert_eq!(
+            restored.hvac_controller().unwrap().deadband_precision_c(),
+            1.5,
+            "{}: configured band stays distinct from the active 3.0 C event band",
+            spec.class
+        );
+        assert_eq!(restored.save_state().unwrap(), saved, "{}", spec.class);
+
+        // Event band stays active across restore until thermal_release(),
+        // after which the 1.5 C configured baseline takes effect.
+        let mut event_band_restore = init_unit(&registry, spec.class, &cfg, &neutral_env);
+        event_band_restore.load_state(&saved).unwrap();
+        if spec.supports_remote_dr {
+            event_band_restore
+                .apply_control(&ControlSignal::DemandResponse {
+                    level: DRLevel::Normal,
+                    duration_s: None,
+                })
+                .unwrap();
+        }
+        let is_calling = |mode: OperatingMode| {
+            if spec.cooling_unit {
+                mode == OperatingMode::Cooling
+            } else {
+                matches!(
+                    mode,
+                    OperatingMode::Heating
+                        | OperatingMode::HeatingHP
+                        | OperatingMode::HeatingER
+                        | OperatingMode::HeatingHPAndER
+                )
+            }
+        };
+        let mode_under_event = event_band_restore.update_control(&band_test_env);
+        assert!(
+            !is_calling(mode_under_event),
+            "{}: checkpointed 3.0 C event band stays in force until release (got {mode_under_event:?})",
+            spec.class
+        );
+        event_band_restore
+            .apply_control(&ControlSignal::thermal_release())
+            .unwrap();
+        let mode_after_release = event_band_restore.update_control(&band_test_env);
+        assert!(
+            is_calling(mode_after_release),
+            "{}: thermal release restores the checkpointed 1.5 C configured band (got {mode_after_release:?})",
+            spec.class
+        );
+
+        if spec.simple_heating_dr_timer {
+            // Checkpointed finite DR timer continues counting down and expires.
+            let mut timer_restore = init_unit(&registry, spec.class, &cfg, &neutral_env);
+            timer_restore.load_state(&saved).unwrap();
+            assert_eq!(
+                timer_restore.update_control(&band_test_env),
+                OperatingMode::Off,
+                "{}: checkpointed DR event stays active before timer expires",
+                spec.class
+            );
+            step_unit(timer_restore.as_mut(), &band_test_env, 90);
+            assert_eq!(
+                timer_restore.update_control(&deep_env),
+                OperatingMode::Heating,
+                "{}: checkpointed DR timer expires after remaining 90 s",
+                spec.class
+            );
+        }
+    }
+}

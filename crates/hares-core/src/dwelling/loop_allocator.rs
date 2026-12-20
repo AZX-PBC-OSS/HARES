@@ -115,9 +115,11 @@ fn replace_typed<T: EquipmentTypedConfig>(
     }
     let id = take_loop_id(next_id, spec_name)?;
     set(&mut typed, id);
-    let electrical_bus_id = cfg.electrical_bus_id;
-    *cfg = EquipmentConfig::from_typed(cfg.name.clone(), cfg.ochre_class.clone(), typed)?;
-    cfg.electrical_bus_id = electrical_bus_id;
+    // Replace only the typed payload: every sidecar (ZIP, bus, controller
+    // metadata, sequence ranks, reconciliation records, dwelling context) is
+    // owned by the existing config and must survive the loop-id rewrite.
+    let rebuilt = EquipmentConfig::from_typed(cfg.name.clone(), cfg.ochre_class.clone(), typed)?;
+    cfg.payload = rebuilt.payload;
     Ok(id)
 }
 
@@ -1263,5 +1265,45 @@ mod tests {
             "the error names the spec left without an id, got: {err}"
         );
         assert!(specs[1].parameters.get("loop_id").is_none());
+    }
+
+    /// Rewriting a boiler's typed payload to assign its loop id preserves
+    /// every config sidecar: a live controller update is not dropped before
+    /// equipment initialization.
+    #[test]
+    fn loop_id_assignment_preserves_config_sidecars() {
+        let controller = hares_types::HvacControllerMetadata::new(
+            hares_types::HvacControllerConnectivity::Conventional,
+            hares_types::HvacControllerWiring::Unspecified,
+        );
+        let zip = hares_physics::zip::ZipLoad::constant_power();
+        let mut specs = vec![typed_spec(
+            "Gas Boiler",
+            GasBoilerConfig {
+                loop_id: None,
+                capacity_w: 10_000.0,
+                afue: 0.85,
+                ..Default::default()
+            },
+        )];
+        let config = specs[0].typed_config.as_mut().expect("typed config");
+        config.hvac_controller = controller;
+        config.zip = Some(zip);
+        config.electrical_bus_id = hares_types::BusId(3);
+        config.hvac_sequence_rank = Some(7);
+        config.hvac_is_backup = true;
+
+        allocate_loop_ids(&mut specs).expect("the boiler loop id allocates");
+
+        let config = specs[0].typed_config.as_ref().expect("typed config");
+        assert_eq!(config.hvac_controller, controller);
+        assert_eq!(config.zip, Some(zip));
+        assert_eq!(config.electrical_bus_id, hares_types::BusId(3));
+        assert_eq!(config.hvac_sequence_rank, Some(7));
+        assert!(config.hvac_is_backup);
+        let typed = config
+            .typed::<GasBoilerConfig>()
+            .expect("the payload stays a boiler config");
+        assert_eq!(typed.loop_id, Some(1));
     }
 }

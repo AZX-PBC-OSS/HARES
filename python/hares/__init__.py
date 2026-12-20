@@ -195,6 +195,7 @@ from ._hares_types import (
     ResolvedDer1547Dict,
     ResolvedElectricalServiceDict,
     ResolvedEquipmentDict,
+    ResolvedHvacControllerDict,
     ResolvedParameterDict,
     SecondaryMotorPf,
     ServicePhaseName,
@@ -344,6 +345,7 @@ __all__ = [
     "ResolvedDer1547Dict",
     "ResolvedElectricalServiceDict",
     "ResolvedEquipmentDict",
+    "ResolvedHvacControllerDict",
     "ResolvedParameterDict",
     "RollingPeakKw",
     # PV sizing

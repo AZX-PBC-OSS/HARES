@@ -21,13 +21,18 @@
 use std::fs;
 use std::path::Path;
 
+use hares_control::DispatchTarget;
 use hares_core::Dwelling;
+use hares_core::actors::{AlwaysComply, DrAction, DrCompliance};
 use hares_equipment::battery::Battery;
 use hares_equipment::config::ConfigValue;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
 use hares_types::telemetry_keys as tk;
-use hares_types::{EndUse, IslandTransfer};
+use hares_types::{ControlSignal, DRLevel, EndUse, HvacControllerUpdate, IslandTransfer};
+
+#[path = "../../../tests/support/hvac_assembled.rs"]
+mod hvac_assembled;
 
 const BATTERY_CAPACITY_J: f64 = 10.0 * 3.6e6;
 
@@ -248,4 +253,385 @@ fn the_event_sheds_exactly_the_steps_its_window_overlaps() {
             summary.battery_power_w
         );
     }
+}
+
+fn active_dr_signal() -> ControlSignal {
+    ControlSignal::DemandResponse {
+        level: DRLevel::High,
+        duration_s: Some(3600.0),
+    }
+}
+
+/// Two electric-resistance baseboards sharing the heating end use: the first
+/// explicitly addressable, the second explicitly not addressable.
+fn mixed_addressability_dwelling() -> (tempfile::TempDir, Dwelling, String, String) {
+    let hpxml = hvac_assembled::two_electric_baseboards();
+    let (dir, mut dwelling) = hvac_assembled::build(&hpxml, 0.0);
+    let mut names: Vec<String> = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == EndUse::HVAC_HEATING)
+        .map(|eq| eq.descriptor().name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "the fixture carries two baseboards");
+    let addressable = names[0].clone();
+    let not_addressable = names[1].clone();
+    assert!(
+        dwelling
+            .update_hvac_controller(
+                &addressable,
+                HvacControllerUpdate {
+                    remote_dr_addressable: Some(true),
+                    ..Default::default()
+                },
+            )
+            .expect("the addressable update applies")
+    );
+    assert!(
+        dwelling
+            .update_hvac_controller(
+                &not_addressable,
+                HvacControllerUpdate {
+                    remote_dr_addressable: Some(false),
+                    ..Default::default()
+                },
+            )
+            .expect("the not-addressable update applies")
+    );
+    dwelling.take_warnings();
+    (dir, dwelling, addressable, not_addressable)
+}
+
+fn unit_setpoint_state(
+    dwelling: &Dwelling,
+    name: &str,
+) -> hares_equipment::ThermostatSetpointState {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == name)
+        .expect("the named unit exists")
+        .thermostat_setpoint_state()
+        .expect("the HVAC unit reports setpoint state")
+}
+
+fn addressability_fields(names: &[String]) -> Vec<String> {
+    let mut fields = vec!["dr_non_addressable_signals".to_string()];
+    fields.extend(
+        names
+            .iter()
+            .map(|name| format!("remote_dr_addressable[{name}]")),
+    );
+    fields
+}
+
+fn assert_live_snapshot_parity(
+    dwelling: &Dwelling,
+    fields: &[String],
+    expected_non_addressable: f64,
+    addressable: &str,
+    not_addressable: &str,
+) {
+    let plan = dwelling
+        .observation_plan(fields)
+        .expect("the addressability fields resolve");
+    let mut live = vec![0.0_f64; fields.len()];
+    dwelling
+        .observe_into(&plan, &mut live)
+        .expect("the live observation read succeeds");
+    let snapshot = dwelling
+        .telemetry()
+        .expect("telemetry builds")
+        .to_observation_vec(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+        .expect("the snapshot observation read succeeds");
+    for (live_value, snapshot_value) in live.iter().zip(&snapshot) {
+        assert_eq!(
+            live_value.to_bits(),
+            snapshot_value.to_bits(),
+            "live and snapshot observations match on bits"
+        );
+    }
+    let telemetry = dwelling.telemetry().expect("telemetry builds");
+    let position = |name: &str| {
+        telemetry
+            .equipment_names
+            .iter()
+            .position(|candidate| candidate == name)
+            .expect("the named unit is in telemetry")
+    };
+    assert_eq!(live[0], expected_non_addressable);
+    assert_eq!(live[1 + position(addressable)], 1.0);
+    assert_eq!(live[1 + position(not_addressable)], 0.0);
+}
+
+#[test]
+fn broadcast_active_dr_skips_not_addressable_hvac_and_resets_per_step_and_restore() {
+    let (_dir, mut dwelling, addressable, not_addressable) = mixed_addressability_dwelling();
+    let fields = addressability_fields(&dwelling.telemetry().expect("telemetry").equipment_names);
+
+    dwelling.queue_end_use_control(EndUse::HVAC_HEATING, active_dr_signal());
+    dwelling.step().expect("the broadcast DR step runs");
+    let warnings = dwelling.take_warnings();
+    assert!(
+        warnings.is_empty(),
+        "the skipped broadcast emits no warning: {warnings:?}"
+    );
+    assert_eq!(dwelling.health().rejected_control_signals, 0);
+    assert_eq!(
+        dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .dr_non_addressable_signals,
+        1.0
+    );
+    assert_live_snapshot_parity(&dwelling, &fields, 1.0, &addressable, &not_addressable);
+
+    let addressable_state = unit_setpoint_state(&dwelling, &addressable);
+    assert!(
+        addressable_state.runtime_heating_c.is_some(),
+        "the addressable unit receives the DR offset"
+    );
+    let not_addressable_state = unit_setpoint_state(&dwelling, &not_addressable);
+    assert_eq!(
+        not_addressable_state.runtime_heating_c, None,
+        "the not-addressable unit keeps its own setpoint state"
+    );
+
+    dwelling.step().expect("the next step runs");
+    assert_eq!(
+        dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .dr_non_addressable_signals,
+        0.0,
+        "the transient count resets on the next step"
+    );
+    assert_live_snapshot_parity(&dwelling, &fields, 0.0, &addressable, &not_addressable);
+
+    dwelling.queue_end_use_control(EndUse::HVAC_HEATING, active_dr_signal());
+    dwelling.step().expect("the second broadcast step runs");
+    assert_live_snapshot_parity(&dwelling, &fields, 1.0, &addressable, &not_addressable);
+    let checkpoint = dwelling.save_checkpoint().expect("the checkpoint saves");
+    dwelling
+        .load_checkpoint(checkpoint)
+        .expect("the restore succeeds");
+    assert_eq!(
+        dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .dr_non_addressable_signals,
+        0.0,
+        "a checkpoint restore resets the transient count"
+    );
+    assert_live_snapshot_parity(&dwelling, &fields, 0.0, &addressable, &not_addressable);
+
+    dwelling.queue_end_use_control(EndUse::HVAC_HEATING, active_dr_signal());
+    dwelling.step().expect("the third broadcast step runs");
+    assert_eq!(
+        dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .dr_non_addressable_signals,
+        1.0
+    );
+    let checkpoint = dwelling.save_checkpoint().expect("the checkpoint saves");
+    dwelling
+        .restore_building_state(&checkpoint)
+        .expect("the building-state restore succeeds");
+    assert_eq!(
+        dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .dr_non_addressable_signals,
+        0.0,
+        "a building-state restore also resets the transient count"
+    );
+}
+
+#[test]
+fn external_and_actor_broadcasts_accumulate_non_addressable_skips_across_dispatch_passes() {
+    let (_dir, mut dwelling, _addressable, _not_addressable) = mixed_addressability_dwelling();
+    dwelling.queue_end_use_control(EndUse::HVAC_HEATING, active_dr_signal());
+    let mut actor = DrCompliance::new("DR")
+        .with_compliance_model(AlwaysComply)
+        .with_hvac_target(DispatchTarget::ByEndUse(EndUse::HVAC_HEATING))
+        .with_hvac_action(DrAction::demand_response(DRLevel::High, Some(3600.0)));
+    actor.set_dr_level(DRLevel::High);
+    dwelling
+        .add_actor(Box::new(actor))
+        .expect("the DR actor registers");
+    dwelling.take_warnings();
+
+    dwelling.step().expect("both dispatch passes run");
+    assert_eq!(
+        dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .dr_non_addressable_signals,
+        2.0,
+        "each broadcast's expected non-delivery contributes to the per-step count"
+    );
+    assert_eq!(dwelling.health().rejected_control_signals, 0);
+    assert!(dwelling.take_warnings().is_empty());
+}
+
+#[test]
+fn all_skipped_broadcast_counts_every_unit_without_a_missing_target_warning() {
+    let hpxml = hvac_assembled::two_electric_baseboards();
+    let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, 0.0);
+    let names: Vec<String> = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == EndUse::HVAC_HEATING)
+        .map(|eq| eq.descriptor().name.clone())
+        .collect();
+    assert_eq!(names.len(), 2);
+    for name in &names {
+        dwelling
+            .update_hvac_controller(
+                name,
+                HvacControllerUpdate {
+                    remote_dr_addressable: Some(false),
+                    ..Default::default()
+                },
+            )
+            .expect("the not-addressable update applies");
+    }
+    dwelling.take_warnings();
+
+    dwelling.queue_end_use_control(EndUse::HVAC_HEATING, active_dr_signal());
+    dwelling
+        .step()
+        .expect("the all-skipped broadcast step runs");
+    let warnings = dwelling.take_warnings();
+    assert!(
+        warnings.is_empty(),
+        "an all-skipped broadcast emits no target-not-found warning: {warnings:?}"
+    );
+    assert_eq!(dwelling.health().rejected_control_signals, 0);
+    assert_eq!(
+        dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .dr_non_addressable_signals,
+        2.0
+    );
+}
+
+#[test]
+fn dr_compliance_actor_broadcast_skips_not_addressable_hvac() {
+    let (_dir, mut dwelling, addressable, not_addressable) = mixed_addressability_dwelling();
+    let mut actor = DrCompliance::new("DR")
+        .with_compliance_model(AlwaysComply)
+        .with_hvac_target(DispatchTarget::ByEndUse(EndUse::HVAC_HEATING))
+        .with_hvac_action(DrAction::demand_response(DRLevel::High, Some(3600.0)));
+    actor.set_dr_level(DRLevel::High);
+    dwelling
+        .add_actor(Box::new(actor))
+        .expect("the DR actor registers");
+    dwelling.take_warnings();
+
+    dwelling.step().expect("the actor DR step runs");
+    let warnings = dwelling.take_warnings();
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.source.as_ref() != "control"),
+        "the skipped actor broadcast emits no control warning: {warnings:?}"
+    );
+    assert_eq!(dwelling.health().rejected_control_signals, 0);
+    assert_eq!(
+        dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .dr_non_addressable_signals,
+        1.0
+    );
+    assert!(
+        unit_setpoint_state(&dwelling, &addressable)
+            .runtime_heating_c
+            .is_some(),
+        "the addressable unit receives the actor's DR offset"
+    );
+    assert_eq!(
+        unit_setpoint_state(&dwelling, &not_addressable).runtime_heating_c,
+        None,
+        "the not-addressable unit is skipped"
+    );
+}
+
+#[cfg(feature = "observe")]
+#[test]
+fn observed_mixed_broadcast_records_one_non_addressable_skip() {
+    let (_dir, mut dwelling, _addressable, _not_addressable) = mixed_addressability_dwelling();
+    dwelling.enable_observer(4);
+    dwelling.queue_end_use_control(EndUse::HVAC_HEATING, active_dr_signal());
+    dwelling.step().expect("the observed step runs");
+    let snapshots = dwelling.drain_observations();
+    let signals = &snapshots
+        .last()
+        .expect("the observer holds the step")
+        .phases
+        .post_dispatch
+        .as_ref()
+        .expect("the dispatch capture exists")
+        .signals;
+    let dispatched = signals
+        .iter()
+        .find(|signal| {
+            signal.target == DispatchTarget::ByEndUse(EndUse::HVAC_HEATING)
+                && matches!(signal.signal, ControlSignal::DemandResponse { .. })
+        })
+        .expect("the broadcast DR signal is captured");
+    assert!(
+        dispatched.delivered,
+        "the addressable unit received the signal"
+    );
+    assert_eq!(dispatched.non_addressable_count, 1);
+}
+
+#[cfg(feature = "observe")]
+#[test]
+fn observed_all_skipped_broadcast_records_every_non_addressable_unit() {
+    let hpxml = hvac_assembled::two_electric_baseboards();
+    let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, 0.0);
+    for name in dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == EndUse::HVAC_HEATING)
+        .map(|eq| eq.descriptor().name.clone())
+        .collect::<Vec<_>>()
+    {
+        dwelling
+            .update_hvac_controller(
+                &name,
+                HvacControllerUpdate {
+                    remote_dr_addressable: Some(false),
+                    ..Default::default()
+                },
+            )
+            .expect("the not-addressable update applies");
+    }
+    dwelling.enable_observer(4);
+    dwelling.queue_end_use_control(EndUse::HVAC_HEATING, active_dr_signal());
+    dwelling.step().expect("the observed step runs");
+    let snapshots = dwelling.drain_observations();
+    let signals = &snapshots
+        .last()
+        .expect("the observer holds the step")
+        .phases
+        .post_dispatch
+        .as_ref()
+        .expect("the dispatch capture exists")
+        .signals;
+    let dispatched = signals
+        .iter()
+        .find(|signal| {
+            signal.target == DispatchTarget::ByEndUse(EndUse::HVAC_HEATING)
+                && matches!(signal.signal, ControlSignal::DemandResponse { .. })
+        })
+        .expect("the broadcast DR signal is captured");
+    assert!(!dispatched.delivered);
+    assert_eq!(dispatched.non_addressable_count, 2);
 }

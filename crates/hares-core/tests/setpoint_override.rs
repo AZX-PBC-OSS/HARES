@@ -17,12 +17,16 @@
 //! carries no setpoint column, so each side resolves to the HPXML tier),
 //! over the Denver TMY3 weather, 24 h at 900 s, no warm-up.
 
+mod common;
+
 use std::path::PathBuf;
 
 use arrow::array::{Array, Float64Array, RecordBatch};
+use common::assert_step_bitwise;
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
+use hares_equipment::{EquipmentConfig, EquipmentRegistry, HvacSetpointConfig, IdealHvacConfig};
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
-use hares_types::{ControlSignal, DRLevel};
+use hares_types::{ControlSignal, DRLevel, HaresError, HvacControllerUpdate};
 use serde_json::json;
 
 fn project_root() -> PathBuf {
@@ -875,5 +879,146 @@ fn resstock_non_inverted_setpoints_pass_through_verbatim() {
             "step {step} (hour {hour}): the runtime heating setpoint must be the HPXML profile's \
              {expected_f} F verbatim, got {value} C"
         );
+    }
+}
+
+/// A live controller metadata mutation leaves the simulation state, step
+/// outputs, and resolved parameters of an otherwise identical twin untouched.
+#[test]
+fn live_controller_mutation_does_not_perturb_simulation_state() {
+    let mut mutated = dwelling(None);
+    let mut twin = dwelling(None);
+    for step in 0..4 {
+        let a = mutated.step().expect("mutated twin steps");
+        let b = twin.step().expect("unmutated twin steps");
+        assert_step_bitwise(&a, &b, &format!("pre-mutation step {step}"));
+    }
+    let parameters_before: Vec<_> = mutated
+        .resolved_model()
+        .equipment
+        .iter()
+        .map(|entry| entry.parameters.clone())
+        .collect();
+
+    assert!(
+        mutated
+            .update_hvac_controller(
+                "Gas Furnace",
+                HvacControllerUpdate {
+                    smart_thermostat: Some(true),
+                    line_voltage_controller: Some(true),
+                    remote_dr_addressable: Some(true),
+                    ..HvacControllerUpdate::default()
+                },
+            )
+            .expect("the controller update applies")
+    );
+    let controller = mutated
+        .hvac_controller("Gas Furnace")
+        .expect("lookup succeeds")
+        .expect("the furnace has a controller");
+    assert_eq!(controller.smart_thermostat(), Some(true));
+    assert_eq!(controller.line_voltage_controller(), Some(true));
+    assert_eq!(controller.remote_dr_addressable(), Some(true));
+    assert_eq!(controller.deadband_precision_c(), 1.0);
+    let entry = mutated
+        .resolved_model()
+        .equipment
+        .iter()
+        .find(|entry| entry.name == "Gas Furnace")
+        .expect("the furnace is in the resolved model");
+    assert_eq!(entry.hvac_controller, Some(controller));
+    let parameters_after: Vec<_> = mutated
+        .resolved_model()
+        .equipment
+        .iter()
+        .map(|entry| entry.parameters.clone())
+        .collect();
+    assert_eq!(
+        parameters_before, parameters_after,
+        "live controller mutation leaves resolved parameters untouched"
+    );
+
+    for step in 0..6 {
+        let a = mutated.step().expect("mutated dwelling steps");
+        let b = twin.step().expect("unmutated twin steps");
+        assert_step_bitwise(&a, &b, &format!("post-mutation step {step}"));
+    }
+}
+
+/// A fleet-wide controller update that any target rejects leaves every HVAC
+/// unit's controller and resolved entry untouched.
+#[test]
+fn update_all_controller_rejects_a_gap_violation_without_partial_mutation() {
+    let mut dwelling = dwelling(None);
+    let config = EquipmentConfig::from_typed(
+        "Ideal HVAC".to_string(),
+        "Ideal HVAC".to_string(),
+        IdealHvacConfig {
+            zone_id: Some(1),
+            fraction_heating_load_served: Some(0.0),
+            fraction_cooling_load_served: Some(0.0),
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: Some(30.0),
+                cooling_setpoint_c: Some(35.0),
+                ..HvacSetpointConfig::default()
+            },
+            ..IdealHvacConfig::default()
+        },
+    )
+    .expect("the ideal HVAC config builds");
+    let mut ideal = EquipmentRegistry::new()
+        .create("Ideal HVAC", config.clone())
+        .expect("the ideal HVAC creates");
+    ideal
+        .init(&config, dwelling.latest_env())
+        .expect("the ideal HVAC initializes");
+    dwelling
+        .add_equipment(ideal)
+        .expect("the ideal HVAC joins the dwelling");
+
+    let names: Vec<String> = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.hvac_controller().is_some())
+        .map(|eq| eq.descriptor().name.clone())
+        .collect();
+    assert!(
+        names.len() >= 3,
+        "the dwelling carries the furnace, air conditioner, and ideal unit: {names:?}"
+    );
+    let before: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let controller = dwelling.hvac_controller(name).expect("lookup succeeds");
+            let entry = dwelling
+                .resolved_model()
+                .equipment
+                .iter()
+                .find(|entry| entry.name == *name)
+                .expect("the unit is in the resolved model")
+                .hvac_controller;
+            (controller, entry)
+        })
+        .collect();
+
+    let err = dwelling
+        .update_all_hvac_controllers(HvacControllerUpdate {
+            deadband_precision_c: Some(10.0),
+            ..HvacControllerUpdate::default()
+        })
+        .expect_err("the ideal unit rejects a band wider than its setpoint gap");
+    assert!(matches!(err, HaresError::Control(_)), "{err:?}");
+    for (name, (expected_controller, expected_entry)) in names.iter().zip(before) {
+        let controller = dwelling.hvac_controller(name).expect("lookup succeeds");
+        assert_eq!(controller, expected_controller, "{name}");
+        let entry = dwelling
+            .resolved_model()
+            .equipment
+            .iter()
+            .find(|entry| entry.name == *name)
+            .expect("the unit is in the resolved model")
+            .hvac_controller;
+        assert_eq!(entry, expected_entry, "{name}");
     }
 }

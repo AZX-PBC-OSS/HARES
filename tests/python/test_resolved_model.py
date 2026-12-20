@@ -19,6 +19,7 @@ from hares._hares_types import (
     ResolvedDer1547Dict,
     ResolvedElectricalServiceDict,
     ResolvedEquipmentDict,
+    ResolvedHvacControllerDict,
     ResolvedOverhangDict,
     ResolvedParameterDict,
     ResolvedZoneDict,
@@ -1352,3 +1353,85 @@ def test_resolved_model_tracks_runtime_inverter_priority():
     pinned = names(dwelling.resolved_model())["TestBattery"]["der_1547"]
     assert pinned is not None
     assert pinned["inverter_priority"] == "Var"
+
+
+# ---------------------------------------------------------------------------
+# Resolved HVAC controller metadata
+# ---------------------------------------------------------------------------
+
+
+def test_resolved_model_reports_the_live_hvac_controller_shape():
+    """Every HVAC unit entry carries a ``hvac_controller`` dict with exactly
+    the strict ``ResolvedHvacControllerDict`` keys, and non-HVAC entries
+    carry ``None``."""
+    model = read_back()
+    entries = names(model)
+    controller_keys = set(get_type_hints(ResolvedHvacControllerDict))
+    for name, entry in entries.items():
+        controller = entry["hvac_controller"]
+        if name in ("Gas Furnace", "Air Conditioner"):
+            assert controller is not None, name
+            assert set(controller) == controller_keys, name
+            assert controller["smart_thermostat"] is None, name
+            assert controller["line_voltage_controller"] is None, name
+            assert isinstance(controller["deadband_precision_c"], float), name
+            assert controller["deadband_precision_c"] == pytest.approx(1.0), name
+            assert controller["remote_dr_addressable"] is None, name
+        else:
+            assert controller is None, name
+
+
+def test_connected_device_controller_metadata_reaches_resolved_model_and_lookup():
+    """HPXML ``<ConnectedDevice>`` metadata reaches the resolved model, the
+    built dwelling's live accessor, and no non-HVAC equipment."""
+    dwelling = Dwelling.from_hpxml(
+        str(Path(HPXML).with_name("base-hvac-connected-device.xml")),
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+    )
+    expected = {
+        "smart_thermostat": True,
+        "line_voltage_controller": None,
+        "deadband_precision_c": 1.0,
+        "remote_dr_addressable": True,
+    }
+    entries = names(dwelling.resolved_model())
+    hvac_names = {"Gas Furnace", "Air Conditioner"}
+    for name, entry in entries.items():
+        controller = entry["hvac_controller"]
+        if name in hvac_names:
+            assert controller == expected, name
+            assert dwelling.hvac_controller(name) == expected, name
+        else:
+            assert controller is None, name
+            assert dwelling.hvac_controller(name) is None, name
+
+
+def test_hvac_controller_readback_is_shared_across_every_readback_surface():
+    """``Dwelling.hvac_controller()``, ``Dwelling.resolved_model()`` and
+    ``DwellingBlueprint.validate()`` emit the identical controller dict."""
+    connected = Path(HPXML).with_name("base-hvac-connected-device.xml")
+    blueprint = DwellingBlueprint.from_hpxml(
+        str(connected),
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+    )
+    validated = blueprint.validate()
+    dwelling = blueprint.build()
+    dwelling_model = dwelling.resolved_model()
+    validated_entries = {entry["name"]: entry for entry in validated["equipment"]}
+    dwelling_entries = {entry["name"]: entry for entry in dwelling_model["equipment"]}
+    assert set(validated_entries) == set(dwelling_entries)
+    for name, entry in validated_entries.items():
+        assert entry["hvac_controller"] == dwelling_entries[name]["hvac_controller"], name
+        assert entry["hvac_controller"] == dwelling.hvac_controller(name), name

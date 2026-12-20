@@ -8,11 +8,11 @@
 /// named methods.
 ///
 /// ```ignore
-/// delegate_equipment!(AirConditioner, core);
-/// delegate_equipment!(HpCooler, inner);
+/// delegate_equipment!(AirConditioner, core, CoolingCore);
+/// delegate_equipment!(HpCooler, inner, AirConditioner);
 /// ```
 macro_rules! delegate_equipment {
-    ($outer:ty, $inner:ident) => {
+    ($outer:ty, $inner:ident, $inner_ty:ty) => {
         impl $crate::Equipment for $outer {
             fn descriptor(&self) -> &hares_types::EquipmentDescriptor {
                 self.$inner.descriptor()
@@ -73,6 +73,10 @@ macro_rules! delegate_equipment {
                 self.$inner.core_output()
             }
 
+            fn checkpoint_version() -> u32 {
+                <$inner_ty as $crate::Equipment>::checkpoint_version()
+            }
+
             fn save_state(&self) -> $crate::Result<Vec<u8>> {
                 self.$inner.save_state()
             }
@@ -98,6 +102,28 @@ macro_rules! delegate_equipment {
 
             fn apply_signal(&mut self, signal: &hares_types::ControlSignal) -> $crate::Result<()> {
                 self.$inner.apply_signal(signal)
+            }
+
+            fn validate_signal(&self, signal: &hares_types::ControlSignal) -> $crate::Result<()> {
+                self.$inner.validate_signal(signal)
+            }
+
+            fn hvac_controller(&self) -> Option<hares_types::ResolvedHvacController> {
+                self.$inner.hvac_controller()
+            }
+
+            fn prepare_hvac_controller_update(
+                &self,
+                update: hares_types::HvacControllerUpdate,
+            ) -> $crate::Result<hares_types::ResolvedHvacController> {
+                self.$inner.prepare_hvac_controller_update(update)
+            }
+
+            fn apply_hvac_controller(
+                &mut self,
+                update: hares_types::HvacControllerUpdate,
+            ) -> $crate::Result<bool> {
+                self.$inner.apply_hvac_controller(update)
             }
 
             fn take_health_counts(&mut self) -> hares_types::EquipmentHealthCounts {

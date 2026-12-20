@@ -1962,3 +1962,192 @@ class TestUpdateDerCheckpointRoundTrip:
         assert twin_tel == source_tel, (
             "the restored dwelling resumes the post-update DER state bitwise"
         )
+
+
+def _mixed_support_hvac_dwelling():
+    """A Gas Furnace plus an Ideal HVAC sharing the zone's loads: the
+    furnace declares DEMAND_RESPONSE, the ideal unit does not, so a
+    fleet-wide addressability update must reject atomically."""
+    from hares import DwellingBlueprint, EndUse, GasFurnace, IdealHVAC, SimulationConfig
+
+    blueprint = DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=300,
+            time_res=60,
+            master_seed=0,
+        ),
+        overrides={
+            "Ideal HVAC": {
+                "fraction_heating_load_served": 0.5,
+                "fraction_cooling_load_served": 0.5,
+            },
+            "Gas Furnace": {"fraction_load_served": 0.5},
+        },
+    )
+    blueprint.remove_equipment_by_end_use([EndUse.HVAC_HEATING, EndUse.HVAC_COOLING])
+    blueprint.add_equipment(GasFurnace("Gas Furnace", autosize=True, afue=0.92))
+    blueprint.add_equipment(IdealHVAC("Ideal HVAC", autosize=True))
+    dwelling = blueprint.build()
+    dwelling.initialize()
+    return dwelling
+
+
+class TestHvacControllerMutation:
+    def test_single_unit_update_returns_change_and_refreshes_readbacks(self):
+        from hares import ResolvedHvacControllerDict
+
+        dw = make_dwelling(duration_s=300, time_res_s=60)
+        furnace_before = dw.hvac_controller("Gas Furnace")
+        assert_type(furnace_before, ResolvedHvacControllerDict | None)
+        assert furnace_before == {
+            "smart_thermostat": None,
+            "line_voltage_controller": None,
+            "deadband_precision_c": 1.0,
+            "remote_dr_addressable": None,
+        }
+        assert dw.hvac_controller("Electric Resistance Water Heater") is None
+        before_params = _equipment_entry(dw, "Gas Furnace")["parameters"]
+        before_step = dw.telemetry().timestep_index
+
+        changed = dw.update_hvac_controller(
+            "Gas Furnace",
+            smart_thermostat=True,
+            line_voltage_controller=True,
+            deadband_precision_c=1.5,
+            remote_dr_addressable=True,
+        )
+        assert_type(changed, bool)
+        assert changed is True
+        expected = {
+            "smart_thermostat": True,
+            "line_voltage_controller": True,
+            "deadband_precision_c": 1.5,
+            "remote_dr_addressable": True,
+        }
+        assert dw.hvac_controller("Gas Furnace") == expected
+        assert _equipment_entry(dw, "Gas Furnace")["hvac_controller"] == expected
+        assert _equipment_entry(dw, "Gas Furnace")["parameters"] == before_params
+        assert dw.telemetry().timestep_index == before_step
+
+        assert dw.update_hvac_controller("Gas Furnace", smart_thermostat=True) is False
+        assert (
+            dw.update_hvac_controller("Gas Furnace", deadband_precision_c=2)
+            is True
+        )
+        updated = dw.hvac_controller("Gas Furnace")
+        assert updated is not None
+        assert updated["deadband_precision_c"] == 2.0
+
+    def test_update_all_hvac_controllers_returns_changed_count_and_is_atomic(self):
+        dw = _mixed_support_hvac_dwelling()
+        names = [name for name in dw.equipment_names() if dw.hvac_controller(name) is not None]
+        assert names == ["Gas Furnace", "Ideal HVAC"]
+
+        count = dw.update_all_hvac_controllers(
+            smart_thermostat=True, line_voltage_controller=True
+        )
+        assert_type(count, int)
+        assert count == 2
+        for name in names:
+            assert dw.hvac_controller(name) == {
+                "smart_thermostat": True,
+                "line_voltage_controller": True,
+                "deadband_precision_c": 1.0,
+                "remote_dr_addressable": None,
+            }
+        assert (
+            dw.update_all_hvac_controllers(
+                smart_thermostat=True, line_voltage_controller=True
+            )
+            == 0
+        )
+
+        before_controllers = {name: dw.hvac_controller(name) for name in names}
+        before_entries = {
+            entry["name"]: entry["hvac_controller"]
+            for entry in dw.resolved_model()["equipment"]
+        }
+        with pytest.raises(RuntimeError, match="DEMAND_RESPONSE"):
+            dw.update_all_hvac_controllers(remote_dr_addressable=True)
+        for name in names:
+            assert dw.hvac_controller(name) == before_controllers[name]
+        assert {
+            entry["name"]: entry["hvac_controller"]
+            for entry in dw.resolved_model()["equipment"]
+        } == before_entries
+
+        assert dw.update_all_hvac_controllers(remote_dr_addressable=False) == 2
+        for name in names:
+            controller = dw.hvac_controller(name)
+            assert controller is not None
+            assert controller["remote_dr_addressable"] is False
+
+    def test_invalid_controller_updates_fail_closed_without_mutating(self):
+        dw = make_dwelling(duration_s=300, time_res_s=60)
+        before = dw.resolved_model()
+
+        with pytest.raises(RuntimeError, match="at least one capability"):
+            dw.update_hvac_controller("Gas Furnace")
+        with pytest.raises(RuntimeError, match="at least one capability"):
+            dw.update_all_hvac_controllers()
+        with pytest.raises(TypeError, match="unexpected keyword argument 'unknown'"):
+            dw.update_hvac_controller("Gas Furnace", unknown=True)  # pyright: ignore[reportCallIssue]
+        for bad in (True, False):
+            with pytest.raises(TypeError, match="deadband_precision_c.*bool"):
+                dw.update_hvac_controller("Gas Furnace", deadband_precision_c=bad)
+        for bad_bool in (1, "true"):
+            with pytest.raises(TypeError, match="smart_thermostat.*bool"):
+                dw.update_hvac_controller(
+                    "Gas Furnace",
+                    smart_thermostat=bad_bool,  # pyright: ignore[reportArgumentType]
+                )
+        with pytest.raises(TypeError, match="deadband_precision_c must be a number"):
+            dw.update_hvac_controller(
+                "Gas Furnace", deadband_precision_c="hot"  # pyright: ignore[reportArgumentType]
+            )
+        with pytest.raises(RuntimeError, match="conventional thermostat"):
+            dw.update_hvac_controller(
+                "Gas Furnace",
+                smart_thermostat=False,
+                remote_dr_addressable=True,
+            )
+        with pytest.raises(RuntimeError, match="finite and non-negative"):
+            dw.update_hvac_controller(
+                "Gas Furnace", deadband_precision_c=float("nan")
+            )
+        with pytest.raises(ValueError, match="hysteresis_c"):
+            dw.update_hvac_controller("Gas Furnace", deadband_precision_c=100.0)
+        with pytest.raises(ValueError, match="not found"):
+            dw.update_hvac_controller("NoSuch", smart_thermostat=True)
+        with pytest.raises(RuntimeError, match="no HVAC controller"):
+            dw.update_hvac_controller(
+                "Electric Resistance Water Heater", smart_thermostat=True
+            )
+        assert dw.resolved_model() == before
+
+    def test_invalid_remote_addressability_on_ideal_hvac_fails_closed(self):
+        dw = _mixed_support_hvac_dwelling()
+        before = dw.hvac_controller("Ideal HVAC")
+        with pytest.raises(RuntimeError, match="DEMAND_RESPONSE"):
+            dw.update_hvac_controller("Ideal HVAC", remote_dr_addressable=True)
+        assert dw.hvac_controller("Ideal HVAC") == before
+        assert (
+            dw.update_hvac_controller(
+                "Ideal HVAC",
+                smart_thermostat=True,
+                remote_dr_addressable=False,
+            )
+            is True
+        )
+        assert dw.hvac_controller("Ideal HVAC") == {
+            "smart_thermostat": True,
+            "line_voltage_controller": None,
+            "deadband_precision_c": 1.0,
+            "remote_dr_addressable": False,
+        }

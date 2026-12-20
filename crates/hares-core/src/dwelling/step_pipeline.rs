@@ -744,6 +744,7 @@ impl StepPipeline {
         // that lower-priority signals queued late in the step cannot overwrite
         // higher-priority signals applied in an earlier pass.
         d.control_dispatcher.begin_step();
+        d.dr_non_addressable_signals = 0;
 
         // Step 1a': dispatch any externally queued control signals (e.g. from
         // `apply_control_validated`) before thermal equipment `prepare_control`

@@ -7,7 +7,8 @@ use hares_physics::ground::SourceTemperature;
 use hares_types::{
     BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, EndUse,
     EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError,
-    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry,
+    HvacControllerUpdate, OperatingMode, PortContribution, PortDeclaration, PortSlots,
+    ResolvedHvacController, Telemetry,
 };
 
 use crate::{Equipment, EquipmentConfig, ThermostatSetpointState};
@@ -206,6 +207,7 @@ impl HpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
 }
@@ -213,6 +215,25 @@ impl HpCooler {
 impl Equipment for HpCooler {
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
+    }
+
+    fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
+        self.inner.validate_signal(signal)
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        self.inner.hvac_controller()
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        self.inner.prepare_hvac_controller_update(update)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        self.inner.apply_hvac_controller(update)
     }
 
     fn compressor_pair_id(&self) -> Option<&str> {
@@ -346,6 +367,10 @@ impl Equipment for HpCooler {
         // No electric component beyond the inner unit's: its assembled
         // nominal draw is this cooler's.
         self.inner.nominal_electric_draw_w()
+    }
+
+    fn checkpoint_version() -> u32 {
+        <AirConditioner as Equipment>::checkpoint_version()
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
@@ -599,6 +624,7 @@ impl GshpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
 }
@@ -606,6 +632,25 @@ impl GshpCooler {
 impl Equipment for GshpCooler {
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
+    }
+
+    fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
+        self.inner.validate_signal(signal)
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        self.inner.hvac_controller()
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        self.inner.prepare_hvac_controller_update(update)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        self.inner.apply_hvac_controller(update)
     }
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
@@ -867,6 +912,10 @@ impl Equipment for GshpCooler {
 
     fn nominal_electric_draw_w(&self) -> Option<f64> {
         self.last_nominal_draw_w
+    }
+
+    fn checkpoint_version() -> u32 {
+        <AirConditioner as Equipment>::checkpoint_version()
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
@@ -1144,6 +1193,7 @@ impl WshpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
 }
@@ -1151,6 +1201,25 @@ impl WshpCooler {
 impl Equipment for WshpCooler {
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
+    }
+
+    fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
+        self.inner.validate_signal(signal)
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        self.inner.hvac_controller()
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        self.inner.prepare_hvac_controller_update(update)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        self.inner.apply_hvac_controller(update)
     }
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
@@ -1385,6 +1454,10 @@ impl Equipment for WshpCooler {
         self.last_nominal_draw_w
     }
 
+    fn checkpoint_version() -> u32 {
+        <AirConditioner as Equipment>::checkpoint_version()
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         self.inner.save_state()
     }
@@ -1474,7 +1547,8 @@ mod tests {
     use hares_types::telemetry_keys as tk;
     use hares_types::{
         ControlCapabilities, ControlSignal, EndUse, EnvironmentState, ExecutionStage, FuelType,
-        GridState, OperatingMode, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
+        GridState, HvacControllerMetadata, OperatingMode, PortSlots, ThermalAccumulator,
+        WeatherState, ZoneId, ZoneState,
     };
 
     use super::{
@@ -4184,5 +4258,51 @@ mod tests {
             .expect("an explicit cooler design airflow above own max is accepted");
         assert_eq!(eq.inner.core.hvac.config.design_airflow_m3_s, explicit);
     }
+
+    #[test]
+    fn checkpoint_version_is_pinned_at_eight() {
+        assert_eq!(<HpCooler as Equipment>::checkpoint_version(), 8);
+        assert_eq!(<GshpCooler as Equipment>::checkpoint_version(), 8);
+        assert_eq!(<WshpCooler as Equipment>::checkpoint_version(), 8);
+        let environment = cooling_env(26.0, 35.0);
+        for class in ["ASHP Cooler", "MSHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+            let cfg = cooler_config_with_controller(class, HvacControllerMetadata::default());
+            let mut eq = cooler_for_class(class, &cfg);
+            eq.init(&cfg, &environment).unwrap();
+            let blob = eq.save_state().unwrap();
+            assert_eq!(
+                u32::from_le_bytes(blob[..4].try_into().unwrap()),
+                8,
+                "{class}: checkpoint blob header must match AC version 8"
+            );
+        }
+    }
+
+    fn cooler_config_with_controller(
+        class: &str,
+        metadata: HvacControllerMetadata,
+    ) -> EquipmentConfig {
+        let mut typed = single_stage_cooler_config(class)
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .expect("cooler config deserializes");
+        if class == "MSHP Cooler" {
+            typed.common.is_mini_split = true;
+        }
+        let mut cfg =
+            EquipmentConfig::from_typed(class.to_string(), class.to_string(), typed).unwrap();
+        cfg.hvac_controller = metadata;
+        cfg
+    }
+
+    fn cooler_for_class(class: &str, cfg: &EquipmentConfig) -> Box<dyn Equipment> {
+        match class {
+            "ASHP Cooler" => Box::new(HpCooler::ashp_cooler(cfg.clone())),
+            "MSHP Cooler" => Box::new(HpCooler::mshp_cooler(cfg.clone())),
+            "GSHP Cooler" => Box::new(GshpCooler::new(cfg.clone())),
+            "WSHP Cooler" => Box::new(WshpCooler::new(cfg.clone())),
+            other => panic!("unknown cooler class {other}"),
+        }
+    }
+
     mod crankcase_tests;
 }

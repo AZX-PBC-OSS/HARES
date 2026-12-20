@@ -109,6 +109,9 @@ from ._hares_types import (
     ResolvedEquipmentDict as ResolvedEquipmentDict,
 )
 from ._hares_types import (
+    ResolvedHvacControllerDict as ResolvedHvacControllerDict,
+)
+from ._hares_types import (
     ResolvedLutDict as ResolvedLutDict,
 )
 from ._hares_types import (
@@ -137,6 +140,9 @@ from ._hares_types import (
 )
 from ._hares_types import (
     SteppableStepResult as SteppableStepResult,
+)
+from ._hares_types import (
+    TelemetryEquipmentDict as TelemetryEquipmentDict,
 )
 from ._hares_types import (
     TelemetryZoneDict as TelemetryZoneDict,
@@ -1530,10 +1536,21 @@ class Telemetry:
         ``temperature_c``, ``setpoint_heat_c``, ``setpoint_cool_c`` and
         ``energy_balance_residuals`` carry its values, and ``outdoor_temp_c``
         and ``outdoor_humidity_ratio`` are scalars."""
-    # Non-authoritative diagnostics dict; use Dwelling.equipment()[...].core_output
-    # for simulation-critical typed values.
-    def equipment(self) -> dict[str, Any]: ...
+    def equipment(self) -> TelemetryEquipmentDict:
+        """The per-equipment vectors as a ``TelemetryEquipmentDict``, aligned
+        index-for-index with ``names``: ``modes``, ``soc``, ``power_w``,
+        ``der1547_tripped`` and ``remote_dr_addressable`` (1.0 addressable,
+        0.0 not addressable, NaN for unspecified HVAC and non-HVAC).
+        Non-authoritative diagnostics; use ``Dwelling.equipment()[i].core_output``
+        for simulation-critical typed values."""
     def actors(self) -> dict[str, Any]: ...
+    @property
+    def dr_non_addressable_signals(self) -> float:
+        """The transient per-step count of matched HVAC units skipped during
+        broadcast active demand-response dispatch because the unit is not
+        remote DR addressable. Resets on assembly, warm-up restore, checkpoint
+        restore, and each step."""
+        ...
     @property
     def timestep_index(self) -> int: ...
     @property
@@ -5080,9 +5097,9 @@ class DwellingBlueprint:
         dict, with no warm-up and no step: the same read-back
         ``Dwelling.resolved_model()`` returns, including ``electrical_service``
         (the uniform seven-key ``ResolvedElectricalServiceDict``), each
-        equipment's live DER metadata (``inverter_capacity_va`` and
-        ``der_1547``, one ``ResolvedEquipmentDict`` per equipment), and the
-        assembly's construction-time ``warnings``."""
+        equipment's live metadata (``inverter_capacity_va``, ``der_1547`` and
+        ``hvac_controller``, one ``ResolvedEquipmentDict`` per equipment), and
+        the assembly's construction-time ``warnings``."""
     def catalogue(self) -> Catalogue: ...
     def build(self) -> Dwelling: ...
     def __repr__(self) -> str: ...
@@ -5150,7 +5167,10 @@ class Dwelling:
         entry's ``parameters`` as ``name``/``value``/``unit`` dicts, the
         active ``heating_setpoint``/``cooling_setpoint`` provenance labels,
         and its live DER metadata ``inverter_capacity_va`` and
-        ``der_1547`` as a ``ResolvedDer1547Dict`` or ``None``),
+        ``der_1547`` as a ``ResolvedDer1547Dict`` or ``None``, and its live
+        controller metadata ``hvac_controller`` as a
+        ``ResolvedHvacControllerDict`` or ``None``, refreshed by controller
+        mutation, replacement, and checkpoint restore),
         ``boundaries`` (the RC network's effective R, films, C and layers,
         and each boundary's ``lut`` LUT provenance as a ``ResolvedLutDict``
         or ``None``), ``zones`` (one ``ResolvedZoneDict`` per thermal zone,
@@ -5177,6 +5197,15 @@ class Dwelling:
     def apply_control(
         self, name: str, signal: ControlSignal, priority: Priority | None = ...
     ) -> None: ...
+    def queue_end_use_control(
+        self, end_use: EndUse, signal: ControlSignal
+    ) -> None:
+        """Queue a control signal for every equipment with ``end_use`` (the
+        broadcast path): a statically supported, numerically valid active
+        demand-response broadcast skips explicitly not-addressable HVAC units
+        as expected non-delivery, counts them in
+        ``Telemetry.dr_non_addressable_signals``, and records
+        neither a rejection nor a warning."""
     def add_actor(self, actor: Actor) -> None: ...
     def add_actor_by_name(
         self,
@@ -5332,6 +5361,41 @@ class Dwelling:
     def replace_equipment(
         self, name: str, equipment: Battery | PV | EV | ProtocolBridge | CustomEquipment
     ) -> None: ...
+    def hvac_controller(self, name: str) -> ResolvedHvacControllerDict | None:
+        """The live HVAC controller metadata and configured switching band of
+        the named equipment, or ``None`` when the equipment is not a
+        thermostat-owning HVAC unit. Raises ``HaresEquipmentError`` for an
+        unknown equipment name."""
+        ...
+    def update_hvac_controller(
+        self,
+        name: str,
+        *,
+        smart_thermostat: bool | None = None,
+        line_voltage_controller: bool | None = None,
+        deadband_precision_c: float | None = None,
+        remote_dr_addressable: bool | None = None,
+    ) -> bool:
+        """Update the named thermostat-owning HVAC unit's controller
+        capabilities atomically, returning whether the controller state
+        changed. Omitted keywords leave the corresponding capability
+        unchanged; an empty update, unknown name, non-HVAC target, invalid
+        connectivity transition, setpoint-gap violation, or bool
+        ``deadband_precision_c`` raises without mutating the dwelling."""
+        ...
+    def update_all_hvac_controllers(
+        self,
+        *,
+        smart_thermostat: bool | None = None,
+        line_voltage_controller: bool | None = None,
+        deadband_precision_c: float | None = None,
+        remote_dr_addressable: bool | None = None,
+    ) -> int:
+        """Update every thermostat-owning HVAC unit's controller capabilities
+        atomically, returning how many changed. Every target is validated
+        read-only before any unit mutates, so a rejection leaves all units
+        untouched."""
+        ...
     @overload
     def update_der(self, name: str, *, inverter_capacity_va: float) -> bool:
         """Update the named DER's live apparent-power rating only."""

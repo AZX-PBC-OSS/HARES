@@ -577,3 +577,72 @@ fn an_hpxml_skylight_overhang_warns_only_during_parsing() {
             .is_none()
     );
 }
+
+/// `DwellingBlueprint::validate()` reports the controller metadata parsed
+/// from HPXML `<ConnectedDevice>` on every HVAC entry, matching the built
+/// dwelling's live accessor, and none on non-HVAC equipment.
+#[test]
+fn validate_exposes_connected_device_controller_metadata() {
+    use hares_types::{
+        HvacControllerConnectivity, HvacControllerMetadata, HvacControllerWiring,
+        RemoteDrAddressability,
+    };
+
+    let fixture =
+        project_root().join("tests/fixtures/hpxml/ochre_samples/base-hvac-connected-device.xml");
+    let config = DwellingConfig {
+        hpxml: InputSource::Path(fixture),
+        schedule: Some(InputSource::Path(
+            project_root().join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            project_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config(3600, 900), None, 1, None),
+    };
+    let blueprint = DwellingBlueprint::from_config(config.clone()).expect("the blueprint builds");
+    let model = blueprint.validate().expect("the blueprint validates");
+    let expected = HvacControllerMetadata::new(
+        HvacControllerConnectivity::Smart {
+            remote_dr_addressable: RemoteDrAddressability::Addressable,
+        },
+        HvacControllerWiring::Unspecified,
+    );
+    for name in ["Gas Furnace", "Air Conditioner"] {
+        let entry = model
+            .equipment
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is in the resolved model"));
+        let controller = entry
+            .hvac_controller
+            .unwrap_or_else(|| panic!("{name} exposes its controller"));
+        assert_eq!(controller.metadata(), expected, "{name}");
+    }
+    assert!(
+        model.equipment.iter().any(|entry| {
+            entry.name != "Gas Furnace"
+                && entry.name != "Air Conditioner"
+                && entry.hvac_controller.is_none()
+        }),
+        "non-HVAC equipment exposes no controller"
+    );
+
+    let dwelling = DwellingBlueprint::from_config(config)
+        .expect("the blueprint builds")
+        .build()
+        .expect("the dwelling builds");
+    for name in ["Gas Furnace", "Air Conditioner"] {
+        let entry = model
+            .equipment
+            .iter()
+            .find(|entry| entry.name == name)
+            .expect("the entry exists");
+        assert_eq!(
+            entry.hvac_controller,
+            dwelling.hvac_controller(name).expect("lookup succeeds"),
+            "{name}"
+        );
+    }
+}

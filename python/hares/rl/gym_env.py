@@ -46,7 +46,11 @@ if TYPE_CHECKING:
 
     # The extension's step() returns a plain dict at runtime; its declared
     # shape lives in hares._hares_types.
-    from hares._hares_types import StepResult, TelemetryZoneDict
+    from hares._hares_types import (
+        StepResult,
+        TelemetryEquipmentDict,
+        TelemetryZoneDict,
+    )
 
     # The env's observations and actions are float64 ndarrays.
     _GYM_BASE = gym.Env[np.ndarray, np.ndarray]
@@ -103,7 +107,7 @@ class GymDwellingConfig:
 class RewardContext(TypedDict):
     step: StepResult
     telemetry_zone: TelemetryZoneDict
-    telemetry_equipment: dict[str, Any]
+    telemetry_equipment: TelemetryEquipmentDict
     total_power_w: float
 
 
@@ -435,6 +439,8 @@ def observation_field_bounds(field: str) -> tuple[float, float]:
         return (-100_000.0, 100_000.0)
     if key == "gas_power_w":
         return (0.0, _BROAD_HIGH)
+    if key == "dr_non_addressable_signals":
+        return (0.0, _BROAD_HIGH)
     if key == "conditioned_living_air_temp_c":
         return (-80.0, 50.0)
     if key == "aux_strip_frac":
@@ -457,6 +463,8 @@ def observation_field_bounds(field: str) -> tuple[float, float]:
         return (0.0, 50.0)
     if _bracket_name(key, "zone_energy_balance") is not None:
         return (_BROAD_LOW, _BROAD_HIGH)
+    if _bracket_name(key, "remote_dr_addressable") is not None:
+        return (0.0, 1.0)
     if _bracket_name(key, "equipment_soc") is not None:
         return (0.0, 1.0)
     if _bracket_name(key, "equipment_power") is not None:

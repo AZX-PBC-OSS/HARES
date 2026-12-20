@@ -113,3 +113,88 @@ fn restored_run_during_a_named_band_event_matches_the_continuous_run() {
         );
     }
 }
+
+/// A live configured-band update while an explicit event band is active
+/// preserves the event band until release and keeps stepping identical to an
+/// unmutated twin, then restores the newly configured band on release.
+#[test]
+fn configured_band_update_preserves_the_active_event_band_until_release() {
+    let mut updated = s54_dwelling();
+    let mut twin = s54_dwelling();
+    let heater = heating_equipment_name(&updated);
+    for _ in 0..STEPS_BEFORE_CHECKPOINT {
+        updated.step().expect("updated pre-event step");
+        twin.step().expect("twin pre-event step");
+    }
+    for dwelling in [&mut updated, &mut twin] {
+        dwelling
+            .apply_control_validated(
+                &heater,
+                ControlSignal::ThermalSetpoint {
+                    heating_setpoint_c: Some(21.0),
+                    cooling_setpoint_c: None,
+                    deadband_c: Some(0.25),
+                },
+                None,
+            )
+            .expect("the explicit event band is valid");
+        dwelling.step().expect("the event step commits");
+    }
+
+    assert!(
+        updated
+            .update_hvac_controller(
+                &heater,
+                hares_types::HvacControllerUpdate {
+                    deadband_precision_c: Some(0.75),
+                    ..hares_types::HvacControllerUpdate::default()
+                },
+            )
+            .expect("the configured band update applies")
+    );
+    let controller = updated
+        .hvac_controller(&heater)
+        .expect("lookup succeeds")
+        .expect("the heater has a controller");
+    assert_eq!(controller.deadband_precision_c(), 0.75);
+    assert_eq!(
+        twin.hvac_controller(&heater)
+            .expect("lookup succeeds")
+            .expect("the heater has a controller")
+            .deadband_precision_c(),
+        1.0
+    );
+
+    for i in 0..30 {
+        let a = updated.step().expect("updated event step");
+        let b = twin.step().expect("twin event step");
+        assert_eq!(
+            a.zone_temperatures_c, b.zone_temperatures_c,
+            "step {i}: active event band survived the configured update"
+        );
+        assert_eq!(
+            a.hvac_heating_w.to_bits(),
+            b.hvac_heating_w.to_bits(),
+            "step {i}: hvac_heating_w differs"
+        );
+    }
+
+    for dwelling in [&mut updated, &mut twin] {
+        dwelling
+            .apply_control_validated(&heater, ControlSignal::thermal_release(), None)
+            .expect("the release is valid");
+        dwelling.step().expect("the release step runs");
+    }
+    let controller = updated
+        .hvac_controller(&heater)
+        .expect("lookup succeeds")
+        .expect("the heater has a controller");
+    assert_eq!(controller.deadband_precision_c(), 0.75);
+    let entry = updated
+        .resolved_model()
+        .equipment
+        .iter()
+        .find(|entry| entry.name == heater)
+        .expect("the heater is in the resolved model");
+    assert_eq!(entry.hvac_controller, Some(controller));
+}

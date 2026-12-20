@@ -103,6 +103,7 @@ fn base_observation_fields(dwelling: &Dwelling) -> Vec<String> {
         "gas_power_w",
         "conditioned_living_air_temp_c",
         "aux_strip_frac",
+        "dr_non_addressable_signals",
         "time_sin",
         "time_cos",
     ]
@@ -123,6 +124,7 @@ fn base_observation_fields(dwelling: &Dwelling) -> Vec<String> {
     for name in &telemetry.equipment_names {
         fields.push(format!("equipment_soc[{name}]"));
         fields.push(format!("equipment_power[{name}]"));
+        fields.push(format!("remote_dr_addressable[{name}]"));
     }
     for id in dwelling.thermal_solver().mass_node_ids() {
         fields.push(format!("mass_node_temp[{}]", id.0));
@@ -1274,6 +1276,130 @@ fn panel_headroom_remains_readable_after_checkpoint_and_fleet_restore() {
             restored_value.to_bits(),
             saved_value.to_bits(),
             "fleet-restored channel {index} equals the pre-save value on bits"
+        );
+    }
+}
+
+/// The remote DR addressability channels report `1.0`, `0.0`, and `NaN` for
+/// addressable HVAC, explicitly not-addressable HVAC, and unspecified or
+/// non-HVAC equipment respectively, and a live controller update is visible to
+/// both the live and snapshot observation executors on bits.
+#[test]
+fn remote_dr_addressability_channels_match_live_and_snapshot_after_controller_update() {
+    let mut dwelling = Dwelling::from_config(base_xml_config()).expect("base.xml must load");
+    dwelling.step().expect("the initial step");
+    let telemetry = dwelling.telemetry().expect("telemetry builds");
+    let names = telemetry.equipment_names.clone();
+    let hvac_names: Vec<String> = names
+        .iter()
+        .filter(|name| {
+            dwelling
+                .hvac_controller(name)
+                .expect("the named equipment exists")
+                .is_some()
+        })
+        .cloned()
+        .collect();
+    let non_hvac = names
+        .iter()
+        .find(|name| {
+            dwelling
+                .hvac_controller(name)
+                .expect("the named equipment exists")
+                .is_none()
+        })
+        .cloned()
+        .expect("the fixture carries non-HVAC equipment");
+    assert!(
+        hvac_names.len() >= 2,
+        "the fixture carries at least two thermostat-owning HVAC units"
+    );
+    for name in &hvac_names {
+        let position = names
+            .iter()
+            .position(|candidate| candidate == name)
+            .expect("the HVAC unit has a telemetry position");
+        assert!(
+            telemetry.equipment_remote_dr_addressable[position].is_nan(),
+            "{name}: unspecified HVAC addressability is NaN"
+        );
+    }
+
+    let addressable = hvac_names[0].clone();
+    let not_addressable = hvac_names[1].clone();
+    let mut fields = vec!["dr_non_addressable_signals".to_string()];
+    fields.extend(
+        names
+            .iter()
+            .map(|name| format!("remote_dr_addressable[{name}]")),
+    );
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("the addressability fields resolve");
+    let units: Vec<&str> = plan
+        .field_units()
+        .iter()
+        .map(|unit| unit.symbol())
+        .collect();
+    assert_eq!(units[0], "count");
+    assert!(units[1..].iter().all(|unit| *unit == "bool"));
+
+    assert!(
+        dwelling
+            .update_hvac_controller(
+                &addressable,
+                hares_types::HvacControllerUpdate {
+                    remote_dr_addressable: Some(true),
+                    ..Default::default()
+                },
+            )
+            .expect("the addressable update applies")
+    );
+    assert!(
+        dwelling
+            .update_hvac_controller(
+                &not_addressable,
+                hares_types::HvacControllerUpdate {
+                    remote_dr_addressable: Some(false),
+                    ..Default::default()
+                },
+            )
+            .expect("the not-addressable update applies")
+    );
+
+    let mut live = vec![0.0_f64; fields.len()];
+    dwelling
+        .observe_into(&plan, &mut live)
+        .expect("the live read succeeds");
+    let snapshot_telemetry = dwelling.telemetry().expect("telemetry builds");
+    let snapshot = snapshot_telemetry
+        .to_observation_vec(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+        .expect("the snapshot read succeeds");
+    for (live_value, snapshot_value) in live.iter().zip(&snapshot) {
+        assert_eq!(
+            live_value.to_bits(),
+            snapshot_value.to_bits(),
+            "the live and snapshot addressability channels match on bits"
+        );
+    }
+    let field_position = |name: &str| {
+        1 + names
+            .iter()
+            .position(|candidate| candidate == name)
+            .expect("the named equipment has a position")
+    };
+    assert_eq!(live[0], 0.0, "no skipped broadcast ran this step");
+    assert_eq!(live[field_position(&addressable)], 1.0);
+    assert_eq!(live[field_position(&not_addressable)], 0.0);
+    assert!(live[field_position(&non_hvac)].is_nan());
+    for name in &hvac_names[2..] {
+        let position = names
+            .iter()
+            .position(|candidate| candidate == name)
+            .expect("the HVAC unit has a position");
+        assert!(
+            live[1 + position].is_nan(),
+            "{name}: unspecified HVAC addressability is NaN"
         );
     }
 }

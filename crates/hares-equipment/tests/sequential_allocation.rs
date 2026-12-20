@@ -12,8 +12,11 @@ mod common;
 use std::time::Duration;
 
 use common::hvac::{env_with_timestep, ideal_hvac_config};
+use hares_equipment::hvac::baseboard::ElectricBaseboard;
+use hares_equipment::hvac::boiler::{ElectricBoiler, GasBoiler};
+use hares_equipment::hvac::furnace::{ElectricFurnace, GasFurnace};
 use hares_equipment::hvac::heating_config::IdealCapacityModeConfig;
-use hares_equipment::{ConfigPayload, EquipmentConfig, EquipmentRegistry};
+use hares_equipment::{ConfigPayload, Equipment, EquipmentConfig, EquipmentRegistry};
 use hares_types::{
     ControlSignal, FluidAccumulator, FluidType, HumidityAccumulator, LoopId, OperatingMode,
     PortSlots, ThermalAccumulator, ZoneId, ZoneMap, ZoneRole,
@@ -195,11 +198,23 @@ fn sequential_mode_forces_ideal_control_at_a_fine_timestep_and_restore_clears_it
 fn simple_heating_classes_refuse_previous_checkpoint_versions() {
     let registry = EquipmentRegistry::new();
     for (class, current) in [
-        ("Electric Furnace", 4),
-        ("Gas Furnace", 4),
-        ("Electric Boiler", 5),
-        ("Gas Boiler", 5),
-        ("Electric Baseboard", 3),
+        (
+            "Electric Furnace",
+            <ElectricFurnace as Equipment>::checkpoint_version(),
+        ),
+        (
+            "Gas Furnace",
+            <GasFurnace as Equipment>::checkpoint_version(),
+        ),
+        (
+            "Electric Boiler",
+            <ElectricBoiler as Equipment>::checkpoint_version(),
+        ),
+        ("Gas Boiler", <GasBoiler as Equipment>::checkpoint_version()),
+        (
+            "Electric Baseboard",
+            <ElectricBaseboard as Equipment>::checkpoint_version(),
+        ),
     ] {
         let cfg = config_with_rank(class, None);
         let env = env_for_class(18.0, 8.0);

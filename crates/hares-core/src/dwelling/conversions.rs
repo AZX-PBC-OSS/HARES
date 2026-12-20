@@ -779,6 +779,7 @@ fn spec_config_from_typed(
         },
     );
     eq_cfg.setpoints_reconciled = typed.setpoints_reconciled.clone();
+    eq_cfg.hvac_controller = typed.hvac_controller;
     eq_cfg.zip = zip;
     eq_cfg.electrical_bus_id = resolve_electrical_bus_id(
         bus_override.as_ref(),
@@ -4426,6 +4427,38 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
+    }
+
+    #[test]
+    fn merged_equipment_config_preserves_hvac_controller_sidecar() {
+        let controller = hares_types::HvacControllerMetadata::new(
+            hares_types::HvacControllerConnectivity::Smart {
+                remote_dr_addressable: hares_types::RemoteDrAddressability::Addressable,
+            },
+            hares_types::HvacControllerWiring::LineVoltage,
+        );
+        let mut spec = gas_furnace_spec_with_reconciliation(Vec::new());
+        spec.typed_config
+            .as_mut()
+            .expect("the spec carries a typed config")
+            .hvac_controller = controller;
+
+        let direct = equipment_config_from_spec(&spec).expect("spec conversion must succeed");
+        assert_eq!(
+            direct.hvac_controller, controller,
+            "the typed spec conversion must carry the controller sidecar"
+        );
+
+        let merged =
+            merged_equipment_config(&spec, &serde_json::Value::Object(serde_json::Map::new()))
+                .expect("merge must succeed");
+        assert_eq!(
+            merged.hvac_controller, controller,
+            "the override merge must carry the controller sidecar"
+        );
+        merged
+            .require_typed::<GasFurnaceConfig>("Gas Furnace")
+            .expect("typed payload must stay intact");
     }
 
     #[test]

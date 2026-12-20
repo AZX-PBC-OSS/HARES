@@ -1049,3 +1049,123 @@ fn hpwh_coarse_step_holds_the_schedule_draw_across_substeps() {
          not vacuous"
     );
 }
+
+/// A broadcast active DR signal skips a not-addressable HVAC unit as structured
+/// expected non-delivery, and because the skipped unit never enters the
+/// cross-pass priority ledger, a lower-priority local comfort control emitted
+/// later in the same timestep still reaches it.
+#[test]
+fn broadcast_active_dr_skips_not_addressable_unit_and_keeps_later_comfort_control() {
+    let hpxml = hvac_assembled::two_electric_baseboards();
+    let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, 0.0);
+    let mut heating_units: Vec<String> = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == EndUse::HVAC_HEATING)
+        .map(|eq| eq.descriptor().name.clone())
+        .collect();
+    heating_units.sort();
+    assert_eq!(heating_units.len(), 2, "the fixture carries two baseboards");
+    let addressable = heating_units[0].clone();
+    let not_addressable = heating_units[1].clone();
+
+    dwelling
+        .update_hvac_controller(
+            &addressable,
+            hares_types::HvacControllerUpdate {
+                remote_dr_addressable: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("the addressable update applies");
+    dwelling
+        .update_hvac_controller(
+            &not_addressable,
+            hares_types::HvacControllerUpdate {
+                remote_dr_addressable: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("the not-addressable update applies");
+    dwelling.take_warnings();
+
+    dwelling.queue_end_use_control(
+        EndUse::HVAC_HEATING,
+        ControlSignal::DemandResponse {
+            level: DRLevel::High,
+            duration_s: Some(3600.0),
+        },
+    );
+    let comfort = ControlSignal::ThermalSetpoint {
+        heating_setpoint_c: Some(-50.0),
+        cooling_setpoint_c: None,
+        deadband_c: None,
+    };
+    let comfort_priority = PriorityTier::from(&comfort);
+    assert_eq!(comfort_priority, PriorityTier::UserOverride);
+    dwelling
+        .add_actor(Box::new(OneShotActor::new(
+            "comfort_control",
+            0,
+            DispatchRequest {
+                target: DispatchTarget::ByName(Arc::from(not_addressable.as_str())),
+                signal: comfort,
+                priority: comfort_priority,
+            },
+        )))
+        .expect("the comfort actor registers");
+
+    dwelling.step().expect("the dispatch step runs");
+    let warnings = dwelling.take_warnings();
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.source.as_ref() != "control"),
+        "the skipped broadcast emits no control warning: {warnings:?}"
+    );
+    assert_eq!(
+        dwelling.health().rejected_control_signals,
+        0,
+        "the skipped broadcast is not a rejection"
+    );
+    let telemetry = dwelling.telemetry().expect("telemetry builds");
+    assert_eq!(telemetry.dr_non_addressable_signals, 1.0);
+    let position = |name: &str| {
+        telemetry
+            .equipment_names
+            .iter()
+            .position(|candidate| candidate == name)
+            .expect("the named unit is in telemetry")
+    };
+    assert_eq!(
+        telemetry.equipment_remote_dr_addressable[position(&addressable)],
+        1.0
+    );
+    assert_eq!(
+        telemetry.equipment_remote_dr_addressable[position(&not_addressable)],
+        0.0
+    );
+
+    let by_name = |name: &str| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == name)
+            .expect("the named unit is present")
+    };
+    let addressable_state = by_name(&addressable)
+        .thermostat_setpoint_state()
+        .expect("the addressable baseboard reports setpoint state");
+    assert!(
+        addressable_state.runtime_heating_c.is_some(),
+        "the addressable unit receives the DR offset"
+    );
+    let not_addressable_state = by_name(&not_addressable)
+        .thermostat_setpoint_state()
+        .expect("the skipped baseboard reports setpoint state");
+    assert_eq!(
+        not_addressable_state.effective_heating_c(),
+        Some(-50.0),
+        "the later lower-priority comfort control still applies to the skipped unit"
+    );
+}

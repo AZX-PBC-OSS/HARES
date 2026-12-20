@@ -128,6 +128,7 @@ impl WarmupRunner {
         // the production clock to step 0.
         dwelling.step_diagnostics_valid = false;
         dwelling.step_gas_power_w = 0.0;
+        dwelling.dr_non_addressable_signals = 0;
         if failures.is_empty() {
             Ok(())
         } else {

@@ -31,8 +31,9 @@ use hares_types::{
     BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
     CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError,
-    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
-    TelemetrySlotCache, ThermalCategory, Warning, demand_response_command,
+    HvacControllerSnapshot, HvacControllerUpdate, OperatingMode, PortContribution, PortDeclaration,
+    PortSlots, ResolvedHvacController, Telemetry, TelemetryField, TelemetrySlotCache,
+    ThermalCategory, Warning, demand_response_command,
 };
 use serde::{Deserialize, Serialize};
 
@@ -329,6 +330,7 @@ struct AirConditionerState {
     last_adp_c: f64,
     last_bypass_factor: f64,
     thermostat_hysteresis_c: f64,
+    controller: HvacControllerSnapshot,
     time_at_current_speed_s: f64,
     // --- Thermostat short-cycle protection (survives warmup restart) ---
     min_on_time_s: f64,
@@ -352,7 +354,10 @@ struct AirConditionerState {
 // (the sequential allocator sets the served share), so a v6 blob's magnitudes
 // are not the values this build writes and are refused rather than silently
 // reinterpreted.
-const AC_CHECKPOINT_VERSION: u32 = 7;
+// Version 8: added the controller snapshot (metadata plus configured
+// hysteresis) beside the runtime event band; restore validates it with the
+// band and the demand-response timer before mutating any state.
+const AC_CHECKPOINT_VERSION: u32 = 8;
 
 /// The economizer's resolved declaration: the config's damper and changeover
 /// with the damper's minimum flow clamped to its limit (the clamp counted at
@@ -601,6 +606,25 @@ impl Equipment for AirConditioner {
         self.core.hvac.hvac_load_fraction()
     }
 
+    fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
+        crate::validate_equipment_signal(self, signal)
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        Some(self.core.hvac_controller())
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        self.core.prepare_hvac_controller_update(update)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        self.core.apply_hvac_controller(update)
+    }
+
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.core.hvac.hvac_sequence_rank()
     }
@@ -760,6 +784,25 @@ impl Equipment for RoomAC {
         self.core.hvac.hvac_load_fraction()
     }
 
+    fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
+        crate::validate_equipment_signal(self, signal)
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        Some(self.core.hvac_controller())
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        self.core.prepare_hvac_controller_update(update)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        self.core.apply_hvac_controller(update)
+    }
+
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.core.hvac.hvac_sequence_rank()
     }
@@ -915,6 +958,32 @@ impl Equipment for RoomAC {
 }
 
 impl CoolingCore {
+    fn supports_remote_dr(&self) -> bool {
+        self.descriptor
+            .control_capabilities
+            .contains(ControlCapabilities::DEMAND_RESPONSE)
+    }
+
+    pub(super) fn hvac_controller(&self) -> ResolvedHvacController {
+        self.hvac.hvac_controller()
+    }
+
+    pub(super) fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        self.hvac
+            .prepare_hvac_controller_update(update, self.supports_remote_dr())
+    }
+
+    pub(super) fn apply_hvac_controller(
+        &mut self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<bool> {
+        self.hvac
+            .apply_hvac_controller(update, self.supports_remote_dr())
+    }
+
     /// The electrical bus this core is wired to, read from its electrical
     /// port declaration. `BusId::MAIN` when it declares no bus. Mirrors
     /// [`crate::Equipment::electrical_bus_id`] for the inner core, which is
@@ -3863,6 +3932,10 @@ impl CoolingCore {
                 last_adp_c: self.last_adp_c,
                 last_bypass_factor: self.last_bypass_factor,
                 thermostat_hysteresis_c: self.hvac.thermostat_fsm.thermostat.hysteresis_c,
+                controller: HvacControllerSnapshot::new(
+                    self.hvac.controller,
+                    self.hvac.thermostat_fsm.configured_hysteresis_c(),
+                ),
                 time_at_current_speed_s: self.hvac.runtime.time_at_current_speed_s,
                 min_on_time_s: self.hvac.thermostat_fsm.min_on_time_s,
                 min_off_time_s: self.hvac.thermostat_fsm.min_off_time_s,
@@ -3899,6 +3972,20 @@ impl CoolingCore {
             "AirConditioner",
             self.descriptor.id,
         )?;
+        decoded
+            .controller
+            .metadata()
+            .validate_remote_dr_support(self.supports_remote_dr())?;
+        super::helpers::validate_checkpointed_dr_duration_s(
+            decoded.dr_duration_remaining_s,
+            &self.descriptor.name,
+        )?;
+        self.hvac.thermostat_fsm.restore_band_state(
+            decoded.controller.configured_hysteresis_c(),
+            decoded.thermostat_hysteresis_c,
+            decoded.runtime_setpoints,
+        )?;
+        // Every fallible check has passed; commit the decoded state.
         // Sequential-allocation mode is re-applied by the dwelling at roster
         // freeze; a restored unit must not carry the replaced run's mode.
         self.hvac.force_ideal_capacity = false;
@@ -3959,9 +4046,7 @@ impl CoolingCore {
         self.dr_duration_remaining_s = decoded.dr_duration_remaining_s;
         self.last_adp_c = decoded.last_adp_c;
         self.last_bypass_factor = decoded.last_bypass_factor;
-        self.hvac
-            .thermostat_fsm
-            .restore_hysteresis(decoded.thermostat_hysteresis_c)?;
+        self.hvac.controller = decoded.controller.metadata();
         self.hvac.runtime.time_at_current_speed_s = decoded.time_at_current_speed_s;
         self.hvac.thermostat_fsm.min_on_time_s = decoded.min_on_time_s;
         self.hvac.thermostat_fsm.min_off_time_s = decoded.min_off_time_s;
@@ -4373,15 +4458,21 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
         BoundaryPolicy, ControlSignal, DRLevel, EnvironmentState, ExecutionStage, GridState,
-        HumidityAccumulator, OperatingMode, PortSlots, ScheduleSource, ThermalAccumulator,
-        ThermalCategory, WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
+        HaresError, HumidityAccumulator, HvacControllerSnapshot, HvacControllerUpdate,
+        OperatingMode, PortSlots, ScheduleSource, ThermalAccumulator, ThermalCategory,
+        WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
     };
 
-    use super::{AirConditioner, CoolingCore, HvacEquipmentType, RoomAC, SpeedControlMode};
+    use super::{
+        AC_CHECKPOINT_VERSION, AirConditioner, AirConditionerState, CoolingCore, HvacEquipmentType,
+        RoomAC, SpeedControlMode,
+    };
+    use crate::hvac::RuntimeSetpointOverride;
     use crate::hvac::ThermostatMode;
     use crate::hvac::cooling_conservation::{
         assert_cooling_delivers_full_nameplate, sample_cooling_step,
     };
+    use crate::{load_versioned, try_save_versioned};
 
     use crate::{
         CentralAirConditionerConfig, DuctConfig, Equipment, EquipmentConfig, EquipmentRegistry,
@@ -11551,6 +11642,136 @@ mod tests {
             (oa_flow * fpp - cubic_penalty).abs() > 1.0,
             "the fixture must distinguish the linear penalty from a cubic flow term"
         );
+    }
+    #[test]
+    fn checkpoint_version_is_pinned_at_eight() {
+        assert_eq!(<AirConditioner as Equipment>::checkpoint_version(), 8);
+        assert_eq!(<RoomAC as Equipment>::checkpoint_version(), 8);
+        assert_eq!(AC_CHECKPOINT_VERSION, 8);
+    }
+
+    fn corrupt_ac_checkpoint(
+        source: &AirConditioner,
+        valid: &[u8],
+        mutate: impl FnOnce(&mut AirConditionerState),
+    ) -> Vec<u8> {
+        let mut state: AirConditionerState = load_versioned(
+            valid,
+            AC_CHECKPOINT_VERSION,
+            "AirConditioner",
+            source.descriptor().id,
+        )
+        .unwrap();
+        mutate(&mut state);
+        try_save_versioned(&state, AC_CHECKPOINT_VERSION, "AirConditioner").unwrap()
+    }
+
+    #[test]
+    fn corrupt_ac_checkpoint_is_rejected_without_mutating_state() {
+        let cfg = ac_config();
+        let environment = env(27.0, 0.008, 19.0, 35.0);
+        let mut source = AirConditioner::new(cfg.clone());
+        source.init(&cfg, &environment).unwrap();
+        let valid = source.save_state().unwrap();
+        let corrupt = vec![
+            (
+                "configured band out of range",
+                corrupt_ac_checkpoint(&source, &valid, |state| {
+                    state.controller =
+                        HvacControllerSnapshot::new(state.controller.metadata(), 0.0);
+                    state.thermostat_hysteresis_c = 0.0;
+                }),
+            ),
+            (
+                "runtime event band out of range",
+                corrupt_ac_checkpoint(&source, &valid, |state| {
+                    state.runtime_setpoints = Some(RuntimeSetpointOverride {
+                        heating_c: None,
+                        cooling_c: Some(24.0),
+                        deadband_c: Some(0.05),
+                    });
+                    state.thermostat_hysteresis_c = 0.05;
+                }),
+            ),
+            (
+                "active hysteresis disagrees with restored bands",
+                corrupt_ac_checkpoint(&source, &valid, |state| {
+                    state.runtime_setpoints = None;
+                    state.thermostat_hysteresis_c = 1.5;
+                }),
+            ),
+            (
+                "event band on a release override",
+                corrupt_ac_checkpoint(&source, &valid, |state| {
+                    state.runtime_setpoints = Some(RuntimeSetpointOverride {
+                        heating_c: None,
+                        cooling_c: None,
+                        deadband_c: Some(2.0),
+                    });
+                    state.thermostat_hysteresis_c = 2.0;
+                }),
+            ),
+            (
+                "non-finite demand-response duration",
+                corrupt_ac_checkpoint(&source, &valid, |state| {
+                    state.dr_duration_remaining_s = Some(f64::NAN);
+                }),
+            ),
+            (
+                "non-positive demand-response duration",
+                corrupt_ac_checkpoint(&source, &valid, |state| {
+                    state.dr_duration_remaining_s = Some(0.0);
+                }),
+            ),
+        ];
+
+        let mut target = AirConditioner::new(cfg.clone());
+        target.init(&cfg, &environment).unwrap();
+        target
+            .apply_hvac_controller(HvacControllerUpdate {
+                smart_thermostat: Some(true),
+                deadband_precision_c: Some(1.5),
+                ..HvacControllerUpdate::default()
+            })
+            .unwrap();
+        target
+            .apply_control(&ControlSignal::DemandResponse {
+                level: DRLevel::High,
+                duration_s: Some(300.0),
+            })
+            .unwrap();
+        let before_state = target.save_state().unwrap();
+        let before_hvac = target.core.hvac.clone();
+        let before_core = target.core_output().clone();
+        let before_telemetry = target.telemetry().clone();
+        let before_controller = target.hvac_controller();
+        let before_dr_level = target.core.dr_level;
+        let before_dr_duration = target.core.dr_duration_remaining_s;
+
+        for (label, blob) in corrupt {
+            let err = target
+                .load_state(&blob)
+                .expect_err(&format!("{label} must be rejected"));
+            assert!(
+                matches!(
+                    err,
+                    HaresError::ThermostatBand { .. }
+                        | HaresError::Equipment(_)
+                        | HaresError::Control(_)
+                ),
+                "{label}: {err:?}"
+            );
+            assert_eq!(target.save_state().unwrap(), before_state, "{label}");
+            assert_eq!(target.core.hvac, before_hvac, "{label}");
+            assert_eq!(*target.core_output(), before_core, "{label}");
+            assert_eq!(*target.telemetry(), before_telemetry, "{label}");
+            assert_eq!(target.hvac_controller(), before_controller, "{label}");
+            assert_eq!(target.core.dr_level, before_dr_level, "{label}");
+            assert_eq!(
+                target.core.dr_duration_remaining_s, before_dr_duration,
+                "{label}"
+            );
+        }
     }
 }
 

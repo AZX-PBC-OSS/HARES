@@ -10,6 +10,12 @@ edition = "2024"
 publish = false
 license = "BSD-3-Clause"
 
+# A standalone workspace: the root workspace excludes `fuzz` (see its
+# `exclude`), and declaring the workspace here keeps `cargo` from treating a
+# nested checkout (such as a worktree inside the main repository) as part of
+# the parent workspace.
+[workspace]
+
 [package.metadata]
 cargo-fuzz = true
 

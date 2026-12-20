@@ -13,6 +13,64 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: persistent HVAC controller capabilities and remote demand-response
+  addressability. HPXML 4.x `<HVACControl><ConnectedDevice>` is parsed once
+  under `find_hvac_control` (`<IsConnected>` with optional
+  `<DemandResponseCapability>`) and propagated to every thermostat-owning
+  unit; missing `<ConnectedDevice>` resolves to unspecified metadata,
+  `IsConnected=false` to a conventional (never remote DR addressable)
+  thermostat, `IsConnected=true` to a smart thermostat with the declared
+  addressability, and malformed or contradictory declarations fail closed as
+  parse errors while `<ControlType>` and `<CommunicationProtocol>` are
+  ignored and line voltage is never inferred. `Dwelling.hvac_controller(name)`
+  returns a strict `ResolvedHvacControllerDict` (or `None` for non-HVAC
+  equipment); `Dwelling.update_hvac_controller(name, *,
+  smart_thermostat=None, line_voltage_controller=None,
+  deadband_precision_c=None, remote_dr_addressable=None)` returns whether the
+  controller changed; and `Dwelling.update_all_hvac_controllers(*, ...)`
+  updates every thermostat-owning unit atomically, validating every target
+  before any mutation and returning the changed count. Python `bool` is
+  rejected for `deadband_precision_c` with `TypeError`, and the boolean
+  keywords accept only actual `bool` values. `ResolvedHvacControllerDict` and
+  `TelemetryEquipmentDict` are strict stubs with 100 percent type completeness,
+  and `Dwelling.resolved_model()` and `DwellingBlueprint.validate()` carry
+  each equipment entry's `hvac_controller` through one shared serializer.
+  `Telemetry.dr_non_addressable_signals` and
+  `Telemetry.equipment()["remote_dr_addressable"]` expose broadcast DR
+  non-delivery and per-equipment addressability; the matching observation
+  channels are `dr_non_addressable_signals` and
+  `remote_dr_addressable[Name]`. `Dwelling.queue_end_use_control(end_use,
+  signal)` exposes the broadcast dispatch path to Python. Live controller
+  metadata persists across checkpoints; the six per-equipment HVAC checkpoint
+  versions advance (`BASEBOARD` `3 -> 4`, `FURNACE` `4 -> 5`, `BOILER`
+  `5 -> 6`, `AC` `7 -> 8`, `HEATER` `8 -> 9`, `IDEAL_HVAC` `3 -> 4`) while
+  `CHECKPOINT_VERSION` stays `36`, `Equipment::resolved_parameters()` is
+  unchanged, and all golden manifests remain 0-ULP identical in the default
+  and `-F dst` runs.
+
+- Changed: active remote demand-response dispatch gates explicitly
+  not-addressable HVAC units. Active curtailment is any demand-response signal
+  resolving to a level other than `Normal`, where an absent duration is
+  indefinite and gated on explicitly not-addressable units; named validation
+  and named dispatch fail closed on active curtailment. On equipment that
+  otherwise supports the signal, only `DRLevel::Normal` or a zero duration
+  passes the addressability gate as a release, while negative durations still
+  fail numeric validation, and legacy unspecified controllers keep accepting
+  demand response.
+  A statically supported, numerically valid broadcast `ByEndUse` active
+  demand-response signal skips each explicitly not-addressable HVAC unit as
+  structured expected non-delivery, without a warning, without incrementing
+  `RunHealth.rejected_control_signals`, and without blocking a later
+  lower-priority local comfort control, counting each skipped matched unit in
+  the transient `dr_non_addressable_signals` per-step field. Live controller mutation
+  changes only metadata and, when named, the configured switching band: solver
+  state, RNG, clock, schedules, setpoints, event bands, timers and active
+  demand-response state are untouched, and toggling smart connectivity or
+  wiring never changes the band. Simple-heating units now track finite
+  demand-response durations, and all six HVAC checkpoint restore paths
+  validate the decoded controller, band, hysteresis and any duration before
+  mutating any field.
+
 - Fixed: partial-fraction Room AC cooling, cooling ideal-capacity
   net-sensible delivery, and residual ideal cooling condensation. A virtual
   cooling residual now condenses against its 10 C supply air with exact

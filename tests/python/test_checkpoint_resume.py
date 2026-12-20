@@ -614,3 +614,71 @@ class TestRuntimeMultiplierCheckpointResume:
         assert [resumed.step() for _ in range(3)] == forward
         assert resumed.occupancy_multiplier == 2.5
         assert resumed.natural_ventilation_open_fraction_override == 0.35
+
+
+class TestHvacControllerCheckpointResume:
+    def _controller_dwelling(self):
+        from conftest import make_dwelling
+
+        return make_dwelling(duration_s=600, time_res_s=60)
+
+    def test_mutated_controller_state_survives_checkpoint_and_restores_trajectory(self):
+        source = self._controller_dwelling()
+        assert source.update_hvac_controller(
+            "Gas Furnace",
+            smart_thermostat=True,
+            line_voltage_controller=True,
+            deadband_precision_c=1.5,
+            remote_dr_addressable=True,
+        )
+        assert source.update_hvac_controller(
+            "Air Conditioner",
+            smart_thermostat=True,
+            remote_dr_addressable=False,
+            deadband_precision_c=2.0,
+        )
+        for _ in range(2):
+            source.step()
+        mutated = {
+            name: source.hvac_controller(name)
+            for name in ("Gas Furnace", "Air Conditioner")
+        }
+        state = bytes(source.save_checkpoint())
+
+        restored = self._controller_dwelling()
+        assert restored.hvac_controller("Gas Furnace") != mutated["Gas Furnace"]
+        restored.load_state(state)
+        for name, controller in mutated.items():
+            assert restored.hvac_controller(name) == controller, name
+            entry = next(
+                candidate
+                for candidate in restored.resolved_model()["equipment"]
+                if candidate["name"] == name
+            )
+            assert entry["hvac_controller"] == controller, name
+
+        for _ in range(2):
+            assert restored.step() == source.step()
+
+    def test_checkpoint_restore_resets_the_transient_dr_non_addressable_count(self):
+        from conftest import make_dwelling
+
+        from hares import ControlSignal, DRLevel, EndUse
+
+        source = make_dwelling(duration_s=300, time_res_s=60)
+        source.update_hvac_controller("Air Conditioner", remote_dr_addressable=False)
+        source.queue_end_use_control(
+            EndUse.HVAC_COOLING,
+            ControlSignal.demand_response(DRLevel.High, duration_s=3600.0),
+        )
+        source.step()
+        assert source.telemetry().dr_non_addressable_signals == 1.0
+        state = bytes(source.save_checkpoint())
+
+        restored = make_dwelling(duration_s=300, time_res_s=60)
+        restored.load_state(state)
+        assert restored.telemetry().dr_non_addressable_signals == 0.0
+        assert (
+            restored.resolved_model()
+            == source.resolved_model()
+        )

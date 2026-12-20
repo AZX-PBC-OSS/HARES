@@ -24,11 +24,11 @@ graph TD
     end
 
     subgraph "Gating"
-        CAP["ControlCapabilities<br/>(bitflags validation)"]
+        CAP["ControlCapabilities<br/>numeric bounds<br/>remote DR addressability"]
     end
 
     subgraph "Equipment"
-        EQ["apply_control_unchecked()<br/>(equipment-specific handler)"]
+        EQ["apply_signal()<br/>(equipment-specific handler)"]
     end
 
     PY --> Q
@@ -40,18 +40,33 @@ graph TD
     USE --> CAP
     CAP -->|"supported"| EQ
     CAP -->|"unsupported"| WARN["Warning<br/>(non-fatal)"]
+    CAP -.->|"valid active DR broadcast on not-addressable HVAC"| SKIP["Structured expected non-delivery<br/>(no warning, counted per step)"]
 ```
 
 ### Dispatch Queue
 
 - `ControlDispatcher` uses `VecDeque<DispatchRequest>` drained each timestep
 - Dispatch occurs after environment update, before equipment execution
-- `apply_control()` returns `Err` for unsupported signals; the dwelling layer catches these and logs non-fatal warnings (simulation continues)
+- `Equipment::apply_control()` returns `Err` for unsupported signals; the dwelling records a non-fatal warning when a queued signal is rejected during dispatch (simulation continues)
 
 ### Routing Modes
 
 - **ByName**: targets a specific equipment instance (e.g., `"Garage Battery"`)
 - **ByEndUse**: broadcasts to ALL equipment with matching `EndUse` (e.g., all batteries)
+
+Statically supported, numerically valid broadcast `ByEndUse` active
+demand-response signals treat an explicitly not-addressable HVAC unit as
+structured expected non-delivery: the unit is skipped without incrementing
+`rejected_control_signals` or emitting a warning, does not enter the
+cross-pass priority ledger (so a later
+lower-priority local control still reaches it), and increments the transient
+per-step `DwellingTelemetry.dr_non_addressable_signals` count (also exposed as
+`dr_non_addressable_signals` and per-equipment `remote_dr_addressable[Name]`
+observation channels). Queued unvalidated named `ByName` dispatch to such a
+unit remains an explicit rejection with a warning (and named validation fails
+closed with `HaresError::Control`), while the remote DR addressability gate
+always permits an effective `Normal` release on equipment that otherwise
+supports the signal.
 
 ### Dwelling API
 
@@ -60,7 +75,12 @@ dwelling.apply_control(name, signal)              // queue by instance name
 dwelling.queue_end_use_control(end_use, signal)   // queue by category
 dwelling.queue_dispatch(request)                   // queue raw DispatchRequest
 dwelling.set_price_signal(signal)                  // stored for controller access
+dwelling.hvac_controller(name)                     // live HVAC controller metadata and configured band
+dwelling.update_hvac_controller(name, update)      // atomically update one thermostat-owning unit
+dwelling.update_all_hvac_controllers(update)       // atomically update every thermostat-owning unit
 ```
+
+HVAC controller updates validate every target before any unit mutates and filter out targets already in the requested state. An effective change returns `true`/the changed count, refreshes the affected `ResolvedEquipment.hvac_controller` entries on `resolved_model()`, and records `ReplayBlocker::EquipmentChanged`; a no-op returns `false`/`0` without recording a blocker. Live controller mutation changes only controller metadata and, when named, the configured switching band: thermal and electrical solver state, RNG, clock, schedules, setpoints, active event bands, and active demand-response state are not perturbed.
 
 ## Capability Gating
 
@@ -96,7 +116,7 @@ dwelling.set_price_signal(signal)                  // stored for controller acce
 | `NON_HVAC_ZONE_INPUT` | `NonHvacZoneInput` |
 | `USAGE_MULTIPLIER` | `UsageMultiplier` |
 
-Equipment declares capabilities at initialization. `apply_control()` validates the signal's required capability before dispatching to `apply_control_unchecked()`. Rejection is binary: supported (continues) or unsupported (returns Err).
+Equipment declares capabilities at initialization. `apply_control()` validates the signal's required capability, central numeric bounds, and remote DR addressability in that order before dispatching to `apply_signal()`. Rejection is binary: supported (continues) or unsupported (returns Err).
 
 ### Reactive Control Signals
 
@@ -153,7 +173,7 @@ Each equipment type implements DR behavior independently:
 | Critical | -10C | 0.5 | Yes |
 | GridEmergency | 0C | 0.0 (full shed) | Locked out |
 
-**Duration auto-revert**: the timer advances once per timestep, in the step's `step()` and never in `update_control` (which the thermal pipeline invokes in both Step 1c and Step 2a for non-HVAC and custom thermal equipment inheriting the default `prepare_control`, while HVAC cores override `prepare_control` to be non-committing and commit once in Step 2a): at the step's end for the units with no early return, and at the ventilation's on/off decision, ahead of its early returns. The duration is the wall-clock window the event covers, and the steps it sheds are the ones whose intervals overlap it: each of them dispatches under the event's level, and the release lands on the next step's control pass. `duration_s = None` means indefinite. The classes that keep this clock are the water heaters (tank and tankless), the indirect tank, the ventilation, the HVAC cores and the battery and EV. The simple heating equipment (baseboard, furnace, boiler) keeps no step clock: it discards `duration_s` and the event holds until an explicit `Normal` arrives. A duration of zero names no step: the signal is legal, arrives as an event already over, and sheds nothing. A duration that is not a whole number of timesteps covers every step whose interval overlaps the window, and a partial final overlap sheds the step in full: a 90 s event at 60 s steps sheds the step it lands in and the step after, and the release lands on the step after the last one overlapped. A later `DemandResponse` supersedes a running command outright: its level applies and the countdown restarts from its own duration, so a resend extends the event, a shorter command ends it early, and `None` makes it indefinite.
+**Duration auto-revert**: the timer advances once per timestep, in the step's `step()` and never in `update_control` (which the thermal pipeline invokes in both Step 1c and Step 2a for non-HVAC and custom thermal equipment inheriting the default `prepare_control`, while HVAC cores override `prepare_control` to be non-committing and commit once in Step 2a): at the step's end for the units with no early return, and at the ventilation's on/off decision, ahead of its early returns. The duration is the wall-clock window the event covers, and the steps it sheds are the ones whose intervals overlap it: each of them dispatches under the event's level, and the release lands on the next step's control pass. `duration_s = None` means indefinite. The classes that keep this clock are the water heaters (tank and tankless), the indirect tank, the ventilation, the HVAC cores, the simple heating equipment (baseboard, furnace, boiler) and the battery and EV. A duration of zero names no step: the signal is legal, arrives as an event already over, and sheds nothing. A duration that is not a whole number of timesteps covers every step whose interval overlaps the window, and a partial final overlap sheds the step in full: a 90 s event at 60 s steps sheds the step it lands in and the step after, and the release lands on the step after the last one overlapped. A later `DemandResponse` supersedes a running command outright: its level applies and the countdown restarts from its own duration, so a resend extends the event, a shorter command ends it early, and `None` makes it indefinite.
 
 ### Control State Separation
 
@@ -229,5 +249,5 @@ signal = ControlSignal.from_dict({
 
 # Dispatch
 dwelling.apply_control("Battery #1", signal)
-dwelling.queue_end_use_control(EndUse.HvacHeating, signal)
+dwelling.queue_end_use_control(EndUse.HVAC_HEATING, signal)
 ```

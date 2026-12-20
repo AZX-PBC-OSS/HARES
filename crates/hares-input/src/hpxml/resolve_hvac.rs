@@ -26,7 +26,7 @@ use hares_equipment::hvac::heating_config::{
     validate_combustion_fuel,
 };
 use hares_equipment::{ConfigPayload, EquipmentConfig, SetpointReconciliation};
-use hares_types::{FuelType, HaresError, ScheduleSourceConfig, Warning};
+use hares_types::{FuelType, HaresError, HvacControllerMetadata, ScheduleSourceConfig, Warning};
 
 use super::HpxmlError;
 use super::building::{
@@ -384,6 +384,7 @@ pub fn rebuild_hvac_typed_config(
     duct_params: &DuctDseParams,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     super::xml_helpers::validate_rebuild_zone_id(name, params)?;
+    validate_rebuild_hvac_controller(name, params)?;
     match name {
         "Gas Furnace" => try_build_gas_furnace_config(name, params, duct_params),
         "Electric Furnace" => try_build_electric_furnace_config(name, params, duct_params),
@@ -1287,8 +1288,9 @@ pub fn deferred_dx_resolved_fields(
 /// is removed, so no stale placeholder survives. Nested `duct_fields` overlay
 /// only when the rebuilt payload carries a present, non-null value, leaving
 /// unrelated caller-supplied duct fields intact. Metadata carried outside the
-/// typed payload (`setpoints_reconciled`, `zip`, `electrical_bus_id`) comes
-/// from `previous`; `rebuilt` supplies the name and payload envelope.
+/// typed payload (`setpoints_reconciled`, `hvac_controller`, `zip`,
+/// `electrical_bus_id`) comes from `previous`; `rebuilt` supplies the name and
+/// payload envelope.
 ///
 /// # Errors
 ///
@@ -1301,6 +1303,7 @@ pub fn merge_rebuilt_typed_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let with_previous_metadata = |mut config: EquipmentConfig| {
         config.setpoints_reconciled = previous.setpoints_reconciled.clone();
+        config.hvac_controller = previous.hvac_controller;
         config.zip = previous.zip;
         config.electrical_bus_id = previous.electrical_bus_id;
         config
@@ -2265,6 +2268,36 @@ fn extract_setpoints_reconciled(
         .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
+/// Validate the controller sidecar before a public rebuild reads it. The
+/// resolver serializes this channel itself, but callers can also provide a
+/// parameter map directly, so malformed metadata must not silently become the
+/// legacy unspecified controller.
+fn validate_rebuild_hvac_controller(
+    name: &str,
+    params: &Map<String, Value>,
+) -> std::result::Result<(), HpxmlError> {
+    let Some(value) = params.get("hvac_controller") else {
+        return Ok(());
+    };
+    serde_json::from_value::<HvacControllerMetadata>(value.clone())
+        .map(|_| ())
+        .map_err(|err| {
+            super::xml_helpers::malformed_rebuild_param(name, "hvac_controller", value, err)
+        })
+}
+
+/// Extract the dwelling's parsed HVAC controller metadata from the resolved
+/// params map. The resolver serializes its own `HvacControllerMetadata` into
+/// this channel, so a malformed value cannot occur; a programmatic or
+/// non-HPXML rebuild that never carries the key resolves to the fully
+/// unspecified default.
+fn extract_hvac_controller(params: &Map<String, Value>) -> HvacControllerMetadata {
+    params
+        .get("hvac_controller")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct CurveBounds {
     x1_min: Option<f64>,
@@ -2385,7 +2418,8 @@ fn try_build_gas_furnace_config(
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Gas Furnace".to_string(), cfg)?
-            .with_setpoints_reconciled(setpoints),
+            .with_setpoints_reconciled(setpoints)
+            .with_hvac_controller(extract_hvac_controller(params)),
     )
 }
 
@@ -2446,7 +2480,8 @@ fn try_build_electric_furnace_config(
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Electric Furnace".to_string(), cfg)?
-            .with_setpoints_reconciled(setpoints),
+            .with_setpoints_reconciled(setpoints)
+            .with_hvac_controller(extract_hvac_controller(params)),
     )
 }
 
@@ -2538,7 +2573,8 @@ fn try_build_gas_boiler_config(
     }
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Gas Boiler".to_string(), cfg)?
-            .with_setpoints_reconciled(setpoints),
+            .with_setpoints_reconciled(setpoints)
+            .with_hvac_controller(extract_hvac_controller(params)),
     )
 }
 
@@ -2617,7 +2653,8 @@ fn try_build_electric_boiler_config(
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Electric Boiler".to_string(), cfg)?
-            .with_setpoints_reconciled(setpoints),
+            .with_setpoints_reconciled(setpoints)
+            .with_hvac_controller(extract_hvac_controller(params)),
     )
 }
 
@@ -2658,7 +2695,8 @@ fn try_build_electric_baseboard_config(
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Electric Baseboard".to_string(), cfg)?
-            .with_setpoints_reconciled(setpoints),
+            .with_setpoints_reconciled(setpoints)
+            .with_hvac_controller(extract_hvac_controller(params)),
     )
 }
 
@@ -2732,7 +2770,8 @@ fn try_build_ideal_hvac_config(
                     .into(),
                 )
             })?
-            .with_setpoints_reconciled(setpoints),
+            .with_setpoints_reconciled(setpoints)
+            .with_hvac_controller(extract_hvac_controller(params)),
     )
 }
 
@@ -2894,7 +2933,8 @@ fn try_build_central_ac_config(
                     .into(),
                 )
             })?
-            .with_setpoints_reconciled(setpoints),
+            .with_setpoints_reconciled(setpoints)
+            .with_hvac_controller(extract_hvac_controller(params)),
     )
 }
 
@@ -3012,7 +3052,8 @@ fn try_build_room_ac_config(
                     .into(),
                 )
             })?
-            .with_setpoints_reconciled(setpoints),
+            .with_setpoints_reconciled(setpoints)
+            .with_hvac_controller(extract_hvac_controller(params)),
     )
 }
 
@@ -3497,7 +3538,8 @@ fn try_build_heat_pump_heater_config(
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), ochre_class.to_string(), cfg)?
-            .with_setpoints_reconciled(setpoints),
+            .with_setpoints_reconciled(setpoints)
+            .with_hvac_controller(extract_hvac_controller(params)),
     )
 }
 
@@ -3730,7 +3772,8 @@ fn try_build_heat_pump_cooler_config(
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), ochre_class.to_string(), cfg)?
-            .with_setpoints_reconciled(setpoints),
+            .with_setpoints_reconciled(setpoints)
+            .with_hvac_controller(extract_hvac_controller(params)),
     )
 }
 
@@ -4061,7 +4104,16 @@ pub(super) fn resolve_hvac(
     let primary_heating_idref = primary_designation_idref(hvac, &PRIMARY_HEATING_SYSTEM)?;
     let primary_cooling_idref = primary_designation_idref(hvac, &PRIMARY_COOLING_SYSTEM)?;
 
-    let setpoint_params = parse_hvac_setpoint_params(details)?;
+    // The dwelling's single HVACControl declaration governs every HVAC unit
+    // the document resolves, so the setpoints and the parsed controller
+    // metadata ride the same parameter channel: each typed-config builder
+    // attaches both sidecars, and autosize rebuilds re-read them from
+    // spec.parameters.
+    let mut control_params = parse_hvac_setpoint_params(details)?;
+    control_params.push((
+        "hvac_controller".to_string(),
+        json!(super::xml_helpers::parse_connected_device(details)?),
+    ));
     let duct_params = compute_duct_dse_params(building, site)?;
 
     // Track parsed system IDs for primary-system invariant checks.
@@ -4198,7 +4250,7 @@ pub(super) fn resolve_hvac(
             }
         }
         insert_autosizing_params(&mut params, heating, true, false, false)?;
-        for (k, v) in &setpoint_params {
+        for (k, v) in &control_params {
             params.insert(k.clone(), v.clone());
         }
         apply_building_setpoint_profiles(building, &mut params, true, name == "Ideal HVAC")?;
@@ -4475,7 +4527,7 @@ pub(super) fn resolve_hvac(
             );
         }
         insert_autosizing_params(&mut params, cooling, false, true, false)?;
-        for (k, v) in &setpoint_params {
+        for (k, v) in &control_params {
             params.insert(k.clone(), v.clone());
         }
         apply_building_setpoint_profiles(building, &mut params, false, true)?;
@@ -4820,7 +4872,7 @@ pub(super) fn resolve_hvac(
             hp_crankcase_w = Some(v);
         }
         insert_autosizing_params(&mut params, heat_pump, true, true, true)?;
-        for (k, v) in &setpoint_params {
+        for (k, v) in &control_params {
             params.insert(k.clone(), v.clone());
         }
         apply_building_setpoint_profiles(building, &mut params, true, true)?;
@@ -16938,6 +16990,7 @@ mod tests {
             "the fixture's cooling aggregate must stay 0.9999, got {cooling_sum}"
         );
     }
+    mod connected_device_tests;
     mod crankcase_tests;
     mod defrost_tests;
 }

@@ -155,9 +155,9 @@ impl ObservationSource {
             ObservationKind::PanelHeadroomW => hares_types::Unit::Watt,
             ObservationKind::PanelHeadroomVa => hares_types::Unit::VoltAmpere,
             ObservationKind::ReactivePowerVar => hares_types::Unit::VoltAmpereReactive,
-            ObservationKind::Islanded | ObservationKind::EvConnected { .. } => {
-                hares_types::Unit::Boolean
-            }
+            ObservationKind::Islanded
+            | ObservationKind::EvConnected { .. }
+            | ObservationKind::RemoteDrAddressable { .. } => hares_types::Unit::Boolean,
             ObservationKind::GridFrequencyHz | ObservationKind::NominalFrequencyHz => {
                 hares_types::Unit::Hertz
             }
@@ -170,9 +170,9 @@ impl ObservationSource {
             | ObservationKind::EvConnectedSoc { .. }
             | ObservationKind::AuxStripFrac => hares_types::Unit::Fraction,
             ObservationKind::ScheduleRow => hares_types::Unit::Code,
-            ObservationKind::OccupantsPresent | ObservationKind::ClockStep => {
-                hares_types::Unit::Count
-            }
+            ObservationKind::OccupantsPresent
+            | ObservationKind::ClockStep
+            | ObservationKind::DrNonAddressableSignals => hares_types::Unit::Count,
             ObservationKind::ActorDot { .. } | ObservationKind::ActorBare { .. } => {
                 hares_types::Unit::None
             }
@@ -253,6 +253,18 @@ pub(crate) enum ObservationKind<S = String> {
     PanelHeadroomVa,
     GridInterchangeW,
     Islanded,
+    /// Per-step count of broadcast `ByEndUse` active DR signals skipped as
+    /// structured expected non-delivery on explicitly not-addressable HVAC
+    /// units.
+    DrNonAddressableSignals,
+    /// The equipment at `position` in dwelling order, bound to its
+    /// never-reused id: 1.0 when remote DR addressable, 0.0 when explicitly
+    /// not addressable, and `NaN` for unspecified HVAC metadata or non-HVAC
+    /// equipment.
+    RemoteDrAddressable {
+        id: EquipmentId,
+        position: usize,
+    },
     BusVoltagePu,
     /// The instantaneous grid frequency (Hz): the service frequency or a
     /// runtime disturbance's value.
@@ -411,6 +423,10 @@ impl ObservationKind<&str> {
             Self::PanelHeadroomVa => ObservationKind::PanelHeadroomVa,
             Self::GridInterchangeW => ObservationKind::GridInterchangeW,
             Self::Islanded => ObservationKind::Islanded,
+            Self::DrNonAddressableSignals => ObservationKind::DrNonAddressableSignals,
+            Self::RemoteDrAddressable { id, position } => {
+                ObservationKind::RemoteDrAddressable { id, position }
+            }
             Self::BusVoltagePu => ObservationKind::BusVoltagePu,
             Self::GridFrequencyHz => ObservationKind::GridFrequencyHz,
             Self::NominalFrequencyHz => ObservationKind::NominalFrequencyHz,
@@ -796,6 +812,7 @@ fn resolve_field<'a>(
         "panel_headroom_va" => return Ok(ObservationKind::PanelHeadroomVa),
         "grid_interchange_w" => return Ok(ObservationKind::GridInterchangeW),
         "islanded" => return Ok(ObservationKind::Islanded),
+        "dr_non_addressable_signals" => return Ok(ObservationKind::DrNonAddressableSignals),
         "bus_voltage_pu" => return Ok(ObservationKind::BusVoltagePu),
         "grid_frequency_hz" => return Ok(ObservationKind::GridFrequencyHz),
         "nominal_frequency_hz" => return Ok(ObservationKind::NominalFrequencyHz),
@@ -915,6 +932,16 @@ fn resolve_field<'a>(
                     MissingObservation::Zero,
                     equip_binding(lookup, name, field)
                         .map(|(id, position)| ObservationKind::EquipmentPower { id, position }),
+                );
+            }
+            "remote_dr_addressable" => {
+                return missing_or_binding(
+                    policy,
+                    hares_types::Unit::Boolean,
+                    MissingObservation::Nan,
+                    equip_binding(lookup, name, field).map(|(id, position)| {
+                        ObservationKind::RemoteDrAddressable { id, position }
+                    }),
                 );
             }
             "mass_node_temp" => {
@@ -1220,6 +1247,12 @@ fn telemetry_read_kind<S: AsRef<str>>(
         ObservationKind::PanelHeadroomVa => telemetry.panel_headroom_va,
         ObservationKind::GridInterchangeW => telemetry.grid_interchange_w,
         ObservationKind::Islanded => telemetry.islanded as u8 as f64,
+        ObservationKind::DrNonAddressableSignals => telemetry.dr_non_addressable_signals,
+        ObservationKind::RemoteDrAddressable { position, .. } => telemetry
+            .equipment_remote_dr_addressable
+            .get(*position)
+            .copied()
+            .unwrap_or(f64::NAN),
         ObservationKind::BusVoltagePu => telemetry.bus_voltage_pu,
         ObservationKind::GridFrequencyHz => telemetry.grid_frequency_hz,
         ObservationKind::NominalFrequencyHz => telemetry.nominal_frequency_hz,
@@ -1344,8 +1377,13 @@ fn time_feature(telemetry: &DwellingTelemetry, cos: bool) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEAT_FLOW_CHANNEL_COUNT, HeatFlowChannel, parse_canonical_node_id};
+    use super::{
+        HEAT_FLOW_CHANNEL_COUNT, HeatFlowChannel, MissingFieldPolicy, ObservationKind,
+        ObservationSource, ObservationSurface, ObservationWarnOnce, parse_canonical_node_id,
+        resolve_field,
+    };
     use hares_envelope::NodeId;
+    use hares_types::{EquipmentId, Unit};
 
     #[test]
     fn canonical_node_id_parser_matches_decimal_formatting_exactly() {
@@ -1376,6 +1414,62 @@ mod tests {
                 "non-canonical spelling '{rejected}' must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn dr_non_addressable_and_remote_dr_fields_resolve_with_their_units() {
+        let surface = ObservationSurface {
+            zone_names: Vec::new(),
+            equipment: vec![("Unit", EquipmentId(7))],
+            ev_equipment: Vec::new(),
+            mass_nodes: &[],
+            actors: Vec::new(),
+        };
+        let mut warned = ObservationWarnOnce::default();
+
+        let kind = resolve_field(
+            "dr_non_addressable_signals",
+            &surface,
+            &mut warned,
+            MissingFieldPolicy::Error,
+        )
+        .expect("the scalar count channel resolves");
+        assert!(matches!(kind, ObservationKind::DrNonAddressableSignals));
+        let source = ObservationSource {
+            field: "dr_non_addressable_signals".to_string(),
+            kind: kind.into_owned(),
+        };
+        assert_eq!(source.unit(), Unit::Count);
+
+        let kind = resolve_field(
+            "remote_dr_addressable[Unit]",
+            &surface,
+            &mut warned,
+            MissingFieldPolicy::Error,
+        )
+        .expect("the named addressability channel resolves");
+        let source = ObservationSource {
+            field: "remote_dr_addressable[Unit]".to_string(),
+            kind: kind.into_owned(),
+        };
+        assert!(matches!(
+            source.kind,
+            ObservationKind::RemoteDrAddressable {
+                id: EquipmentId(7),
+                position: 0
+            }
+        ));
+        assert_eq!(source.unit(), Unit::Boolean);
+
+        let err = resolve_field(
+            "remote_dr_addressable[Missing]",
+            &surface,
+            &mut warned,
+            MissingFieldPolicy::Error,
+        )
+        .err()
+        .expect("an unknown equipment name is rejected");
+        assert!(err.to_string().contains("unknown equipment"), "{err}");
     }
 
     #[test]

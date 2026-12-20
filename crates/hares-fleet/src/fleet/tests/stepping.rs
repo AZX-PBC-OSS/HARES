@@ -794,3 +794,64 @@ fn double_panic_guard_fallback_constructs_valid_sim_error() {
         other => panic!("expected SimError::Panic with fallback, got {:?}", other),
     }
 }
+
+/// A broadcast active DR signal reaching a not-addressable HVAC unit is
+/// structured expected non-delivery, not a degradation: the home finishes with
+/// clean health, no warnings, and classifies as `HomeStatus::Ok`.
+#[test]
+fn broadcast_dr_to_not_addressable_hvac_keeps_a_fleet_home_ok() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let (mut fleet, build_errors) =
+        SteppableFleet::from_configs(build_valid_configs(dir.path(), 1), 1)
+            .expect("the fleet builds");
+    assert!(build_errors.is_empty(), "{build_errors:?}");
+
+    let dwelling = &mut fleet.dwellings[0];
+    let (unit_name, end_use) = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.hvac_controller().is_some())
+        .map(|eq| {
+            (
+                eq.descriptor().name.clone(),
+                eq.descriptor().end_use.clone(),
+            )
+        })
+        .expect("the sample home carries a thermostat-owning HVAC unit");
+    assert!(
+        dwelling
+            .update_hvac_controller(
+                &unit_name,
+                hares_types::HvacControllerUpdate {
+                    smart_thermostat: Some(false),
+                    ..Default::default()
+                },
+            )
+            .expect("the controller downgrade applies")
+    );
+    dwelling.queue_end_use_control(
+        end_use,
+        ControlSignal::DemandResponse {
+            level: hares_types::DRLevel::High,
+            duration_s: Some(300.0),
+        },
+    );
+
+    while !fleet.is_finished() {
+        let results = fleet.step().expect("the fleet steps");
+        assert!(
+            results.iter().all(std::result::Result::is_ok),
+            "every stepped home succeeds: {results:?}"
+        );
+    }
+    let run = fleet.dwellings[0]
+        .finish()
+        .expect("the completed home finishes");
+    let status = home_status(&Ok(std::sync::Arc::unwrap_or_clone(run)));
+    assert_eq!(
+        status,
+        HomeStatus::Ok,
+        "the skipped broadcast leaves the home warning-free and healthy"
+    );
+}

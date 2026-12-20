@@ -201,7 +201,7 @@ pub enum ControlSignal {
 }
 ```
 
-Equipment declares `ControlCapabilities` bitflags. The `apply_control()` method validates the signal against capabilities before dispatching to `apply_control_unchecked()`.
+Equipment declares `ControlCapabilities` bitflags. The `apply_control()` method validates capabilities, central numeric bounds, and remote DR addressability in that order before dispatching to `apply_signal()`.
 
 ---
 
@@ -226,6 +226,11 @@ classDiagram
         +load_state(state) Result
         +apply_control(signal) Result
         +apply_control_unchecked(signal) Result
+        +validate_signal(signal) Result
+        +apply_signal(signal) Result
+        +hvac_controller() Option~ResolvedHvacController~
+        +prepare_hvac_controller_update(update) Result
+        +apply_hvac_controller(update) Result
     }
 
     class EquipmentDescriptor {

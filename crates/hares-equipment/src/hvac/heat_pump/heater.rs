@@ -9,8 +9,9 @@ use hares_types::{
     BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
     CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelPower, FuelType,
-    HaresError, OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry,
-    TelemetrySlotCache, ThermalCategory, Warning, demand_response_command,
+    HaresError, HvacControllerSnapshot, HvacControllerUpdate, OperatingMode, PortContribution,
+    PortDeclaration, PortSlots, ResolvedHvacController, Telemetry, TelemetrySlotCache,
+    ThermalCategory, Warning, demand_response_command,
 };
 use serde::{Deserialize, Serialize};
 
@@ -407,6 +408,7 @@ struct HeaterState {
     startup_time_since_start_min: f64,
     startup_was_on: bool,
     thermostat_hysteresis_c: f64,
+    controller: HvacControllerSnapshot,
     time_at_current_speed_s: f64,
     // --- Thermostat short-cycle protection (survives warmup restart) ---
     min_on_time_s: f64,
@@ -428,7 +430,10 @@ struct HeaterState {
 // Version 8: added `plf_state` so restore-instant PLF telemetry matches the
 // committed step across both ideal full-on discrete brackets and non-ideal or
 // forced full-duty runs; a v7 blob omits it and is refused.
-const HEATER_CHECKPOINT_VERSION: u32 = 8;
+// Version 9: added the controller snapshot (metadata plus configured
+// hysteresis) beside the runtime event band; restore validates it with the
+// band and the demand-response timer before mutating any state.
+const HEATER_CHECKPOINT_VERSION: u32 = 9;
 
 #[derive(Clone, Copy)]
 struct HeaterControl {
@@ -565,6 +570,34 @@ impl WshpHeater {
 impl Equipment for HeatPumpHeaterCore {
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.hvac.hvac_load_fraction()
+    }
+
+    fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
+        crate::validate_equipment_signal(self, signal)
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        Some(self.hvac.hvac_controller())
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        let supports_remote_dr = self
+            .descriptor
+            .control_capabilities
+            .contains(ControlCapabilities::DEMAND_RESPONSE);
+        self.hvac
+            .prepare_hvac_controller_update(update, supports_remote_dr)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        let supports_remote_dr = self
+            .descriptor
+            .control_capabilities
+            .contains(ControlCapabilities::DEMAND_RESPONSE);
+        self.hvac.apply_hvac_controller(update, supports_remote_dr)
     }
 
     fn compressor_pair_id(&self) -> Option<&str> {
@@ -783,10 +816,10 @@ impl Equipment for HeatPumpHeaterCore {
     }
 }
 
-delegate_equipment!(ASHPHeater, core);
-delegate_equipment!(MinisplitHeater, core);
-delegate_equipment!(GshpHeater, core);
-delegate_equipment!(WshpHeater, core);
+delegate_equipment!(ASHPHeater, core, HeatPumpHeaterCore);
+delegate_equipment!(MinisplitHeater, core, HeatPumpHeaterCore);
+delegate_equipment!(GshpHeater, core, HeatPumpHeaterCore);
+delegate_equipment!(WshpHeater, core, HeatPumpHeaterCore);
 
 impl HeatPumpHeaterCore {
     fn new(config: EquipmentConfig, variant: HeaterVariant) -> Self {
@@ -4633,6 +4666,10 @@ impl HeatPumpHeaterCore {
                 startup_time_since_start_min: self.hvac.runtime.startup.time_since_start_min,
                 startup_was_on: self.hvac.runtime.startup.was_on,
                 thermostat_hysteresis_c: self.hvac.thermostat_fsm.thermostat.hysteresis_c,
+                controller: HvacControllerSnapshot::new(
+                    self.hvac.controller,
+                    self.hvac.thermostat_fsm.configured_hysteresis_c(),
+                ),
                 time_at_current_speed_s: self.hvac.runtime.time_at_current_speed_s,
                 min_on_time_s: self.hvac.thermostat_fsm.min_on_time_s,
                 min_off_time_s: self.hvac.thermostat_fsm.min_off_time_s,
@@ -4655,6 +4692,24 @@ impl HeatPumpHeaterCore {
                 self.descriptor.id, decoded.plf_state
             )));
         }
+        let supports_remote_dr = self
+            .descriptor
+            .control_capabilities
+            .contains(ControlCapabilities::DEMAND_RESPONSE);
+        decoded
+            .controller
+            .metadata()
+            .validate_remote_dr_support(supports_remote_dr)?;
+        crate::hvac::helpers::validate_checkpointed_dr_duration_s(
+            decoded.dr_duration_remaining_s,
+            &self.descriptor.name,
+        )?;
+        self.hvac.thermostat_fsm.restore_band_state(
+            decoded.controller.configured_hysteresis_c(),
+            decoded.thermostat_hysteresis_c,
+            decoded.runtime_setpoints,
+        )?;
+        // Every fallible check has passed; commit the decoded state.
         // Sequential-allocation mode is re-applied by the dwelling at roster
         // freeze; a restored unit must not carry the replaced run's mode.
         self.hvac.force_ideal_capacity = false;
@@ -4714,9 +4769,7 @@ impl HeatPumpHeaterCore {
         self.dr_duration_remaining_s = decoded.dr_duration_remaining_s;
         self.hp_available = decoded.hp_available;
         self.max_oat_supplemental_c = decoded.max_oat_supplemental_c;
-        self.hvac
-            .thermostat_fsm
-            .restore_hysteresis(decoded.thermostat_hysteresis_c)?;
+        self.hvac.controller = decoded.controller.metadata();
         self.hvac.runtime.time_at_current_speed_s = decoded.time_at_current_speed_s;
         self.hvac.thermostat_fsm.min_on_time_s = decoded.min_on_time_s;
         self.hvac.thermostat_fsm.min_off_time_s = decoded.min_off_time_s;
@@ -5018,20 +5071,26 @@ mod tests {
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
-        BoundaryPolicy, ControlSignal, DRLevel, EnvironmentState, FuelType, GridState,
-        OperatingMode, PortSlots, ScheduleSource, ScheduleSourceConfig, ThermalAccumulator,
-        WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
+        BoundaryPolicy, ControlSignal, DRLevel, EnvironmentState, FuelType, GridState, HaresError,
+        HvacControllerMetadata, HvacControllerSnapshot, HvacControllerUpdate, OperatingMode,
+        PortSlots, ScheduleSource, ScheduleSourceConfig, ThermalAccumulator, WeatherState, ZoneId,
+        ZoneState, telemetry_keys as tk,
     };
 
     use super::super::constants::{DEFROST_CAPACITY_MULTIPLIER_BASE, MSHP_DEFAULT_STAGE_RATIOS};
     use super::super::defrost::{DefrostInputs, DefrostResult, DefrostStrategy, evaluate_defrost};
-    use super::{ASHPHeater, GshpHeater, MinisplitHeater, SpeedControlMode, WshpHeater};
+    use super::{
+        ASHPHeater, GshpHeater, HEATER_CHECKPOINT_VERSION, HeaterState, MinisplitHeater,
+        SpeedControlMode, WshpHeater,
+    };
+    use crate::hvac::RuntimeSetpointOverride;
     use crate::hvac::ThermostatMode;
     use crate::hvac::heating_config::HvacSetpointConfig;
     use crate::{
         DefrostConfig, DefrostControl, Equipment, EquipmentConfig, HeatPumpCommonConfig,
         HeatPumpHeaterConfig,
     };
+    use crate::{load_versioned, try_save_versioned};
     use hares_physics::constants::KW_TO_W;
 
     fn env(zone_temp_c: f64, outdoor_c: f64, outdoor_w: f64) -> EnvironmentState {
@@ -14668,6 +14727,183 @@ mod tests {
             scaled_preview,
             "the preview must retain blower heat scaled to the remaining cap"
         );
+    }
+    #[test]
+    fn checkpoint_version_is_pinned_at_nine() {
+        assert_eq!(HEATER_CHECKPOINT_VERSION, 9);
+        assert_eq!(
+            <super::HeatPumpHeaterCore as Equipment>::checkpoint_version(),
+            9
+        );
+        for (class, version) in [
+            (
+                "ASHP Heater",
+                <super::ASHPHeater as Equipment>::checkpoint_version(),
+            ),
+            (
+                "MSHP Heater",
+                <super::MinisplitHeater as Equipment>::checkpoint_version(),
+            ),
+            (
+                "GSHP Heater",
+                <super::GshpHeater as Equipment>::checkpoint_version(),
+            ),
+            (
+                "WSHP Heater",
+                <super::WshpHeater as Equipment>::checkpoint_version(),
+            ),
+        ] {
+            assert_eq!(version, 9, "{class}: wrapper checkpoint version");
+        }
+        for class in ["ASHP Heater", "MSHP Heater", "GSHP Heater", "WSHP Heater"] {
+            let cfg = heater_class_config(class, HvacControllerMetadata::default());
+            let mut eq = heater_for_class(class, &cfg);
+            eq.init(&cfg, &env(18.0, 0.0, 0.003)).unwrap();
+            let blob = eq.save_state().unwrap();
+            assert_eq!(
+                u32::from_le_bytes(blob[..4].try_into().unwrap()),
+                9,
+                "{class}"
+            );
+        }
+    }
+
+    fn heater_class_config(class: &str, metadata: HvacControllerMetadata) -> EquipmentConfig {
+        let typed = match class {
+            "ASHP Heater" => heater_typed_config(),
+            "MSHP Heater" => mshp_typed_config(8_000.0),
+            "GSHP Heater" | "WSHP Heater" => gshp_typed_config(),
+            other => panic!("unknown heater class {other}"),
+        };
+        let mut cfg =
+            EquipmentConfig::from_typed(class.to_string(), class.to_string(), typed).unwrap();
+        add_identity_biquadratic_curves(&mut cfg);
+        cfg.hvac_controller = metadata;
+        cfg
+    }
+
+    fn heater_for_class(class: &str, cfg: &EquipmentConfig) -> Box<dyn Equipment> {
+        match class {
+            "ASHP Heater" => Box::new(ASHPHeater::new(cfg.clone())),
+            "MSHP Heater" => Box::new(MinisplitHeater::new(cfg.clone())),
+            "GSHP Heater" => Box::new(GshpHeater::new(cfg.clone())),
+            "WSHP Heater" => Box::new(WshpHeater::new(cfg.clone())),
+            other => panic!("unknown heater class {other}"),
+        }
+    }
+
+    fn corrupt_heater_checkpoint(
+        source: &dyn Equipment,
+        valid: &[u8],
+        mutate: impl FnOnce(&mut HeaterState),
+    ) -> Vec<u8> {
+        let mut state: HeaterState = load_versioned(
+            valid,
+            HEATER_CHECKPOINT_VERSION,
+            "Heater",
+            source.descriptor().id,
+        )
+        .unwrap();
+        mutate(&mut state);
+        try_save_versioned(&state, HEATER_CHECKPOINT_VERSION, "Heater").unwrap()
+    }
+
+    #[test]
+    fn corrupt_heater_checkpoint_is_rejected_without_mutating_state() {
+        let environment = env(18.0, 0.0, 0.003);
+        for class in ["ASHP Heater", "MSHP Heater", "GSHP Heater", "WSHP Heater"] {
+            let cfg = heater_class_config(class, HvacControllerMetadata::default());
+            let mut source = heater_for_class(class, &cfg);
+            source.init(&cfg, &environment).unwrap();
+            let valid = source.save_state().unwrap();
+            let corrupt = vec![
+                (
+                    "configured band out of range",
+                    corrupt_heater_checkpoint(source.as_ref(), &valid, |state| {
+                        state.controller =
+                            HvacControllerSnapshot::new(state.controller.metadata(), 0.0);
+                        state.thermostat_hysteresis_c = 0.0;
+                    }),
+                ),
+                (
+                    "runtime event band out of range",
+                    corrupt_heater_checkpoint(source.as_ref(), &valid, |state| {
+                        state.runtime_setpoints = Some(RuntimeSetpointOverride {
+                            heating_c: Some(20.0),
+                            cooling_c: None,
+                            deadband_c: Some(0.05),
+                        });
+                        state.thermostat_hysteresis_c = 0.05;
+                    }),
+                ),
+                (
+                    "active hysteresis disagrees with restored bands",
+                    corrupt_heater_checkpoint(source.as_ref(), &valid, |state| {
+                        state.runtime_setpoints = None;
+                        state.thermostat_hysteresis_c = 1.5;
+                    }),
+                ),
+                (
+                    "non-finite demand-response duration",
+                    corrupt_heater_checkpoint(source.as_ref(), &valid, |state| {
+                        state.dr_duration_remaining_s = Some(f64::NAN);
+                    }),
+                ),
+                (
+                    "non-positive demand-response duration",
+                    corrupt_heater_checkpoint(source.as_ref(), &valid, |state| {
+                        state.dr_duration_remaining_s = Some(0.0);
+                    }),
+                ),
+            ];
+
+            let mut target = heater_for_class(class, &cfg);
+            target.init(&cfg, &environment).unwrap();
+            target
+                .apply_hvac_controller(HvacControllerUpdate {
+                    smart_thermostat: Some(true),
+                    deadband_precision_c: Some(1.5),
+                    ..HvacControllerUpdate::default()
+                })
+                .unwrap();
+            target
+                .apply_control(&ControlSignal::DemandResponse {
+                    level: DRLevel::High,
+                    duration_s: Some(300.0),
+                })
+                .unwrap();
+            let before_state = target.save_state().unwrap();
+            let before_core = target.core_output().clone();
+            let before_telemetry = target.telemetry().clone();
+            let before_controller = target.hvac_controller();
+
+            for (label, blob) in &corrupt {
+                let err = target
+                    .load_state(blob)
+                    .expect_err(&format!("{class}: {label} must be rejected"));
+                assert!(
+                    matches!(
+                        err,
+                        HaresError::ThermostatBand { .. }
+                            | HaresError::Equipment(_)
+                            | HaresError::Control(_)
+                    ),
+                    "{class}: {label}: {err:?}"
+                );
+                assert_eq!(
+                    target.save_state().unwrap(),
+                    before_state,
+                    "{class}: {label}"
+                );
+                assert_eq!(*target.core_output(), before_core, "{class}: {label}");
+                assert_eq!(*target.telemetry(), before_telemetry, "{class}: {label}");
+                assert_eq!(
+                    target.hvac_controller(),
+                    before_controller,
+                    "{class}: {label}"
+                );
+            }
+        }
     }
 }
 

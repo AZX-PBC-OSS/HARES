@@ -5508,3 +5508,90 @@ pump or heater whose annual load cannot be resolved is rejected rather than
 skipped so a usable sibling cannot mask it. A direct-load failure reports
 the direct-load path and system identifier instead of blaming an absent
 `AttachedToPool`.
+
+## Persistent HVAC controller capabilities gate remote demand response without altering thermostat physics
+
+HPXML 4.x gives `HVACControl` an optional `ConnectedDevice` child with a
+required `IsConnected` and an optional `DemandResponseCapability`. OCHRE has
+no per-unit controller connectivity, wiring or remote demand-response
+addressability state and does not read those elements, so its demand-response
+signals apply to any served HVAC unit. HARES parses the declaration once from
+the HPXML `BuildingDetails` XML under `find_hvac_control` and persists it per
+thermostat-owning unit. Missing `ConnectedDevice` resolves to
+`Unspecified { Unspecified }`; `IsConnected=false` resolves to `Conventional`,
+whose effective remote addressability is `NotAddressable`; `IsConnected=true`
+with `DemandResponseCapability` true, false or absent resolves to `Smart` with
+`Addressable`, `NotAddressable` or `Unspecified` respectively. A missing or
+non-boolean `IsConnected`, a non-boolean `DemandResponseCapability`, and
+`IsConnected=false` with `DemandResponseCapability=true` fail closed as HPXML
+parse errors. `ControlType` and `CommunicationProtocol` are ignored, and line
+voltage is never inferred from the equipment class or distribution type.
+
+The persistent controller metadata keeps connectivity and wiring orthogonal.
+`Conventional + Addressable` is unrepresentable by construction: a
+conventional thermostat has no nested remote-addressability field, an update
+asking for both is rejected, and upgrading `Conventional` to `Smart` without
+naming `remote_dr_addressable` yields `Smart { NotAddressable }` rather than
+silently enrolling the home in utility demand response. Declaring or
+preserving `Addressable` on equipment that lacks
+`ControlCapabilities::DEMAND_RESPONSE` (including `IdealHvac`) fails closed,
+so an all-HVAC update over a mixed roster rejects atomically before any unit
+changes. `deadband_precision_c` is the existing configured thermostat
+hysteresis, not the active event band: any supplied value must be finite and
+non-negative. When an update actually changes the configured band, the
+candidate must pass the thermostat class band range and satisfy the required
+setpoint gap on the current scheduled pair: cycling units enforce the live
+analytical minimum `ThermostatConfig::min_setpoint_gap_c()`, whereas
+`IdealHvac` establishes explicit-band provenance on a configured-band
+transition and enforces the full candidate band as the required setpoint gap
+(matching an explicitly configured `deadband_c`, and persisting that provenance
+across checkpoints). Naming a `deadband_precision_c` equal to the current
+configured band is not a band transition: it skips the band-transition gap
+check and preserves an `IdealHvac` unit's implicit analytical provenance even
+when another capability field changes in the same update, and an update whose
+resolved controller already matches the current state is a no-op returning
+false or zero without recording a replay blocker.
+Explicit event bands persist in `RuntimeSetpointOverride.deadband_c`, survive
+a configured-band update, and release back to the new configured baseline.
+Live controller mutations apply no physics or state perturbation: thermal and
+electrical solver state, RNG, clock, schedule cursors, static and runtime
+setpoints, active event bands, cycle and lockout timers, and active
+demand-response state are untouched, and toggling smart connectivity or wiring
+never changes the switching band. Empty updates are rejected, and an effective
+change refreshes the resolved-model entry and records the equipment-changed
+replay blocker once.
+
+Remote demand-response addressability is enforced by one shared equipment
+gate called from both `validate_signal` and `apply_control` after the static
+capability check and numeric-bounds validation. Only a `DemandResponse`
+signal that resolves through `demand_response_command` to a level other than
+`Normal` is active curtailment; after those earlier checks pass, `Normal` and
+a zero duration always pass the addressability gate as a harmless release,
+even on an explicitly not-addressable unit.
+Legacy `Unspecified` controllers continue to accept demand response so
+existing homes retain their behavior. Named validation and named dispatch to
+an explicitly not-addressable unit fail closed. A statically supported,
+numerically valid broadcast `ByEndUse` active demand-response signal treats
+each matched not-addressable HVAC unit as structured expected non-delivery:
+the unit is skipped without
+incrementing `rejected_control_signals`, without emitting a warning, and
+without entering the cross-pass priority ledger, so a later lower-priority
+local comfort control still reaches it. The skip count is exposed as the
+transient per-step telemetry field `dr_non_addressable_signals` and the
+per-equipment telemetry vector `equipment_remote_dr_addressable` (`1.0`
+addressable, `0.0` explicitly not addressable, `NaN` for unspecified HVAC and
+non-HVAC equipment), with matching `ObservationPlan` channels
+`dr_non_addressable_signals` and `remote_dr_addressable[Name]`. The transient
+count resets on assembly, checkpoint restore, and each step.
+
+The simple-heating HVAC classes track a finite demand-response duration and
+decrement it once at step end, matching the other DR-capable HVAC cores. HVAC
+checkpoint restore validates the decoded controller metadata, support,
+configured band, runtime event band, hysteresis consistency and any
+demand-response duration before mutating any field. Per-equipment checkpoint
+versions advance for the added persisted fields: baseboard `3 -> 4`, furnace
+`4 -> 5`, boiler `5 -> 6`, air conditioner `7 -> 8`, heater `8 -> 9` and
+ideal HVAC `3 -> 4`. The global `CHECKPOINT_VERSION` stays `36` and no
+`Equipment::resolved_parameters()` entry changes. Every pre-existing fixture
+used by the golden manifests resolves to unspecified controller metadata,
+leaving those manifests 0-ULP unchanged in both the default and `-F dst` runs.
