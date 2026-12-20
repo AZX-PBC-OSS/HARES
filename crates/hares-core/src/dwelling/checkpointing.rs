@@ -818,6 +818,7 @@ impl Dwelling {
         // vocabulary's gated channels report NaN until the next completed
         // step, never a plausible stale value from the replaced run.
         self.step_diagnostics_valid = false;
+        self.dr_non_addressable_signals = 0;
         self.step_failed.fill(false);
         // The restore replaces all of a run's state, the finished-run latch
         // included: without this, a finished dwelling that loads a mid-run
@@ -1002,6 +1003,7 @@ impl Dwelling {
         // step-derived diagnostics are invalid until its own first completed
         // step; clear the guard beside the clock reset.
         self.step_diagnostics_valid = false;
+        self.dr_non_addressable_signals = 0;
         self.snapshot_equipment_state();
         for (recorder, spec) in self.recorders.iter_mut().zip(self.reports.iter()) {
             recorder.reset_for_rerun().map_err(|err| {

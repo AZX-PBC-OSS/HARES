@@ -245,8 +245,12 @@ pub struct DispatchedSignal {
     pub priority: PriorityTier,
     /// Whether this signal overwrote an earlier lower-priority signal to the same target.
     pub overwrote_earlier: bool,
-    /// Whether the target equipment was found.
+    /// Whether the target equipment was found and received the signal.
     pub delivered: bool,
+    /// Number of matched HVAC units skipped as structured expected
+    /// non-delivery for a broadcast active demand-response signal because the
+    /// unit is explicitly not remote demand-response addressable.
+    pub non_addressable_count: u64,
 }
 
 /// A same-tier conflict: two dispatch requests at the same priority tier

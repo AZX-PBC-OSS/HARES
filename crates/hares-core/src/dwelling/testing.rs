@@ -7,8 +7,8 @@ use hares_equipment::{Equipment, EquipmentConfig, ThermostatSetpointState};
 use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, DRLevel, ElectricalService,
     EndUse, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, OperatingMode,
-    PortDeclaration, PortSlots, Telemetry, TelemetryField, ThermostatAxes, ZoneId,
-    telemetry_keys as tk,
+    PortDeclaration, PortSlots, ResolvedHvacController, Telemetry, TelemetryField, ThermostatAxes,
+    ZoneId, telemetry_keys as tk,
 };
 
 pub(super) struct TestEquipment {
@@ -29,6 +29,9 @@ pub(super) struct TestEquipment {
     /// unit's typed inspection surface.
     pub(super) thermostat_axes: Option<ThermostatAxes>,
     pub(super) thermostat_setpoint_state: Option<ThermostatSetpointState>,
+    /// Optional HVAC controller metadata for dispatch tests covering the
+    /// remote demand-response addressability contract.
+    pub(super) hvac_controller: Option<ResolvedHvacController>,
 }
 
 impl TestEquipment {
@@ -67,6 +70,7 @@ impl TestEquipment {
             service_at_init: None,
             thermostat_axes: None,
             thermostat_setpoint_state: None,
+            hvac_controller: None,
         }
     }
 }
@@ -119,6 +123,10 @@ impl Equipment for TestEquipment {
 
     fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
         self.thermostat_setpoint_state
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        self.hvac_controller
     }
 
     fn update_control(&mut self, _env: &hares_types::EnvironmentState) -> OperatingMode {

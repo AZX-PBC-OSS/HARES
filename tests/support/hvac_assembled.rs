@@ -105,6 +105,35 @@ pub fn hvac(plant: &str, heating_setpoint_f: f64, cooling_setpoint_f: f64) -> St
     )
 }
 
+/// A minimal home with two identical electric-resistance baseboard heating
+/// systems, each serving half the heating load. The two units share the
+/// `HVAC_HEATING` end use, so a broadcast target reaches both.
+pub fn two_electric_baseboards() -> String {
+    let baseboard = |id: &str| {
+        format!(
+            r#"<HeatingSystem>
+                 <SystemIdentifier id="{id}"/>
+                 <HeatingSystemType><ElectricResistance/></HeatingSystemType>
+                 <HeatingSystemFuel>electricity</HeatingSystemFuel>
+                 <HeatingCapacity>12000</HeatingCapacity>
+                 <AnnualHeatingEfficiency><Units>COP</Units><Value>1.0</Value></AnnualHeatingEfficiency>
+                 <FractionHeatLoadServed>0.5</FractionHeatLoadServed>
+               </HeatingSystem>"#
+        )
+    };
+    hpxml_with_hvac(&hvac(
+        &format!(
+            r#"<PrimarySystems>
+                 <PrimaryHeatingSystem idref="HeatingSystem1"/>
+               </PrimarySystems>{}{}"#,
+            baseboard("HeatingSystem1"),
+            baseboard("HeatingSystem2")
+        ),
+        68.0,
+        78.0,
+    ))
+}
+
 /// A two-stage air-to-air heat pump with electric-resistance backup at the
 /// given rated capacity, usable as either a heating or cooling fixture.
 pub fn two_stage_air_source_heat_pump(capacity_btu_h: f64) -> String {

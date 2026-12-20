@@ -40,6 +40,7 @@ graph TD
     USE --> CAP
     CAP -->|"supported"| EQ
     CAP -->|"unsupported"| WARN["Warning<br/>(non-fatal)"]
+    CAP -.->|"valid active DR broadcast on not-addressable HVAC"| SKIP["Structured expected non-delivery<br/>(no warning, counted per step)"]
 ```
 
 ### Dispatch Queue
@@ -52,6 +53,17 @@ graph TD
 
 - **ByName**: targets a specific equipment instance (e.g., `"Garage Battery"`)
 - **ByEndUse**: broadcasts to ALL equipment with matching `EndUse` (e.g., all batteries)
+
+Numerically valid broadcast `ByEndUse` active demand-response signals treat an
+explicitly not-addressable HVAC unit as structured expected non-delivery: the
+unit is skipped without incrementing `rejected_control_signals` or emitting a
+warning, does not enter the cross-pass priority ledger (so a later
+lower-priority local control still reaches it), and increments the transient
+per-step `DwellingTelemetry.dr_non_addressable_signals` count (also exposed as
+`dr_non_addressable_signals` and per-equipment `remote_dr_addressable[Name]`
+observation channels). Unvalidated named `ByName` dispatch to such a unit
+remains an explicit rejection with a warning, while an effective `Normal`
+release is always accepted.
 
 ### Dwelling API
 

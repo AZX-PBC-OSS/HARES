@@ -135,7 +135,7 @@ use crate::rng::{advance_dwelling_rng, derive_sub_rng, ev_driver_stream};
 use crate::scheduler::{ExecutionPhase, StepScheduler};
 use crate::telemetry::{
     BusTelemetry, DwellingTelemetry, ObservationWarnOnce, conditioned_air_temp_c,
-    ev_connected_and_soc, volume_weighted_conditioned_mean,
+    ev_connected_and_soc, remote_dr_addressable_value, volume_weighted_conditioned_mean,
 };
 use crate::{Actor, ActorInterest, EnvironmentManager, SimClock};
 
@@ -2300,6 +2300,13 @@ pub struct Dwelling {
     /// per-end-use rollups, `heat_flow[*]`) report `f64::NAN` instead of a
     /// plausible stale zero. Not checkpoint state.
     step_diagnostics_valid: bool,
+    /// Number of broadcast `ByEndUse` active demand-response signals skipped
+    /// this step because the matched HVAC unit is explicitly not remote
+    /// demand-response addressable. Transient per-step state: reset at
+    /// assembly, on checkpoint restore, and beside
+    /// `control_dispatcher.begin_step()`. Not checkpoint state and not part of
+    /// `RunHealth`.
+    dr_non_addressable_signals: u64,
     /// Per-zone moisture invariant capture data from `check_moisture`.
     /// Populated by check_step_invariants; consumed by the observer push
     /// when both debug_assertions and `observe` are active.
@@ -4127,6 +4134,7 @@ fn assemble_from_blueprint_with_seed(
         step_hvac_cooling_by_zone: Vec::new(),
         step_gas_power_w: 0.0,
         step_diagnostics_valid: false,
+        dr_non_addressable_signals: 0,
         #[cfg(all(feature = "observe", debug_assertions))]
         invariant_moisture_capture: Vec::new(),
         zone_is_conditioned: if bp.building.zones.is_empty() {
@@ -5545,12 +5553,14 @@ impl Dwelling {
         let mut equipment_modes = Vec::with_capacity(self.equipment.len());
         let mut equipment_soc = Vec::with_capacity(self.equipment.len());
         let mut equipment_power_w = Vec::with_capacity(self.equipment.len());
+        let mut equipment_remote_dr_addressable = Vec::with_capacity(self.equipment.len());
 
         for (idx, eq) in self.equipment.iter().enumerate() {
             let co = eq.core_output();
             equipment_names.push(eq.descriptor().name.clone());
             equipment_modes.push(co.state.operating_mode.map_or(0.0, |m| m.as_code()));
             equipment_soc.push(co.state.soc.map_or(0.0, |s| s.get()));
+            equipment_remote_dr_addressable.push(remote_dr_addressable_value(eq.hvac_controller()));
             equipment_power_w.push(
                 self.delivered_output(idx)
                     .and_then(|delivered| delivered.flows.electric_w)
@@ -5775,6 +5785,8 @@ impl Dwelling {
                         .unwrap_or(0.0)
                 })
                 .collect(),
+            equipment_remote_dr_addressable,
+            dr_non_addressable_signals: self.dr_non_addressable_signals as f64,
             setpoint_heat_c,
             setpoint_cool_c,
             energy_balance_residuals,
@@ -6071,6 +6083,11 @@ impl Dwelling {
                 }
             }
             ObservationKind::Islanded => self.latest_env.grid.any_bus_islanded() as u8 as f64,
+            ObservationKind::DrNonAddressableSignals => self.dr_non_addressable_signals as f64,
+            ObservationKind::RemoteDrAddressable { id, .. } => {
+                let eq = self.equipment_by_id(*id, field)?;
+                remote_dr_addressable_value(eq.hvac_controller())
+            }
             ObservationKind::BusVoltagePu => self
                 .latest_env
                 .grid
@@ -6086,7 +6103,7 @@ impl Dwelling {
             }
             ObservationKind::ZoneEnergyBalance { id, .. } => self.zone_energy_balance_w(*id),
             ObservationKind::EquipmentSoc { id, .. } => self
-                .equipment_soc_by_id(*id, source.field.as_str())?
+                .equipment_by_id(*id, source.field.as_str())?
                 .core_output()
                 .state
                 .soc
@@ -6111,7 +6128,7 @@ impl Dwelling {
             }
             ObservationKind::AuxStripFrac => self.aux_strip_frac().unwrap_or(f64::NAN),
             ObservationKind::EvConnected { id, .. } => {
-                let eq = self.equipment_soc_by_id(*id, source.field.as_str())?;
+                let eq = self.equipment_by_id(*id, source.field.as_str())?;
                 let state = eq.ev_connection_state().ok_or_else(|| {
                     HaresError::Control(format!(
                         "planned field `{}`'s equipment is no longer an EV",
@@ -6121,7 +6138,7 @@ impl Dwelling {
                 ev_connected_and_soc(state, eq.core_output().state.soc.map(|s| s.get())).0
             }
             ObservationKind::EvConnectedSoc { id, .. } => {
-                let eq = self.equipment_soc_by_id(*id, source.field.as_str())?;
+                let eq = self.equipment_by_id(*id, source.field.as_str())?;
                 let state = eq.ev_connection_state().ok_or_else(|| {
                     HaresError::Control(format!(
                         "planned field `{}`'s equipment is no longer an EV",
@@ -6196,7 +6213,7 @@ impl Dwelling {
     }
 
     /// The planned equipment unit itself, by its never-reused id.
-    fn equipment_soc_by_id(&self, id: EquipmentId, field: &str) -> Result<&dyn Equipment> {
+    fn equipment_by_id(&self, id: EquipmentId, field: &str) -> Result<&dyn Equipment> {
         let position = self.equipment_position_by_id(id, field)?;
         let eq = &self.equipment[position];
         Ok(eq.as_ref())
@@ -6640,9 +6657,14 @@ impl Dwelling {
     /// no equipment or actor work and returns it. A count escalation that
     /// fires alongside the host failure is logged and warned rather than
     /// dropped; the host failure remains the run's cause.
-    fn finish_dispatch_pass(&mut self, gate: RejectionGate, dispatched: Result<()>) -> Result<()> {
+    fn finish_dispatch_pass(&mut self, gate: RejectionGate, dispatched: Result<u64>) -> Result<()> {
         match dispatched {
-            Ok(()) => self.end_dispatch_pass(gate),
+            Ok(non_addressable) => {
+                self.dr_non_addressable_signals = self
+                    .dr_non_addressable_signals
+                    .saturating_add(non_addressable);
+                self.end_dispatch_pass(gate)
+            }
             Err(err) => {
                 if let Err(count_err) = self.end_dispatch_pass(gate) {
                     tracing::error!(
@@ -11700,7 +11722,7 @@ occupancy = 1.0
                 &mut equipment,
                 &mut warnings,
                 &mut RejectionGate::new(0, None),
-                |_, delivered, _, _| {
+                |_, delivered, _, _, _| {
                     if delivered {
                         delivered_count += 1;
                     }
@@ -11753,7 +11775,7 @@ occupancy = 1.0
                 &mut dwelling.equipment,
                 &mut warnings,
                 &mut RejectionGate::new(0, None),
-                |request, _, _, _| tiers.push(request.priority),
+                |request, _, _, _, _| tiers.push(request.priority),
             )
             .expect("the dispatch pass succeeds");
         assert_eq!(
@@ -12438,7 +12460,7 @@ occupancy = 1.0
                 &mut equipment,
                 &mut warnings,
                 &mut RejectionGate::new(0, None),
-                |_, _, _, _| {},
+                |_, _, _, _, _| {},
             )
             .expect("the dispatch pass succeeds");
         // Pass 1: Safety setpoint applied.
@@ -12466,7 +12488,7 @@ occupancy = 1.0
                 &mut equipment,
                 &mut warnings,
                 &mut RejectionGate::new(0, None),
-                |_, _, _, s| {
+                |_, _, _, s, _| {
                     if s {
                         skipped = true;
                     }
@@ -12525,7 +12547,7 @@ occupancy = 1.0
                 &mut equipment,
                 &mut warnings,
                 &mut RejectionGate::new(0, None),
-                |_, d, _, _| {
+                |_, d, _, _, _| {
                     if d {
                         delivered_count += 1;
                     }
@@ -12577,7 +12599,7 @@ occupancy = 1.0
                 &mut equipment,
                 &mut warnings,
                 &mut RejectionGate::new(0, None),
-                |_, _, _, _| {},
+                |_, _, _, _, _| {},
             )
             .expect("the dispatch pass succeeds");
 
@@ -12611,7 +12633,7 @@ occupancy = 1.0
                 &mut equipment,
                 &mut warnings,
                 &mut RejectionGate::new(0, None),
-                |_, _, _, s| {
+                |_, _, _, s, _| {
                     if s {
                         skipped = true;
                     }
@@ -12651,7 +12673,7 @@ occupancy = 1.0
                 &mut equipment,
                 &mut warnings,
                 &mut RejectionGate::new(0, None),
-                |_, _, _, s| {
+                |_, _, _, s, _| {
                     if s {
                         skipped = true;
                     }
@@ -12718,7 +12740,7 @@ occupancy = 1.0
                 &mut equipment,
                 &mut warnings,
                 &mut RejectionGate::new(0, None),
-                |_, delivered, _, _| {
+                |_, delivered, _, _, _| {
                     if delivered {
                         delivered_count += 1;
                     }

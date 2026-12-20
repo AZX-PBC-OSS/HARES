@@ -215,12 +215,12 @@ impl ControlDispatcher {
         equipment: &mut [Box<dyn Equipment>],
         warnings: &mut WarningLog,
         rejected_control_signals: &mut RejectionGate,
-    ) -> Result<(), HaresError> {
+    ) -> Result<u64, HaresError> {
         self.drain_tiers(
             equipment,
             warnings,
             rejected_control_signals,
-            |_, _, _, _| {},
+            |_, _, _, _, _| {},
         )
     }
 
@@ -233,13 +233,13 @@ impl ControlDispatcher {
         equipment: &mut [Box<dyn Equipment>],
         warnings: &mut WarningLog,
         rejected_control_signals: &mut RejectionGate,
-    ) -> Result<(), HaresError> {
+    ) -> Result<u64, HaresError> {
         self.drain_tiers_with_priority(
             equipment,
             warnings,
             rejected_control_signals,
             false,
-            |_, _, _, _| {},
+            |_, _, _, _, _| {},
         )
     }
 
@@ -251,7 +251,7 @@ impl ControlDispatcher {
         rejected_control_signals: &mut RejectionGate,
         signals: &mut Vec<DispatchedSignal>,
         conflicts: Option<&mut Vec<SameTierConflict>>,
-    ) -> Result<(), HaresError> {
+    ) -> Result<u64, HaresError> {
         // The pass's conflict scan replaces the passed list's content
         // (`None`: the dispatcher's own scratch, the throwaway whose
         // records the merged capture never keeps); the signals append:
@@ -266,13 +266,14 @@ impl ControlDispatcher {
             equipment,
             warnings,
             rejected_control_signals,
-            |request, delivered, overwrote, skipped| {
+            |request, delivered, overwrote, skipped, non_addressable_count| {
                 signals.push(DispatchedSignal {
                     target: request.target.clone(),
                     signal: request.signal.clone(),
                     priority: request.priority,
                     overwrote_earlier: overwrote,
                     delivered: delivered && !skipped,
+                    non_addressable_count,
                 });
             },
         )
@@ -359,19 +360,20 @@ impl ControlDispatcher {
         warnings: &mut WarningLog,
         rejected_control_signals: &mut RejectionGate,
         signals: &mut Vec<DispatchedSignal>,
-    ) -> Result<(), HaresError> {
+    ) -> Result<u64, HaresError> {
         self.drain_tiers_with_priority(
             equipment,
             warnings,
             rejected_control_signals,
             false,
-            |request, delivered, overwrote, skipped| {
+            |request, delivered, overwrote, skipped, non_addressable_count| {
                 signals.push(DispatchedSignal {
                     target: request.target.clone(),
                     signal: request.signal.clone(),
                     priority: request.priority,
                     overwrote_earlier: overwrote,
                     delivered: delivered && !skipped,
+                    non_addressable_count,
                 });
             },
         )
@@ -382,8 +384,8 @@ impl ControlDispatcher {
         equipment: &mut [Box<dyn Equipment>],
         warnings: &mut WarningLog,
         rejected_control_signals: &mut RejectionGate,
-        on_signal: impl FnMut(&DispatchRequest, bool, bool, bool),
-    ) -> Result<(), HaresError> {
+        on_signal: impl FnMut(&DispatchRequest, bool, bool, bool, u64),
+    ) -> Result<u64, HaresError> {
         self.drain_tiers_with_priority(
             equipment,
             warnings,
@@ -399,13 +401,14 @@ impl ControlDispatcher {
         warnings: &mut WarningLog,
         rejected_control_signals: &mut RejectionGate,
         enforce_cross_pass_priority: bool,
-        mut on_signal: impl FnMut(&DispatchRequest, bool, bool, bool),
-    ) -> Result<(), HaresError> {
+        mut on_signal: impl FnMut(&DispatchRequest, bool, bool, bool, u64),
+    ) -> Result<u64, HaresError> {
         // NOTE: `seen_targets` is deliberately NOT cleared here. The per-step
         // ledger is reset by `begin_step()` exactly once per timestep so that
         // a lower-priority signal queued after a higher-priority one in an
         // earlier pass does not silently overwrite it.
 
+        let mut total_non_addressable = 0u64;
         for (tier_idx, tier_que) in self.by_tier.iter_mut().enumerate() {
             for request in tier_que.drain(..) {
                 match &request.target {
@@ -420,7 +423,7 @@ impl ControlDispatcher {
                                 priority = ?request.priority,
                                 "lower priority signal rejected: a higher priority signal already applied to this target"
                             );
-                            on_signal(&request, false, false, true);
+                            on_signal(&request, false, false, true, 0);
                             continue;
                         }
 
@@ -438,7 +441,7 @@ impl ControlDispatcher {
 
                         let delivered =
                             route_request(&request, equipment, warnings, rejected_control_signals)?;
-                        on_signal(&request, delivered, overwrote, false);
+                        on_signal(&request, delivered, overwrote, false, 0);
                     }
                     DispatchTarget::ByEndUse(end_use) => {
                         // Expand ByEndUse to individual ByName targets per
@@ -449,6 +452,8 @@ impl ControlDispatcher {
                         let mut any_delivered = false;
                         let mut any_overwrote = false;
                         let mut any_skipped = false;
+                        let mut any_non_addressable = 0u64;
+                        let active_dr = hares_equipment::is_active_demand_response(&request.signal);
                         let reach = EndUseReach::of(&request.signal);
 
                         for eq in equipment.iter_mut() {
@@ -462,12 +467,14 @@ impl ControlDispatcher {
                             // (mirrors `apply_to_matching`, which marks
                             // delivered on match before applying).
                             any_matched = true;
-                            let eq_name = eq.descriptor().name.clone();
-                            let by_name = DispatchTarget::ByName(Arc::from(eq_name.as_str()));
+                            let eq_name = eq.descriptor().name.as_str();
 
                             let prior_higher = enforce_cross_pass_priority
                                 && self.seen_targets.iter().any(|&(ref t, prev_tier)| {
-                                    t.conflicts_with(&by_name) && tier_idx < prev_tier
+                                    matches!(
+                                        t,
+                                        DispatchTarget::ByName(name) if name.as_ref() == eq_name
+                                    ) && tier_idx < prev_tier
                                 });
                             if prior_higher {
                                 tracing::debug!(
@@ -479,8 +486,35 @@ impl ControlDispatcher {
                                 continue;
                             }
 
+                            // A broadcast active DR signal is structured
+                            // expected non-delivery on an explicitly
+                            // not-addressable HVAC unit: skip the unit without
+                            // rejecting or warning, count it, and keep it out
+                            // of the priority ledger so a later lower-priority
+                            // local control still reaches it. Invalid active
+                            // DR falls through to `apply_control`, preserving
+                            // the central numeric rejection instead of
+                            // reclassifying it as expected non-delivery.
+                            if active_dr
+                                && eq
+                                    .hvac_controller()
+                                    .is_some_and(|controller| !controller.accepts_remote_dr())
+                                && request.signal.validate_numeric_bounds().is_ok()
+                            {
+                                any_non_addressable = any_non_addressable.saturating_add(1);
+                                tracing::debug!(
+                                    target_equipment = eq_name,
+                                    priority = ?request.priority,
+                                    "broadcast active DR skipped: HVAC unit is not remote DR addressable"
+                                );
+                                continue;
+                            }
+
                             let overwrote = self.seen_targets.iter().any(|&(ref t, prev_tier)| {
-                                t.conflicts_with(&by_name) && tier_idx > prev_tier
+                                matches!(
+                                    t,
+                                    DispatchTarget::ByName(name) if name.as_ref() == eq_name
+                                ) && tier_idx > prev_tier
                             });
                             if overwrote {
                                 any_overwrote = true;
@@ -491,16 +525,18 @@ impl ControlDispatcher {
                                 );
                             }
 
-                            self.seen_targets.push((by_name, tier_idx));
+                            let by_name: Arc<str> = Arc::from(eq_name);
+                            self.seen_targets
+                                .push((DispatchTarget::ByName(Arc::clone(&by_name)), tier_idx));
 
                             if let Err(err) = eq.apply_control(&request.signal) {
                                 if matches!(err, HaresError::HostEquipment { .. }) {
                                     return Err(err);
                                 }
-                                rejected_control_signals.record(&eq_name);
+                                rejected_control_signals.record(by_name.as_ref());
                                 warnings.push_from(
                                     "control",
-                                    format!("control apply failed for '{eq_name}' : {err}"),
+                                    format!("control apply failed for '{by_name}' : {err}"),
                                 );
                             } else {
                                 any_delivered = true;
@@ -515,7 +551,15 @@ impl ControlDispatcher {
                             );
                         }
 
-                        on_signal(&request, any_delivered, any_overwrote, any_skipped);
+                        total_non_addressable =
+                            total_non_addressable.saturating_add(any_non_addressable);
+                        on_signal(
+                            &request,
+                            any_delivered,
+                            any_overwrote,
+                            any_skipped,
+                            any_non_addressable,
+                        );
                     }
                 }
             }
@@ -533,7 +577,7 @@ impl ControlDispatcher {
                 .all(|(t, _)| matches!(t, DispatchTarget::ByName(_))),
             "seen_targets must contain only ByName entries — ByEndUse targets must be expanded before recording"
         );
-        Ok(())
+        Ok(total_non_addressable)
     }
 }
 
@@ -1133,5 +1177,260 @@ mod tests {
                 .contains("control target not found by end-use")
         );
         assert!(warnings[0].message.contains("novel_equipment_type"));
+    }
+
+    fn addressability_controller(addressable: Option<bool>) -> hares_types::ResolvedHvacController {
+        use hares_types::{
+            HvacControllerConnectivity, HvacControllerMetadata, HvacControllerWiring,
+            RemoteDrAddressability, ResolvedHvacController,
+        };
+        let connectivity = match addressable {
+            Some(true) => HvacControllerConnectivity::Smart {
+                remote_dr_addressable: RemoteDrAddressability::Addressable,
+            },
+            Some(false) => HvacControllerConnectivity::Smart {
+                remote_dr_addressable: RemoteDrAddressability::NotAddressable,
+            },
+            None => HvacControllerConnectivity::Unspecified {
+                remote_dr_addressable: RemoteDrAddressability::Unspecified,
+            },
+        };
+        ResolvedHvacController::new(
+            HvacControllerMetadata::new(connectivity, HvacControllerWiring::Unspecified),
+            1.0,
+        )
+    }
+
+    fn hvac_stub(
+        name: &str,
+        addressable: Option<bool>,
+        capabilities: ControlCapabilities,
+    ) -> TestEquipment {
+        let mut eq = TestEquipment::new(name, capabilities);
+        eq.descriptor.end_use = EndUse::HVAC_HEATING;
+        eq.hvac_controller = Some(addressability_controller(addressable));
+        eq
+    }
+
+    #[test]
+    fn broadcast_active_dr_skips_not_addressable_hvac_and_keeps_local_control_reachable() {
+        use hares_types::DRLevel;
+
+        let mut dispatcher = ControlDispatcher::default();
+        let mut equipment: Vec<Box<dyn Equipment>> = vec![
+            Box::new(hvac_stub(
+                "Addressable",
+                Some(true),
+                ControlCapabilities::DEMAND_RESPONSE,
+            )),
+            Box::new(hvac_stub(
+                "NotAddressable",
+                Some(false),
+                ControlCapabilities::DEMAND_RESPONSE | ControlCapabilities::POWER_SETPOINT,
+            )),
+        ];
+        let mut warnings = WarningLog::new();
+        let mut gate = RejectionGate::new(0, None);
+        dispatcher.begin_step();
+        dispatcher.queue(DispatchRequest {
+            target: DispatchTarget::ByEndUse(EndUse::HVAC_HEATING),
+            signal: ControlSignal::DemandResponse {
+                level: DRLevel::High,
+                duration_s: Some(300.0),
+            },
+            priority: PriorityTier::Grid,
+        });
+
+        let mut outcomes = Vec::new();
+        let skipped = dispatcher
+            .drain_tiers(
+                &mut equipment,
+                &mut warnings,
+                &mut gate,
+                |_, delivered, _, _, non_addressable| {
+                    outcomes.push((delivered, non_addressable));
+                },
+            )
+            .expect("the broadcast pass succeeds");
+        assert_eq!(skipped, 1);
+        assert_eq!(outcomes, vec![(true, 1)]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(gate.into_parts().0, 0);
+        assert_eq!(
+            equipment[0].telemetry().get("last_dr_level"),
+            Some(DRLevel::High as u8 as f64),
+            "the addressable unit receives the broadcast DR signal"
+        );
+        assert_eq!(
+            equipment[1].telemetry().get("last_dr_level"),
+            None,
+            "the not-addressable unit never receives the DR signal"
+        );
+
+        // A later lower-priority local control in the next pass still reaches
+        // the skipped unit: its absence from `seen_targets` is what lets the
+        // local control through.
+        dispatcher.queue(DispatchRequest {
+            target: DispatchTarget::ByName(Arc::from("NotAddressable")),
+            signal: ControlSignal::PowerSetpoint {
+                active_power_w: 1000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            },
+            priority: PriorityTier::Schedule,
+        });
+        let mut gate = RejectionGate::new(0, None);
+        let skipped = dispatcher
+            .dispatch_into(&mut equipment, &mut warnings, &mut gate)
+            .expect("the later local pass succeeds");
+        assert_eq!(skipped, 0);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(gate.into_parts().0, 0);
+        assert_eq!(
+            equipment[1].telemetry().get(tk::LAST_POWER_KW),
+            Some(1000.0),
+            "a lower-priority local control reaches the skipped unit"
+        );
+    }
+
+    #[test]
+    fn all_skipped_broadcast_warns_not_and_normal_release_delivers() {
+        use hares_types::DRLevel;
+
+        let mut dispatcher = ControlDispatcher::default();
+        let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(hvac_stub(
+            "NotAddressable",
+            Some(false),
+            ControlCapabilities::DEMAND_RESPONSE,
+        ))];
+        let mut warnings = WarningLog::new();
+        let mut gate = RejectionGate::new(0, None);
+        dispatcher.begin_step();
+        dispatcher.queue(DispatchRequest {
+            target: DispatchTarget::ByEndUse(EndUse::HVAC_HEATING),
+            signal: ControlSignal::DemandResponse {
+                level: DRLevel::Critical,
+                duration_s: Some(300.0),
+            },
+            priority: PriorityTier::Grid,
+        });
+        let mut delivered = Vec::new();
+        let skipped = dispatcher
+            .drain_tiers(
+                &mut equipment,
+                &mut warnings,
+                &mut gate,
+                |_, is_delivered, _, _, non_addressable| {
+                    delivered.push((is_delivered, non_addressable));
+                },
+            )
+            .expect("the all-skipped broadcast succeeds");
+        assert_eq!(skipped, 1);
+        assert_eq!(delivered, vec![(false, 1)]);
+        assert!(
+            warnings.is_empty(),
+            "an all-skipped broadcast must not warn about a missing target: {warnings:?}"
+        );
+        assert_eq!(gate.into_parts().0, 0);
+
+        // An effective Normal release is not active DR, so the same unit
+        // receives it normally.
+        dispatcher.queue(DispatchRequest {
+            target: DispatchTarget::ByEndUse(EndUse::HVAC_HEATING),
+            signal: ControlSignal::DemandResponse {
+                level: DRLevel::Normal,
+                duration_s: Some(0.0),
+            },
+            priority: PriorityTier::Grid,
+        });
+        let mut gate = RejectionGate::new(0, None);
+        let skipped = dispatcher
+            .dispatch_into(&mut equipment, &mut warnings, &mut gate)
+            .expect("the Normal release pass succeeds");
+        assert_eq!(skipped, 0);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(gate.into_parts().0, 0);
+        assert_eq!(
+            equipment[0].telemetry().get("last_dr_level"),
+            Some(DRLevel::Normal as u8 as f64)
+        );
+    }
+
+    #[test]
+    fn invalid_active_dr_broadcast_still_rejects_on_not_addressable_hvac() {
+        use hares_types::DRLevel;
+
+        let mut dispatcher = ControlDispatcher::default();
+        let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(hvac_stub(
+            "NotAddressable",
+            Some(false),
+            ControlCapabilities::DEMAND_RESPONSE,
+        ))];
+        let mut warnings = WarningLog::new();
+        let mut gate = RejectionGate::new(0, None);
+        dispatcher.begin_step();
+        dispatcher.queue(DispatchRequest {
+            target: DispatchTarget::ByEndUse(EndUse::HVAC_HEATING),
+            signal: ControlSignal::DemandResponse {
+                level: DRLevel::High,
+                duration_s: Some(f64::NAN),
+            },
+            priority: PriorityTier::Grid,
+        });
+
+        let mut outcomes = Vec::new();
+        let skipped = dispatcher
+            .drain_tiers(
+                &mut equipment,
+                &mut warnings,
+                &mut gate,
+                |_, delivered, _, _, non_addressable| {
+                    outcomes.push((delivered, non_addressable));
+                },
+            )
+            .expect("the invalid broadcast is handled as a per-equipment rejection");
+        assert_eq!(skipped, 0, "invalid input is not expected non-delivery");
+        assert_eq!(outcomes, vec![(false, 0)]);
+        assert_eq!(gate.into_parts().0, 1);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].message.contains("must be finite and >= 0"),
+            "the central numeric validation error survives dispatch: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn named_active_dr_on_not_addressable_hvac_still_rejects_with_warning() {
+        use hares_types::DRLevel;
+
+        let mut dispatcher = ControlDispatcher::default();
+        let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(hvac_stub(
+            "NotAddressable",
+            Some(false),
+            ControlCapabilities::DEMAND_RESPONSE,
+        ))];
+        let mut warnings = WarningLog::new();
+        let mut gate = RejectionGate::new(0, None);
+        dispatcher.begin_step();
+        dispatcher.queue(DispatchRequest {
+            target: DispatchTarget::ByName(Arc::from("NotAddressable")),
+            signal: ControlSignal::DemandResponse {
+                level: DRLevel::High,
+                duration_s: Some(300.0),
+            },
+            priority: PriorityTier::Grid,
+        });
+        let skipped = dispatcher
+            .dispatch_into(&mut equipment, &mut warnings, &mut gate)
+            .expect("the named pass succeeds");
+        assert_eq!(skipped, 0);
+        assert_eq!(gate.into_parts().0, 1);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0]
+                .message
+                .contains("not remote demand-response addressable")
+        );
     }
 }
