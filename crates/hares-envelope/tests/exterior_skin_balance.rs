@@ -227,6 +227,14 @@ fn single_wall_solver(
     env: &EnvironmentState,
     layers_exterior_first: Vec<LayerInput>,
 ) -> ThermalSolver {
+    single_wall_solver_at_dt(env, layers_exterior_first, DT_S)
+}
+
+fn single_wall_solver_at_dt(
+    env: &EnvironmentState,
+    layers_exterior_first: Vec<LayerInput>,
+    dt_s: f64,
+) -> ThermalSolver {
     let zone_caps = derive_zone_capacitances(
         &[ZoneInput {
             floor_area_m2: Some(48.0),
@@ -285,7 +293,7 @@ fn single_wall_solver(
         input_to_output: Vec::new(),
     };
     let model =
-        StateSpaceModel::from_continuous(&rc.a_c, &b_c, DT_S, &output_mapping).expect("model");
+        StateSpaceModel::from_continuous(&rc.a_c, &b_c, dt_s, &output_mapping).expect("model");
 
     let mut wiring = StateSpaceWiring::default();
     wiring.zone_state_indices.insert(ZONE, zone_state_row);
@@ -327,7 +335,7 @@ fn single_wall_solver(
         ..ThermalSolverConfig::new(ZoneId(1))
     };
 
-    ThermalSolver::new(model, wiring, config, DT_S, env, T_AIR_C).expect("solver")
+    ThermalSolver::new(model, wiring, config, dt_s, env, T_AIR_C).expect("solver")
 }
 
 /// Runs a single-wall solver to steady state under the given environment.
@@ -545,9 +553,9 @@ fn skin_solve_is_timestep_independent_across_dt() {
 
 #[test]
 fn insulated_skin_steady_state_matches_exact_skin_balance() {
-    // Thick insulation outermost: R_outer_half = 2.5 >> R_film = 0.03, so the
-    // production rad_res is within ~1.2% of the exact parallel form and the
-    // pathway must already match the closed form tightly.
+    // Thick insulation outermost: R_outer_half = 2.5 is much larger than the
+    // static baseline film, so even a bare-film approximation would be close.
+    // The exact parallel pathway must match the closed form tightly.
     let t_exact = exact_skin_balance_temp_c();
     let (t_solver, gains) = run_to_steady_state(vec![
         layer(0.200, 0.04, 12.0, 840.0),
@@ -601,8 +609,8 @@ fn assert_exterior_diagnostics_split_honestly(
 
 #[test]
 fn conducting_skin_steady_state_matches_exact_skin_balance() {
-    // Wood-siding outermost: R_outer_half = 0.056 vs R_film = 0.03 (rad_frac
-    // ≈ 0.35). The exact skin response to absorbed flux runs through the
+    // Wood-siding outermost: R_outer_half = 0.056 is comparable to the static
+    // baseline film. The exact skin response to absorbed flux runs through the
     // parallel combination R_film·R_outer/(R_film+R_outer); a bare-film
     // rad_res over-drives the skin temperature under net gain, mis-scaling
     // the T⁴ exchange and the injected flux, and shifts the steady state.
@@ -635,9 +643,9 @@ fn skin_balance_holds_across_film_to_layer_resistance_ratios() {
     let t_exact = exact_skin_balance_temp_c();
     // (half-layer R [m²·K/W], conductivity [W/m·K]) — thickness derived.
     let skins: &[(f64, f64)] = &[
-        (0.0005, 50.0), // metal skin: ratio ≈ 0.017
-        (0.010, 0.09),  // thin wood sheathing: ratio ≈ 0.33
-        (0.030, 0.09),  // R_half == R_film: the worst case for the bare film
+        (0.0005, 50.0), // metal skin: much below the film resistance
+        (0.010, 0.09),  // thin wood sheathing: below the film resistance
+        (0.030, 0.09),  // film-scale skin: a demanding case for the bare film
         (0.056, 0.09),  // wood siding (the measured 0.392 K case)
         (0.300, 0.16),  // stucco/brick class
         (3.000, 0.51),  // massive masonry: OCHRE's assumption holds here
@@ -651,17 +659,62 @@ fn skin_balance_holds_across_film_to_layer_resistance_ratios() {
         ]);
         eprintln!(
             "r_half={r_half:.4} (ratio {:.2}): exact={t_exact:.4} C, solver={t_solver:.4} C",
-            r_half / R_FILM_EXTERIOR_M2_K_W
+            r_half / static_exterior_film_m2_k_w()
         );
         assert!(
             (t_solver - t_exact).abs() < 0.15,
             "R_half={r_half} (ratio {:.2}): steady state {t_solver:.4} C deviates from \
              the exact skin balance {t_exact:.4} C by {:.4} K",
-            r_half / R_FILM_EXTERIOR_M2_K_W,
+            r_half / static_exterior_film_m2_k_w(),
             (t_solver - t_exact).abs()
         );
         assert_exterior_diagnostics_split_honestly(&gains);
     }
+}
+
+#[test]
+fn high_wind_light_skin_converges_at_hourly_steps() {
+    fn run_for_a_week(dt_s: u64) -> f64 {
+        let mut env = base_env();
+        env.time_res = chrono::Duration::seconds(dt_s as i64);
+        env.weather.outdoor_temp_c = 5.0;
+        env.weather.sky_temp_c = -5.0;
+        env.weather.wind_speed_m_s = 25.0;
+        env.weather.wind_dir_deg = 180.0;
+        env.weather.solar_irradiance.clear();
+        env.weather.ghi_w_m2 = 0.0;
+        env.weather.dni_w_m2 = 0.0;
+        env.weather.dhi_w_m2 = 0.0;
+        let layers = vec![
+            layer(0.001, 50.0, 2700.0, 896.0),
+            layer(0.100, 0.04, 12.0, 840.0),
+            layer(0.012, 0.16, 950.0, 840.0),
+        ];
+        let mut solver = single_wall_solver_at_dt(&env, layers, dt_s as f64);
+        let ports = PortSlots::default();
+        let mut t_zone = T_AIR_C;
+
+        for _ in 0..(7 * 24 * 3600 / dt_s) {
+            let update = solver
+                .resolve_new(&ports, &env, Duration::from_secs(dt_s))
+                .expect("the light metal skin must remain solvable");
+            t_zone = update.zone_temperatures_c[0].1;
+            assert!(
+                t_zone.is_finite() && (-50.0..=80.0).contains(&t_zone),
+                "high-wind feedback must not diverge at dt={dt_s} s, got {t_zone} C"
+            );
+            env.zones[0].temperature_c = t_zone;
+        }
+        t_zone
+    }
+
+    let hourly = run_for_a_week(3600);
+    let ten_minute = run_for_a_week(600);
+    assert!(
+        (hourly - ten_minute).abs() < 0.05,
+        "the stable hourly steady state must match the 10-minute control: \
+         hourly={hourly} C, control={ten_minute} C"
+    );
 }
 
 #[test]

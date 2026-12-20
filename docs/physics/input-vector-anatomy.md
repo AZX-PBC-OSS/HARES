@@ -49,5 +49,7 @@ the return values.
 
 **Semi-implicit couplings bypass `u` entirely.** Infiltration, the
 linearized exterior LWR branch (rad_frac==0), and per-step TARP convection
-corrections travel through `coupling_buf` (diagonal damping + forcing),
-not through input columns. See `stepping.rs::build_coupling`.
+corrections travel through `coupling_buf` (diagonal damping + forcing);
+infiltration additionally carries zero-damping forcing entries spreading its
+input-column heat transfer onto the other coupled states. See
+`stepping.rs::build_coupling`.

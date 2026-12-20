@@ -659,6 +659,11 @@ impl ThermalSolver {
         // active variant the whole conductance rides the coupling.
         let indoor_forced_conductance_w_k = self.active_forced_conductance_w_k();
         let indoor_zone = self.config.indoor_zone_id;
+        let active_model = match self.active_flow_model {
+            Some(idx) => &self.config.ventilation.flow_models[idx].model,
+            None => &self.model,
+        };
+        let b_eff = active_model.b_eff();
         for inf in &self.infiltration_buf {
             if inf.h_inf_w_k.abs() < 1e-15 {
                 continue;
@@ -676,30 +681,82 @@ impl ThermalSolver {
             if h_coupled_w_k.abs() < 1e-15 {
                 continue;
             }
-            let b_coeff = self.model_for_step().b_eff()[(state_idx, input_idx)];
+            let b_coeff = b_eff[(state_idx, input_idx)];
             let d = h_coupled_w_k * b_coeff;
-            let forcing = h_coupled_w_k * inf.t_forcing_c * b_coeff + d * self.x[state_idx];
+            let x_i = self.x[state_idx];
+            let forcing = h_coupled_w_k * inf.t_forcing_c * b_coeff + d * x_i;
             self.coupling_buf.push((state_idx, d, forcing));
+            Self::push_input_column_forcing(
+                &mut self.coupling_buf,
+                b_eff,
+                state_idx,
+                input_idx,
+                h_coupled_w_k,
+                inf.t_forcing_c,
+                x_i,
+            );
         }
 
-        // Linearised exterior LWR coupling for rad_frac == 0 surfaces.
-        //
-        // The full T⁴ LWR flux is split into a forcing part (h_rad · T_eff,
-        // dependent on sky/air temperature only) and a conductance part
-        // (h_rad · T_surf, dependent on the zone state).  The conductance
-        // is integrated semi-implicitly through the coupling diagonal,
-        // making the scheme unconditionally stable regardless of timestep.
+        // Semi-implicit exterior coupling entries for both exterior-surface
+        // sources: the linearised T⁴ LWR conductance of `rad_frac == 0`
+        // surfaces (`h_rad · T_eff` forcing plus `h_rad` diagonal damping) and
+        // the zero-at-fixed-point eliminated-skin damping above the feedback
+        // threshold (damping relaxation `H · (x_old - x_new)` around the
+        // previous node temperature, while its explicit injection stays in
+        // `u`). The coupling linearises only positive state-dependent damping
+        // and the linearised radiative forcing.
         //
         // See `apply_exterior_longwave_inputs_iterative` for the linearisation
-        // derivation (exact factored form of the Stefan-Boltzmann equation).
-        for &(state_idx, input_idx, h_rad_w_k, t_eff_c) in &self.lwr_coupling_buf {
-            if h_rad_w_k.abs() < 1e-15 {
+        // derivation.
+        for &(state_idx, input_idx, coupling_w_k, t_eff_c) in &self.lwr_coupling_buf {
+            if coupling_w_k.abs() < 1e-15 {
                 continue;
             }
-            let b_coeff = self.model_for_step().b_eff()[(state_idx, input_idx)];
-            let d = h_rad_w_k * b_coeff;
-            let forcing = h_rad_w_k * t_eff_c * b_coeff + d * self.x[state_idx];
+            let b_coeff = b_eff[(state_idx, input_idx)];
+            let d = coupling_w_k * b_coeff;
+            let forcing = coupling_w_k * t_eff_c * b_coeff + d * self.x[state_idx];
             self.coupling_buf.push((state_idx, d, forcing));
+        }
+    }
+
+    /// Push the explicit full-column response of an input-column heat
+    /// transfer `coupling_w_k · (t_eff_c − x[state_idx])` onto every other
+    /// state row.
+    ///
+    /// `build_coupling`'s diagonal entry on `state_idx` carries the implicit
+    /// damping and the state-`state_idx` source term. A multi-state network's
+    /// response to a heat injection at `state_idx` is the whole `B_eff`
+    /// column, however: the semi-implicit source has to reach every coupled
+    /// node through that column (the previous diagonal-only forcing left the
+    /// other nodes with the explicit-step response and biased the fixed point
+    /// by `O(dt)`). The entries carry zero diagonal damping so they add the
+    /// forcing without changing the `(1 + d)` division.
+    fn push_input_column_forcing(
+        coupling_buf: &mut Vec<(usize, f64, f64)>,
+        b_eff: &nalgebra::DMatrix<f64>,
+        state_idx: usize,
+        input_idx: usize,
+        coupling_w_k: f64,
+        t_eff_c: f64,
+        x_i: f64,
+    ) {
+        let drive_k = t_eff_c - x_i;
+        if drive_k == 0.0 {
+            return;
+        }
+        let column = b_eff.column(input_idx);
+        for row in 0..b_eff.nrows() {
+            if row == state_idx {
+                continue;
+            }
+            let b_row = column[row];
+            if b_row == 0.0 {
+                continue;
+            }
+            let forcing = coupling_w_k * b_row * drive_k;
+            if forcing != 0.0 {
+                coupling_buf.push((row, 0.0, forcing));
+            }
         }
     }
 

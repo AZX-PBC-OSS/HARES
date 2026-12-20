@@ -63,9 +63,9 @@ const RESSTOCK_WH_RECORDED_REFERENCE_KWH: f64 = 4.084_585_877_656_337;
 /// reference's HVAC energy and peak power sit well below HARES' over the
 /// 24 h window. The lock catches a drift of either side independently
 /// rather than pretending they agree.
-const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 56.827_2;
+const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 57.175_2;
 const RESSTOCK_HVAC_RECORDED_REFERENCE_KWH: f64 = 44.649_261_038_425_84;
-const RESSTOCK_HVAC_RECORDED_ACTUAL_PEAK_KW: f64 = 0.920_974_818_396_105_4;
+const RESSTOCK_HVAC_RECORDED_ACTUAL_PEAK_KW: f64 = 0.920_7;
 const RESSTOCK_HVAC_RECORDED_REFERENCE_PEAK_KW: f64 = 0.514_664_062_500_000_1;
 
 /// One instance's side of the reconciliation, from the dwelling's own

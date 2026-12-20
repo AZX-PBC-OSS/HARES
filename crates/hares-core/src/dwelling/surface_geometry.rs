@@ -61,7 +61,7 @@ const FOUNDATION_NOTCH_REMAINDER_FT: f64 = 0.1;
 pub struct BoundaryExteriorConditions {
     /// Site terrain class the local wind factor takes.
     pub terrain: TerrainClass,
-    /// Exterior surface centroid height above grade [m], or the grade wind
+    /// Exterior surface centroid height above grade `[m]`, or the grade wind
     /// reference height for a ground-contact surface.
     pub centroid_height_m: f64,
     /// Terrain power-law wind factor from meteorological wind to the local

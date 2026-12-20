@@ -10,6 +10,9 @@
 //! thermal output), this test validates the *static* construction: zone count,
 //! boundary areas, zone-to-zone connections, RC topology, and capacitances.
 
+#[path = "support/beopt_config.rs"]
+mod beopt_config;
+
 mod tests {
     use std::path::PathBuf;
 
@@ -1529,5 +1532,112 @@ mod tests {
              (combined film regression). Interior film must be convection-only; \
              LWR is handled by the explicit interior exchange module."
         );
+    }
+
+    /// The real BEopt dwelling's two pitched attic roofs reach the thermal
+    /// solver's exterior-surface wiring with the terrain- and
+    /// height-corrected suburban centroid wind factor, the asphalt-shingle
+    /// roughness, and the static baseline film derived from the same weather
+    /// file.
+    #[test]
+    fn beopt_attic_roofs_wire_suburban_centroid_wind_and_roughness() {
+        use hares_core::Dwelling;
+        use hares_envelope::thermal_solver::BoundaryCategory;
+        use hares_physics::film_coefficients::{SurfaceRoughness, ZoneLabel, film_resistances};
+        use hares_physics::infiltration::{TerrainClass, terrain_wind_speed_for_class};
+
+        let unused_csv = std::env::temp_dir().join("beopt_roof_wiring_unused.csv");
+        let config = super::beopt_config::beopt_config(unused_csv);
+        let dwelling = Dwelling::from_config(config).expect("the BEopt dwelling builds");
+        let solver_config = dwelling.thermal_solver().config();
+
+        let mut roofs: Vec<_> = solver_config
+            .exterior_surfaces
+            .iter()
+            .filter(|surface| surface.boundary_category == Some(BoundaryCategory::Roof))
+            .collect();
+        roofs.sort_by(|a, b| a.azimuth_deg.total_cmp(&b.azimuth_deg));
+        assert_eq!(
+            roofs.len(),
+            2,
+            "BEopt has two pitched attic roofs wired as exterior surfaces"
+        );
+        assert_eq!(roofs[0].azimuth_deg, 0.0, "Roof1 North azimuth");
+        assert_eq!(roofs[1].azimuth_deg, 180.0, "Roof2 South azimuth");
+
+        let weather = hares_input::parse_weather(super::beopt_config::beopt_weather_path())
+            .expect("the shared BEopt weather parses");
+        let n = weather.len().max(1) as f64;
+        let avg_wind_m_s = weather.wind_speed_m_s.iter().sum::<f64>() / n;
+        let avg_ambient_c = weather.dry_bulb_c.iter().sum::<f64>() / n;
+        let avg_ground_c = weather.ground_temp_c.iter().sum::<f64>() / n;
+
+        let expected_tilt_deg = f64::atan(6.0 / 12.0).to_degrees();
+        let roof_area_m2 = 670.8204 * 0.092_903_04;
+        // OpenStudio-HPXML `apply_roofs`: wall top plus half the gable rise
+        // at the roof's plan centroid.
+        let roof_centroid_m =
+            2.4384 + 0.5 * f64::sin(expected_tilt_deg.to_radians()) * f64::sqrt(roof_area_m2);
+        let expected_local_wind_factor =
+            terrain_wind_speed_for_class(1.0, TerrainClass::Suburban, roof_centroid_m);
+        assert!(
+            (expected_local_wind_factor - 0.592_357_78).abs() < 1e-8,
+            "suburban roof centroid wind factor must be 0.59235778, got \
+             {expected_local_wind_factor}"
+        );
+
+        let expected_r_film_ext = film_resistances(
+            expected_tilt_deg,
+            ZoneLabel::Attic,
+            ZoneLabel::Outdoor,
+            avg_wind_m_s * expected_local_wind_factor,
+            avg_ground_c,
+            avg_ambient_c,
+            SurfaceRoughness::VeryRough,
+        )
+        .1;
+        let unadjusted_r_film_ext = film_resistances(
+            expected_tilt_deg,
+            ZoneLabel::Attic,
+            ZoneLabel::Outdoor,
+            avg_wind_m_s,
+            avg_ground_c,
+            avg_ambient_c,
+            SurfaceRoughness::VeryRough,
+        )
+        .1;
+
+        for roof in &roofs {
+            assert!(
+                (roof.tilt_deg - expected_tilt_deg).abs() < 1e-12,
+                "roof tilt {} deg must match the 6:12 pitch {expected_tilt_deg} deg",
+                roof.tilt_deg
+            );
+            assert_eq!(
+                roof.local_wind_factor.to_bits(),
+                expected_local_wind_factor.to_bits(),
+                "roof local wind factor must be the suburban centroid factor on bits"
+            );
+            assert_eq!(
+                roof.roughness_factor, 2.17,
+                "asphalt shingles are VeryRough (r_f = 2.17)"
+            );
+            assert_eq!(roof.emissivity, 0.91, "roof emittance");
+            assert_eq!(roof.absorptance, 0.85, "roof solar absorptance");
+            assert!(
+                roof.rad_frac > 0.0 && roof.rad_res_k_w > 0.0,
+                "the attic roof must run the eliminated-skin branch"
+            );
+            assert_eq!(
+                roof.baseline_conductance_w_k.to_bits(),
+                (roof.area_m2 / expected_r_film_ext).to_bits(),
+                "baseline film conductance must come from the local-wind film on bits"
+            );
+            assert!(
+                roof.baseline_conductance_w_k < roof.area_m2 / unadjusted_r_film_ext,
+                "the terrain-corrected baseline conductance must sit below the unadjusted \
+                 met-wind conductance"
+            );
+        }
     }
 }

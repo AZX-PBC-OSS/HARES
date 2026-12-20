@@ -676,6 +676,9 @@ pub fn doe2_is_horizontal(tilt_deg: f64) -> bool {
     libm::cos(tilt_deg.to_radians()).abs() >= 0.98
 }
 
+/// EnergyPlus's inclusive wind-incidence limit for a windward surface [°].
+const DOE2_WINDWARD_INCIDENCE_LIMIT_DEG: f64 = 90.001;
+
 /// DOE-2 MoWITT windward/horizontal forced-convection coefficient [W/(m²·K)].
 ///
 /// `3.26 * V^0.89` (EnergyPlus ConvectionCoefficients.cc
@@ -713,7 +716,8 @@ pub fn doe2_mowitt_leeward_h(wind_speed_m_s: f64) -> f64 {
 /// A horizontal surface (`|cos(tilt)| >= 0.98`) always takes the
 /// windward/horizontal correlation, matching EnergyPlus `Windward`; a
 /// non-horizontal surface takes the windward branch when `windward` and the
-/// leeward branch otherwise.
+/// leeward branch otherwise. The branch helper treats incidence up to 90.001°
+/// as windward, matching EnergyPlus's inclusive boundary tolerance.
 #[inline]
 #[must_use]
 pub fn doe2_mowitt_forced_h(tilt_deg: f64, wind_speed_m_s: f64, windward: bool) -> f64 {
@@ -787,8 +791,9 @@ pub struct ExteriorConvectionCubeRootSample {
     pub h_w_m2_k: f64,
     /// Analytic derivative `dh/d(delta^(1/3))` [W/(m^2*K^(4/3))].
     ///
-    /// Non-finite at `T_surface == T_air` where the natural-convection term's
-    /// cube-root derivative is singular.
+    /// Non-finite at `T_surface == T_air`, where the enhanced and reduced
+    /// one-sided natural-convection slopes can differ and the skin residual's
+    /// Newton step is singular.
     pub dh_d_delta_cuberoot_w_m2_k4_3: f64,
 }
 
@@ -921,12 +926,13 @@ impl ExteriorConvectionPrepared {
 /// A horizontal surface (`|cos(tilt)| >= 0.98`) is always treated as
 /// windward, matching EnergyPlus `Windward`. A non-horizontal surface is
 /// windward when the wind blows toward its outward normal, i.e. the
-/// incidence angle from [`wind_incidence_angle_deg`] is below 90 degrees.
-/// Grazing wind at exactly 90 degrees takes the leeward branch.
+/// incidence angle from [`wind_incidence_angle_deg`] is at most 90.001 degrees.
+/// Grazing wind at exactly 90 degrees therefore takes the windward branch.
 #[inline]
 #[must_use]
 pub fn doe2_surface_is_windward(tilt_deg: f64, azimuth_deg: f64, wind_dir_deg: f64) -> bool {
-    doe2_is_horizontal(tilt_deg) || wind_incidence_angle_deg(azimuth_deg, wind_dir_deg) < 90.0
+    doe2_is_horizontal(tilt_deg)
+        || wind_incidence_angle_deg(azimuth_deg, wind_dir_deg) <= DOE2_WINDWARD_INCIDENCE_LIMIT_DEG
 }
 
 /// Live DOE-2 MoWITT smooth forced convection [W/(m^2*K)] for the current
@@ -964,7 +970,8 @@ pub fn doe2_live_forced_h_for_surface(
     local_wind_factor: f64,
 ) -> f64 {
     let local_wind_speed_m_s = wind_speed_m_s * local_wind_factor;
-    let windward = is_horizontal || wind_incidence_angle_deg(azimuth_deg, wind_dir_deg) < 90.0;
+    let windward = is_horizontal
+        || wind_incidence_angle_deg(azimuth_deg, wind_dir_deg) <= DOE2_WINDWARD_INCIDENCE_LIMIT_DEG;
     if is_horizontal || windward {
         doe2_mowitt_windward_h(local_wind_speed_m_s)
     } else {
@@ -2232,6 +2239,22 @@ mod tests {
             1e-12,
         );
         assert_eq!(doe2_live_forced_h(90.0, 180.0, 180.0, 0.0, 0.5), 0.0);
+    }
+
+    /// EnergyPlus treats the right-angle wind-incidence boundary as windward
+    /// (with its 0.001 degree tolerance), not as leeward.
+    #[test]
+    fn grazing_wind_at_the_windward_boundary_uses_the_windward_branch() {
+        let wind = 4.0_f64;
+        let expected = doe2_mowitt_windward_h(wind);
+        assert!(doe2_surface_is_windward(90.0, 180.0, 90.0));
+        assert!(doe2_surface_is_windward(90.0, 180.0, 89.999));
+        assert_approx(
+            doe2_live_forced_h(90.0, 180.0, 90.0, wind, 1.0),
+            expected,
+            1e-12,
+        );
+        assert!(!doe2_surface_is_windward(90.0, 180.0, 89.998));
     }
 
     /// The live exterior composition matches the analytic TARP + MoWITT

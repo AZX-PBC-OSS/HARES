@@ -19,7 +19,8 @@ pub struct ScalarSample {
     pub derivative: f64,
 }
 
-/// A certified solve outcome from [`safeguarded_newton_with_stats`].
+/// A certified solve outcome from [`safeguarded_newton_with_stats`] or
+/// [`safeguarded_newton_with_stats_early_certification`].
 ///
 /// `root` is the returned iterate. `iterations` counts the loop iterations
 /// (and therefore interior residual evaluations) performed after the endpoint
@@ -89,9 +90,10 @@ const MAX_NON_HALVING_ITERS: u32 = 10;
 /// current estimate, narrows the sign-change bracket to the side that still
 /// straddles the root, and takes a Newton step when it lands strictly inside
 /// the updated bracket and continues to contract. When a Newton step is
-/// within `0.5 * x_tol`, the kernel takes a certification step of
-/// `0.5 * x_tol` (or one ULP) across the root to enclose it within `x_tol`
-/// in a single extra evaluation on one-sided convex or concave curves.
+/// sub-ULP (`x - dx == x`), or stalls while already within `0.5 * x_tol`, the
+/// kernel takes a certification step of `0.5 * x_tol` (or one ULP) across the
+/// root to enclose it within `x_tol` in a single extra evaluation on one-sided
+/// convex or concave curves.
 /// When a Newton step is unusable, fails to contract, fails a certification
 /// step, or leaves the bracket un-halved across consecutive iterations, the
 /// kernel falls back to bisection with backoff so worst-case progress remains
@@ -121,16 +123,16 @@ pub fn safeguarded_newton<F>(
 where
     F: Fn(f64) -> ScalarSample,
 {
-    safeguarded_newton_with_stats(lo, hi, initial, x_tol, max_iter, eval)
+    safeguarded_newton_impl::<F, false>(lo, hi, initial, x_tol, max_iter, eval)
         .map(|outcome| outcome.root)
 }
 
 /// [`safeguarded_newton`] returning iteration count and the certified bracket
 /// width and residual alongside the root.
 ///
-/// The root is bit-for-bit identical to [`safeguarded_newton`]: both call this
-/// kernel. The signature stays allocation-free and keeps the same convergence
-/// and failure contract.
+/// The root is bit-for-bit identical to [`safeguarded_newton`]: both call the
+/// polishing kernel. The signature stays allocation-free and keeps the same
+/// convergence and failure contract.
 ///
 /// # Errors
 ///
@@ -139,6 +141,49 @@ where
 /// [`ScalarSolveError::NoSignChange`], or [`ScalarSolveError::IterationLimit`].
 #[inline]
 pub fn safeguarded_newton_with_stats<F>(
+    lo: f64,
+    hi: f64,
+    initial: f64,
+    x_tol: f64,
+    max_iter: u32,
+    eval: F,
+) -> Result<ScalarSolveOutcome, ScalarSolveError>
+where
+    F: Fn(f64) -> ScalarSample,
+{
+    safeguarded_newton_impl::<F, false>(lo, hi, initial, x_tol, max_iter, eval)
+}
+
+/// [`safeguarded_newton_with_stats`] with early interior bracket certification.
+///
+/// When a Newton step already falls within `0.5 * x_tol` of the estimate, this
+/// variant takes the certification step immediately instead of waiting for a
+/// sub-ULP Newton step or a stall. Warm-started callers use it to close a
+/// near-root solve in one extra evaluation; the result obeys the same
+/// `x_tol` bracket certificate and failure contract as [`safeguarded_newton`].
+///
+/// # Errors
+///
+/// Same as [`safeguarded_newton`]: [`ScalarSolveError::InvalidBracket`],
+/// [`ScalarSolveError::NonFiniteEvaluation`],
+/// [`ScalarSolveError::NoSignChange`], or [`ScalarSolveError::IterationLimit`].
+#[inline]
+pub fn safeguarded_newton_with_stats_early_certification<F>(
+    lo: f64,
+    hi: f64,
+    initial: f64,
+    x_tol: f64,
+    max_iter: u32,
+    eval: F,
+) -> Result<ScalarSolveOutcome, ScalarSolveError>
+where
+    F: Fn(f64) -> ScalarSample,
+{
+    safeguarded_newton_impl::<F, true>(lo, hi, initial, x_tol, max_iter, eval)
+}
+
+#[inline]
+fn safeguarded_newton_impl<F, const EARLY_CERTIFICATION: bool>(
     lo: f64,
     hi: f64,
     initial: f64,
@@ -308,14 +353,19 @@ where
         }
         let stalled = slow_steps >= 3 || iters_since_halving >= MAX_NON_HALVING_ITERS;
 
-        // One-step interior bracket certification: once the Newton step is
-        // inside `0.5 * x_tol`, step `0.5 * x_tol` (at least 1 ULP) across the
-        // root to certify a `<= x_tol` bracket in one evaluation. This closes
-        // a warm-started solve in one certification step rather than waiting
-        // for the non-halving watchdog while Newton creeps between adjacent
-        // floats. If the certification step does not cross the root, the
-        // next iteration forces bisection, so the shortcut stays fail closed.
-        if points_inward && abs_step <= half_tol {
+        // One-step interior bracket certification: once the Newton step reaches
+        // machine precision (`newton == x`) or stalls while inside `0.5 * x_tol`
+        // (residual noise floor), step `0.5 * x_tol` (at least 1 ULP) across
+        // the root to certify a `<= x_tol` bracket in one evaluation without
+        // stalling on one-sided curves or cutting off a polishing Newton step.
+        // Warm-started callers opt into certifying as soon as the step is
+        // inside `0.5 * x_tol`, closing the solve in one extra evaluation.
+        let certify_now = if EARLY_CERTIFICATION {
+            abs_step <= half_tol
+        } else {
+            newton == x || (abs_step <= half_tol && stalled)
+        };
+        if points_inward && certify_now {
             let cert_x = if updated_lo {
                 (lo + half_tol).max(lo.next_up())
             } else {
@@ -733,6 +783,46 @@ mod tests {
             Err(ScalarSolveError::IterationLimit)
         );
     }
+    #[test]
+    fn default_solver_polishes_past_a_half_tolerance_newton_step() {
+        let expected = 2.0_f64.sqrt();
+        let sample = |x: f64| ScalarSample {
+            residual: x * x - 2.0,
+            derivative: 2.0 * x,
+        };
+        let direct = safeguarded_newton(0.0, 2.0, expected + 2e-11, 1e-10, 64, sample).unwrap();
+        let stats =
+            safeguarded_newton_with_stats(0.0, 2.0, expected + 2e-11, 1e-10, 64, sample).unwrap();
+        assert_eq!(stats.root.to_bits(), direct.to_bits());
+        assert!(
+            (direct - expected).abs() <= 1e-14,
+            "a Newton step inside half tolerance must keep polishing, got {direct} for {expected}"
+        );
+    }
+
+    #[test]
+    fn early_certification_closes_a_near_root_solve_within_tolerance() {
+        let expected = 2.0_f64.sqrt();
+        let outcome = safeguarded_newton_with_stats_early_certification(
+            0.0,
+            2.0,
+            expected + 2e-11,
+            1e-10,
+            64,
+            |x| ScalarSample {
+                residual: x * x - 2.0,
+                derivative: 2.0 * x,
+            },
+        )
+        .unwrap();
+        assert!(outcome.bracket_width <= 1e-10);
+        assert!(
+            (outcome.root - expected).abs() <= 1e-10,
+            "early certification must stay inside x_tol, got {} for {expected}",
+            outcome.root
+        );
+    }
+
     #[test]
     fn stats_report_root_iterations_certified_bracket_and_residual() {
         let sample = |x: f64| ScalarSample {

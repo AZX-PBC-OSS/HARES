@@ -469,11 +469,20 @@ pub struct ThermalSolver {
     zone_temps_buf: Vec<(ZoneId, f64)>,
     latent_pairs_buf: Vec<(ZoneId, f64)>,
     custom_payload_buf: Vec<f64>,
-    /// Per-surface linearised exterior LWR coupling data for semi-implicit
-    /// integration: `(state_idx, input_idx, h_rad_w_k, t_eff_c)`.
+    /// Per-surface exterior semi-implicit coupling data:
+    /// `(state_idx, input_idx, coupling_w_k, effective_temp_c)`.
     ///
-    /// Populated by `apply_exterior_longwave_inputs_iterative` for surfaces
-    /// with `rad_frac == 0` (no exterior film resistance in the RC network).
+    /// Populated by `apply_exterior_longwave_inputs_iterative` from two
+    /// mutually exclusive exterior-surface sources, at most one entry per
+    /// surface so the pre-allocated capacity covers a full step:
+    /// - `rad_frac == 0` surfaces: the linearised T⁴ radiative conductance
+    ///   `h_rad` and its effective radiative temperature `T_eff`.
+    /// - eliminated-skin `rad_frac > 0` surfaces above the feedback-gain
+    ///   threshold: the positive damping conductance `-dF_injected/dT_node`
+    ///   linearised around the previous node temperature, which adds a
+    ///   zero-at-fixed-point relaxation while the explicit injection in `u`
+    ///   stays unchanged.
+    ///
     /// Consumed by `build_coupling`, which adds semi-implicit coupling entries
     /// to `coupling_buf`.
     ///
@@ -964,6 +973,7 @@ impl ThermalSolver {
     /// Usable only where the borrow ends before a `&mut self` field access;
     /// the step and solve sites bind the match locally instead so the field
     /// borrows stay disjoint from the scratch buffers.
+    #[cfg(test)]
     fn model_for_step(&self) -> &StateSpaceModel {
         match self.active_flow_model {
             Some(idx) => {
@@ -1869,7 +1879,18 @@ impl ThermalSolver {
                 floor_buoyancy_by_diagnostic[diagnostic_index] = Some(surface_idx);
             }
         }
-        let coupling_buf = Vec::with_capacity(env.zones.len());
+        let coupling_capacity = env
+            .zones
+            .len()
+            .saturating_mul(n_states)
+            .saturating_add(config.exterior_surfaces.len())
+            .saturating_add(
+                config
+                    .interior_convection_injections
+                    .len()
+                    .saturating_mul(2),
+            );
+        let coupling_buf = Vec::with_capacity(coupling_capacity);
         let last_coupling = Vec::new();
         let latent_buf = HashMap::new();
         let exterior_surface_temps =
@@ -2269,6 +2290,9 @@ impl ThermalSolver {
     /// from. Called only from the prepare phase's build; a fresh
     /// evaluation on any other path never stages.
     fn stage_env_cache(&mut self, env: &EnvironmentState) {
+        // Staging starts a new capture: until the environment half completes,
+        // the previous payload must not be reusable under the new identity.
+        self.env_cache_valid = false;
         self.env_cache.identity.capture(env);
         let cache = &mut self.env_cache;
         if cache.x.len() == self.x.len() {
@@ -2446,6 +2470,11 @@ impl ThermalSolver {
             }
             self.env_cache_valid = capture_env;
         } else {
+            // A miss starts a fresh evaluation. The previous capture's input
+            // vector is not enough on a later retry: this pass clears and
+            // rebuilds the exterior coupling buffer, and a failure can leave
+            // that buffer cleared while x and the warm start are unchanged.
+            self.env_cache_valid = false;
             // Counted once per evaluation: an ordinary step evaluates the
             // half once (the prepare capture) and the integrate build
             // reuses it; the count is the deduplication's instrument. The
@@ -4797,6 +4826,81 @@ mod tests {
             (t_next - expected).abs() < 1e-9,
             "implicit infiltration mismatch: t_next={t_next:.12}, expected={expected:.12}"
         );
+    }
+
+    /// A multi-state infiltration step applies the heat transfer through the
+    /// full zone-input response column: the zone-air row keeps the implicit
+    /// damping entry and the coupled mass row receives a zero-damping
+    /// forcing entry, and a snapshot carrying those entries restores.
+    #[test]
+    fn infiltration_coupling_spreads_the_input_column_response_and_snapshots() {
+        let env = env_for_temp(20.0, 5.0);
+        let c_air = 129_262.0;
+        let c_mass = 1.0e6;
+        let g_film = 300.0;
+        let a_c = DMatrix::from_row_slice(
+            2,
+            2,
+            &[
+                -g_film / c_air,
+                g_film / c_air,
+                g_film / c_mass,
+                -g_film / c_mass,
+            ],
+        );
+        let b_c = DMatrix::from_row_slice(2, 2, &[0.0, 1.0 / c_air, 0.0, 0.0]);
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            outdoor_temp_input_indices: vec![0],
+            c_zone_j_k: HashMap::from([(ZoneId(1), c_air)]),
+            ..Default::default()
+        };
+        let config = ThermalSolverConfig {
+            infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver =
+            ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0).expect("tests solver");
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        solver.prepare_inputs(&ports, &env).expect("prepare");
+
+        let zone_damping = solver
+            .coupling_buf
+            .iter()
+            .filter(|&&(idx, d, _)| idx == 0 && d > 0.0)
+            .count();
+        let mass_forcing = solver
+            .coupling_buf
+            .iter()
+            .filter(|&&(idx, d, forcing)| idx == 1 && d == 0.0 && forcing != 0.0)
+            .count();
+        assert_eq!(
+            zone_damping, 1,
+            "the zone-air row carries the implicit damping"
+        );
+        assert_eq!(
+            mass_forcing, 1,
+            "the coupled mass row carries the input-column forcing"
+        );
+
+        let snapshot = solver.snapshot_state();
+        let mut restored = solver.clone();
+        restored.x.fill(0.0);
+        restored
+            .restore_state(&snapshot)
+            .expect("a snapshot with zero-damping input-column entries restores");
+        assert_eq!(restored.last_coupling, snapshot.last_coupling);
     }
 
     /// ASHRAE wind+stack infiltration with a warm zone and cold outdoor must
@@ -10171,8 +10275,8 @@ mod tests {
             // Finite, but no envelope temperature implies it: the solve
             // overflows to an infinite capacity.
             (vec![(0, 0.1, f64::MAX)], "last_coupling[0]"),
-            // A forcing with no implicit coefficient to carry it.
-            (vec![(0, 0.0, 1.0)], "last_coupling[0]"),
+            // A zero-damping explicit entry still has to be bounded.
+            (vec![(0, 0.0, 1.0e5)], "last_coupling[0]"),
             // Each coupling finite; together they overflow the divisor.
             (
                 vec![(0, f64::MAX, 0.0), (0, f64::MAX, 0.0)],
@@ -12793,6 +12897,58 @@ mod tests {
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>(),
             "windward and leeward directions must change the exterior convection input"
+        );
+    }
+
+    /// A failed environment rebuild must invalidate the older capture: the
+    /// failed pass clears the direct-node coupling buffer before returning,
+    /// so adopting the older input capture on retry would omit that coupling.
+    #[test]
+    fn failed_environment_rebuild_does_not_reuse_an_uncoupled_capture() {
+        let env = env_cache_env();
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let direct_node_only = |env: &EnvironmentState| {
+            let mut solver = env_cache_solver(env);
+            solver.config.exterior_surfaces.truncate(1);
+            solver.prepared_exterior_surfaces.truncate(1);
+            solver.exterior_surface_temps.truncate(1);
+            solver.ext_temps_save_buf.truncate(1);
+            let info = &mut solver.config.exterior_surfaces[0];
+            info.rad_frac = 0.0;
+            info.rad_res_k_w = 0.0;
+            solver.prepared_exterior_surfaces[0] =
+                super::longwave::PreparedExteriorSurface::new(info, false);
+            solver
+        };
+        let mut solver = direct_node_only(&env);
+        solver.prepare_inputs(&ports, &env).unwrap();
+
+        let mut invalid_env = env.clone();
+        invalid_env.weather.wind_speed_m_s = f64::NAN;
+        let mut failed_out = DomainUpdate::empty(hares_types::THERMAL);
+        solver
+            .integrate(&ports, &invalid_env, &mut failed_out)
+            .expect_err("non-finite wind must fail the environment rebuild");
+
+        let mut retried_out = DomainUpdate::empty(hares_types::THERMAL);
+        solver
+            .integrate(&ports, &env, &mut retried_out)
+            .expect("the corrected environment must retry successfully");
+        let mut reference = direct_node_only(&env);
+        let expected_out = reference
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .expect("the fresh reference solve succeeds");
+        assert_eq!(
+            solver.last_coupling, reference.last_coupling,
+            "the retry must restore the direct-node coupling cleared by the failed rebuild"
+        );
+        assert_eq!(
+            retried_out.zone_temperatures_c[0].1.to_bits(),
+            expected_out.zone_temperatures_c[0].1.to_bits(),
+            "the retry must restore both the captured inputs and their direct-node coupling"
         );
     }
 

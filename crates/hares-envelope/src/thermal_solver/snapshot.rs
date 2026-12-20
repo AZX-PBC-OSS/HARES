@@ -108,14 +108,15 @@ pub struct ThermalSnapshot {
     pub natural_ventilation_open_fraction_override: Option<f64>,
 }
 
-/// Every coupling's forcing is its implicit coefficient `d` times a
+/// A positive coupling's forcing is its implicit coefficient `d` times a
 /// reference temperature: `d·(T_drive + x_i)` for infiltration and exterior
 /// longwave, `d·T_other` for interior convection, each term an envelope
 /// temperature [°C]. A restored coupling whose implied reference
 /// `|forcing| / d` exceeds this bound cannot come from envelope
 /// temperatures and drives the coupled solve toward overflow; within it,
 /// the coupled update `(forcing − d·x_i)/(1 + d)` stays within the
-/// reference and state magnitudes.
+/// reference and state magnitudes. Zero-damping input-column forcing has no
+/// implied reference temperature and is instead bounded directly.
 const MAX_COUPLING_REFERENCE_TEMPERATURE_C: f64 = 1.0e4;
 
 /// Validate and canonicalize an operable-window open-fraction override: a
@@ -296,16 +297,28 @@ impl ThermalSolver {
         let n = self.x.len();
         let mut d_agg = DVector::<f64>::zeros(n);
         for (i, &(state_idx, d, forcing)) in couplings.iter().enumerate() {
+            // A positive coefficient damps its state and carries its
+            // temperature-scaled forcing (`|forcing| <= d × T_ref`). A
+            // zero-coefficient entry is an explicit input-column forcing
+            // onto another state row (the multi-state response of an
+            // infiltration heat transfer); it is valid when the forcing
+            // itself is bounded.
+            let forcing_bound = if d == 0.0 {
+                MAX_COUPLING_REFERENCE_TEMPERATURE_C
+            } else {
+                d * MAX_COUPLING_REFERENCE_TEMPERATURE_C
+            };
             let in_range = state_idx < n
                 && d.is_finite()
                 && d >= 0.0
                 && forcing.is_finite()
-                && forcing.abs() <= d * MAX_COUPLING_REFERENCE_TEMPERATURE_C;
+                && forcing.abs() <= forcing_bound;
             if !in_range {
                 return Err(invalid(format!(
                     "last_coupling[{i}] = ({state_idx}, {d}, {forcing}): the state index \
                      must be below {n}, the coefficient d finite and non-negative, and \
-                     |forcing| at most d × {MAX_COUPLING_REFERENCE_TEMPERATURE_C} °C"
+                     |forcing| at most {MAX_COUPLING_REFERENCE_TEMPERATURE_C} °C \
+                     (scaled by d when d > 0)"
                 )));
             }
             d_agg[state_idx] += d;

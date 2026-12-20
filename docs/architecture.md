@@ -523,7 +523,7 @@ The `ThermalSolver::resolve()` method builds the input vector `u[k]` from multip
 
 1. **Outdoor boundary conditions** -- dry-bulb temperature, ground temperature
 2. **Exterior solar gains** -- per-surface absorbed solar (Perez tilted irradiance x absorptance x area)
-3. **Exterior longwave radiation** -- live DOE-2 convection and an allocation-free safeguarded-Newton exterior skin solve in the signed cube-root coordinate, with explicit direct-node convection deltas
+3. **Exterior longwave radiation** -- live DOE-2 convection and an allocation-free safeguarded-Newton exterior skin solve in the signed cube-root coordinate, with zero-at-fixed-point semi-implicit damping of the state-dependent exterior skin flux
 4. **Interior longwave radiation** -- linearized radiative exchange: `h_r = 4·epsilon·sigma·T_avg³`
 5. **Window transmitted solar** -- beam + diffuse with EnergyPlus IAM correction per glazing
 6. **Infiltration & ventilation** -- ASHRAE wind-stack model, ELA, or ACH method; HRV/ERV recovery

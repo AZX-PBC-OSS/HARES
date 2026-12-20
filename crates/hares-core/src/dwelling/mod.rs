@@ -22853,9 +22853,10 @@ latent_gain_fraction = 0.08
     }
 
     /// The tolerance test's candidate is the heavyweight free-float pair's
-    /// 900FF: a day's temperature residual lies in (0.4, 0.5] (the day-8
-    /// daily-min residual 0.426), so the looser tolerance stops one day
-    /// earlier. The measured day counts are pinned exactly.
+    /// 900FF: a day's temperature residual lies in (0.4, 0.5] (the day-7
+    /// daily-max residual 0.408 and daily-min residual 0.484), so the looser
+    /// tolerance stops one day earlier. The measured day counts are pinned
+    /// exactly.
     #[test]
     fn warmup_tolerance_changes_days_run() {
         let bestest_days = |temperature_tolerance_c: f64| {
@@ -22889,12 +22890,12 @@ latent_gain_fraction = 0.08
         let days_at_05 = bestest_days(0.5);
         let days_at_04 = bestest_days(0.4);
         assert_eq!(
-            days_at_05, 8,
-            "the temperature tolerance 0.5 accepts the day-8 residuals (dmax 0.359, dmin 0.426)"
+            days_at_05, 7,
+            "the temperature tolerance 0.5 accepts the day-7 residuals (dmax 0.408, dmin 0.484)"
         );
         assert_eq!(
-            days_at_04, 9,
-            "the default 0.4 rejects the day-8 daily-min residual 0.426 and runs one more day"
+            days_at_04, 8,
+            "the default 0.4 rejects the day-7 daily-min residual 0.484 and runs one more day"
         );
         assert!(
             days_at_05 < days_at_04,

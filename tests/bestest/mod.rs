@@ -147,65 +147,65 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
         // Case 600
-        ("600", AnnualHeatingLoadKwh) => 0x40afa06dd04bbc44,
-        ("600", AnnualCoolingLoadKwh) => 0x40b78d2174f37f34,
-        ("600", AnnualHeatingEnergyKwh) => 0x40afa06dd04bbc44,
-        ("600", PeakZoneTempC) => 0x40426d2d42a127d8,
+        ("600", AnnualHeatingLoadKwh) => 0x40b2feeaeb1da42d,
+        ("600", AnnualCoolingLoadKwh) => 0x40b650926ad7a45f,
+        ("600", AnnualHeatingEnergyKwh) => 0x40b2feeaeb1da42d,
+        ("600", PeakZoneTempC) => 0x40428c4550de210d,
         ("600", MinZoneTempC) => 0x4034144c1bb33e38,
         // Case 900
-        ("900", AnnualHeatingLoadKwh) => 0x409317e782b3acca,
-        ("900", AnnualCoolingLoadKwh) => 0x40a6322b0ca687e4,
-        ("900", AnnualHeatingEnergyKwh) => 0x409317e782b3acca,
-        ("900", PeakZoneTempC) => 0x403fa43e6f7e191e,
+        ("900", AnnualHeatingLoadKwh) => 0x409e46dbb7608f39,
+        ("900", AnnualCoolingLoadKwh) => 0x40a2af119abde072,
+        ("900", AnnualHeatingEnergyKwh) => 0x409e46dbb7608f39,
+        ("900", PeakZoneTempC) => 0x403efbfdc81fccd5,
         ("900", MinZoneTempC) => 0x4033ff15b70131a0,
         // Case 600FF
         ("600FF", AnnualHeatingLoadKwh) => 0x0000000000000000,
         ("600FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
         ("600FF", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("600FF", PeakZoneTempC) => 0x4052bdbf6255293d,
-        ("600FF", MinZoneTempC) => 0xc029931b5100f125,
+        ("600FF", PeakZoneTempC) => 0x40522186c45d9b4d,
+        ("600FF", MinZoneTempC) => 0xc02b64bbacde891a,
         // Case 900FF
         ("900FF", AnnualHeatingLoadKwh) => 0x0000000000000000,
         ("900FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
         ("900FF", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("900FF", PeakZoneTempC) => 0x4048012e78e9dcae,
-        ("900FF", MinZoneTempC) => 0x40061fd101b989e0,
+        ("900FF", PeakZoneTempC) => 0x4046d6634994abd5,
+        ("900FF", MinZoneTempC) => 0xbfd11afc987dd38e,
         // Case 640
-        ("640", AnnualHeatingLoadKwh) => 0x40a3cb0436eb27a7,
-        ("640", AnnualCoolingLoadKwh) => 0x40b6c7f6745482c6,
-        ("640", AnnualHeatingEnergyKwh) => 0x40a3cb0436eb27a7,
-        ("640", PeakZoneTempC) => 0x404317d22801e6f9,
-        ("640", MinZoneTempC) => 0x402430a8ff8d5115,
+        ("640", AnnualHeatingLoadKwh) => 0x40a8408ee722d5a7,
+        ("640", AnnualCoolingLoadKwh) => 0x40b5a45e106a3b3a,
+        ("640", AnnualHeatingEnergyKwh) => 0x40a8408ee722d5a7,
+        ("640", PeakZoneTempC) => 0x404271066cb20d72,
+        ("640", MinZoneTempC) => 0x402430a8ff8d5116,
         // Case 650
         ("650", AnnualHeatingLoadKwh) => 0x0000000000000000,
-        ("650", AnnualCoolingLoadKwh) => 0x40b3a8e74b8f886c,
+        ("650", AnnualCoolingLoadKwh) => 0x40b30955059af632,
         ("650", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("650", PeakZoneTempC) => 0x404357e9051f3303,
-        ("650", MinZoneTempC) => 0xc02f460f2533c9f7,
+        ("650", PeakZoneTempC) => 0x40437503ba6e832e,
+        ("650", MinZoneTempC) => 0xc02f53f55bc13d22,
         // Case 950
         ("950", AnnualHeatingLoadKwh) => 0x0000000000000000,
-        ("950", AnnualCoolingLoadKwh) => 0x408848cd42d5719a,
+        ("950", AnnualCoolingLoadKwh) => 0x408885b9f1e2fede,
         ("950", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("950", PeakZoneTempC) => 0x4041111dc049f3b4,
-        ("950", MinZoneTempC) => 0xc029a4aeefb5a140,
+        ("950", PeakZoneTempC) => 0x40411d336ee0f62c,
+        ("950", MinZoneTempC) => 0xc029f8a79cb3d501,
         // Case 195
-        ("195", AnnualHeatingLoadKwh) => 0x40adbbefd2f0cca5,
-        ("195", AnnualCoolingLoadKwh) => 0x40855cd62583dbed,
-        ("195", AnnualHeatingEnergyKwh) => 0x40adbbefd2f0cca5,
-        ("195", PeakZoneTempC) => 0x4034000000000003,
-        ("195", MinZoneTempC) => 0x4033fffffffffffd,
+        ("195", AnnualHeatingLoadKwh) => 0x40adbdb776dd52f0,
+        ("195", AnnualCoolingLoadKwh) => 0x40855c052ca404a8,
+        ("195", AnnualHeatingEnergyKwh) => 0x40adbdb776dd52f0,
+        ("195", PeakZoneTempC) => 0x4034000000000002,
+        ("195", MinZoneTempC) => 0x4033fffffffffffe,
         // Case 395
-        ("395", AnnualHeatingLoadKwh) => 0x40b1a7dac4063600,
-        ("395", AnnualCoolingLoadKwh) => 0x4020ceb93f0b463e,
-        ("395", AnnualHeatingEnergyKwh) => 0x40b1a7dac4063600,
-        ("395", PeakZoneTempC) => 0x403c4385a282bbfc,
-        ("395", MinZoneTempC) => 0x4033fffffffffffe,
+        ("395", AnnualHeatingLoadKwh) => 0x40b1a9bf0b1085cf,
+        ("395", AnnualCoolingLoadKwh) => 0x4020e3288af3603f,
+        ("395", AnnualHeatingEnergyKwh) => 0x40b1a9bf0b1085cf,
+        ("395", PeakZoneTempC) => 0x403c2e2c1a3a8bd3,
+        ("395", MinZoneTempC) => 0x4033fffffffffffd,
         // Case 920
-        ("920", AnnualHeatingLoadKwh) => 0x40a7ad2187b5e17d,
-        ("920", AnnualCoolingLoadKwh) => 0x40a7cd78b084846f,
-        ("920", AnnualHeatingEnergyKwh) => 0x40a7ad2187b5e17d,
-        ("920", PeakZoneTempC) => 0x404000293a28d6cd,
-        ("920", MinZoneTempC) => 0x4033fc9c0c12e5f8,
+        ("920", AnnualHeatingLoadKwh) => 0x40af421d1157b34a,
+        ("920", AnnualCoolingLoadKwh) => 0x40a5c304967b7d55,
+        ("920", AnnualHeatingEnergyKwh) => 0x40af421d1157b34a,
+        ("920", PeakZoneTempC) => 0x40400d5baf90c2da,
+        ("920", MinZoneTempC) => 0x4033fc9c0c12e5f6,
         _ => return None,
     })
 }
@@ -312,40 +312,73 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// (70.1 kWh over the ceiling; baseline added), 600FF peak 73.26 → 74.96
 /// (6.56 K over) and min -11.95 → -12.79 (in band), 900FF peak 47.00 →
 /// 48.01 (2.01 K over) and min 2.765 → 2.766 (0.57 K over).
+/// The inclusive 90.001 degree EnergyPlus windward-incidence boundary then
+/// moves the grazing-wind cases to 600 heating 4048.6 and cooling 6027.7,
+/// 640 heating energy 2533.9, 920 heating 3031.4 and cooling 3046.0, 195
+/// heating 3806.6 and cooling 683.2, 395 heating 4519.9 and cooling 8.58,
+/// 900 heating 1222.5 and cooling 2840.0, 650 cooling 5031.1, 950 cooling
+/// 776.9, 600FF peak 74.97 and min -12.7873, and 900FF peak 48.008 and min
+/// 2.7650. These are the same live-convection physics with the reference's
+/// inclusive right-angle branch, not a band or tolerance change.
+///
+/// Re-measured 2026-12-20 (the input-column infiltration coupling): the
+/// infiltration heat transfer now applies its full `B_eff` input-column
+/// discrete response to every coupled state, not only the zone-air row's
+/// diagonal entry. The old diagonal-only entry under-injected the
+/// infiltration heat into the coupled mass at the BESTEST timestep, so
+/// restoring the physical heat transfer raises heating loads and lowers
+/// cooling loads: 600 heating 4050.4 -> 4862.9 (over the ceiling) and
+/// cooling 6027.4 -> 5712.6 (in band), 640 heating energy 2534.8 ->
+/// 3104.3 (over the ceiling) and cooling 5829.7 -> 5540.4 (in band), 650
+/// cooling 5031.1 -> 4873.3 (IN BAND, baseline withdrawn), 900 heating
+/// 1222.5 -> 1937.7 (over the ceiling) and cooling 2840.0 -> 2391.5
+/// (IN BAND), 600FF peak 74.97 -> 72.52 and min -12.79 -> -13.70 (in
+/// band), 900FF peak 48.01 -> 45.67 (IN BAND, baseline withdrawn) and min
+/// 2.765 -> -0.267 (under the floor), 920 heating 3031.4 -> 4001.1 (over
+/// the ceiling) and cooling 3046.0 -> 2785.5 (in band), 950 cooling
+/// 776.9 -> 784.7 (further over the ceiling). The windowless in-depth
+/// controls 195 and 395 are bitwise unchanged at both commits. This is
+/// the corrected infiltration heat transfer, not a band or tolerance
+/// change.
 fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
-        // 600: heating IN BAND (4048.2 in [3993, 4504]). Cooling IN BAND
-        // (6029.1 in [5432, 6162]); both moved with dynamic exterior
-        // convection and stay inside their bands.
-        // 640: heating energy IN BAND (2533.5 in [2403, 2682]); no baseline.
-        // 650: cooling 5032.9 vs band 4186-4945 (87.9 kWh over the ceiling)
-        // on dynamic exterior convection; heating stays exactly zero.
-        ("650", AnnualCoolingLoadKwh) => 5032.903497,
-        // 195: heating 3806.0 vs band 3951-4217 (145.0 kWh under the floor)
-        // on dynamic exterior convection; cooling 683.6 stays in band.
-        ("195", AnnualHeatingLoadKwh) => 3805.968406,
+        // 600: heating 4862.9 vs band 3993-4504 (358.9 kWh over the
+        // ceiling) on the corrected input-column infiltration heat; cooling
+        // 5712.6 stays in band.
+        ("600", AnnualHeatingLoadKwh) => 4862.917650,
+        // 640: heating energy 3104.3 vs band 2403-2682 (422.3 kWh over the
+        // ceiling) on the corrected input-column infiltration heat.
+        ("640", AnnualHeatingEnergyKwh) => 3104.279107,
+        // 650: cooling now IN BAND (4873.3 in 4186-4945) after the
+        // corrected infiltration heat; heating stays exactly zero.
+        // 195: heating 3806.6 vs band 3951-4217 (144.4 kWh under the floor)
+        // on dynamic exterior convection; cooling 683.2 stays in band.
+        ("195", AnnualHeatingLoadKwh) => 3806.625340,
         // 395: heating 4519.9 vs band 4565-5145 (45.1 kWh under the floor;
-        // cooling 8.53 in [4, 21]). The in-depth emittance-0.9 row carries
+        // cooling 8.58 in [4, 21]). The in-depth emittance-0.9 row carries
         // the modeling-choice aggregate the function doc names, now reduced
         // by the exterior-convection correction.
-        ("395", AnnualHeatingLoadKwh) => 4519.879280,
-        // 900: heating 1222.0 vs band 1379-1814 (157.0 kWh under the floor)
-        // and cooling 2841.1 vs band 2267-2714 (127.1 kWh over the ceiling),
-        // both on dynamic exterior convection of the concrete walls and slab.
-        ("900", AnnualHeatingLoadKwh) => 1221.976085,
-        ("900", AnnualCoolingLoadKwh) => 2841.084081,
-        // 600FF: peak vs band 62.4-68.4 (min in band: strict). Dynamic
-        // exterior convection lifts the free-float peak to 74.96, 6.56 K over.
-        ("600FF", PeakZoneTempC) => 74.964806,
-        // 900FF: peak 48.01 vs band 43.3-46.0 (2.01 K over) and min 2.766 vs
-        // 0.6-2.2 (0.57 K over), both moved by dynamic exterior convection on
-        // the heavyweight envelope.
-        ("900FF", PeakZoneTempC) => 48.009231,
-        ("900FF", MinZoneTempC) => 2.765535,
-        // 950: cooling 777.1 vs band 586-707 (70.1 kWh over the ceiling) on
-        // dynamic exterior convection; heating stays exactly zero.
-        ("950", AnnualCoolingLoadKwh) => 777.100225,
+        ("395", AnnualHeatingLoadKwh) => 4519.877762,
+        // 900: heating 1937.7 vs band 1379-1814 (123.7 kWh over the ceiling)
+        // on the corrected input-column infiltration heat; cooling 2391.5
+        // stays in band.
+        ("900", AnnualHeatingLoadKwh) => 1937.714567,
+        // 920: heating 4001.1 vs band 2956-3607 (394.1 kWh over the ceiling)
+        // on the corrected input-column infiltration heat; cooling 2785.5
+        // stays in band.
+        ("920", AnnualHeatingLoadKwh) => 4001.056773,
+        // 600FF: peak 72.52 vs band 62.4-68.4 (min -13.70 in band: strict);
+        // the corrected infiltration heat lowers the peak from 74.97.
+        ("600FF", PeakZoneTempC) => 72.523851,
+        // 900FF: peak now IN BAND (45.67 in 43.3-46.0); min -0.267 vs band
+        // 0.6-2.2 (0.867 K under the floor) after the corrected infiltration
+        // heat on the heavyweight envelope.
+        ("900FF", MinZoneTempC) => -0.267272,
+        // 950: cooling 784.7 vs band 586-707 (77.7 kWh over the ceiling) on
+        // the corrected input-column infiltration heat; heating stays exactly
+        // zero.
+        ("950", AnnualCoolingLoadKwh) => 784.715793,
         _ => return None,
     })
 }

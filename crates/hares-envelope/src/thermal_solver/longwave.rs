@@ -5,7 +5,7 @@
 //! the current state vector `x` plus exterior surface temperature warm-starts.
 
 use hares_types::{EnvironmentState, HaresError};
-use nalgebra::DVector;
+use nalgebra::{DMatrix, DVector};
 
 use crate::longwave_radiation::{
     CELSIUS_TO_KELVIN, ExteriorSurface, InteriorSurface, STEFAN_BOLTZMANN, beta_factor,
@@ -19,7 +19,9 @@ use hares_physics::film_coefficients::{
 use hares_physics::film_coefficients::{
     doe2_exterior_convection_and_derivative, doe2_live_forced_h,
 };
-use hares_physics::scalar_solver::{ScalarSample, safeguarded_newton_with_stats};
+use hares_physics::scalar_solver::{
+    ScalarSample, safeguarded_newton_with_stats_early_certification,
+};
 
 use super::ThermalSolver;
 
@@ -31,6 +33,12 @@ const SKIN_SOLVE_MAX_TEMP_C: f64 = 200.0;
 const SKIN_SOLVE_X_TOL_K: f64 = 1e-10;
 /// Iteration budget for the exterior-skin safeguarded-Newton solve.
 const SKIN_SOLVE_MAX_ITER: u32 = 64;
+/// Minimum dimensionless explicit feedback gain `H * b` (`H` in W/K, `b` the
+/// injection-column state response in K/W) at which the semi-implicit damping
+/// coupling is materialized. Gains below this are safely inside the explicit
+/// stability region; leaving them on the explicit path avoids adding coupling
+/// work to ordinary surface solves.
+const SKIN_DAMPING_COUPLING_THRESHOLD: f64 = 0.15;
 
 /// Signed cube root computed deterministically from the value's own bits:
 /// a quartic mantissa seed plus two Newton steps, with `libm::cbrt` only for
@@ -211,9 +219,8 @@ impl PreparedExteriorSurface {
     }
 }
 
-/// Evaluated exterior-skin balance point, carrying the surface convection
-/// coefficient and net longwave flux so a certified root reuses its already
-/// computed fluxes without a second evaluation.
+/// Evaluated exterior-skin balance point, carrying the net longwave and total
+/// fluxes so a certified root reuses them without a second evaluation.
 #[derive(Debug, Clone, Copy)]
 struct SkinBalancePoint {
     residual: f64,
@@ -302,6 +309,56 @@ impl SkinBalance {
 fn bracket_straddles_zero(residual_a: f64, residual_b: f64) -> bool {
     let opposite_signs = ((residual_a.to_bits() ^ residual_b.to_bits()) & (1_u64 << 63)) != 0;
     opposite_signs | (residual_a == 0.0) | (residual_b == 0.0)
+}
+
+/// Damping conductance `-dF_injected/dT_node` of the eliminated-skin flux at
+/// the solved skin temperature, recovered from the residual derivative with
+/// respect to the cube-root coordinate (no extra balance evaluation).
+/// Linearising the injected flux into this conductance keeps the exterior-skin
+/// feedback linearly implicit, so a small-capacitance outer node cannot
+/// oscillate at long timesteps. Returns zero when the derivative is singular
+/// (for example at the zero-difference cube-root crossing).
+#[inline(always)]
+fn skin_flux_damping(
+    y: f64,
+    residual_derivative: f64,
+    rad_frac: f64,
+    rad_res_k_w: f64,
+    b_eff: &DMatrix<f64>,
+    state_index: usize,
+    input_index: usize,
+) -> f64 {
+    // Conservative static gate: `(1 - 3y^2/f')` is below one, so a surface
+    // whose dimensionless feedback gain cannot reach the threshold from the
+    // solved derivative alone is rejected before the derivative arithmetic.
+    let injection_response_k_w = b_eff[(state_index, input_index)];
+    if rad_frac <= 0.0
+        || rad_res_k_w <= 0.0
+        || injection_response_k_w <= 0.0
+        || rad_frac * rad_frac * injection_response_k_w
+            <= SKIN_DAMPING_COUPLING_THRESHOLD * rad_res_k_w
+    {
+        return 0.0;
+    }
+    let d_t_surface_d_y = 3.0 * y * y;
+    if d_t_surface_d_y <= 0.0
+        || residual_derivative <= d_t_surface_d_y
+        || !residual_derivative.is_finite()
+    {
+        return 0.0;
+    }
+    let numerator = rad_frac * rad_frac * (residual_derivative - d_t_surface_d_y);
+    let denominator = rad_res_k_w * residual_derivative;
+    // Gate the division behind the dimensionless feedback-gain threshold.
+    if numerator * injection_response_k_w <= SKIN_DAMPING_COUPLING_THRESHOLD * denominator {
+        return 0.0;
+    }
+    let damping = numerator / denominator;
+    if damping.is_finite() && damping > 0.0 {
+        damping
+    } else {
+        0.0
+    }
 }
 
 /// Certified exterior-skin solve outcome, with the bracket width carried in
@@ -515,6 +572,48 @@ fn try_local_skin_certified_solve(
     try_local_tolerance_bracket(balance, c2_y, c2_f, c2_f.derivative, bounds, iterations)
 }
 
+/// Rare full-bracket safeguarded-Newton fallback for the exterior-skin solve.
+/// Kept out of line and cold so the local certified fast path stays compact
+/// for the transient hot path.
+#[cold]
+#[inline(never)]
+fn full_bracket_skin_solve(
+    balance: &SkinBalance,
+    skin_y_lo: f64,
+    skin_y_hi: f64,
+    y_guess: f64,
+    skin_x_tol_y: f64,
+    skin_max_slope: f64,
+    prior_iterations: u32,
+) -> Result<SkinSolveOutcome, hares_physics::scalar_solver::ScalarSolveError> {
+    let eval_full = |y: f64| -> ScalarSample {
+        let point = balance.sample(y);
+        ScalarSample {
+            residual: point.residual,
+            derivative: point.derivative,
+        }
+    };
+    let outcome = safeguarded_newton_with_stats_early_certification(
+        skin_y_lo,
+        skin_y_hi,
+        y_guess,
+        skin_x_tol_y,
+        SKIN_SOLVE_MAX_ITER,
+        eval_full,
+    )?;
+    let point = balance.sample(outcome.root);
+    Ok(SkinSolveOutcome {
+        root: outcome.root,
+        iterations: prior_iterations + outcome.iterations,
+        bracket_width_k: outcome.bracket_width * skin_max_slope,
+        residual: outcome.residual,
+        t_surface_c: point.t_surface_c,
+        injected_w: point.qd_total_w * balance.rad_frac,
+        q_lw_w: point.q_lw_w,
+        point,
+    })
+}
+
 /// Solves the exterior-skin balance with the local certified fast path first,
 /// falling back to the full bracketed safeguarded-Newton kernel on any miss.
 #[inline(always)]
@@ -539,32 +638,219 @@ fn solve_exterior_skin(
     ) {
         return Ok(outcome);
     }
-    let eval_full = |y: f64| -> ScalarSample {
-        let point = balance.sample(y);
-        ScalarSample {
-            residual: point.residual,
-            derivative: point.derivative,
-        }
-    };
-    let outcome = safeguarded_newton_with_stats(
+    full_bracket_skin_solve(
+        balance,
         skin_y_lo,
         skin_y_hi,
         y_guess,
         skin_x_tol_y,
-        SKIN_SOLVE_MAX_ITER,
-        eval_full,
-    )?;
-    let point = balance.sample(outcome.root);
-    Ok(SkinSolveOutcome {
-        root: outcome.root,
-        iterations: iterations + outcome.iterations,
-        bracket_width_k: outcome.bracket_width * skin_max_slope,
-        residual: outcome.residual,
-        t_surface_c: point.t_surface_c,
-        injected_w: point.qd_total_w * balance.rad_frac,
-        q_lw_w: point.q_lw_w,
-        point,
-    })
+        skin_max_slope,
+        iterations,
+    )
+}
+
+/// Cold error constructor for a non-finite wind input on the exterior
+/// longwave pass; kept out of line so the hot surface loop stays compact.
+#[cold]
+#[inline(never)]
+fn non_finite_wind_error(
+    rad_frac: f64,
+    surface_id: u32,
+    wind_speed_m_s: f64,
+    wind_dir_deg: f64,
+) -> HaresError {
+    let (surface_label, solve_path) = if rad_frac > 0.0 {
+        ("exterior skin", "safeguarded-Newton skin")
+    } else {
+        ("exterior surface", "direct-node")
+    };
+    HaresError::Envelope(format!(
+        "{surface_label} {surface_id} {solve_path} live convection received non-finite \
+         wind input (wind_speed={wind_speed_m_s} m/s, wind_dir={wind_dir_deg} deg)"
+    ))
+}
+
+/// Cold error constructor for a non-finite direct-node convection delta;
+/// kept out of line so the hot surface loop stays compact.
+#[cold]
+#[inline(never)]
+fn non_finite_convection_error(
+    surface_id: u32,
+    wind_speed_m_s: f64,
+    wind_dir_deg: f64,
+    t_node_c: f64,
+    t_ext: f64,
+    h_live: f64,
+    baseline_conductance_w_k: f64,
+) -> HaresError {
+    HaresError::Envelope(format!(
+        "exterior surface {surface_id} live convection produced non-finite heat input \
+         (wind_speed={wind_speed_m_s} m/s, wind_dir={wind_dir_deg} deg, t_node={t_node_c} C, \
+         t_air={t_ext} C, h_live={h_live} W/(m2 K), \
+         baseline_conductance={baseline_conductance_w_k} W/K)"
+    ))
+}
+
+/// Cold warning for a window exterior film below the natural-convection floor.
+#[cold]
+#[inline(never)]
+fn warn_window_h_out_fallback(surface_id: u32, h_out_w_m2_k: f64) {
+    tracing::warn!(
+        surface_id,
+        h_out_w_m2_k,
+        "window exterior film coefficient {h_out_w_m2_k:?} is below the \
+         1.0 W/(m²·K) natural convection floor; using ASHRAE conventional fallback \
+         ({H_OUT_ASHRAE_PEAK} W/(m²·K))."
+    );
+}
+
+/// Resolved eliminated-skin point used by the per-surface pass: the cached
+/// point on a hit, or the fresh solve on a miss, with the observe-gated
+/// diagnostics the caller folds into its per-step maxima.
+#[derive(Debug, Clone, Copy)]
+struct EliminatedSkinPoint {
+    root: f64,
+    t_surface_c: f64,
+    injected_w: f64,
+    q_lw_w: f64,
+    derivative: f64,
+    #[cfg(feature = "observe")]
+    iterations: u32,
+    #[cfg(feature = "observe")]
+    bracket_width_k: f64,
+    #[cfg(feature = "observe")]
+    residual: f64,
+}
+
+/// Per-step environment and solve-bracket scalars shared by every
+/// eliminated-skin surface in one exterior longwave pass.
+#[derive(Debug, Clone, Copy)]
+struct SkinStepEnv {
+    t_ext_c: f64,
+    t_sky_valid: bool,
+    t_air_k4: f64,
+    t_sky_eff_k4: f64,
+    wind_speed_m_s: f64,
+    wind_dir_deg: f64,
+    skin_y_lo: f64,
+    skin_y_hi: f64,
+    skin_x_tol_y: f64,
+    skin_max_slope: f64,
+}
+
+/// Solves one eliminated-skin surface from scratch when its cached point does
+/// not match the current environment, then records the fresh cache entry.
+/// Kept out of line so the per-surface cache-hit loop stays compact inside
+/// `build_input_vector`; only the cache-miss path pays the call.
+#[inline(never)]
+fn solve_eliminated_skin_miss(
+    info: &super::config::ExteriorSurfaceInfo,
+    prep: &mut PreparedExteriorSurface,
+    env_key: SkinPointEnvKey,
+    step: &SkinStepEnv,
+    solar_w: f64,
+    t_node_c: f64,
+    warm_surface_temp_c: f64,
+) -> Result<SkinSolveOutcome, HaresError> {
+    let e_factor = prep.e_factor;
+    let air_temp_c = step.t_ext_c;
+    // Incoming LWR (environment → surface), independent of surface temp.
+    let h_lwr_inj = if !step.t_sky_valid {
+        e_factor * step.t_air_k4
+    } else {
+        e_factor * ((1.0 - prep.beta_f_sky) * step.t_air_k4 + prep.beta_f_sky * step.t_sky_eff_k4)
+    };
+
+    // Initial surface temperature estimate from linear interpolation.
+    let t_surf_init = info.rad_frac * t_node_c + (1.0 - info.rad_frac) * air_temp_c;
+
+    // Live DOE-2 convection recomputed at the solved skin temperature.
+    // The elevated exterior-skin balance is
+    //
+    //   f(T_s) = T_s - t_surf_init
+    //            - (Q_solar + Q_lwr(T_s) + DeltaQ_conv(T_s)) * rad_res
+    //
+    // with DeltaQ_conv(T_s) = (G_live(T_s) - G_base) * (T_air - T_s),
+    // which corrects the static baseline film already in the A-matrix
+    // without rebuilding any matrix. Solving in the signed cube-root
+    // coordinate `y = cbrt(T_s - T_air)` keeps the same balance while
+    // removing the per-iteration cube root from the hot loop.
+    let rad_res_k_w = info.rad_res_k_w;
+    let area_m2 = info.area_m2;
+    let g_base = prep.baseline_conductance_w_k;
+    let forced_smooth_h = prep.live_forced_h(step.wind_speed_m_s, step.wind_dir_deg);
+    let convection = prep.convection_base.with_forced_smooth_h(forced_smooth_h);
+    let y_guess = fast_signed_cbrt(warm_surface_temp_c - air_temp_c);
+    let cached_guess_point = prep
+        .skin_cached_point
+        .as_ref()
+        .filter(|cached| {
+            cached.env_key.air_temp_bits == env_key.air_temp_bits
+                && cached.env_key.sky_temp_bits == env_key.sky_temp_bits
+                && cached.env_key.solar_w_bits == env_key.solar_w_bits
+                && cached.env_key.wind_speed_bits == env_key.wind_speed_bits
+                && cached.env_key.wind_dir_bits == env_key.wind_dir_bits
+                && cached.y.to_bits() == y_guess.to_bits()
+        })
+        .map(|cached| {
+            let residual =
+                cached.point.t_surface_c - t_surf_init - cached.point.qd_total_w * rad_res_k_w;
+            SkinBalancePoint {
+                residual,
+                ..cached.point
+            }
+        });
+    let balance = SkinBalance {
+        h_lwr_inj,
+        e_factor,
+        solar_w,
+        rad_frac: info.rad_frac,
+        rad_res_k_w,
+        area_m2,
+        g_base,
+        air_temp_c,
+        t_surf_init,
+        convection,
+    };
+    let outcome = solve_exterior_skin(
+        &balance,
+        step.skin_y_lo,
+        step.skin_y_hi,
+        y_guess,
+        step.skin_x_tol_y,
+        step.skin_max_slope,
+        cached_guess_point,
+    )
+    .map_err(|err| {
+        HaresError::Envelope(format!(
+            "exterior skin {} safeguarded-Newton solve failed: {err} \
+             (bracket [{SKIN_SOLVE_MIN_TEMP_C}, {SKIN_SOLVE_MAX_TEMP_C}] C, \
+             x_tol={SKIN_SOLVE_X_TOL_K} K, max_iter={SKIN_SOLVE_MAX_ITER}, \
+             t_node={t_node_c:.3} C, t_air={air_temp_c:.3} C, \
+             wind_speed={} m/s, wind_dir={} deg, \
+             t_init={t_surf_init:.3} C, solar={solar_w:.3} W, \
+             rad_res={rad_res_k_w:.6} K/W, area={area_m2:.3} m2)",
+            info.surface_id, step.wind_speed_m_s, step.wind_dir_deg
+        ))
+    })?;
+    prep.skin_cached_point =
+        if outcome.point.derivative.is_finite() && outcome.point.derivative != 0.0 {
+            Some(SkinCachedPoint {
+                env_key,
+                y: outcome.root,
+                point: SkinBalancePoint {
+                    residual: outcome.residual,
+                    ..outcome.point
+                },
+                #[cfg(feature = "observe")]
+                bracket_width_k: outcome.bracket_width_k,
+                #[cfg(feature = "observe")]
+                iterations: outcome.iterations,
+            })
+        } else {
+            None
+        };
+    Ok(outcome)
 }
 
 impl ThermalSolver {
@@ -634,10 +920,6 @@ impl ThermalSolver {
             self.skin_max_slope = skin_max_slope;
             self.skin_x_tol_y = SKIN_SOLVE_X_TOL_K / (2.0 * skin_max_slope);
         }
-        let skin_y_lo = self.skin_y_lo;
-        let skin_y_hi = self.skin_y_hi;
-        let skin_max_slope = self.skin_max_slope;
-        let skin_x_tol_y = self.skin_x_tol_y;
         #[cfg(feature = "observe")]
         {
             // Per-step solver diagnostics describe THIS step's skin solves.
@@ -698,14 +980,7 @@ impl ThermalSolver {
                 let h_out = if info.h_out_w_m2_k >= 1.0 {
                     info.h_out_w_m2_k
                 } else {
-                    tracing::warn!(
-                        surface_id = info.surface_id,
-                        h_out_w_m2_k = info.h_out_w_m2_k,
-                        "window exterior film coefficient {:?} is below the \
-                         1.0 W/(m²·K) natural convection floor; \
-                         using ASHRAE conventional fallback ({H_OUT_ASHRAE_PEAK} W/(m²·K)).",
-                        info.h_out_w_m2_k
-                    );
+                    warn_window_h_out_fallback(info.surface_id, info.h_out_w_m2_k);
                     H_OUT_ASHRAE_PEAK
                 };
 
@@ -743,16 +1018,12 @@ impl ThermalSolver {
             }
 
             if !wind_speed_m_s.is_finite() || !wind_dir_deg.is_finite() {
-                let (surface_label, solve_path) = if info.rad_frac > 0.0 {
-                    ("exterior skin", "safeguarded-Newton skin")
-                } else {
-                    ("exterior surface", "direct-node")
-                };
-                return Err(HaresError::Envelope(format!(
-                    "{surface_label} {} {solve_path} live convection received non-finite \
-                     wind input (wind_speed={} m/s, wind_dir={} deg)",
-                    info.surface_id, wind_speed_m_s, wind_dir_deg
-                )));
+                return Err(non_finite_wind_error(
+                    info.rad_frac,
+                    info.surface_id,
+                    wind_speed_m_s,
+                    wind_dir_deg,
+                ));
             }
 
             // ── Simple (non-iterative) branch: rad_frac == 0 ────────────────
@@ -850,18 +1121,15 @@ impl ThermalSolver {
                 let delta_g = h_live * info.area_m2 - prep.baseline_conductance_w_k;
                 let delta_q_conv_w = delta_g * (t_ext - t_node_c);
                 if !delta_q_conv_w.is_finite() {
-                    return Err(HaresError::Envelope(format!(
-                        "exterior surface {} live convection produced non-finite heat input \
-                         (wind_speed={} m/s, wind_dir={} deg, t_node={} C, t_air={} C, \
-                         h_live={} W/(m2 K), baseline_conductance={} W/K)",
+                    return Err(non_finite_convection_error(
                         info.surface_id,
                         wind_speed_m_s,
                         wind_dir_deg,
                         t_node_c,
                         t_ext,
                         h_live,
-                        prep.baseline_conductance_w_k
-                    )));
+                        prep.baseline_conductance_w_k,
+                    ));
                 }
                 u[info.input_index] += delta_q_conv_w;
 
@@ -903,7 +1171,6 @@ impl ThermalSolver {
             // the fraction of the net flux that reaches the RC node. `rad_res`
             // is the exact parallel form, deliberately divergent from OCHRE's
             // bare film (docs/alignment/DIVERGENCES.md).
-            let e_factor = prep.e_factor;
             let t_node_c = self.x[info.state_index];
 
             if !t_node_c.is_finite() {
@@ -935,160 +1202,91 @@ impl ThermalSolver {
                 t_node_bits,
                 warm_temp_bits: warm_surface_temp_c.to_bits(),
             };
-            let (
-                _y_root,
-                t_surf,
-                injected,
-                q_lw,
-                _diag_iterations,
-                _diag_bracket_width_k,
-                _diag_residual,
-            ) = if let Some(cached) = prep.skin_cached_point.as_ref()
-                && cached.env_key.matches(&env_key)
-            {
-                let cached_iterations;
-                let cached_bracket_width_k;
-                #[cfg(feature = "observe")]
-                {
-                    cached_iterations = cached.iterations;
-                    cached_bracket_width_k = cached.bracket_width_k;
+            let point = match prep.skin_cached_point.as_ref() {
+                Some(cached) if cached.env_key.matches(&env_key) => EliminatedSkinPoint {
+                    root: cached.y,
+                    t_surface_c: cached.point.t_surface_c,
+                    injected_w: cached.point.qd_total_w * info.rad_frac,
+                    q_lw_w: cached.point.q_lw_w,
+                    derivative: cached.point.derivative,
+                    #[cfg(feature = "observe")]
+                    iterations: cached.iterations,
+                    #[cfg(feature = "observe")]
+                    bracket_width_k: cached.bracket_width_k,
+                    #[cfg(feature = "observe")]
+                    residual: cached.point.residual,
+                },
+                _ => {
+                    let outcome = solve_eliminated_skin_miss(
+                        info,
+                        prep,
+                        env_key,
+                        &SkinStepEnv {
+                            t_ext_c: t_ext,
+                            t_sky_valid,
+                            t_air_k4,
+                            t_sky_eff_k4,
+                            wind_speed_m_s,
+                            wind_dir_deg,
+                            skin_y_lo: self.skin_y_lo,
+                            skin_y_hi: self.skin_y_hi,
+                            skin_x_tol_y: self.skin_x_tol_y,
+                            skin_max_slope: self.skin_max_slope,
+                        },
+                        solar_w,
+                        t_node_c,
+                        warm_surface_temp_c,
+                    )?;
+                    EliminatedSkinPoint {
+                        root: outcome.root,
+                        t_surface_c: outcome.t_surface_c,
+                        injected_w: outcome.injected_w,
+                        q_lw_w: outcome.q_lw_w,
+                        derivative: outcome.point.derivative,
+                        #[cfg(feature = "observe")]
+                        iterations: outcome.iterations,
+                        #[cfg(feature = "observe")]
+                        bracket_width_k: outcome.bracket_width_k,
+                        #[cfg(feature = "observe")]
+                        residual: outcome.residual,
+                    }
                 }
-                #[cfg(not(feature = "observe"))]
-                {
-                    cached_iterations = 0;
-                    cached_bracket_width_k = 0.0;
-                }
-                (
-                    cached.y,
-                    cached.point.t_surface_c,
-                    cached.point.qd_total_w * info.rad_frac,
-                    cached.point.q_lw_w,
-                    cached_iterations,
-                    cached_bracket_width_k,
-                    cached.point.residual,
-                )
-            } else {
-                // Incoming LWR (environment → surface), independent of surface temp.
-                let h_lwr_inj = if !t_sky_valid {
-                    e_factor * t_air_k4
-                } else {
-                    e_factor * ((1.0 - prep.beta_f_sky) * t_air_k4 + prep.beta_f_sky * t_sky_eff_k4)
-                };
-
-                // Initial surface temperature estimate from linear interpolation.
-                let t_surf_init = info.rad_frac * t_node_c + (1.0 - info.rad_frac) * t_ext;
-
-                // Live DOE-2 convection recomputed at the solved skin temperature.
-                // The elevated exterior-skin balance is
-                //
-                //   f(T_s) = T_s - t_surf_init
-                //            - (Q_solar + Q_lwr(T_s) + DeltaQ_conv(T_s)) * rad_res
-                //
-                // with DeltaQ_conv(T_s) = (G_live(T_s) - G_base) * (T_air - T_s),
-                // which corrects the static baseline film already in the A-matrix
-                // without rebuilding any matrix. Solving in the signed cube-root
-                // coordinate `y = cbrt(T_s - T_air)` keeps the same balance while
-                // removing the per-iteration cube root from the hot loop.
-                let air_temp_c = t_ext;
-                let rad_res_k_w = info.rad_res_k_w;
-                let area_m2 = info.area_m2;
-                let g_base = prep.baseline_conductance_w_k;
-                let forced_smooth_h = prep.live_forced_h(wind_speed_m_s, wind_dir_deg);
-                let convection = prep.convection_base.with_forced_smooth_h(forced_smooth_h);
-                let y_guess = fast_signed_cbrt(warm_surface_temp_c - air_temp_c);
-                let cached_guess_point = prep
-                    .skin_cached_point
-                    .as_ref()
-                    .filter(|cached| {
-                        cached.env_key.air_temp_bits == env_key.air_temp_bits
-                            && cached.env_key.sky_temp_bits == env_key.sky_temp_bits
-                            && cached.env_key.solar_w_bits == env_key.solar_w_bits
-                            && cached.env_key.wind_speed_bits == env_key.wind_speed_bits
-                            && cached.env_key.wind_dir_bits == env_key.wind_dir_bits
-                            && cached.y.to_bits() == y_guess.to_bits()
-                    })
-                    .map(|cached| {
-                        let residual = cached.point.t_surface_c
-                            - t_surf_init
-                            - cached.point.qd_total_w * rad_res_k_w;
-                        SkinBalancePoint {
-                            residual,
-                            ..cached.point
-                        }
-                    });
-                let balance = SkinBalance {
-                    h_lwr_inj,
-                    e_factor,
-                    solar_w,
-                    rad_frac: info.rad_frac,
-                    rad_res_k_w,
-                    area_m2,
-                    g_base,
-                    air_temp_c,
-                    t_surf_init,
-                    convection,
-                };
-                let outcome = solve_exterior_skin(
-                    &balance,
-                    skin_y_lo,
-                    skin_y_hi,
-                    y_guess,
-                    skin_x_tol_y,
-                    skin_max_slope,
-                    cached_guess_point,
-                )
-                .map_err(|err| {
-                    HaresError::Envelope(format!(
-                        "exterior skin {} safeguarded-Newton solve failed: {err} \
-                         (bracket [{SKIN_SOLVE_MIN_TEMP_C}, {SKIN_SOLVE_MAX_TEMP_C}] C, \
-                         x_tol={SKIN_SOLVE_X_TOL_K} K, max_iter={SKIN_SOLVE_MAX_ITER}, \
-                         t_node={t_node_c:.3} C, t_air={air_temp_c:.3} C, \
-                         wind_speed={wind_speed_m_s} m/s, wind_dir={wind_dir_deg} deg, \
-                         t_init={t_surf_init:.3} C, solar={solar_w:.3} W, \
-                         rad_res={rad_res_k_w:.6} K/W, area={area_m2:.3} m2)",
-                        info.surface_id
-                    ))
-                })?;
-                prep.skin_cached_point =
-                    if outcome.point.derivative.is_finite() && outcome.point.derivative != 0.0 {
-                        Some(SkinCachedPoint {
-                            env_key,
-                            y: outcome.root,
-                            point: SkinBalancePoint {
-                                residual: outcome.residual,
-                                ..outcome.point
-                            },
-                            #[cfg(feature = "observe")]
-                            bracket_width_k: outcome.bracket_width_k,
-                            #[cfg(feature = "observe")]
-                            iterations: outcome.iterations,
-                        })
-                    } else {
-                        None
-                    };
-                (
-                    outcome.root,
-                    outcome.t_surface_c,
-                    outcome.injected_w,
-                    outcome.q_lw_w,
-                    outcome.iterations,
-                    outcome.bracket_width_k,
-                    outcome.residual,
-                )
             };
 
-            self.exterior_surface_temps[i] = t_surf;
-            u[info.input_index] += injected;
+            self.exterior_surface_temps[i] = point.t_surface_c;
+            u[info.input_index] += point.injected_w;
+
+            // Unified semi-implicit damping check across cache hits and misses:
+            // linearise positive state-dependent skin feedback into the
+            // coupling diagonal and leave sub-threshold solves on the explicit
+            // path.
+            let skin_damping = skin_flux_damping(
+                point.root,
+                point.derivative,
+                info.rad_frac,
+                info.rad_res_k_w,
+                self.model.b_eff(),
+                info.state_index,
+                info.input_index,
+            );
+            if skin_damping > 0.0 {
+                self.lwr_coupling_buf.push((
+                    info.state_index,
+                    info.input_index,
+                    skin_damping,
+                    t_node_c,
+                ));
+            }
 
             #[cfg(feature = "observe")]
             {
                 self.skin_solver_iterations = self
                     .skin_solver_iterations
-                    .saturating_add(u64::from(_diag_iterations));
-                if _diag_bracket_width_k > self.max_skin_bracket_k {
-                    self.max_skin_bracket_k = _diag_bracket_width_k;
+                    .saturating_add(u64::from(point.iterations));
+                if point.bracket_width_k > self.max_skin_bracket_k {
+                    self.max_skin_bracket_k = point.bracket_width_k;
                 }
-                let residual_k = _diag_residual.abs();
+                let residual_k = point.residual.abs();
                 if residual_k > self.max_skin_residual_k {
                     self.max_skin_residual_k = residual_k;
                 }
@@ -1098,7 +1296,7 @@ impl ThermalSolver {
             // Gain" / "Ext. LWR Gain"): the absorbed solar and the net LWR
             // at the skin, not the rad_frac-scaled injected share.
             self.opaque_exterior_solar_w += solar_w;
-            self.opaque_exterior_lwr_w += q_lw;
+            self.opaque_exterior_lwr_w += point.q_lw_w;
 
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
             self.ext_surface_diag_buf
@@ -1106,9 +1304,9 @@ impl ThermalSolver {
                     surface_id: info.surface_id,
                     category: info.boundary_category,
                     solar_absorbed_w: solar_w,
-                    lwr_gain_w: q_lw,
-                    surface_temp_c: t_surf,
-                    injected_w: injected,
+                    lwr_gain_w: point.q_lw_w,
+                    surface_temp_c: point.t_surface_c,
+                    injected_w: point.injected_w,
                     h_out_computed_w_m2_k: 0.0,
                     h_out_effective_w_m2_k: 0.0,
                     h_out_fallback_triggered: false,
@@ -2502,6 +2700,39 @@ mod tests {
             solver.snapshot_state(),
             control.snapshot_state(),
             "a corrected retry must match the clean post-step state"
+        );
+    }
+
+    /// A failed solve after a successful prepare must invalidate the earlier
+    /// environment capture. Otherwise an identical retry can adopt the prior
+    /// weather's inputs instead of failing closed again. The failure must be
+    /// finite: non-finite weather never satisfies the bitwise identity check.
+    #[test]
+    fn failed_skin_solve_invalidates_previous_environment_capture() {
+        let ports = hares_types::PortSlots::default();
+        let valid_env = iterative_wall_env(-15.0, -30.0);
+        let mut solver = iterative_wall_solver(&valid_env);
+        solver
+            .prepare_inputs(&ports, &valid_env)
+            .expect("the initial valid capture succeeds");
+
+        let mut unbracketable = valid_env.clone();
+        unbracketable.weather.solar_irradiance = vec![hares_types::SurfaceIrradiance {
+            surface_id: 200,
+            direct_w_m2: 1.0e8,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.4,
+        }];
+        solver
+            .prepare_inputs(&ports, &unbracketable)
+            .expect_err("the finite unbracketable balance must fail");
+        let error = solver
+            .prepare_inputs(&ports, &unbracketable)
+            .expect_err("an identical retry must not reuse the earlier valid capture");
+        assert!(
+            error.to_string().contains("exterior skin 200"),
+            "the retry must report the failing surface, got: {error}"
         );
     }
 

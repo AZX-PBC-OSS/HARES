@@ -1426,8 +1426,10 @@ impl HvacEquipment {
                 .clamp(0.0, 1.0);
             let heat_turn_on = sp.heating_c - hysteresis * (1.0 - offset);
             let cool_turn_on = sp.cooling_c + hysteresis * (1.0 - offset);
-            if zone_temp < heat_turn_on {
-                self.thermostat_fsm.mode = ThermostatMode::Heating;
+            if self.config.equipment_type.is_heating() {
+                if zone_temp < heat_turn_on {
+                    self.thermostat_fsm.mode = ThermostatMode::Heating;
+                }
             } else if zone_temp > cool_turn_on {
                 self.thermostat_fsm.mode = ThermostatMode::Cooling;
             }
@@ -4586,6 +4588,67 @@ mod tests {
         assert!(
             (l - 0.0).abs() < 1e-9,
             "shr=1.5 clamped to 1.0 → latent=0; got {l}"
+        );
+    }
+
+    #[test]
+    fn cooling_only_init_does_not_seed_heating_mode_from_unused_heating_setpoint() {
+        let mut cooler = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let mut config = EquipmentConfig::default();
+        config
+            .test_extras_mut()
+            .insert("heating_setpoint_c".to_string(), 15.0.into());
+        config
+            .test_extras_mut()
+            .insert("cooling_setpoint_c".to_string(), 30.0.into());
+        cooler
+            .init(&config, &env(12.0, 60, 0))
+            .expect("cooler init succeeds");
+        assert_eq!(
+            cooler.thermostat_fsm.mode,
+            ThermostatMode::Deadband,
+            "a cooling-only unit below the ambient heating axis must start in Deadband"
+        );
+
+        let mut furnace = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        furnace
+            .init(&config, &env(12.0, 60, 0))
+            .expect("furnace init succeeds");
+        assert_eq!(
+            furnace.thermostat_fsm.mode,
+            ThermostatMode::Heating,
+            "a heating-only unit below its heating setpoint still starts in Heating"
+        );
+    }
+
+    #[test]
+    fn heating_only_init_does_not_seed_cooling_mode_from_unused_cooling_setpoint() {
+        let mut config = EquipmentConfig::default();
+        config
+            .test_extras_mut()
+            .insert("heating_setpoint_c".to_string(), 15.0.into());
+        config
+            .test_extras_mut()
+            .insert("cooling_setpoint_c".to_string(), 30.0.into());
+
+        let mut furnace = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        furnace
+            .init(&config, &env(32.0, 60, 0))
+            .expect("furnace init succeeds");
+        assert_eq!(
+            furnace.thermostat_fsm.mode,
+            ThermostatMode::Deadband,
+            "a heating-only unit above the ambient cooling axis must start in Deadband"
+        );
+
+        let mut cooler = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        cooler
+            .init(&config, &env(32.0, 60, 0))
+            .expect("cooler init succeeds");
+        assert_eq!(
+            cooler.thermostat_fsm.mode,
+            ThermostatMode::Cooling,
+            "a cooling-only unit above its cooling setpoint still starts in Cooling"
         );
     }
 

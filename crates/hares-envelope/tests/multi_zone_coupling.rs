@@ -8,13 +8,26 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
-use hares_envelope::{
-    InteriorLwrZoneConfig, InteriorSurfaceInfo, OutputMapping, StateSpaceModel, StateSpaceWiring,
-    ThermalSolver, ThermalSolverConfig,
+use hares_envelope::boundary_rc::{
+    BoundaryInput, ExteriorTarget, LayerInput, TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+    ZoneInput, assemble_building_rc, derive_zone_capacitances, skin_rad_coupling,
 };
+use hares_envelope::thermal_solver::{BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod};
+use hares_envelope::{
+    InteriorLwrMethod, InteriorLwrZoneConfig, InteriorSurfaceInfo, OutputMapping, StateSpaceModel,
+    StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+};
+use hares_physics::film_coefficients::{
+    AirFilmBoundaryType, AirFilmFloorOrCeiling, StandardAirFilmBoundary, SurfaceRoughness,
+    ZoneLabel, film_resistances, standard_combined_air_film_r,
+};
+use hares_physics::infiltration::{
+    ShieldingClass, TerrainClass, attic_ela_coefficients, terrain_wind_speed_for_class,
+};
+use hares_physics::units::r_value_ip_to_si;
 use hares_types::{
-    DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
-    ZoneState,
+    DomainSolver, EnvironmentState, GridState, PortSlots, SurfaceIrradiance, ThermalAccumulator,
+    ThermalCategory, WeatherState, ZoneId, ZoneState,
 };
 use nalgebra::DMatrix;
 
@@ -601,4 +614,885 @@ fn oob_input_index_in_radiant_lwr_distribution_does_not_panic() {
         "input vector must still have length 3 after step with OOB surface"
     );
     // No panic == the critical assertion: execution reached this line.
+}
+
+// ---------------------------------------------------------------------------
+// Vented-attic steady state against independent EnergyPlus/ASHRAE balances
+// ---------------------------------------------------------------------------
+
+const ATTIC_ZONE: ZoneId = ZoneId(2);
+
+/// BEopt roof area: 670.8204 ft2.
+const ATTIC_ROOF_AREA_M2: f64 = 670.8204 * 0.092_903_04;
+/// BEopt ceiling area: 1200 ft2.
+const ATTIC_CEILING_AREA_M2: f64 = 1200.0 * 0.092_903_04;
+/// BEopt conditioned volume: 9600 ft3.
+const ATTIC_CONDITIONED_VOLUME_M3: f64 = 9600.0 * 0.028_316_846_592;
+/// Eave height of the 8 ft wall.
+const ATTIC_WALLS_TOP_M: f64 = 2.4384;
+/// Gable rise of the 7.5 ft attic.
+const ATTIC_RISE_M: f64 = 2.286;
+/// Gable-roof attic volume: half the ceiling footprint times the ridge rise.
+const ATTIC_VOLUME_M3: f64 = 0.5 * ATTIC_CEILING_AREA_M2 * ATTIC_RISE_M;
+/// BEopt cooling setpoint: 76 F.
+const ATTIC_TARGET_CONDITIONED_C: f64 = (76.0 - 32.0) * 5.0 / 9.0;
+/// Denver TMY3 EPW 2019-07-15 hour 13 dry-bulb temperature.
+const ATTIC_OUTDOOR_C: f64 = 33.9;
+/// Denver site pressure [Pa].
+const ATTIC_PRESSURE_PA: f64 = 83_600.0;
+/// Denver EPW 2019-07-15 hour 13 humidity ratio from 17% relative humidity.
+const ATTIC_HUMIDITY_RATIO: f64 = 0.006_767;
+/// Denver EPW 2019-07-15 hour 13 wind speed [m/s] and direction [deg].
+const ATTIC_WIND_M_S: f64 = 3.1;
+const ATTIC_WIND_DIR_DEG: f64 = 110.0;
+/// Denver EPW 2019-07-15 hour 13 horizontal infrared irradiance [W/m2].
+const ATTIC_HORIZONTAL_IR_W_M2: f64 = 412.0;
+/// Controlled plane-of-array irradiance on both roof slopes [W/m2].
+const ATTIC_POA_W_M2: f64 = 946.0;
+const ATTIC_ABSORPTANCE: f64 = 0.85;
+const ATTIC_EMISSIVITY: f64 = 0.91;
+/// Attic ventilation SLA from the BEopt descriptor.
+const ATTIC_SLA: f64 = 0.00333;
+/// Annual Denver weather averages feeding the static baseline exterior film.
+const ATTIC_ANNUAL_WIND_M_S: f64 = 3.916_530;
+const ATTIC_ANNUAL_AMBIENT_C: f64 = 10.1;
+const ATTIC_ANNUAL_GROUND_C: f64 = 10.0;
+/// The production 1-minute condition-oracle step, the operating step this
+/// fixture's infiltration balance is checked at.
+const ATTIC_STEP_S: f64 = 60.0;
+/// Hard cap on the steady-state march; well above the fixture's convergence.
+const ATTIC_MAX_STEPS: usize = 100_000;
+
+fn attic_tilt_deg() -> f64 {
+    libm::atan(6.0 / 12.0).to_degrees()
+}
+
+/// OpenStudio-HPXML pitched-roof centroid height above grade: the wall top
+/// plus half the gable rise at the roof's plan centroid.
+fn attic_roof_centroid_m() -> f64 {
+    let tilt = attic_tilt_deg().to_radians();
+    ATTIC_WALLS_TOP_M + 0.5 * libm::sin(tilt) * libm::sqrt(ATTIC_ROOF_AREA_M2)
+}
+
+fn attic_sky_temp_c() -> f64 {
+    const SIGMA: f64 = 5.670_374_419e-8;
+    libm::pow(ATTIC_HORIZONTAL_IR_W_M2 / SIGMA, 0.25) - 273.15
+}
+
+/// Roof material resistance: the BEopt declared assembly R minus the
+/// OpenStudio-HPXML standard combined roof air films.
+fn attic_roof_r_mat_m2_k_w() -> f64 {
+    let tilt_deg = attic_tilt_deg();
+    let standard = standard_combined_air_film_r(StandardAirFilmBoundary {
+        boundary_type: AirFilmBoundaryType::Roof,
+        tilt_deg,
+        floor_or_ceiling: None,
+        exterior_adjacent: true,
+    });
+    r_value_ip_to_si(2.194) - standard
+}
+
+/// Ceiling material resistance: the BEopt declared assembly R minus the
+/// OpenStudio-HPXML standard combined ceiling air films.
+fn attic_ceiling_r_mat_m2_k_w() -> f64 {
+    let standard = standard_combined_air_film_r(StandardAirFilmBoundary {
+        boundary_type: AirFilmBoundaryType::Floor,
+        tilt_deg: 0.0,
+        floor_or_ceiling: Some(AirFilmFloorOrCeiling::Ceiling),
+        exterior_adjacent: false,
+    });
+    r_value_ip_to_si(31.261) - standard
+}
+
+fn attic_env(wind_dir_deg: f64) -> EnvironmentState {
+    let mut env = two_zone_env(
+        ATTIC_TARGET_CONDITIONED_C,
+        ATTIC_OUTDOOR_C + 5.0,
+        ATTIC_OUTDOOR_C,
+    );
+    env.zones[1].volume_m3 = ATTIC_VOLUME_M3;
+    env.zones[0].volume_m3 = ATTIC_CONDITIONED_VOLUME_M3;
+    env.weather.outdoor_humidity_ratio = ATTIC_HUMIDITY_RATIO;
+    env.weather.pressure_kpa = ATTIC_PRESSURE_PA / 1000.0;
+    env.weather.wind_speed_m_s = ATTIC_WIND_M_S;
+    env.weather.wind_dir_deg = wind_dir_deg;
+    env.weather.sky_temp_c = attic_sky_temp_c();
+    env.weather.solar_irradiance = vec![
+        SurfaceIrradiance {
+            surface_id: 10,
+            direct_w_m2: ATTIC_POA_W_M2,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.0,
+        },
+        SurfaceIrradiance {
+            surface_id: 11,
+            direct_w_m2: ATTIC_POA_W_M2,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.0,
+        },
+    ];
+    env
+}
+
+struct AtticSteadyState {
+    t_attic_c: f64,
+    t_conditioned_c: f64,
+}
+
+/// Builds the real assembled 2-zone conditioned + vented-attic network and
+/// marches it to steady state with the conditioned zone held on its cooling
+/// setpoint by `solve_ideal_capacity_for_target`.
+fn run_attic_steady_state(
+    wind_dir_deg: f64,
+    local_wind_factor: f64,
+    roof_azimuths_deg: &[f64],
+    dt_s: f64,
+    use_ela_infiltration: bool,
+) -> AtticSteadyState {
+    run_attic_steady_state_with_conditioned_ach(
+        wind_dir_deg,
+        local_wind_factor,
+        roof_azimuths_deg,
+        dt_s,
+        use_ela_infiltration,
+        0.0,
+    )
+}
+
+fn run_attic_steady_state_with_conditioned_ach(
+    wind_dir_deg: f64,
+    local_wind_factor: f64,
+    roof_azimuths_deg: &[f64],
+    dt_s: f64,
+    use_ela_infiltration: bool,
+    conditioned_ach: f64,
+) -> AtticSteadyState {
+    let tilt_deg = attic_tilt_deg();
+    let r_mat_roof = attic_roof_r_mat_m2_k_w();
+    let r_mat_ceiling = attic_ceiling_r_mat_m2_k_w();
+    let (r_film_roof_int, r_film_roof_ext) = film_resistances(
+        tilt_deg,
+        ZoneLabel::Attic,
+        ZoneLabel::Outdoor,
+        ATTIC_ANNUAL_WIND_M_S * local_wind_factor,
+        ATTIC_ANNUAL_GROUND_C,
+        ATTIC_ANNUAL_AMBIENT_C,
+        SurfaceRoughness::VeryRough,
+    );
+    let (r_film_ceil_attic, r_film_ceil_conditioned) = film_resistances(
+        0.0,
+        ZoneLabel::Attic,
+        ZoneLabel::Conditioned,
+        0.0,
+        ATTIC_ANNUAL_GROUND_C,
+        ATTIC_ANNUAL_AMBIENT_C,
+        SurfaceRoughness::Rough,
+    );
+
+    let zone_caps = derive_zone_capacitances(
+        &[
+            ZoneInput {
+                floor_area_m2: Some(ATTIC_CEILING_AREA_M2),
+                volume_m3: Some(ATTIC_CONDITIONED_VOLUME_M3),
+                temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+            },
+            ZoneInput {
+                floor_area_m2: Some(ATTIC_CEILING_AREA_M2),
+                volume_m3: Some(ATTIC_VOLUME_M3),
+                temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+            },
+        ],
+        ATTIC_PRESSURE_PA,
+    )
+    .expect("attic zone capacitances");
+
+    let roof_layer = LayerInput {
+        thickness_m: 0.10,
+        conductivity_w_m_k: 0.10 / r_mat_roof,
+        density_kg_m3: 500.0,
+        specific_heat_j_kg_k: 1000.0,
+        area_m2: ATTIC_ROOF_AREA_M2,
+    };
+    let ceiling_layer = LayerInput {
+        thickness_m: 0.20,
+        conductivity_w_m_k: 0.20 / r_mat_ceiling,
+        density_kg_m3: 20.0,
+        specific_heat_j_kg_k: 840.0,
+        area_m2: ATTIC_CEILING_AREA_M2,
+    };
+
+    let mut boundaries: Vec<BoundaryInput> = roof_azimuths_deg
+        .iter()
+        .map(|_| BoundaryInput {
+            area_m2: ATTIC_ROOF_AREA_M2,
+            interior_zone_idx: 1,
+            exterior: ExteriorTarget::Outdoor,
+            material_layers: vec![roof_layer.clone()],
+            precomputed_rc: Vec::new(),
+            fallback_r_m2_k_w: 0.0,
+            r_film_interior_m2_k_w: r_film_roof_int,
+            r_film_exterior_m2_k_w: r_film_roof_ext,
+            framing_factor: None,
+            interior_emissivity: 0.9,
+            exterior_emissivity: ATTIC_EMISSIVITY,
+            foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
+            #[cfg(feature = "observe")]
+            used_default_r: false,
+        })
+        .collect();
+    boundaries.push(BoundaryInput {
+        area_m2: ATTIC_CEILING_AREA_M2,
+        interior_zone_idx: 1,
+        exterior: ExteriorTarget::Zone(0),
+        material_layers: vec![ceiling_layer],
+        precomputed_rc: Vec::new(),
+        fallback_r_m2_k_w: 0.0,
+        r_film_interior_m2_k_w: r_film_ceil_attic,
+        r_film_exterior_m2_k_w: r_film_ceil_conditioned,
+        framing_factor: None,
+        interior_emissivity: 0.9,
+        exterior_emissivity: 0.9,
+        foundation_depth_m: 0.0,
+        reported_r_total_m2_k_w: None,
+        #[cfg(feature = "observe")]
+        used_default_r: false,
+    });
+
+    let (rc, diag) = assemble_building_rc(&boundaries, 2, &zone_caps, InteriorLwrMethod::ScriptF)
+        .expect("attic RC assembly");
+
+    let n_states = rc.a_c.nrows();
+    let n_ext = rc.n_ext;
+    let outdoor_col = rc.outdoor_col.expect("outdoor driving column");
+    let zone_state_rows = rc.zone_state_rows.clone();
+    let n_roofs = roof_azimuths_deg.len();
+    let mut b_c = DMatrix::<f64>::zeros(n_states, n_ext + n_roofs + 2);
+    for row in 0..n_states {
+        for col in 0..n_ext {
+            b_c[(row, col)] = rc.b_ext[(row, col)];
+        }
+    }
+
+    let mut surfaces = Vec::with_capacity(n_roofs);
+    for (roof_idx, &azimuth_deg) in roof_azimuths_deg.iter().enumerate() {
+        let outer_node = rc.layer_info[&roof_idx].outer_node;
+        let outer_state_row = rc.node_index[&outer_node];
+        let c_outer = rc.node_capacitances[&outer_node];
+        let injection_col = n_ext + roof_idx;
+        b_c[(outer_state_row, injection_col)] = 1.0 / c_outer;
+        let r_outer_half = diag.boundaries[roof_idx]
+            .r_outer_half_m2_k_w
+            .expect("roof outer half resistance");
+        let coupling = skin_rad_coupling(r_film_roof_ext, r_outer_half, ATTIC_ROOF_AREA_M2)
+            .expect("roof skin coupling");
+        surfaces.push(ExteriorSurfaceInfo {
+            surface_id: 10 + roof_idx as u32,
+            state_index: outer_state_row,
+            input_index: injection_col,
+            area_m2: ATTIC_ROOF_AREA_M2,
+            emissivity: ATTIC_EMISSIVITY,
+            tilt_deg,
+            azimuth_deg,
+            rad_frac: coupling.rad_frac,
+            rad_res_k_w: coupling.rad_res_k_w,
+            local_wind_factor,
+            roughness_factor: SurfaceRoughness::VeryRough.factor(),
+            baseline_conductance_w_k: ATTIC_ROOF_AREA_M2 / r_film_roof_ext,
+            absorptance: ATTIC_ABSORPTANCE,
+            boundary_category: Some(BoundaryCategory::Roof),
+            u_factor_w_m2_k: 0.0,
+            h_out_w_m2_k: 1.0 / r_film_roof_ext,
+            sky_dome_factor: 1.0,
+        });
+    }
+
+    let conditioned_input_col = n_ext + n_roofs;
+    let attic_input_col = conditioned_input_col + 1;
+    b_c[(zone_state_rows[0], conditioned_input_col)] = 1.0 / zone_caps[0];
+    b_c[(zone_state_rows[1], attic_input_col)] = 1.0 / zone_caps[1];
+    let mapping = OutputMapping {
+        output_count: 2,
+        node_to_output: vec![(zone_state_rows[0], 0, 1.0), (zone_state_rows[1], 1, 1.0)],
+        input_to_output: Vec::new(),
+    };
+    let model =
+        StateSpaceModel::from_continuous(&rc.a_c, &b_c, dt_s, &mapping).expect("attic model");
+
+    let mut wiring = StateSpaceWiring::default();
+    wiring.zone_state_indices.insert(ZONE1, zone_state_rows[0]);
+    wiring
+        .zone_state_indices
+        .insert(ATTIC_ZONE, zone_state_rows[1]);
+    wiring.zone_output_indices.insert(ZONE1, 0);
+    wiring.zone_output_indices.insert(ATTIC_ZONE, 1);
+    wiring
+        .zone_sensible_input_indices
+        .insert(ZONE1, conditioned_input_col);
+    wiring
+        .zone_sensible_input_indices
+        .insert(ATTIC_ZONE, attic_input_col);
+    wiring.outdoor_temp_input_indices = vec![outdoor_col];
+    wiring.node_capacitances = rc.node_capacitances.clone();
+
+    let mut infiltration = if use_ela_infiltration {
+        let (stack_coeff, wind_coeff) = attic_ela_coefficients(
+            ATTIC_RISE_M,
+            ATTIC_WALLS_TOP_M,
+            ShieldingClass::Normal,
+            TerrainClass::Suburban,
+        )
+        .expect("attic ELA coefficients");
+        vec![(
+            ATTIC_ZONE,
+            InfiltrationMethod::Ela {
+                ela_m2: ATTIC_SLA * ATTIC_CEILING_AREA_M2,
+                stack_coeff,
+                wind_coeff,
+            },
+        )]
+    } else {
+        Vec::new()
+    };
+    if conditioned_ach > 0.0 {
+        infiltration.push((
+            ZONE1,
+            InfiltrationMethod::Ach {
+                ach: conditioned_ach,
+            },
+        ));
+    }
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        exterior_surfaces: surfaces,
+        infiltration,
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+
+    let mut env = attic_env(wind_dir_deg);
+    env.time_res = chrono::Duration::seconds(dt_s as i64);
+    let mut solver = ThermalSolver::new(
+        model,
+        wiring,
+        config,
+        dt_s,
+        &env,
+        ATTIC_TARGET_CONDITIONED_C,
+    )
+    .expect("attic solver");
+
+    let mut update = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    let mut t_attic_prev = env.zones[1].temperature_c;
+    let mut calm_steps = 0usize;
+    for _ in 0..ATTIC_MAX_STEPS {
+        let passive_ports = PortSlots {
+            thermal: vec![
+                ThermalAccumulator::new(ZONE1),
+                ThermalAccumulator::new(ATTIC_ZONE),
+            ],
+            ..Default::default()
+        };
+        solver
+            .prepare_inputs(&passive_ports, &env)
+            .expect("attic prepare");
+        let capacity_w = solver.solve_ideal_capacity_for_target(ZONE1, ATTIC_TARGET_CONDITIONED_C);
+        let category = if capacity_w > 0.0 {
+            ThermalCategory::HvacHeating
+        } else {
+            ThermalCategory::HvacCooling
+        };
+        let mut conditioned = ThermalAccumulator::new(ZONE1);
+        conditioned.add(capacity_w, 0.0, 0.0, category);
+        let ports = PortSlots {
+            thermal: vec![conditioned, ThermalAccumulator::new(ATTIC_ZONE)],
+            ..Default::default()
+        };
+        solver
+            .integrate(&ports, &env, &mut update)
+            .expect("attic integrate");
+        let zone_temp = |zone: ZoneId| -> f64 {
+            update
+                .zone_temperatures_c
+                .iter()
+                .find(|(id, _)| *id == zone)
+                .map(|(_, t)| *t)
+                .expect("zone temperature present in the update")
+        };
+        let t_conditioned_c = zone_temp(ZONE1);
+        let t_attic_c = zone_temp(ATTIC_ZONE);
+        env.zones[0].temperature_c = t_conditioned_c;
+        env.zones[1].temperature_c = t_attic_c;
+        if (t_attic_c - t_attic_prev).abs() < 1e-9 {
+            calm_steps += 1;
+            if calm_steps >= 5 {
+                return AtticSteadyState {
+                    t_attic_c,
+                    t_conditioned_c,
+                };
+            }
+        } else {
+            calm_steps = 0;
+        }
+        t_attic_prev = t_attic_c;
+    }
+    panic!(
+        "attic steady state did not converge within {ATTIC_MAX_STEPS} steps at dt={dt_s} s \
+         (last attic temperature {t_attic_prev} C)"
+    );
+}
+
+/// Independent primary-equation steady-state model of the attic fixture.
+/// Every expected value is recomputed here from the EnergyPlus/ASHRAE
+/// correlations rather than from the production helpers under test.
+struct AtticBalanceModel {
+    cos_tilt: f64,
+    abs_cos_tilt: f64,
+    f_sky: f64,
+    beta: f64,
+    sky_temp_c: f64,
+    r_mat_roof_m2_k_w: f64,
+    r_film_roof_int_m2_k_w: f64,
+    r_mat_ceiling_m2_k_w: f64,
+    r_film_ceiling_m2_k_w: f64,
+    local_wind_factor: f64,
+    wind_dir_deg: f64,
+    roof_azimuths_deg: Vec<f64>,
+    rho_kg_m3: f64,
+    stack_coeff: f64,
+    wind_coeff: f64,
+    ela_m2: f64,
+    use_ela_infiltration: bool,
+}
+
+struct AtticAnalyticSolution {
+    t_skin_c: Vec<f64>,
+    t_attic_c: f64,
+}
+
+fn fourth_power(x: f64) -> f64 {
+    let x2 = x * x;
+    x2 * x2
+}
+
+impl AtticBalanceModel {
+    fn new(
+        local_wind_factor: f64,
+        wind_dir_deg: f64,
+        roof_azimuths_deg: &[f64],
+        use_ela_infiltration: bool,
+    ) -> Self {
+        let tilt_deg = attic_tilt_deg();
+        let cos_tilt = libm::cos(tilt_deg.to_radians());
+        let f_sky = 0.5 * (1.0 + cos_tilt);
+        let beta = libm::sqrt(f_sky);
+
+        // Walker-Wilson (1998) vented-attic ELA: 0.75 horizontal leakage
+        // fraction, normal shielding (0.5/3), suburban Sherman-Grimsrud
+        // terrain factor at the attic centroid height.
+        let neutral_level = 0.5_f64;
+        let horizontal_fraction = 0.75_f64;
+        let stack_shape = (2.0 / 3.0)
+            * (1.0 + horizontal_fraction / 2.0)
+            * libm::sqrt(2.0 * neutral_level * (1.0 - neutral_level))
+            / (libm::sqrt(neutral_level) + libm::sqrt(1.0 - neutral_level));
+        let stack_coeff = stack_shape * stack_shape * 9.806_65 * ATTIC_RISE_M / 296.15 * 1e-2;
+        let height_ft = (ATTIC_RISE_M + ATTIC_WALLS_TOP_M) / 0.3048;
+        let terrain_factor = 0.67 * libm::pow(height_ft / 32.8, 0.25);
+        let wind_shape =
+            (0.5 / 3.0) * libm::pow(1.0 - horizontal_fraction, 1.0 / 3.0) * terrain_factor;
+        let wind_coeff = wind_shape * wind_shape / 100.0;
+
+        // ASHRAE HoF 2021 Ch. 1 Eq. 28 dry-air-basis moist-air density.
+        let rho_kg_m3 = ATTIC_PRESSURE_PA
+            / (287.058 * (ATTIC_OUTDOOR_C + 273.15) * (1.0 + 1.607_858 * ATTIC_HUMIDITY_RATIO));
+
+        Self {
+            cos_tilt,
+            abs_cos_tilt: cos_tilt.abs(),
+            f_sky,
+            beta,
+            sky_temp_c: attic_sky_temp_c(),
+            r_mat_roof_m2_k_w: attic_roof_r_mat_m2_k_w(),
+            r_film_roof_int_m2_k_w: 1.0 / 3.870,
+            r_mat_ceiling_m2_k_w: attic_ceiling_r_mat_m2_k_w(),
+            r_film_ceiling_m2_k_w: 1.0 / 4.040,
+            local_wind_factor,
+            wind_dir_deg,
+            roof_azimuths_deg: roof_azimuths_deg.to_vec(),
+            rho_kg_m3,
+            stack_coeff,
+            wind_coeff,
+            ela_m2: ATTIC_SLA * ATTIC_CEILING_AREA_M2,
+            use_ela_infiltration,
+        }
+    }
+
+    fn infiltration_flow_m3_s(&self, t_attic_c: f64) -> f64 {
+        let ela_cm2 = self.ela_m2 * 1e4;
+        let driver = (self.stack_coeff * (ATTIC_OUTDOOR_C - t_attic_c).abs()
+            + self.wind_coeff * ATTIC_WIND_M_S * ATTIC_WIND_M_S)
+            .max(0.0);
+        ela_cm2 * 0.001 * libm::sqrt(driver)
+    }
+
+    /// MoWITT smooth forced convection: `3.26 V^0.89` windward (incidence at
+    /// most 90.001 deg) and `3.55 V^0.617` leeward, at the local wind speed.
+    fn exterior_forced_h(&self, azimuth_deg: f64) -> f64 {
+        let local_wind = ATTIC_WIND_M_S * self.local_wind_factor;
+        if local_wind <= 0.0 {
+            return 0.0;
+        }
+        let raw_diff = (self.wind_dir_deg - azimuth_deg).abs() % 360.0;
+        let incidence = if raw_diff > 180.0 {
+            360.0 - raw_diff
+        } else {
+            raw_diff
+        };
+        let windward = self.abs_cos_tilt >= 0.98 || incidence <= 90.001;
+        if windward {
+            3.26 * libm::pow(local_wind, 0.89)
+        } else {
+            3.55 * libm::pow(local_wind, 0.617)
+        }
+    }
+
+    /// TARP natural convection plus the roughness-scaled MoWITT forced term,
+    /// `h_natural + r_f * (sqrt(h_natural^2 + h_forced^2) - h_natural)`.
+    fn exterior_convection_h(&self, t_surface_c: f64, azimuth_deg: f64) -> f64 {
+        let forced_h = self.exterior_forced_h(azimuth_deg);
+        let delta_t = t_surface_c - ATTIC_OUTDOOR_C;
+        let cbrt_delta = if delta_t == 0.0 {
+            0.0
+        } else {
+            libm::pow(delta_t.abs(), 1.0 / 3.0)
+        };
+        let above_hotter = delta_t * self.cos_tilt > 0.0;
+        let h_natural = if above_hotter {
+            9.482 * cbrt_delta / (7.238 - self.abs_cos_tilt)
+        } else {
+            1.810 * cbrt_delta / (1.382 + self.abs_cos_tilt)
+        };
+        let h_smooth = libm::sqrt(h_natural * h_natural + forced_h * forced_h);
+        h_natural + 2.17 * (h_smooth - h_natural)
+    }
+
+    /// Outside-face balance [W]: absorbed solar plus net longwave and
+    /// convection gains equal the conduction into the material stack.
+    fn roof_balance_w(&self, t_surface_c: f64, t_attic_c: f64, azimuth_deg: f64) -> f64 {
+        const SIGMA: f64 = 5.670_374_419e-8;
+        let t_surface_k = t_surface_c + 273.15;
+        let t_air_k = ATTIC_OUTDOOR_C + 273.15;
+        let t_sky_k = self.sky_temp_c + 273.15;
+        let solar_w = ATTIC_ABSORPTANCE * ATTIC_POA_W_M2 * ATTIC_ROOF_AREA_M2;
+        let lwr_w = ATTIC_EMISSIVITY
+            * SIGMA
+            * ATTIC_ROOF_AREA_M2
+            * ((1.0 - self.beta * self.f_sky) * fourth_power(t_air_k)
+                + self.beta * self.f_sky * fourth_power(t_sky_k)
+                - fourth_power(t_surface_k));
+        let convection_w = self.exterior_convection_h(t_surface_c, azimuth_deg)
+            * ATTIC_ROOF_AREA_M2
+            * (ATTIC_OUTDOOR_C - t_surface_c);
+        let conduction_w = ATTIC_ROOF_AREA_M2 * (t_surface_c - t_attic_c)
+            / (self.r_mat_roof_m2_k_w + self.r_film_roof_int_m2_k_w);
+        solar_w + lwr_w + convection_w - conduction_w
+    }
+
+    fn roof_skin_c(&self, t_attic_c: f64, azimuth_deg: f64) -> f64 {
+        let mut lo = ATTIC_OUTDOOR_C - 100.0;
+        let mut hi = 200.0;
+        let mut f_lo = self.roof_balance_w(lo, t_attic_c, azimuth_deg);
+        let f_hi = self.roof_balance_w(hi, t_attic_c, azimuth_deg);
+        assert!(
+            f_lo * f_hi < 0.0,
+            "independent roof skin balance must bracket a root: \
+             f({lo})={f_lo}, f({hi})={f_hi}"
+        );
+        for _ in 0..128 {
+            let mid = 0.5 * (lo + hi);
+            let f_mid = self.roof_balance_w(mid, t_attic_c, azimuth_deg);
+            if f_lo * f_mid <= 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+                f_lo = f_mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
+    /// Attic-air balance [W]: roof conduction gain minus ceiling conduction
+    /// loss to the conditioned zone minus infiltration loss to outdoor air.
+    fn attic_balance_w(&self, t_attic_c: f64) -> f64 {
+        let mut roof_gain_w = 0.0;
+        for &azimuth_deg in &self.roof_azimuths_deg {
+            let t_skin_c = self.roof_skin_c(t_attic_c, azimuth_deg);
+            roof_gain_w += ATTIC_ROOF_AREA_M2 * (t_skin_c - t_attic_c)
+                / (self.r_mat_roof_m2_k_w + self.r_film_roof_int_m2_k_w);
+        }
+        let ceiling_loss_w = ATTIC_CEILING_AREA_M2 * (t_attic_c - ATTIC_TARGET_CONDITIONED_C)
+            / (self.r_mat_ceiling_m2_k_w + 2.0 * self.r_film_ceiling_m2_k_w);
+        let infiltration_loss_w = if self.use_ela_infiltration {
+            let h_inf = self.rho_kg_m3 * self.infiltration_flow_m3_s(t_attic_c) * 1006.0;
+            h_inf * (t_attic_c - ATTIC_OUTDOOR_C)
+        } else {
+            0.0
+        };
+        roof_gain_w - ceiling_loss_w - infiltration_loss_w
+    }
+
+    fn solve(&self) -> AtticAnalyticSolution {
+        let mut lo = -30.0;
+        let mut hi = 140.0;
+        let mut g_lo = self.attic_balance_w(lo);
+        let g_hi = self.attic_balance_w(hi);
+        assert!(
+            g_lo * g_hi < 0.0,
+            "independent attic balance must bracket a root: g({lo})={g_lo}, g({hi})={g_hi}"
+        );
+        for _ in 0..128 {
+            let mid = 0.5 * (lo + hi);
+            let g_mid = self.attic_balance_w(mid);
+            if g_lo * g_mid <= 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+                g_lo = g_mid;
+            }
+        }
+        let t_attic_c = 0.5 * (lo + hi);
+        let t_skin_c = self
+            .roof_azimuths_deg
+            .iter()
+            .map(|&azimuth_deg| self.roof_skin_c(t_attic_c, azimuth_deg))
+            .collect();
+        AtticAnalyticSolution {
+            t_skin_c,
+            t_attic_c,
+        }
+    }
+
+    fn residual_w(&self, solution: &AtticAnalyticSolution) -> (Vec<f64>, f64) {
+        let surface_residuals = self
+            .roof_azimuths_deg
+            .iter()
+            .zip(solution.t_skin_c.iter())
+            .map(|(&azimuth_deg, &t_skin_c)| {
+                self.roof_balance_w(t_skin_c, solution.t_attic_c, azimuth_deg)
+            })
+            .collect();
+        (surface_residuals, self.attic_balance_w(solution.t_attic_c))
+    }
+}
+
+#[test]
+fn attic_steady_state_matches_energyplus_surface_and_zone_balances() {
+    let local_wind_factor =
+        terrain_wind_speed_for_class(1.0, TerrainClass::Suburban, attic_roof_centroid_m());
+    assert!(
+        (local_wind_factor - 0.592_357_78).abs() < 1e-8,
+        "suburban roof centroid wind factor must be 0.59235778, got {local_wind_factor}"
+    );
+
+    // Two-roof suburban steady state closes every independent surface and
+    // attic-air balance at the analytical solution.
+    let suburban_model =
+        AtticBalanceModel::new(local_wind_factor, ATTIC_WIND_DIR_DEG, &[0.0, 180.0], true);
+    let suburban_solution = suburban_model.solve();
+    let (surface_residuals, attic_residual) = suburban_model.residual_w(&suburban_solution);
+    for (idx, residual) in surface_residuals.iter().enumerate() {
+        assert!(
+            residual.is_finite() && residual.abs() <= 1e-8,
+            "independent roof {idx} surface balance residual must close within 1e-8 W, got \
+             {residual} W"
+        );
+    }
+    assert!(
+        attic_residual.is_finite() && attic_residual.abs() <= 1e-8,
+        "independent attic-air balance residual must close within 1e-8 W, got {attic_residual} W"
+    );
+
+    let suburban = run_attic_steady_state(
+        ATTIC_WIND_DIR_DEG,
+        local_wind_factor,
+        &[0.0, 180.0],
+        ATTIC_STEP_S,
+        true,
+    );
+    assert!(
+        (suburban.t_attic_c - suburban_solution.t_attic_c).abs() <= 0.15,
+        "suburban attic steady state {} C must match the independent balance {} C within 0.15 K",
+        suburban.t_attic_c,
+        suburban_solution.t_attic_c
+    );
+    assert!(
+        (suburban.t_conditioned_c - ATTIC_TARGET_CONDITIONED_C).abs() <= 0.05,
+        "conditioned zone must hold its cooling setpoint {} C, got {} C",
+        ATTIC_TARGET_CONDITIONED_C,
+        suburban.t_conditioned_c
+    );
+
+    // The roof and ceiling assembly is timestep-invariant: the same physical
+    // state at 3600 s and 600 s steps matches the independent balance.
+    let dry_model =
+        AtticBalanceModel::new(local_wind_factor, ATTIC_WIND_DIR_DEG, &[0.0, 180.0], false);
+    let dry_solution = dry_model.solve();
+    let dry_fine = run_attic_steady_state(
+        ATTIC_WIND_DIR_DEG,
+        local_wind_factor,
+        &[0.0, 180.0],
+        600.0,
+        false,
+    );
+    let dry_coarse = run_attic_steady_state(
+        ATTIC_WIND_DIR_DEG,
+        local_wind_factor,
+        &[0.0, 180.0],
+        3600.0,
+        false,
+    );
+    assert!(
+        (dry_fine.t_attic_c - dry_solution.t_attic_c).abs() <= 0.15
+            && (dry_coarse.t_attic_c - dry_solution.t_attic_c).abs() <= 0.15,
+        "infiltration-free attic steady state must match the independent balance {} C at both \
+         steps: 600 s {} C, 3600 s {} C",
+        dry_solution.t_attic_c,
+        dry_fine.t_attic_c,
+        dry_coarse.t_attic_c
+    );
+    assert!(
+        (dry_coarse.t_attic_c - dry_fine.t_attic_c).abs() <= 0.05,
+        "the roof/ceiling/skin assembly must be timestep-invariant: 3600 s {} C vs 600 s {} C",
+        dry_coarse.t_attic_c,
+        dry_fine.t_attic_c
+    );
+
+    // Unadjusted meteorological wind gives a much cooler attic, proving the
+    // terrain-corrected local wind factor reaches the live roof solve.
+    let unadjusted_model = AtticBalanceModel::new(1.0, ATTIC_WIND_DIR_DEG, &[0.0, 180.0], true);
+    let unadjusted_solution = unadjusted_model.solve();
+    let unadjusted =
+        run_attic_steady_state(ATTIC_WIND_DIR_DEG, 1.0, &[0.0, 180.0], ATTIC_STEP_S, true);
+    assert!(
+        (unadjusted.t_attic_c - unadjusted_solution.t_attic_c).abs() <= 0.15,
+        "unadjusted-wind attic steady state {} C must match the independent balance {} C within \
+         0.15 K",
+        unadjusted.t_attic_c,
+        unadjusted_solution.t_attic_c
+    );
+    assert!(
+        suburban.t_attic_c - unadjusted.t_attic_c > 2.5,
+        "terrain-adjusted suburban wind must warm the attic by more than 2.5 K over the \
+         unadjusted met wind: suburban {} C, unadjusted {} C",
+        suburban.t_attic_c,
+        unadjusted.t_attic_c
+    );
+
+    // One pitched roof facing the wind versus backing to it proves the
+    // windward/leeward MoWITT branch selection reaches the attic.
+    let windward_model = AtticBalanceModel::new(local_wind_factor, 0.0, &[0.0], true);
+    let leeward_model = AtticBalanceModel::new(local_wind_factor, 180.0, &[0.0], true);
+    let windward_solution = windward_model.solve();
+    let leeward_solution = leeward_model.solve();
+    let windward = run_attic_steady_state(0.0, local_wind_factor, &[0.0], ATTIC_STEP_S, true);
+    let leeward = run_attic_steady_state(180.0, local_wind_factor, &[0.0], ATTIC_STEP_S, true);
+    assert!(
+        (windward.t_attic_c - windward_solution.t_attic_c).abs() <= 0.15,
+        "windward attic steady state {} C must match the independent balance {} C within 0.15 K",
+        windward.t_attic_c,
+        windward_solution.t_attic_c
+    );
+    assert!(
+        (leeward.t_attic_c - leeward_solution.t_attic_c).abs() <= 0.15,
+        "leeward attic steady state {} C must match the independent balance {} C within 0.15 K",
+        leeward.t_attic_c,
+        leeward_solution.t_attic_c
+    );
+    assert!(
+        leeward.t_attic_c > windward.t_attic_c,
+        "the leeward roof backs to the wind and must run warmer: leeward {} C, windward {} C",
+        leeward.t_attic_c,
+        windward.t_attic_c
+    );
+}
+
+#[test]
+fn attic_infiltration_balance_is_timestep_independent() {
+    let local_wind_factor =
+        terrain_wind_speed_for_class(1.0, TerrainClass::Suburban, attic_roof_centroid_m());
+    let model = AtticBalanceModel::new(local_wind_factor, ATTIC_WIND_DIR_DEG, &[0.0, 180.0], true);
+    let expected = model.solve().t_attic_c;
+    let fine = run_attic_steady_state(
+        ATTIC_WIND_DIR_DEG,
+        local_wind_factor,
+        &[0.0, 180.0],
+        600.0,
+        true,
+    );
+    let coarse = run_attic_steady_state(
+        ATTIC_WIND_DIR_DEG,
+        local_wind_factor,
+        &[0.0, 180.0],
+        3600.0,
+        true,
+    );
+
+    let fine_error = (fine.t_attic_c - expected).abs();
+    let coarse_error = (coarse.t_attic_c - expected).abs();
+    let spread = (coarse.t_attic_c - fine.t_attic_c).abs();
+    assert!(
+        fine_error <= 0.15 && coarse_error <= 0.15 && spread <= 0.05,
+        "infiltration-enabled attic balance must hold at supported timesteps: \
+         independent {expected} C, 600 s {} C (error {fine_error} K), \
+         3600 s {} C (error {coarse_error} K), spread {spread} K",
+        fine.t_attic_c,
+        coarse.t_attic_c
+    );
+}
+
+#[test]
+fn multi_zone_infiltration_balance_is_timestep_independent() {
+    let local_wind_factor =
+        terrain_wind_speed_for_class(1.0, TerrainClass::Suburban, attic_roof_centroid_m());
+    let model = AtticBalanceModel::new(local_wind_factor, ATTIC_WIND_DIR_DEG, &[0.0, 180.0], true);
+    let expected = model.solve().t_attic_c;
+    let fine = run_attic_steady_state_with_conditioned_ach(
+        ATTIC_WIND_DIR_DEG,
+        local_wind_factor,
+        &[0.0, 180.0],
+        600.0,
+        true,
+        0.5,
+    );
+    let coarse = run_attic_steady_state_with_conditioned_ach(
+        ATTIC_WIND_DIR_DEG,
+        local_wind_factor,
+        &[0.0, 180.0],
+        3600.0,
+        true,
+        0.5,
+    );
+
+    let fine_error = (fine.t_attic_c - expected).abs();
+    let coarse_error = (coarse.t_attic_c - expected).abs();
+    let spread = (coarse.t_attic_c - fine.t_attic_c).abs();
+    assert!(
+        fine_error <= 0.15 && coarse_error <= 0.15 && spread <= 0.05,
+        "conditioned-zone and attic infiltration must compose at supported timesteps: \
+         independent {expected} C, 600 s {} C (error {fine_error} K), \
+         3600 s {} C (error {coarse_error} K), spread {spread} K",
+        fine.t_attic_c,
+        coarse.t_attic_c
+    );
+    assert!(
+        (fine.t_conditioned_c - ATTIC_TARGET_CONDITIONED_C).abs() <= 0.05
+            && (coarse.t_conditioned_c - ATTIC_TARGET_CONDITIONED_C).abs() <= 0.05,
+        "the independent attic balance assumes the conditioned setpoint {} C: 600 s {} C, \
+         3600 s {} C",
+        ATTIC_TARGET_CONDITIONED_C,
+        fine.t_conditioned_c,
+        coarse.t_conditioned_c
+    );
 }

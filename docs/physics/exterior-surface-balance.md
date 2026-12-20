@@ -70,10 +70,15 @@ Q_into_node = Q · rad_frac                                          (3)
 ```
 
 (the complement `(1 − rad_frac)·Q` leaves via the film to outdoor air).
-With (2) and (3) in the parallel form, the eliminated scheme is **exact at
-every state**, not just steady state: the A-matrix series conductance
-`1/(R_f + R_h)` plus the divider injection reproduce the skinned network
-identically.
+With (2) and (3) in the parallel form, the eliminated network algebra is
+**exact at every state**, not just steady state: the A-matrix series
+conductance `1/(R_f + R_h)` plus the divider injection reproduce the skinned
+network identically. Because the solved flux depends on the RC node
+temperature, positive damping `H = -d(Q_into_node)/dT_node` above the 0.15
+dimensionless feedback-gain threshold is applied through a zero-at-fixed-point
+semi-implicit coupling `H·(T_node_old − T_node_new)`. The explicit injection
+is unchanged at steady state, while the timestepping linearises that feedback
+implicitly so it cannot oscillate on a light outer node at long timesteps.
 
 ## The four quantities (do not conflate them)
 
