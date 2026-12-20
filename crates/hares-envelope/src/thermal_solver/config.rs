@@ -1628,10 +1628,19 @@ pub struct EnvelopeComponentGains {
     #[cfg(feature = "observe")]
     pub natural_ventilation_hvac_delivery_call: bool,
     /// Total safeguarded-Newton iterations spent solving the iterative-path
-    /// exterior skins this step (`rad_frac > 0` surfaces). Zero when the
-    /// step has no iterative-path exterior surface.
+    /// exterior skins this step (`rad_frac > 0` surfaces). Exact per-surface
+    /// point memo hits perform no Newton evaluations and contribute zero.
+    /// Zero when the step has no iterative-path exterior surface.
     #[cfg(feature = "observe")]
     pub skin_solver_iterations: u64,
+    /// Eliminated-skin surfaces served from the exact per-surface point memo
+    /// this step without running the Newton solver.
+    #[cfg(feature = "observe")]
+    pub skin_solver_memo_hits: u64,
+    /// Eliminated-skin surfaces that fell back from the local certified fast
+    /// path to the full-bracket safeguarded-Newton solver this step.
+    #[cfg(feature = "observe")]
+    pub skin_solver_full_bracket_fallbacks: u64,
     /// Interior-convection injections whose per-step TARP correction was
     /// withheld this step because the TARP coefficient did not exceed the
     /// frozen static film (`delta_h <= 0`, Walton 1983 NBSSIR 83-2655
@@ -1736,6 +1745,10 @@ impl Clone for EnvelopeComponentGains {
             natural_ventilation_hvac_delivery_call: self.natural_ventilation_hvac_delivery_call,
             #[cfg(feature = "observe")]
             skin_solver_iterations: self.skin_solver_iterations,
+            #[cfg(feature = "observe")]
+            skin_solver_memo_hits: self.skin_solver_memo_hits,
+            #[cfg(feature = "observe")]
+            skin_solver_full_bracket_fallbacks: self.skin_solver_full_bracket_fallbacks,
             tarp_negative_delta_skips: self.tarp_negative_delta_skips,
             #[cfg(feature = "observe")]
             max_skin_bracket_k: self.max_skin_bracket_k,
@@ -1819,6 +1832,8 @@ impl Clone for EnvelopeComponentGains {
             self.natural_ventilation_hvac_delivery_call =
                 source.natural_ventilation_hvac_delivery_call;
             self.skin_solver_iterations = source.skin_solver_iterations;
+            self.skin_solver_memo_hits = source.skin_solver_memo_hits;
+            self.skin_solver_full_bracket_fallbacks = source.skin_solver_full_bracket_fallbacks;
             self.max_skin_bracket_k = source.max_skin_bracket_k;
             self.max_skin_residual_k = source.max_skin_residual_k;
         }

@@ -162,12 +162,12 @@ pub(crate) fn convert_building_boundaries_with_site(
         let exterior = resolve_exterior(building, bd, n_zones)?;
 
         // Film resistances first -- needed to strip from assembly R-value.
-        // Only a plain tiltless slab needs the type-default horizontal film
-        // for the buoyancy threshold. Every non-slab boundary keeps its
-        // established conversion; in particular, a real attic floor with
-        // `FloorOrCeiling = ceiling` must not have its film changed by the
-        // solver's interior-face geometry.
-        let tilt_deg = if bd.boundary_type == BoundaryType::Slab
+        // Only a plain tiltless slab needs the type-default horizontal interior
+        // film for the buoyancy threshold. Every non-slab boundary keeps its
+        // established interior film conversion; in particular, a real attic
+        // floor with `FloorOrCeiling = ceiling` must not have its interior film
+        // changed by the solver's interior-face geometry.
+        let interior_tilt_deg = if bd.boundary_type == BoundaryType::Slab
             && bd.tilt_deg.is_none()
             && bd.floor_or_ceiling.is_none()
         {
@@ -182,15 +182,44 @@ pub(crate) fn convert_building_boundaries_with_site(
             surface_geometry::exterior_surface_centroid_height_m(building, bd, &heights);
         let local_wind_factor = surface_geometry::local_wind_factor(terrain, centroid_height_m);
         let local_wind_speed_m_s = avg_wind_m_s * local_wind_factor;
-        let (r_film_int, r_film_ext) = film_resistances(
-            tilt_deg,
-            interior_label,
-            exterior_label,
-            local_wind_speed_m_s,
-            avg_ground_c,
-            avg_ambient_c,
-            roughness,
-        );
+        // Outdoor boundaries evaluate live DOE-2 exterior convection using
+        // `interior_face_tilt(bd)` in `solver_builder::build_solver_boundaries`,
+        // so the static exterior baseline film must use that same orientation
+        // even when a programmatic boundary omits `tilt_deg`. Calling
+        // `film_resistances` once at `live_tilt_deg` avoids double-counting
+        // exterior clamp census events while preserving `interior_tilt_deg` for
+        // the interior film.
+        let (r_film_int, r_film_ext) =
+            if exterior_label == hares_physics::film_coefficients::ZoneLabel::Outdoor {
+                let live_tilt_deg = interior_face_tilt(bd);
+                let (live_r_int, live_r_ext) = film_resistances(
+                    live_tilt_deg,
+                    interior_label,
+                    exterior_label,
+                    local_wind_speed_m_s,
+                    avg_ground_c,
+                    avg_ambient_c,
+                    roughness,
+                );
+                let r_int = if live_tilt_deg.to_bits() == interior_tilt_deg.to_bits() {
+                    live_r_int
+                } else {
+                    1.0 / hares_physics::film_coefficients::ashrae_simple_interior_h_conv(
+                        interior_tilt_deg,
+                    )
+                };
+                (r_int, live_r_ext)
+            } else {
+                film_resistances(
+                    interior_tilt_deg,
+                    interior_label,
+                    exterior_label,
+                    local_wind_speed_m_s,
+                    avg_ground_c,
+                    avg_ambient_c,
+                    roughness,
+                )
+            };
         exterior_conditions.push(BoundaryExteriorConditions {
             terrain,
             centroid_height_m,
@@ -2112,6 +2141,164 @@ mod tests {
         );
     }
 
+    /// Programmatic tiltless outdoor roofs and floors must use the same
+    /// horizontal orientation (`0` / `180` deg, matching `interior_face_tilt`)
+    /// for their static exterior film baseline as the live DOE-2 solver does,
+    /// while preserving the established interior film default.
+    #[test]
+    fn programmatic_tiltless_outdoor_roof_and_floor_use_live_orientation_for_exterior_film() {
+        use hares_physics::film_coefficients::{ZoneLabel, film_resistances};
+
+        let store = load_defaults_store();
+        let avg_wind = 3.0;
+        let avg_ambient = 10.0;
+        let avg_ground = 10.0;
+
+        for (id, boundary_type, expected_ext_tilt) in [
+            ("tiltless-outdoor-roof", BoundaryType::Roof, 0.0),
+            ("tiltless-outdoor-floor", BoundaryType::Floor, 180.0),
+        ] {
+            let mut bd = lut_wall(id, None);
+            bd.assembly_r_value_m2_k_w = Some(4.0);
+            bd.boundary_type = boundary_type;
+            bd.exterior_zone = Some(ZoneType::Outdoor);
+            bd.tilt_deg = None;
+            let building = minimal_building(vec![conditioned_zone()], vec![bd]);
+            let conversion = convert_building_boundaries(
+                &building,
+                1,
+                &store,
+                avg_wind,
+                avg_ambient,
+                avg_ground,
+                hares_input::LutFilterPolicy::RelaxAndWarn,
+            )
+            .expect("tiltless outdoor boundary converts");
+            let cond = &conversion.exterior_conditions[0];
+            let (_, expected_r_ext) = film_resistances(
+                expected_ext_tilt,
+                ZoneLabel::Conditioned,
+                ZoneLabel::Outdoor,
+                avg_wind * cond.local_wind_factor,
+                avg_ground,
+                avg_ambient,
+                cond.roughness,
+            );
+            let (_, vertical_r_ext) = film_resistances(
+                90.0,
+                ZoneLabel::Conditioned,
+                ZoneLabel::Outdoor,
+                avg_wind * cond.local_wind_factor,
+                avg_ground,
+                avg_ambient,
+                cond.roughness,
+            );
+            assert_ne!(
+                expected_r_ext.to_bits(),
+                vertical_r_ext.to_bits(),
+                "{id}: test setup must distinguish horizontal from vertical exterior film"
+            );
+            assert_eq!(
+                conversion.inputs[0].r_film_exterior_m2_k_w.to_bits(),
+                expected_r_ext.to_bits(),
+                "{id}: static exterior film must match live orientation ({expected_ext_tilt} deg)"
+            );
+            assert!(
+                (conversion.inputs[0].r_film_interior_m2_k_w - 1.0 / 3.076).abs() < 1e-12,
+                "{id}: established non-slab interior film default must remain preserved, got {}",
+                conversion.inputs[0].r_film_interior_m2_k_w
+            );
+        }
+    }
+
+    /// `BuildingHeights::resolve` falls back to programmatic fields only when
+    /// `details_xml` declares no construction geometry; malformed or partial
+    /// walls-top construction geometry must fail closed with context.
+    #[test]
+    fn building_heights_propagates_walls_top_parse_errors_and_falls_back_only_when_absent() {
+        let store = hares_input::DefaultsStore::empty();
+
+        // Malformed AverageCeilingHeight in retained XML must propagate an error.
+        let bad_xml = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let mut building = hares_input::hpxml::parse_hpxml_str(bad_xml).expect("base parses");
+        let bad_details = hares_input::hpxml::building::parse_xml_document(
+            "<BuildingDetails><BuildingSummary><BuildingConstruction>\
+             <NumberofConditionedFloorsAboveGrade>not-a-number</NumberofConditionedFloorsAboveGrade>\
+             <ConditionedFloorArea>2000</ConditionedFloorArea>\
+             </BuildingConstruction></BuildingSummary></BuildingDetails>",
+        )
+        .expect("fragment parses");
+        building.details_xml = bad_details;
+        let err = convert_building_boundaries(
+            &building,
+            building.zones.len().max(1),
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect_err("malformed walls-top geometry must not silently fall back");
+        assert!(
+            err.to_string().contains("exterior surface walls top"),
+            "error must carry walls-top context: {err}"
+        );
+
+        // Partial construction geometry (ConditionedFloorArea present without
+        // NumberofConditionedFloorsAboveGrade) must also fail closed.
+        building.details_xml = hares_input::hpxml::building::parse_xml_document(
+            "<BuildingDetails><BuildingSummary><BuildingConstruction>\
+             <ConditionedFloorArea>2000</ConditionedFloorArea>\
+             </BuildingConstruction></BuildingSummary></BuildingDetails>",
+        )
+        .expect("partial fragment parses");
+        let err = convert_building_boundaries(
+            &building,
+            building.zones.len().max(1),
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect_err("partial walls-top construction geometry must fail closed");
+        assert!(
+            err.to_string().contains("exterior surface walls top"),
+            "partial error must carry walls-top context: {err}"
+        );
+
+        // Synthetic-style BuildingConstruction with NumberofBedrooms only (no
+        // construction geometry) still falls back cleanly to programmatic fields.
+        let mut roof = lut_wall("prog-roof", None);
+        roof.assembly_r_value_m2_k_w = Some(4.0);
+        roof.boundary_type = BoundaryType::Roof;
+        roof.tilt_deg = Some(0.0);
+        let mut prog = minimal_building(vec![conditioned_zone()], vec![roof]);
+        prog.ceiling_height_m = 2.5;
+        prog.floors_above_grade = 2.0;
+        prog.details_xml = hares_input::hpxml::building::parse_xml_document(
+            "<BuildingDetails><BuildingSummary><BuildingConstruction>\
+             <NumberofBedrooms>3</NumberofBedrooms>\
+             </BuildingConstruction></BuildingSummary></BuildingDetails>",
+        )
+        .expect("bedroom-only fragment parses");
+        let conv = convert_building_boundaries(
+            &prog,
+            1,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("document without construction geometry falls back cleanly");
+        assert!(
+            (conv.exterior_conditions[0].centroid_height_m - 5.0).abs() < 1e-12,
+            "programmatic fallback must use ceiling_height_m * floors_above_grade, got {}",
+            conv.exterior_conditions[0].centroid_height_m
+        );
+    }
+
     /// The exterior star-mesh emissivity keys on the facing zone: an attic
     /// floor with a radiant barrier takes 0.05 on its attic-facing exterior
     /// face while its conditioned-side interior emissivity stays the 0.90
@@ -3933,6 +4120,42 @@ mod tests {
             length_ft_to_m(4.0 / 9.0),
             1e-9,
             "notched above-grade foundation wall centroid",
+        );
+
+        // Oversized notch (subsurface area >= 10% of the exposed strip's gross
+        // face): OpenStudio-HPXML `geometry.rb::create_wall_vertices` clamps
+        // `sub_height = height - 0.1` in metres, leaving 0.1 m below the notch
+        // so the six-vertex mean is `(exposed_height_m + 0.1) / 3.0`.
+        let large_window = "<Window><SystemIdentifier id='LargeBasementWindow'/><Area>20.0</Area>\
+                            <Azimuth>0</Azimuth><UFactor>0.33</UFactor><SHGC>0.45</SHGC>\
+                            <FractionOperable>0.5</FractionOperable>\
+                            <AttachedToWall idref='FoundationWall1'/></Window>";
+        let clamped_xml = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml")
+            .replace("</Windows>", &format!("{large_window}</Windows>"));
+        let clamped_building = hares_input::hpxml::parse_hpxml_str(&clamped_xml)
+            .expect("the large foundation window parses");
+        let clamped_conversion = convert_building_boundaries(
+            &clamped_building,
+            clamped_building.zones.len().max(1),
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the clamped foundation window building converts");
+        let clamped_index = clamped_building
+            .boundaries
+            .iter()
+            .position(|boundary| boundary.id == "FoundationWall1__above_grade")
+            .expect("the clamped above-grade foundation strip exists");
+        let exposed_height_m = length_ft_to_m(1.0);
+        let expected_clamped_centroid_m = (exposed_height_m + 0.1) / 3.0;
+        assert_close(
+            clamped_conversion.exterior_conditions[clamped_index].centroid_height_m,
+            expected_clamped_centroid_m,
+            1e-9,
+            "clamped notched above-grade foundation wall leaves 0.1 m remainder",
         );
     }
 

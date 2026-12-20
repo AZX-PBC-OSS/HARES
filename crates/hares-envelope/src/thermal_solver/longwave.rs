@@ -5,7 +5,7 @@
 //! the current state vector `x` plus exterior surface temperature warm-starts.
 
 use hares_types::{EnvironmentState, HaresError};
-use nalgebra::{DMatrix, DVector};
+use nalgebra::DVector;
 
 use crate::longwave_radiation::{
     CELSIUS_TO_KELVIN, ExteriorSurface, InteriorSurface, STEFAN_BOLTZMANN, beta_factor,
@@ -13,7 +13,8 @@ use crate::longwave_radiation::{
 };
 
 use hares_physics::film_coefficients::{
-    ExteriorConvectionPrepared, H_OUT_ASHRAE_PEAK, doe2_live_forced_h_for_surface,
+    ExteriorConvectionPrepared, H_OUT_ASHRAE_PEAK, doe2_is_horizontal_from_cos_tilt,
+    doe2_live_forced_h_for_surface,
 };
 #[cfg(test)]
 use hares_physics::film_coefficients::{
@@ -34,42 +35,36 @@ const SKIN_SOLVE_X_TOL_K: f64 = 1e-10;
 /// Iteration budget for the exterior-skin safeguarded-Newton solve.
 const SKIN_SOLVE_MAX_ITER: u32 = 64;
 /// Minimum dimensionless explicit feedback gain `H * b` (`H` in W/K, `b` the
-/// injection-column state response in K/W) at which the semi-implicit damping
-/// coupling is materialized. Gains below this are safely inside the explicit
-/// stability region; leaving them on the explicit path avoids adding coupling
-/// work to ordinary surface solves.
-const SKIN_DAMPING_COUPLING_THRESHOLD: f64 = 0.15;
+/// active flow model's injection-column state response in K/W) at which the
+/// semi-implicit damping coupling is materialized in `build_coupling`. Gains
+/// below this are safely inside the explicit stability region; leaving them on
+/// the explicit path avoids adding coupling work to ordinary surface solves.
+pub(super) const SKIN_DAMPING_COUPLING_THRESHOLD: f64 = 0.15;
 
-/// Signed cube root computed deterministically from the value's own bits:
-/// a quartic mantissa seed plus two Newton steps, with `libm::cbrt` only for
-/// non-normal inputs. Independent of prior state, so repeated builds and
-/// checkpoint restores reproduce identical bits.
-#[inline(always)]
-fn fast_signed_cbrt(delta: f64) -> f64 {
-    let abs_delta = delta.abs();
-    if abs_delta == 0.0 {
-        return 0.0;
-    }
-    if !abs_delta.is_normal() {
-        return libm::cbrt(delta);
-    }
-    let bits = abs_delta.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
-    let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023_u64 << 52));
-    let q = exponent.div_euclid(3);
-    let r = (exponent - 3 * q) as usize;
-    const R_SCALE: [f64; 3] = [1.0, 1.259_921_049_894_873_2, 1.587_401_051_968_199_4];
-    let mantissa_root = (((-0.010_180_09 * mantissa + 0.083_371_99) * mantissa - 0.294_196_85)
-        * mantissa
-        + 0.711_567_55)
-        * mantissa
-        + 0.509_461_19;
-    let mut y = mantissa_root * R_SCALE[r] * f64::from_bits(((q + 1023) as u64) << 52);
-    for _ in 0..2 {
-        let y2 = y * y;
-        y -= (y * y2 - abs_delta) / (3.0 * y2);
-    }
-    y.copysign(delta)
+/// Origin of one exterior semi-implicit coupling entry carried from the
+/// exterior longwave pass to `build_coupling`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExteriorCouplingKind {
+    /// Direct-node (`rad_frac == 0`) linearised T^4 longwave conductance,
+    /// always materialized into the step coupling.
+    LinearisedLongwave,
+    /// Eliminated-skin (`rad_frac > 0`) zero-at-fixed-point damping candidate,
+    /// materialized in `build_coupling` only when `d = coupling_w_k * b_eff`
+    /// exceeds [`SKIN_DAMPING_COUPLING_THRESHOLD`] on the step's active flow
+    /// model.
+    EliminatedSkinDamping,
+}
+
+/// One exterior semi-implicit coupling candidate queued by
+/// `apply_exterior_longwave_inputs_iterative` and materialized by
+/// `build_coupling` against the active flow model's `B_eff`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ExteriorCouplingEntry {
+    pub(super) state_idx: usize,
+    pub(super) input_idx: usize,
+    pub(super) coupling_w_k: f64,
+    pub(super) t_eff_c: f64,
+    pub(super) kind: ExteriorCouplingKind,
 }
 
 /// Exact per-solve input bits that determine a cached skin evaluation. Bit
@@ -111,8 +106,6 @@ struct SkinCachedPoint {
     point: SkinBalancePoint,
     #[cfg(feature = "observe")]
     bracket_width_k: f64,
-    #[cfg(feature = "observe")]
-    iterations: u32,
 }
 
 /// Solver-owned, construction-time preparation of one exterior surface's
@@ -155,6 +148,12 @@ pub(super) struct PreparedExteriorSurface {
     /// Whether the surface is also a configured window (skipped by the opaque
     /// exterior-solar pass).
     pub(super) is_window: bool,
+    /// Conservative upper-bound gate across the base model and every configured
+    /// ventilation flow-model variant: `false` when even the maximum possible
+    /// eliminated-skin damping `rad_frac^2 / rad_res_k_w` cannot exceed
+    /// [`SKIN_DAMPING_COUPLING_THRESHOLD`] on any model variant, letting the
+    /// hot loop skip damping evaluation and candidate queueing completely.
+    can_damp_skin: bool,
     /// Wind key and smooth forced coefficient from the latest evaluated step;
     /// reused when the wind is unchanged so the MoWITT power law is not
     /// re-evaluated.
@@ -167,14 +166,23 @@ pub(super) struct PreparedExteriorSurface {
 }
 
 impl PreparedExteriorSurface {
-    pub(super) fn new(info: &super::config::ExteriorSurfaceInfo, is_window: bool) -> Self {
+    pub(super) fn new(
+        info: &super::config::ExteriorSurfaceInfo,
+        is_window: bool,
+        max_b_eff: f64,
+    ) -> Self {
         let f_sky = sky_view_factor(info.tilt_deg);
         let beta = beta_factor(info.tilt_deg);
         let f_sky_window = f_sky * info.sky_dome_factor;
         let cos_tilt = libm::cos(info.tilt_deg.to_radians());
-        let is_horizontal = cos_tilt.abs() >= 0.98;
+        let is_horizontal = doe2_is_horizontal_from_cos_tilt(cos_tilt);
         let convection_base =
             ExteriorConvectionPrepared::new(info.tilt_deg, cos_tilt, 0.0, info.roughness_factor);
+        let can_damp_skin = info.rad_frac > 0.0
+            && info.rad_res_k_w > 0.0
+            && max_b_eff > 0.0
+            && info.rad_frac * info.rad_frac * max_b_eff
+                > SKIN_DAMPING_COUPLING_THRESHOLD * info.rad_res_k_w;
         Self {
             f_sky,
             beta,
@@ -188,6 +196,7 @@ impl PreparedExteriorSurface {
             baseline_conductance_w_k: info.baseline_conductance_w_k,
             irr_slot: None,
             is_window,
+            can_damp_skin,
             forced_wind_speed_bits: u64::MAX,
             forced_wind_dir_bits: u64::MAX,
             forced_smooth_h: 0.0,
@@ -311,33 +320,18 @@ fn bracket_straddles_zero(residual_a: f64, residual_b: f64) -> bool {
     opposite_signs | (residual_a == 0.0) | (residual_b == 0.0)
 }
 
-/// Damping conductance `-dF_injected/dT_node` of the eliminated-skin flux at
-/// the solved skin temperature, recovered from the residual derivative with
-/// respect to the cube-root coordinate (no extra balance evaluation).
+/// Damping conductance `-dF_injected/dT_node` [W/K] of the eliminated-skin
+/// flux at the solved skin temperature, recovered from the residual derivative
+/// with respect to the cube-root coordinate (no extra balance evaluation).
 /// Linearising the injected flux into this conductance keeps the exterior-skin
 /// feedback linearly implicit, so a small-capacitance outer node cannot
 /// oscillate at long timesteps. Returns zero when the derivative is singular
-/// (for example at the zero-difference cube-root crossing).
+/// (for example at the zero-difference cube-root crossing). The dimensionless
+/// feedback-gain threshold [`SKIN_DAMPING_COUPLING_THRESHOLD`] is evaluated in
+/// `build_coupling` against the step's active flow model `B_eff`.
 #[inline(always)]
-fn skin_flux_damping(
-    y: f64,
-    residual_derivative: f64,
-    rad_frac: f64,
-    rad_res_k_w: f64,
-    b_eff: &DMatrix<f64>,
-    state_index: usize,
-    input_index: usize,
-) -> f64 {
-    // Conservative static gate: `(1 - 3y^2/f')` is below one, so a surface
-    // whose dimensionless feedback gain cannot reach the threshold from the
-    // solved derivative alone is rejected before the derivative arithmetic.
-    let injection_response_k_w = b_eff[(state_index, input_index)];
-    if rad_frac <= 0.0
-        || rad_res_k_w <= 0.0
-        || injection_response_k_w <= 0.0
-        || rad_frac * rad_frac * injection_response_k_w
-            <= SKIN_DAMPING_COUPLING_THRESHOLD * rad_res_k_w
-    {
+fn skin_flux_damping(y: f64, residual_derivative: f64, rad_frac: f64, rad_res_k_w: f64) -> f64 {
+    if rad_frac <= 0.0 || rad_res_k_w <= 0.0 {
         return 0.0;
     }
     let d_t_surface_d_y = 3.0 * y * y;
@@ -349,10 +343,6 @@ fn skin_flux_damping(
     }
     let numerator = rad_frac * rad_frac * (residual_derivative - d_t_surface_d_y);
     let denominator = rad_res_k_w * residual_derivative;
-    // Gate the division behind the dimensionless feedback-gain threshold.
-    if numerator * injection_response_k_w <= SKIN_DAMPING_COUPLING_THRESHOLD * denominator {
-        return 0.0;
-    }
     let damping = numerator / denominator;
     if damping.is_finite() && damping > 0.0 {
         damping
@@ -380,6 +370,8 @@ struct SkinSolveOutcome {
     injected_w: f64,
     q_lw_w: f64,
     point: SkinBalancePoint,
+    #[cfg(feature = "observe")]
+    used_full_bracket: bool,
 }
 
 /// Attempts to certify the unique root inside a local tolerance-width
@@ -434,6 +426,8 @@ fn try_local_tolerance_bracket(
         injected_w: f_y.qd_total_w * balance.rad_frac,
         q_lw_w: f_y.q_lw_w,
         point: f_y,
+        #[cfg(feature = "observe")]
+        used_full_bracket: false,
     })
 }
 
@@ -473,6 +467,8 @@ fn try_local_skin_certified_solve(
             injected_w: f_guess.qd_total_w * balance.rad_frac,
             q_lw_w: f_guess.q_lw_w,
             point: f_guess,
+            #[cfg(feature = "observe")]
+            used_full_bracket: false,
         });
     }
     if !f_guess.derivative.is_finite() || f_guess.derivative == 0.0 {
@@ -501,6 +497,8 @@ fn try_local_skin_certified_solve(
             injected_w: f_next.qd_total_w * balance.rad_frac,
             q_lw_w: f_next.q_lw_w,
             point: f_next,
+            #[cfg(feature = "observe")]
+            used_full_bracket: false,
         });
     }
     if bracket_straddles_zero(f_guess.residual, f_next.residual) {
@@ -515,6 +513,8 @@ fn try_local_skin_certified_solve(
                 injected_w: f_guess.qd_total_w * balance.rad_frac,
                 q_lw_w: f_guess.q_lw_w,
                 point: f_guess,
+                #[cfg(feature = "observe")]
+                used_full_bracket: false,
             });
         }
     }
@@ -561,6 +561,8 @@ fn try_local_skin_certified_solve(
                 injected_w: closer_f.qd_total_w * balance.rad_frac,
                 q_lw_w: closer_f.q_lw_w,
                 point: closer_f,
+                #[cfg(feature = "observe")]
+                used_full_bracket: false,
             });
         }
     }
@@ -611,6 +613,8 @@ fn full_bracket_skin_solve(
         injected_w: point.qd_total_w * balance.rad_frac,
         q_lw_w: point.q_lw_w,
         point,
+        #[cfg(feature = "observe")]
+        used_full_bracket: true,
     })
 }
 
@@ -691,6 +695,42 @@ fn non_finite_convection_error(
     ))
 }
 
+/// Evaluates one direct-node (`rad_frac <= 0`) exterior surface's live
+/// convection delta and linearised longwave coupling. Outlined so the external
+/// `libm::cbrt` call stays off the main exterior-surface loop's register frame.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn direct_node_convection_delta_w(
+    info: &super::config::ExteriorSurfaceInfo,
+    prep: &mut PreparedExteriorSurface,
+    wind_speed_m_s: f64,
+    wind_dir_deg: f64,
+    t_node_c: f64,
+    t_ext: f64,
+) -> Result<f64, HaresError> {
+    let forced_smooth_h = prep.live_forced_h(wind_speed_m_s, wind_dir_deg);
+    let delta_t_node_air = t_node_c - t_ext;
+    let node_delta_cuberoot = libm::cbrt(delta_t_node_air);
+    let h_live = prep
+        .convection_base
+        .with_forced_smooth_h(forced_smooth_h)
+        .h_at_delta_cuberoot(node_delta_cuberoot);
+    let delta_g = h_live * info.area_m2 - prep.baseline_conductance_w_k;
+    let delta_q_conv_w = delta_g * (t_ext - t_node_c);
+    if !delta_q_conv_w.is_finite() {
+        return Err(non_finite_convection_error(
+            info.surface_id,
+            wind_speed_m_s,
+            wind_dir_deg,
+            t_node_c,
+            t_ext,
+            h_live,
+            prep.baseline_conductance_w_k,
+        ));
+    }
+    Ok(delta_q_conv_w)
+}
+
 /// Cold warning for a window exterior film below the natural-convection floor.
 #[cold]
 #[inline(never)]
@@ -716,6 +756,10 @@ struct EliminatedSkinPoint {
     derivative: f64,
     #[cfg(feature = "observe")]
     iterations: u32,
+    #[cfg(feature = "observe")]
+    memo_hit: bool,
+    #[cfg(feature = "observe")]
+    used_full_bracket: bool,
     #[cfg(feature = "observe")]
     bracket_width_k: f64,
     #[cfg(feature = "observe")]
@@ -780,7 +824,7 @@ fn solve_eliminated_skin_miss(
     let g_base = prep.baseline_conductance_w_k;
     let forced_smooth_h = prep.live_forced_h(step.wind_speed_m_s, step.wind_dir_deg);
     let convection = prep.convection_base.with_forced_smooth_h(forced_smooth_h);
-    let y_guess = fast_signed_cbrt(warm_surface_temp_c - air_temp_c);
+    let y_guess = libm::cbrt(warm_surface_temp_c - air_temp_c);
     let cached_guess_point = prep
         .skin_cached_point
         .as_ref()
@@ -844,8 +888,6 @@ fn solve_eliminated_skin_miss(
                 },
                 #[cfg(feature = "observe")]
                 bracket_width_k: outcome.bracket_width_k,
-                #[cfg(feature = "observe")]
-                iterations: outcome.iterations,
             })
         } else {
             None
@@ -854,6 +896,23 @@ fn solve_eliminated_skin_miss(
 }
 
 impl ThermalSolver {
+    /// Recomputes the signed cube-root bracket endpoints for `[-100, 200] C`
+    /// when `outdoor_temp_c` changes. Outlined so the cold `libm::cbrt` calls
+    /// stay off the hot exterior-surface pass's instruction footprint.
+    #[cold]
+    #[inline(never)]
+    fn refresh_skin_bracket(&mut self, t_ext: f64, air_temp_bits: u64) {
+        let skin_y_lo = libm::cbrt(SKIN_SOLVE_MIN_TEMP_C - t_ext);
+        let skin_y_hi = libm::cbrt(SKIN_SOLVE_MAX_TEMP_C - t_ext);
+        let skin_max_abs_y = skin_y_lo.abs().max(skin_y_hi.abs());
+        let skin_max_slope = 3.0 * skin_max_abs_y * skin_max_abs_y;
+        self.skin_bracket_air_bits = air_temp_bits;
+        self.skin_y_lo = skin_y_lo;
+        self.skin_y_hi = skin_y_hi;
+        self.skin_max_slope = skin_max_slope;
+        self.skin_x_tol_y = SKIN_SOLVE_X_TOL_K / (2.0 * skin_max_slope);
+    }
+
     /// Exterior longwave radiation and live convection solver.
     ///
     /// For each exterior surface, solves the true exterior surface temperature
@@ -900,30 +959,14 @@ impl ThermalSolver {
         // bracket cube roots depend only on the outdoor air temperature and
         // are memoized on its exact bits for the whole solver lifetime.
         if self.skin_bracket_air_bits != air_temp_bits {
-            let skin_delta_lo = SKIN_SOLVE_MIN_TEMP_C - t_ext;
-            let skin_delta_hi = SKIN_SOLVE_MAX_TEMP_C - t_ext;
-            let skin_y_lo = if skin_delta_lo < 0.0 {
-                -libm::cbrt(-skin_delta_lo)
-            } else {
-                libm::cbrt(skin_delta_lo)
-            };
-            let skin_y_hi = if skin_delta_hi < 0.0 {
-                -libm::cbrt(-skin_delta_hi)
-            } else {
-                libm::cbrt(skin_delta_hi)
-            };
-            let skin_max_abs_y = skin_y_lo.abs().max(skin_y_hi.abs());
-            let skin_max_slope = 3.0 * skin_max_abs_y * skin_max_abs_y;
-            self.skin_bracket_air_bits = air_temp_bits;
-            self.skin_y_lo = skin_y_lo;
-            self.skin_y_hi = skin_y_hi;
-            self.skin_max_slope = skin_max_slope;
-            self.skin_x_tol_y = SKIN_SOLVE_X_TOL_K / (2.0 * skin_max_slope);
+            self.refresh_skin_bracket(t_ext, air_temp_bits);
         }
         #[cfg(feature = "observe")]
         {
             // Per-step solver diagnostics describe THIS step's skin solves.
             self.skin_solver_iterations = 0;
+            self.skin_solver_memo_hits = 0;
+            self.skin_solver_full_bracket_fallbacks = 0;
             self.max_skin_bracket_k = 0.0;
             self.max_skin_residual_k = 0.0;
         }
@@ -1111,26 +1154,14 @@ impl ThermalSolver {
                 // temperature and injected explicitly into `u`, so a negative
                 // delta never enters the semi-implicit diagonal: that coupling
                 // carries only positive radiative damping.
-                let forced_smooth_h = prep.live_forced_h(wind_speed_m_s, wind_dir_deg);
-                let delta_t_node_air = t_node_c - t_ext;
-                let node_delta_cuberoot = fast_signed_cbrt(delta_t_node_air);
-                let h_live = prep
-                    .convection_base
-                    .with_forced_smooth_h(forced_smooth_h)
-                    .h_at_delta_cuberoot(node_delta_cuberoot);
-                let delta_g = h_live * info.area_m2 - prep.baseline_conductance_w_k;
-                let delta_q_conv_w = delta_g * (t_ext - t_node_c);
-                if !delta_q_conv_w.is_finite() {
-                    return Err(non_finite_convection_error(
-                        info.surface_id,
-                        wind_speed_m_s,
-                        wind_dir_deg,
-                        t_node_c,
-                        t_ext,
-                        h_live,
-                        prep.baseline_conductance_w_k,
-                    ));
-                }
+                let delta_q_conv_w = direct_node_convection_delta_w(
+                    info,
+                    prep,
+                    wind_speed_m_s,
+                    wind_dir_deg,
+                    t_node_c,
+                    t_ext,
+                )?;
                 u[info.input_index] += delta_q_conv_w;
 
                 // Push coupling data for build_coupling.
@@ -1140,8 +1171,13 @@ impl ThermalSolver {
                 // The forcing term provides h_rad·T_eff (external) and the
                 // d*x term cancels the −d*x subtraction in build_coupled_rhs.
                 // Net: x_next = (rhs + h_rad·T_eff·b) / (1 + d) — semi-implicit.
-                self.lwr_coupling_buf
-                    .push((info.state_index, info.input_index, h_rad, t_eff_c));
+                self.lwr_coupling_buf.push(ExteriorCouplingEntry {
+                    state_idx: info.state_index,
+                    input_idx: info.input_index,
+                    coupling_w_k: h_rad,
+                    t_eff_c,
+                    kind: ExteriorCouplingKind::LinearisedLongwave,
+                });
 
                 // Track total opaque LWR for diagnostics. This flux is NOT
                 // in `u` (it goes through the coupling mechanism), so the
@@ -1210,7 +1246,11 @@ impl ThermalSolver {
                     q_lw_w: cached.point.q_lw_w,
                     derivative: cached.point.derivative,
                     #[cfg(feature = "observe")]
-                    iterations: cached.iterations,
+                    iterations: 0,
+                    #[cfg(feature = "observe")]
+                    memo_hit: true,
+                    #[cfg(feature = "observe")]
+                    used_full_bracket: false,
                     #[cfg(feature = "observe")]
                     bracket_width_k: cached.bracket_width_k,
                     #[cfg(feature = "observe")]
@@ -1246,6 +1286,10 @@ impl ThermalSolver {
                         #[cfg(feature = "observe")]
                         iterations: outcome.iterations,
                         #[cfg(feature = "observe")]
+                        memo_hit: false,
+                        #[cfg(feature = "observe")]
+                        used_full_bracket: outcome.used_full_bracket,
+                        #[cfg(feature = "observe")]
                         bracket_width_k: outcome.bracket_width_k,
                         #[cfg(feature = "observe")]
                         residual: outcome.residual,
@@ -1256,26 +1300,26 @@ impl ThermalSolver {
             self.exterior_surface_temps[i] = point.t_surface_c;
             u[info.input_index] += point.injected_w;
 
-            // Unified semi-implicit damping check across cache hits and misses:
-            // linearise positive state-dependent skin feedback into the
-            // coupling diagonal and leave sub-threshold solves on the explicit
-            // path.
-            let skin_damping = skin_flux_damping(
-                point.root,
-                point.derivative,
-                info.rad_frac,
-                info.rad_res_k_w,
-                self.model.b_eff(),
-                info.state_index,
-                info.input_index,
-            );
-            if skin_damping > 0.0 {
-                self.lwr_coupling_buf.push((
-                    info.state_index,
-                    info.input_index,
-                    skin_damping,
-                    t_node_c,
-                ));
+            // Queue positive eliminated-skin damping candidates only for
+            // surfaces that can exceed the 0.15 feedback-gain threshold on at
+            // least one configured model variant. `build_coupling` applies the
+            // exact 0.15 test against the active flow model's `B_eff`.
+            if prep.can_damp_skin {
+                let skin_damping = skin_flux_damping(
+                    point.root,
+                    point.derivative,
+                    info.rad_frac,
+                    info.rad_res_k_w,
+                );
+                if skin_damping > 0.0 {
+                    self.lwr_coupling_buf.push(ExteriorCouplingEntry {
+                        state_idx: info.state_index,
+                        input_idx: info.input_index,
+                        coupling_w_k: skin_damping,
+                        t_eff_c: t_node_c,
+                        kind: ExteriorCouplingKind::EliminatedSkinDamping,
+                    });
+                }
             }
 
             #[cfg(feature = "observe")]
@@ -1283,6 +1327,13 @@ impl ThermalSolver {
                 self.skin_solver_iterations = self
                     .skin_solver_iterations
                     .saturating_add(u64::from(point.iterations));
+                if point.memo_hit {
+                    self.skin_solver_memo_hits = self.skin_solver_memo_hits.saturating_add(1);
+                }
+                if point.used_full_bracket {
+                    self.skin_solver_full_bracket_fallbacks =
+                        self.skin_solver_full_bracket_fallbacks.saturating_add(1);
+                }
                 if point.bracket_width_k > self.max_skin_bracket_k {
                     self.max_skin_bracket_k = point.bracket_width_k;
                 }
@@ -2575,7 +2626,14 @@ mod tests {
             "opaque rad_frac==0: lwr_coupling_buf must have exactly 1 entry"
         );
 
-        let (state_idx, input_idx, h_rad, t_eff_c) = solver.lwr_coupling_buf[0];
+        let super::ExteriorCouplingEntry {
+            state_idx,
+            input_idx,
+            coupling_w_k: h_rad,
+            t_eff_c,
+            kind,
+        } = solver.lwr_coupling_buf[0];
+        assert_eq!(kind, super::ExteriorCouplingKind::LinearisedLongwave);
         assert_eq!(state_idx, 0, "state_idx must be 0");
         assert_eq!(input_idx, 1, "input_idx must be 1");
         assert!(
@@ -2781,7 +2839,11 @@ mod tests {
         assert_eq!(idx, 0, "coupling state index must be 0");
 
         // Verify the coupling algebra: forcing = h_rad·T_eff·b + d·x
-        let (_, _, h_rad, t_eff_c) = solver.lwr_coupling_buf[0];
+        let super::ExteriorCouplingEntry {
+            coupling_w_k: h_rad,
+            t_eff_c,
+            ..
+        } = solver.lwr_coupling_buf[0];
         let b_coeff = solver.model.b_eff()[(0, 1)];
         let d_expected = h_rad * b_coeff;
         let x0 = solver.x[0];
@@ -3503,7 +3565,7 @@ mod tests {
                 h_out_w_m2_k: 5.0,
                 sky_dome_factor: 1.0,
             };
-            let prep = PreparedExteriorSurface::new(&info, false);
+            let prep = PreparedExteriorSurface::new(&info, false, 0.0);
             let f_sky = sky_view_factor(tilt_deg);
             let beta = beta_factor(tilt_deg);
             assert_eq!(prep.f_sky.to_bits(), f_sky.to_bits());
@@ -3628,37 +3690,119 @@ mod tests {
         );
     }
 
-    /// The warm-free direct-node cube root matches `libm::cbrt` to within
-    /// machine rounding across the residential temperature-difference range,
-    /// stays bitwise deterministic, and preserves sign and non-finite inputs.
+    /// Observe-gated exterior-skin diagnostics distinguish three paths:
+    /// 1. Local certified fast-path solves report positive iterations and zero
+    ///    full-bracket fallbacks.
+    /// 2. Exact per-surface memo hits report zero Newton iterations and count
+    ///    the memo hit explicitly.
+    /// 3. A warm start at the singular zero-difference crossing (`T_warm == T_air`)
+    ///    or far outside the local basin falls back to the full-bracket solver
+    ///    and increments the full-bracket fallback count.
+    #[cfg(feature = "observe")]
     #[test]
-    fn fast_signed_cbrt_matches_libm_within_machine_precision() {
-        let mut max_rel_error = 0.0_f64;
-        for exponent in -20..=8 {
-            let base = 1.5_f64.powi(exponent);
-            for scale in [0.25, 0.5, 1.0, 2.0, 4.0] {
-                for sign in [-1.0_f64, 1.0] {
-                    let value = sign * base * scale;
-                    let actual = super::fast_signed_cbrt(value);
-                    let expected = libm::cbrt(value);
-                    let rel = ((actual - expected) / expected.abs()).abs();
-                    max_rel_error = max_rel_error.max(rel);
-                    assert!(
-                        rel <= 1e-15,
-                        "fast_signed_cbrt({value}) = {actual}, libm = {expected}, rel = {rel}"
-                    );
-                    assert_eq!(
-                        actual.to_bits(),
-                        super::fast_signed_cbrt(value).to_bits(),
-                        "cube root must be deterministic for {value}"
-                    );
-                }
-            }
-        }
-        assert!(max_rel_error <= 1e-15);
-        assert_eq!(super::fast_signed_cbrt(0.0), 0.0);
-        assert!(super::fast_signed_cbrt(f64::NAN).is_nan());
-        assert_eq!(super::fast_signed_cbrt(f64::INFINITY), f64::INFINITY);
+    fn skin_solver_diagnostics_distinguish_fast_path_memo_hit_and_full_bracket_fallback() {
+        let mut env = iterative_wall_env(10.0, 0.0);
+        env.weather.solar_irradiance = vec![hares_types::SurfaceIrradiance {
+            surface_id: 200,
+            direct_w_m2: 400.0,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.0,
+        }];
+        let mut solver = iterative_wall_solver(&env);
+        // Physical Thévenin skin coupling: rad_res = R_film || R_outer / A <= 1 / G_base.
+        let r_film_ext = 0.06;
+        let area_m2 = 12.0;
+        let coupling = crate::skin_rad_coupling(r_film_ext, 0.06, area_m2).expect("coupling");
+        let info = &mut solver.config.exterior_surfaces[0];
+        info.rad_frac = coupling.rad_frac;
+        info.rad_res_k_w = coupling.rad_res_k_w;
+        info.baseline_conductance_w_k = area_m2 / r_film_ext;
+        info.h_out_w_m2_k = 1.0 / r_film_ext;
+        let b_eff = solver.model.b_eff()[(info.state_index, info.input_index)];
+        solver.prepared_exterior_surfaces[0] = PreparedExteriorSurface::new(info, false, b_eff);
+        solver.refresh_solar_slot_map(&env);
+        let mut u = DVector::zeros(solver.model.input_dim());
+
+        // 1. Initial solve starting at T_air places y_guess = 0 (singular
+        //    derivative on the cube-root coordinate), forcing the local fast
+        //    path to hand off to the full-bracket safeguarded-Newton fallback.
+        solver.exterior_surface_temps[0] = env.weather.outdoor_temp_c;
+        solver
+            .apply_exterior_longwave_inputs_iterative(&mut u, &env)
+            .unwrap();
+        let converged_t_surf = solver.exterior_surface_temps[0];
+        assert!(
+            solver.skin_solver_iterations > 0,
+            "full-bracket fallback must report positive iterations"
+        );
+        assert_eq!(
+            solver.skin_solver_memo_hits, 0,
+            "full-bracket fallback is not a memo hit"
+        );
+        assert_eq!(
+            solver.skin_solver_full_bracket_fallbacks, 1,
+            "singular warm start must trigger and count the full-bracket fallback"
+        );
+        assert!(
+            solver.max_skin_bracket_k <= 1e-10,
+            "full-bracket fallback must certify within tolerance, got {}",
+            solver.max_skin_bracket_k
+        );
+
+        // 2. A nearby warm start within the 2-step Newton basin (typical
+        //    step-to-step evolution) certifies on the local fast path with
+        //    positive iterations and zero fallbacks.
+        let nearby_warm_start = converged_t_surf + 0.05;
+        solver.exterior_surface_temps[0] = nearby_warm_start;
+        u.fill(0.0);
+        solver
+            .apply_exterior_longwave_inputs_iterative(&mut u, &env)
+            .unwrap();
+        assert!(
+            solver.skin_solver_iterations > 0,
+            "fresh local fast-path solve must report positive iterations"
+        );
+        assert_eq!(
+            solver.skin_solver_memo_hits, 0,
+            "fresh solve must not count as a memo hit"
+        );
+        assert_eq!(
+            solver.skin_solver_full_bracket_fallbacks, 0,
+            "nearby warm start must certify on the local fast path without full-bracket fallback"
+        );
+        assert!(
+            solver.max_skin_bracket_k <= 1e-10,
+            "fast-path bracket must certify within tolerance, got {}",
+            solver.max_skin_bracket_k
+        );
+
+        // 3. Re-evaluating with the exact same environment, state, and warm
+        //    start hits the exact per-surface point memo: zero Newton
+        //    iterations, one memo hit, zero full-bracket fallbacks, and the
+        //    certified bracket/residual preserved.
+        solver.exterior_surface_temps[0] = nearby_warm_start;
+        u.fill(0.0);
+        solver
+            .apply_exterior_longwave_inputs_iterative(&mut u, &env)
+            .unwrap();
+        assert_eq!(
+            solver.skin_solver_iterations, 0,
+            "exact memo hit performs no Newton iterations and must report zero"
+        );
+        assert_eq!(
+            solver.skin_solver_memo_hits, 1,
+            "exact memo hit must increment skin_solver_memo_hits"
+        );
+        assert_eq!(
+            solver.skin_solver_full_bracket_fallbacks, 0,
+            "exact memo hit must not increment full-bracket fallbacks"
+        );
+        assert!(
+            solver.max_skin_bracket_k <= 1e-10,
+            "memo hit must retain the certified bracket width, got {}",
+            solver.max_skin_bracket_k
+        );
     }
 
     /// A freshly restored solver does not carry the in-memory skin point cache,

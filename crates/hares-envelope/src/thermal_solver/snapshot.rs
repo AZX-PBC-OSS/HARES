@@ -317,7 +317,7 @@ impl ThermalSolver {
                 return Err(invalid(format!(
                     "last_coupling[{i}] = ({state_idx}, {d}, {forcing}): the state index \
                      must be below {n}, the coefficient d finite and non-negative, and \
-                     |forcing| at most {MAX_COUPLING_REFERENCE_TEMPERATURE_C} °C \
+                     |forcing| at most {MAX_COUPLING_REFERENCE_TEMPERATURE_C} K \
                      (scaled by d when d > 0)"
                 )));
             }

@@ -147,9 +147,9 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
         // Case 600
-        ("600", AnnualHeatingLoadKwh) => 0x40b2feeaeb1da42d,
+        ("600", AnnualHeatingLoadKwh) => 0x40b2feeaeb1da42f,
         ("600", AnnualCoolingLoadKwh) => 0x40b650926ad7a45f,
-        ("600", AnnualHeatingEnergyKwh) => 0x40b2feeaeb1da42d,
+        ("600", AnnualHeatingEnergyKwh) => 0x40b2feeaeb1da42f,
         ("600", PeakZoneTempC) => 0x40428c4550de210d,
         ("600", MinZoneTempC) => 0x4034144c1bb33e38,
         // Case 900
@@ -336,10 +336,15 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// band), 900FF peak 48.01 -> 45.67 (IN BAND, baseline withdrawn) and min
 /// 2.765 -> -0.267 (under the floor), 920 heating 3031.4 -> 4001.1 (over
 /// the ceiling) and cooling 3046.0 -> 2785.5 (in band), 950 cooling
-/// 776.9 -> 784.7 (further over the ceiling). The windowless in-depth
-/// controls 195 and 395 are bitwise unchanged at both commits. This is
-/// the corrected infiltration heat transfer, not a band or tolerance
-/// change.
+/// 950 cooling 776.9 -> 784.7 (further over the ceiling). The windowless
+/// in-depth controls 195 and 395 have zero infiltration and are untouched by
+/// the infiltration spread itself, while the inclusive 90.001 degree windward
+/// boundary and skin-damping threshold in the same change moved 195 heating
+/// 3806.0 -> 3806.9 (cooling 683.6 -> 683.5) and 395 heating 4519.9 -> 4521.7
+/// (cooling 8.40 -> 8.44). Replacing the hand-rolled cube-root seed with exact
+/// `libm::cbrt` then moves 600 heating by 2 ULPs (`0x40b2feeaeb1da42d` ->
+/// `0x40b2feeaeb1da42f`, 0.0000 kWh at 4 dp); all other nine cases stay 0-ULP
+/// unchanged. This is the corrected physics, not a band or tolerance change.
 fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
@@ -352,14 +357,14 @@ fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
         ("640", AnnualHeatingEnergyKwh) => 3104.279107,
         // 650: cooling now IN BAND (4873.3 in 4186-4945) after the
         // corrected infiltration heat; heating stays exactly zero.
-        // 195: heating 3806.6 vs band 3951-4217 (144.4 kWh under the floor)
-        // on dynamic exterior convection; cooling 683.2 stays in band.
-        ("195", AnnualHeatingLoadKwh) => 3806.625340,
-        // 395: heating 4519.9 vs band 4565-5145 (45.1 kWh under the floor;
-        // cooling 8.58 in [4, 21]). The in-depth emittance-0.9 row carries
+        // 195: heating 3806.9 vs band 3951-4217 (144.1 kWh under the floor)
+        // on dynamic exterior convection; cooling 683.5 stays in band.
+        ("195", AnnualHeatingLoadKwh) => 3806.858329,
+        // 395: heating 4521.7 vs band 4565-5145 (43.3 kWh under the floor;
+        // cooling 8.44 in [4, 21]). The in-depth emittance-0.9 row carries
         // the modeling-choice aggregate the function doc names, now reduced
         // by the exterior-convection correction.
-        ("395", AnnualHeatingLoadKwh) => 4519.877762,
+        ("395", AnnualHeatingLoadKwh) => 4521.746263,
         // 900: heating 1937.7 vs band 1379-1814 (123.7 kWh over the ceiling)
         // on the corrected input-column infiltration heat; cooling 2391.5
         // stays in band.

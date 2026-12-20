@@ -52,8 +52,10 @@ const RIM_JOIST_HEIGHT_FT: f64 = 1.0;
 const DOOR_HEIGHT_FT: f64 = 6.67;
 /// OpenStudio-HPXML's default window aperture height [ft].
 const WINDOW_DEFAULT_HEIGHT_FT: f64 = 4.0;
-/// Height left below an oversized foundation-wall subsurface notch [ft].
-const FOUNDATION_NOTCH_REMAINDER_FT: f64 = 0.1;
+/// Height left below an oversized foundation-wall subsurface notch [m]
+/// (OpenStudio-HPXML `geometry.rb::create_wall_vertices` clamps in metres:
+/// `sub_height = height - 0.1`).
+const FOUNDATION_NOTCH_REMAINDER_M: f64 = 0.1;
 
 /// Per-boundary exterior geometry and construction-derived convection inputs
 /// resolved once during boundary conversion.
@@ -86,9 +88,14 @@ impl BuildingHeights {
             infil_geom::foundation_top_with_defaults_m(building).map_err(|err| {
                 HaresError::Dwelling(format!("exterior surface foundation top: {err}"))
             })?;
-        let walls_top_m = infil_geom::walls_top_with_defaults_m(building).unwrap_or_else(|_| {
-            foundation_top_m + building.ceiling_height_m * building.floors_above_grade.max(0.0)
-        });
+        let walls_top_m = match infil_geom::walls_top_with_defaults_m(building)
+            .map_err(|err| HaresError::Dwelling(format!("exterior surface walls top: {err}")))?
+        {
+            Some(walls_top_m) => walls_top_m,
+            None => {
+                foundation_top_m + building.ceiling_height_m * building.floors_above_grade.max(0.0)
+            }
+        };
         Ok(Self {
             foundation_top_m,
             walls_top_m,
@@ -207,7 +214,7 @@ fn above_grade_foundation_wall_centroid_height_m(
     let notch_length_m = wall_length_m / 10.0;
     let mut notch_height_m = notch_area_m2 / notch_length_m;
     if notch_height_m >= exposed_height_m {
-        notch_height_m = exposed_height_m - length_ft_to_m(FOUNDATION_NOTCH_REMAINDER_FT);
+        notch_height_m = exposed_height_m - FOUNDATION_NOTCH_REMAINDER_M;
     }
     (2.0 * exposed_height_m - notch_height_m) / 3.0
 }

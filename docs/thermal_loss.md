@@ -2,19 +2,19 @@
 
   Envelope Conduction
 
-  ┌─────────────────────────────────┬────────────────────────────────────┬────────────────────────────┐
-  │           Phenomenon            │               OCHRE                │           HARES            │
-  ├─────────────────────────────────┼────────────────────────────────────┼────────────────────────────┤
-  │ RC network (walls/roof/floor)   │ Yes - state-space model            │ Yes - state-space model    │
-  ├─────────────────────────────────┼────────────────────────────────────┼────────────────────────────┤
-  │ Multi-layer material properties │ Yes                                │ Yes                        │
-  ├─────────────────────────────────┼────────────────────────────────────┼────────────────────────────┤
-  │ Exterior film resistance        │ Yes (wind/tilt-dependent via TARP) │ Yes (constant 0.03 m²·K/W) │
-  ├─────────────────────────────────┼────────────────────────────────────┼────────────────────────────┤
-  │ Interior film resistance        │ Yes (tilt-dependent)               │ Yes (constant 0.12 m²·K/W) │
-  └─────────────────────────────────┴────────────────────────────────────┴────────────────────────────┘
+  ┌─────────────────────────────────┬─────────────────────────────────────────────┬─────────────────────────────────────────────────────────┐
+  │           Phenomenon            │                    OCHRE                    │                          HARES                          │
+  ├─────────────────────────────────┼─────────────────────────────────────────────┼─────────────────────────────────────────────────────────┤
+  │ RC network (walls/roof/floor)   │ Yes - state-space model                     │ Yes - state-space model                                 │
+  ├─────────────────────────────────┼─────────────────────────────────────────────┼─────────────────────────────────────────────────────────┤
+  │ Multi-layer material properties │ Yes                                         │ Yes                                                     │
+  ├─────────────────────────────────┼─────────────────────────────────────────────┼─────────────────────────────────────────────────────────┤
+  │ Exterior film resistance        │ Frozen at init (annual avg wind, r_f=1.67)  │ Live per-step terrain/height DOE-2 MoWITT/TARP + r_f    │
+  ├─────────────────────────────────┼─────────────────────────────────────────────┼─────────────────────────────────────────────────────────┤
+  │ Interior film resistance        │ Frozen at init (tilt-dependent TARP)        │ Tilt-dependent ASHRAE Simple (+ upward floor buoyancy)  │
+  └─────────────────────────────────┴─────────────────────────────────────────────┴─────────────────────────────────────────────────────────┘
 
-  Gap: OCHRE uses dynamic film coefficients (TARP algorithm, wind-dependent exterior). HARES uses fixed constants.
+  Status: HARES evaluates live per-step terrain- and height-corrected DOE-2 exterior convection (MoWITT windward/leeward forced + dynamic TARP buoyancy + ASHRAE 2005 roughness) on outdoor opaque surfaces via a safeguarded-Newton skin balance, while OCHRE freezes exterior films at initialization (see `docs/alignment/DIVERGENCES.md`, D-064). Both use tilt-dependent interior films.
 
   Radiation
 
@@ -144,7 +144,6 @@
 
   Key Gaps Summary
 
-  1. Dynamic film coefficients: OCHRE uses TARP (wind/tilt-dependent convection); HARES uses fixed values
-  2. Dynamic duct DSE: OCHRE computes from duct properties per ASHRAE 152; HARES uses a static multiplier
-  3. Tank inversion mixing: confirmed in OCHRE, needs verification in HARES
+  1. Dynamic duct DSE: OCHRE computes from duct properties per ASHRAE 152; HARES uses a static multiplier
+  2. Tank inversion mixing: confirmed in OCHRE, needs verification in HARES
 

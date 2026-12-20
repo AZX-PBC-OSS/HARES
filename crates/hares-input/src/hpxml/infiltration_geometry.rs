@@ -345,8 +345,27 @@ pub fn walls_top_m(building: &Building) -> Result<f64, HpxmlError> {
 
 /// Top of the conditioned walls above grade for exterior surface geometry,
 /// using OpenStudio-HPXML's defaults for optional foundation-wall dimensions.
-pub fn walls_top_with_defaults_m(building: &Building) -> Result<f64, HpxmlError> {
-    walls_top_in(building, true)
+///
+/// Returns `Ok(None)` when the building's retained XML declares none of the
+/// construction geometry elements (`NumberofConditionedFloorsAboveGrade`,
+/// `ConditionedFloorArea`, `AverageCeilingHeight`,
+/// `ConditionedBuildingVolume`), which identifies a document-less or
+/// programmatic building. Any malformed element or partial construction
+/// geometry propagates its parse error.
+pub fn walls_top_with_defaults_m(building: &Building) -> Result<Option<f64>, HpxmlError> {
+    let construction = building
+        .details_xml
+        .path(&[&BUILDING_SUMMARY, &BUILDING_CONSTRUCTION]);
+    let declares_construction_geometry = construction.is_some_and(|c| {
+        c.child(&NUMBEROF_CONDITIONED_FLOORS_ABOVE_GRADE).is_some()
+            || c.child(&CONDITIONED_FLOOR_AREA).is_some()
+            || c.child(&AVERAGE_CEILING_HEIGHT).is_some()
+            || c.child(&CONDITIONED_BUILDING_VOLUME).is_some()
+    });
+    if !declares_construction_geometry {
+        return Ok(None);
+    }
+    walls_top_in(building, true).map(Some)
 }
 
 /// The infiltration height OS-HPXML defaults when the air infiltration

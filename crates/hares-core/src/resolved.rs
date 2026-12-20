@@ -455,7 +455,7 @@ pub struct ResolvedOpening {
 /// Where a resolved aperture's height came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowHeightSource {
-    /// The window's parsed overhang geometry
+    /// The window's declared overhang distances
     /// (`DistanceToBottomOfWindow - DistanceToTopOfWindow`).
     Overhang,
     /// An explicit aperture height supplied directly by configuration (for

@@ -27,6 +27,9 @@ use nalgebra::DVector;
 use super::ActiveModelToken;
 use super::ThermalSolver;
 use super::config::{AirflowControl, FilmCoefficientModel, StateSpaceWiring, ThermalSolverError};
+use super::longwave::{
+    ExteriorCouplingEntry, ExteriorCouplingKind, SKIN_DAMPING_COUPLING_THRESHOLD,
+};
 #[cfg(any(test, debug_assertions))]
 use super::solar::resnet_is_winter;
 use crate::boundary_rc::depth_mm_key;
@@ -703,17 +706,30 @@ impl ThermalSolver {
         // the zero-at-fixed-point eliminated-skin damping above the feedback
         // threshold (damping relaxation `H · (x_old - x_new)` around the
         // previous node temperature, while its explicit injection stays in
-        // `u`). The coupling linearises only positive state-dependent damping
-        // and the linearised radiative forcing.
+        // `u`). The dimensionless threshold `d = H · b_eff > 0.15` is evaluated
+        // here against the active flow model's `b_eff` that actually applies
+        // the coupling.
         //
         // See `apply_exterior_longwave_inputs_iterative` for the linearisation
         // derivation.
-        for &(state_idx, input_idx, coupling_w_k, t_eff_c) in &self.lwr_coupling_buf {
+        for &ExteriorCouplingEntry {
+            state_idx,
+            input_idx,
+            coupling_w_k,
+            t_eff_c,
+            kind,
+        } in &self.lwr_coupling_buf
+        {
             if coupling_w_k.abs() < 1e-15 {
                 continue;
             }
             let b_coeff = b_eff[(state_idx, input_idx)];
             let d = coupling_w_k * b_coeff;
+            if kind == ExteriorCouplingKind::EliminatedSkinDamping
+                && d <= SKIN_DAMPING_COUPLING_THRESHOLD
+            {
+                continue;
+            }
             let forcing = coupling_w_k * t_eff_c * b_coeff + d * self.x[state_idx];
             self.coupling_buf.push((state_idx, d, forcing));
         }
@@ -1537,7 +1553,19 @@ impl ThermalSolver {
         // step's token check guards a model switch from `build_input_vector`.
         self.invalidate_solve_prefix();
 
-        let (mut u, latent_by_zone) = self.build_input_vector(ports, env, false, control)?;
+        // Save pre-step exterior surface temperatures so an error before the
+        // step commits never advances the checkpointed `lwr_t_prev_c` warm
+        // start past the last committed step (matching `prepare_inputs_inner`).
+        self.ext_temps_save_buf
+            .copy_from_slice(&self.exterior_surface_temps);
+        let (mut u, latent_by_zone) = match self.build_input_vector(ports, env, false, control) {
+            Ok(built) => built,
+            Err(err) => {
+                self.exterior_surface_temps
+                    .copy_from_slice(&self.ext_temps_save_buf);
+                return Err(err);
+            }
+        };
 
         self.build_coupling();
         // The step's state product `N*x`, shared across floor buoyancy, the
@@ -1550,7 +1578,11 @@ impl ThermalSolver {
         let mut buoyancy_base_next_valid = false;
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_pre_u.copy_from(&u);
-            self.apply_floor_buoyancy_forcing(&mut u)?;
+            if let Err(err) = self.apply_floor_buoyancy_forcing(&mut u) {
+                self.exterior_surface_temps
+                    .copy_from_slice(&self.ext_temps_save_buf);
+                return Err(err);
+            }
             if self.floor_buoyancy_flux_buf.iter().all(|&q| q == 0.0) {
                 // Zero buoyancy transfer leaves `u` unchanged, so
                 // `floor_buoyancy_base_next` (and `floor_buoyancy_d_agg` when
@@ -1613,6 +1645,8 @@ impl ThermalSolver {
                 self.port_receipt_buoyancy_flux_buf = full_flux;
                 if let Err(err) = env_result {
                     self.port_receipt_u_buf = u_port;
+                    self.exterior_surface_temps
+                        .copy_from_slice(&self.ext_temps_save_buf);
                     return Err(err);
                 }
             }

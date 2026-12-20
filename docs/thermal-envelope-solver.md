@@ -369,12 +369,11 @@ early-certification companion to `safeguarded_newton`):
    stabilising high-wind light outer nodes.
 
 Direct-node surfaces (`rad_frac <= 0`) evaluate the live exterior convection
-coefficient at the current node temperature with a deterministic
-polynomial-seeded signed cube root and add `DeltaG * (T_air - T_node)`
-explicitly to `u[input_index]`; their semi-implicit coupling carries only
-positive radiative damping. Window `U`-factor sky correction and the Step-1
-`r_glass + Ri + Ro = 1 / U`
-decomposition are unchanged.
+coefficient at the current node temperature with pinned deterministic
+`libm::cbrt` and add `DeltaG * (T_air - T_node)` explicitly to
+`u[input_index]`; their semi-implicit coupling carries only positive radiative
+damping. Window `U`-factor sky correction and the Step-1
+`r_glass + Ri + Ro = 1 / U` decomposition are unchanged.
 
 ### Interior Longwave Radiation
 

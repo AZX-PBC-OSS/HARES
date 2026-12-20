@@ -813,7 +813,7 @@ temperature:
 
 ```rust
 let warm_surface_temp_c = self.exterior_surface_temps[i];
-let y_guess = fast_signed_cbrt(warm_surface_temp_c - air_temp_c);
+let y_guess = libm::cbrt(warm_surface_temp_c - air_temp_c);
 let outcome = solve_exterior_skin(
     &balance,
     skin_y_lo,
@@ -836,9 +836,9 @@ the analytic residual and derivative including live DOE-2 convection,
 `x_tol = 1e-10 K`, and a bisection fallback at the zero-difference cube-root
 singularity. Solves fail closed with surface and context on unbracketable or
 non-converged inputs. Direct-node surfaces bypass the root solve, evaluate the
-live coefficient with a deterministic polynomial-seeded signed cube root, and
-add the live convection delta explicitly to their node input. The hot loop
-performs zero heap allocations and never rebuilds the A-matrix.
+live coefficient with pinned deterministic `libm::cbrt`, and add the live
+convection delta explicitly to their node input. The hot loop performs zero
+heap allocations and never rebuilds the A-matrix.
 
 ### Allocation Summary
 

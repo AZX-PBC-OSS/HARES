@@ -222,7 +222,7 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
         // convection on the attic roof and walls moved it to 1.250 C (the
         // static terrain/height baseline alone measured 1.017 C). The shift
         // is the calm-wind TARP natural branch on the sky-exposed attic roof
-        // at 0.0 m/s first-hour wind (D-060); the fixture band is the measured
+        // at 0.0 m/s first-hour wind (D-064); the fixture band is the measured
         // residual plus margin, and the conditioned zone stays inside its
         // 0.6 C band.
         ("cz4a_ashp_hpwh_active", ParityMetric::ZoneTempUnconditioned { .. }) => {

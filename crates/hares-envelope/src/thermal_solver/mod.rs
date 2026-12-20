@@ -81,9 +81,9 @@ use solar::{PreparedSolarZone, ResolvedSolarWindow, build_prepared_solar_zones, 
 const H_FG_J_PER_KG: f64 = LATENT_HEAT_VAPORISATION_0C_KJ_KG * KJ_TO_J;
 
 /// Names the flow-model variant a cached `N·x` product was computed against.
-/// [`ThermalSolver::model_for_step`] selects a variant by this same index, so
-/// a product cached under one variant can never be consumed under another: a
-/// model switch that leaves `x` unchanged still invalidates the reuse.
+/// Step selection reads `active_flow_model` by this same index, so a product
+/// cached under one variant can never be consumed under another: a model
+/// switch that leaves `x` unchanged still invalidates the reuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveModelToken(Option<usize>);
 
@@ -304,9 +304,18 @@ pub struct ThermalSolver {
     /// Total exterior-skin safeguarded-Newton iterations this step
     /// (observe-gated): summed over iterative-path surfaces in
     /// `apply_exterior_longwave_inputs_iterative`, reported through
-    /// `component_gains`.
+    /// `component_gains`. Exact memo hits add zero.
     #[cfg(feature = "observe")]
     skin_solver_iterations: u64,
+    /// Eliminated-skin surfaces served from the exact per-surface point memo
+    /// this step (observe-gated), reported through `component_gains`.
+    #[cfg(feature = "observe")]
+    skin_solver_memo_hits: u64,
+    /// Eliminated-skin surfaces that fell back from the local certified fast
+    /// path to the full-bracket safeguarded-Newton solver this step
+    /// (observe-gated), reported through `component_gains`.
+    #[cfg(feature = "observe")]
+    skin_solver_full_bracket_fallbacks: u64,
     /// Largest certified exterior-skin bracket width this step [K]
     /// (observe-gated), reported through `component_gains`.
     #[cfg(feature = "observe")]
@@ -500,7 +509,7 @@ pub struct ThermalSolver {
     /// - EnergyPlus `ConvectionCoefficients.cc:661-678` (linearised `HRad`)
     /// - EnergyPlus `HeatBalanceSurfaceManager.cc:9575-9592` (combined film)
     /// - ASHRAE HoF 2021 Ch.4 §4.2 (linearised radiation coefficient)
-    lwr_coupling_buf: Vec<(usize, usize, f64, f64)>,
+    lwr_coupling_buf: Vec<longwave::ExteriorCouplingEntry>,
     /// Per-zone energy balance residuals [W] from the current timestep's closure check.
     /// Populated by `integrate_inner`, consumed by `format_domain_update` for telemetry.
     energy_balance_residuals: HashMap<ZoneId, f64>,
@@ -820,6 +829,10 @@ struct EnvInputSnapshot {
     exterior_lwr_w: f64,
     #[cfg(feature = "observe")]
     skin_solver_iterations: u64,
+    #[cfg(feature = "observe")]
+    skin_solver_memo_hits: u64,
+    #[cfg(feature = "observe")]
+    skin_solver_full_bracket_fallbacks: u64,
     #[cfg(feature = "observe")]
     max_skin_bracket_k: f64,
     #[cfg(feature = "observe")]
@@ -1653,49 +1666,66 @@ impl ThermalSolver {
         // added to the step. The identity-coupled solve divides a coupled
         // state's update by `1 + d_i` (the closed-form diagonal solve in
         // `StateSpaceModel`). Every coupling diagonal this solver can produce
-        // is `h·b`: a non-negative per-step conductance `h` (infiltration and
-        // linearised exterior LWR conductances are non-negative by physics,
-        // and the interior-convection correction applies only when its Δh is
-        // positive) times a model-side factor `b`. Requiring `b` finite and
-        // non-negative at every coupling site (and finite, non-negative
-        // divisor inputs on the convection injections, whose capacitances are
-        // clamped positive at the use site) is exactly the condition that
-        // every divisor `1 + d_i` stays finite and positive on every step; a
-        // violation would divide by zero or flip a state's update sign
-        // mid-simulation.
-        for zone in &env.zones {
-            let (Some(&state_idx), Some(&input_idx)) = (
-                wiring.zone_state_indices.get(&zone.id),
-                wiring.zone_sensible_input_indices.get(&zone.id),
-            ) else {
-                continue;
+        // is `h·b`: a non-negative per-step conductance `h` (infiltration,
+        // linearised exterior LWR, and eliminated-skin damping conductances
+        // are non-negative by physics, and the interior-convection correction
+        // applies only when its Δh is positive) times a model-side factor `b`.
+        // Requiring `b` finite and non-negative at every coupling site across
+        // the base model and every configured ventilation flow-model variant
+        // (and finite, non-negative divisor inputs on the convection
+        // injections, whose capacitances are clamped positive at the use site)
+        // is exactly the condition that every divisor `1 + d_i` stays finite
+        // and positive on every step; a violation would divide by zero or flip
+        // a state's update sign mid-simulation.
+        let variant_models = std::iter::once((None, &model)).chain(
+            config
+                .ventilation
+                .flow_models
+                .iter()
+                .enumerate()
+                .map(|(idx, variant)| (Some(idx), &variant.model)),
+        );
+        for (variant_idx, candidate_model) in variant_models {
+            let b_eff = candidate_model.b_eff();
+            let site_with_variant = |base: String| match variant_idx {
+                Some(idx) => format!("{base} (ventilation flow model variant {idx})"),
+                None => base,
             };
-            let b_coeff = model.b_eff()[(state_idx, input_idx)];
-            if !b_coeff.is_finite() || b_coeff < 0.0 {
-                return Err(ThermalSolverError::CouplingCoefficientInvalid {
-                    site: format!("zone {:?}", zone.id),
-                    state_index: state_idx,
-                    coefficient: b_coeff,
-                });
+            for zone in &env.zones {
+                let (Some(&state_idx), Some(&input_idx)) = (
+                    wiring.zone_state_indices.get(&zone.id),
+                    wiring.zone_sensible_input_indices.get(&zone.id),
+                ) else {
+                    continue;
+                };
+                let b_coeff = b_eff[(state_idx, input_idx)];
+                if !b_coeff.is_finite() || b_coeff < 0.0 {
+                    return Err(ThermalSolverError::CouplingCoefficientInvalid {
+                        site: site_with_variant(format!("zone {:?}", zone.id)),
+                        state_index: state_idx,
+                        coefficient: b_coeff,
+                    });
+                }
             }
-        }
-        // Exterior LWR coupling sites: the simple (non-iterative) longwave
-        // branch linearises every non-window surface with rad_frac <= 0 and
-        // positive area into a coupling at (state_index, input_index).
-        for info in &config.exterior_surfaces {
-            if info.boundary_category == Some(config::BoundaryCategory::Window)
-                || info.rad_frac > 0.0
-                || info.area_m2 <= 0.0
-            {
-                continue;
-            }
-            let b_coeff = model.b_eff()[(info.state_index, info.input_index)];
-            if !b_coeff.is_finite() || b_coeff < 0.0 {
-                return Err(ThermalSolverError::CouplingCoefficientInvalid {
-                    site: format!("exterior surface {}", info.surface_id),
-                    state_index: info.state_index,
-                    coefficient: b_coeff,
-                });
+            // Exterior coupling sites: both the direct-node (`rad_frac <= 0`
+            // with positive area) linearised LWR branch and the eliminated-skin
+            // (`rad_frac > 0`) semi-implicit damping branch emit couplings at
+            // `(state_index, input_index)` that `build_coupling` multiplies by
+            // the active model's `b_eff`.
+            for info in &config.exterior_surfaces {
+                if info.boundary_category == Some(config::BoundaryCategory::Window)
+                    || (info.rad_frac <= 0.0 && info.area_m2 <= 0.0)
+                {
+                    continue;
+                }
+                let b_coeff = b_eff[(info.state_index, info.input_index)];
+                if !b_coeff.is_finite() || b_coeff < 0.0 {
+                    return Err(ThermalSolverError::CouplingCoefficientInvalid {
+                        site: site_with_variant(format!("exterior surface {}", info.surface_id)),
+                        state_index: info.state_index,
+                        coefficient: b_coeff,
+                    });
+                }
             }
         }
         // Interior-convection (TARP) coupling sites: the diagonal
@@ -2037,9 +2067,14 @@ impl ThermalSolver {
             .exterior_surfaces
             .iter()
             .map(|info| {
+                let max_b_eff = std::iter::once(&model)
+                    .chain(config.ventilation.flow_models.iter().map(|v| &v.model))
+                    .map(|m| m.b_eff()[(info.state_index, info.input_index)])
+                    .fold(0.0_f64, f64::max);
                 PreparedExteriorSurface::new(
                     info,
                     config.window_properties.contains_key(&info.surface_id),
+                    max_b_eff,
                 )
             })
             .collect();
@@ -2149,6 +2184,10 @@ impl ThermalSolver {
                 #[cfg(feature = "observe")]
                 skin_solver_iterations: 0,
                 #[cfg(feature = "observe")]
+                skin_solver_memo_hits: 0,
+                #[cfg(feature = "observe")]
+                skin_solver_full_bracket_fallbacks: 0,
+                #[cfg(feature = "observe")]
                 max_skin_bracket_k: 0.0,
                 #[cfg(feature = "observe")]
                 max_skin_residual_k: 0.0,
@@ -2192,6 +2231,10 @@ impl ThermalSolver {
             skin_x_tol_y: 0.0,
             #[cfg(feature = "observe")]
             skin_solver_iterations: 0,
+            #[cfg(feature = "observe")]
+            skin_solver_memo_hits: 0,
+            #[cfg(feature = "observe")]
+            skin_solver_full_bracket_fallbacks: 0,
             #[cfg(feature = "observe")]
             max_skin_bracket_k: 0.0,
             #[cfg(feature = "observe")]
@@ -2332,6 +2375,8 @@ impl ThermalSolver {
         #[cfg(feature = "observe")]
         {
             cache.skin_solver_iterations = self.skin_solver_iterations;
+            cache.skin_solver_memo_hits = self.skin_solver_memo_hits;
+            cache.skin_solver_full_bracket_fallbacks = self.skin_solver_full_bracket_fallbacks;
             cache.max_skin_bracket_k = self.max_skin_bracket_k;
             cache.max_skin_residual_k = self.max_skin_residual_k;
         }
@@ -2458,6 +2503,9 @@ impl ThermalSolver {
             #[cfg(feature = "observe")]
             {
                 self.skin_solver_iterations = self.env_cache.skin_solver_iterations;
+                self.skin_solver_memo_hits = self.env_cache.skin_solver_memo_hits;
+                self.skin_solver_full_bracket_fallbacks =
+                    self.env_cache.skin_solver_full_bracket_fallbacks;
                 self.max_skin_bracket_k = self.env_cache.max_skin_bracket_k;
                 self.max_skin_residual_k = self.env_cache.max_skin_residual_k;
             }
@@ -2822,6 +2870,10 @@ impl ThermalSolver {
             natural_ventilation_hvac_delivery_call: hvac_delivery_call,
             #[cfg(feature = "observe")]
             skin_solver_iterations: self.skin_solver_iterations,
+            #[cfg(feature = "observe")]
+            skin_solver_memo_hits: self.skin_solver_memo_hits,
+            #[cfg(feature = "observe")]
+            skin_solver_full_bracket_fallbacks: self.skin_solver_full_bracket_fallbacks,
             #[cfg(feature = "observe")]
             max_skin_bracket_k: self.max_skin_bracket_k,
             #[cfg(feature = "observe")]
@@ -11183,34 +11235,49 @@ mod tests {
         expect_coefficient_error(f64::NEG_INFINITY, "divisor non-finite (-inf)");
 
         // 2-state model: state 0 = zone air, state 1 = surface node; inputs
-        // 0 = outdoor temp, 1 = zone sensible heat, 2 = surface heat. A
-        // rad_frac = 0 wall linearises into an LWR coupling at
-        // (state 1, input 2); `surface_b` is the B_eff coefficient there.
-        fn surface_solver_result(
-            surface_b: f64,
+        // 0 = outdoor temp, 1 = zone sensible heat, 2 = surface heat. Covers
+        // both direct-node (`rad_frac == 0`) and eliminated-skin (`rad_frac > 0`)
+        // exterior sites across the base model and configured flow-model variants.
+        fn surface_solver_result_with_variants(
+            base_zone_b: f64,
+            base_surface_b: f64,
+            rad_frac: f64,
+            rad_res_k_w: f64,
+            variant_bs: Option<(f64, f64)>,
         ) -> std::result::Result<ThermalSolver, ThermalSolverError> {
-            let a_d = DMatrix::from_row_slice(2, 2, &[0.99, 0.0, 0.0, 0.98]);
-            let b_d = DMatrix::from_row_slice(
-                2,
-                3,
-                &[
-                    1.0e-4,
-                    1.0 / 50_000.0,
-                    0.0, // zone air: outdoor + HVAC sensible drive
-                    0.0,
-                    0.0,
-                    surface_b, // surface node: surface heat input
-                ],
-            );
-            let c = DMatrix::identity(2, 2);
-            let d = DMatrix::zeros(2, 3);
-            let model = StateSpaceModel::from_discrete(a_d, b_d, c, d).expect("model");
+            let make_model = |zone_b: f64, surface_b: f64| {
+                let a_d = DMatrix::from_row_slice(2, 2, &[0.99, 0.0, 0.0, 0.98]);
+                let b_d = DMatrix::from_row_slice(
+                    2,
+                    3,
+                    &[
+                        1.0e-4, zone_b, 0.0, // zone air: outdoor + HVAC sensible drive
+                        0.0, 0.0, surface_b, // surface node: surface heat input
+                    ],
+                );
+                let c = DMatrix::identity(2, 2);
+                let d = DMatrix::zeros(2, 3);
+                StateSpaceModel::from_discrete(a_d, b_d, c, d).expect("model")
+            };
+            let model = make_model(base_zone_b, base_surface_b);
             let wiring = StateSpaceWiring {
                 zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
                 zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
                 zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
                 outdoor_temp_input_indices: vec![0],
                 ..Default::default()
+            };
+            let ventilation = match variant_bs {
+                Some((v_zone_b, v_surface_b)) => MechanicalVentilationParams {
+                    flow_schedule_col: Some(0),
+                    flow_models: vec![crate::state_space::VentilationFlowModel {
+                        flow_m3_s: 0.1,
+                        forced_conductance_w_k: 120.0,
+                        model: make_model(v_zone_b, v_surface_b),
+                    }],
+                    ..MechanicalVentilationParams::default()
+                },
+                None => MechanicalVentilationParams::default(),
             };
             let config = ThermalSolverConfig {
                 indoor_zone_id: ZoneId(1),
@@ -11222,8 +11289,8 @@ mod tests {
                     emissivity: 0.9,
                     tilt_deg: 90.0,
                     azimuth_deg: 180.0,
-                    rad_frac: 0.0,
-                    rad_res_k_w: 0.0,
+                    rad_frac,
+                    rad_res_k_w,
                     local_wind_factor: 1.0,
                     roughness_factor: 1.67,
                     baseline_conductance_w_k: 0.0,
@@ -11233,37 +11300,129 @@ mod tests {
                     h_out_w_m2_k: 0.0,
                     sky_dome_factor: 1.0,
                 }],
+                ventilation,
                 ..ThermalSolverConfig::new(ZoneId(1))
             };
             let env = env_for_temp(20.0, 10.0);
             ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0)
         }
 
-        // A healthy surface coupling site constructs.
+        let healthy_zone_b = 1.0 / 50_000.0;
+        let healthy_surf_b = 1.0 / 30_000.0;
+
+        // Healthy direct-node and eliminated-skin sites (with and without variants) construct.
         assert!(
-            surface_solver_result(1.0 / 30_000.0).is_ok(),
-            "a model whose surface coupling coefficient is finite and \
-             non-negative must construct"
+            surface_solver_result_with_variants(
+                healthy_zone_b,
+                healthy_surf_b,
+                0.0,
+                0.0,
+                Some((healthy_zone_b, healthy_surf_b)),
+            )
+            .is_ok(),
+            "healthy direct-node model and variant must construct"
         );
-        match surface_solver_result(-0.5) {
+        assert!(
+            surface_solver_result_with_variants(
+                healthy_zone_b,
+                healthy_surf_b,
+                0.5,
+                0.01,
+                Some((healthy_zone_b, healthy_surf_b)),
+            )
+            .is_ok(),
+            "healthy eliminated-skin model and variant must construct"
+        );
+
+        let expect_site_err = |res: std::result::Result<ThermalSolver, ThermalSolverError>,
+                               expected_site: &str,
+                               expected_state: usize,
+                               expected_coeff: f64,
+                               label: &str| match res {
             Err(ThermalSolverError::CouplingCoefficientInvalid {
                 site,
                 state_index,
                 coefficient,
             }) => {
-                assert_eq!(state_index, 1, "wrong state named for the surface site");
-                assert_eq!(coefficient, -0.5);
-                assert_eq!(site, "exterior surface 11", "wrong site named");
+                assert_eq!(state_index, expected_state, "{label}: wrong state named");
+                assert_eq!(
+                    coefficient.to_bits(),
+                    expected_coeff.to_bits(),
+                    "{label}: wrong coefficient reported"
+                );
+                assert_eq!(site, expected_site, "{label}: wrong site named");
             }
-            Err(other) => panic!(
-                "expected Err(CouplingCoefficientInvalid) naming the exterior \
-                 surface, but got {other:?}"
+            Err(other) => {
+                panic!("{label}: expected Err(CouplingCoefficientInvalid), got {other:?}")
+            }
+            Ok(_) => panic!("{label}: expected Err(CouplingCoefficientInvalid), got Ok"),
+        };
+
+        // Direct-node negative coefficient on base model.
+        expect_site_err(
+            surface_solver_result_with_variants(healthy_zone_b, -0.5, 0.0, 0.0, None),
+            "exterior surface 11",
+            1,
+            -0.5,
+            "direct-node base negative",
+        );
+        // Eliminated-skin negative and NaN coefficients on base model.
+        expect_site_err(
+            surface_solver_result_with_variants(healthy_zone_b, -0.5, 0.5, 0.01, None),
+            "exterior surface 11",
+            1,
+            -0.5,
+            "eliminated-skin base negative",
+        );
+        expect_site_err(
+            surface_solver_result_with_variants(healthy_zone_b, f64::NAN, 0.5, 0.01, None),
+            "exterior surface 11",
+            1,
+            f64::NAN,
+            "eliminated-skin base NaN",
+        );
+        // Zone coupling site malformed on a flow-model variant while base is healthy.
+        expect_site_err(
+            surface_solver_result_with_variants(
+                healthy_zone_b,
+                healthy_surf_b,
+                0.5,
+                0.01,
+                Some((-0.25, healthy_surf_b)),
             ),
-            Ok(_) => panic!(
-                "expected construction to fail for a negative surface coupling \
-                 coefficient; its divisor 1 + d_i is not guaranteed positive"
+            "zone ZoneId(1) (ventilation flow model variant 0)",
+            0,
+            -0.25,
+            "zone flow-model variant negative",
+        );
+        // Direct-node exterior site malformed on a flow-model variant while base is healthy.
+        expect_site_err(
+            surface_solver_result_with_variants(
+                healthy_zone_b,
+                healthy_surf_b,
+                0.0,
+                0.0,
+                Some((healthy_zone_b, f64::NAN)),
             ),
-        }
+            "exterior surface 11 (ventilation flow model variant 0)",
+            1,
+            f64::NAN,
+            "direct-node flow-model variant NaN",
+        );
+        // Eliminated-skin exterior site malformed on a flow-model variant while base is healthy.
+        expect_site_err(
+            surface_solver_result_with_variants(
+                healthy_zone_b,
+                healthy_surf_b,
+                0.5,
+                0.01,
+                Some((healthy_zone_b, -0.75)),
+            ),
+            "exterior surface 11 (ventilation flow model variant 0)",
+            1,
+            -0.75,
+            "eliminated-skin flow-model variant negative",
+        );
     }
 
     /// The ideal-capacity solves of one step share the prefix (`N·x`,
@@ -12920,7 +13079,7 @@ mod tests {
             info.rad_frac = 0.0;
             info.rad_res_k_w = 0.0;
             solver.prepared_exterior_surfaces[0] =
-                super::longwave::PreparedExteriorSurface::new(info, false);
+                super::longwave::PreparedExteriorSurface::new(info, false, 0.0);
             solver
         };
         let mut solver = direct_node_only(&env);
@@ -12949,6 +13108,336 @@ mod tests {
             retried_out.zone_temperatures_c[0].1.to_bits(),
             expected_out.zone_temperatures_c[0].1.to_bits(),
             "the retry must restore both the captured inputs and their direct-node coupling"
+        );
+    }
+
+    /// A failed public `integrate` must not leave earlier exterior surfaces'
+    /// solved temperatures committed in the checkpointed `lwr_t_prev_c` warm
+    /// start: restoring on error matches `prepare_inputs` so a checkpoint or
+    /// retry sees only committed step state.
+    #[test]
+    fn failed_integrate_restores_pre_build_exterior_warm_start() {
+        use crate::boundary_rc::{
+            BoundaryInput, ExteriorTarget, LayerInput, ZoneInput, assemble_building_rc,
+            derive_zone_capacitances,
+        };
+        use crate::state_space::OutputMapping;
+        use crate::{
+            EMISSIVITY_DEFAULT, InteriorLwrMethod, SOLAR_ABSORPTANCE_DEFAULT, skin_rad_coupling,
+        };
+        use hares_physics::film_coefficients::{SurfaceRoughness, ZoneLabel, film_resistances};
+
+        let zone = ZoneId(1);
+        let area_m2 = 20.0;
+        let tilt_deg = 90.0;
+        let t_air_c = 10.0;
+        let dt_s = 600.0;
+        let roughness = SurfaceRoughness::Rough;
+
+        let mut good = env_for_temp(t_air_c, t_air_c);
+        good.weather.sky_temp_c = 0.0;
+        good.weather.wind_speed_m_s = 3.0;
+        good.weather.wind_dir_deg = 180.0;
+        good.time_res = chrono::Duration::seconds(dt_s as i64);
+        good.weather.solar_irradiance = vec![
+            hares_types::SurfaceIrradiance {
+                surface_id: 1,
+                direct_w_m2: 500.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: 0.0,
+            },
+            hares_types::SurfaceIrradiance {
+                surface_id: 2,
+                direct_w_m2: 500.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: 0.0,
+            },
+        ];
+
+        let zone_caps = derive_zone_capacitances(
+            &[ZoneInput {
+                floor_area_m2: Some(48.0),
+                volume_m3: Some(129.6),
+                temperature_capacitance_multiplier: 1.0,
+            }],
+            101_325.0,
+        )
+        .expect("zone capacitances");
+        let r_film_ext = film_resistances(
+            tilt_deg,
+            ZoneLabel::Conditioned,
+            ZoneLabel::Outdoor,
+            3.0,
+            t_air_c,
+            t_air_c,
+            roughness,
+        )
+        .1;
+        let layer = || LayerInput {
+            thickness_m: 0.02,
+            conductivity_w_m_k: 0.5,
+            density_kg_m3: 500.0,
+            specific_heat_j_kg_k: 1000.0,
+            area_m2,
+        };
+        let bd = || BoundaryInput {
+            area_m2,
+            interior_zone_idx: 0,
+            exterior: ExteriorTarget::Outdoor,
+            material_layers: vec![layer()],
+            precomputed_rc: Vec::new(),
+            fallback_r_m2_k_w: 0.0,
+            r_film_interior_m2_k_w: 0.12,
+            r_film_exterior_m2_k_w: r_film_ext,
+            framing_factor: None,
+            interior_emissivity: EMISSIVITY_DEFAULT,
+            exterior_emissivity: EMISSIVITY_DEFAULT,
+            foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
+            #[cfg(feature = "observe")]
+            used_default_r: false,
+        };
+        let (rc, diag) =
+            assemble_building_rc(&[bd(), bd()], 1, &zone_caps, InteriorLwrMethod::ScriptF)
+                .expect("assembly");
+        let n_states = rc.a_c.nrows();
+        let n_ext = rc.n_ext;
+        let outdoor_col = rc.outdoor_col.expect("outdoor column");
+        let zone_state_row = rc.zone_state_rows[0];
+        let mut b_c = DMatrix::<f64>::zeros(n_states, n_ext + 3);
+        for row in 0..n_states {
+            for col in 0..n_ext {
+                b_c[(row, col)] = rc.b_ext[(row, col)];
+            }
+        }
+        let mut surfaces = Vec::new();
+        for (idx, inj) in [(0usize, n_ext), (1usize, n_ext + 1)] {
+            let outer_node = rc.layer_info[&idx].outer_node;
+            let outer_state_row = rc.node_index[&outer_node];
+            let c_outer = rc.node_capacitances[&outer_node];
+            b_c[(outer_state_row, inj)] = 1.0 / c_outer;
+            let r_outer_half = diag.boundaries[idx]
+                .r_outer_half_m2_k_w
+                .expect("outer half");
+            let coupling = skin_rad_coupling(r_film_ext, r_outer_half, area_m2).expect("coupling");
+            surfaces.push(ExteriorSurfaceInfo {
+                surface_id: 1 + idx as u32,
+                state_index: outer_state_row,
+                input_index: inj,
+                area_m2,
+                emissivity: EMISSIVITY_DEFAULT,
+                tilt_deg,
+                azimuth_deg: 180.0,
+                rad_frac: coupling.rad_frac,
+                rad_res_k_w: coupling.rad_res_k_w,
+                local_wind_factor: 1.0,
+                roughness_factor: roughness.factor(),
+                baseline_conductance_w_k: area_m2 / r_film_ext,
+                absorptance: SOLAR_ABSORPTANCE_DEFAULT,
+                boundary_category: Some(BoundaryCategory::Wall),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 1.0 / r_film_ext,
+                sky_dome_factor: 1.0,
+            });
+        }
+        b_c[(zone_state_row, n_ext + 2)] = 1.0 / zone_caps[0];
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(zone_state_row, 0, 1.0)],
+            input_to_output: Vec::new(),
+        };
+        let model = StateSpaceModel::from_continuous(&rc.a_c, &b_c, dt_s, &mapping).expect("model");
+        let mut wiring = StateSpaceWiring::default();
+        wiring.zone_state_indices.insert(zone, zone_state_row);
+        wiring.zone_output_indices.insert(zone, 0);
+        wiring.zone_sensible_input_indices.insert(zone, n_ext + 2);
+        wiring.outdoor_temp_input_indices = vec![outdoor_col];
+        wiring.node_capacitances = rc.node_capacitances.clone();
+        let config = ThermalSolverConfig {
+            indoor_zone_id: zone,
+            exterior_surfaces: surfaces,
+            ..ThermalSolverConfig::new(zone)
+        };
+        let mut solver =
+            ThermalSolver::new(model, wiring, config, dt_s, &good, t_air_c).expect("solver");
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(zone)],
+            ..Default::default()
+        };
+        solver.prepare_inputs(&ports, &good).expect("prepare");
+        let before = solver.snapshot_state().lwr_t_prev_c;
+
+        // Second surface becomes unbracketable after first surface solves.
+        let mut bad = good.clone();
+        bad.weather.solar_irradiance[1].direct_w_m2 = 1.0e8;
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver
+            .integrate(&ports, &bad, &mut out)
+            .expect_err("the unbracketable second surface must fail integrate");
+        assert_eq!(
+            solver.snapshot_state().lwr_t_prev_c,
+            before,
+            "a failed integrate must not advance the checkpointed exterior warm start"
+        );
+    }
+
+    /// Eliminated-skin semi-implicit damping must evaluate the 0.15 feedback
+    /// gain threshold against the active flow model's `B_eff`, not the base
+    /// model's:
+    /// - when the base model is below threshold and a scheduled-flow variant
+    ///   is above threshold, the variant step materializes skin damping while
+    ///   the base step omits it;
+    /// - when the base model is above threshold and the scheduled-flow variant
+    ///   is below threshold, the variant step omits unnecessary skin damping.
+    #[test]
+    fn eliminated_skin_damping_gates_on_active_flow_model_b_eff() {
+        let zone = ZoneId(1);
+        let flow_m3_s = 0.25_f64;
+        let rad_frac = 0.6;
+        let rad_res_k_w = 0.01;
+        // Pick two distinct `B_eff[(1, 2)]` values that straddle `0.15 / H`
+        // for this surface (at `H ~ 20 W/K`, `0.15 / H ~ 0.0075 K/W`):
+        // `b_low = 0.001` gives `d ~ 0.02 <= 0.15`, `b_high = 0.02` gives `d ~ 0.40 > 0.15`.
+        let b_low = 0.001_f64;
+        let b_high = 0.02_f64;
+
+        let build_solver = |base_surf_b: f64, variant_surf_b: f64, env: &EnvironmentState| {
+            let make_model = |surf_b: f64| {
+                let a_d = DMatrix::from_row_slice(2, 2, &[0.98, 0.01, 0.01, 0.95]);
+                let b_d =
+                    DMatrix::from_row_slice(2, 3, &[0.01, 1.0 / 50_000.0, 0.0, 0.04, 0.0, surf_b]);
+                let c = DMatrix::identity(2, 2);
+                let d = DMatrix::zeros(2, 3);
+                StateSpaceModel::from_discrete(a_d, b_d, c, d).expect("model")
+            };
+            let model = make_model(base_surf_b);
+            let variant_model = make_model(variant_surf_b);
+            let wiring = StateSpaceWiring {
+                zone_state_indices: HashMap::from([(zone, 0)]),
+                zone_output_indices: HashMap::from([(zone, 0)]),
+                zone_sensible_input_indices: HashMap::from([(zone, 1)]),
+                outdoor_temp_input_indices: vec![0],
+                ..Default::default()
+            };
+            let config = ThermalSolverConfig {
+                indoor_zone_id: zone,
+                exterior_surfaces: vec![ExteriorSurfaceInfo {
+                    surface_id: 1,
+                    state_index: 1,
+                    input_index: 2,
+                    area_m2: 20.0,
+                    emissivity: 0.9,
+                    tilt_deg: 90.0,
+                    azimuth_deg: 180.0,
+                    rad_frac,
+                    rad_res_k_w,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 40.0,
+                    absorptance: 0.7,
+                    boundary_category: Some(BoundaryCategory::Wall),
+                    u_factor_w_m2_k: 0.0,
+                    h_out_w_m2_k: 2.0,
+                    sky_dome_factor: 1.0,
+                }],
+                ventilation: MechanicalVentilationParams {
+                    flow_schedule_col: Some(0),
+                    flow_models: vec![crate::state_space::VentilationFlowModel {
+                        flow_m3_s,
+                        forced_conductance_w_k: 300.0,
+                        model: variant_model,
+                    }],
+                    ..MechanicalVentilationParams::default()
+                },
+                ..ThermalSolverConfig::new(zone)
+            };
+            ThermalSolver::new(model, wiring, config, 60.0, env, 20.0).expect("solver")
+        };
+
+        let mut env_base = env_for_temp(20.0, 10.0);
+        env_base.weather.sky_temp_c = 0.0;
+        env_base.weather.wind_speed_m_s = 12.0;
+        env_base.weather.wind_dir_deg = 180.0;
+        env_base.weather.solar_irradiance = vec![hares_types::SurfaceIrradiance {
+            surface_id: 1,
+            direct_w_m2: 400.0,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.0,
+        }];
+        env_base.domains.schedule.payload_mut().push(0.0);
+
+        let mut env_variant = env_base.clone();
+        env_variant.domains.schedule.payload_mut()[0] = flow_m3_s;
+
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(zone)],
+            ..Default::default()
+        };
+
+        // Case 1: base below threshold (b_low), scheduled-flow variant above threshold (b_high).
+        let mut solver = build_solver(b_low, b_high, &env_base);
+        solver.prepare_inputs(&ports, &env_base).unwrap();
+        let base_surface_couplings: Vec<_> = solver
+            .snapshot_state()
+            .last_coupling
+            .into_iter()
+            .filter(|&(state_idx, d, _)| state_idx == 1 && d > 0.0)
+            .collect();
+        assert!(
+            base_surface_couplings.is_empty(),
+            "base step with b_low must not materialize skin damping, got {base_surface_couplings:?}"
+        );
+
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver.prepare_inputs(&ports, &env_variant).unwrap();
+        solver.integrate(&ports, &env_variant, &mut out).unwrap();
+        let variant_surface_couplings: Vec<_> = solver
+            .snapshot_state()
+            .last_coupling
+            .into_iter()
+            .filter(|&(state_idx, d, _)| state_idx == 1 && d > 0.0)
+            .collect();
+        assert_eq!(
+            variant_surface_couplings.len(),
+            1,
+            "scheduled-flow variant with b_high must materialize skin damping"
+        );
+        assert!(
+            variant_surface_couplings[0].1 > super::longwave::SKIN_DAMPING_COUPLING_THRESHOLD,
+            "materialized variant damping {} must exceed 0.15",
+            variant_surface_couplings[0].1
+        );
+
+        // Case 2: base above threshold (b_high), scheduled-flow variant below threshold (b_low).
+        let mut solver = build_solver(b_high, b_low, &env_base);
+        solver.prepare_inputs(&ports, &env_base).unwrap();
+        let base_surface_couplings: Vec<_> = solver
+            .snapshot_state()
+            .last_coupling
+            .into_iter()
+            .filter(|&(state_idx, d, _)| state_idx == 1 && d > 0.0)
+            .collect();
+        assert_eq!(
+            base_surface_couplings.len(),
+            1,
+            "base step with b_high must materialize skin damping"
+        );
+
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver.prepare_inputs(&ports, &env_variant).unwrap();
+        solver.integrate(&ports, &env_variant, &mut out).unwrap();
+        let variant_surface_couplings: Vec<_> = solver
+            .snapshot_state()
+            .last_coupling
+            .into_iter()
+            .filter(|&(state_idx, d, _)| state_idx == 1 && d > 0.0)
+            .collect();
+        assert!(
+            variant_surface_couplings.is_empty(),
+            "scheduled-flow variant with b_low must suppress skin damping, got {variant_surface_couplings:?}"
         );
     }
 
@@ -12987,6 +13476,14 @@ mod tests {
         assert_eq!(
             adopted.skin_solver_iterations, prepared.skin_solver_iterations,
             "adopted capture must keep the iteration count"
+        );
+        assert_eq!(
+            adopted.skin_solver_memo_hits, prepared.skin_solver_memo_hits,
+            "adopted capture must keep the memo-hit count"
+        );
+        assert_eq!(
+            adopted.skin_solver_full_bracket_fallbacks, prepared.skin_solver_full_bracket_fallbacks,
+            "adopted capture must keep the full-bracket fallback count"
         );
         assert_eq!(
             adopted.max_skin_bracket_k.to_bits(),

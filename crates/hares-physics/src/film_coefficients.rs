@@ -406,19 +406,37 @@ pub fn typical_zone_temps(avg_ground_c: f64, avg_ambient_c: f64) -> [f64; 6] {
     ]
 }
 
-/// Upward (enhanced) TARP natural-convection correlation constants
+/// TARP natural-convection correlation constants
 /// (Walton 1983, NBSSIR 83-2655, p. 79).
+const TARP_VERTICAL_TILT_TOL_DEG: f64 = 1e-9;
+const TARP_VERTICAL_COEFF: f64 = 1.31;
 const TARP_UPWARD_NUMERATOR: f64 = 9.482;
 const TARP_UPWARD_DENOM_OFFSET: f64 = 7.238;
+const TARP_DOWNWARD_NUMERATOR: f64 = 1.810;
+const TARP_DOWNWARD_DENOM_OFFSET: f64 = 1.382;
+
+#[inline]
+fn tarp_is_vertical(tilt_deg: f64) -> bool {
+    (tilt_deg - 90.0).abs() < TARP_VERTICAL_TILT_TOL_DEG
+}
 
 /// Upward (enhanced) TARP natural-convection prefactor [W/(m^2*K^(4/3))]
 /// for a non-vertical surface with precomputed `abs_cos_tilt = |cos(tilt)|`.
 ///
-/// Used by the floor-buoyancy projection so it shares the Walton (1983)
-/// upward constants with [`tarp_h_natural_with_abs_cos`].
+/// Used by the floor-buoyancy projection and [`ExteriorConvectionPrepared`] so
+/// they share the Walton (1983) upward constants with
+/// [`tarp_h_natural_with_abs_cos`].
 #[must_use]
+#[inline]
 pub fn tarp_upward_coeff(abs_cos_tilt: f64) -> f64 {
     TARP_UPWARD_NUMERATOR / (TARP_UPWARD_DENOM_OFFSET - abs_cos_tilt)
+}
+
+/// Downward (reduced) TARP natural-convection prefactor [W/(m^2*K^(4/3))]
+/// for a non-vertical surface with precomputed `abs_cos_tilt = |cos(tilt)|`.
+#[inline]
+fn tarp_downward_coeff(abs_cos_tilt: f64) -> f64 {
+    TARP_DOWNWARD_NUMERATOR / (TARP_DOWNWARD_DENOM_OFFSET + abs_cos_tilt)
 }
 
 /// TARP natural convection coefficient h [W/(m²·K)].
@@ -452,14 +470,14 @@ pub fn tarp_h_natural_with_abs_cos(
     above_hotter: bool,
 ) -> f64 {
     let cbrt_dt = libm::cbrt(delta_t_k);
-    if (tilt_deg - 90.0).abs() < 1e-9 {
-        1.31 * cbrt_dt
+    if tarp_is_vertical(tilt_deg) {
+        TARP_VERTICAL_COEFF * cbrt_dt
     } else if above_hotter {
         // Keep `(a * cbrt_dt) / denom` operation order so `tarp_h_natural`
         // stays bit-identical to the Walton (1983) reference formula.
         TARP_UPWARD_NUMERATOR * cbrt_dt / (TARP_UPWARD_DENOM_OFFSET - abs_cos_tilt)
     } else {
-        1.810 * cbrt_dt / (1.382 + abs_cos_tilt)
+        TARP_DOWNWARD_NUMERATOR * cbrt_dt / (TARP_DOWNWARD_DENOM_OFFSET + abs_cos_tilt)
     }
 }
 
@@ -665,6 +683,17 @@ pub fn standard_combined_air_film_r(boundary: StandardAirFilmBoundary) -> f64 {
     }
 }
 
+/// EnergyPlus `Windward` horizontal-surface cosine threshold: `|cos(tilt)| >= 0.98`.
+pub const DOE2_HORIZONTAL_COS_TILT_THRESHOLD: f64 = 0.98;
+
+/// Whether a surface with precomputed `cos_tilt = cos(tilt)` satisfies
+/// EnergyPlus's `Windward` horizontal-surface test (`|cos(tilt)| >= 0.98`).
+#[inline]
+#[must_use]
+pub fn doe2_is_horizontal_from_cos_tilt(cos_tilt: f64) -> bool {
+    cos_tilt.abs() >= DOE2_HORIZONTAL_COS_TILT_THRESHOLD
+}
+
 /// EnergyPlus `Windward` horizontal-surface test: `|cos(tilt)| >= 0.98`.
 ///
 /// A sufficiently horizontal surface is always treated as windward regardless
@@ -673,7 +702,7 @@ pub fn standard_combined_air_film_r(boundary: StandardAirFilmBoundary) -> f64 {
 #[inline]
 #[must_use]
 pub fn doe2_is_horizontal(tilt_deg: f64) -> bool {
-    libm::cos(tilt_deg.to_radians()).abs() >= 0.98
+    doe2_is_horizontal_from_cos_tilt(libm::cos(tilt_deg.to_radians()))
 }
 
 /// EnergyPlus's inclusive wind-incidence limit for a windward surface [°].
@@ -815,6 +844,10 @@ pub struct ExteriorConvectionPrepared {
 
 impl ExteriorConvectionPrepared {
     /// Precompute the tilt slopes and forced-convection term for one surface.
+    ///
+    /// `signed_cos_tilt` must equal `libm::cos(tilt_deg.to_radians())` for the
+    /// same `tilt_deg` (the caller's precomputation contract, matching
+    /// [`tarp_h_natural_with_abs_cos`]).
     #[must_use]
     #[inline]
     pub fn new(
@@ -823,19 +856,19 @@ impl ExteriorConvectionPrepared {
         forced_smooth_h: f64,
         roughness_factor: f64,
     ) -> Self {
-        let vertical = (tilt_deg - 90.0).abs() < 1e-9;
+        let vertical = tarp_is_vertical(tilt_deg);
         let abs_cos_tilt = signed_cos_tilt.abs();
-        let enhanced = TARP_UPWARD_NUMERATOR / (TARP_UPWARD_DENOM_OFFSET - abs_cos_tilt);
-        let reduced = 1.810 / (1.382 + abs_cos_tilt);
+        let enhanced = tarp_upward_coeff(abs_cos_tilt);
+        let reduced = tarp_downward_coeff(abs_cos_tilt);
         let natural_slope_pos = if vertical {
-            1.31
+            TARP_VERTICAL_COEFF
         } else if signed_cos_tilt > 0.0 {
             enhanced
         } else {
             reduced
         };
         let natural_slope_neg = if vertical {
-            1.31
+            TARP_VERTICAL_COEFF
         } else if signed_cos_tilt < 0.0 {
             enhanced
         } else {
@@ -920,6 +953,17 @@ impl ExteriorConvectionPrepared {
     }
 }
 
+/// Shared windward rule given a precomputed horizontal classification.
+#[inline]
+fn doe2_is_windward_for_horizontal(
+    is_horizontal: bool,
+    azimuth_deg: f64,
+    wind_dir_deg: f64,
+) -> bool {
+    is_horizontal
+        || wind_incidence_angle_deg(azimuth_deg, wind_dir_deg) <= DOE2_WINDWARD_INCIDENCE_LIMIT_DEG
+}
+
 /// Whether a surface is windward for the live DOE-2 MoWITT forced-convection
 /// branch.
 ///
@@ -931,8 +975,7 @@ impl ExteriorConvectionPrepared {
 #[inline]
 #[must_use]
 pub fn doe2_surface_is_windward(tilt_deg: f64, azimuth_deg: f64, wind_dir_deg: f64) -> bool {
-    doe2_is_horizontal(tilt_deg)
-        || wind_incidence_angle_deg(azimuth_deg, wind_dir_deg) <= DOE2_WINDWARD_INCIDENCE_LIMIT_DEG
+    doe2_is_windward_for_horizontal(doe2_is_horizontal(tilt_deg), azimuth_deg, wind_dir_deg)
 }
 
 /// Live DOE-2 MoWITT smooth forced convection [W/(m^2*K)] for the current
@@ -970,9 +1013,7 @@ pub fn doe2_live_forced_h_for_surface(
     local_wind_factor: f64,
 ) -> f64 {
     let local_wind_speed_m_s = wind_speed_m_s * local_wind_factor;
-    let windward = is_horizontal
-        || wind_incidence_angle_deg(azimuth_deg, wind_dir_deg) <= DOE2_WINDWARD_INCIDENCE_LIMIT_DEG;
-    if is_horizontal || windward {
+    if doe2_is_windward_for_horizontal(is_horizontal, azimuth_deg, wind_dir_deg) {
         doe2_mowitt_windward_h(local_wind_speed_m_s)
     } else {
         doe2_mowitt_leeward_h(local_wind_speed_m_s)
