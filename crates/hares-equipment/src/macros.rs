@@ -8,11 +8,11 @@
 /// named methods.
 ///
 /// ```ignore
-/// delegate_equipment!(AirConditioner, core);
-/// delegate_equipment!(HpCooler, inner);
+/// delegate_equipment!(AirConditioner, core, CoolingCore);
+/// delegate_equipment!(HpCooler, inner, AirConditioner);
 /// ```
 macro_rules! delegate_equipment {
-    ($outer:ty, $inner:ident) => {
+    ($outer:ty, $inner:ident, $inner_ty:ty) => {
         impl $crate::Equipment for $outer {
             fn descriptor(&self) -> &hares_types::EquipmentDescriptor {
                 self.$inner.descriptor()
@@ -71,6 +71,10 @@ macro_rules! delegate_equipment {
 
             fn core_output(&self) -> &hares_types::CoreOutput {
                 self.$inner.core_output()
+            }
+
+            fn checkpoint_version() -> u32 {
+                <$inner_ty as $crate::Equipment>::checkpoint_version()
             }
 
             fn save_state(&self) -> $crate::Result<Vec<u8>> {

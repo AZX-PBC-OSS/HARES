@@ -384,6 +384,7 @@ pub fn rebuild_hvac_typed_config(
     duct_params: &DuctDseParams,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     super::xml_helpers::validate_rebuild_zone_id(name, params)?;
+    validate_rebuild_hvac_controller(name, params)?;
     match name {
         "Gas Furnace" => try_build_gas_furnace_config(name, params, duct_params),
         "Electric Furnace" => try_build_electric_furnace_config(name, params, duct_params),
@@ -2265,6 +2266,24 @@ fn extract_setpoints_reconciled(
     params
         .get("setpoints_reconciled")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+/// Validate the controller sidecar before a public rebuild reads it. The
+/// resolver serializes this channel itself, but callers can also provide a
+/// parameter map directly, so malformed metadata must not silently become the
+/// legacy unspecified controller.
+fn validate_rebuild_hvac_controller(
+    name: &str,
+    params: &Map<String, Value>,
+) -> std::result::Result<(), HpxmlError> {
+    let Some(value) = params.get("hvac_controller") else {
+        return Ok(());
+    };
+    serde_json::from_value::<HvacControllerMetadata>(value.clone())
+        .map(|_| ())
+        .map_err(|err| {
+            super::xml_helpers::malformed_rebuild_param(name, "hvac_controller", value, err)
+        })
 }
 
 /// Extract the dwelling's parsed HVAC controller metadata from the resolved

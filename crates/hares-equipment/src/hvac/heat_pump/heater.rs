@@ -816,10 +816,10 @@ impl Equipment for HeatPumpHeaterCore {
     }
 }
 
-delegate_equipment!(ASHPHeater, core);
-delegate_equipment!(MinisplitHeater, core);
-delegate_equipment!(GshpHeater, core);
-delegate_equipment!(WshpHeater, core);
+delegate_equipment!(ASHPHeater, core, HeatPumpHeaterCore);
+delegate_equipment!(MinisplitHeater, core, HeatPumpHeaterCore);
+delegate_equipment!(GshpHeater, core, HeatPumpHeaterCore);
+delegate_equipment!(WshpHeater, core, HeatPumpHeaterCore);
 
 impl HeatPumpHeaterCore {
     fn new(config: EquipmentConfig, variant: HeaterVariant) -> Self {
@@ -14741,6 +14741,26 @@ mod tests {
             <super::HeatPumpHeaterCore as Equipment>::checkpoint_version(),
             9
         );
+        for (class, version) in [
+            (
+                "ASHP Heater",
+                <super::ASHPHeater as Equipment>::checkpoint_version(),
+            ),
+            (
+                "MSHP Heater",
+                <super::MinisplitHeater as Equipment>::checkpoint_version(),
+            ),
+            (
+                "GSHP Heater",
+                <super::GshpHeater as Equipment>::checkpoint_version(),
+            ),
+            (
+                "WSHP Heater",
+                <super::WshpHeater as Equipment>::checkpoint_version(),
+            ),
+        ] {
+            assert_eq!(version, 9, "{class}: wrapper checkpoint version");
+        }
         for class in ["ASHP Heater", "MSHP Heater", "GSHP Heater", "WSHP Heater"] {
             let cfg = heater_class_config(class, HvacControllerMetadata::default());
             let mut eq = heater_for_class(class, &cfg);

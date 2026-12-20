@@ -65,7 +65,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   demand-response state are untouched, and toggling smart connectivity or
   wiring never changes the band. Simple-heating units now track finite
   demand-response durations, and all six HVAC checkpoint restore paths
-  validate the decoded controller, band, hysteresis and duration before
+  validate the decoded controller, band, hysteresis and any duration before
   mutating any field.
 
 - Fixed: partial-fraction Room AC cooling, cooling ideal-capacity

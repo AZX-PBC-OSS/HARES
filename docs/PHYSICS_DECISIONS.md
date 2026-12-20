@@ -5576,9 +5576,9 @@ non-HVAC equipment), with matching `ObservationPlan` channels
 count resets on assembly, checkpoint restore, and each step.
 
 The simple-heating HVAC classes track a finite demand-response duration and
-decrement it once at step end, matching the DX and ideal cores. HVAC
+decrement it once at step end, matching the other DR-capable HVAC cores. HVAC
 checkpoint restore validates the decoded controller metadata, support,
-configured band, runtime event band, hysteresis consistency and
+configured band, runtime event band, hysteresis consistency and any
 demand-response duration before mutating any field. Per-equipment checkpoint
 versions advance for the added persisted fields: baseboard `3 -> 4`, furnace
 `4 -> 5`, boiler `5 -> 6`, air conditioner `7 -> 8`, heater `8 -> 9` and

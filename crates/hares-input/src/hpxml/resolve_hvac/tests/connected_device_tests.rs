@@ -397,6 +397,25 @@ fn rebuilt_config_from_params_retains_controller_metadata() {
 }
 
 #[test]
+fn rebuilt_config_rejects_malformed_controller_metadata() {
+    let mut params = Map::new();
+    params.insert("heating_capacity_w".to_string(), json!(60_000.0));
+    params.insert("efficiency_afue".to_string(), json!(0.80));
+    params.insert("fuel_type".to_string(), json!("natural gas"));
+    params.insert(
+        "hvac_controller".to_string(),
+        json!({"connectivity": "not-a-connectivity", "wiring": "Unspecified"}),
+    );
+
+    let err = rebuild_hvac_typed_config("Gas Furnace", &params, &DuctDseParams::default())
+        .expect_err("malformed controller metadata must fail the rebuild");
+    assert!(
+        err.to_string().contains("hvac_controller"),
+        "the error names the malformed sidecar: {err}"
+    );
+}
+
+#[test]
 fn merge_rebuilt_typed_config_preserves_hvac_controller() {
     let previous = EquipmentConfig::from_typed(
         "Furnace #1".to_string(),

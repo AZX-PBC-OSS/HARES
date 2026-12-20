@@ -732,10 +732,14 @@ reads matching the telemetry snapshot bit-for-bit. `dr_non_addressable_signals`
 resets on each step, on assembly and on checkpoint restore.
 
 Mutated controller metadata persists across `save_state`/`load_state` and
-`save_checkpoint`/`restore_state`/`restore_building_state`, and a restored
-dwelling resumes the same trajectory as the continuous run. The six HVAC
-per-equipment checkpoint versions advance for the persisted controller and
-band fields while the global `CHECKPOINT_VERSION` stays `36`.
+full `save_checkpoint`/`restore_state` round trips, and a fully restored
+dwelling resumes the same trajectory as the continuous run.
+`restore_building_state` is deliberately different: it keeps the current
+equipment roster and its controller metadata instead of restoring equipment
+blobs, resets the building shell state, and clears the transient
+non-addressable count. The six HVAC per-equipment checkpoint versions advance
+for the persisted controller and band fields while the global
+`CHECKPOINT_VERSION` stays `36`.
 
 ```python
 dw.queue_end_use_control(

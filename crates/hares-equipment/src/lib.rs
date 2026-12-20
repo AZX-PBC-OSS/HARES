@@ -2038,7 +2038,7 @@ mod tests {
     struct WrappedMock {
         inner: MockEquipment,
     }
-    delegate_equipment!(WrappedMock, inner);
+    delegate_equipment!(WrappedMock, inner, MockEquipment);
 
     /// The live DER seam forwards through `delegate_equipment!` too: a
     /// wrapper that fell back to the trait defaults would reject every
