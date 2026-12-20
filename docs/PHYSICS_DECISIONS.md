@@ -2515,8 +2515,8 @@ residual computed from the zone air balance alone read the semi-implicit
 coupling split's artifact (legitimately order 100-900 W on freefloat-class
 swings at hourly steps) until the full-column Woodbury coupling closed the
 zone air balance to machine precision (see "Zone airflow and exterior
-longwave conductances couple through the full-column Woodbury exact
-zero-order-hold operator" below); the report keeps the system row because
+longwave conductances couple through the full-column Woodbury
+exponential-backward-Euler operator" below); the report keeps the system row because
 the shared-mass terms have no zone addressing, not because the zone balance
 is off.
 
@@ -2542,12 +2542,15 @@ own `tolerance_gross_wh`, the fleet's ppm mean a mean of per-home ratios,
 not a fleet-wide denominator) and the warm-up days-run per dwelling
 (`hares-fleet`'s `FleetResult::energy_closure_telemetry`).
 
-Alternative rejected: reporting the zone-air balance residual the solver
-already computes per zone (`energy_balance_residuals`, the
-`|C_zone*dT/dt - q_port|` check). It is intentionally loose: without the
-matrix-exchange and airflow terms it reads kW during transients on
-multi-node models, and integrating it would report wall-mass redistribution
-as a conservation violation. The system identity integrates the exact
+Alternative rejected: reporting the phase's loose first-law sanity check
+(`energy_balance_residuals`, the `|C_zone*dT/dt - q_port|` comparison)
+instead of the exact discrete zone-air closure
+(`zone_air_balance_residual_w`). `energy_balance_residuals` intentionally
+omits the matrix-exchange and airflow terms, so it reads kW during transients
+on multi-node models and integrating it would report wall-mass
+redistribution as a conservation violation; `zone_air_balance_residual_w`
+closes the discrete operator exactly but is a per-zone diagnostic, not an
+integrated system account. The system identity integrates the exact
 three-term balance instead.
 
 ## The generated family's behavioral diversity is per-home draws on the 301 profiles
@@ -3601,8 +3604,9 @@ zero-order-hold discretization. The step selects the variant by exact bit
 match with the schedule's per-step read; the per-step full-column Woodbury
 airflow coupling keeps only the residual (the operating density's ratio and the
 infiltration and natural-ventilation shares). The constants' ventilation
-path (no declared schedule column) is unchanged: its whole conductance rides
-the per-step coupling as before.
+path (no declared schedule column) keeps the same split: its whole
+conductance rides the per-step coupling as before, now through the
+full-column Woodbury operator rather than the legacy diagonal blend.
 
 The form the variant replaces: the fan's conductance rode only the zone
 air row's post-step diagonal (`x_next[zone] = ((N·x + B_eff·u)[zone] +
@@ -4867,7 +4871,8 @@ prepared interior distribution as the runtime, and design-day equipment
 autosizing (`autosize_design_day_heating` / `autosize_design_day_cooling`)
 runs the same projection and ideal-capacity fold against a scratch copy of
 the solver, so design-day sizing includes the upward transfer the runtime
-delivers (the linear `dc_gain_autosize` entry points stay unchanged).
+delivers (the `dc_gain_autosize` entry points do not apply the floor-buoyancy
+projection).
 
 ## An inter-zone boundary's exterior face radiates to the adjacent zone's star node, and the enclosed-zone ScriptF wiring includes the garage
 
@@ -6014,7 +6019,7 @@ integration tests in `crates/hares-core/tests/ducted_ideal_capacity.rs`,
 
 ---
 
-## Zone airflow and exterior longwave conductances couple through the full-column Woodbury exact zero-order-hold operator
+## Zone airflow and exterior longwave conductances couple through the full-column Woodbury exponential-backward-Euler operator
 
 The thermal step's state-dependent conductances are coupled exactly through
 the discrete operator instead of a post-step diagonal blend. Each per-step

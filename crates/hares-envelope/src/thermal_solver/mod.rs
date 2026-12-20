@@ -315,11 +315,9 @@ pub struct ThermalSolver {
     /// Persistent zero-allocation Woodbury scratch for the active coupling
     /// factorization and its committed step products.
     woodbury_scratch: WoodburyScratch,
-    /// Coupling list the scratch was factored for and the model variant it
-    /// was factored against.
-    woodbury_factorized_couplings: Vec<ColumnCoupling>,
-    woodbury_factorized_model: ActiveModelToken,
-    woodbury_factorization_valid: bool,
+    /// Model variant the Woodbury scratch was factored against; `None` when
+    /// the scratch carries no valid factorization.
+    woodbury_factorized_model: Option<ActiveModelToken>,
     /// The step's active ventilation-flow model variant: `Some` when the
     /// step's scheduled flow value matches one of the config's variants (the
     /// discretization whose continuous matrices carry that flow's
@@ -424,7 +422,7 @@ pub struct ThermalSolver {
     /// neither path's `u` delta isolates the LWR component.
     opaque_exterior_lwr_w: f64,
     /// Interior-convection injections whose per-step TARP coefficient did
-    /// not exceed the frozen static film this step (the T-0034
+    /// not exceed the frozen static film this step (the documented PerStepTarp
     /// limitation's reach: the correction is withheld, the A-matrix's
     /// frozen value stands). Counted in `apply_convection_forcing` in
     /// every build profile; the count is zero whenever the film model is
@@ -512,7 +510,8 @@ pub struct ThermalSolver {
     /// Reusable trial input vector for the ideal-capacity solve's buoyancy
     /// fixed point: the pre-buoyancy background with the zone's sensible
     /// column overridden, so the projection can be evaluated without a second
-    /// allocation.
+    /// allocation. During prepare it also backs up the previous raw vector so
+    /// a failed build can restore the committed capacity inputs.
     floor_buoyancy_trial_u: DVector<f64>,
     /// Working copy of the pre-transfer input vector the projection contracts
     /// sequentially, so a later surface's cross-surface reconstruction reads
@@ -667,6 +666,14 @@ pub struct ThermalSolver {
     /// instrument.
     #[cfg(any(test, debug_assertions))]
     port_receipt_w: f64,
+    /// The receipt's uncoupled account, in W, from the most recent `integrate`:
+    /// the port-only input vector's capacitance-weighted `B_d` response before
+    /// any coupling damping. The meter reconciliation's uncoupled conduction
+    /// gate compares the meters against this account so a coupled step's
+    /// physically real within-step coupling loss does not widen the bound that
+    /// detects dropped or mis-scaled input columns. Test and debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    port_receipt_uncoupled_w: f64,
     /// The receipt's explained gap, in W, from the most recent
     /// `integrate`: the port input total minus the receipt, the within-step
     /// conduction the applied input response carries (the boundary
@@ -1360,6 +1367,15 @@ impl ThermalSolver {
         self.port_receipt_w
     }
 
+    /// The receipt's uncoupled `B_d` account, in W, from the most recent
+    /// `integrate`: the port-only input vector's capacitance-weighted response
+    /// without coupling damping. Test and debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[must_use]
+    pub fn port_receipt_uncoupled_w(&self) -> f64 {
+        self.port_receipt_uncoupled_w
+    }
+
     /// The receipt's explained gap, in W, from the most recent
     /// `integrate`: the port input total minus the receipt, the within-step
     /// conduction the applied input response carries, plus the short-wave
@@ -2050,7 +2066,6 @@ impl ThermalSolver {
         let diag_coupling_buf = Vec::with_capacity(max_diag_couplings);
         let legacy_coupling_buf = Vec::with_capacity(max_column_couplings + max_diag_couplings);
         let woodbury_scratch = WoodburyScratch::new(n_states, max_column_couplings);
-        let woodbury_factorized_couplings = Vec::with_capacity(max_column_couplings);
         let last_diag_coupling =
             if config.film_coefficient_model == FilmCoefficientModel::PerStepTarp {
                 Some(Vec::with_capacity(max_diag_couplings))
@@ -2335,9 +2350,7 @@ impl ThermalSolver {
             diag_coupling_buf,
             legacy_coupling_buf,
             woodbury_scratch,
-            woodbury_factorized_couplings,
-            woodbury_factorized_model: ActiveModelToken(None),
-            woodbury_factorization_valid: false,
+            woodbury_factorized_model: None,
             active_flow_model: None,
             last_coupling,
             last_diag_coupling,
@@ -2500,6 +2513,8 @@ impl ThermalSolver {
             #[cfg(any(test, debug_assertions))]
             port_receipt_w: 0.0,
             #[cfg(any(test, debug_assertions))]
+            port_receipt_uncoupled_w: 0.0,
+            #[cfg(any(test, debug_assertions))]
             port_receipt_gap_w: 0.0,
             #[cfg(any(test, debug_assertions))]
             port_receipt_u_buf: DVector::<f64>::zeros(n_inputs),
@@ -2641,50 +2656,60 @@ impl ThermalSolver {
         self.n_x_valid = false;
     }
 
-    /// Whether `scratch` holds a factorization for the current active model
-    /// and `last_coupling` list. Compares coupling bits so direct restores or
-    /// test mutation cannot reuse a stale factorization.
-    fn woodbury_factorization_is_current(&self) -> bool {
-        if !self.woodbury_factorization_valid
-            || self.woodbury_factorized_model != ActiveModelToken(self.active_flow_model)
-            || self.woodbury_factorized_couplings.len() != self.last_coupling.len()
+    /// Invalidates the Woodbury factorization and its model token together.
+    fn invalidate_woodbury_factorization(&mut self) {
+        self.woodbury_factorized_model = None;
+        self.woodbury_scratch.invalidate_factorization();
+    }
+
+    /// Factors `coupling_buf` or `last_coupling` into the Woodbury scratch
+    /// when the cached factorization does not already match the active model
+    /// variant and coupling list. Zero allocation, fail-closed: the cache
+    /// token is cleared before every factor attempt so a failed factorization
+    /// cannot leave stale validity behind.
+    fn factor_woodbury_couplings(
+        &mut self,
+        use_last_coupling: bool,
+        error_prefix: &str,
+    ) -> std::result::Result<(), HaresError> {
+        let token = ActiveModelToken(self.active_flow_model);
         {
-            return false;
+            let couplings = if use_last_coupling {
+                &self.last_coupling
+            } else {
+                &self.coupling_buf
+            };
+            if self.woodbury_factorized_model == Some(token)
+                && self.woodbury_scratch.matches_couplings(couplings)
+            {
+                return Ok(());
+            }
         }
-        self.woodbury_factorized_couplings
-            .iter()
-            .zip(&self.last_coupling)
-            .all(|(a, b)| {
-                a.state_idx == b.state_idx
-                    && a.input_col == b.input_col
-                    && a.conductance_w_k.to_bits() == b.conductance_w_k.to_bits()
-                    && a.driving_temp_c.to_bits() == b.driving_temp_c.to_bits()
-            })
+        self.woodbury_factorized_model = None;
+        let result = {
+            let couplings = if use_last_coupling {
+                &self.last_coupling
+            } else {
+                &self.coupling_buf
+            };
+            let model = match self.active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            model.factor_column_couplings(couplings, &mut self.woodbury_scratch)
+        };
+        result.map_err(|err| HaresError::Envelope(format!("{error_prefix}: {err}")))?;
+        self.woodbury_factorized_model = Some(token);
+        Ok(())
     }
 
     /// Factors `last_coupling` into the solver's Woodbury scratch when the
     /// current factorization is missing or stale. Zero allocation, fail-closed.
     fn ensure_woodbury_factorization(&mut self) -> std::result::Result<(), HaresError> {
-        if self.woodbury_factorization_is_current() {
-            return Ok(());
-        }
-        let result = {
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.factor_column_couplings(&self.last_coupling, &mut self.woodbury_scratch)
-        };
-        result.map_err(|err| {
-            HaresError::Envelope(format!(
-                "woodbury coupling factorization failed for last_coupling: {err}"
-            ))
-        })?;
-        self.woodbury_factorized_couplings
-            .clone_from(&self.last_coupling);
-        self.woodbury_factorized_model = ActiveModelToken(self.active_flow_model);
-        self.woodbury_factorization_valid = true;
-        Ok(())
+        self.factor_woodbury_couplings(
+            true,
+            "woodbury coupling factorization failed for last_coupling",
+        )
     }
 
     /// Ensures the coupling buffers carry their construction capacity. A
@@ -2703,7 +2728,6 @@ impl ThermalSolver {
         reserve(&mut self.raw_coupling_buf);
         reserve(&mut self.coupling_buf);
         reserve(&mut self.last_coupling);
-        reserve(&mut self.woodbury_factorized_couplings);
         if self.legacy_coupling_buf.capacity() < max_columns + max_diag {
             let additional =
                 (max_columns + max_diag).saturating_sub(self.legacy_coupling_buf.len());
@@ -11563,10 +11587,10 @@ mod tests {
                 driving_temp_c: 0.0,
             }],
         );
-        solver.woodbury_factorization_valid = false;
+        solver.invalidate_woodbury_factorization();
         let capacity = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
         solver.last_coupling = couplings;
-        solver.woodbury_factorization_valid = false;
+        solver.invalidate_woodbury_factorization();
         capacity
     }
 
@@ -15560,7 +15584,7 @@ mod tests {
             driving_temp_c: 24.0,
         }];
         solver.last_coupling = solver.coupling_buf.clone();
-        solver.woodbury_factorization_valid = false;
+        solver.invalidate_woodbury_factorization();
         solver.ensure_woodbury_factorization().unwrap();
 
         let mut u = DVector::zeros(2);
@@ -15920,7 +15944,7 @@ mod tests {
             solver.coupling_buf = couplings.clone();
             solver.last_coupling = couplings;
             if coupled {
-                solver.woodbury_factorization_valid = false;
+                solver.invalidate_woodbury_factorization();
                 solver.ensure_woodbury_factorization().unwrap();
             }
             // Warm floor with solar source so buoyancy activates across targets,
@@ -16355,6 +16379,410 @@ mod tests {
             "run_design_day must force apply_floor_buoyancy_forcing for Zone 2's warm \
              slab when fluxes_ready is false, increasing Zone 1's cooling load: \
              with={peak_with}, without={peak_without}"
+        );
+    }
+
+    #[test]
+    fn coupled_zone_air_residual_helper_matches_diagnostic_and_perturbs_exactly() {
+        use super::stepping::woodbury_zone_air_balance_residual_w;
+
+        let dt_s = 300.0;
+        let c_zone = 200_000.0_f64;
+        let c_wall = 500_000.0_f64;
+        let g_zone_wall = 2_000.0_f64;
+        let g_zone_out = 50.0_f64;
+        let a_c = DMatrix::from_row_slice(
+            2,
+            2,
+            &[
+                -(g_zone_wall + g_zone_out) / c_zone,
+                g_zone_wall / c_zone,
+                g_zone_wall / c_wall,
+                -g_zone_wall / c_wall,
+            ],
+        );
+        let b_c = DMatrix::from_row_slice(
+            2,
+            3,
+            &[
+                g_zone_out / c_zone,
+                1.0 / c_zone,
+                0.0,
+                0.0,
+                0.0,
+                1.0 / c_wall,
+            ],
+        );
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, dt_s, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            outdoor_temp_input_indices: vec![0],
+            c_zone_j_k: HashMap::from([(ZoneId(1), c_zone)]),
+            ..Default::default()
+        };
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 1.0 })],
+            exterior_surfaces: vec![ExteriorSurfaceInfo {
+                surface_id: 200,
+                state_index: 1,
+                input_index: 2,
+                area_m2: 200.0,
+                emissivity: 0.9,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 200.0 * 5.0,
+                absorptance: 0.0,
+                boundary_category: Some(BoundaryCategory::Wall),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 5.0,
+                sky_dome_factor: 1.0,
+            }],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut env = env_for_temp(21.0, 5.0);
+        env.time_res = chrono::Duration::seconds(dt_s as i64);
+        let mut solver = ThermalSolver::new(model, wiring, config, dt_s, &env, 21.0).unwrap();
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator {
+                zone: ZoneId(1),
+                sensible_gain_w: 1_500.0,
+                ..ThermalAccumulator::new(ZoneId(1))
+            }],
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            solver
+                .resolve_new(&ports, &env, Duration::from_secs_f64(dt_s))
+                .unwrap();
+        }
+
+        let (zone_row, zone_col, _) = solver.zone_wiring_debug();
+        let t_prev = solver.rhs_buf[zone_row];
+        let t_next = solver.x[zone_row];
+        let u = solver.last_u.clone();
+        let exchange = solver.active_zone_exchange_row();
+        let mut exchange_w: f64 = exchange
+            .row_w
+            .iter()
+            .zip(solver.rhs_buf.iter())
+            .map(|(coefficient, temperature)| coefficient * temperature)
+            .sum();
+        for &(col, coefficient) in &exchange.env_col_coeffs {
+            if col < u.len() {
+                exchange_w += coefficient * u[col];
+            }
+        }
+        let b_row = solver.model.b_eff().row(zone_row);
+        let b_zz = b_row[zone_col];
+        let committed_q = solver.woodbury_scratch.committed_q();
+        let mut q_zone = 0.0;
+        let mut q_other_exchange = 0.0;
+        let mut surface_column = None;
+        for (cc, &q_k) in solver.coupling_buf.iter().zip(committed_q) {
+            if cc.input_col == zone_col {
+                q_zone += q_k;
+            } else if cc.input_col < b_row.len() {
+                q_other_exchange += q_k * b_row[cc.input_col];
+                if surface_column.is_none() {
+                    surface_column = Some(cc.input_col);
+                }
+            }
+        }
+        let surface_column = surface_column.expect("the fixture must carry a surface coupling");
+
+        let residual = woodbury_zone_air_balance_residual_w(
+            c_zone,
+            dt_s,
+            t_prev,
+            t_next,
+            exchange_w,
+            b_zz,
+            u[zone_col],
+            q_zone,
+            q_other_exchange,
+        );
+        assert!(
+            residual.abs() < 1e-10,
+            "the coupled zone-air residual must close: {residual:.3e} W"
+        );
+        assert!(
+            (residual - solver.component_gains().zone_air_balance_residual_w).abs() < 1e-12,
+            "the helper must match the diagnostic: {} vs {}",
+            residual,
+            solver.component_gains().zone_air_balance_residual_w
+        );
+
+        let scale = c_zone / dt_s;
+        let delta_t = 0.25;
+        let shifted_t = woodbury_zone_air_balance_residual_w(
+            c_zone,
+            dt_s,
+            t_prev,
+            t_next + delta_t,
+            exchange_w,
+            b_zz,
+            u[zone_col],
+            q_zone,
+            q_other_exchange,
+        );
+        let expected_t = scale * delta_t;
+        assert!(
+            ((shifted_t - residual) - expected_t).abs() < 1e-9,
+            "a state perturbation must shift the residual by scale*dT: got {}, expected {expected_t}",
+            shifted_t - residual
+        );
+
+        let delta_q_zone = 1.0;
+        let shifted_zone = woodbury_zone_air_balance_residual_w(
+            c_zone,
+            dt_s,
+            t_prev,
+            t_next,
+            exchange_w,
+            b_zz,
+            u[zone_col],
+            q_zone + delta_q_zone,
+            q_other_exchange,
+        );
+        let expected_zone = -scale * b_zz * delta_q_zone;
+        assert!(
+            expected_zone.abs() > 1e-3,
+            "the zone perturbation must respond to b_zz: {expected_zone}"
+        );
+        assert!(
+            ((shifted_zone - residual) - expected_zone).abs() < 1e-9,
+            "a zone-column q perturbation must shift the residual by -scale*b_zz*dq: \
+             got {}, expected {expected_zone}",
+            shifted_zone - residual
+        );
+
+        let delta_q_surface = 1.0;
+        let shifted_surface = woodbury_zone_air_balance_residual_w(
+            c_zone,
+            dt_s,
+            t_prev,
+            t_next,
+            exchange_w,
+            b_zz,
+            u[zone_col],
+            q_zone,
+            q_other_exchange + b_row[surface_column] * delta_q_surface,
+        );
+        let expected_surface = -scale * b_row[surface_column] * delta_q_surface;
+        assert!(
+            expected_surface.abs() > 1e-3,
+            "the surface perturbation must respond through the zone row: {expected_surface}"
+        );
+        assert!(
+            ((shifted_surface - residual) - expected_surface).abs() < 1e-9,
+            "a surface-column q perturbation must shift the residual by -scale*b_row*dq: \
+             got {}, expected {expected_surface}",
+            shifted_surface - residual
+        );
+    }
+
+    #[test]
+    fn failed_coupling_factorization_does_not_leave_stale_woodbury_cache_for_ideal_capacity() {
+        let dt_s = 3600.0;
+        let c_zone = 200_000.0;
+        let ua = 100.0;
+        let a_c = DMatrix::from_row_slice(1, 1, &[-ua / c_zone]);
+        let b_c = DMatrix::from_row_slice(1, 2, &[ua / c_zone, 1.0 / c_zone]);
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, dt_s, &mapping).unwrap();
+        let b_zz = model.b_eff()[(0, 1)];
+
+        let mut env = env_for_temp(20.0, 5.0);
+        env.time_res = chrono::Duration::seconds(dt_s as i64);
+        let scheduled_flow = 0.1;
+        env.domains.schedule.payload_mut().push(scheduled_flow);
+        let density = hares_physics::air_properties::moist_air_density_kg_m3(
+            101_325.0,
+            env.weather.outdoor_temp_c,
+            env.weather.outdoor_humidity_ratio,
+        );
+        let h_forced = density * scheduled_flow * hares_physics::constants::CP_DRY_AIR_J_KG_K;
+        // Choose the variant's declared baked conductance so that when
+        // natural ventilation closes, the residual conductance `-1 / b_zz`
+        // makes M = 1 + h_residual * b_zz == 0 (singular). When natural
+        // ventilation is open, h_nv keeps M = h_nv * b_zz > 0 and valid.
+        let g_singular_when_closed = h_forced + 1.0 / b_zz;
+
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            outdoor_temp_input_indices: vec![0],
+            c_zone_j_k: HashMap::from([(ZoneId(1), c_zone)]),
+            ..Default::default()
+        };
+        let mut nv = NaturalVentilationConfig::from_window_area(2.0);
+        nv.policy = NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        };
+        let mut config = ThermalSolverConfig::new(ZoneId(1));
+        config.ventilation = MechanicalVentilationParams {
+            flow_schedule_col: Some(0),
+            flow_models: vec![VentilationFlowModel {
+                flow_m3_s: scheduled_flow,
+                forced_conductance_w_k: g_singular_when_closed,
+                model: model.clone(),
+            }],
+            ..MechanicalVentilationParams::default()
+        };
+        config.natural_ventilation = Some(nv);
+
+        let mut solver = ThermalSolver::new(model, wiring, config, dt_s, &env, 20.0).unwrap();
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+
+        // Step 1: windows open -> valid Woodbury coupling, committed in last_coupling.
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver.integrate(&ports, &env, &mut out).unwrap();
+        assert!(
+            !solver.snapshot_state().last_coupling.is_empty(),
+            "step 1 must commit a nonempty column coupling"
+        );
+        let expected_capacity_w = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+        assert!(
+            expected_capacity_w.is_finite() && expected_capacity_w.abs() > 10.0,
+            "baseline ideal capacity must be finite and nonzero: {expected_capacity_w}"
+        );
+
+        // Step 2: closing windows triggers a singular coupling matrix inside
+        // build_coupling, which invalidates WoodburyScratch and fails before
+        // updating last_coupling.
+        let closed_control = AirflowControl {
+            close_windows_for_hvac: true,
+            ..AirflowControl::default()
+        };
+        let err = solver
+            .prepare_inputs_with_control(&ports, &env, closed_control)
+            .expect_err("singular coupling matrix must fail prepare_inputs_with_control");
+        assert!(
+            err.to_string()
+                .contains("woodbury coupling factorization failed"),
+            "unexpected error: {err}"
+        );
+
+        // A subsequent ideal-capacity solve against the still-committed step 1
+        // state and last_coupling must refactor and reproduce the baseline
+        // capacity rather than accepting a stale cache key and degrading to 0 W.
+        let recovered_capacity_w = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+        assert_eq!(
+            recovered_capacity_w.to_bits(),
+            expected_capacity_w.to_bits(),
+            "ideal capacity after failed coupling build must recover the committed \
+             coupling instead of degrading to 0 W: got {recovered_capacity_w}, \
+             expected {expected_capacity_w}"
+        );
+    }
+
+    #[test]
+    fn failed_buoyancy_prepare_preserves_the_committed_capacity_inputs() {
+        let base_model = discrete_floor_model();
+        let alternate_model = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 1.0]),
+            DMatrix::from_row_slice(2, 2, &[0.004, 0.0, 0.0, 0.0002]),
+            DMatrix::from_row_slice(1, 2, &[1.0, 0.0]),
+            DMatrix::zeros(1, 2),
+        )
+        .unwrap();
+        let config = ThermalSolverConfig {
+            infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })],
+            ventilation: MechanicalVentilationParams {
+                flow_schedule_col: Some(0),
+                flow_models: vec![
+                    VentilationFlowModel {
+                        flow_m3_s: 0.1,
+                        forced_conductance_w_k: 1.0,
+                        model: base_model.clone(),
+                    },
+                    VentilationFlowModel {
+                        flow_m3_s: 0.2,
+                        forced_conductance_w_k: 2.0,
+                        model: alternate_model,
+                    },
+                ],
+                ..MechanicalVentilationParams::default()
+            },
+            interior_solar_zones: vec![InteriorSolarZoneConfig {
+                zone_id: ZoneId(1),
+                surfaces: vec![InteriorSolarSurfaceInfo {
+                    input_index: Some(1),
+                    area_m2: 20.0,
+                    solar_absorptance: 1.0,
+                    radiation_frac: 1.0,
+                    is_floor: true,
+                    tilt_deg: 180.0,
+                    azimuth_deg: 180.0,
+                }],
+            }],
+            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut env = env_for_temp(24.0, 5.0);
+        env.domains.schedule.payload_mut().push(0.1);
+        let mut solver = ThermalSolver::new(
+            base_model,
+            discrete_floor_wiring(),
+            config,
+            60.0,
+            &env,
+            24.0,
+        )
+        .unwrap();
+        solver.x = DVector::from_vec(vec![24.0, 30.0]);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator {
+                zone: ZoneId(1),
+                radiant_gain_w: 100.0,
+                ..ThermalAccumulator::new(ZoneId(1))
+            }],
+            ..Default::default()
+        };
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver.prepare_inputs(&ports, &env).unwrap();
+        solver.integrate(&ports, &env, &mut out).unwrap();
+        let expected_capacity_w = solver.solve_ideal_capacity_for_target(ZoneId(1), 26.0);
+        assert!(expected_capacity_w.is_finite() && expected_capacity_w != 0.0);
+
+        env.domains.schedule.payload_mut()[0] = 0.2;
+        solver.config.floor_buoyancy_surfaces[0].temp_from_state = vec![(0, 10.0)];
+        ports.thermal[0].radiant_gain_w = 5_000.0;
+        solver
+            .prepare_inputs(&ports, &env)
+            .expect_err("the invalid buoyancy response must fail the prepare");
+
+        solver.config.floor_buoyancy_surfaces[0] = discrete_floor_surface();
+        let recovered_capacity_w = solver.solve_ideal_capacity_for_target(ZoneId(1), 26.0);
+        assert_eq!(
+            recovered_capacity_w.to_bits(),
+            expected_capacity_w.to_bits(),
+            "a failed prepare must leave the previous step's input vector, model variant, \
+             and coupling committed for the next ideal-capacity solve: got \
+             {recovered_capacity_w}, expected {expected_capacity_w}"
         );
     }
 }

@@ -6,12 +6,14 @@
 //! sensible input, then `integrate`) and asserts that
 //! the allocation bracket around the whole sequence reads zero over 100 steps
 //! after the first. It runs twice, once with couplings active (the
-//! identity-coupled scalar solve) and once with none (the uncoupled scalar
-//! solve), and also brackets 100 calls of `ThermalSolver::resolve`.
+//! column-coupled scalar solve through the preallocated Woodbury
+//! factorization) and once with none (the uncoupled scalar solve), and also
+//! brackets 100 calls of `ThermalSolver::resolve`.
 //!
-//! Zero allocations over a step therefore also proves zero factorizations:
-//! every factorization in `hares-envelope` factors a dynamically sized
-//! nalgebra matrix and allocates its result. The per-step slot-map refresh is
+//! Zero allocations over a step proves the coupled path's preallocated
+//! factorization and scratch storage need no heap traffic in steady state:
+//! an accidental per-step allocation in coupling assembly, factorization
+//! metadata, or the scalar tail would show. The per-step slot-map refresh is
 //! covered by `solar_slot_map_rebuilt_only_on_surface_change` in the solver's
 //! unit tests: the map is rebuilt only when the surface-id sequence changes.
 //!

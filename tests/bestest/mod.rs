@@ -209,7 +209,7 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 }
 
 /// Drift-lock baselines, measured 2026-09-11
-/// (post I-02 metrics rework + exact parallel rad_res). Every out-of-band
+/// (after the metrics rework and exact parallel rad_res). Every out-of-band
 /// metric of every core case is listed; in-band metrics are enforced
 /// strictly by the band itself.
 ///

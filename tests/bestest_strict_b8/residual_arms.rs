@@ -632,7 +632,7 @@ fn run_case_arms(case_id: &str) {
                 record.closure_residual_max_abs_w < max_bound && mean < CLOSURE_MEAN_MAX_W,
                 "case {}: the {} run's zone-air balance residual (max {:.3} W, \
                  mean {:.3} W) leaves the documented closure envelope \
-                 (max {:.0} W, mean {:.0} W)",
+                 (max {:.2e} W, mean {:.2e} W)",
                 case_id,
                 label,
                 record.closure_residual_max_abs_w,

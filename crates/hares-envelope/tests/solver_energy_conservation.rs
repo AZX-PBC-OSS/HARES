@@ -14,9 +14,10 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod, MechanicalVentilationParams,
-    NaturalVentilationConfig, NaturalVentilationPolicy, NodeId, OutputMapping, StateSpaceModel,
-    StateSpaceWiring, ThermalSolver, ThermalSolverConfig, VentilationFlowModel, matrix_exp,
+    BoundaryCategory, ExteriorSurfaceInfo, FilmCoefficientModel, InfiltrationMethod,
+    InteriorConvectionInjection, MechanicalVentilationParams, NaturalVentilationConfig,
+    NaturalVentilationPolicy, NodeId, OutputMapping, StateSpaceModel, StateSpaceWiring,
+    ThermalSolver, ThermalSolverConfig, VentilationFlowModel, matrix_exp,
 };
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
@@ -1268,11 +1269,220 @@ fn massless_window_direct_external_path_closes_energy_accounts() {
         "the network receipt must match the independent dense response"
     );
     assert!(
+        (solver.port_receipt_uncoupled_w() - solver.port_receipt_w()).abs() < 1e-12,
+        "an uncoupled step's uncoupled receipt must equal the applied receipt"
+    );
+    assert!(
         (solver.port_receipt_w() + solver.port_receipt_gap_w() - 1_000.0).abs() < 1e-9,
         "receipt plus direct external and within-step losses must equal the metered source"
     );
     assert!(
         solver.port_receipt_gap_w() > 0.0,
         "the direct external fraction must remain visible as an explained loss"
+    );
+}
+
+/// Builds the two-node fixture for the coupled port-receipt oracle: zone
+/// air (state 0, input column 1) and wall mass (state 1, input column 2),
+/// both with live capacitances so the receipt sums over both state rows.
+fn build_coupled_receipt_fixture(
+    config: ThermalSolverConfig,
+    indoor_temp_c: f64,
+) -> (ThermalSolver, StateSpaceModel, Vec<f64>) {
+    let c_zone = 200_000.0_f64;
+    let c_wall = 500_000.0_f64;
+    let g_zone_wall = 100.0_f64;
+    let g_zone_out = 50.0_f64;
+    let a_c = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            -(g_zone_wall + g_zone_out) / c_zone,
+            g_zone_wall / c_zone,
+            g_zone_wall / c_wall,
+            -g_zone_wall / c_wall,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(
+        2,
+        3,
+        &[
+            g_zone_out / c_zone,
+            1.0 / c_zone,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / c_wall,
+        ],
+    );
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, DT_S, &mapping).unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
+        outdoor_temp_input_indices: vec![0],
+        c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
+        node_capacitances: HashMap::from([(NodeId(0), c_zone), (NodeId(1), c_wall)]),
+        node_index: HashMap::from([(NodeId(0), 0), (NodeId(1), 1)]),
+        ..StateSpaceWiring::default()
+    };
+    let mut env = one_zone_env(indoor_temp_c, 5.0);
+    env.time_res = chrono::Duration::seconds(DT_S as i64);
+    let solver = ThermalSolver::new(model.clone(), wiring, config, DT_S, &env, indoor_temp_c)
+        .expect("coupled receipt fixture constructs");
+    (solver, model, vec![c_zone, c_wall])
+}
+
+fn port_vector_for_1000_w() -> DVector<f64> {
+    let mut u_port = DVector::zeros(3);
+    u_port[1] = 1_000.0;
+    u_port
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn coupled_woodbury_port_receipt_matches_the_operator_loss_identity() {
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach: 5.0 })],
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let (mut solver, model, capacitances) = build_coupled_receipt_fixture(config, 21.0);
+    let mut env = one_zone_env(21.0, 5.0);
+    env.time_res = chrono::Duration::seconds(DT_S as i64);
+    let mut ports = one_zone_ports();
+    ports.thermal[0].sensible_gain_w = 1_000.0;
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+        .unwrap();
+
+    let snapshot = solver.snapshot_state();
+    assert!(
+        !snapshot.last_coupling.is_empty(),
+        "the fixture must exercise Woodbury column coupling"
+    );
+    let u_port = port_vector_for_1000_w();
+    let v = model.b_eff() * &u_port;
+    let uncoupled_expected: f64 = capacitances
+        .iter()
+        .zip(v.iter())
+        .map(|(c, v_i)| c * v_i / DT_S)
+        .sum();
+    let uncoupled_receipt = solver.port_receipt_uncoupled_w();
+    assert!(
+        (uncoupled_receipt - uncoupled_expected).abs() < 1e-9,
+        "port_receipt_uncoupled_w must equal the independent B_d u_port account: \
+         {uncoupled_receipt} vs {uncoupled_expected}"
+    );
+
+    let b_eff = model.b_eff();
+    let m = snapshot.last_coupling.len();
+    let mut matrix = DMatrix::<f64>::zeros(m, m);
+    let mut rhs = DVector::<f64>::zeros(m);
+    for (k, c_k) in snapshot.last_coupling.iter().enumerate() {
+        for (l, c_l) in snapshot.last_coupling.iter().enumerate() {
+            let identity = if k == l { 1.0 } else { 0.0 };
+            matrix[(k, l)] = identity + c_k.conductance_w_k * b_eff[(c_k.state_idx, c_l.input_col)];
+        }
+        rhs[k] = -c_k.conductance_w_k * v[c_k.state_idx];
+    }
+    let dq = matrix
+        .lu()
+        .solve(&rhs)
+        .expect("coupling matrix is invertible");
+    let mut bd_dq = DVector::<f64>::zeros(model.state_dim());
+    for (k, c_k) in snapshot.last_coupling.iter().enumerate() {
+        for row in 0..model.state_dim() {
+            bd_dq[row] += dq[k] * b_eff[(row, c_k.input_col)];
+        }
+    }
+    let expected_loss: f64 = capacitances
+        .iter()
+        .zip(bd_dq.iter())
+        .map(|(c, term)| -c * term / DT_S)
+        .sum();
+    let measured_loss = uncoupled_receipt - solver.port_receipt_w();
+    assert!(
+        (measured_loss - expected_loss).abs() < 1e-9,
+        "the coupled receipt loss must equal the exact Woodbury operator identity: \
+         measured {measured_loss} W vs expected {expected_loss} W"
+    );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn coupled_per_step_tarp_port_receipt_matches_the_diagonal_identity() {
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach: 5.0 })],
+        film_coefficient_model: FilmCoefficientModel::PerStepTarp,
+        interior_convection_injections: vec![InteriorConvectionInjection {
+            surface_state_index: 1,
+            zone_state_index: 0,
+            area_m2: 20.0,
+            tilt_deg: 0.0,
+            static_r_film_int_m2_k_w: 1.0,
+            c_surface_j_k: 500_000.0,
+            c_zone_j_k: 200_000.0,
+        }],
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let (mut solver, model, capacitances) = build_coupled_receipt_fixture(config, 30.0);
+    let mut env = one_zone_env(30.0, 5.0);
+    env.time_res = chrono::Duration::seconds(DT_S as i64);
+    let mut ports = one_zone_ports();
+    ports.thermal[0].sensible_gain_w = 1_000.0;
+    for _ in 0..4 {
+        solver
+            .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+            .unwrap();
+    }
+
+    let snapshot = solver.snapshot_state();
+    let diag_records = snapshot
+        .last_diag_coupling
+        .as_ref()
+        .expect("PerStepTarp must serialize its diagonal records");
+    assert!(
+        !diag_records.is_empty(),
+        "the fixture must activate the PerStepTarp diagonal correction"
+    );
+    let u_port = port_vector_for_1000_w();
+    let v = model.b_eff() * &u_port;
+    let uncoupled_expected: f64 = capacitances
+        .iter()
+        .zip(v.iter())
+        .map(|(c, v_i)| c * v_i / DT_S)
+        .sum();
+    let uncoupled_receipt = solver.port_receipt_uncoupled_w();
+    assert!(
+        (uncoupled_receipt - uncoupled_expected).abs() < 1e-9,
+        "port_receipt_uncoupled_w must equal the independent B_d u_port account: \
+         {uncoupled_receipt} vs {uncoupled_expected}"
+    );
+
+    let mut damping = vec![0.0_f64; model.state_dim()];
+    for cc in &snapshot.last_coupling {
+        damping[cc.state_idx] += cc.conductance_w_k * model.b_eff()[(cc.state_idx, cc.input_col)];
+    }
+    for &(state_idx, d, _) in diag_records {
+        damping[state_idx] += d;
+    }
+    let expected_loss: f64 = capacitances
+        .iter()
+        .zip(v.iter())
+        .zip(damping.iter())
+        .map(|((c, v_i), d)| c * v_i / DT_S * d / (1.0 + d))
+        .sum();
+    let measured_loss = uncoupled_receipt - solver.port_receipt_w();
+    assert!(
+        (measured_loss - expected_loss).abs() < 1e-9,
+        "the PerStepTarp receipt loss must equal the closed-form diagonal identity: \
+         measured {measured_loss} W vs expected {expected_loss} W"
     );
 }

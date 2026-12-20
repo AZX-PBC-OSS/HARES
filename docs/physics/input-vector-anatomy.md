@@ -43,13 +43,15 @@ registration), shared zone columns are legal.
 
 **Do not measure fluxes by differencing `u.iter().sum()`.** That pattern
 (four full-vector sums per step, removed 2026-09-11) could not see
-coupling-routed fluxes and produced the misattributed diagnostics behind
-I-02. Every `apply_*` function returns the exact watts it injected; use
-the return values.
+coupling-routed fluxes and produced misattributed diagnostics. Every
+`apply_*` function returns the exact watts it injected; use the return
+values.
 
 **State-dependent thermal couplings bypass `u` entirely.** Infiltration and
 the linearized exterior LWR branch (rad_frac==0) travel as `ColumnCoupling`
 records through the full-column Woodbury operator, not through input columns.
-Experimental per-step TARP convection corrections instead use the legacy
-diagonal damping and forcing records in `diag_coupling_buf`. See
+Nonempty experimental per-step TARP records in `diag_coupling_buf` select the
+combined legacy diagonal operator for all state-dependent couplings
+(infiltration, mechanical and natural ventilation, scheduled residuals, and
+`rad_frac == 0` exterior LWR), not only convection. See
 `stepping.rs::build_coupling`.

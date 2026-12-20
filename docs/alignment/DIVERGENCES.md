@@ -3746,12 +3746,12 @@ the references' differing scopes.
   (`Envelope.py add_infiltration_resistances`); exterior longwave uses the
   previous step's surface temperature (option 1, `Envelope.py:287`).
 - **HARES behavior (since this change):** the same conductances ride
-  `ColumnCoupling` records applied through the full-column Woodbury exact
-  zero-order-hold operator (exact DC fixed point, first-order dynamic
-  order, pivoted-LU factorization without a Cholesky assumption, exact
+  `ColumnCoupling` records applied through the full-column Woodbury
+  exponential-backward-Euler operator (exact DC fixed point, first-order
+  dynamic order, pivoted-LU factorization without a Cholesky assumption, exact
   zone-air balance closure), see `docs/PHYSICS_DECISIONS.md`, "Zone airflow
   and exterior longwave conductances couple through the full-column Woodbury
-  exact zero-order-hold operator".
+  exponential-backward-Euler operator".
 - **Justification:** class (b) at the root: HARES's previous per-step blend
   rode the zone air row's post-step diagonal, left every surface row
   integrating against a partially coupled air node within the step, and
@@ -3776,7 +3776,8 @@ the references' differing scopes.
   suite pass without tolerance changes.
 - **Pinning tests:** `crates/hares-envelope/tests/state_space_tests.rs`
   (exact DC fixed point, 30-day benchmark, stiff vented attic, coalescing
-  guard, singular fail-closed, committed-buffer isolation),
-  `crates/hares-envelope/tests/solver_energy_conservation.rs`,
+  guard) and the inline `crates/hares-envelope/src/state_space.rs` test
+  module (singular fail-closed, committed-buffer isolation, scalar tail
+  validation), `crates/hares-envelope/tests/solver_energy_conservation.rs`,
   `tests/bestest/timestep_sweep.rs`, `tests/bestest/mod.rs`, and
   `frame_golden compare-all` (default and `-F dst`).

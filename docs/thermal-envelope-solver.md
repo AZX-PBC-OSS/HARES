@@ -314,9 +314,11 @@ For each `ExteriorSurfaceInfo` (non-window):
 
 Two paths depending on film resistance coupling:
 
-**Simple** (rad_frac ≤ 0): Single call to `exterior_longwave_w()` using the
-EnergyPlus 4-component model (Engineering Reference — Outside Surface Heat Balance: External Longwave
-Radiation):
+**Simple** (rad_frac ≤ 0): `exterior_longwave_w()` evaluates the full T⁴
+flux for diagnostics, and the solver linearises that flux around the current
+node temperature for the full-column Woodbury coupling. The underlying
+EnergyPlus 4-component model is (Engineering Reference, Outside Surface Heat
+Balance: External Longwave Radiation):
 
 ```
 Q_lw = ε·σ·A · [F_gnd·(T_air⁴ − T_surf⁴)
@@ -471,8 +473,11 @@ by the step and the ideal-HVAC solve, uses closed forms for zero, one, and
 two couplings with deterministic partial-pivoting LU otherwise, and fails
 closed on singular or non-finite systems. This closes the discrete zone-air
 balance to machine precision and keeps the first-order-in-`dt` dynamic order
-of the underlying ZOH step; the experimental `PerStepTarp` diagonal
-correction keeps the legacy identity-coupled solve.
+of the underlying ZOH step. Nonempty experimental `PerStepTarp` diagonal
+records in `diag_coupling_buf` select the combined legacy diagonal operator
+for all state-dependent couplings (infiltration, mechanical and natural
+ventilation, scheduled residuals, and `rad_frac == 0` exterior LWR), not only
+convection.
 
 ### Committed-Temperature Airflow Diagnostics
 
@@ -525,8 +530,9 @@ and legacy paths sum every coupling operator entry at the zone node
 which is exact for every coupling type and carries the multi-node
 `C_zone·B_eff[zone, input]/dt` factor, so it neither double-counts the
 folded forced conductance nor re-introduces the pre-step-temperature
-error. Airflow-isolated zones close to machine precision
-(`|residual| ≤ 1e-10 W`).
+error. Coupled and uncoupled zones, free-floating and conditioned alike,
+close to machine precision (`|residual| <= 1e-10 W`) on both the Woodbury and
+the legacy `PerStepTarp` paths.
 
 ### Airflow Control and Cache
 

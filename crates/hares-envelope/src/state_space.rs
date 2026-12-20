@@ -494,6 +494,36 @@ impl WoodburyScratch {
         self.driving_temps.clear();
     }
 
+    /// Whether this scratch holds a valid factorization for exactly
+    /// `couplings`: the active factorization is not `Unfactored` and every
+    /// coupling's indices, conductance bits, and driving-temperature bits
+    /// match the metadata copied at factorization time.
+    pub(crate) fn matches_couplings(&self, couplings: &[ColumnCoupling]) -> bool {
+        if self.factorization == CouplingFactorization::Unfactored || self.m != couplings.len() {
+            return false;
+        }
+        self.state_indices[..self.m]
+            .iter()
+            .zip(&self.input_cols[..self.m])
+            .zip(&self.conductances[..self.m])
+            .zip(&self.driving_temps[..self.m])
+            .zip(couplings)
+            .all(
+                |((((&state_idx, &input_col), &conductance), &driving_temp), coupling)| {
+                    state_idx == coupling.state_idx
+                        && input_col == coupling.input_col
+                        && conductance.to_bits() == coupling.conductance_w_k.to_bits()
+                        && driving_temp.to_bits() == coupling.driving_temp_c.to_bits()
+                },
+            )
+    }
+
+    /// Invalidates the active factorization and clears its coupling metadata so
+    /// callers cannot leave a half-cleared scratch.
+    pub(crate) fn invalidate_factorization(&mut self) {
+        self.invalidate();
+    }
+
     fn solve_rhs_into_q(&mut self) -> Result<()> {
         let m = self.m;
         let WoodburyScratch {
@@ -640,26 +670,64 @@ impl StateSpaceModel {
     /// pivot can overflow the triangular back-substitution without the
     /// factorization reporting singularity).
     pub fn steady_state(&self, u: &DVector<f64>) -> Option<DVector<f64>> {
+        self.steady_state_columns(u, &[]).map(|(x, _)| x)
+    }
+
+    /// Computes the steady state for `u` together with the state response
+    /// columns `∂x_ss/∂u[column]` for each requested input column, factoring
+    /// the steady-state matrix once.
+    ///
+    /// The returned response vector `g_c` satisfies
+    /// `steady_state(u + δ·e_c) == x_base + δ·g_c` for every finite `δ`.
+    /// Returns `None` if the matrix is singular, any requested column is out
+    /// of bounds, or any solve yields a non-finite entry.
+    pub(crate) fn steady_state_columns(
+        &self,
+        u: &DVector<f64>,
+        columns: &[usize],
+    ) -> Option<(DVector<f64>, Vec<DVector<f64>>)> {
+        let input_dim = self.input_dim();
+        if columns.iter().any(|&column| column >= input_dim) {
+            return None;
+        }
         if let (Some(a_c), Some(b_c)) = (&self.a_c, &self.b_c) {
-            let rhs = -(b_c * u);
-            a_c.clone()
-                .lu()
-                .solve(&rhs)
-                .filter(|x| x.iter().all(|v| v.is_finite()))
+            let lu = a_c.clone().lu();
+            let x_base = lu.solve(&-(b_c * u))?;
+            if !x_base.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let mut responses = Vec::with_capacity(columns.len());
+            for &column in columns {
+                let response = lu.solve(&(-b_c.column(column).into_owned()))?;
+                if !response.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                responses.push(response);
+            }
+            Some((x_base, responses))
         } else {
             // This branch is only correct when n_mat = A_d (from_discrete path).
             // For from_continuous models, a_c/b_c are always Some and the branch above handles it.
             debug_assert!(
                 self.a_c.is_none(),
-                "discrete steady_state branch reached with a_c present"
+                "discrete steady_state_columns branch reached with a_c present"
             );
             let n = self.state_dim();
-            let eye = DMatrix::<f64>::identity(n, n);
-            let lhs = eye - &self.n_mat;
-            let rhs = &self.b_eff * u;
-            lhs.lu()
-                .solve(&rhs)
-                .filter(|x| x.iter().all(|v| v.is_finite()))
+            let lhs = DMatrix::<f64>::identity(n, n) - &self.n_mat;
+            let lu = lhs.lu();
+            let x_base = lu.solve(&(&self.b_eff * u))?;
+            if !x_base.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let mut responses = Vec::with_capacity(columns.len());
+            for &column in columns {
+                let response = lu.solve(&self.b_eff.column(column).into_owned())?;
+                if !response.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                responses.push(response);
+            }
+            Some((x_base, responses))
         }
     }
 
@@ -1262,40 +1330,9 @@ impl StateSpaceModel {
         couplings: &[(usize, f64, f64)],
         scratch: &mut SolveScratch,
     ) -> Result<f64> {
-        let ScalarSolveTarget {
-            y_target,
-            output_index,
-            input_index,
-        } = target;
-        if output_index >= self.c.nrows() {
-            return Err(StateSpaceError::OutputIndexOutOfBounds {
-                output_index,
-                output_dim: self.c.nrows(),
-            });
-        }
-        if input_index >= self.b_eff.ncols() {
-            return Err(StateSpaceError::InputIndexOutOfBounds {
-                index: input_index,
-                input_dim: self.b_eff.ncols(),
-            });
-        }
-
-        let u_i_original = u[input_index];
+        let u_i_original = self.prepare_scalar_tail(u, target, scratch)?;
+        self.validate_state_vector(x, "x")?;
         let n = self.state_dim();
-
-        // Fixed-input RHS: the shared prefix minus the variable input's
-        // contribution, computed on the per-call copy. The `mul_to`-produced
-        // prefix is bitwise the numbers the full solve computes; the
-        // elementwise subtraction reproduces `left + right - b_col·u_i`
-        // operand for operand.
-        scratch.tail_rhs.copy_from(&scratch.rhs);
-        {
-            let rhs = &mut scratch.tail_rhs;
-            let b_col = self.b_eff.column(input_index);
-            for i in 0..n {
-                rhs[i] -= b_col[i] * u_i_original;
-            }
-        }
         for &(idx, d_diag, forcing) in couplings {
             debug_assert!(idx < n, "coupling index {idx} out of bounds");
             scratch.tail_rhs[idx] -= d_diag * x[idx];
@@ -1309,6 +1346,7 @@ impl StateSpaceModel {
             debug_assert!(idx < n, "coupling index {idx} out of bounds");
             scratch.d_agg[idx] += d_diag;
         }
+        ensure_vector_finite(&scratch.d_agg, "d_agg")?;
 
         // Closed-form solve: (I + D)⁻¹ · rhs_fixed
         for i in 0..n {
@@ -1316,24 +1354,21 @@ impl StateSpaceModel {
                 scratch.tail_rhs[i] /= 1.0 + scratch.d_agg[i];
             }
         }
+        ensure_vector_finite(&scratch.tail_rhs, "x_next_fixed")?;
 
         let effective_gain = self.identity_coupled_effective_gain(
-            output_index,
-            input_index,
+            target.output_index,
+            target.input_index,
             &scratch.d_agg,
             &mut scratch.gain,
         );
+        ensure_vector_finite(&scratch.gain, "gain")?;
 
-        let c_row = self.c.row(output_index);
-        let d_row = self.d.row(output_index);
-        let y_fixed =
-            (c_row * &scratch.tail_rhs)[0] + (d_row * u)[0] - d_row[input_index] * u_i_original;
-
-        if effective_gain.abs() <= ZERO_GAIN_EPSILON {
-            return Err(StateSpaceError::ZeroEffectiveGain { input_index });
-        }
-
-        Ok((y_target - y_fixed) / effective_gain)
+        let c_row = self.c.row(target.output_index);
+        let d_row = self.d.row(target.output_index);
+        let y_fixed = (c_row * &scratch.tail_rhs)[0] + (d_row * u)[0]
+            - d_row[target.input_index] * u_i_original;
+        Self::finish_scalar_tail(target, y_fixed, effective_gain)
     }
 
     /// Effective gain of output `output_index` per unit of input
@@ -1685,39 +1720,10 @@ impl StateSpaceModel {
         solve: &mut SolveScratch,
         scratch: &mut WoodburyScratch,
     ) -> Result<f64> {
-        let ScalarSolveTarget {
-            y_target,
-            output_index,
-            input_index,
-        } = target;
-        if output_index >= self.output_dim() {
-            return Err(StateSpaceError::OutputIndexOutOfBounds {
-                output_index,
-                output_dim: self.output_dim(),
-            });
-        }
-        if input_index >= self.input_dim() {
-            return Err(StateSpaceError::InputIndexOutOfBounds {
-                index: input_index,
-                input_dim: self.input_dim(),
-            });
-        }
-        let n = self.state_dim();
-        if solve.rhs.len() != n || solve.tail_rhs.len() != n || solve.gain.len() != n {
-            return Err(StateSpaceError::DimensionMismatch(format!(
-                "scalar solve scratch dimension does not match model state dimension {n}"
-            )));
-        }
+        let u_i_original = self.prepare_scalar_tail(u, target, solve)?;
         self.validate_coupling_scratch(scratch)?;
-        self.validate_input_vector(u)?;
-
+        let n = self.state_dim();
         let m = scratch.m;
-        let u_i_original = u[input_index];
-        solve.tail_rhs.copy_from(&solve.rhs);
-        for i in 0..n {
-            solve.tail_rhs[i] -= self.b_eff[(i, input_index)] * u_i_original;
-        }
-        ensure_vector_finite(&solve.tail_rhs, "x_raw_fixed")?;
 
         if m > 0 {
             for k in 0..m {
@@ -1736,13 +1742,13 @@ impl StateSpaceModel {
         }
 
         for i in 0..n {
-            solve.gain[i] = self.b_eff[(i, input_index)];
+            solve.gain[i] = self.b_eff[(i, target.input_index)];
         }
         if m > 0 {
             for k in 0..m {
                 let state_idx = scratch.state_indices[k];
                 let conductance = scratch.conductances[k];
-                scratch.rhs[k] = -conductance * self.b_eff[(state_idx, input_index)];
+                scratch.rhs[k] = -conductance * self.b_eff[(state_idx, target.input_index)];
             }
             scratch.solve_rhs_into_dq()?;
             self.add_coupling_columns_into(
@@ -1755,44 +1761,19 @@ impl StateSpaceModel {
 
         let mut y_fixed = 0.0;
         for i in 0..n {
-            y_fixed += self.c[(output_index, i)] * solve.tail_rhs[i];
+            y_fixed += self.c[(target.output_index, i)] * solve.tail_rhs[i];
         }
         let mut du = 0.0;
         for j in 0..self.input_dim() {
-            du += self.d[(output_index, j)] * u[j];
+            du += self.d[(target.output_index, j)] * u[j];
         }
-        y_fixed += du - self.d[(output_index, input_index)] * u_i_original;
+        y_fixed += du - self.d[(target.output_index, target.input_index)] * u_i_original;
 
-        let mut effective_gain = self.d[(output_index, input_index)];
+        let mut effective_gain = self.d[(target.output_index, target.input_index)];
         for i in 0..n {
-            effective_gain += self.c[(output_index, i)] * solve.gain[i];
+            effective_gain += self.c[(target.output_index, i)] * solve.gain[i];
         }
-        if !y_fixed.is_finite() {
-            return Err(StateSpaceError::NonFiniteCouplingValue {
-                stage: "y_fixed",
-                index: output_index,
-                value: y_fixed,
-            });
-        }
-        if !effective_gain.is_finite() {
-            return Err(StateSpaceError::NonFiniteCouplingValue {
-                stage: "effective_gain",
-                index: input_index,
-                value: effective_gain,
-            });
-        }
-        if effective_gain.abs() <= ZERO_GAIN_EPSILON {
-            return Err(StateSpaceError::ZeroEffectiveGain { input_index });
-        }
-        let solved = (y_target - y_fixed) / effective_gain;
-        if !solved.is_finite() {
-            return Err(StateSpaceError::NonFiniteCouplingValue {
-                stage: "scalar_solution",
-                index: input_index,
-                value: solved,
-            });
-        }
-        Ok(solved)
+        Self::finish_scalar_tail(target, y_fixed, effective_gain)
     }
 
     /// Convenience full column-coupled scalar ideal-input solve: fills the
@@ -1989,35 +1970,12 @@ impl StateSpaceModel {
         input_index: usize,
         scratch: &mut SolveScratch,
     ) -> Result<f64> {
-        if output_index >= self.c.nrows() {
-            return Err(StateSpaceError::OutputIndexOutOfBounds {
-                output_index,
-                output_dim: self.c.nrows(),
-            });
-        }
-        if input_index >= self.b_eff.ncols() {
-            return Err(StateSpaceError::InputIndexOutOfBounds {
-                index: input_index,
-                input_dim: self.b_eff.ncols(),
-            });
-        }
-
-        let u_i_original = u[input_index];
-        let n = self.state_dim();
-
-        // Fixed-input RHS: the shared prefix minus the variable input's
-        // contribution, computed on the per-call copy. The `mul_to`-produced
-        // prefix is bitwise the numbers the full solve computes; the
-        // elementwise subtraction reproduces `left + right - b_col·u_i`
-        // operand for operand.
-        scratch.tail_rhs.copy_from(&scratch.rhs);
-        {
-            let rhs = &mut scratch.tail_rhs;
-            let b_col = self.b_eff.column(input_index);
-            for i in 0..n {
-                rhs[i] -= b_col[i] * u_i_original;
-            }
-        }
+        let target = ScalarSolveTarget {
+            y_target,
+            output_index,
+            input_index,
+        };
+        let u_i_original = self.prepare_scalar_tail(u, target, scratch)?;
 
         // Gain: how much does x_next change per unit of u[input_index]?
         // The uncoupled solve divides nothing, so the gain is the column
@@ -2030,12 +1988,107 @@ impl StateSpaceModel {
             (c_row * &scratch.tail_rhs)[0] + (d_row * u)[0] - d_row[input_index] * u_i_original;
 
         let effective_gain = (c_row * g)[0] + self.d[(output_index, input_index)];
+        Self::finish_scalar_tail(target, y_fixed, effective_gain)
+    }
 
-        if effective_gain.abs() <= ZERO_GAIN_EPSILON {
-            return Err(StateSpaceError::ZeroEffectiveGain { input_index });
+    /// Validates the scalar tail's indices, target, scratch dimensions, and
+    /// input vector, then copies the shared prefix onto `scratch.tail_rhs`
+    /// and subtracts the variable input's contribution. Returns the original
+    /// value of `u[target.input_index]`.
+    fn prepare_scalar_tail(
+        &self,
+        u: &DVector<f64>,
+        target: ScalarSolveTarget,
+        scratch: &mut SolveScratch,
+    ) -> Result<f64> {
+        let ScalarSolveTarget {
+            y_target,
+            output_index,
+            input_index,
+        } = target;
+        if output_index >= self.output_dim() {
+            return Err(StateSpaceError::OutputIndexOutOfBounds {
+                output_index,
+                output_dim: self.output_dim(),
+            });
         }
+        if input_index >= self.input_dim() {
+            return Err(StateSpaceError::InputIndexOutOfBounds {
+                index: input_index,
+                input_dim: self.input_dim(),
+            });
+        }
+        if !y_target.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "target",
+                index: output_index,
+                value: y_target,
+            });
+        }
+        let n = self.state_dim();
+        if scratch.rhs.len() != n
+            || scratch.tail_rhs.len() != n
+            || scratch.gain.len() != n
+            || scratch.d_agg.len() != n
+        {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "scalar solve scratch dimension does not match model state dimension {n}"
+            )));
+        }
+        self.validate_input_vector(u)?;
 
-        Ok((y_target - y_fixed) / effective_gain)
+        let u_i_original = u[input_index];
+        // Fixed-input RHS: the shared prefix minus the variable input's
+        // contribution, computed on the per-call copy. The `mul_to`-produced
+        // prefix is bitwise the numbers the full solve computes; the
+        // elementwise subtraction reproduces `left + right - b_col·u_i`
+        // operand for operand.
+        scratch.tail_rhs.copy_from(&scratch.rhs);
+        let b_col = self.b_eff.column(input_index);
+        for i in 0..n {
+            scratch.tail_rhs[i] -= b_col[i] * u_i_original;
+        }
+        ensure_vector_finite(&scratch.tail_rhs, "x_raw_fixed")?;
+        Ok(u_i_original)
+    }
+
+    /// Shared epilogue of the scalar ideal-input tails: validates the fixed
+    /// output and effective gain, rejects a zero gain, and checks the solved
+    /// input is finite. Owns the finite-result invariant across every
+    /// dispatch path.
+    fn finish_scalar_tail(
+        target: ScalarSolveTarget,
+        y_fixed: f64,
+        effective_gain: f64,
+    ) -> Result<f64> {
+        if !y_fixed.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "y_fixed",
+                index: target.output_index,
+                value: y_fixed,
+            });
+        }
+        if !effective_gain.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "effective_gain",
+                index: target.input_index,
+                value: effective_gain,
+            });
+        }
+        if effective_gain.abs() <= ZERO_GAIN_EPSILON {
+            return Err(StateSpaceError::ZeroEffectiveGain {
+                input_index: target.input_index,
+            });
+        }
+        let solved = (target.y_target - y_fixed) / effective_gain;
+        if !solved.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "scalar_solution",
+                index: target.input_index,
+                value: solved,
+            });
+        }
+        Ok(solved)
     }
 
     fn solve_for_scalar_input(
@@ -5667,5 +5720,99 @@ mod tests {
             0,
             "steady-state coalescing, factorization, forward step, response, and scalar tail must not allocate"
         );
+    }
+
+    #[test]
+    fn scalar_solve_tails_reject_non_finite_target_consistently_across_dispatch_paths() {
+        let model = column_coupling_test_model();
+        let x = DVector::from_row_slice(&[21.0, 18.0, 24.0, 16.0]);
+        let u = DVector::from_row_slice(&[0.5, -1.0, 2.0, 0.25]);
+        let column_couplings = [ColumnCoupling {
+            state_idx: 2,
+            input_col: 2,
+            conductance_w_k: 0.75,
+            driving_temp_c: 22.0,
+        }];
+        let diag_couplings = [(2usize, 0.1_f64, 2.2_f64)];
+        let mut woodbury = WoodburyScratch::new(4, 1);
+        model
+            .factor_column_couplings(&column_couplings, &mut woodbury)
+            .expect("column coupling factorization succeeds");
+        let mut solve = SolveScratch::new(4);
+        model.fill_shared_prefix(&x, &u, &mut solve);
+
+        for bad_target in [f64::NAN, f64::INFINITY] {
+            let target = ScalarSolveTarget {
+                y_target: bad_target,
+                output_index: 2,
+                input_index: 2,
+            };
+            assert!(
+                model
+                    .solve_column_coupled_tail(&u, target, &mut solve, &mut woodbury)
+                    .is_err(),
+                "column-coupled tail must reject non-finite target {bad_target}"
+            );
+            assert!(
+                model
+                    .solve_uncoupled_tail(&x, &u, bad_target, 2, 2, &mut solve)
+                    .is_err(),
+                "uncoupled tail must reject non-finite target {bad_target}"
+            );
+            assert!(
+                model
+                    .solve_identity_coupled_tail(&x, &u, target, &diag_couplings, &mut solve)
+                    .is_err(),
+                "identity-coupled tail must reject non-finite target {bad_target}"
+            );
+        }
+
+        let mut bad_u = u.clone();
+        bad_u[2] = f64::NAN;
+        let good_target = ScalarSolveTarget {
+            y_target: 22.5,
+            output_index: 2,
+            input_index: 2,
+        };
+        assert!(
+            model
+                .solve_column_coupled_tail(&bad_u, good_target, &mut solve, &mut woodbury)
+                .is_err(),
+            "column-coupled tail must reject a non-finite input vector"
+        );
+        assert!(
+            model
+                .solve_uncoupled_tail(&x, &bad_u, 22.5, 2, 2, &mut solve)
+                .is_err(),
+            "uncoupled tail must reject a non-finite input vector"
+        );
+        assert!(
+            model
+                .solve_identity_coupled_tail(&x, &bad_u, good_target, &diag_couplings, &mut solve)
+                .is_err(),
+            "identity-coupled tail must reject a non-finite input vector"
+        );
+
+        let mut empty_woodbury = WoodburyScratch::new(4, 1);
+        model
+            .factor_column_couplings(&[], &mut empty_woodbury)
+            .expect("empty coupling set factors");
+        model.fill_shared_prefix(&x, &u, &mut solve);
+        let uncoupled = model
+            .solve_uncoupled_tail(&x, &u, 22.5, 2, 2, &mut solve)
+            .expect("uncoupled tail solves");
+        let identity = model
+            .solve_identity_coupled_tail(&x, &u, good_target, &[], &mut solve)
+            .expect("identity-coupled tail solves at zero coupling");
+        let column = model
+            .solve_column_coupled_tail(&u, good_target, &mut solve, &mut empty_woodbury)
+            .expect("column-coupled tail solves at zero coupling");
+        for (label, value) in [("identity", identity), ("column", column)] {
+            assert!(
+                value.is_finite() && (value - uncoupled).abs() < 1e-12,
+                "{label} tail at zero coupling must match the uncoupled solve: \
+                 {value} vs {uncoupled}"
+            );
+        }
     }
 }

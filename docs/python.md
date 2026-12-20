@@ -2085,7 +2085,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
   solve" and "Infiltration coupling spreads over the full input column", and
   `docs/alignment/DIVERGENCES.md` D-064.
 
-- 2026-12-19: Full-column Woodbury exact zero-order-hold thermal coupling.
+- 2026-12-19: Full-column Woodbury exponential-backward-Euler thermal coupling.
   The step's state-dependent conductances (infiltration, natural
   ventilation, the scheduled-ventilation residual, and the linearized
   exterior longwave conductance of `rad_frac == 0` surfaces) now ride
@@ -2149,7 +2149,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
   237.7573 kWh). `resstock_2025_fleet` re-captures with moved frame digests
   and identical aggregate metrics. See `docs/PHYSICS_DECISIONS.md`, "Zone
   airflow and exterior longwave conductances couple through the full-column
-  Woodbury exact zero-order-hold operator", and
+  Woodbury exponential-backward-Euler operator", and
   `docs/alignment/DIVERGENCES.md` D-063.
 
 - 2026-12-19: Room AC partial-fraction cooling, residual 10 C condensation,

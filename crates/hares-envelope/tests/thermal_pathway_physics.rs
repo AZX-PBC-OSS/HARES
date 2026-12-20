@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    BoundaryCategory, ExteriorSurfaceInfo, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
-    InteriorSolarZoneConfig, InteriorSurfaceInfo, OutputMapping, StateSpaceModel, StateSpaceWiring,
-    ThermalSolver, ThermalSolverConfig,
+    BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod, InteriorLwrZoneConfig,
+    InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo, OutputMapping,
+    StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
 };
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
@@ -1520,6 +1520,42 @@ fn cooling_design_day_counts_inward_absorbed_window_solar() {
 }
 
 fn design_day_solver_with_opaque_surface(rad_frac: Option<f64>, absorptance: f64) -> ThermalSolver {
+    design_day_solver_with_opaque_surface_emissivity(rad_frac, absorptance, 0.9)
+}
+
+fn design_day_solver_with_opaque_surface_emissivity(
+    rad_frac: Option<f64>,
+    absorptance: f64,
+    emissivity: f64,
+) -> ThermalSolver {
+    design_day_solver_with_opaque_surface_skin(rad_frac, absorptance, emissivity, 0.0, 1)
+}
+
+fn design_day_solver_with_opaque_surface_skin(
+    rad_frac: Option<f64>,
+    absorptance: f64,
+    emissivity: f64,
+    rad_res_k_w: f64,
+    n_iter: u32,
+) -> ThermalSolver {
+    design_day_solver_with_opaque_surface_layout(
+        rad_frac,
+        absorptance,
+        emissivity,
+        rad_res_k_w,
+        n_iter,
+        false,
+    )
+}
+
+fn design_day_solver_with_opaque_surface_layout(
+    rad_frac: Option<f64>,
+    absorptance: f64,
+    emissivity: f64,
+    rad_res_k_w: f64,
+    n_iter: u32,
+    split_surface: bool,
+) -> ThermalSolver {
     let c_zone = 200_000.0_f64;
     let c_wall = 500_000.0_f64;
     let g_zone_wall = 100.0_f64;
@@ -1534,18 +1570,35 @@ fn design_day_solver_with_opaque_surface(rad_frac: Option<f64>, absorptance: f64
             -g_zone_wall / c_wall,
         ],
     );
-    let b_c = DMatrix::from_row_slice(
-        2,
-        3,
-        &[
-            g_zone_out / c_zone,
-            1.0 / c_zone,
-            0.0,
-            0.0,
-            0.0,
-            1.0 / c_wall,
-        ],
-    );
+    let b_c = if split_surface {
+        DMatrix::from_row_slice(
+            2,
+            4,
+            &[
+                g_zone_out / c_zone,
+                1.0 / c_zone,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0 / c_wall,
+                1.0 / c_wall,
+            ],
+        )
+    } else {
+        DMatrix::from_row_slice(
+            2,
+            3,
+            &[
+                g_zone_out / c_zone,
+                1.0 / c_zone,
+                0.0,
+                0.0,
+                0.0,
+                1.0 / c_wall,
+            ],
+        )
+    };
     let mapping = OutputMapping {
         output_count: 1,
         node_to_output: vec![(0, 0, 1.0)],
@@ -1566,25 +1619,45 @@ fn design_day_solver_with_opaque_surface(rad_frac: Option<f64>, absorptance: f64
         indoor_zone_id: ZONE,
         exterior_surfaces: rad_frac
             .map(|rad_frac| {
-                vec![ExteriorSurfaceInfo {
+                let first = ExteriorSurfaceInfo {
                     surface_id: 200,
                     state_index: 1,
                     input_index: 2,
-                    area_m2: 200.0,
-                    emissivity: 0.9,
+                    area_m2: if split_surface { 100.0 } else { 200.0 },
+                    emissivity,
                     tilt_deg: 90.0,
                     azimuth_deg: 180.0,
                     rad_frac,
-                    rad_res_k_w: 0.0,
+                    rad_res_k_w: if split_surface {
+                        2.0 * rad_res_k_w
+                    } else {
+                        rad_res_k_w
+                    },
                     local_wind_factor: 1.0,
                     roughness_factor: 1.67,
-                    baseline_conductance_w_k: 200.0 * 5.0,
+                    baseline_conductance_w_k: if split_surface {
+                        100.0 * 5.0
+                    } else {
+                        200.0 * 5.0
+                    },
                     absorptance,
                     boundary_category: Some(BoundaryCategory::Wall),
                     u_factor_w_m2_k: 0.0,
                     h_out_w_m2_k: 5.0,
                     sky_dome_factor: 1.0,
-                }]
+                };
+                if split_surface {
+                    vec![
+                        first,
+                        ExteriorSurfaceInfo {
+                            surface_id: 201,
+                            input_index: 3,
+                            ..first
+                        },
+                    ]
+                } else {
+                    vec![first]
+                }
             })
             .unwrap_or_default(),
         ..ThermalSolverConfig::new(ZONE)
@@ -1654,6 +1727,211 @@ fn cooling_design_day_scales_iterative_surface_solar_with_radiation_fraction() {
         (0.45..=0.55).contains(&solar_delta_ratio),
         "solar-induced cooling load must scale with rad_frac: full={full_solar_delta} W, \
          half={half_solar_delta} W, ratio={solar_delta_ratio}"
+    );
+}
+
+/// Public DC-gain heating autosizing must apply the same opaque exterior
+/// longwave coupling as runtime stepping and design-day sizing.
+#[test]
+fn dc_gain_heating_autosize_applies_opaque_exterior_longwave() {
+    let without_lwr =
+        design_day_solver_with_opaque_surface(None, 0.0).autosize_capacity(ZONE, 21.0, -10.0);
+    let with_lwr =
+        design_day_solver_with_opaque_surface(Some(0.0), 0.0).autosize_capacity(ZONE, 21.0, -10.0);
+
+    assert!(without_lwr.is_finite() && without_lwr > 0.0);
+    assert!(
+        with_lwr > without_lwr,
+        "opaque exterior LWR must increase the DC-gain heating capacity: \
+         with={with_lwr} W, without={without_lwr} W"
+    );
+}
+
+/// Public DC-gain heating autosizing must converge the nonlinear iterative
+/// exterior-skin balance when no solar irradiance is present.
+#[test]
+fn dc_gain_heating_autosize_converges_iterative_surface_without_solar() {
+    let without_lwr =
+        design_day_solver_with_opaque_surface(None, 0.0).autosize_capacity(ZONE, 21.0, -10.0);
+    assert!(without_lwr.is_finite() && without_lwr > 0.0);
+
+    let surface = hares_envelope::ExteriorSurface {
+        area_m2: 200.0,
+        emissivity: 0.9,
+        sky_view_factor: hares_envelope::sky_view_factor(90.0),
+        beta: hares_envelope::longwave_radiation::beta_factor(90.0),
+    };
+    for rad_res_k_w in [0.0, 0.001] {
+        let with_iterative_lwr =
+            design_day_solver_with_opaque_surface_skin(Some(0.5), 0.0, 0.9, rad_res_k_w, 1)
+                .autosize_capacity(ZONE, 21.0, -10.0);
+        let wall_balance = |wall_c: f64| {
+            let initial_skin_c = 0.5 * wall_c + 0.5 * -10.0;
+            let skin_c = if rad_res_k_w == 0.0 {
+                initial_skin_c
+            } else {
+                let skin_balance = |skin_c: f64| {
+                    skin_c
+                        - initial_skin_c
+                        - hares_envelope::exterior_longwave_w(&surface, -10.0, -10.0, skin_c)
+                            * rad_res_k_w
+                };
+                let mut lower = -100.0;
+                let mut upper = 100.0;
+                for _ in 0..80 {
+                    let midpoint = 0.5 * (lower + upper);
+                    if skin_balance(midpoint) > 0.0 {
+                        upper = midpoint;
+                    } else {
+                        lower = midpoint;
+                    }
+                }
+                0.5 * (lower + upper)
+            };
+            let lwr_w = hares_envelope::exterior_longwave_w(&surface, -10.0, -10.0, skin_c);
+            100.0 * (21.0 - wall_c) + 0.5 * lwr_w
+        };
+        let mut lower = -10.0;
+        let mut upper = 21.0;
+        for _ in 0..80 {
+            let midpoint = 0.5 * (lower + upper);
+            if wall_balance(midpoint) > 0.0 {
+                lower = midpoint;
+            } else {
+                upper = midpoint;
+            }
+        }
+        let wall_c = 0.5 * (lower + upper);
+        let expected_w = 100.0 * (21.0 - wall_c) + 50.0 * (21.0 - -10.0);
+
+        assert!(
+            with_iterative_lwr > without_lwr,
+            "iterative-surface heating autosize must exceed the no-LWR load: \
+             rad_res={rad_res_k_w}, actual={with_iterative_lwr} W, \
+             no-LWR={without_lwr} W, expected={expected_w} W"
+        );
+        assert!(
+            (with_iterative_lwr - expected_w).abs() < 0.5,
+            "heating autosize must match the independent nonlinear wall and skin balance: \
+             rad_res={rad_res_k_w}, actual={with_iterative_lwr} W, expected={expected_w} W"
+        );
+    }
+}
+
+/// Public DC-gain cooling autosizing must scale iterative opaque-surface solar
+/// injection by rad_frac rather than injecting full absorbed irradiance.
+/// Uses near-zero emissivity to isolate the solar current-divider split from
+/// nonlinear steady-state longwave reradiation on the insulated wall node.
+#[test]
+fn dc_gain_cooling_autosize_scales_iterative_surface_solar_with_radiation_fraction() {
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+    let cooling_load = |rad_frac, absorptance| {
+        -design_day_solver_with_opaque_surface_emissivity(Some(rad_frac), absorptance, 1e-4)
+            .autosize_capacity_cooling(ZONE, 21.0, 35.0, site, 0.0)
+            .unwrap()
+    };
+
+    let full_solar_delta = cooling_load(1.0, 0.8) - cooling_load(1.0, 0.0);
+    let half_solar_delta = cooling_load(0.5, 0.8) - cooling_load(0.5, 0.0);
+
+    assert!(full_solar_delta > 0.0);
+    let solar_delta_ratio = half_solar_delta / full_solar_delta;
+    assert!(
+        (0.45..=0.55).contains(&solar_delta_ratio),
+        "DC-gain solar-induced cooling load must scale with rad_frac: \
+         full={full_solar_delta} W, half={half_solar_delta} W, ratio={solar_delta_ratio}"
+    );
+}
+
+/// Multiple exterior faces of one wall must accumulate their nonlinear
+/// injections and solar irradiance without changing the physical wall load.
+#[test]
+fn dc_gain_autosize_combines_surfaces_sharing_a_wall_node() {
+    let single = design_day_solver_with_opaque_surface_skin(Some(0.5), 0.8, 0.9, 0.001, 1);
+    let split = design_day_solver_with_opaque_surface_layout(Some(0.5), 0.8, 0.9, 0.001, 1, true);
+    let single_heating_w = single.autosize_capacity(ZONE, 21.0, -10.0);
+    let split_heating_w = split.autosize_capacity(ZONE, 21.0, -10.0);
+    assert!(
+        (split_heating_w - single_heating_w).abs() < 1e-6,
+        "split-wall heating must match the equivalent single wall: \
+         single={single_heating_w} W, split={split_heating_w} W"
+    );
+
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+    let single_cooling_w = single
+        .autosize_capacity_cooling(ZONE, 21.0, 35.0, site, 0.0)
+        .unwrap();
+    let split_cooling_w = split
+        .autosize_capacity_cooling(ZONE, 21.0, 35.0, site, 0.0)
+        .unwrap();
+    assert!(
+        (split_cooling_w - single_cooling_w).abs() < 1e-6,
+        "split-wall cooling must match the equivalent single wall: \
+         single={single_cooling_w} W, split={split_cooling_w} W"
+    );
+}
+
+/// Ordinary-emissivity cooling cases must also converge the nonlinear
+/// exterior-skin balance across radiation fractions and skin resistances.
+#[test]
+fn dc_gain_cooling_autosize_converges_iterative_surface_with_longwave() {
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+    for rad_res_k_w in [0.0, 0.001] {
+        for rad_frac in [0.25, 0.5, 1.0] {
+            let capacity_w = design_day_solver_with_opaque_surface_skin(
+                Some(rad_frac),
+                0.8,
+                0.9,
+                rad_res_k_w,
+                1,
+            )
+            .autosize_capacity_cooling(ZONE, 21.0, 35.0, site, 0.0)
+            .unwrap();
+            assert!(
+                capacity_w.is_finite() && capacity_w < 0.0,
+                "cooling autosize must converge with ordinary longwave: \
+                 rad_frac={rad_frac}, rad_res={rad_res_k_w}, capacity={capacity_w} W"
+            );
+        }
+    }
+}
+
+/// The steady-state coupled autosize must not depend on the runtime skin
+/// iteration budget: a fine-timestep config's `n_iter = 1` is a transient
+/// budget, while the sizing solve converges the design skin balance.
+#[test]
+fn dc_gain_cooling_autosize_converges_independent_of_skin_iteration_budget() {
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+    let load = |n_iter| {
+        -design_day_solver_with_opaque_surface_skin(Some(0.5), 0.8, 1e-4, 0.001, n_iter)
+            .autosize_capacity_cooling(ZONE, 21.0, 35.0, site, 0.0)
+            .unwrap()
+    };
+    let one_iteration = load(1);
+    let converged_iterations = load(64);
+
+    assert!(one_iteration.is_finite() && converged_iterations.is_finite());
+    assert!(
+        ((one_iteration - converged_iterations).abs() / converged_iterations.abs()) < 1e-6,
+        "steady-state cooling autosize must be independent of the runtime skin \
+         iteration budget: n_iter=1 gave {one_iteration} W, n_iter=64 gave \
+         {converged_iterations} W"
     );
 }
 
@@ -1745,6 +2023,191 @@ fn zone_air_balance_residual_closes_with_direct_norton_surface_columns() {
         "the exact discrete zone-row closure must hold to machine precision: \
          worst {worst_closure_w:.3e} W"
     );
+}
+
+/// Independently reconstructs the coupled zone-air closure from the
+/// committed coupling records and post-step state: the Woodbury corrections
+/// `q_k` are solved from the same `M = I + H B_d[I, C]` operator the step
+/// applies, folded into the effective input vector, and compared against the
+/// reported residual. Both a zone-column (infiltration) and a non-zone-column
+/// (opaque exterior LWR) coupling must be active, and omitting either one must
+/// move the zone-row residual materially.
+#[test]
+fn coupled_zone_air_balance_residual_closes_against_an_independent_oracle() {
+    let c_zone = 200_000.0_f64;
+    let c_wall = 500_000.0_f64;
+    let g_zone_wall = 2_000.0_f64;
+    let g_zone_out = 50.0_f64;
+    let a_c = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            -(g_zone_wall + g_zone_out) / c_zone,
+            g_zone_wall / c_zone,
+            g_zone_wall / c_wall,
+            -g_zone_wall / c_wall,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(
+        2,
+        3,
+        &[
+            g_zone_out / c_zone,
+            1.0 / c_zone,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / c_wall,
+        ],
+    );
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, DT_S, &mapping).unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
+        outdoor_temp_input_indices: vec![0],
+        c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
+        ..StateSpaceWiring::default()
+    };
+    let env = make_env(21.0, -10.0, -10.0);
+    for conditioned in [false, true] {
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZONE,
+            infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach: 1.0 })],
+            exterior_surfaces: vec![ExteriorSurfaceInfo {
+                surface_id: 200,
+                state_index: 1,
+                input_index: 2,
+                area_m2: 200.0,
+                emissivity: 0.9,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 200.0 * 5.0,
+                absorptance: 0.0,
+                boundary_category: Some(BoundaryCategory::Wall),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 5.0,
+                sky_dome_factor: 1.0,
+            }],
+            ..ThermalSolverConfig::new(ZONE)
+        };
+        let mut solver =
+            ThermalSolver::new(model.clone(), wiring.clone(), config, DT_S, &env, 21.0).unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZONE)],
+            ..Default::default()
+        };
+        if conditioned {
+            ports.thermal[0].sensible_gain_w = 2_000.0;
+        }
+        let (zone_row, zone_col, _) = solver.zone_wiring_debug();
+        for step in 0..4 {
+            let previous = solver.state_vector().to_vec();
+            solver
+                .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+                .unwrap();
+            let snapshot = solver.snapshot_state();
+            assert!(
+                snapshot
+                    .last_coupling
+                    .iter()
+                    .any(|cc| cc.input_col == zone_col),
+                "step {step}: the fixture must carry a zone-column coupling"
+            );
+            assert!(
+                snapshot
+                    .last_coupling
+                    .iter()
+                    .any(|cc| cc.input_col != zone_col),
+                "step {step}: the fixture must carry a non-zone-column exterior LWR coupling"
+            );
+            let u = solver.last_u_debug().to_vec();
+            let next = solver.state_vector().to_vec();
+            let x_raw = model.n_mat() * DVector::from_vec(previous.clone())
+                + model.b_eff() * DVector::from_vec(u.clone());
+            let couplings = &snapshot.last_coupling;
+            let m = couplings.len();
+            let mut matrix = DMatrix::<f64>::zeros(m, m);
+            let mut rhs = DVector::<f64>::zeros(m);
+            for (k, c_k) in couplings.iter().enumerate() {
+                for (l, c_l) in couplings.iter().enumerate() {
+                    let identity = if k == l { 1.0 } else { 0.0 };
+                    matrix[(k, l)] = identity
+                        + c_k.conductance_w_k * model.b_eff()[(c_k.state_idx, c_l.input_col)];
+                }
+                rhs[k] = c_k.conductance_w_k * (c_k.driving_temp_c - x_raw[c_k.state_idx]);
+            }
+            let q = matrix
+                .lu()
+                .solve(&rhs)
+                .expect("coupling matrix is invertible");
+
+            let dense_residual = |skip: Option<bool>| {
+                let mut u_eff = DVector::from_vec(u.clone());
+                for (k, c_k) in couplings.iter().enumerate() {
+                    let is_zone_column = c_k.input_col == zone_col;
+                    if skip == Some(is_zone_column) {
+                        continue;
+                    }
+                    u_eff[c_k.input_col] += q[k];
+                }
+                let a_row = solver.a_d_zone_row_debug().unwrap();
+                let b_row = solver.b_d_zone_row_debug().unwrap();
+                let scale = c_zone / DT_S;
+                let stored_w = c_zone * (next[zone_row] - previous[zone_row]) / DT_S;
+                let exchange_w = scale
+                    * (a_row
+                        .iter()
+                        .zip(&previous)
+                        .enumerate()
+                        .map(|(row, (&coefficient, &temperature))| {
+                            let diagonal = if row == zone_row { 1.0 } else { 0.0 };
+                            (coefficient - diagonal) * temperature
+                        })
+                        .sum::<f64>()
+                        + b_row
+                            .iter()
+                            .zip(u_eff.iter())
+                            .map(|(&coefficient, &input)| coefficient * input)
+                            .sum::<f64>());
+                stored_w - exchange_w
+            };
+
+            let oracle = dense_residual(None);
+            let diagnostic = solver.component_gains().zone_air_balance_residual_w;
+            assert!(
+                oracle.abs() < 1e-10,
+                "conditioned={conditioned} step {step}: the coupled zone row must close \
+                 to machine precision, got {oracle:.3e} W"
+            );
+            assert!(
+                (diagnostic - oracle).abs() < 1e-9,
+                "conditioned={conditioned} step {step}: the diagnostic {diagnostic:.3e} W \
+                 must match the independent oracle {oracle:.3e} W"
+            );
+            let without_zone = dense_residual(Some(true)).abs();
+            let without_surface = dense_residual(Some(false)).abs();
+            assert!(
+                without_zone > 1.0,
+                "conditioned={conditioned} step {step}: omitting the zone coupling must \
+                 move the residual materially, got {without_zone:.3e} W"
+            );
+            assert!(
+                without_surface > 1.0,
+                "conditioned={conditioned} step {step}: omitting the exterior LWR coupling \
+                 must move the residual materially, got {without_surface:.3e} W"
+            );
+        }
+    }
 }
 
 /// The checkpoint carries both the corrected input vector and the raw

@@ -1488,7 +1488,7 @@ mod tests {
     /// the altitude-aware density computation flows through the infiltration coupling.
     ///
     /// ASHRAE HoF 2021 §1.8 Eq.28; ISA 1976 / ICAO Doc 7488.
-    /// Ticket T-0302 acceptance criterion: "Run a BESTEST case with site elevation set
+    /// Acceptance criterion: "Run a BESTEST case with site elevation set
     /// to Denver and verify the infiltration sensible load differs from sea-level by
     /// the expected ~17%."  This unit test covers the same physics path
     /// (`apply_infiltration_and_ventilation` → `h_inf_w_k`) at a lower integration

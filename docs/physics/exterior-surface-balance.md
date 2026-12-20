@@ -91,7 +91,8 @@ implicitly so it cannot oscillate on a light outer node at long timesteps.
 
 The zone-air heat balance closes over inside-face and direct-injection
 terms only. Summing outside-face quantities into a zone budget was the
-I-02 defect (+141 MWh/yr phantom gain with physical indoor temperatures).
+earlier reporting defect (~141 MWh/yr phantom gain with physical indoor
+temperatures).
 
 ## Implementation map
 

@@ -23,7 +23,7 @@ use hares_types::{
     DEFAULT_GROUND_ALBEDO, DomainUpdate, EnvironmentState, HaresError, PortSlots,
     SurfaceIrradiance, ZoneId,
 };
-use nalgebra::DVector;
+use nalgebra::{DMatrix, DVector};
 
 use super::ActiveModelToken;
 use super::ThermalSolver;
@@ -46,6 +46,112 @@ pub struct SiteLocation {
     pub elevation_m: f64,
 }
 
+/// One DC-gain autosize request: the design target, wiring indices, boundary
+/// conditions, and iterative opaque-surface irradiance.
+#[derive(Clone, Copy, Debug)]
+struct DcGainDesign<'a> {
+    target_c: f64,
+    zone: ZoneId,
+    input_idx: usize,
+    output_idx: usize,
+    design_outdoor_c: f64,
+    iterative_irradiance: &'a [SurfaceIrradiance],
+    caller: &'a str,
+}
+
+/// One exterior surface in the coupled DC-gain steady-state system.
+#[derive(Clone, Copy, Debug)]
+struct CoupledDcGainSurface {
+    surface_index: usize,
+    state_idx: usize,
+    response_idx: usize,
+}
+
+/// Linear model response and surface layout for the coupled DC-gain
+/// steady-state Newton solve.
+struct CoupledDcGainResponse {
+    x_base: DVector<f64>,
+    y_base_zone_c: f64,
+    x_responses: Vec<DVector<f64>>,
+    y_responses: Vec<f64>,
+    hvac_response_idx: usize,
+    surfaces: Vec<CoupledDcGainSurface>,
+    target_c: f64,
+    t_ext_c: f64,
+}
+
+/// Evaluate the exact nonlinear coupled steady-state residual and, when
+/// requested, its analytic Jacobian.
+///
+/// State rows express `x - x_base - q·g_hvac - Σ J_s(x_s)·g_s`; the final row
+/// expresses the zone output temperature minus the target. `J_s` is the exact
+/// exterior longwave (plus iterative-branch solar) input injection, so its
+/// derivative is local to the surface's state column.
+fn coupled_dc_gain_residual(
+    work: &ThermalSolver,
+    response: &CoupledDcGainResponse,
+    x: &DVector<f64>,
+    capacity_w: f64,
+    iterative_irradiance: &[SurfaceIrradiance],
+    build_jacobian: bool,
+) -> Result<(DVector<f64>, Option<DMatrix<f64>>), HaresError> {
+    let n = x.len();
+    let g_hvac = &response.x_responses[response.hvac_response_idx];
+    let h_hvac = response.y_responses[response.hvac_response_idx];
+    let mut residual = DVector::zeros(n + 1);
+    for i in 0..n {
+        residual[i] = x[i] - response.x_base[i] - capacity_w * g_hvac[i];
+    }
+    residual[n] = response.y_base_zone_c + capacity_w * h_hvac - response.target_c;
+
+    let mut jacobian = if build_jacobian {
+        let mut matrix = DMatrix::<f64>::zeros(n + 1, n + 1);
+        for i in 0..n {
+            matrix[(i, i)] = 1.0;
+            matrix[(i, n)] = -g_hvac[i];
+        }
+        matrix[(n, n)] = h_hvac;
+        Some(matrix)
+    } else {
+        None
+    };
+
+    for surface in &response.surfaces {
+        let injection = work.steady_state_exterior_injection(
+            surface.surface_index,
+            x[surface.state_idx],
+            response.t_ext_c,
+            iterative_irradiance,
+        )?;
+        if !injection.injection_w.is_finite() || !injection.derivative_w_k.is_finite() {
+            return Err(HaresError::Envelope(format!(
+                "exterior surface {}: non-finite steady-state injection ({}, derivative {})",
+                surface.surface_index, injection.injection_w, injection.derivative_w_k
+            )));
+        }
+        let g_surface = &response.x_responses[surface.response_idx];
+        let h_surface = response.y_responses[surface.response_idx];
+        for i in 0..n {
+            residual[i] -= g_surface[i] * injection.injection_w;
+        }
+        residual[n] += h_surface * injection.injection_w;
+        if let Some(matrix) = jacobian.as_mut() {
+            let column = surface.state_idx;
+            for i in 0..n {
+                matrix[(i, column)] -= g_surface[i] * injection.derivative_w_k;
+            }
+            matrix[(n, column)] += h_surface * injection.derivative_w_k;
+        }
+    }
+    Ok((residual, jacobian))
+}
+
+fn max_abs_residual(residual: &DVector<f64>) -> f64 {
+    residual
+        .iter()
+        .fold(0.0_f64, |max, value| max.max(value.abs()))
+}
+
 /// The outdoor profile of one design day: the diurnal dry-bulb range and the
 /// optional pre-computed hourly solar series.
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +162,35 @@ struct DesignDayProfile<'a> {
     /// Pre-computed hourly solar data for the design day, or `None` for
     /// zero solar (heating design day).
     solar_data: Option<&'a [Option<HourlySolar>]>,
+}
+
+/// The Woodbury coupled zone-air balance residual [W]: the stored energy rate
+/// minus the direct zone injection and every matrix and coupling term, with
+/// the zone column's within-step absorption and the committed coupling
+/// corrections folded into the effective zone input. Kept as a pure function
+/// so its closure and term sensitivities can be exercised directly.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the residual takes each independent operator term explicitly so tests can perturb it"
+)]
+pub(super) fn woodbury_zone_air_balance_residual_w(
+    c_zone: f64,
+    dt_s: f64,
+    t_prev: f64,
+    t_next: f64,
+    exchange_w: f64,
+    b_zz: f64,
+    u_zone_w: f64,
+    q_zone: f64,
+    q_other_exchange: f64,
+) -> f64 {
+    let stored_w = c_zone * (t_next - t_prev) / dt_s;
+    let scale = c_zone / dt_s;
+    let exchange_w = exchange_w + scale * q_other_exchange;
+    let u_eff_zone = u_zone_w + q_zone;
+    let exchange_total = exchange_w + (scale * b_zz - 1.0) * u_eff_zone;
+    let terms_w = u_eff_zone + exchange_total;
+    stored_w - terms_w
 }
 
 impl ThermalSolver {
@@ -74,10 +209,13 @@ impl ThermalSolver {
     /// their uniform initial temperatures, inflating the apparent capacity by
     /// multiples of the true steady-state load.
     ///
-    /// The DC gain from the HVAC input column to the zone temperature output row
-    /// is computed by evaluating the steady-state response with zero HVAC, then
-    /// with a 1 W unit perturbation. Because the state-space model is linear,
-    /// the gain is constant and a single perturbation gives the exact slope.
+    /// For models without configured exterior surfaces, the DC gain from the
+    /// HVAC input column to the zone temperature output row is computed by
+    /// evaluating the steady-state response with zero HVAC and with a 1 W unit
+    /// perturbation; the model is linear, so one perturbation gives the exact
+    /// slope. Models with configured exterior surfaces solve the same nonlinear
+    /// exterior longwave and skin balance used by runtime stepping together
+    /// with the zone-temperature constraint by damped Newton.
     ///
     /// Returns the required capacity in watts (positive = heating, negative = cooling),
     /// or 0.0 if the zone is unknown or solving fails.
@@ -115,11 +253,15 @@ impl ThermalSolver {
         // ── Steady-state capacity via DC gain ─────────────────────────────
         self.dc_gain_autosize(
             &mut u_design,
-            target_c,
-            zone,
-            input_idx,
-            output_idx,
-            "autosize_capacity",
+            DcGainDesign {
+                target_c,
+                zone,
+                input_idx,
+                output_idx,
+                design_outdoor_c,
+                iterative_irradiance: &[],
+                caller: "autosize_capacity",
+            },
         )
     }
 
@@ -128,19 +270,290 @@ impl ThermalSolver {
         &self.wiring
     }
 
+    /// Builds a scratch clone of the solver reset for design-day sizing: no
+    /// infiltration, no ventilation variant, the frozen-film operator, no
+    /// stale couplings or factorization, and iterative exterior-surface
+    /// irradiance slots wired in configuration order. Shared by the design-day
+    /// loop and the coupled DC-gain autosizers so both share the same
+    /// design-condition setup and iterative-surface irradiance slot wiring.
+    fn prepare_design_day_work_clone(&self) -> ThermalSolver {
+        let mut work = self.clone();
+        work.raw_coupling_buf.clear();
+        work.coupling_buf.clear();
+        work.last_coupling.clear();
+        work.lwr_coupling_buf.clear();
+        work.skin_damping_buf.clear();
+        work.infiltration_buf.clear();
+        work.diag_coupling_buf.clear();
+        work.last_diag_coupling = None;
+        // Design-day sizing retains the frozen-film operator; the runtime's
+        // experimental PerStepTarp correction is not part of this path.
+        work.config.film_coefficient_model = FilmCoefficientModel::AshraeSimple;
+        work.active_flow_model = None;
+        work.invalidate_woodbury_factorization();
+        work.invalidate_shared_prefix();
+        // The shared iterative LWR path reads irradiance through these slots.
+        // Use a compact design-day vector containing only iterative opaque
+        // surfaces, in configuration order; other branches do not read it.
+        let mut iterative_solar_slot = 0;
+        for (info, prep) in work
+            .config
+            .exterior_surfaces
+            .iter()
+            .zip(work.prepared_exterior_surfaces.iter_mut())
+        {
+            if info.boundary_category != Some(super::config::BoundaryCategory::Window)
+                && !self.config.window_properties.contains_key(&info.surface_id)
+                && info.rad_frac > 0.0
+            {
+                prep.set_irr_slot(Some(iterative_solar_slot));
+                iterative_solar_slot += 1;
+            } else {
+                prep.set_irr_slot(None);
+            }
+        }
+        work
+    }
+
     /// Compute the required HVAC capacity from the DC gain of the state-space
     /// model, given a fully-prepared design-condition input vector `u_design`.
     ///
-    /// Evaluates `steady_state` twice — once with the HVAC input at zero, once
-    /// with a 1 W unit perturbation — to measure the steady-state gain (K/W)
-    /// of the zone temperature output with respect to the HVAC input column.
-    /// Because the state-space model is linear, a single perturbation gives
-    /// the exact steady-state gain.
+    /// Models without exterior surfaces evaluate the steady-state response with
+    /// the HVAC input at zero and with a 1 W unit perturbation to measure the
+    /// steady-state gain (K/W) of the zone temperature output with respect to
+    /// the HVAC input column. Models with exterior surfaces solve the nonlinear
+    /// exterior-skin and longwave steady state together with the zone
+    /// temperature constraint by damped Newton.
     ///
     /// Returns the required capacity in watts (positive = heating, negative =
-    /// cooling), or 0.0 on failure.  `caller` is used for `tracing::warn!`
+    /// cooling), or 0.0 on failure. `caller` is used for `tracing::warn!`
     /// context strings so the two upstream callers can be distinguished in logs.
-    fn dc_gain_autosize(
+    fn dc_gain_autosize(&self, u_design: &mut DVector<f64>, design: DcGainDesign<'_>) -> f64 {
+        if self.config.exterior_surfaces.is_empty() {
+            return self.dc_gain_autosize_uncoupled(
+                u_design,
+                design.target_c,
+                design.zone,
+                design.input_idx,
+                design.output_idx,
+                design.caller,
+            );
+        }
+        self.dc_gain_autosize_coupled(u_design, design)
+    }
+
+    /// Coupled DC-gain autosize: solves the nonlinear exterior-skin/state
+    /// steady state and zone-temperature constraint together by damped Newton.
+    fn dc_gain_autosize_coupled(&self, u_design: &DVector<f64>, design: DcGainDesign<'_>) -> f64 {
+        let DcGainDesign {
+            target_c,
+            zone,
+            input_idx,
+            output_idx,
+            design_outdoor_c,
+            iterative_irradiance,
+            caller,
+        } = design;
+        let work = self.prepare_design_day_work_clone();
+        let state_dim = work.model.state_dim();
+        let input_dim = work.model.input_dim();
+        if input_idx >= input_dim {
+            tracing::warn!(
+                ?zone,
+                target_c,
+                input_idx,
+                "{caller}: HVAC input index out of bounds, returning 0"
+            );
+            return 0.0;
+        }
+
+        let mut request_columns = vec![input_idx];
+        let mut surfaces = Vec::new();
+        for (surface_index, info) in work.config.exterior_surfaces.iter().enumerate() {
+            if info.boundary_category == Some(super::config::BoundaryCategory::Window) {
+                continue;
+            }
+            if info.input_index >= input_dim || info.state_index >= state_dim {
+                continue;
+            }
+            let response_idx = match request_columns
+                .iter()
+                .position(|&column| column == info.input_index)
+            {
+                Some(index) => index,
+                None => {
+                    request_columns.push(info.input_index);
+                    request_columns.len() - 1
+                }
+            };
+            surfaces.push(CoupledDcGainSurface {
+                surface_index,
+                state_idx: info.state_index,
+                response_idx,
+            });
+        }
+
+        let Some((x_base, x_responses)) =
+            work.model.steady_state_columns(u_design, &request_columns)
+        else {
+            tracing::warn!(
+                ?zone,
+                target_c,
+                "{caller}: coupled steady-state linear response failed, returning 0"
+            );
+            return 0.0;
+        };
+        let zero_x = DVector::zeros(state_dim);
+        let zero_u = DVector::zeros(input_dim);
+        let y_zero_zone = work.model.output(&zero_x, &zero_u)[output_idx];
+        let y_base_zone = work.model.output(&x_base, u_design)[output_idx];
+        let mut y_responses = Vec::with_capacity(request_columns.len());
+        for (index, &column) in request_columns.iter().enumerate() {
+            let mut unit_u = zero_u.clone();
+            unit_u[column] = 1.0;
+            let y_response =
+                work.model.output(&x_responses[index], &unit_u)[output_idx] - y_zero_zone;
+            y_responses.push(y_response);
+        }
+        let hvac_response_idx = request_columns
+            .iter()
+            .position(|&column| column == input_idx)
+            .expect("HVAC input column is always requested");
+        let h_hvac = y_responses[hvac_response_idx];
+        if !h_hvac.is_finite() || h_hvac.abs() <= f64::EPSILON {
+            tracing::warn!(
+                ?zone,
+                target_c,
+                h_hvac,
+                "{caller}: zero steady-state gain, returning 0"
+            );
+            return 0.0;
+        }
+        let response = CoupledDcGainResponse {
+            x_base,
+            y_base_zone_c: y_base_zone,
+            x_responses,
+            y_responses,
+            hvac_response_idx,
+            surfaces,
+            target_c,
+            t_ext_c: design_outdoor_c,
+        };
+
+        const MAX_NEWTON_ITERATIONS: usize = 50;
+        const CONVERGENCE_TOLERANCE_K: f64 = 1.0e-9;
+        const MAX_LINE_SEARCH_HALVINGS: usize = 20;
+        let mut x = response.x_base.clone();
+        let mut capacity_w = (target_c - response.y_base_zone_c) / h_hvac;
+        if !capacity_w.is_finite() {
+            tracing::warn!(
+                ?zone,
+                target_c,
+                capacity_w,
+                "{caller}: non-finite steady-state capacity, returning 0"
+            );
+            return 0.0;
+        }
+        let mut trial_x = x.clone();
+        let mut converged = false;
+        for _ in 0..MAX_NEWTON_ITERATIONS {
+            let (residual, jacobian) = match coupled_dc_gain_residual(
+                &work,
+                &response,
+                &x,
+                capacity_w,
+                iterative_irradiance,
+                true,
+            ) {
+                Ok(result) => result,
+                Err(err) => {
+                    tracing::warn!(
+                        ?zone,
+                        target_c,
+                        error = %err,
+                        "{caller}: coupled steady-state residual failed, returning 0"
+                    );
+                    return 0.0;
+                }
+            };
+            let residual_norm = max_abs_residual(&residual);
+            if residual_norm < CONVERGENCE_TOLERANCE_K {
+                converged = true;
+                break;
+            }
+            let jacobian = jacobian.expect("Jacobian requested for Newton iteration");
+            let Some(delta) = jacobian.lu().solve(&(-&residual)) else {
+                tracing::warn!(
+                    ?zone,
+                    target_c,
+                    residual_norm,
+                    "{caller}: coupled steady-state Jacobian solve failed, returning 0"
+                );
+                return 0.0;
+            };
+            if !delta.iter().all(|value| value.is_finite()) {
+                tracing::warn!(
+                    ?zone,
+                    target_c,
+                    residual_norm,
+                    "{caller}: non-finite coupled steady-state Newton step, returning 0"
+                );
+                return 0.0;
+            }
+            let mut accepted = false;
+            let mut alpha = 1.0;
+            for _ in 0..MAX_LINE_SEARCH_HALVINGS {
+                for i in 0..state_dim {
+                    trial_x[i] = x[i] + alpha * delta[i];
+                }
+                let trial_capacity_w = capacity_w + alpha * delta[state_dim];
+                if trial_capacity_w.is_finite()
+                    && trial_x.iter().all(|value| value.is_finite())
+                    && let Ok((trial_residual, _)) = coupled_dc_gain_residual(
+                        &work,
+                        &response,
+                        &trial_x,
+                        trial_capacity_w,
+                        iterative_irradiance,
+                        false,
+                    )
+                {
+                    let trial_norm = max_abs_residual(&trial_residual);
+                    if trial_norm < residual_norm || trial_norm < CONVERGENCE_TOLERANCE_K {
+                        x.copy_from(&trial_x);
+                        capacity_w = trial_capacity_w;
+                        accepted = true;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                tracing::warn!(
+                    ?zone,
+                    target_c,
+                    residual_norm,
+                    capacity_w,
+                    "{caller}: coupled steady-state line search failed, returning 0"
+                );
+                return 0.0;
+            }
+        }
+        if !converged || !capacity_w.is_finite() {
+            tracing::warn!(
+                ?zone,
+                target_c,
+                iterations = MAX_NEWTON_ITERATIONS,
+                capacity_w,
+                "{caller}: coupled steady-state Newton solve did not converge, returning 0"
+            );
+            return 0.0;
+        }
+        capacity_w
+    }
+
+    /// Direct two-solve DC-gain autosize for models without exterior surfaces.
+    fn dc_gain_autosize_uncoupled(
         &self,
         u_design: &mut DVector<f64>,
         target_c: f64,
@@ -204,9 +617,14 @@ impl ThermalSolver {
     ///
     /// Unlike [`Self::autosize_capacity`] which zeros all solar inputs, this method
     /// computes clear-sky solar irradiance for July 21 solar noon at the given
-    /// latitude/longitude and applies per-surface solar gains to the input vector
-    /// before solving. This produces a higher (more realistic) cooling capacity
-    /// for buildings with significant window area facing the summer solar azimuth.
+    /// latitude/longitude and applies per-surface solar gains before solving.
+    /// Opaque surfaces with `rad_frac > 0` receive their absorbed solar through
+    /// the exterior-longwave forcing scaled by `rad_frac`, while `rad_frac == 0`
+    /// surfaces inject the full absorbed irradiance directly. Configured
+    /// exterior longwave coupling and that skin balance enter the coupled
+    /// steady-state solve exactly as in [`Self::autosize_capacity`]. This
+    /// produces a higher (more realistic) cooling capacity for buildings with
+    /// significant window area facing the summer solar azimuth.
     ///
     /// Per ACCA Manual J-2016: cooling design uses peak solar conditions
     /// (July 21 solar noon). Solar irradiance is computed using the ASHRAE
@@ -330,6 +748,10 @@ impl ThermalSolver {
         }
 
         // ── Apply per-opaque-surface solar gains ───────────────────────────
+        // Iterative-path surfaces (rad_frac > 0) receive their absorbed solar
+        // through the exterior-LWR skin balance, scaled by rad_frac exactly as
+        // at runtime; linearised surfaces keep the direct full-strength input.
+        let mut iterative_irradiance = Vec::new();
         for info in &self.config.exterior_surfaces {
             if info.input_index >= u_design.len() {
                 continue;
@@ -359,8 +781,20 @@ impl ThermalSolver {
                 site_elevation_m,
             );
 
-            let poa_w_m2 = irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2;
-            u_design[info.input_index] += info.absorptance * info.area_m2 * poa_w_m2;
+            if info.rad_frac > 0.0
+                && info.boundary_category != Some(super::config::BoundaryCategory::Window)
+            {
+                iterative_irradiance.push(SurfaceIrradiance {
+                    surface_id: info.surface_id,
+                    direct_w_m2: irr.direct_w_m2,
+                    diffuse_w_m2: irr.diffuse_w_m2,
+                    reflected_w_m2: irr.reflected_w_m2,
+                    angle_of_incidence_rad: irr.angle_of_incidence_rad,
+                });
+            } else {
+                let poa_w_m2 = irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2;
+                u_design[info.input_index] += info.absorptance * info.area_m2 * poa_w_m2;
+            }
         }
 
         // ── Internal gains ────────────────────────────────────────────────
@@ -394,11 +828,15 @@ impl ThermalSolver {
         // but all other design inputs (outdoor temp, solar gains) present.
         Ok(self.dc_gain_autosize(
             &mut u_design,
-            target_c,
-            zone,
-            input_idx,
-            output_idx,
-            "autosize_capacity_cooling",
+            DcGainDesign {
+                target_c,
+                zone,
+                input_idx,
+                output_idx,
+                design_outdoor_c,
+                iterative_irradiance: &iterative_irradiance,
+                caller: "autosize_capacity_cooling",
+            },
         ))
     }
 
@@ -816,26 +1254,10 @@ impl ThermalSolver {
             // zero-coupling control stays bitwise identical to the operator
             // without the Woodbury tail. Diagonal corrections select the
             // combined legacy operator instead.
-            self.woodbury_factorized_couplings.clear();
-            self.woodbury_factorized_model = ActiveModelToken(self.active_flow_model);
-            self.woodbury_factorization_valid = false;
+            self.invalidate_woodbury_factorization();
             return Ok(());
         }
-        let factor_result = {
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.factor_column_couplings(&self.coupling_buf, &mut self.woodbury_scratch)
-        };
-        factor_result.map_err(|err| {
-            HaresError::Envelope(format!("woodbury coupling factorization failed: {err}"))
-        })?;
-        self.woodbury_factorized_couplings
-            .clone_from(&self.coupling_buf);
-        self.woodbury_factorized_model = ActiveModelToken(self.active_flow_model);
-        self.woodbury_factorization_valid = true;
-        Ok(())
+        self.factor_woodbury_couplings(false, "woodbury coupling factorization failed")
     }
 
     /// Compute per-step interior convection correction using semi-implicit coupling.
@@ -918,7 +1340,7 @@ impl ThermalSolver {
             // is numerically stable (the implicit diagonal would go negative
             // if we attempted to subtract damping via semi-implicit coupling).
             //
-            // Known Limitation (T-0034): walls and ceilings at typical indoor
+            // Known Limitation: walls and ceilings at typical indoor
             // ΔT (1–10 K) have h_tarp < h_static and are not corrected.
             // Full correction requires partial A-matrix reassembly (approach (a)
             // in the ticket), which recomputes the affected rows each timestep.
@@ -1588,6 +2010,38 @@ impl ThermalSolver {
         env: &EnvironmentState,
         control: AirflowControl,
     ) -> Result<(), HaresError> {
+        let previous_active_flow_model = self.active_flow_model;
+        if !self.config.floor_buoyancy_surfaces.is_empty() {
+            self.floor_buoyancy_trial_u
+                .copy_from(&self.floor_buoyancy_pre_u);
+        }
+        let result = self.prepare_inputs_inner_commit(ports, env, control);
+        if result.is_err() {
+            // A failed prepare has not committed a new step. Restore every
+            // working input the ideal-capacity solve reads beside last_u and
+            // last_coupling so it cannot mix the failed step's inputs with the
+            // previously committed operator.
+            self.active_flow_model = previous_active_flow_model;
+            if !self.config.floor_buoyancy_surfaces.is_empty() {
+                self.floor_buoyancy_pre_u
+                    .copy_from(&self.floor_buoyancy_trial_u);
+            }
+            self.coupling_buf.clone_from(&self.last_coupling);
+            match &self.last_diag_coupling {
+                Some(diag) => self.diag_coupling_buf.clone_from(diag),
+                None => self.diag_coupling_buf.clear(),
+            }
+            self.invalidate_woodbury_factorization();
+        }
+        result
+    }
+
+    fn prepare_inputs_inner_commit(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        control: AirflowControl,
+    ) -> Result<(), HaresError> {
         // Clear per-step degradation tracking: a new step starts fresh.
         self.ideal_capacity_degraded_zones.clear();
 
@@ -1605,9 +2059,6 @@ impl ThermalSolver {
         let (mut u, latent) = inputs?;
 
         self.build_coupling()?;
-        if let Some(diag) = self.last_diag_coupling.as_mut() {
-            diag.clone_from(&self.diag_coupling_buf);
-        }
         // The ideal-capacity solve reads the pre-buoyancy vector: its absolute
         // zone-column result is the pre-transfer value the integration then
         // projects, so the nonlinear transfer is not counted twice. The raw
@@ -1636,13 +2087,8 @@ impl ThermalSolver {
 
         self.last_u.copy_from(&u);
         self.last_coupling.clone_from(&self.coupling_buf);
-        if self.config.film_coefficient_model == FilmCoefficientModel::PerStepTarp {
-            match self.last_diag_coupling.as_mut() {
-                Some(diag) => diag.clone_from(&self.diag_coupling_buf),
-                None => self.last_diag_coupling = Some(self.diag_coupling_buf.clone()),
-            }
-        } else {
-            self.last_diag_coupling = None;
+        if let Some(diag) = self.last_diag_coupling.as_mut() {
+            diag.clone_from(&self.diag_coupling_buf);
         }
         self.u_buf = u;
         // Return the latent buffer's allocation to `latent_buf`: the next
@@ -2014,7 +2460,7 @@ impl ThermalSolver {
                         // ΔT-dependent EnergyPlus default interior convection model.
                         // Eq. 90–92, Walton 1983 NBSSIR 83-2655.
                         // Note: the A-matrix conductance is still frozen (per
-                        // T-0082 Known Limitations); this diagnostic-only fix
+                        // the Known Limitations); this diagnostic-only fix
                         // reports the physically correct convective flux without
                         // changing the state-space discretization.
                         // Precomputed `|cos(tilt)|`, static per boundary and
@@ -2156,12 +2602,18 @@ impl ThermalSolver {
                         q_other_exchange += q_k * b_row[cc.input_col];
                     }
                 }
-                exchange_w += scale * q_other_exchange;
-                let u_eff_zone = u[zone_input_idx] + q_zone;
-                let b_zz = b_row[zone_input_idx];
-                let exchange_total = exchange_w + (scale * b_zz - 1.0) * u_eff_zone;
-                let terms_w = u_eff_zone + exchange_total;
-                self.component_gains.zone_air_balance_residual_w = stored_w - terms_w;
+                self.component_gains.zone_air_balance_residual_w =
+                    woodbury_zone_air_balance_residual_w(
+                        c_zone,
+                        self.dt_s,
+                        t_prev,
+                        t_next,
+                        exchange_w,
+                        b_row[zone_input_idx],
+                        u[zone_input_idx],
+                        q_zone,
+                        q_other_exchange,
+                    );
             } else {
                 // Legacy PerStepTarp diagonal operator:
                 // `(I + D)·x_next = (N − D)·x_prev + B_eff·u + f`, so each
@@ -2525,6 +2977,7 @@ impl ThermalSolver {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
+                model.b_eff().mul_to(&u_port, &mut self.balance_buf_b);
                 if self.diag_coupling_buf.is_empty() && self.coupling_buf.is_empty() {
                     model.step_u_only_into(&u_port, &mut b_d_port);
                 } else if !self.diag_coupling_buf.is_empty() {
@@ -2546,13 +2999,6 @@ impl ThermalSolver {
                     // Full-column Woodbury response R(B_d u_port), the
                     // port-only share through the same coupled operator the
                     // step and balance decomposition apply.
-                    {
-                        let model = match self.active_flow_model {
-                            Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                            None => &self.model,
-                        };
-                        model.b_eff().mul_to(&u_port, &mut self.balance_buf_b);
-                    }
                     let response_result = {
                         let model = match self.active_flow_model {
                             Some(idx) => &self.config.ventilation.flow_models[idx].model,
@@ -2572,6 +3018,10 @@ impl ThermalSolver {
                 for &(idx, c_j_k) in &self.balance_node_terms {
                     receipt_w += c_j_k * b_d_port[idx] / self.dt_s;
                 }
+                let mut uncoupled_receipt_w = 0.0;
+                for &(idx, c_j_k) in &self.balance_node_terms {
+                    uncoupled_receipt_w += c_j_k * self.balance_buf_b[idx] / self.dt_s;
+                }
                 // The within-step loss the receipt cannot store: the port
                 // input total minus the capacitance-weighted receipt. The
                 // column gains are the per-column form of the same identity,
@@ -2589,6 +3039,7 @@ impl ThermalSolver {
                 // reconciliation pins to zero.
                 gap_w += shortwave_glazing_out_w;
                 self.port_receipt_w = receipt_w;
+                self.port_receipt_uncoupled_w = uncoupled_receipt_w;
                 self.port_receipt_gap_w = gap_w;
                 self.port_receipt_bd_buf = b_d_port;
                 self.port_receipt_u_buf = u_port;
@@ -2629,7 +3080,7 @@ impl ThermalSolver {
         self.integrate_inner(ports, env, out, control)
     }
 
-    // ── Design-day autosizing (T-0192) ──────────────────────────────────────────
+    // ── Design-day autosizing ───────────────────────────────────────────────────
 
     /// Run a design-day simulation for heating equipment sizing.
     ///
@@ -2779,45 +3230,11 @@ impl ThermalSolver {
         // loop's local state without mutating the live solver. The design day
         // has zero infiltration and no ventilation variant, so the projection
         // uses the base model with any exterior-LWR column couplings.
-        let mut work = self.clone();
-        work.raw_coupling_buf.clear();
-        work.coupling_buf.clear();
-        work.last_coupling.clear();
-        work.lwr_coupling_buf.clear();
-        work.skin_damping_buf.clear();
-        work.infiltration_buf.clear();
-        work.diag_coupling_buf.clear();
-        work.last_diag_coupling = None;
-        // Design-day sizing retains the frozen-film operator; the runtime's
-        // experimental PerStepTarp correction is not part of this path.
-        work.config.film_coefficient_model = FilmCoefficientModel::AshraeSimple;
-        work.active_flow_model = None;
-        work.woodbury_factorization_valid = false;
-        work.invalidate_shared_prefix();
+        let mut work = self.prepare_design_day_work_clone();
         // Derive one deterministic window order for the whole sizing run so
         // floating-point accumulation does not depend on HashMap iteration.
         let mut window_ids: Vec<u32> = self.config.window_properties.keys().copied().collect();
         window_ids.sort_unstable();
-
-        // The shared iterative LWR path reads irradiance through these slots.
-        // Use a compact design-day vector containing only iterative opaque
-        // surfaces, in configuration order; other branches do not read it.
-        let mut iterative_solar_slot = 0;
-        for (info, prep) in work
-            .config
-            .exterior_surfaces
-            .iter()
-            .zip(work.prepared_exterior_surfaces.iter_mut())
-        {
-            if info.boundary_category != Some(super::config::BoundaryCategory::Window)
-                && info.rad_frac > 0.0
-            {
-                prep.set_irr_slot(Some(iterative_solar_slot));
-                iterative_solar_slot += 1;
-            } else {
-                prep.set_irr_slot(None);
-            }
-        }
 
         // Precompute the 24 hourly solar input deltas and iterative-surface
         // irradiance once before stepping: solar position and irradiance on

@@ -133,7 +133,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   through the discrete operator. Infiltration, natural ventilation, the
   scheduled-ventilation residual, and the linearized exterior longwave
   conductance of `rad_frac == 0` surfaces ride `ColumnCoupling` records
-  applied through a full-column Woodbury exact zero-order-hold operator,
+  applied through a full-column Woodbury exponential-backward-Euler operator,
   replacing the zone air row's post-step diagonal blend that left every
   surface row integrating against a partially coupled air node within the
   step. The zone air balance closes to `zone_air_balance_residual_w < 1e-10

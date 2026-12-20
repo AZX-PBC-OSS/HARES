@@ -34,13 +34,15 @@
 //! boundary-conduction time-constant ratio), and the solver publishes the
 //! explained gap as the port input total minus the receipt, beside the
 //! receipt. The reconciliation pins the exact residual (meters minus
-//! receipt minus the gap) to zero, and bounds the gap itself at 8 percent
-//! of the metered delivery. A dropped or duplicated port entry in the
-//! input mapping moves the exact residual by its whole share and fails at
-//! once; a dropped or duplicated input-matrix column moves the gap by that
-//! column's whole share and fails the scale pin when the share exceeds the
-//! bound. A change smaller than the bound is indistinguishable from the
-//! physical within-step conduction the scale pin admits, by construction.
+//! receipt minus the gap) to zero, and bounds the uncoupled conduction
+//! account (meters minus `port_receipt_uncoupled_w`) at 5 percent of the
+//! metered delivery. A dropped or duplicated port entry in the input
+//! mapping moves the exact residual by its whole share and fails at once;
+//! a dropped or duplicated input-matrix column moves the uncoupled account
+//! by that column's whole share and fails the 5 percent scale pin when the
+//! share exceeds the bound. A change smaller than the bound is
+//! indistinguishable from the physical within-step conduction the scale pin
+//! admits, by construction.
 //!
 //! The short-wave pass's glazing back-out is the second explained part.
 //! The pass pools the port's visible gain with the transmitted diffuse
@@ -186,15 +188,12 @@ impl DeliveredBaseline {
 ///   pinned twice: the exact residual (meters minus receipt minus the
 ///   explained gap, the port input total minus the receipt plus the
 ///   short-wave glazing back-out) must be zero to the products' float
-///   rounding, and the explained gap itself must stay within the physical
-///   scale the column shape admits (the `(1 − e^{−x})/x` storage share
-///   bounds each column's within-step loss at `x/2`, plus the coupling
-///   damping on a coupled step; the bound here is 8 percent of the
-///   metered delivery, above the measured 5.4 percent). A dropped or
-///   duplicated port entry in the input mapping moves the exact residual
-///   by its whole share; a dropped or duplicated input-matrix column
-///   moves the gap by that column's whole share and fails the scale pin
-///   when the share exceeds the bound.
+///   rounding, and the uncoupled conduction account (meters minus the
+///   uncoupled `B_d` receipt) must stay within 5 percent of the metered
+///   delivery. The coupled receipt's own within-step coupling loss is
+///   checked exactly by the residual pin and the coupling-loss identities in
+///   `solver_energy_conservation`, leaving the 5 percent bound to catch a
+///   dropped or duplicated input-matrix column without fitted margin.
 /// - the end-uses' assignment: the per-zone rows' delivered deltas against
 ///   the system row's (the zones' own wiring closing on the system's).
 ///
@@ -214,6 +213,7 @@ fn step_and_reconcile(
     let closure = &dwelling.health().energy_closure;
     let metered_wh = closure.system.delivered_end_use_wh - baseline.system;
     let receipt_wh = dwelling.thermal_solver().port_receipt_w() * dt_s / 3600.0;
+    let uncoupled_receipt_wh = dwelling.thermal_solver().port_receipt_uncoupled_w() * dt_s / 3600.0;
     let gap_wh = dwelling.thermal_solver().port_receipt_gap_w() * dt_s / 3600.0;
     close_pair(
         metered_wh - receipt_wh,
@@ -221,11 +221,11 @@ fn step_and_reconcile(
         &format!("step {step}: the meters-minus-receipt gap against its explained gap"),
         failures,
     );
-    if (metered_wh - receipt_wh).abs() > 1e-9 + 0.08 * metered_wh.abs() {
+    if (metered_wh - uncoupled_receipt_wh).abs() > 1e-9 + 0.05 * metered_wh.abs() {
         failures.push(format!(
-            "step {step}: the meters-minus-receipt gap {} Wh exceeds the physical \
-             within-step conduction scale (8% of the metered {metered_wh} Wh)",
-            metered_wh - receipt_wh
+            "step {step}: the meters-minus-uncoupled-receipt gap {} Wh exceeds the physical \
+             within-step conduction scale (5% of the metered {metered_wh} Wh)",
+            metered_wh - uncoupled_receipt_wh
         ));
     }
 

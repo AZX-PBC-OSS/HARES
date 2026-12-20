@@ -816,6 +816,8 @@ def _resolved_parameters(dwelling, name: str) -> dict[str, object]:
 class TestTwoStageMultiResolution:
     DURATION_S = 6 * 3600
     HEATING_START = "2019-01-01T00:00:00"
+    # Mid-afternoon local start keeps the 6-hour cooling window on the July
+    # design peak so the two-stage cooler reaches its high stage.
     COOLING_START = "2019-07-15T16:00:00"
 
     @pytest.mark.parametrize(

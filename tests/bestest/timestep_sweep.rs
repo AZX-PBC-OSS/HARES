@@ -1,5 +1,5 @@
-//! Timestep-sweep invariance: the free-float envelope's response converges
-//! monotonically as the timestep shrinks (3600 -> 900 -> 300 -> 60 s).
+//! Timestep-sweep invariance: the envelope's response converges as the
+//! timestep shrinks (3600 -> 900 -> 300 -> 60 s).
 //!
 //! The envelope's RC discretization is exact in space for the assembled
 //! network and first-order in time through the ZOH stepping, so the
@@ -12,15 +12,17 @@
 //! sub-step, a schedule phase slip, a missing interpolation) breaks the
 //! direction or blows the bound long before a band check would see it.
 //!
-//! Vehicle: Case 600FF (free float, no HVAC) over two simulated fortnights
-//! of the fixture's Denver weather: the winter fortnight (the coldest
-//! floor of the year, the heating-side response) and the summer fortnight
-//! around the free-float peak (the cooling-side response). Free float is
-//! the sensitive vehicle: no thermostat dispatch masks an integration
-//! defect, and the zone temperature is the direct output.
+//! Vehicles: Case 600FF (free float, no HVAC) over two simulated fortnights
+//! of the fixture's Denver weather, measuring the zone temperature extremes
+//! and mean; and the conditioned BESTEST cases 600, 640, 900, 920, and 900FF
+//! over 14-day seasonal windows, measuring delivered heating and cooling
+//! energy (and 900FF's free-float minimum). Free float is the sensitive
+//! vehicle for temperature: no thermostat dispatch masks an integration
+//! defect. Conditioned energy catches the thermostat-timing and load
+//! integration drift on the moved rows directly.
 //!
-//! Fixture-sized by construction: two 14-day windows per timestep, no
-//! annual runs, and no dwelling fleet (one dwelling per run).
+//! Fixture-sized by construction: 14-day windows per timestep, no annual
+//! runs, and no dwelling fleet (one dwelling per run).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,14 +34,15 @@ use hares_core::Dwelling;
 mod denver_offset;
 use denver_offset::denver_offset;
 
-/// The fixture the sweep rides. The template's EPW path is relative to the
-/// fixture file; the rewritten copies live in a temp directory one level
-/// deeper, so the path is fixed to the project root the same way
-/// `tests/warmup_regression.rs` fixes it.
-fn template_toml() -> String {
+/// Loads one BESTEST fixture as the sweep template. The template's EPW path
+/// is relative to the fixture file; the rewritten copies live in a temp
+/// directory one level deeper, so the path is fixed to the project root the
+/// same way `tests/warmup_regression.rs` fixes it.
+fn template_toml(fixture: &str) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let original = fs::read_to_string(root.join("tests/fixtures/bestest/600ff.toml"))
-        .expect("600ff.toml must be readable");
+    let path = root.join(format!("tests/fixtures/bestest/{fixture}.toml"));
+    let original = fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("{} must be readable: {err}", path.display()));
     let epw_abs = root
         .join("data/examples/USA_CO_Denver.epw")
         .canonicalize()
@@ -50,7 +53,7 @@ fn template_toml() -> String {
     )
 }
 
-/// One sweep run's TOML: the 600FF template with the window's start, length
+/// One sweep run's TOML: the fixture template with the window's start, length
 /// and timestep rewritten. The start times are the fixture's own year
 /// (2024): the winter fortnight opens on the year's coldest floor (January
 /// 6, mid-January's cold snap building), the summer fortnight opens two
@@ -83,18 +86,20 @@ fn window_toml(
     tmp
 }
 
-/// The free-float fortnight's metrics: the zone temperature extremes and
-/// the mean over the window (the mean is the integrated response the sweep
-/// converges on; the extremes are the free-float band's own metrics).
+/// The fortnight's metrics: the zone temperature extremes and mean over the
+/// window, plus delivered heating and cooling energy for conditioned cases.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct WindowResponse {
     peak_temp_c: f64,
     min_temp_c: f64,
     mean_temp_c: f64,
+    heating_kwh: f64,
+    cooling_kwh: f64,
 }
 
 fn run_window(template: &str, start_time: &str, time_res_s: u64) -> WindowResponse {
     let duration_s = 14 * 86_400;
+    let dt_hours = time_res_s as f64 / 3600.0;
     let toml = window_toml(template, start_time, duration_s, time_res_s);
     let mut dwelling = Dwelling::from_toml_config_with_reports(toml.path(), Some(Vec::new()))
         .unwrap_or_else(|err| panic!("the {time_res_s} s window builds: {err}"));
@@ -103,6 +108,8 @@ fn run_window(template: &str, start_time: &str, time_res_s: u64) -> WindowRespon
     let mut min = f64::INFINITY;
     let mut sum = 0.0_f64;
     let mut samples = 0_usize;
+    let mut heating_kwh = 0.0_f64;
+    let mut cooling_kwh = 0.0_f64;
     for _ in 0..steps {
         let step = dwelling
             .step()
@@ -113,61 +120,73 @@ fn run_window(template: &str, start_time: &str, time_res_s: u64) -> WindowRespon
             sum += temp_c;
             samples += 1;
         }
+        heating_kwh += step.hvac_heating_w / 1000.0 * dt_hours;
+        cooling_kwh += step.hvac_cooling_w / 1000.0 * dt_hours;
     }
     WindowResponse {
         peak_temp_c: peak,
         min_temp_c: min,
         mean_temp_c: sum / samples.max(1) as f64,
+        heating_kwh,
+        cooling_kwh,
     }
 }
 
 /// The sweep's convergence rule, one unified form for every metric:
 /// EITHER the sequence is strictly monotone (the ZOH phase bias's
 /// direction, held across refinements) OR the whole sweep's drift stays
-/// within 5 percent of the 60 s limit (the input-representation bound:
-/// the hourly weather record held flat versus interpolated moves the
+/// within 5 percent of the finest-timestep limit (the input-representation
+/// bound: the hourly weather record held flat versus interpolated moves the
 /// response by no more than that on a converged fixture). A wiring or
-/// integration defect satisfies neither: it oscillates across
-/// refinements or moves the response past the bound.
+/// integration defect satisfies neither: it oscillates across refinements or
+/// moves the response past the bound.
 ///
 /// The 5 percent derivation: the ZOH stepping's discretization error is
 /// O(dt) in the response, and the input-representation difference (flat
 /// hold versus midpoint interpolation of the same hourly file) moves the
-/// free-float fortnight's response by single-digit percent at these
-/// sizes; 5 percent of the 60 s metric bounds that with headroom while a
-/// mis-wired coupling (the Task 1.8 witness class moves a response 2x)
-/// fails it by an order of magnitude.
-fn assert_converges(metric: &str, values: [f64; 4]) {
-    let dir_1 = values[1] - values[0];
-    let dir_2 = values[2] - values[1];
-    let dir_3 = values[3] - values[2];
-    let strictly_monotone = dir_1 * dir_2 > 0.0 && dir_2 * dir_3 > 0.0;
-    let limit = values[3].abs().max(1e-9);
-    // The fallback bounds EVERY refinement against the 60 s limit, not just
+/// fortnight's response by single-digit percent at these sizes; 5 percent of
+/// the finest metric bounds that with headroom while a mis-wired coupling
+/// (the Task 1.8 witness class moves a response 2x) fails it by an order of
+/// magnitude.
+///
+/// `min_fine_abs` guards against a vacuous sweep: every energy metric must
+/// have a material fine-timestep value (> 1 kWh) so a zero-load window cannot
+/// pass by converging on zero.
+fn assert_converges(metric: &str, values: &[f64], min_fine_abs: f64) {
+    assert!(
+        values.len() >= 3,
+        "{metric}: the timestep sweep needs at least three points"
+    );
+    let fine = *values.last().expect("at least three points");
+    assert!(
+        fine.abs() > min_fine_abs,
+        "{metric}: the finest-timestep value {fine} must exceed the material floor \
+         {min_fine_abs}"
+    );
+    let directions: Vec<f64> = values.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    let strictly_monotone = directions.windows(2).all(|pair| pair[0] * pair[1] > 0.0);
+    let limit = fine.abs().max(1e-9);
+    // The fallback bounds EVERY refinement against the finest limit, not just
     // the coarse endpoint: a defect confined to one interior timestep must
     // fail even when the two ends agree.
-    let drift = values[..3]
+    let drift = values[..values.len() - 1]
         .iter()
-        .map(|v| (v - values[3]).abs())
+        .map(|v| (v - fine).abs())
         .fold(0.0_f64, f64::max);
     let drift_ok = drift <= 0.05 * limit;
+    let sweep = values
+        .iter()
+        .map(|v| format!("{v:.6}"))
+        .collect::<Vec<_>>()
+        .join(" -> ");
     assert!(
         strictly_monotone || drift_ok,
         "{metric} must converge over the timestep sweep (strictly monotone, \
-         or every refinement within 5 percent of the 60 s limit): 3600 s {}, \
-         900 s {}, 300 s {}, 60 s {}, drift {:.6}",
-        values[0],
-        values[1],
-        values[2],
-        values[3],
-        drift
+         or every refinement within 5 percent of the finest limit): {sweep}, \
+         drift {drift:.6}"
     );
     eprintln!(
-        "[sweep] {metric}: {:.6} -> {:.6} -> {:.6} -> {:.6} ({})",
-        values[0],
-        values[1],
-        values[2],
-        values[3],
+        "[sweep] {metric}: {sweep} ({})",
         if strictly_monotone {
             "monotone".to_string()
         } else {
@@ -184,14 +203,14 @@ fn assert_converges(metric: &str, values: [f64; 4]) {
 #[test]
 #[should_panic(expected = "must converge over the timestep sweep")]
 fn an_interior_timestep_that_departs_from_the_fine_limit_breaks_the_predicate() {
-    assert_converges("witness", [10.0, 100.0, -100.0, 10.0]);
+    assert_converges("witness", &[10.0, 100.0, -100.0, 10.0], 0.0);
 }
 
 /// The winter fortnight's free-float response converges over the sweep,
 /// on every metric.
 #[test]
 fn the_winter_fortnight_converges_monotonically_over_the_sweep() {
-    let template = template_toml();
+    let template = template_toml("600ff");
     let mut peak = [0.0_f64; 4];
     let mut min = [0.0_f64; 4];
     let mut mean = [0.0_f64; 4];
@@ -201,16 +220,16 @@ fn the_winter_fortnight_converges_monotonically_over_the_sweep() {
         min[i] = r.min_temp_c;
         mean[i] = r.mean_temp_c;
     }
-    assert_converges("winter peak zone temperature", peak);
-    assert_converges("winter minimum zone temperature", min);
-    assert_converges("winter mean zone temperature", mean);
+    assert_converges("winter peak zone temperature", &peak, 0.0);
+    assert_converges("winter minimum zone temperature", &min, 0.0);
+    assert_converges("winter mean zone temperature", &mean, 0.0);
 }
 
 /// The summer fortnight's free-float response (the window whose peak the
 /// 600FF band pins) converges monotonically over the sweep, on every metric.
 #[test]
 fn the_summer_fortnight_converges_monotonically_over_the_sweep() {
-    let template = template_toml();
+    let template = template_toml("600ff");
     let mut peak = [0.0_f64; 4];
     let mut min = [0.0_f64; 4];
     let mut mean = [0.0_f64; 4];
@@ -220,9 +239,9 @@ fn the_summer_fortnight_converges_monotonically_over_the_sweep() {
         min[i] = r.min_temp_c;
         mean[i] = r.mean_temp_c;
     }
-    assert_converges("summer peak zone temperature", peak);
-    assert_converges("summer minimum zone temperature", min);
-    assert_converges("summer mean zone temperature", mean);
+    assert_converges("summer peak zone temperature", &peak, 0.0);
+    assert_converges("summer minimum zone temperature", &min, 0.0);
+    assert_converges("summer mean zone temperature", &mean, 0.0);
 }
 
 /// Coarse-timestep convergence on a committed conditioned dwelling: the
@@ -231,8 +250,9 @@ fn the_summer_fortnight_converges_monotonically_over_the_sweep() {
 /// three-day summer cooling window at 3600 s and at 300 s. The 300 s run
 /// reads a zero-order hold of the same hourly weather record, so both
 /// timesteps see identical boundary forcing. The legacy diagonal coupling
-/// contracted the hourly thermal load by 8.5 to 11.5 percent; the
-/// full-column Woodbury operator keeps the drift within 2 percent.
+/// contracted the hourly thermal load by 17.1 percent heating and 4.5 percent
+/// cooling for this fixture; the full-column Woodbury operator keeps the
+/// drift within 2 percent.
 const RESSTOCK_HPXML: &str = "data/examples/bldg0112631-up00.xml";
 const RESSTOCK_SCHEDULE: &str = "data/examples/bldg0112631_schedule.csv";
 const RESSTOCK_WEATHER: &str = "tests/fixtures/parity/resstock_bldg0112631_24h/weather.epw";
@@ -368,4 +388,61 @@ fn the_conditioned_resstock_summer_cooling_load_converges() {
     let hourly = run_conditioned_window(&source, 3600, (2019, 7, 15, 0), 72);
     let fine = run_conditioned_window(held.path(), 300, (2019, 7, 15, 0), 72);
     assert_load_drift_within("summer cooling", hourly.cooling_kwh, fine.cooling_kwh);
+}
+
+fn sweep_conditioned_energy(
+    fixture: &str,
+    start_time: &str,
+    metric: &str,
+    extract: impl Fn(&WindowResponse) -> f64,
+) {
+    let template = template_toml(fixture);
+    let mut values = [0.0_f64; 3];
+    for (i, dt) in [3600_u64, 900, 300].iter().enumerate() {
+        let response = run_window(&template, start_time, *dt);
+        values[i] = extract(&response);
+    }
+    assert_converges(&format!("case {fixture} {metric}"), &values, 1.0);
+}
+
+const WINTER_START: &str = "2024-01-06T00:00:00-07:00";
+const SUMMER_START: &str = "2024-07-01T00:00:00-07:00";
+
+#[test]
+fn case_600_heating_and_cooling_energy_converge_over_the_sweep() {
+    sweep_conditioned_energy("600", WINTER_START, "heating energy", |r| r.heating_kwh);
+    sweep_conditioned_energy("600", SUMMER_START, "cooling energy", |r| r.cooling_kwh);
+}
+
+#[test]
+fn case_640_heating_energy_converges_over_the_sweep() {
+    sweep_conditioned_energy("640", WINTER_START, "heating energy", |r| r.heating_kwh);
+}
+
+#[test]
+fn case_900_heating_and_cooling_energy_converge_over_the_sweep() {
+    sweep_conditioned_energy("900", WINTER_START, "heating energy", |r| r.heating_kwh);
+    sweep_conditioned_energy("900", SUMMER_START, "cooling energy", |r| r.cooling_kwh);
+}
+
+#[test]
+fn case_920_heating_energy_converges_over_the_sweep() {
+    sweep_conditioned_energy("920", WINTER_START, "heating energy", |r| r.heating_kwh);
+}
+
+#[test]
+fn case_900ff_minimum_temperature_converges_over_the_sweep() {
+    let template = template_toml("900ff");
+    let mut peak = [0.0_f64; 4];
+    let mut min = [0.0_f64; 4];
+    let mut mean = [0.0_f64; 4];
+    for (i, dt) in [3600_u64, 900, 300, 60].iter().enumerate() {
+        let response = run_window(&template, WINTER_START, *dt);
+        peak[i] = response.peak_temp_c;
+        min[i] = response.min_temp_c;
+        mean[i] = response.mean_temp_c;
+    }
+    assert_converges("case 900FF winter minimum zone temperature", &min, 0.0);
+    assert_converges("case 900FF winter peak zone temperature", &peak, 0.0);
+    assert_converges("case 900FF winter mean zone temperature", &mean, 0.0);
 }

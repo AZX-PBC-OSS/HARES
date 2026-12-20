@@ -624,7 +624,7 @@ impl ThermalSolver {
                 self.last_diag_coupling = None;
             }
         }
-        self.woodbury_factorization_valid = false;
+        self.invalidate_woodbury_factorization();
         self.exterior_surface_temps
             .copy_from_slice(&snap.lwr_t_prev_c);
         for (live, saved) in self
