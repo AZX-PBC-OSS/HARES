@@ -49,17 +49,20 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   and `-F dst` runs.
 
 - Changed: active remote demand-response dispatch gates explicitly
-  not-addressable HVAC units. Named validation and named dispatch fail closed
-  on active curtailment (a level other than `Normal` with non-zero duration),
-  while `DRLevel::Normal` and zero duration always pass the addressability
-  gate as releases on equipment that otherwise supports the signal, and legacy
-  unspecified controllers keep accepting demand response.
+  not-addressable HVAC units. Active curtailment is any demand-response signal
+  resolving to a level other than `Normal`, where an absent duration is
+  indefinite and gated on explicitly not-addressable units; named validation
+  and named dispatch fail closed on active curtailment. On equipment that
+  otherwise supports the signal, only `DRLevel::Normal` or a zero duration
+  passes the addressability gate as a release, while negative durations still
+  fail numeric validation, and legacy unspecified controllers keep accepting
+  demand response.
   A statically supported, numerically valid broadcast `ByEndUse` active
   demand-response signal skips each explicitly not-addressable HVAC unit as
   structured expected non-delivery, without a warning, without incrementing
   `RunHealth.rejected_control_signals`, and without blocking a later
-  lower-priority local comfort control, counting the skips in the transient
-  `dr_non_addressable_signals` per-step field. Live controller mutation
+  lower-priority local comfort control, counting each skipped matched unit in
+  the transient `dr_non_addressable_signals` per-step field. Live controller mutation
   changes only metadata and, when named, the configured switching band: solver
   state, RNG, clock, schedules, setpoints, event bands, timers and active
   demand-response state are untouched, and toggling smart connectivity or

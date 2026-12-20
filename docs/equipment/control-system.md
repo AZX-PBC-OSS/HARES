@@ -62,10 +62,11 @@ cross-pass priority ledger (so a later
 lower-priority local control still reaches it), and increments the transient
 per-step `DwellingTelemetry.dr_non_addressable_signals` count (also exposed as
 `dr_non_addressable_signals` and per-equipment `remote_dr_addressable[Name]`
-observation channels). Unvalidated named `ByName` dispatch to such a unit
-remains an explicit rejection with a warning, while addressability always
-permits an effective `Normal` release on equipment that otherwise supports
-the signal.
+observation channels). Queued unvalidated named `ByName` dispatch to such a
+unit remains an explicit rejection with a warning (and named validation fails
+closed with `HaresError::Control`), while the remote DR addressability gate
+always permits an effective `Normal` release on equipment that otherwise
+supports the signal.
 
 ### Dwelling API
 

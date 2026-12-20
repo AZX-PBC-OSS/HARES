@@ -5537,20 +5537,29 @@ preserving `Addressable` on equipment that lacks
 `ControlCapabilities::DEMAND_RESPONSE` (including `IdealHvac`) fails closed,
 so an all-HVAC update over a mixed roster rejects atomically before any unit
 changes. `deadband_precision_c` is the existing configured thermostat
-hysteresis, not the active event band: its candidate must be finite and
-non-negative, pass the class band range, and satisfy the live
-`ThermostatConfig::min_setpoint_gap_c()` on the current scheduled pair.
+hysteresis, not the active event band: any supplied value must be finite and
+non-negative. When an update actually changes the configured band, the
+candidate must pass the thermostat class band range and satisfy the required
+setpoint gap on the current scheduled pair: cycling units enforce the live
+analytical minimum `ThermostatConfig::min_setpoint_gap_c()`, whereas
+`IdealHvac` establishes explicit-band provenance on a configured-band
+transition and enforces the full candidate band as the required setpoint gap
+(matching an explicitly configured `deadband_c`, and persisting that provenance
+across checkpoints). Naming a `deadband_precision_c` equal to the current
+configured band is not a band transition: it skips the band-transition gap
+check and preserves an `IdealHvac` unit's implicit analytical provenance even
+when another capability field changes in the same update, and an update whose
+resolved controller already matches the current state is a no-op returning
+false or zero without recording a replay blocker.
 Explicit event bands persist in `RuntimeSetpointOverride.deadband_c`, survive
 a configured-band update, and release back to the new configured baseline.
 Live controller mutations apply no physics or state perturbation: thermal and
 electrical solver state, RNG, clock, schedule cursors, static and runtime
 setpoints, active event bands, cycle and lockout timers, and active
 demand-response state are untouched, and toggling smart connectivity or wiring
-never changes the switching band. Empty updates and no-op updates are handled
-explicitly: an empty update is rejected, a valid update already matching the
-current controller returns false or zero and records no replay blocker, and an
-effective change refreshes the resolved-model entry and records the
-equipment-changed replay blocker once.
+never changes the switching band. Empty updates are rejected, and an effective
+change refreshes the resolved-model entry and records the equipment-changed
+replay blocker once.
 
 Remote demand-response addressability is enforced by one shared equipment
 gate called from both `validate_signal` and `apply_control` after the static
@@ -5586,14 +5595,3 @@ ideal HVAC `3 -> 4`. The global `CHECKPOINT_VERSION` stays `36` and no
 `Equipment::resolved_parameters()` entry changes. Every pre-existing fixture
 used by the golden manifests resolves to unspecified controller metadata,
 leaving those manifests 0-ULP unchanged in both the default and `-F dst` runs.
-
-Pinning tests live in `crates/hares-types/src/hvac_controller.rs`
-(connectivity transition matrix, update validation, postcard round trip),
-`crates/hares-equipment/src/hvac/` (configured/event band provenance,
-release, gap validation, simple-heating DR expiration, validate-before-mutate
-checkpoint restore across all six state structs), `crates/hares-input`'s
-`connected_device_tests.rs` (HPXML element matrix and fail-closed parse
-errors), `crates/hares-core/src/dwelling/controller.rs`,
-`crates/hares-core/tests/{resolved_model,blueprint_validate,checkpoint_resume,setpoint_override,thermostat_band,dr_event_compliance,dispatch_ordering_regressions,observation_alloc,named_control_wiring_regressions,replay}.rs`,
-and the Python owning-module tests in
-`tests/python/{test_py_equipment_mutation,test_resolved_model,test_blueprint_validate,test_py_control,test_py_dwelling,test_checkpoint_resume,test_py_public_api,test_gym_env}.py`.

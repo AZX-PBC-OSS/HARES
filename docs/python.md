@@ -620,7 +620,9 @@ changed = dw.update_der(
 
 `Dwelling.resolved_model()` and `DwellingBlueprint.validate()` both
 return the same resolved-model dict shape, including every equipment entry's
-`inverter_capacity_va` and `der_1547` read-back. `inverter_capacity_va`
+`inverter_capacity_va`, `der_1547`, and `hvac_controller` read-backs (see
+[HVAC controller capabilities and demand response](#hvac-controller-capabilities-and-demand-response)
+for `hvac_controller`). `inverter_capacity_va`
 reports the live apparent-power rating in VA for `PV`, `Battery`, and `EV`
 (including unidirectional EVs, which always report their live EVSE
 `charger_capacity_va` and allow rating updates via `update_der`; it is not a
@@ -630,8 +632,8 @@ unidirectional EV). The live grid-code read-back carries `grid_code`,
 `technology` (`"non_synchronous"` or `"energy_storage"`), `inverter_priority`
 and the resolved `volt_var` and `volt_watt` curves. The strict TypedDicts
 `VoltVarSettings`, `VoltWattSettings`, `VoltVarCurveDict`, `VoltWattCurveDict`,
-`ResolvedDer1547Dict`, `ResolvedParameterDict` and `ResolvedEquipmentDict`
-are exported from `hares`.
+`ResolvedDer1547Dict`, `ResolvedHvacControllerDict`, `ResolvedParameterDict`,
+and `ResolvedEquipmentDict` are exported from `hares`.
 
 ## HVAC controller capabilities and demand response
 
@@ -685,7 +687,11 @@ dw.update_hvac_controller(
 dw.update_all_hvac_controllers(line_voltage_controller=True)  # -> changed count
 ```
 
-Omitted keywords leave that capability unchanged. An empty update is
+Omitted keywords leave that capability unchanged. `update_hvac_controller(name, ...)`
+targets only the single named equipment entry: paired heat-pump heating and
+cooling entries (such as `"ASHP Heater"` and `"ASHP Cooler"`) are independent
+entries, so update each name explicitly or use `update_all_hvac_controllers`
+when both axes should change together. An empty update is
 rejected; a valid update that already matches the controller returns `False`
 or `0` without recording a replay blocker; an effective change refreshes the
 affected `resolved_model()` entries and records the equipment-changed replay
@@ -709,19 +715,21 @@ event band, timers or active demand-response state, and toggling smart or
 wiring never changes the configured band.
 
 Remote demand-response addressability gates only `ControlSignal.demand_response`.
-An active event (a level other than `Normal` with a non-zero duration) is
-refused when sent by name to an explicitly `NotAddressable` unit:
-`Dwelling.validate_control` returns `False` and `Dwelling.apply_control`
-raises `ValueError`. On equipment that otherwise supports the signal,
-`DRLevel.Normal` and a zero duration always pass the addressability gate as a
-release, and legacy units with `remote_dr_addressable=None` continue to
-accept demand response. A statically supported, numerically valid broadcast
-queued with `Dwelling.queue_end_use_control(end_use, signal)` treats each
-matched explicitly not-addressable HVAC unit as expected non-delivery: it
-skips the signal without a warning, without incrementing
-`RunHealth.rejected_control_signals`,
-and without blocking a later lower-priority local control; the number skipped
-in the step is exposed as `Telemetry.dr_non_addressable_signals`.
+Active curtailment is any demand-response signal resolving to a level other than
+`DRLevel.Normal`: omitting `duration_s` (`duration_s=None`, the default) is an
+indefinite active event and is gated on explicitly `NotAddressable` units. When
+sent by name to an explicitly `NotAddressable` unit, active curtailment is
+refused: `Dwelling.validate_control` returns `False` and `Dwelling.apply_control`
+raises `ValueError`. On equipment that otherwise supports the signal, only
+`DRLevel.Normal` or a zero duration (`duration_s=0.0`) passes the addressability
+gate as a release, while negative durations still fail numeric validation.
+Legacy units with `remote_dr_addressable=None` continue to accept demand
+response. A statically supported, numerically valid broadcast queued with
+`Dwelling.queue_end_use_control(end_use, signal)` treats each matched explicitly
+not-addressable HVAC unit as expected non-delivery: it skips the unit without a
+warning, without incrementing `RunHealth.rejected_control_signals`, and without
+blocking a later lower-priority local control; the number of matched units
+skipped in the step is exposed as `Telemetry.dr_non_addressable_signals`.
 `Telemetry.equipment()` returns a strict `TelemetryEquipmentDict` whose
 `remote_dr_addressable` list aligns with `names`: `1.0` for an addressable
 controller, `0.0` for an explicitly not-addressable one, and `NaN` for

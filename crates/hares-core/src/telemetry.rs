@@ -124,10 +124,11 @@ pub struct DwellingTelemetry {
     /// addressable, and `NaN` for unspecified HVAC metadata and non-HVAC
     /// equipment.
     pub equipment_remote_dr_addressable: Vec<f64>,
-    /// Number of broadcast `ByEndUse` active demand-response signals skipped
-    /// this step as structured expected non-delivery because the matched HVAC
-    /// unit is explicitly not remote demand-response addressable. Transient
-    /// per-step state: reset at assembly, on restore, and every step.
+    /// Number of matched HVAC units skipped this step during broadcast
+    /// `ByEndUse` active demand-response dispatch as structured expected
+    /// non-delivery because the unit is explicitly not remote demand-response
+    /// addressable. Transient per-step state: reset at assembly, on warm-up
+    /// restore, on checkpoint restore, and every step.
     pub dr_non_addressable_signals: f64,
     pub setpoint_heat_c: Vec<f64>,
     pub setpoint_cool_c: Vec<f64>,

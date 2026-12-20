@@ -1546,10 +1546,10 @@ class Telemetry:
     def actors(self) -> dict[str, Any]: ...
     @property
     def dr_non_addressable_signals(self) -> float:
-        """The transient per-step count of active broadcast demand-response
-        signals skipped because the matched HVAC unit is explicitly not
-        remote DR addressable. Resets on assembly, checkpoint restore, and
-        each step."""
+        """The transient per-step count of matched HVAC units skipped during
+        broadcast active demand-response dispatch because the unit is not
+        remote DR addressable. Resets on assembly, warm-up restore, checkpoint
+        restore, and each step."""
         ...
     @property
     def timestep_index(self) -> int: ...

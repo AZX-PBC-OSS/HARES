@@ -766,7 +766,8 @@ class ResolvedHvacControllerDict(TypedDict):
     ``line_voltage_controller`` is ``True`` for a line-voltage controller,
     ``False`` for low voltage and ``None`` when unspecified;
     ``remote_dr_addressable`` is ``True`` when addressable, ``False`` when
-    explicitly not addressable and ``None`` when unspecified; and
+    not addressable (explicitly or via a conventional thermostat), and ``None``
+    when unspecified; and
     ``deadband_precision_c`` is the configured switching band in degrees
     Celsius, not the active event band.
     """
