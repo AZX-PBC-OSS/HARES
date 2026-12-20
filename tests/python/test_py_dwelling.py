@@ -929,3 +929,66 @@ class TestRuntimeMultipliers:
         dw = bp.build()
         dw.initialize()
         assert dw.usage_group_targets("@plug_loads") == []
+
+
+class TestHvacControllerTelemetry:
+    def test_telemetry_equipment_reports_remote_dr_addressability(self):
+        from typing import get_type_hints
+
+        from conftest import make_dwelling
+
+        from hares._hares_types import TelemetryEquipmentDict
+
+        dw = make_dwelling(duration_s=300, time_res_s=60)
+        dw.update_hvac_controller("Gas Furnace", remote_dr_addressable=True)
+        dw.update_hvac_controller("Air Conditioner", remote_dr_addressable=False)
+        dw.step()
+
+        telemetry = dw.telemetry()
+        assert isinstance(telemetry.dr_non_addressable_signals, float)
+        assert telemetry.dr_non_addressable_signals == 0.0
+        equipment = telemetry.equipment()
+        assert set(equipment) == set(get_type_hints(TelemetryEquipmentDict))
+        remote = equipment["remote_dr_addressable"]
+        assert len(remote) == len(equipment["names"])
+        by_name = dict(zip(equipment["names"], remote, strict=True))
+        assert by_name["Gas Furnace"] == 1.0
+        assert by_name["Air Conditioner"] == 0.0
+        assert math.isnan(by_name["Electric Resistance Water Heater"])
+
+    def test_observation_plan_parity_for_dr_addressability_channels(self):
+        import struct
+        from array import array
+
+        from conftest import make_dwelling
+
+        from hares import ControlSignal, DRLevel, EndUse
+
+        dw = make_dwelling(duration_s=300, time_res_s=60)
+        dw.update_hvac_controller("Gas Furnace", remote_dr_addressable=True)
+        dw.update_hvac_controller("Air Conditioner", remote_dr_addressable=False)
+        dw.queue_end_use_control(
+            EndUse.HVAC_COOLING,
+            ControlSignal.demand_response(DRLevel.High, duration_s=3600.0),
+        )
+        dw.step()
+
+        telemetry = dw.telemetry()
+        equipment = telemetry.equipment()
+        names = equipment["names"]
+        remote = equipment["remote_dr_addressable"]
+        fields = ["dr_non_addressable_signals"] + [
+            f"remote_dr_addressable[{name}]" for name in names
+        ]
+        plan = dw.observation_plan(fields)
+        observed = array("d", [0.0] * len(fields))
+        dw.observe_into(plan, observed)
+
+        expected = [telemetry.dr_non_addressable_signals, *remote]
+        assert expected[0] == 1.0
+        for field, observed_value, expected_value in zip(
+            fields, observed, expected, strict=True
+        ):
+            assert struct.pack("<d", observed_value) == struct.pack(
+                "<d", expected_value
+            ), field

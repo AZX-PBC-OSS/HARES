@@ -1462,3 +1462,123 @@ class TestRemovedControlSignalKeywords:
         body = {"type": "PowerSetpoint", "active_power_kw": 1.0}
         with pytest.raises((TypeError, ValueError), match="active_power_w"):  # pyright: ignore[reportCallIssue]
             ControlSignal.from_dict(body)  # pyright: ignore[reportCallIssue]
+
+
+class TestDemandResponseAddressability:
+    def test_broadcast_active_dr_skips_not_addressable_hvac_and_reports_telemetry(self):
+        from pathlib import Path
+
+        from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
+
+        from hares import Dwelling, EndUse, SimulationConfig
+
+        dwelling = Dwelling.from_hpxml(
+            str(Path(HPXML).with_name("base-hvac-multiple.xml")),
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=300,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
+        dwelling.initialize()
+        addressable = "Gas Furnace #1"
+        not_addressable = "Electric Baseboard"
+        addressable_before = dwelling.hvac_controller(addressable)
+        not_addressable_before = dwelling.hvac_controller(not_addressable)
+        assert addressable_before is not None
+        assert not_addressable_before is not None
+        assert addressable_before["remote_dr_addressable"] is None
+        assert not_addressable_before["remote_dr_addressable"] is None
+        dwelling.update_hvac_controller(addressable, remote_dr_addressable=True)
+        dwelling.update_hvac_controller(not_addressable, remote_dr_addressable=False)
+        dwelling.take_warnings()
+
+        dwelling.queue_end_use_control(
+            EndUse.HVAC_HEATING,
+            ControlSignal.demand_response(DRLevel.High, duration_s=3600.0),
+        )
+        dwelling.step()
+
+        assert dwelling.take_warnings() == []
+        health = dwelling.health()
+        assert health.rejected_control_signals == 0
+        telemetry = dwelling.telemetry()
+        assert telemetry.dr_non_addressable_signals == 1.0
+        equipment = telemetry.equipment()
+        remote = equipment["remote_dr_addressable"]
+        assert len(remote) == len(equipment["names"])
+        by_name = dict(zip(equipment["names"], remote, strict=True))
+        assert by_name[addressable] == 1.0
+        assert by_name[not_addressable] == 0.0
+        assert math.isnan(by_name["Electric Resistance Water Heater"])
+        assert math.isnan(by_name["Electric Furnace"])
+
+        dwelling.step()
+        assert dwelling.telemetry().dr_non_addressable_signals == 0.0
+
+    def test_broadcast_active_dr_without_static_capability_is_rejected(self):
+        from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
+
+        from hares import (
+            DwellingBlueprint,
+            EndUse,
+            IdealHVAC,
+            SimulationConfig,
+        )
+
+        blueprint = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=300,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
+        blueprint.remove_equipment_by_end_use([EndUse.HVAC_HEATING, EndUse.HVAC_COOLING])
+        blueprint.add_equipment(IdealHVAC("Ideal HVAC", autosize=True))
+        dwelling = blueprint.build()
+        dwelling.initialize()
+        assert dwelling.update_hvac_controller("Ideal HVAC", remote_dr_addressable=False)
+        dwelling.take_warnings()
+
+        dwelling.queue_end_use_control(
+            EndUse.HVAC_HEATING,
+            ControlSignal.demand_response(DRLevel.High, duration_s=3600.0),
+        )
+        dwelling.step()
+
+        assert dwelling.telemetry().dr_non_addressable_signals == 0.0
+        assert dwelling.health().rejected_control_signals == 1
+        warnings = dwelling.take_warnings()
+        assert len(warnings) == 1
+        assert "unsupported control signal" in warnings[0]
+
+    def test_named_active_dr_on_not_addressable_hvac_fails_and_normal_releases(self):
+        from conftest import make_dwelling
+
+        dwelling = make_dwelling(duration_s=300, time_res_s=60)
+        name = "Air Conditioner"
+        assert dwelling.update_hvac_controller(name, remote_dr_addressable=False)
+        dwelling.take_warnings()
+
+        active = ControlSignal.demand_response(DRLevel.High, duration_s=3600.0)
+        assert dwelling.validate_control(name, active) is False
+        with pytest.raises(ValueError, match="not remote demand-response addressable"):
+            dwelling.apply_control(name, active)
+        assert dwelling.telemetry().dr_non_addressable_signals == 0.0
+
+        normal = ControlSignal.demand_response(DRLevel.Normal, duration_s=3600.0)
+        assert dwelling.validate_control(name, normal) is True
+        dwelling.apply_control(name, normal)
+        dwelling.step()
+        assert dwelling.take_warnings() == []

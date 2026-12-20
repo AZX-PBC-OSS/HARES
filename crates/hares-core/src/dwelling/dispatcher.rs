@@ -491,15 +491,21 @@ impl ControlDispatcher {
                             // not-addressable HVAC unit: skip the unit without
                             // rejecting or warning, count it, and keep it out
                             // of the priority ledger so a later lower-priority
-                            // local control still reaches it. Invalid active
-                            // DR falls through to `apply_control`, preserving
-                            // the central numeric rejection instead of
-                            // reclassifying it as expected non-delivery.
+                            // local control still reaches it. Unsupported or
+                            // invalid active DR falls through to `apply_control`,
+                            // preserving the static-capability and central
+                            // numeric rejections instead of reclassifying them
+                            // as expected non-delivery.
                             if active_dr
+                                && hares_types::ensure_signal_supported(
+                                    eq.descriptor().control_capabilities,
+                                    &request.signal,
+                                )
+                                .is_ok()
+                                && request.signal.validate_numeric_bounds().is_ok()
                                 && eq
                                     .hvac_controller()
                                     .is_some_and(|controller| !controller.accepts_remote_dr())
-                                && request.signal.validate_numeric_bounds().is_ok()
                             {
                                 any_non_addressable = any_non_addressable.saturating_add(1);
                                 tracing::debug!(
@@ -1354,6 +1360,44 @@ mod tests {
         assert_eq!(
             equipment[0].telemetry().get("last_dr_level"),
             Some(DRLevel::Normal as u8 as f64)
+        );
+    }
+
+    #[test]
+    fn broadcast_active_dr_without_static_capability_is_not_expected_non_delivery() {
+        use hares_types::DRLevel;
+
+        let mut dispatcher = ControlDispatcher::default();
+        let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(hvac_stub(
+            "Ideal HVAC",
+            Some(false),
+            ControlCapabilities::empty(),
+        ))];
+        let mut warnings = WarningLog::new();
+        let mut gate = RejectionGate::new(0, None);
+        dispatcher.begin_step();
+        dispatcher.queue(DispatchRequest {
+            target: DispatchTarget::ByEndUse(EndUse::HVAC_HEATING),
+            signal: ControlSignal::DemandResponse {
+                level: DRLevel::High,
+                duration_s: Some(300.0),
+            },
+            priority: PriorityTier::Grid,
+        });
+
+        let skipped = dispatcher
+            .dispatch_into(&mut equipment, &mut warnings, &mut gate)
+            .expect("the unsupported broadcast is handled as a per-equipment rejection");
+
+        assert_eq!(
+            skipped, 0,
+            "an unsupported signal is not expected non-delivery"
+        );
+        assert_eq!(gate.into_parts().0, 1);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].message.contains("unsupported control signal"),
+            "the static capability error survives dispatch: {warnings:?}"
         );
     }
 

@@ -16,7 +16,8 @@ use hares_equipment::{
 };
 use hares_types::panic_hook::{self, PanicHookGuard};
 use hares_types::{
-    BatteryChemistry, EnvironmentState, EvConnectionState, HaresError, SurfaceIrradiance,
+    BatteryChemistry, EnvironmentState, EvConnectionState, HaresError, HvacControllerUpdate,
+    SurfaceIrradiance,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -1520,6 +1521,20 @@ impl PyDwelling {
         step_result_to_py_dict(py, &self.step_scratch, zone_keys)
     }
 
+    /// Queue a control signal for every equipment with the given end use
+    /// (the broadcast path a `ByEndUse` dispatch request uses). A statically
+    /// supported, numerically valid active demand-response broadcast skips an
+    /// explicitly not-addressable HVAC unit as expected non-delivery.
+    pub fn queue_end_use_control(
+        &self,
+        end_use: crate::py_enums::PyEndUse,
+        signal: &PyControlSignal,
+    ) -> PyResult<()> {
+        let mut dwelling = self.acquire()?;
+        dwelling.queue_end_use_control(end_use.into(), signal.signal.clone());
+        Ok(())
+    }
+
     #[pyo3(signature = (name, signal, priority=None))]
     pub fn apply_control(
         &self,
@@ -1810,8 +1825,9 @@ impl PyDwelling {
     /// actually uses, computed at assembly, after defaults, autosizing and
     /// overrides and before warm-up. A dict of SI floats and strings: per
     /// equipment its resolved parameters, active setpoint sources (their
-    /// provenance labels) and live DER metadata (`inverter_capacity_va` and
-    /// `der_1547`), the boundaries' effective R, C and layers, the assembled
+    /// provenance labels) and live metadata (`inverter_capacity_va`,
+    /// `der_1547` and `hvac_controller`), the boundaries' effective R, C and
+    /// layers, the assembled
     /// zones' identity, classification, volume and floor area, the resolved
     /// windows, the infiltration inputs, the resolved AFN natural-ventilation
     /// openings and their geometry provenance, the site, the clock, the live
@@ -1824,6 +1840,72 @@ impl PyDwelling {
     pub fn resolved_model(&self) -> PyResult<Py<PyAny>> {
         let dwelling = self.acquire()?;
         Python::attach(|py| resolved_model_to_py(py, dwelling.resolved_model()))
+    }
+
+    /// The live HVAC controller metadata and configured switching band of
+    /// the named equipment, or `None` when the equipment exists but is not
+    /// a thermostat-owning HVAC unit. Raises `HaresEquipmentError` for an
+    /// unknown equipment name.
+    pub fn hvac_controller(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let dwelling = self.acquire()?;
+        match self.map_nonterminal(|| dwelling.hvac_controller(name))? {
+            Some(controller) => Ok(
+                crate::utils::resolved_hvac_controller_to_py(py, &controller)?
+                    .into_any()
+                    .unbind(),
+            ),
+            None => Ok(py.None()),
+        }
+    }
+
+    /// Update the named thermostat-owning HVAC unit's controller capabilities
+    /// atomically, returning whether the controller state changed. Omitted
+    /// keywords leave the corresponding capability unchanged; an update that
+    /// sets nothing, an unknown name, a non-HVAC target, an invalid
+    /// connectivity transition, a band violating the setpoint gap, or a
+    /// `deadband_precision_c` bool raises without mutating the dwelling.
+    #[pyo3(signature = (name, *, smart_thermostat=None, line_voltage_controller=None, deadband_precision_c=None, remote_dr_addressable=None))]
+    pub fn update_hvac_controller(
+        &self,
+        name: String,
+        smart_thermostat: Option<&Bound<'_, PyAny>>,
+        line_voltage_controller: Option<&Bound<'_, PyAny>>,
+        deadband_precision_c: Option<&Bound<'_, PyAny>>,
+        remote_dr_addressable: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        let update = hvac_controller_update_from_py(
+            "update_hvac_controller",
+            smart_thermostat,
+            line_voltage_controller,
+            deadband_precision_c,
+            remote_dr_addressable,
+        )?;
+        let mut dwelling = self.acquire()?;
+        self.map_nonterminal(|| dwelling.update_hvac_controller(&name, update))
+    }
+
+    /// Update every thermostat-owning HVAC unit's controller capabilities
+    /// atomically, returning how many changed. Every target is validated
+    /// read-only before any unit mutates, so a rejection leaves all units
+    /// untouched. Omitted keywords leave the corresponding capability
+    /// unchanged, and a `deadband_precision_c` bool raises `TypeError`.
+    #[pyo3(signature = (*, smart_thermostat=None, line_voltage_controller=None, deadband_precision_c=None, remote_dr_addressable=None))]
+    pub fn update_all_hvac_controllers(
+        &self,
+        smart_thermostat: Option<&Bound<'_, PyAny>>,
+        line_voltage_controller: Option<&Bound<'_, PyAny>>,
+        deadband_precision_c: Option<&Bound<'_, PyAny>>,
+        remote_dr_addressable: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let update = hvac_controller_update_from_py(
+            "update_all_hvac_controllers",
+            smart_thermostat,
+            line_voltage_controller,
+            deadband_precision_c,
+            remote_dr_addressable,
+        )?;
+        let mut dwelling = self.acquire()?;
+        self.map_nonterminal(|| dwelling.update_all_hvac_controllers(update))
     }
 
     #[getter]
@@ -3736,6 +3818,93 @@ impl PyDwelling {
         });
         py_err
     }
+}
+
+/// Extract one optional HVAC controller boolean keyword. Only an actual
+/// Python `bool` is accepted (an int or string is not a boolean declaration),
+/// while `None` and omission both leave the capability unchanged.
+fn optional_hvac_controller_bool(
+    value: Option<&Bound<'_, PyAny>>,
+    method: &str,
+    argument: &str,
+) -> PyResult<Option<bool>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    if value.is_instance_of::<PyBool>() {
+        return value.extract::<bool>().map(Some);
+    }
+    let type_name = value
+        .get_type()
+        .name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|_| "?".to_string());
+    Err(PyTypeError::new_err(format!(
+        "Dwelling.{method}() {argument} must be a bool, got {type_name}"
+    )))
+}
+
+/// Extract one optional HVAC controller band keyword. Python `bool` is
+/// rejected explicitly before numeric extraction so `True`/`False` never
+/// coerce to 1.0/0.0 C.
+fn optional_deadband_precision_c(
+    value: Option<&Bound<'_, PyAny>>,
+    method: &str,
+) -> PyResult<Option<f64>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "Dwelling.{method}() deadband_precision_c must be a number, got bool"
+        )));
+    }
+    value.extract::<f64>().map(Some).map_err(|_| {
+        let type_name = value
+            .get_type()
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|_| "?".to_string());
+        PyTypeError::new_err(format!(
+            "Dwelling.{method}() deadband_precision_c must be a number, got {type_name}"
+        ))
+    })
+}
+
+/// Convert the keyword-only HVAC controller update arguments into the typed
+/// domain update. Capability booleans and the numeric band each fail with
+/// `TypeError` at the boundary rather than accepting a coerced value.
+fn hvac_controller_update_from_py(
+    method: &str,
+    smart_thermostat: Option<&Bound<'_, PyAny>>,
+    line_voltage_controller: Option<&Bound<'_, PyAny>>,
+    deadband_precision_c: Option<&Bound<'_, PyAny>>,
+    remote_dr_addressable: Option<&Bound<'_, PyAny>>,
+) -> PyResult<HvacControllerUpdate> {
+    Ok(HvacControllerUpdate {
+        smart_thermostat: optional_hvac_controller_bool(
+            smart_thermostat,
+            method,
+            "smart_thermostat",
+        )?,
+        line_voltage_controller: optional_hvac_controller_bool(
+            line_voltage_controller,
+            method,
+            "line_voltage_controller",
+        )?,
+        deadband_precision_c: optional_deadband_precision_c(deadband_precision_c, method)?,
+        remote_dr_addressable: optional_hvac_controller_bool(
+            remote_dr_addressable,
+            method,
+            "remote_dr_addressable",
+        )?,
+    })
 }
 
 /// Extract an integer panel ampacity from Python, rejecting ``bool`` before

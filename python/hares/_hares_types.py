@@ -301,6 +301,24 @@ class TelemetryZoneDict(TypedDict):
     energy_balance_residuals: list[float]
 
 
+class TelemetryEquipmentDict(TypedDict):
+    """The per-equipment vectors ``Telemetry.equipment()`` returns.
+
+    Every list is aligned index-for-index with ``names``: ``modes``,
+    ``soc``, ``power_w`` and ``der1547_tripped`` are the per-equipment
+    diagnostics, and ``remote_dr_addressable`` is ``1.0`` for an explicitly
+    addressable HVAC controller, ``0.0`` for an explicitly not-addressable
+    one, and ``NaN`` for unspecified HVAC and all non-HVAC equipment.
+    """
+
+    names: list[str]
+    modes: list[float]
+    soc: list[float]
+    power_w: list[float]
+    der1547_tripped: list[float]
+    remote_dr_addressable: list[float]
+
+
 class DailyProfileSchedule(TypedDict):
     """A weekday/weekend hourly profile scaled by monthly multipliers.
 
@@ -738,18 +756,41 @@ class ResolvedParameterDict(TypedDict):
     unit: str
 
 
+class ResolvedHvacControllerDict(TypedDict):
+    """The live HVAC controller read-back of a thermostat-owning unit.
+
+    Read from ``Dwelling.hvac_controller(name)``, a ``ResolvedEquipmentDict``
+    entry's ``hvac_controller`` key, and ``DwellingBlueprint.validate()``.
+    ``smart_thermostat`` is ``True`` for a smart thermostat, ``False`` for a
+    conventional thermostat and ``None`` when unspecified;
+    ``line_voltage_controller`` is ``True`` for a line-voltage controller,
+    ``False`` for low voltage and ``None`` when unspecified;
+    ``remote_dr_addressable`` is ``True`` when addressable, ``False`` when
+    explicitly not addressable and ``None`` when unspecified; and
+    ``deadband_precision_c`` is the configured switching band in degrees
+    Celsius, not the active event band.
+    """
+
+    smart_thermostat: bool | None
+    line_voltage_controller: bool | None
+    deadband_precision_c: float
+    remote_dr_addressable: bool | None
+
+
 class ResolvedEquipmentDict(TypedDict):
     """One equipment entry in the resolved-model read-back.
 
     Read from ``Dwelling.resolved_model()["equipment"]`` and
     ``DwellingBlueprint.validate()["equipment"]``. The entry carries the
     equipment's identity, typed parameters and active setpoint labels beside
-    its live DER metadata: ``inverter_capacity_va`` is the live inverter or
-    EVSE apparent-power rating in VA for PV, Battery, and EV (including
+    its live metadata: ``inverter_capacity_va`` is the live inverter or EVSE
+    apparent-power rating in VA for PV, Battery, and EV (including
     unidirectional EVs, which always report their live ``charger_capacity_va``;
     not a DER export-capability sentinel) and ``None`` for all other equipment,
-    and ``der_1547`` is the resolved grid-code read-back (``None`` when no
-    layer is configured, including on a unidirectional EV).
+    ``der_1547`` is the resolved grid-code read-back (``None`` when no layer is
+    configured, including on a unidirectional EV), and ``hvac_controller`` is
+    the live controller read-back (``None`` for equipment that is not a
+    thermostat-owning HVAC unit).
     """
 
     name: str
@@ -760,6 +801,7 @@ class ResolvedEquipmentDict(TypedDict):
     cooling_setpoint: str | None
     inverter_capacity_va: float | None
     der_1547: ResolvedDer1547Dict | None
+    hvac_controller: ResolvedHvacControllerDict | None
 
 
 # ---------------------------------------------------------------------------

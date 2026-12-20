@@ -3,7 +3,7 @@
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone};
 use hares_equipment::{BranchCircuitConfig, EquipmentConfig};
 use hares_input::EquipmentSpec;
-use hares_types::{DayFilter, ElectricalService, FuelType, PriceSignal};
+use hares_types::{DayFilter, ElectricalService, FuelType, PriceSignal, ResolvedHvacController};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
@@ -236,6 +236,28 @@ pub(crate) fn resolved_electrical_service_to_py<'py>(
     )?;
     dict.set_item("main_breaker_a", service.main_breaker_a)?;
     dict.set_item("busbar_rating_a", service.busbar_rating_a)?;
+    Ok(dict)
+}
+
+/// The resolved HVAC controller as the uniform four-key dict both
+/// `Dwelling.hvac_controller()` and every `ResolvedEquipmentDict` in
+/// `Dwelling.resolved_model()` and `DwellingBlueprint.validate()` return:
+/// `smart_thermostat`, `line_voltage_controller`, `deadband_precision_c` and
+/// `remote_dr_addressable`, with an unspecified optional capability as
+/// `None`. Both read-back paths serialize through this helper so the dict
+/// shape and types cannot drift between them.
+pub(crate) fn resolved_hvac_controller_to_py<'py>(
+    py: Python<'py>,
+    controller: &ResolvedHvacController,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("smart_thermostat", controller.smart_thermostat())?;
+    dict.set_item(
+        "line_voltage_controller",
+        controller.line_voltage_controller(),
+    )?;
+    dict.set_item("deadband_precision_c", controller.deadband_precision_c())?;
+    dict.set_item("remote_dr_addressable", controller.remote_dr_addressable())?;
     Ok(dict)
 }
 

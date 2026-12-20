@@ -78,6 +78,13 @@ impl PyTelemetry {
         // one entry per equipment in `names`' order, 0.0 for equipment
         // the layer does not govern.
         out.set_item("der1547_tripped", &self.inner.equipment_der1547_tripped)?;
+        // Remote DR addressability aligned with `names`: 1.0 addressable,
+        // 0.0 explicitly not addressable, NaN for unspecified HVAC and all
+        // non-HVAC equipment.
+        out.set_item(
+            "remote_dr_addressable",
+            &self.inner.equipment_remote_dr_addressable,
+        )?;
         Ok(out)
     }
 
@@ -202,6 +209,15 @@ impl PyTelemetry {
     #[getter]
     pub fn bus_voltage_pu(&self) -> f64 {
         self.inner.bus_voltage_pu
+    }
+
+    /// The transient per-step count of active broadcast demand-response
+    /// signals skipped because the matched HVAC unit is explicitly not
+    /// remote DR addressable. Resets on assembly, checkpoint restore, and
+    /// each step.
+    #[getter]
+    pub fn dr_non_addressable_signals(&self) -> f64 {
+        self.inner.dr_non_addressable_signals
     }
 
     /// The instantaneous grid frequency [Hz] the step ran at: the declared

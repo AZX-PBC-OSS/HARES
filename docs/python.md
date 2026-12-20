@@ -633,6 +633,120 @@ and the resolved `volt_var` and `volt_watt` curves. The strict TypedDicts
 `ResolvedDer1547Dict`, `ResolvedParameterDict` and `ResolvedEquipmentDict`
 are exported from `hares`.
 
+## HVAC controller capabilities and demand response
+
+Each thermostat-owning HVAC unit carries persistent controller metadata:
+a three-state smart or conventional connectivity, a three-state line-voltage
+or low-voltage wiring declaration, and the configured switching band
+`deadband_precision_c` (the thermostat's existing configured hysteresis, not
+the active event band). The strict `ResolvedHvacControllerDict` reads back as
+four always-present keys:
+
+```python
+controller: ResolvedHvacControllerDict = {
+    "smart_thermostat": True,          # True smart, False conventional, None unspecified
+    "line_voltage_controller": True,   # True line voltage, False low voltage, None unspecified
+    "deadband_precision_c": 1.0,       # configured band [C], not the event band
+    "remote_dr_addressable": True,     # True addressable, False not, None unspecified
+}
+```
+
+`Dwelling.hvac_controller(name)` returns that dict for a thermostat-owning unit
+and `None` for non-HVAC equipment; an unknown name raises
+`HaresEquipmentError`. The same dict is carried by
+`Dwelling.resolved_model()["equipment"][i]["hvac_controller"]` and
+`DwellingBlueprint.validate()["equipment"][i]["hvac_controller"]`, all
+serialized through one shared helper, with `None` on non-HVAC entries.
+`ResolvedHvacControllerDict` is exported from `hares`.
+
+HPXML 4.x `<HVACControl><ConnectedDevice>` supplies the initial metadata. A
+missing `<ConnectedDevice>` resolves to all-unspecified metadata (legacy
+behavior); `<IsConnected>false</IsConnected>` resolves to a conventional
+thermostat, which is never remote DR addressable; `<IsConnected>true</IsConnected>`
+resolves to a smart thermostat whose `remote_dr_addressable` comes from
+`<DemandResponseCapability>` (`true` addressable, `false` not addressable,
+absent unspecified). A missing or non-boolean `<IsConnected>`, a non-boolean
+`<DemandResponseCapability>`, and `IsConnected=false` with
+`DemandResponseCapability=true` fail closed as parse errors. `<ControlType>`
+and `<CommunicationProtocol>` are ignored, and line voltage is never inferred
+from the equipment class or baseboard distribution.
+
+Two keyword-only mutation methods update the live metadata atomically:
+
+```python
+dw.update_hvac_controller(
+    "Gas Furnace",
+    smart_thermostat=True,
+    line_voltage_controller=True,
+    deadband_precision_c=1.5,
+    remote_dr_addressable=True,
+)  # -> bool, True only when the controller actually changed
+
+dw.update_all_hvac_controllers(line_voltage_controller=True)  # -> changed count
+```
+
+Omitted keywords leave that capability unchanged. An empty update is
+rejected; a valid update that already matches the controller returns `False`
+or `0` without recording a replay blocker; an effective change refreshes the
+affected `resolved_model()` entries and records the equipment-changed replay
+blocker. `update_all_hvac_controllers` prepares every thermostat-owning unit
+read-only before mutating any, so one target's rejection leaves the whole
+roster untouched. `deadband_precision_c` rejects Python `bool` with `TypeError`
+(and non-numeric values likewise); the boolean keywords accept only actual
+`bool` values and raise `TypeError` for ints or strings. Rejected transitions
+raise the engine error mapping (`HaresSimulationError` for an empty update, a
+contradictory `smart_thermostat=False` with `remote_dr_addressable=True`, a
+non-HVAC target, non-finite/negative band, a band violating the current
+setpoint gap, or an `Addressable` declaration on a unit without
+demand-response capability such as `IdealHvac`;
+`HaresConfigError` for a band outside the thermostat class range;
+`HaresEquipmentError` for an unknown equipment name). Declaring or preserving
+`Addressable` requires `ControlCapabilities::DEMAND_RESPONSE`, and upgrading
+`Conventional` to `Smart` without naming `remote_dr_addressable` yields
+`Smart` with `NotAddressable` rather than enrolling the home silently. Live
+controller mutation changes no solver state, RNG, clock, schedules, setpoints,
+event band, timers or active demand-response state, and toggling smart or
+wiring never changes the configured band.
+
+Remote demand-response addressability gates only `ControlSignal.demand_response`.
+An active event (a level other than `Normal` with a non-zero duration) is
+refused when sent by name to an explicitly `NotAddressable` unit:
+`Dwelling.validate_control` returns `False` and `Dwelling.apply_control`
+raises `ValueError`. On equipment that otherwise supports the signal,
+`DRLevel.Normal` and a zero duration always pass the addressability gate as a
+release, and legacy units with `remote_dr_addressable=None` continue to
+accept demand response. A statically supported, numerically valid broadcast
+queued with `Dwelling.queue_end_use_control(end_use, signal)` treats each
+matched explicitly not-addressable HVAC unit as expected non-delivery: it
+skips the signal without a warning, without incrementing
+`RunHealth.rejected_control_signals`,
+and without blocking a later lower-priority local control; the number skipped
+in the step is exposed as `Telemetry.dr_non_addressable_signals`.
+`Telemetry.equipment()` returns a strict `TelemetryEquipmentDict` whose
+`remote_dr_addressable` list aligns with `names`: `1.0` for an addressable
+controller, `0.0` for an explicitly not-addressable one, and `NaN` for
+unspecified HVAC and all non-HVAC equipment. The matching observation
+channels are `dr_non_addressable_signals` (unit `count`) and
+`remote_dr_addressable[Name]` (unit `bool`), with live `ObservationPlan`
+reads matching the telemetry snapshot bit-for-bit. `dr_non_addressable_signals`
+resets on each step, on assembly and on checkpoint restore.
+
+Mutated controller metadata persists across `save_state`/`load_state` and
+`save_checkpoint`/`restore_state`/`restore_building_state`, and a restored
+dwelling resumes the same trajectory as the continuous run. The six HVAC
+per-equipment checkpoint versions advance for the persisted controller and
+band fields while the global `CHECKPOINT_VERSION` stays `36`.
+
+```python
+dw.queue_end_use_control(
+    EndUse.HVAC_HEATING,
+    ControlSignal.demand_response(DRLevel.High, duration_s=3600.0),
+)
+dw.step()
+print(dw.telemetry().dr_non_addressable_signals)
+print(dw.telemetry().equipment()["remote_dr_addressable"])
+```
+
 ## Natural ventilation
 
 Operable windows carry a validated control policy: the frozen

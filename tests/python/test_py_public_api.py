@@ -191,6 +191,34 @@ class TestTypedHandles:
             case _:
                 pytest.fail("the ReactiveModeRelease variant must match")
 
+    def test_resolved_hvac_controller_typed_dict_handle(self) -> None:
+        controller: hares.ResolvedHvacControllerDict = {
+            "smart_thermostat": True,
+            "line_voltage_controller": False,
+            "deadband_precision_c": 1.5,
+            "remote_dr_addressable": True,
+        }
+        assert_type(controller["smart_thermostat"], bool | None)
+        assert_type(controller["line_voltage_controller"], bool | None)
+        assert_type(controller["deadband_precision_c"], float)
+        assert_type(controller["remote_dr_addressable"], bool | None)
+
+    def test_hvac_controller_handles(self) -> None:
+        from conftest import make_dwelling
+
+        dwelling = make_dwelling(duration_s=300, time_res_s=60)
+        controller = dwelling.hvac_controller("Gas Furnace")
+        assert_type(controller, hares.ResolvedHvacControllerDict | None)
+        assert controller is not None
+        assert_type(controller["deadband_precision_c"], float)
+        assert dwelling.hvac_controller("Electric Resistance Water Heater") is None
+        changed = dwelling.update_hvac_controller("Gas Furnace", smart_thermostat=True)
+        assert_type(changed, bool)
+        assert changed is True
+        count = dwelling.update_all_hvac_controllers(line_voltage_controller=True)
+        assert_type(count, int)
+        assert count == 2
+
     def test_resolved_electrical_service_typed_dict_handle(self) -> None:
         service: hares.ResolvedElectricalServiceDict = {
             "phase": "split_phase",
@@ -328,6 +356,10 @@ class TestDwellingInterface:
             "replace_equipment",
             "update_der",
             "update_equipment",
+            "hvac_controller",
+            "update_hvac_controller",
+            "update_all_hvac_controllers",
+            "queue_end_use_control",
             "validate_control",
             "reset_with_seed",
             "save_state",
@@ -1602,6 +1634,7 @@ class TestInternationalSurface:
         "VoltWattCurveDict",
         "ResolvedDer1547Dict",
         "ResolvedEquipmentDict",
+        "ResolvedHvacControllerDict",
         "ResolvedParameterDict",
         "GridCodeName",
         "Der1547CategoryName",
@@ -1703,6 +1736,13 @@ class TestInternationalSurface:
             "cooling_setpoint",
             "inverter_capacity_va",
             "der_1547",
+            "hvac_controller",
+        },
+        "ResolvedHvacControllerDict": {
+            "smart_thermostat",
+            "line_voltage_controller",
+            "deadband_precision_c",
+            "remote_dr_addressable",
         },
         "ResolvedParameterDict": {"name", "value", "unit"},
         "Der1547Overrides": {
@@ -1783,6 +1823,13 @@ class TestInternationalSurface:
             "cooling_setpoint",
             "inverter_capacity_va",
             "der_1547",
+            "hvac_controller",
+        },
+        "ResolvedHvacControllerDict": {
+            "smart_thermostat",
+            "line_voltage_controller",
+            "deadband_precision_c",
+            "remote_dr_addressable",
         },
         "ResolvedParameterDict": {"name", "value", "unit"},
     }

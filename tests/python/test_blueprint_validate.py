@@ -351,3 +351,45 @@ def test_validate_matches_resolved_model_on_der_metadata_and_full_readback():
     assert entries["Battery"]["der_1547"]["volt_watt"] is not None
     assert entries["Gas Furnace"]["inverter_capacity_va"] is None
     assert entries["Gas Furnace"]["der_1547"] is None
+
+
+def test_validate_exposes_connected_device_controller_metadata():
+    """`validate()` exposes each HVAC unit's `<ConnectedDevice>` controller
+    metadata as a `ResolvedHvacControllerDict`, matching the built dwelling's
+    live accessor and `resolved_model()` entry, and `None` on non-HVAC."""
+    connected = Path(HPXML).with_name("base-hvac-connected-device.xml")
+    blueprint = DwellingBlueprint.from_hpxml(
+        str(connected),
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+    )
+    expected = {
+        "smart_thermostat": True,
+        "line_voltage_controller": None,
+        "deadband_precision_c": 1.0,
+        "remote_dr_addressable": True,
+    }
+    validated = blueprint.validate()
+    entries = {entry["name"]: entry for entry in validated["equipment"]}
+    for name in ("Gas Furnace", "Air Conditioner"):
+        assert entries[name]["hvac_controller"] == expected, name
+    assert any(
+        entry["hvac_controller"] is None
+        for name, entry in entries.items()
+        if name not in ("Gas Furnace", "Air Conditioner")
+    ), "non-HVAC equipment exposes no controller"
+
+    dwelling = blueprint.build()
+    for name, entry in entries.items():
+        assert entry["hvac_controller"] == dwelling.hvac_controller(name), name
+        model_entry = next(
+            candidate
+            for candidate in dwelling.resolved_model()["equipment"]
+            if candidate["name"] == name
+        )
+        assert model_entry["hvac_controller"] == entry["hvac_controller"], name

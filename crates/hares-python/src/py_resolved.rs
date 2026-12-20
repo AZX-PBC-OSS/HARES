@@ -217,9 +217,9 @@ fn resolved_der_1547_to_py<'py>(
 /// `ResolvedElectricalServiceDict`), every boundary's RC parameters, layers,
 /// provenance and LUT selection, the windows and their overhangs, the
 /// infiltration block, the resolved natural-ventilation openings, each
-/// equipment's typed parameters, active setpoint labels and live DER metadata
-/// (`inverter_capacity_va` and `der_1547`), the active setpoint sources, and
-/// the assembly's construction-time warnings.
+/// equipment's typed parameters, active setpoint labels and live metadata
+/// (`inverter_capacity_va`, `der_1547` and `hvac_controller`), the active
+/// setpoint sources, and the assembly's construction-time warnings.
 pub(crate) fn resolved_model_to_py(
     py: Python<'_>,
     model: &hares_core::ResolvedModel,
@@ -429,6 +429,13 @@ pub(crate) fn resolved_model_to_py(
         match eq.der_1547.as_ref() {
             Some(der) => entry.set_item("der_1547", resolved_der_1547_to_py(py, der)?)?,
             None => entry.set_item("der_1547", py.None())?,
+        }
+        match eq.hvac_controller.as_ref() {
+            Some(controller) => entry.set_item(
+                "hvac_controller",
+                crate::utils::resolved_hvac_controller_to_py(py, controller)?,
+            )?,
+            None => entry.set_item("hvac_controller", py.None())?,
         }
         equipment.append(entry)?;
     }

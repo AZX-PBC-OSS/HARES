@@ -5508,3 +5508,92 @@ pump or heater whose annual load cannot be resolved is rejected rather than
 skipped so a usable sibling cannot mask it. A direct-load failure reports
 the direct-load path and system identifier instead of blaming an absent
 `AttachedToPool`.
+
+## Persistent HVAC controller capabilities gate remote demand response without altering thermostat physics
+
+HPXML 4.x gives `HVACControl` an optional `ConnectedDevice` child with a
+required `IsConnected` and an optional `DemandResponseCapability`. OCHRE has
+no per-unit controller connectivity, wiring or remote demand-response
+addressability state and does not read those elements, so its demand-response
+signals apply to any served HVAC unit. HARES parses the declaration once from
+the HPXML `BuildingDetails` XML under `find_hvac_control` and persists it per
+thermostat-owning unit. Missing `ConnectedDevice` resolves to
+`Unspecified { Unspecified }`; `IsConnected=false` resolves to `Conventional`,
+whose effective remote addressability is `NotAddressable`; `IsConnected=true`
+with `DemandResponseCapability` true, false or absent resolves to `Smart` with
+`Addressable`, `NotAddressable` or `Unspecified` respectively. A missing or
+non-boolean `IsConnected`, a non-boolean `DemandResponseCapability`, and
+`IsConnected=false` with `DemandResponseCapability=true` fail closed as HPXML
+parse errors. `ControlType` and `CommunicationProtocol` are ignored, and line
+voltage is never inferred from the equipment class or distribution type.
+
+The persistent controller metadata keeps connectivity and wiring orthogonal.
+`Conventional + Addressable` is unrepresentable by construction: a
+conventional thermostat has no nested remote-addressability field, an update
+asking for both is rejected, and upgrading `Conventional` to `Smart` without
+naming `remote_dr_addressable` yields `Smart { NotAddressable }` rather than
+silently enrolling the home in utility demand response. Declaring or
+preserving `Addressable` on equipment that lacks
+`ControlCapabilities::DEMAND_RESPONSE` (including `IdealHvac`) fails closed,
+so an all-HVAC update over a mixed roster rejects atomically before any unit
+changes. `deadband_precision_c` is the existing configured thermostat
+hysteresis, not the active event band: its candidate must be finite and
+non-negative, pass the class band range, and satisfy the live
+`ThermostatConfig::min_setpoint_gap_c()` on the current scheduled pair.
+Explicit event bands persist in `RuntimeSetpointOverride.deadband_c`, survive
+a configured-band update, and release back to the new configured baseline.
+Live controller mutations apply no physics or state perturbation: thermal and
+electrical solver state, RNG, clock, schedule cursors, static and runtime
+setpoints, active event bands, cycle and lockout timers, and active
+demand-response state are untouched, and toggling smart connectivity or wiring
+never changes the switching band. Empty updates and no-op updates are handled
+explicitly: an empty update is rejected, a valid update already matching the
+current controller returns false or zero and records no replay blocker, and an
+effective change refreshes the resolved-model entry and records the
+equipment-changed replay blocker once.
+
+Remote demand-response addressability is enforced by one shared equipment
+gate called from both `validate_signal` and `apply_control` after the static
+capability check and numeric-bounds validation. Only a `DemandResponse`
+signal that resolves through `demand_response_command` to a level other than
+`Normal` is active curtailment; after those earlier checks pass, `Normal` and
+a zero duration always pass the addressability gate as a harmless release,
+even on an explicitly not-addressable unit.
+Legacy `Unspecified` controllers continue to accept demand response so
+existing homes retain their behavior. Named validation and named dispatch to
+an explicitly not-addressable unit fail closed. A statically supported,
+numerically valid broadcast `ByEndUse` active demand-response signal treats
+each matched not-addressable HVAC unit as structured expected non-delivery:
+the unit is skipped without
+incrementing `rejected_control_signals`, without emitting a warning, and
+without entering the cross-pass priority ledger, so a later lower-priority
+local comfort control still reaches it. The skip count is exposed as the
+transient per-step telemetry field `dr_non_addressable_signals` and the
+per-equipment telemetry vector `equipment_remote_dr_addressable` (`1.0`
+addressable, `0.0` explicitly not addressable, `NaN` for unspecified HVAC and
+non-HVAC equipment), with matching `ObservationPlan` channels
+`dr_non_addressable_signals` and `remote_dr_addressable[Name]`. The transient
+count resets on assembly, checkpoint restore, and each step.
+
+The simple-heating HVAC classes track a finite demand-response duration and
+decrement it once at step end, matching the DX and ideal cores. HVAC
+checkpoint restore validates the decoded controller metadata, support,
+configured band, runtime event band, hysteresis consistency and
+demand-response duration before mutating any field. Per-equipment checkpoint
+versions advance for the added persisted fields: baseboard `3 -> 4`, furnace
+`4 -> 5`, boiler `5 -> 6`, air conditioner `7 -> 8`, heater `8 -> 9` and
+ideal HVAC `3 -> 4`. The global `CHECKPOINT_VERSION` stays `36` and no
+`Equipment::resolved_parameters()` entry changes. Every pre-existing fixture
+used by the golden manifests resolves to unspecified controller metadata,
+leaving those manifests 0-ULP unchanged in both the default and `-F dst` runs.
+
+Pinning tests live in `crates/hares-types/src/hvac_controller.rs`
+(connectivity transition matrix, update validation, postcard round trip),
+`crates/hares-equipment/src/hvac/` (configured/event band provenance,
+release, gap validation, simple-heating DR expiration, validate-before-mutate
+checkpoint restore across all six state structs), `crates/hares-input`'s
+`connected_device_tests.rs` (HPXML element matrix and fail-closed parse
+errors), `crates/hares-core/src/dwelling/controller.rs`,
+`crates/hares-core/tests/{resolved_model,blueprint_validate,checkpoint_resume,setpoint_override,thermostat_band,dr_event_compliance,dispatch_ordering_regressions,observation_alloc,named_control_wiring_regressions,replay}.rs`,
+and the Python owning-module tests in
+`tests/python/{test_py_equipment_mutation,test_resolved_model,test_blueprint_validate,test_py_control,test_py_dwelling,test_checkpoint_resume,test_py_public_api,test_gym_env}.py`.
