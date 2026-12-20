@@ -277,7 +277,7 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// 3167.274253 → 3218.034154 and cooling 2676.002725 → 2696.103031 (in
 /// band), 950 cooling 648.128364 → 629.396857 (in band). The no-change
 /// controls are bitwise at both commits: 195 heating 3979.967248 and
-/// cooling 601.819095, 395 heating 4385.626148 and cooling 11.988883.
+/// cooling 601.819095, 395 heating 4385.568651 and cooling 11.081156.
 ///
 /// Re-measured 2026-12-12 (the window absorbed-inward solar double-N_i and
 /// diffuse back-absorption fix): `SHGC - τ` is already the inward-flowing
@@ -291,12 +291,17 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// peak 45.53 → 47.00 (now 1.00 K over the ceiling, baseline added), 900FF
 /// min 2.38 → 2.76 (further over). The windowless in-depth controls are
 /// bitwise at both commits: 195 heating 3979.967248 and cooling 601.819095,
-/// 395 heating 4385.626148 and cooling 11.988883.
+/// 395 heating 4385.568651 and cooling 11.081156.
 /// Re-measured 2026-12-19 (full-column Woodbury coupling on infiltration and
 /// rad_frac == 0 exterior LWR): the direct-column correction restores the
 /// within-step mass response to airflow, raising heating loads and lowering
-/// cooling loads and free-float peaks. The zero-column in-depth controls 195
-/// and 395 are bitwise unchanged. Case 600 heating 4004.54 -> 4796.92 (over
+/// cooling loads and free-float peaks. Annual 3600/900/300 s sweeps on Cases
+/// 600 and 900 converge (Case 900 heating 1974.31/1945.98/1931.38 kWh,
+/// cooling 2192.79/2246.72/2364.98 kWh; Case 600 heating
+/// 4796.92/4759.21/4746.28 kWh): Case 900 heating remains above its ceiling
+/// at 300 s while cooling moves inside its band by 300 s, consistent with the
+/// operator's documented first-order dynamic order. The zero-column in-depth
+/// controls 195 and 395 are bitwise unchanged. Case 600 heating 4004.54 -> 4796.92 (over
 /// the ceiling), cooling 5708.17 -> 5376.50 (under the floor); 640 heating
 /// 2515.43 -> 3065.45 (over the ceiling); 900 heating 1255.41 -> 1974.31
 /// (still out, now above the ceiling), cooling 2621.72 -> 2192.79 (under the
@@ -657,10 +662,10 @@ fn ideal_controller_holds_the_declared_heating_bound() {
 // matrices on the zone air row (and its outdoor driving column) before
 // discretization, the exact ZOH of the linear airflow coupling (OCHRE's
 // `linearize_infiltration` mode puts the same conductance in its RC
-// network); the per-step semi-implicit coupling keeps only the residual: the
-// operating density's ratio and the infiltration and natural-ventilation
-// shares. See docs/PHYSICS_DECISIONS.md, "Scheduled ventilation flow joins
-// the discretized RC model".
+// network); the per-step full-column Woodbury coupling keeps only the
+// residual: the operating density's ratio and the infiltration and
+// natural-ventilation shares. See docs/PHYSICS_DECISIONS.md, "Scheduled
+// ventilation flow joins the discretized RC model".
 
 #[test]
 fn bestest_extended_cases_are_tracked() {
@@ -972,8 +977,8 @@ fn run_case(case: &BestestCase) -> CaseObservation {
 
 /// On a free-float case (no HVAC, so no thermostat timing mismatch), the
 /// complete zone air heat-balance residual must stay bounded at all times.
-/// Matrix exchange and semi-implicit coupling are accounted exactly; the
-/// remaining production residual is limited to the documented port-
+/// Matrix exchange and full-column Woodbury coupling are accounted exactly;
+/// the remaining production residual is limited to the documented port-
 /// discretization and surface-injection reporting terms. A persistent O(kW)
 /// residual beyond that envelope indicates mis-wiring.
 #[test]

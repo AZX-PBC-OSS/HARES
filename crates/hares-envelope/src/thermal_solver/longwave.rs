@@ -3272,7 +3272,7 @@ mod tests {
 
         assert!(
             (buf[0] - x_next_expected).abs() < 1e-4,
-            "x_next ({:.10}) must match scalar closed form ({:.10})",
+            "x_next ({:.10}) must match scalar Woodbury closed form ({:.10})",
             buf[0],
             x_next_expected
         );

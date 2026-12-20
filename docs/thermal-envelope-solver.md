@@ -14,14 +14,14 @@ hares-envelope/src/
 │   │                    build_input_vector() (environment and port input passes)
 │   ├── config.rs        Config types, EnvelopeComponentGains, wiring indices
 │   ├── initialization.rs Steady-state initialization from outdoor conditions
-│   ├── stepping.rs      resolve_internal() ZOH step, semi-implicit infiltration coupling
+│   ├── stepping.rs      resolve_internal() ZOH step, full-column Woodbury coupling
 │   ├── longwave.rs      Exterior iterative + interior linearized LWR application
-│   ├── ports.rs         Port input passes: convective, radiant, and shortwave
+│   ├── ports.rs         Thermal-port convective, radiant, and shortwave inputs
 │   ├── solar.rs         Window SHGC + IAM, opaque solar injection
-│   └── infiltration.rs  InfiltrationCoupling: conductance + forcing for semi-implicit
+│   └── infiltration.rs  InfiltrationCoupling: conductance + forcing for per-step coupling
 ├── boundary_rc.rs       Building geometry → RC network assembly
 ├── rc_network.rs        RCNetwork graph → Kirchhoff A_c/B_ext matrices
-├── state_space.rs       ZOH discretization, implicit coupling, matrix exponential, stepping
+├── state_space.rs       ZOH discretization, full-column Woodbury coupling, matrix exponential, stepping
 └── longwave_radiation.rs  4-component EnergyPlus exterior LWR, interior linearized LWR
 
 hares-physics/src/
@@ -128,11 +128,15 @@ with:
 - **N** = A_d (ZOH discrete state matrix)
 - **B_eff** = B_d (ZOH discrete input matrix)
 
-Because M = I, the `m_is_identity` flag is set and the coupled solver takes an
-O(n) closed-form diagonal-scaling path (`x[i] = b[i] / (1 + d_i)` for coupled
-rows) instead of an O(n³) LU factorization. For non-identity M (future CN
-path), per-step coupled LU would be computed — the infrastructure exists but
-is never exercised, since both constructors set `m_is_identity = true`.
+Because M = I, the base step is a pure explicit multiplication. Per-step
+state-dependent conductances are carried through the full-column Woodbury
+correction instead: with `H = diag(h)` over the active couplings, `I` their
+coupled state indices, `C` their input columns, and `U = B_d[:, C]`, the step
+solves `M_c q = H (T_drive − x_raw[I])` with `M_c = I_m + H B_d[I, C]` and
+forms `x_next = x_raw + U q`, where `x_raw = A_d x + B_d u`. The scratch
+factors `M_c` through closed forms for zero, one, and two couplings and
+deterministic partial-pivoting LU otherwise; the experimental `PerStepTarp`
+diagonal path keeps the legacy identity-coupled solve.
 
 ### Zero-Allocation Stepping
 
@@ -140,7 +144,7 @@ is never exercised, since both constructors set `m_is_identity = true`.
 ```rust
 buf = A_d·x[k]      // gemv, zero-alloc (N = A_d)
 buf += B_d·u[k]     // gemv accumulate (B_eff = B_d)
-M_lu.solve_mut(buf) // identity solve (M = I), or coupled LU solve
+// coupled step: x_next = buf + U q with M_c q = H (T_drive − buf[I])
 ```
 
 `ThermalSolver` owns `rhs_buf` and swaps it with `x` after each step.
@@ -207,10 +211,10 @@ Benefits over ZOH: second-order temporal accuracy and zero numerical
 dissipation for oscillatory modes. The `StateSpaceModel` API already supports
 non-identity M matrices (`m_is_identity = false`) and per-step LU
 factorization — the mechanical foundation is in place. A migration would
-require (1) per-step factorization of M when infiltration coupling modifies
-the diagonal, (2) validation against the ZOH reference for all BESTEST and
-OCHRE parity cases, and (3) performance assessment since per-step
-factorization replaces the O(n) diagonal-scaling path.
+require (1) defining how full-column state-dependent coupling composes with
+a non-identity base operator, (2) validation against the ZOH reference for
+all BESTEST and OCHRE parity cases, and (3) performance assessment of the
+non-identity base solve and coupling factorization.
 
 ---
 
@@ -218,8 +222,8 @@ factorization replaces the O(n) diagonal-scaling path.
 
 `ThermalSolver::resolve(ports, env, dt)` delegates to `resolve_internal()` in
 `stepping.rs`. The resolve is split into two stages: input vector construction
-(`build_input_vector()` in `mod.rs`) and ZOH stepping with semi-implicit
-infiltration coupling (`resolve_internal()` in `stepping.rs`). All buffers are
+(`build_input_vector()` in `mod.rs`) and ZOH stepping with full-column
+Woodbury coupling (`resolve_internal()` in `stepping.rs`). All buffers are
 pre-allocated — zero per-step heap allocation.
 
 A fixture declaring a scheduled ventilation flow
@@ -227,9 +231,9 @@ A fixture declaring a scheduled ventilation flow
 variant per distinct non-zero rate in the schedule's table, built with that
 rate's sensible conductance folded into the continuous matrices on the zone
 air row (and its outdoor driving column) before discretization. The step
-selects the variant by the schedule's per-step read and the semi-implicit
-coupling carries only the residual (the operating density's ratio and the
-infiltration and natural-ventilation shares); without the variant the
+selects the variant by the schedule's per-step read and the full-column
+Woodbury coupling carries only the residual (the operating density's ratio
+and the infiltration and natural-ventilation shares); without the variant the
 surface nodes' within-step dynamics would integrate against a fan-free air
 node and the mass's night-purge discharge would be lost (BESTEST 950's
 documented failure mode). See `docs/PHYSICS_DECISIONS.md`, "The scheduled
@@ -262,11 +266,11 @@ apply_infiltration_and_ventilation
                               Returns InfiltrationCoupling per zone (h_inf, T_forcing)
                               Latent loads → separate HashMap
  ↓                            ┌─────────────────────────────────────────────┐
-resolve_internal()            │ Build semi-implicit coupling tuples         │
-                              │ Build coupled LU (M + D) if infiltration    │
-                              │ Ideal HVAC solve (coupled or uncoupled)     │
-                              │ ZOH step: M⁻¹(N·x + B_eff·u + forcing)      │
-                              │ Cache coupled LU + couplings for next step  │
+resolve_internal()            │ Build coalesced column coupling records     │
+                              │ Factor M_c = I + H B_d[I, C]                │
+                              │ Ideal HVAC solve (Woodbury/legacy/uncoupled)│
+                              │ ZOH step: x_next = x_raw + U q              │
+                              │ Cache factor + committed step products      │
                               └─────────────────────────────────────────────┘
  ↓
 y_next = C·x_next + D·u      Output extraction (zone temperatures)
@@ -445,40 +449,30 @@ default when no column is declared.
 - Latent: `Q_l = ṁ · H_fg · (w_out − w_zone)` → returned separately for
   humidity solver
 
-**Semi-implicit treatment**: Infiltration is not injected directly into the u
-vector. Instead, `apply_infiltration_and_ventilation()` returns per-zone
+**Per-step coupling treatment**: Infiltration is not injected directly into
+the u vector. Instead, `apply_infiltration_and_ventilation()` returns per-zone
 `InfiltrationCoupling` structs containing `h_inf_w_k` (sensible conductance
-[W/K]) and `t_forcing_c` (outdoor driving temperature). In `resolve_internal()`,
-the zone-air row keeps the semi-implicit damping following EnergyPlus ERM
-26.1 (Basis for the Zone and Air System Integration), guaranteeing
-monotonic, oscillation-free convergence even when the infiltration time
-constant is much smaller than the timestep.
+[W/K]) and `t_forcing_c` (outdoor driving temperature), and `build_coupling()`
+emits them as `ColumnCoupling` records alongside the linearised exterior LWR
+and scheduled-flow residual conductances. The records coalesce per
+`(state, input)` site only when their driving temperatures match bitwise.
 
-The heat transfer is injected through the zone-air input column, so every
-coupled state receives that column's full zero-order-hold response, not only
-the zone-air row:
+The step applies the full-column Woodbury correction on top of the ZOH base
+step:
 ```
-d = h_inf × B_eff[(state, input)]
-row state:     forcing = h_inf × T_out × B_eff[(state, input)] + d × x[state]
-row k != state: forcing_k = h_inf × B_eff[k, input] × (T_out − x[state])
+x_raw = A_d·x + B_d·u
+M_c   = I_m + H·B_d[I, C]
+M_c·q = H·(T_drive − x_raw[I])
+x_next = x_raw + B_d[:, C]·q
 ```
-The zone row enters the diagonal solve as before
-(`x[state] = (rhs[state] + d × T_out)/(1 + d)`); the other rows carry the
-explicit zero-damping forcing entries. The fixed point therefore injects
-`h_inf · (T_out − T_zone)` through the whole `B_eff` column at every timestep,
-matching the continuous steady-state heat balance; the diagonal-only form
-left the coupled mass with an O(dt) steady-state bias. The eliminated-skin
-damping (`rad_frac > 0`) remains a zero-at-fixed-point diagonal relaxation,
-so its steady state is unchanged; the legacy linearised `rad_frac == 0`
-branch still carries its diagonal-only forcing.
-
-With M = I (the current ZOH path), the coupled step uses an O(n)
-closed-form diagonal solve instead of LU factorization:
-`(I + D)·x = b` ⇒ `x[i] = b[i] / (1 + d_i)` for coupled rows,
-`x[i] = b[i]` for uncoupled rows (the input-column forcing entries carry
-`d = 0`). When the M matrix is non-identity (future CN migration), a
-per-step `CoupledState::LU` would be built from `M + diag(d)` and reused for
-both the ideal HVAC solve and the ZOH step.
+Here `H = diag(h)` over the active couplings, `I` their coupled state
+indices, and `C` their input columns. The factorization is cached and reused
+by the step and the ideal-HVAC solve, uses closed forms for zero, one, and
+two couplings with deterministic partial-pivoting LU otherwise, and fails
+closed on singular or non-finite systems. This closes the discrete zone-air
+balance to machine precision and keeps the first-order-in-`dt` dynamic order
+of the underlying ZOH step; the experimental `PerStepTarp` diagonal
+correction keeps the legacy identity-coupled solve.
 
 ### Committed-Temperature Airflow Diagnostics
 
@@ -515,23 +509,24 @@ from the discrete operator that actually stepped:
 stored_w   = C_zone · (T_z^{n+1} − T_z^n) / dt
 scale      = C_zone / dt
 exchange_w = Σ_j scale·(A_d − I)[zone, j]·T_j^n
-             + Σ_col scale·B_eff[zone, col]·u[col]
-coupled_w  = Σ_{(idx,d,f) at zone} scale·(f − d·(T_z^n + T_z^{n+1}))
-residual   = stored_w − (u[zone] + exchange_w + coupled_w)
+             + Σ_col scale·B_eff[zone, col]·u_eff[col]
+residual   = stored_w − exchange_w
 ```
+The Woodbury path absorbs the committed coupling corrections into the
+effective input vector `u_eff`; the legacy `PerStepTarp` path adds its
+diagonal terms `scale·(f − d·(T_z^n + T_z^{n+1}))` instead.
 
 `exchange_w` reads the active model variant's precomputed row
 (`scale·(A_d − I)[zone, :]` and the driving-temperature `B_eff` columns),
 so a scheduled forced-flow step closes against the variant whose
-conductance the step folded into the continuous matrices. `coupled_w`
-sums the operator's own semi-implicit coupling entries at the zone node
-(airflow, linearised exterior LWR, eliminated-skin damping, and per-step TARP
-convection correction), which is exact for every coupling type and carries the
-multi-node
+conductance the step folded into the continuous matrices. Both the Woodbury
+and legacy paths sum every coupling operator entry at the zone node
+(airflow, linearised exterior LWR, per-step TARP convection correction),
+which is exact for every coupling type and carries the multi-node
 `C_zone·B_eff[zone, input]/dt` factor, so it neither double-counts the
 folded forced conductance nor re-introduces the pre-step-temperature
 error. Airflow-isolated zones close to machine precision
-(`|residual| ≤ 1e-8 W`).
+(`|residual| ≤ 1e-10 W`).
 
 ### Airflow Control and Cache
 
@@ -561,23 +556,27 @@ re-solves.
 
 For zones configured with ideal HVAC, the solver back-calculates the input
 power needed to hold the setpoint after one ZOH step. Three paths based on
-the `CoupledState` cached from the previous step:
+the step's active coupling operator:
 
-- **Identity-coupled** (infiltration active, M = I): `solve_for_scalar_input_identity_coupled()`
-  uses the O(n) closed-form diagonal solve `x[i] = b[i] / (1 + d_i)`.
-- **LU-coupled** (infiltration active, non-identity M): `solve_for_scalar_input_coupled()`
-  uses the per-step M_coupled LU factorization — reserved for future CN migration.
-- **Uncoupled** (no infiltration): `solve_for_output_input()` uses the base M LU
-  (trivially identity for ZOH).
+- **Full-column Woodbury** (`last_coupling` non-empty): `solve_column_coupled_tail()`
+  solves the coupled step with the factored Woodbury response, reusing the
+  shared prefix and cached factorization.
+- **Legacy identity-coupled** (`PerStepTarp` diagonal entries present):
+  `solve_identity_coupled_tail()` uses the O(n) closed-form diagonal solve
+  `x[i] = b[i] / (1 + d_i)`.
+- **Uncoupled** (no couplings): `solve_uncoupled_tail()` uses the base ZOH
+  `B_d` column directly.
 
 All three paths solve a single linear equation for the HVAC input index that
 drives the zone output to the setpoint.
 
-`solve_ideal_capacity()` is called by equipment *before* `resolve()` builds the
-current-step inputs, using `last_u`, `last_coupling`, and `last_coupled_lu`
-(previous timestep). The estimate is therefore one-step stale — matching OCHRE
-behavior. Zero allocation: the coupled LU was cached at the end of the previous
-`resolve()` call.
+`solve_ideal_capacity_for_target()` is called during the step's equipment
+phase. With `prepare_inputs()` already run, it reads the current step's
+background in `last_u`, the step's `last_coupling`, and the cached Woodbury
+factorization; without a prepare phase it falls back to the previous step's
+inputs. Every solve runs on the preallocated `SolveScratch` and
+`WoodburyScratch` buffers, so a steady-state call performs no heap
+allocation.
 
 ### EnvelopeComponentGains
 
@@ -616,15 +615,15 @@ Accessible via `solver.component_gains()`.
 |------|---------|
 | `hares-envelope/src/thermal_solver/mod.rs` | ThermalSolver struct, DomainSolver impl, `build_input_vector()` |
 | `hares-envelope/src/thermal_solver/config.rs` | Config types, EnvelopeComponentGains, wiring |
-| `hares-envelope/src/thermal_solver/stepping.rs` | resolve_internal(), semi-implicit ZOH step |
-| `hares-envelope/src/thermal_solver/ports.rs` | Port convective, radiant, and shortwave input passes |
+| `hares-envelope/src/thermal_solver/stepping.rs` | resolve_internal(), full-column Woodbury ZOH step |
+| `hares-envelope/src/thermal_solver/ports.rs` | Thermal-port convective, radiant, and shortwave input application |
 | `hares-envelope/src/thermal_solver/longwave.rs` | Exterior iterative + interior LWR application |
 | `hares-envelope/src/thermal_solver/solar.rs` | Window SHGC + IAM, opaque solar |
 | `hares-envelope/src/thermal_solver/infiltration.rs` | InfiltrationCoupling computation |
 | `hares-envelope/src/thermal_solver/initialization.rs` | Steady-state init from outdoor conditions |
 | `hares-envelope/src/boundary_rc.rs` | Building geometry → RC network |
 | `hares-envelope/src/rc_network.rs` | Kirchhoff A_c/B_ext matrix assembly |
-| `hares-envelope/src/state_space.rs` | ZOH discretization, implicit coupling, matrix_exp, stepping |
+| `hares-envelope/src/state_space.rs` | ZOH discretization, full-column Woodbury coupling, matrix_exp, stepping |
 | `hares-envelope/src/longwave_radiation.rs` | 4-component exterior LWR, interior linearized |
 | `hares-physics/src/infiltration.rs` | ASHRAE wind-stack, ELA, ACH, natural vent |
 | `hares-physics/src/solar.rs` | EnergyPlus glazing curves, Perez tilted irradiance |

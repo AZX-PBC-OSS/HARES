@@ -1,6 +1,6 @@
 # Input Vector (`u`) Anatomy
 
-The state-space step is `x_next = A_d·x + B_d·u` plus semi-implicit
+The state-space step is `x_next = A_d·x + B_d·u` plus full-column Woodbury
 couplings. `u` is assembled fresh every timestep in
 `thermal_solver/mod.rs::build_input_vector`; its column layout is fixed at
 construction in `hares-core::dwelling::solver_builder`:
@@ -47,9 +47,9 @@ coupling-routed fluxes and produced the misattributed diagnostics behind
 I-02. Every `apply_*` function returns the exact watts it injected; use
 the return values.
 
-**Semi-implicit couplings bypass `u` entirely.** Infiltration, the
-linearized exterior LWR branch (rad_frac==0), and per-step TARP convection
-corrections travel through `coupling_buf` (diagonal damping + forcing);
-infiltration additionally carries zero-damping forcing entries spreading its
-input-column heat transfer onto the other coupled states. See
+**State-dependent thermal couplings bypass `u` entirely.** Infiltration and
+the linearized exterior LWR branch (rad_frac==0) travel as `ColumnCoupling`
+records through the full-column Woodbury operator, not through input columns.
+Experimental per-step TARP convection corrections instead use the legacy
+diagonal damping and forcing records in `diag_coupling_buf`. See
 `stepping.rs::build_coupling`.

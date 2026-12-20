@@ -222,9 +222,11 @@ impl ThermalSolver {
     /// dimensions and finite entries, every coupling keeps the coupled solve
     /// finite and leaves every zone's ideal-capacity gain as solvable as the
     /// uncoupled model makes it, diagonal records appear only when PerStepTarp
-    /// is configured, the recovery efficiencies and optional open-fraction
-    /// override are in `[0, 1]`, the active flow variant names one of this
-    /// solver's configured variants, and the fallback state names only zones
+    /// is configured, a positive restored ventilation flow satisfies the same
+    /// direct-column invariant as the runtime setter, the recovery efficiencies
+    /// and optional open-fraction override are in `[0, 1]`, the active flow
+    /// variant names one of this solver's configured variants, and the fallback
+    /// state names only zones
     /// this solver solves, in zone order. Reads the solver only.
     pub fn validate_snapshot(&self, snap: &ThermalSnapshot) -> Result<()> {
         if snap.schema_version != THERMAL_SNAPSHOT_SCHEMA_VERSION {
@@ -294,7 +296,15 @@ impl ThermalSolver {
                 self.max_diag_couplings
             )));
         }
-        self.validate_column_couplings(&snap.last_coupling, snap.active_flow_model)?;
+        let legacy_diag_active = snap
+            .last_diag_coupling
+            .as_ref()
+            .is_some_and(|diag| !diag.is_empty());
+        self.validate_column_couplings(
+            &snap.last_coupling,
+            snap.active_flow_model,
+            !legacy_diag_active,
+        )?;
         if let Some(diag) = &snap.last_diag_coupling {
             self.validate_diag_couplings(diag, snap.active_flow_model)?;
             if !diag.is_empty() {
@@ -321,6 +331,18 @@ impl ThermalSolver {
                 snap.ventilation_flow_m3_s
             )));
         }
+        if snap.ventilation_flow_m3_s > 0.0 {
+            let zone = self.config.indoor_zone_id;
+            if let (Some(&state_idx), Some(&input_idx)) = (
+                self.wiring.zone_state_indices.get(&zone),
+                self.wiring.zone_sensible_input_indices.get(&zone),
+            ) {
+                validate_direct_coupling_site(&self.model, state_idx, input_idx, || {
+                    format!("restored ventilation flow for zone {zone:?}")
+                })
+                .map_err(|err| invalid(err.to_string()))?;
+            }
+        }
         validate_open_fraction_override(snap.natural_ventilation_open_fraction_override)
             .map_err(|err| invalid(err.to_string()))?;
         self.validate_zone_pairs(
@@ -340,6 +362,7 @@ impl ThermalSolver {
         &self,
         couplings: &[ColumnCoupling],
         active_flow_model: Option<usize>,
+        require_woodbury: bool,
     ) -> Result<()> {
         let active_model = match active_flow_model {
             Some(idx) => &self.config.ventilation.flow_models[idx].model,
@@ -369,9 +392,14 @@ impl ThermalSolver {
                 active_model,
                 coupling.state_idx,
                 coupling.input_col,
-                format!("last_coupling[{i}]"),
+                || format!("last_coupling[{i}]"),
             )
             .map_err(|err| invalid(err.to_string()))?;
+        }
+        if !require_woodbury {
+            // PerStepTarp selects the combined legacy diagonal operator, so
+            // the column-only Woodbury system is not the one restore will use.
+            return Ok(());
         }
         let mut scratch = WoodburyScratch::new(n_states, couplings.len());
         active_model

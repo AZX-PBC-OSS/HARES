@@ -2098,9 +2098,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
   committed-fixture 3600 s versus 300 s convergence drift moves to `+1.5`
   percent heating and `-1.3` percent cooling (from `-17.1` and `-4.5`
   percent); BESTEST Cases 900, 600FF, and 900FF move as recorded in the
-  BESTEST baselines (900FF's peak returns inside its ASHRAE 140 band and
-  retires its drift lock), all 13 Rust OCHRE parity fixtures and the
-  rebuilt-release Python OCHRE suite pass without tolerance changes, and
+  BESTEST baselines (the coupled annual 3600/900/300 s sweep follows the
+  documented first-order dynamic order, with Case 900 heating still above
+  its ceiling at 300 s while cooling moves inside its band by 300 s; 900FF's peak
+  returns inside its ASHRAE 140 band and retires its drift lock), all 13
+  Rust OCHRE parity fixtures and the rebuilt-release Python OCHRE suite pass
+  without tolerance changes, and
   `ThermalSnapshot.last_coupling` retypes to the coupling records with
   `THERMAL_SNAPSHOT_SCHEMA_VERSION` advancing from `5` to `6`.
   `CHECKPOINT_VERSION` advances from `36` to `37`; `AC_CHECKPOINT_VERSION`

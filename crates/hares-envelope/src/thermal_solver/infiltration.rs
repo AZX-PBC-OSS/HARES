@@ -11,22 +11,22 @@ use super::H_FG_J_PER_KG;
 use super::config::{InfiltrationMethod, ThermalSolverConfig};
 use super::natural_ventilation_control;
 
-/// Per-zone infiltration/ventilation coupling for semi-implicit treatment.
+/// Per-zone infiltration/ventilation coupling for per-step treatment.
 ///
-/// The sensible infiltration load `q = h_inf * (T_out - T_zone)` is split:
-///   - Implicit part: `-h_inf * T_zone` added to the A-matrix diagonal
-///   - Explicit part: `h_inf * T_out` added as forcing
+/// The sensible infiltration load `q = h_inf * (T_out - T_zone)` is carried
+/// as a per-step coupling record (`h_inf_w_k` and `t_forcing_c`) into the
+/// full-column Woodbury operator, which solves the within-step state response
+/// against the driving temperature rather than a post-step diagonal blend.
 ///
 /// The latent infiltration load `q_latent = m_dot_lat * h_fg * (W_out - W_zone)` is
-/// split analogously for the humidity solver:
+/// split for the humidity solver:
 ///   - Implicit part: `m_dot_lat * h_fg * W_{n+1}` moves to the denominator
 ///   - Explicit part: `m_dot_lat * h_fg * W_out` remains as forcing
 ///
-/// Both paths use semi-implicit coupling, following the EnergyPlus zone air
+/// The moisture path remains semi-implicit, following the EnergyPlus zone air
 /// moisture balance (Engineering Reference, "Moisture Predictor-Corrector":
 /// `C_z dW/dt = ... + m_inf*(W_out - W_z)` where `m_inf` enters the implicit
-/// denominator coefficient, just as `m_inf*cp` does for sensible heat in the
-/// "Basis for the Zone and Air System Integration" section).
+/// denominator coefficient).
 #[derive(Debug, Clone)]
 pub(crate) struct InfiltrationCoupling {
     pub zone: ZoneId,
@@ -127,8 +127,8 @@ pub(crate) fn selected_scheduled_flow_m3_s(
 /// `nv_open_fraction_override` is the runtime operable-window opening-fraction
 /// override applied in place of the configured natural-ventilation fraction.
 ///
-/// Returns per-zone `InfiltrationCoupling` structs for semi-implicit treatment
-/// and the validated air density `rho` (kg_da/m³) the screen approved, so a
+/// Returns per-zone `InfiltrationCoupling` structs for per-step coupling
+/// treatment and the validated air density `rho` (kg_da/m³) the screen approved, so a
 /// caller that reports the density does not recompute it. The air density
 /// screen is unconditional: non-finite density from bad weather pressure or
 /// temperature is a typed error in every build profile.

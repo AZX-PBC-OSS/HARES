@@ -112,7 +112,7 @@ fn validate_direct_coupling_site(
     model: &StateSpaceModel,
     state_idx: usize,
     input_idx: usize,
-    site: String,
+    site: impl FnOnce() -> String,
 ) -> Result<()> {
     let b_eff = model.b_eff()[(state_idx, input_idx)];
     let b_direct = model.b_c().map(|b| b[(state_idx, input_idx)]);
@@ -132,7 +132,7 @@ fn validate_direct_coupling_site(
     let valid = b_eff.is_finite() && b_eff >= 0.0 && direct_valid;
     if !valid {
         return Err(ThermalSolverError::CouplingCoefficientInvalid {
-            site,
+            site: site(),
             state_index: state_idx,
             coefficient,
         });
@@ -329,9 +329,9 @@ pub struct ThermalSolver {
     /// Column couplings of the last prepared or integrated step, read by
     /// `solve_ideal_capacity_for_target` and persisted in the snapshot.
     last_coupling: Vec<ColumnCoupling>,
-    /// Legacy diagonal `PerStepTarp` couplings of the last integrated step,
-    /// persisted alongside the column couplings when the experimental model
-    /// is configured.
+    /// Legacy diagonal `PerStepTarp` couplings of the last prepared or
+    /// integrated step, persisted alongside the column couplings when the
+    /// experimental model is configured.
     last_diag_coupling: Option<Vec<(usize, f64, f64)>>,
     /// Per-exterior-surface converged surface temperatures [°C] for LWR continuity.
     /// Indexed parallel to `config.exterior_surfaces`.
@@ -418,10 +418,10 @@ pub struct ThermalSolver {
     skin_x_tol_y: f64,
     /// Net exterior LWR at opaque exterior skins [W], both application
     /// paths: the non-iterative path (rad_frac == 0, flux routed through the
-    /// semi-implicit coupling, not `u`) and the iterative path (rad_frac > 0,
-    /// accumulated per surface at the converged skin temperature). Tracked
-    /// separately for diagnostic reporting because neither path's `u` delta
-    /// isolates the LWR component.
+    /// full-column Woodbury coupling, not `u`) and the iterative path
+    /// (rad_frac > 0, accumulated per surface at the converged skin
+    /// temperature). Tracked separately for diagnostic reporting because
+    /// neither path's `u` delta isolates the LWR component.
     opaque_exterior_lwr_w: f64,
     /// Interior-convection injections whose per-step TARP coefficient did
     /// not exceed the frozen static film this step (the T-0034
@@ -649,12 +649,12 @@ pub struct ThermalSolver {
     balance_buf_b: DVector<f64>,
     balance_buf_c: DVector<f64>,
     /// Pre-allocated per-state diagonal-damping aggregation buffer for the
-    /// identity-M coupled balance decomposition. Holds `Σ d_j` for all
-    /// coupling entries sharing a state index, so the semi-implicit solve
-    /// applies `rhs[i] / (1 + Σ d_j)` rather than the buggy sequential
-    /// `rhs[i] / Π(1 + d_j)`. The coupled step fills it from the step's
-    /// coupling list; the balance decomposition and the port receipt reuse
-    /// the same per-state damping.
+    /// legacy diagonal balance decomposition used under `PerStepTarp`. Holds
+    /// `Σ d_j` for all coupling entries sharing a state index, so the legacy
+    /// solve applies `rhs[i] / (1 + Σ d_j)` rather than the buggy sequential
+    /// `rhs[i] / Π(1 + d_j)`. The legacy path fills it from the step's
+    /// combined coupling list; the balance decomposition and the port receipt
+    /// reuse the same per-state damping.
     balance_d_agg: Vec<f64>,
     /// The network solve's receipt of the thermal ports' delivery, in W,
     /// from the most recent `integrate`: the port-only input vector's
@@ -1197,10 +1197,22 @@ impl ThermalSolver {
     ///
     /// # Errors
     ///
-    /// A flow that is not finite and non-negative.
+    /// A flow that is not finite and non-negative, or a positive flow whose
+    /// zone-sensible column is not a direct injection into the zone air node.
     pub fn set_ventilation_flow(&mut self, flow_m3_s: f64) -> Result<()> {
         if !flow_m3_s.is_finite() || flow_m3_s < 0.0 {
             return Err(ThermalSolverError::InvalidVentilationFlow { value: flow_m3_s });
+        }
+        if flow_m3_s > 0.0 {
+            let zone = self.config.indoor_zone_id;
+            if let (Some(&state_idx), Some(&input_idx)) = (
+                self.wiring.zone_state_indices.get(&zone),
+                self.wiring.zone_sensible_input_indices.get(&zone),
+            ) {
+                validate_direct_coupling_site(&self.model, state_idx, input_idx, || {
+                    format!("zone {zone:?}")
+                })?;
+            }
         }
         self.config.ventilation_flow_m3_s = flow_m3_s;
         Ok(())
@@ -1819,7 +1831,7 @@ impl ThermalSolver {
                     Some(idx) => format!("zone {:?} in ventilation flow model {idx}", zone.id),
                     None => format!("zone {:?}", zone.id),
                 };
-                validate_direct_coupling_site(coupling_model, state_idx, input_idx, site)?;
+                validate_direct_coupling_site(coupling_model, state_idx, input_idx, || site)?;
             }
             // Exterior coupling sites: both the direct-node longwave branch
             // (`rad_frac <= 0`) and the eliminated-skin damping branch
@@ -1841,7 +1853,7 @@ impl ThermalSolver {
                     coupling_model,
                     info.state_index,
                     info.input_index,
-                    site,
+                    || site,
                 )?;
             }
         }
@@ -2870,7 +2882,7 @@ impl ThermalSolver {
             // Net exterior LWR at the opaque skins [W], both paths. Neither `u`
             // delta isolates it: the iterative injection mixes solar and LWR at
             // the rad_frac scale, and the non-iterative flux bypasses `u`
-            // entirely (semi-implicit coupling).
+            // entirely (full-column Woodbury coupling).
             exterior_lwr_w = self.opaque_exterior_lwr_w;
             if capture_env {
                 self.complete_env_cache(&u, window_solar, opaque_solar_w, exterior_lwr_w);
@@ -10292,6 +10304,52 @@ mod tests {
         assert_restore_rejected_atomically(&mut solver, &bad_snap, "combined legacy coupling");
     }
 
+    /// A singular column-only system does not reject a snapshot when the
+    /// diagonal correction makes the legacy operator production uses valid.
+    #[test]
+    fn restore_accepts_a_column_singular_but_combined_valid_legacy_coupling() {
+        let env = env_for_temp(20.0, 5.0);
+        let mut solver = per_step_tarp_airflow_solver(&env, None, None);
+        solver.x = DVector::from_vec(vec![20.0, 40.0]);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver
+            .resolve(&ports, &env, Duration::from_secs(60), &mut out)
+            .unwrap();
+
+        let mut snap = solver.snapshot_state();
+        let diag_d = snap
+            .last_diag_coupling
+            .as_ref()
+            .and_then(|diag| diag.iter().find(|&&(state, _, _)| state == 0))
+            .map(|&(_, d, _)| d)
+            .expect("the zone must have a diagonal correction");
+        assert!(diag_d > 0.0);
+        let b_zone = solver.model.b_eff()[(0, 1)];
+        let signed_conductance = -1.0 / b_zone;
+        assert!((1.0 + signed_conductance * b_zone).abs() <= 1e-12);
+        assert!((1.0 + signed_conductance * b_zone + diag_d).abs() > 1e-12);
+        snap.last_coupling = vec![ColumnCoupling {
+            state_idx: 0,
+            input_col: 1,
+            conductance_w_k: signed_conductance,
+            driving_temp_c: 5.0,
+        }];
+
+        solver
+            .restore_state(&snap)
+            .expect("the combined legacy operator is invertible and must restore");
+        assert_eq!(solver.snapshot_state(), snap);
+        assert!(
+            solver
+                .solve_ideal_capacity_for_target(ZoneId(1), 21.0)
+                .is_finite()
+        );
+    }
+
     /// The legacy diagonal balance includes the zone input column's
     /// within-step absorption as well as the diagonal coupling terms.
     #[test]
@@ -10394,6 +10452,68 @@ mod tests {
             err.to_string().contains("legacy") && err.to_string().contains("divisor"),
             "the failure must name the singular legacy operator: {err}"
         );
+    }
+
+    /// The experimental legacy operator must not require the column-only
+    /// Woodbury matrix to be invertible when its diagonal correction makes the
+    /// combined operator valid.
+    #[test]
+    fn per_step_tarp_accepts_a_column_singular_but_combined_valid_legacy_coupling() {
+        let flow_m3_s = 0.4731;
+        let mut env = env_for_temp(20.0, 5.0);
+        env.domains.schedule.payload_mut().push(flow_m3_s);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut solver = per_step_tarp_airflow_solver(&env, Some(flow_m3_s), None);
+        solver.x = DVector::from_vec(vec![20.0, 40.0]);
+        let (_u, _latent) = solver
+            .build_input_vector(&ports, &env, true, AirflowControl::default())
+            .unwrap();
+        let b_zone = solver.model_for_step().b_eff()[(0, 1)];
+        let signed_conductance = -1.0 / b_zone;
+        let forced_conductance = solver.infiltration_buf[0].h_inf_w_k - signed_conductance;
+        let mut solver =
+            per_step_tarp_airflow_solver(&env, Some(flow_m3_s), Some(forced_conductance));
+        solver.x = DVector::from_vec(vec![20.0, 40.0]);
+
+        solver
+            .prepare_inputs_inner(&ports, &env, AirflowControl::default())
+            .expect("the prepared combined legacy operator must be valid");
+        let prepared = solver.snapshot_state();
+        assert!(
+            prepared
+                .last_diag_coupling
+                .as_ref()
+                .is_some_and(|diag| !diag.is_empty())
+        );
+        let prepared_capacity = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+        assert!(
+            prepared_capacity.is_finite() && prepared_capacity != 0.0,
+            "the prepared ideal solve must use the valid combined legacy operator: \
+             {prepared_capacity}"
+        );
+
+        solver
+            .resolve_new(&ports, &env, Duration::from_secs(60))
+            .expect("the combined legacy operator is invertible and must step");
+        assert!(solver.x.iter().all(|value| value.is_finite()));
+        assert!(
+            solver
+                .last_diag_coupling
+                .as_ref()
+                .is_some_and(|diag| !diag.is_empty())
+        );
+        let expected_model = solver.model_for_step().clone();
+        let mut expected = DVector::zeros(2);
+        expected_model.step_with_identity_coupling_into(
+            &DVector::from_vec(vec![20.0, 40.0]),
+            &solver.last_u,
+            &mut expected,
+            &solver.legacy_coupling_buf,
+        );
+        assert_state_bits_equal(&solver.x, &expected, "combined legacy runtime step");
     }
 
     /// Both non-vertical TARP consumers use the same coefficient as a direct
@@ -12524,6 +12644,73 @@ mod tests {
                 "unexpected error: {err}"
             );
         }
+    }
+
+    fn solver_with_indirect_zone_air_input(env: &EnvironmentState) -> ThermalSolver {
+        let c_zone = 50_000.0;
+        let c_mass = 200_000.0;
+        let g = 100.0;
+        let a_c =
+            DMatrix::from_row_slice(2, 2, &[-g / c_zone, g / c_zone, g / c_mass, -g / c_mass]);
+        let b_c = DMatrix::from_row_slice(2, 2, &[0.0, 0.0, 0.0, 1.0 / c_mass]);
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            c_zone_j_k: HashMap::from([(ZoneId(1), c_zone)]),
+            ..Default::default()
+        };
+        ThermalSolver::new(
+            model,
+            wiring,
+            ThermalSolverConfig::new(ZoneId(1)),
+            60.0,
+            env,
+            20.0,
+        )
+        .expect("a solver with no initial airflow constructs")
+    }
+
+    /// The constant-flow setter can activate ventilation after construction,
+    /// so it must apply the same direct-column invariant before changing state.
+    #[test]
+    fn ventilation_flow_setter_rejects_an_indirect_zone_air_coupling_column() {
+        let env = env_for_temp(20.0, 10.0);
+        let mut solver = solver_with_indirect_zone_air_input(&env);
+
+        let err = solver
+            .set_ventilation_flow(0.1)
+            .expect_err("activating airflow through an indirect zone column must fail");
+        assert!(
+            matches!(
+                err,
+                ThermalSolverError::CouplingCoefficientInvalid { state_index: 0, .. }
+            ),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            solver.config().ventilation_flow_m3_s,
+            0.0,
+            "a rejected activation leaves the configured flow unchanged"
+        );
+    }
+
+    /// Restoring a positive constant flow is another way to activate airflow
+    /// after construction. It must not bypass the setter's direct-column check.
+    #[test]
+    fn restore_rejects_positive_constant_flow_through_an_indirect_zone_air_column() {
+        let env = env_for_temp(20.0, 10.0);
+        let mut solver = solver_with_indirect_zone_air_input(&env);
+        let mut snapshot = solver.snapshot_state();
+        snapshot.ventilation_flow_m3_s = 0.1;
+
+        assert_restore_rejected_atomically(&mut solver, &snapshot, "direct");
     }
 
     /// Scheduled-flow variants are production coupling models too: their
@@ -15341,7 +15528,7 @@ mod tests {
     }
 
     /// The backward-Euler balance is defined on the unaugmented next-step
-    /// surface-air difference, including the production semi-implicit damping,
+    /// surface-air difference, including the production coupled operator,
     /// not on the current state difference.
     #[test]
     fn floor_buoyancy_satisfies_the_next_step_balance_with_coupling() {
@@ -15807,8 +15994,10 @@ mod tests {
         }
     }
 
+    /// Convection joins the operator before buoyancy, without bypassing the
+    /// zero-flux staging optimization or changing the combined legacy step.
     #[test]
-    fn integrate_inner_zero_flux_buoyancy_does_not_bypass_convection_couplings() {
+    fn integrate_inner_composes_convection_with_buoyancy() {
         let model = discrete_floor_model();
         let wiring = discrete_floor_wiring();
         let env = env_for_temp(24.0, 24.0);
@@ -15824,7 +16013,12 @@ mod tests {
         let make_solver = |with_buoyancy: bool, film_model: FilmCoefficientModel| {
             let config = ThermalSolverConfig {
                 floor_buoyancy_surfaces: if with_buoyancy {
-                    vec![discrete_floor_surface()]
+                    let mut surface = discrete_floor_surface();
+                    // Isolate the zero-flux staging branch: convection is
+                    // built before the projection, so its coupled base step
+                    // must not activate a transfer in this fixture.
+                    surface.x_thresh_k = 1.0e6;
+                    vec![surface]
                 } else {
                     Vec::new()
                 },
@@ -15835,10 +16029,9 @@ mod tests {
             let mut solver =
                 ThermalSolver::new(model.clone(), wiring.clone(), config, 60.0, &env, 24.0)
                     .unwrap();
-            // Zone air at 30 C and surface at 10 C: after the unaugmented step
-            // base_next = [15.0, 10.0], so floor buoyancy sees x0 = -5.0 K (zero
-            // buoyancy flux) while PerStepTarp convection sees delta_t = 20 K
-            // and appends diagonal couplings to coupling_buf.
+            // Zone air at 30 C and surface at 10 C gives PerStepTarp a 20 K
+            // difference and nonempty diagonal couplings. The high activation
+            // threshold above keeps floor buoyancy inactive.
             solver.x = DVector::from_vec(vec![30.0, 10.0]);
             solver
         };
@@ -15886,6 +16079,26 @@ mod tests {
                  no-buoyancy coupled step bit-for-bit on state {i}"
             );
         }
+
+        let mut active = make_solver(true, FilmCoefficientModel::PerStepTarp);
+        active.config.floor_buoyancy_surfaces[0].x_thresh_k = discrete_floor_surface().x_thresh_k;
+        let mut active_out = DomainUpdate::empty(hares_types::THERMAL);
+        active
+            .integrate_inner(&ports, &env, &mut active_out, AirflowControl::default())
+            .unwrap();
+
+        assert!(
+            active.floor_buoyancy_flux_buf[0] > 0.0,
+            "the convection-coupled base state must activate buoyancy"
+        );
+        let mut expected = DVector::zeros(2);
+        model.step_with_identity_coupling_into(
+            &DVector::from_vec(vec![30.0, 10.0]),
+            &active.last_u,
+            &mut expected,
+            &active.legacy_coupling_buf,
+        );
+        assert_state_bits_equal(&active.x, &expected, "active buoyancy combined legacy step");
     }
 
     /// Trial solves during floor buoyancy and the debug port receipt reuse

@@ -1,4 +1,4 @@
-//! State-space representation with ZOH discretization and semi-implicit coupling support.
+//! State-space representation with ZOH discretization and per-step coupling support.
 
 use nalgebra::linalg::LU;
 use nalgebra::{Complex, DMatrix, DVector, Dyn};
@@ -666,8 +666,8 @@ impl StateSpaceModel {
     /// Constructs from continuous A_c, B_c using ZOH (matrix exponential) discretization.
     ///
     /// ZOH is unconditionally stable and matches OCHRE's approach. The step becomes:
-    /// `x[k+1] = A_d·x[k] + B_d·u[k]`. Semi-implicit infiltration coupling enters
-    /// through the per-step coupling API.
+    /// `x[k+1] = A_d·x[k] + B_d·u[k]`. State-dependent conductance coupling enters
+    /// through the per-step coupling APIs.
     pub fn from_continuous(
         a_c: &DMatrix<f64>,
         b_c: &DMatrix<f64>,
@@ -1463,13 +1463,11 @@ impl StateSpaceModel {
             let d = scratch.lu[3];
             let det = a * d - b * c;
             let det_scale = scale * scale;
-            if det.is_finite() && det_scale.is_finite() && det_scale != 0.0 {
-                if det.abs() <= RCOND_THRESHOLD * det_scale {
-                    return Err(StateSpaceError::SingularCouplingMatrix {
-                        pivot: det,
-                        scale: det_scale,
-                    });
-                }
+            if det.is_finite()
+                && det_scale.is_finite()
+                && det_scale != 0.0
+                && det.abs() > RCOND_THRESHOLD * det_scale
+            {
                 let inv_det = 1.0 / det;
                 let inverse = [d * inv_det, -b * inv_det, -c * inv_det, a * inv_det];
                 if inverse.iter().all(|value| value.is_finite()) {
@@ -5534,6 +5532,44 @@ mod tests {
         assert!(out.iter().all(|value| value.is_finite()));
         assert!((out[0] - 10.0).abs() <= 1e-8, "out[0]={}", out[0]);
         assert!((out[1] - 20.0).abs() <= 1e-8, "out[1]={}", out[1]);
+    }
+
+    #[test]
+    fn finite_badly_scaled_two_coupling_matrix_falls_back_to_pivoted_lu() {
+        let model = StateSpaceModel::from_discrete(
+            DMatrix::identity(2, 2) * 0.5,
+            DMatrix::from_row_slice(2, 2, &[0.0, 1.0e6, 0.0, 0.0]),
+            DMatrix::identity(2, 2),
+            DMatrix::zeros(2, 2),
+        )
+        .expect("model builds");
+        let couplings = [
+            ColumnCoupling {
+                state_idx: 0,
+                input_col: 0,
+                conductance_w_k: 1.0,
+                driving_temp_c: 0.0,
+            },
+            ColumnCoupling {
+                state_idx: 1,
+                input_col: 1,
+                conductance_w_k: 1.0,
+                driving_temp_c: 20.0,
+            },
+        ];
+        let mut scratch = WoodburyScratch::new(2, 2);
+        model
+            .factor_column_couplings(&couplings, &mut scratch)
+            .expect("finite badly scaled determinant falls back to pivoted LU");
+        let x = DVector::zeros(2);
+        let u = DVector::zeros(2);
+        let mut out = DVector::zeros(2);
+        model
+            .step_with_column_coupling_into(&x, &u, &couplings, &mut scratch, &mut out)
+            .expect("LU fallback step succeeds");
+        assert!(out.iter().all(|value| value.is_finite()));
+        assert!((out[0] - 2.0e7).abs() <= 1e-6, "out[0]={}", out[0]);
+        assert_eq!(out[1], 0.0);
     }
 
     #[test]

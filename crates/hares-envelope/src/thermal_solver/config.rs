@@ -244,9 +244,9 @@ pub struct MechanicalVentilationParams {
     /// `flow_schedule_m3_s` column. Each variant's continuous matrices carry
     /// that flow's sensible conductance on the zone air node before
     /// discretization, so the step's within-step dynamics move the surface
-    /// nodes against the fan-pinned zone air; the per-step semi-implicit
-    /// coupling then carries only the residual. Empty (the default) on the
-    /// constants' path, where the whole airflow conductance rides the
+    /// nodes against the fan-pinned zone air; the per-step full-column
+    /// Woodbury coupling then carries only the residual. Empty (the default)
+    /// on the constants' path, where the whole airflow conductance rides the
     /// per-step coupling.
     pub flow_models: Vec<VentilationFlowModel>,
 }

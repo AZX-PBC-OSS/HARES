@@ -2,7 +2,7 @@
 //! monotonically as the timestep shrinks (3600 -> 900 -> 300 -> 60 s).
 //!
 //! The envelope's RC discretization is exact in space for the assembled
-//! network and second-order in time through the ZOH stepping, so the
+//! network and first-order in time through the ZOH stepping, so the
 //! simulated response's discretization error shrinks with the timestep.
 //! The sweep pins the convergence: every metric's sequence moves in one
 //! direction across the refinements (the coarse timestep's flat-held

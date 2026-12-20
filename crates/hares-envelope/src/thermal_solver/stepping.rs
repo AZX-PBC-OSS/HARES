@@ -716,9 +716,6 @@ impl ThermalSolver {
         };
         let b_eff = active_model.b_eff();
         for inf in &self.infiltration_buf {
-            if inf.h_inf_w_k.abs() < 1e-15 {
-                continue;
-            }
             let Some(&(_, state_idx, input_idx)) = self
                 .zone_coupling_indices
                 .iter()
@@ -726,6 +723,8 @@ impl ThermalSolver {
             else {
                 continue;
             };
+            // A zero current total still needs a negative residual when the
+            // active variant carries a nonzero baked share.
             let h_coupled_w_k = match indoor_forced_conductance_w_k {
                 Some(g) if inf.zone == indoor_zone => inf.h_inf_w_k - g,
                 _ => inf.h_inf_w_k,
@@ -808,10 +807,15 @@ impl ThermalSolver {
         )
         .map_err(|err| HaresError::Envelope(format!("column coupling coalescing failed: {err}")))?;
 
-        if self.coupling_buf.is_empty() {
+        // Build the experimental diagonal correction before selecting the
+        // operator. A combined legacy step must not be rejected merely because
+        // its column-only Woodbury matrix is singular.
+        self.apply_convection_forcing()?;
+        if self.coupling_buf.is_empty() || !self.diag_coupling_buf.is_empty() {
             // Keep the uncoupled step on the legacy dense product so a
             // zero-coupling control stays bitwise identical to the operator
-            // without the Woodbury tail.
+            // without the Woodbury tail. Diagonal corrections select the
+            // combined legacy operator instead.
             self.woodbury_factorized_couplings.clear();
             self.woodbury_factorized_model = ActiveModelToken(self.active_flow_model);
             self.woodbury_factorization_valid = false;
@@ -1602,7 +1606,7 @@ impl ThermalSolver {
 
         self.build_coupling()?;
         if let Some(diag) = self.last_diag_coupling.as_mut() {
-            diag.clear();
+            diag.clone_from(&self.diag_coupling_buf);
         }
         // The ideal-capacity solve reads the pre-buoyancy vector: its absolute
         // zone-column result is the pre-transfer value the integration then
@@ -1824,18 +1828,14 @@ impl ThermalSolver {
             u_port
         };
 
-        // Per-step interior convection correction appends entries to the
-        // legacy diagonal buffer (semi-implicit: the diagonal coupling is
-        // added to the identity, forming I + D; off-diagonal terms act as
-        // explicit forcing). Retained strictly for experimental PerStepTarp.
-        let coupling_len_before_conv = self.coupling_buf.len();
-        self.apply_convection_forcing()?;
+        // The experimental PerStepTarp correction was built with the column
+        // records, so the combined legacy operator is validated before use.
         if !self.diag_coupling_buf.is_empty() {
             self.build_legacy_couplings()?;
         }
-        // The withheld-TARP-correction count is known only now (the forcing
-        // ran above): the count the pre-step input assembly carried was the
-        // placeholder. This step's own count replaces it.
+        // The coupling build computed the withheld-TARP-correction count;
+        // replace the pre-step input assembly's placeholder with this step's
+        // own count.
         self.component_gains.tarp_negative_delta_skips = self.tarp_negative_delta_skips;
 
         // Record each zone's non-HVAC share of the sensible input column for
@@ -1883,10 +1883,7 @@ impl ThermalSolver {
         // Reuse the staged floor-buoyancy base state when all buoyancy fluxes
         // were zero and convection forcing added no diagonal couplings;
         // otherwise step from the already-cached `N*x`.
-        if !(buoyancy_base_next_valid
-            && self.coupling_buf.len() == coupling_len_before_conv
-            && self.diag_coupling_buf.is_empty())
-        {
+        if !(buoyancy_base_next_valid && self.diag_coupling_buf.is_empty()) {
             if !self.diag_coupling_buf.is_empty() {
                 let model = match self.active_flow_model {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
@@ -2774,8 +2771,8 @@ impl ThermalSolver {
         let n_states = self.model.state_dim();
         let mut u = DVector::zeros(n_inputs);
         let mut x_next = DVector::zeros(n_states);
-        // The design day must size against the same operator the runtime
-        // applies, including the upward floor buoyancy projection and its
+        // The design day must size against the runtime's base coupled
+        // operator, including the upward floor buoyancy projection and its
         // ideal-capacity fold; otherwise an autosized slab home is sized
         // without the floor-to-air transfer the runtime delivers. `work` is a
         // scratch copy of the solver so that projection runs against this
@@ -2791,6 +2788,9 @@ impl ThermalSolver {
         work.infiltration_buf.clear();
         work.diag_coupling_buf.clear();
         work.last_diag_coupling = None;
+        // Design-day sizing retains the frozen-film operator; the runtime's
+        // experimental PerStepTarp correction is not part of this path.
+        work.config.film_coefficient_model = FilmCoefficientModel::AshraeSimple;
         work.active_flow_model = None;
         work.woodbury_factorization_valid = false;
         work.invalidate_shared_prefix();

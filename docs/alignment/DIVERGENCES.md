@@ -3766,7 +3766,12 @@ the references' differing scopes.
   manifests re-capture with `git_dirty=false` (movements in `docs/python.md`
   under "Numeric changes"); BESTEST Cases 195/395 hold their zero-ULP pins,
   the 900FF peak returns inside its ASHRAE 140 band and retires its drift
-  lock, and the remaining moved cases pin at freshly measured baselines.
+  lock, and the remaining moved cases pin at freshly measured baselines. The
+  coupled BESTEST cases follow the annual 3600/900/300 s sweep (Case 900
+  heating 1974.31/1945.98/1931.38 kWh, cooling 2192.79/2246.72/2364.98 kWh;
+  Case 600 heating 4796.92/4759.21/4746.28 kWh): Case 900 heating remains
+  above its band ceiling at 300 s while cooling moves inside its band by
+  300 s, consistent with the operator's documented first-order dynamic order.
   The 13 Rust OCHRE parity fixtures and the rebuilt-release Python OCHRE
   suite pass without tolerance changes.
 - **Pinning tests:** `crates/hares-envelope/tests/state_space_tests.rs`

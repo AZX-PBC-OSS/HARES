@@ -3598,8 +3598,8 @@ for each distinct non-zero rate in the schedule's table, a discretized model
 variant whose continuous matrices carry that rate's sensible conductance on
 the indoor zone's air row (and its outdoor driving column) before the
 zero-order-hold discretization. The step selects the variant by exact bit
-match with the schedule's per-step read; the per-step semi-implicit airflow
-coupling keeps only the residual (the operating density's ratio and the
+match with the schedule's per-step read; the per-step full-column Woodbury
+airflow coupling keeps only the residual (the operating density's ratio and the
 infiltration and natural-ventilation shares). The constants' ventilation
 path (no declared schedule column) is unchanged: its whole conductance rides
 the per-step coupling as before.
@@ -4006,7 +4006,7 @@ still under the floor) and cooling 2414.283991 to 2621.722660 kWh; Case
 -11.946046 °C; Case 900FF peak 45.528453 to 46.998743 °C (now over the
 ceiling) and minimum 2.379882 to 2.764613 °C. The windowless in-depth
 controls are bitwise unchanged at both commits: 195 heating 3979.967248
-and cooling 601.819095, 395 heating 4385.626148 and cooling 11.988883.
+and cooling 601.819095, 395 heating 4385.568651 and cooling 11.081156.
 
 ## A slab floor's ground coupling is the ISO 13370 reduced annual-harmonic model
 
@@ -6044,11 +6044,11 @@ dynamic response is first-order in `dt`. Treating the conductance as
 step-constant does not remove that dynamic error, and no result should be
 read as more accurate than first order on a single step.
 
-The factorization never assumes a Cholesky form. `B_d[I, C]` is symmetric
-positive semidefinite in general, not definite, and scheduled-flow variants
-carry signed residual conductances (the variant's discretized matrices
-withhold their share of the zone's airflow conductance, and the coupling
-carries the remainder, which can be negative) that can leave `M` indefinite.
+The factorization never assumes a Cholesky form. `B_d[I, C]` need not be
+symmetric or positive semidefinite, and scheduled-flow variants carry signed
+residual conductances (the variant's discretized matrices withhold their
+share of the zone's airflow conductance, and the coupling carries the
+remainder, which can be negative) that can leave `M` indefinite.
 The scratch factors `M` through closed-form `m = 0/1/2` fast paths (the
 two-by-two determinant path falls back to LU on a badly scaled or non-finite
 determinant) and deterministic partial-pivoting LU for `m >= 3`, every path
@@ -6077,4 +6077,15 @@ and 395 hold their zero-ULP pins), the coarse-timestep contraction is gone
 `tests/bestest/timestep_sweep.rs`), and all twelve golden manifests are
 re-captured with `git_dirty=false` (the movements are in `docs/python.md`
 under "Numeric changes", and the alignment record in
-`docs/alignment/DIVERGENCES.md` D-063).
+`docs/alignment/DIVERGENCES.md` D-063). The restored within-step mass
+response moves the airflow-bearing BESTEST cases as well: Case 900 annual
+heating rises from `1255.41` to `1974.31` kWh and cooling falls from
+`2621.72` to `2192.79` kWh at 3600 s, while the annual 3600/900/300 s sweep
+gives `1974.31`/`1945.98`/`1931.38` kWh heating and
+`2192.79`/`2246.72`/`2364.98` kWh cooling: Case 900 heating remains above
+its band ceiling at 300 s while cooling moves inside its band by 300 s,
+consistent with the operator's documented first-order dynamic order. Only
+Case 900FF peak returns inside its ASHRAE 140 band and retires its drift
+lock; every
+remaining out-of-band row stays pinned at its measured baseline without
+widening any band.

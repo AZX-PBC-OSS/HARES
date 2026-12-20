@@ -816,7 +816,7 @@ def _resolved_parameters(dwelling, name: str) -> dict[str, object]:
 class TestTwoStageMultiResolution:
     DURATION_S = 6 * 3600
     HEATING_START = "2019-01-01T00:00:00"
-    COOLING_START = "2019-07-15T12:00:00"
+    COOLING_START = "2019-07-15T16:00:00"
 
     @pytest.mark.parametrize(
         "time_res_s", [60, 900, 3600], ids=["60s", "900s", "3600s"]
