@@ -41,32 +41,6 @@ const SKIN_SOLVE_MAX_ITER: u32 = 64;
 /// the explicit path avoids adding coupling work to ordinary surface solves.
 pub(super) const SKIN_DAMPING_COUPLING_THRESHOLD: f64 = 0.15;
 
-/// Origin of one exterior semi-implicit coupling entry carried from the
-/// exterior longwave pass to `build_coupling`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ExteriorCouplingKind {
-    /// Direct-node (`rad_frac == 0`) linearised T^4 longwave conductance,
-    /// always materialized into the step coupling.
-    LinearisedLongwave,
-    /// Eliminated-skin (`rad_frac > 0`) zero-at-fixed-point damping candidate,
-    /// materialized in `build_coupling` only when `d = coupling_w_k * b_eff`
-    /// exceeds [`SKIN_DAMPING_COUPLING_THRESHOLD`] on the step's active flow
-    /// model.
-    EliminatedSkinDamping,
-}
-
-/// One exterior semi-implicit coupling candidate queued by
-/// `apply_exterior_longwave_inputs_iterative` and materialized by
-/// `build_coupling` against the active flow model's `B_eff`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct ExteriorCouplingEntry {
-    pub(super) state_idx: usize,
-    pub(super) input_idx: usize,
-    pub(super) coupling_w_k: f64,
-    pub(super) t_eff_c: f64,
-    pub(super) kind: ExteriorCouplingKind,
-}
-
 /// Exact per-solve input bits that determine a cached skin evaluation. Bit
 /// equality means the cached flux, temperature, derivative, and outcome remain
 /// bit-for-bit valid for the current solve.
@@ -103,9 +77,34 @@ impl SkinPointEnvKey {
 struct SkinCachedPoint {
     env_key: SkinPointEnvKey,
     y: f64,
+    injected_w: f64,
     point: SkinBalancePoint,
     #[cfg(feature = "observe")]
     bracket_width_k: f64,
+}
+
+/// Exact-input per-surface acceleration memo. Eliminated-skin surfaces
+/// (`rad_frac > 0`) retain their last solved skin balance point; direct-node
+/// surfaces (`rad_frac <= 0`) retain their last linearised LWR and live
+/// convection evaluation. Both arms match on the exact bit patterns of every
+/// input that determines the cached output, so a hit returns the exact same
+/// bits as recomputing and checkpoint restoration cannot observe whether the
+/// memo is populated.
+#[derive(Debug, Clone, Copy)]
+enum ExteriorSurfaceMemo {
+    Empty,
+    Skin(SkinCachedPoint),
+    DirectNode {
+        air_temp_bits: u64,
+        sky_temp_bits: u64,
+        wind_speed_bits: u64,
+        wind_dir_bits: u64,
+        t_node_bits: u64,
+        q_lw_full: f64,
+        h_rad: f64,
+        t_eff_c: f64,
+        delta_q_conv_w: f64,
+    },
 }
 
 /// Solver-owned, construction-time preparation of one exterior surface's
@@ -142,9 +141,12 @@ pub(super) struct PreparedExteriorSurface {
     /// Baseline exterior film conductance `G_base` baked into the RC network
     /// [W/K]; live convection deltas are measured relative to it.
     baseline_conductance_w_k: f64,
-    /// Pre-resolved irradiance slot for the iterative branch; `None` when the
-    /// weather vector has no entry for this surface.
-    pub(super) irr_slot: Option<usize>,
+    /// `info.absorptance * info.area_m2` [m²], precomputed for the per-step
+    /// opaque solar gain multiplication without changing rounding order.
+    solar_abs_area_m2: f64,
+    /// Pre-resolved irradiance slot for the iterative branch; `u32::MAX` when
+    /// the weather vector has no entry for this surface.
+    irr_slot: u32,
     /// Whether the surface is also a configured window (skipped by the opaque
     /// exterior-solar pass).
     pub(super) is_window: bool,
@@ -160,10 +162,18 @@ pub(super) struct PreparedExteriorSurface {
     forced_wind_speed_bits: u64,
     forced_wind_dir_bits: u64,
     forced_smooth_h: f64,
-    /// Last solved skin evaluation, reused only when the new solve's seed
-    /// coordinate and environment key match it exactly.
-    skin_cached_point: Option<SkinCachedPoint>,
+    /// Exact-input per-surface evaluation memo (solved skin point for
+    /// eliminated-skin surfaces, live LWR + convection evaluation for
+    /// direct-node surfaces). Reused only when every determining input's bits
+    /// match identically.
+    memo: ExteriorSurfaceMemo,
 }
+
+#[cfg(not(feature = "observe"))]
+const _: () = assert!(
+    std::mem::size_of::<PreparedExteriorSurface>() <= 256,
+    "PreparedExteriorSurface must stay within four 64-byte cache lines"
+);
 
 impl PreparedExteriorSurface {
     pub(super) fn new(
@@ -194,14 +204,37 @@ impl PreparedExteriorSurface {
             local_wind_factor: info.local_wind_factor,
             is_horizontal,
             baseline_conductance_w_k: info.baseline_conductance_w_k,
-            irr_slot: None,
+            solar_abs_area_m2: info.absorptance * info.area_m2,
+            irr_slot: u32::MAX,
             is_window,
             can_damp_skin,
             forced_wind_speed_bits: u64::MAX,
             forced_wind_dir_bits: u64::MAX,
             forced_smooth_h: 0.0,
-            skin_cached_point: None,
+            memo: ExteriorSurfaceMemo::Empty,
         }
+    }
+
+    /// Pre-resolved irradiance slot index, if present in the weather vector.
+    #[inline(always)]
+    pub(super) fn irr_slot(&self) -> Option<usize> {
+        (self.irr_slot != u32::MAX).then_some(self.irr_slot as usize)
+    }
+
+    /// Updates the pre-resolved irradiance slot index.
+    #[inline(always)]
+    pub(super) fn set_irr_slot(&mut self, slot: Option<usize>) {
+        self.irr_slot = slot
+            .and_then(|idx| u32::try_from(idx).ok())
+            .filter(|&idx| idx != u32::MAX)
+            .unwrap_or(u32::MAX);
+    }
+
+    /// Clears the per-surface exact-input evaluation memo so the next
+    /// evaluation recomputes from scratch (used on checkpoint restore and
+    /// cache-defeat test paths).
+    pub(super) fn clear_memo(&mut self) {
+        self.memo = ExteriorSurfaceMemo::Empty;
     }
 
     /// Live smooth forced convection coefficient for the current wind,
@@ -695,19 +728,43 @@ fn non_finite_convection_error(
     ))
 }
 
-/// Evaluates one direct-node (`rad_frac <= 0`) exterior surface's live
-/// convection delta and linearised longwave coupling. Outlined so the external
-/// `libm::cbrt` call stays off the main exterior-surface loop's register frame.
+/// Evaluates one direct-node (`rad_frac <= 0`) exterior surface's full T^4
+/// LWR diagnostic, linearised radiative coupling (`h_rad`, `t_eff_c`), and
+/// live DOE-2 convection delta on a memo miss. Outlined so the external
+/// `libm::cbrt` and `exterior_longwave_w` calls stay off the hot surface
+/// loop's instruction footprint and register frame.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn direct_node_convection_delta_w(
+fn evaluate_direct_node_miss(
     info: &super::config::ExteriorSurfaceInfo,
     prep: &mut PreparedExteriorSurface,
+    t_sky_raw: f64,
+    t_ext: f64,
+    t_air_k4: f64,
+    t_sky_eff_k4: f64,
     wind_speed_m_s: f64,
     wind_dir_deg: f64,
     t_node_c: f64,
-    t_ext: f64,
-) -> Result<f64, HaresError> {
+) -> Result<(f64, f64, f64, f64), HaresError> {
+    let surface = ExteriorSurface {
+        area_m2: info.area_m2,
+        emissivity: info.emissivity,
+        sky_view_factor: prep.f_sky,
+        beta: prep.beta,
+    };
+    let q_lw_full = exterior_longwave_w(&surface, t_sky_raw, t_ext, t_node_c);
+
+    let e_factor = prep.e_factor;
+    let t_surf_k = t_node_c + CELSIUS_TO_KELVIN;
+    let h_lwr_inj =
+        e_factor * ((1.0 - prep.beta_f_sky) * t_air_k4 + prep.beta_f_sky * t_sky_eff_k4);
+    let h_rad = 4.0 * e_factor * (t_surf_k * t_surf_k * t_surf_k);
+    let t_eff_c = if h_rad > 1e-15 {
+        (h_lwr_inj / h_rad + 0.75 * t_surf_k) - CELSIUS_TO_KELVIN
+    } else {
+        t_node_c
+    };
+
     let forced_smooth_h = prep.live_forced_h(wind_speed_m_s, wind_dir_deg);
     let delta_t_node_air = t_node_c - t_ext;
     let node_delta_cuberoot = libm::cbrt(delta_t_node_air);
@@ -728,7 +785,7 @@ fn direct_node_convection_delta_w(
             prep.baseline_conductance_w_k,
         ));
     }
-    Ok(delta_q_conv_w)
+    Ok((q_lw_full, h_rad, t_eff_c, delta_q_conv_w))
 }
 
 /// Cold warning for a window exterior film below the natural-convection floor.
@@ -825,25 +882,24 @@ fn solve_eliminated_skin_miss(
     let forced_smooth_h = prep.live_forced_h(step.wind_speed_m_s, step.wind_dir_deg);
     let convection = prep.convection_base.with_forced_smooth_h(forced_smooth_h);
     let y_guess = libm::cbrt(warm_surface_temp_c - air_temp_c);
-    let cached_guess_point = prep
-        .skin_cached_point
-        .as_ref()
-        .filter(|cached| {
-            cached.env_key.air_temp_bits == env_key.air_temp_bits
+    let cached_guess_point = match &prep.memo {
+        ExteriorSurfaceMemo::Skin(cached)
+            if cached.env_key.air_temp_bits == env_key.air_temp_bits
                 && cached.env_key.sky_temp_bits == env_key.sky_temp_bits
                 && cached.env_key.solar_w_bits == env_key.solar_w_bits
                 && cached.env_key.wind_speed_bits == env_key.wind_speed_bits
                 && cached.env_key.wind_dir_bits == env_key.wind_dir_bits
-                && cached.y.to_bits() == y_guess.to_bits()
-        })
-        .map(|cached| {
+                && cached.y.to_bits() == y_guess.to_bits() =>
+        {
             let residual =
                 cached.point.t_surface_c - t_surf_init - cached.point.qd_total_w * rad_res_k_w;
-            SkinBalancePoint {
+            Some(SkinBalancePoint {
                 residual,
                 ..cached.point
-            }
-        });
+            })
+        }
+        _ => None,
+    };
     let balance = SkinBalance {
         h_lwr_inj,
         e_factor,
@@ -877,21 +933,21 @@ fn solve_eliminated_skin_miss(
             info.surface_id, step.wind_speed_m_s, step.wind_dir_deg
         ))
     })?;
-    prep.skin_cached_point =
-        if outcome.point.derivative.is_finite() && outcome.point.derivative != 0.0 {
-            Some(SkinCachedPoint {
-                env_key,
-                y: outcome.root,
-                point: SkinBalancePoint {
-                    residual: outcome.residual,
-                    ..outcome.point
-                },
-                #[cfg(feature = "observe")]
-                bracket_width_k: outcome.bracket_width_k,
-            })
-        } else {
-            None
-        };
+    prep.memo = if outcome.point.derivative.is_finite() && outcome.point.derivative != 0.0 {
+        ExteriorSurfaceMemo::Skin(SkinCachedPoint {
+            env_key,
+            y: outcome.root,
+            injected_w: outcome.injected_w,
+            point: SkinBalancePoint {
+                residual: outcome.residual,
+                ..outcome.point
+            },
+            #[cfg(feature = "observe")]
+            bracket_width_k: outcome.bracket_width_k,
+        })
+    } else {
+        ExteriorSurfaceMemo::Empty
+    };
     Ok(outcome)
 }
 
@@ -925,6 +981,7 @@ impl ThermalSolver {
     ///
     /// `rad_res_k_w` is the exact parallel (Thévenin) form, not OCHRE's bare
     /// film; see docs/alignment/DIVERGENCES.md.
+    #[inline(never)]
     pub(super) fn apply_exterior_longwave_inputs_iterative(
         &mut self,
         u: &mut DVector<f64>,
@@ -948,11 +1005,14 @@ impl ThermalSolver {
         self.opaque_exterior_lwr_w = 0.0;
         self.opaque_exterior_solar_w = 0.0;
         self.lwr_coupling_buf.clear();
+        self.skin_damping_buf.clear();
         let wind_speed_m_s = env.weather.wind_speed_m_s;
         let wind_dir_deg = env.weather.wind_dir_deg;
+        let wind_valid = wind_speed_m_s.is_finite() && wind_dir_deg.is_finite();
         let wind_speed_bits = wind_speed_m_s.to_bits();
         let wind_dir_bits = wind_dir_deg.to_bits();
         let air_temp_bits = t_ext.to_bits();
+        let sky_temp_bits = t_sky_raw.to_bits();
         // Skin temperatures solve in the signed cube-root coordinate
         // `y = cbrt(T_s - T_air)`, where the TARP natural term is linear in
         // `|y|` and no cube root is needed inside the Newton loop. The two
@@ -1060,7 +1120,7 @@ impl ThermalSolver {
                 continue;
             }
 
-            if !wind_speed_m_s.is_finite() || !wind_dir_deg.is_finite() {
+            if !wind_valid {
                 return Err(non_finite_wind_error(
                     info.rad_frac,
                     info.surface_id,
@@ -1120,48 +1180,60 @@ impl ThermalSolver {
                     continue;
                 }
 
-                // Full T⁴ flux for diagnostics.
-                let surface = ExteriorSurface {
-                    area_m2: info.area_m2,
-                    emissivity: info.emissivity,
-                    sky_view_factor: prep.f_sky,
-                    beta: prep.beta,
+                // Full T⁴ diagnostic, linearised radiative coupling, and live
+                // DOE-2 convection delta against the static baseline baked
+                // into the RC network. Exact-bit reuse on the five determining
+                // inputs avoids repeating `exterior_longwave_w`, the radiative
+                // division, and `libm::cbrt` across identical prepare/step or
+                // steady-state evaluations while preserving bit identity.
+                let t_node_bits = t_node_c.to_bits();
+                let (q_lw_full, h_rad, t_eff_c, delta_q_conv_w) = match prep.memo {
+                    ExteriorSurfaceMemo::DirectNode {
+                        air_temp_bits: cached_air,
+                        sky_temp_bits: cached_sky,
+                        wind_speed_bits: cached_ws,
+                        wind_dir_bits: cached_wd,
+                        t_node_bits: cached_node,
+                        q_lw_full,
+                        h_rad,
+                        t_eff_c,
+                        delta_q_conv_w,
+                    } if ((cached_air ^ air_temp_bits)
+                        | (cached_sky ^ sky_temp_bits)
+                        | (cached_ws ^ wind_speed_bits)
+                        | (cached_wd ^ wind_dir_bits)
+                        | (cached_node ^ t_node_bits))
+                        == 0 =>
+                    {
+                        (q_lw_full, h_rad, t_eff_c, delta_q_conv_w)
+                    }
+                    _ => {
+                        let (q_lw_full, h_rad, t_eff_c, delta_q_conv_w) =
+                            evaluate_direct_node_miss(
+                                info,
+                                prep,
+                                t_sky_raw,
+                                t_ext,
+                                t_air_k4,
+                                t_sky_eff_k4,
+                                wind_speed_m_s,
+                                wind_dir_deg,
+                                t_node_c,
+                            )?;
+                        prep.memo = ExteriorSurfaceMemo::DirectNode {
+                            air_temp_bits,
+                            sky_temp_bits,
+                            wind_speed_bits,
+                            wind_dir_bits,
+                            t_node_bits,
+                            q_lw_full,
+                            h_rad,
+                            t_eff_c,
+                            delta_q_conv_w,
+                        };
+                        (q_lw_full, h_rad, t_eff_c, delta_q_conv_w)
+                    }
                 };
-                let q_lw_full = exterior_longwave_w(&surface, t_sky_raw, t_ext, t_node_c);
-
-                // Linearise the T⁴ exchange around the current surface temperature.
-                let e_factor = prep.e_factor;
-                let t_surf_k = t_node_c + CELSIUS_TO_KELVIN;
-
-                // Incoming radiative flux [W] (independent of T_surf).
-                let h_lwr_inj = e_factor
-                    * ((1.0 - prep.beta_f_sky) * t_air_k4 + prep.beta_f_sky * t_sky_eff_k4);
-
-                // Linearised radiation coefficient [W/K].
-                let h_rad = 4.0 * e_factor * (t_surf_k * t_surf_k * t_surf_k);
-
-                // Effective radiative temperature [°C].
-                // T_eff_k = (h_lwr_inj + 3·e_factor·T_surf_k⁴) / h_rad
-                //         = h_lwr_inj / h_rad + 0.75 · T_surf_k
-                let t_eff_c = if h_rad > 1e-15 {
-                    (h_lwr_inj / h_rad + 0.75 * t_surf_k) - CELSIUS_TO_KELVIN
-                } else {
-                    t_node_c
-                };
-
-                // Live DOE-2 convection delta against the static baseline
-                // baked into the RC network. Evaluated at the current node
-                // temperature and injected explicitly into `u`, so a negative
-                // delta never enters the semi-implicit diagonal: that coupling
-                // carries only positive radiative damping.
-                let delta_q_conv_w = direct_node_convection_delta_w(
-                    info,
-                    prep,
-                    wind_speed_m_s,
-                    wind_dir_deg,
-                    t_node_c,
-                    t_ext,
-                )?;
                 u[info.input_index] += delta_q_conv_w;
 
                 // Push coupling data for build_coupling.
@@ -1171,13 +1243,8 @@ impl ThermalSolver {
                 // The forcing term provides h_rad·T_eff (external) and the
                 // d*x term cancels the −d*x subtraction in build_coupled_rhs.
                 // Net: x_next = (rhs + h_rad·T_eff·b) / (1 + d) — semi-implicit.
-                self.lwr_coupling_buf.push(ExteriorCouplingEntry {
-                    state_idx: info.state_index,
-                    input_idx: info.input_index,
-                    coupling_w_k: h_rad,
-                    t_eff_c,
-                    kind: ExteriorCouplingKind::LinearisedLongwave,
-                });
+                self.lwr_coupling_buf
+                    .push((info.state_index, info.input_index, h_rad, t_eff_c));
 
                 // Track total opaque LWR for diagnostics. This flux is NOT
                 // in `u` (it goes through the coupling mechanism), so the
@@ -1217,16 +1284,14 @@ impl ThermalSolver {
             // Indexed through the surface's pre-resolved slot: no per-surface
             // rescan of the irradiance vec and no `HashMap` lookup.
             let solar_w = prep
-                .irr_slot
+                .irr_slot()
                 .and_then(|slot| env.weather.solar_irradiance.get(slot))
                 .map(|irr| {
-                    info.absorptance
-                        * info.area_m2
+                    prep.solar_abs_area_m2
                         * (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2)
                 })
                 .unwrap_or(0.0);
             let solar_w_bits = solar_w.to_bits();
-            let sky_temp_bits = t_sky_raw.to_bits();
             let t_node_bits = t_node_c.to_bits();
             let warm_surface_temp_c = self.exterior_surface_temps[i];
             let env_key = SkinPointEnvKey {
@@ -1238,24 +1303,26 @@ impl ThermalSolver {
                 t_node_bits,
                 warm_temp_bits: warm_surface_temp_c.to_bits(),
             };
-            let point = match prep.skin_cached_point.as_ref() {
-                Some(cached) if cached.env_key.matches(&env_key) => EliminatedSkinPoint {
-                    root: cached.y,
-                    t_surface_c: cached.point.t_surface_c,
-                    injected_w: cached.point.qd_total_w * info.rad_frac,
-                    q_lw_w: cached.point.q_lw_w,
-                    derivative: cached.point.derivative,
-                    #[cfg(feature = "observe")]
-                    iterations: 0,
-                    #[cfg(feature = "observe")]
-                    memo_hit: true,
-                    #[cfg(feature = "observe")]
-                    used_full_bracket: false,
-                    #[cfg(feature = "observe")]
-                    bracket_width_k: cached.bracket_width_k,
-                    #[cfg(feature = "observe")]
-                    residual: cached.point.residual,
-                },
+            let point = match &prep.memo {
+                ExteriorSurfaceMemo::Skin(cached) if cached.env_key.matches(&env_key) => {
+                    EliminatedSkinPoint {
+                        root: cached.y,
+                        t_surface_c: cached.point.t_surface_c,
+                        injected_w: cached.injected_w,
+                        q_lw_w: cached.point.q_lw_w,
+                        derivative: cached.point.derivative,
+                        #[cfg(feature = "observe")]
+                        iterations: 0,
+                        #[cfg(feature = "observe")]
+                        memo_hit: true,
+                        #[cfg(feature = "observe")]
+                        used_full_bracket: false,
+                        #[cfg(feature = "observe")]
+                        bracket_width_k: cached.bracket_width_k,
+                        #[cfg(feature = "observe")]
+                        residual: cached.point.residual,
+                    }
+                }
                 _ => {
                     let outcome = solve_eliminated_skin_miss(
                         info,
@@ -1312,13 +1379,12 @@ impl ThermalSolver {
                     info.rad_res_k_w,
                 );
                 if skin_damping > 0.0 {
-                    self.lwr_coupling_buf.push(ExteriorCouplingEntry {
-                        state_idx: info.state_index,
-                        input_idx: info.input_index,
-                        coupling_w_k: skin_damping,
-                        t_eff_c: t_node_c,
-                        kind: ExteriorCouplingKind::EliminatedSkinDamping,
-                    });
+                    self.skin_damping_buf.push((
+                        info.state_index,
+                        info.input_index,
+                        skin_damping,
+                        t_node_c,
+                    ));
                 }
             }
 
@@ -2626,14 +2692,7 @@ mod tests {
             "opaque rad_frac==0: lwr_coupling_buf must have exactly 1 entry"
         );
 
-        let super::ExteriorCouplingEntry {
-            state_idx,
-            input_idx,
-            coupling_w_k: h_rad,
-            t_eff_c,
-            kind,
-        } = solver.lwr_coupling_buf[0];
-        assert_eq!(kind, super::ExteriorCouplingKind::LinearisedLongwave);
+        let (state_idx, input_idx, h_rad, t_eff_c) = solver.lwr_coupling_buf[0];
         assert_eq!(state_idx, 0, "state_idx must be 0");
         assert_eq!(input_idx, 1, "input_idx must be 1");
         assert!(
@@ -2839,11 +2898,7 @@ mod tests {
         assert_eq!(idx, 0, "coupling state index must be 0");
 
         // Verify the coupling algebra: forcing = h_rad·T_eff·b + d·x
-        let super::ExteriorCouplingEntry {
-            coupling_w_k: h_rad,
-            t_eff_c,
-            ..
-        } = solver.lwr_coupling_buf[0];
+        let (_, _, h_rad, t_eff_c) = solver.lwr_coupling_buf[0];
         let b_coeff = solver.model.b_eff()[(0, 1)];
         let d_expected = h_rad * b_coeff;
         let x0 = solver.x[0];
@@ -3873,6 +3928,93 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Direct-node (`rad_frac == 0`) live convection memoization must return
+    /// exact bits on repeated inputs and invalidate whenever outdoor air
+    /// temperature, wind speed, wind direction, or node temperature changes.
+    #[test]
+    fn direct_node_convection_memo_reuses_exact_bits_and_invalidates_on_any_input_change() {
+        let base_env = iterative_wall_env(-15.0, -30.0);
+        let make_direct_solver = |env: &EnvironmentState| {
+            let mut solver = iterative_wall_solver(env);
+            let info = &mut solver.config.exterior_surfaces[0];
+            info.rad_frac = 0.0;
+            info.rad_res_k_w = 0.0;
+            info.azimuth_deg = 180.0;
+            let b_eff = solver.model.b_eff()[(info.state_index, info.input_index)];
+            solver.prepared_exterior_surfaces[0] = PreparedExteriorSurface::new(info, false, b_eff);
+            solver
+        };
+
+        let mut cached = make_direct_solver(&base_env);
+        let input_idx = cached.config.exterior_surfaces[0].input_index;
+        let state_idx = cached.config.exterior_surfaces[0].state_index;
+
+        // First evaluation populates the direct-node memo; second hits it.
+        let mut u_first = DVector::zeros(cached.model.input_dim());
+        cached
+            .apply_exterior_longwave_inputs_iterative(&mut u_first, &base_env)
+            .unwrap();
+        let mut u_hit = DVector::zeros(cached.model.input_dim());
+        cached
+            .apply_exterior_longwave_inputs_iterative(&mut u_hit, &base_env)
+            .unwrap();
+        assert_eq!(
+            u_hit[input_idx].to_bits(),
+            u_first[input_idx].to_bits(),
+            "memo hit must be bit-identical to the fresh computation"
+        );
+
+        // Changing any of the four determining inputs must invalidate the memo
+        // and match a fresh solver with an empty memo bit for bit.
+        let mut env_air = base_env.clone();
+        env_air.weather.outdoor_temp_c =
+            f64::from_bits(base_env.weather.outdoor_temp_c.to_bits() + 1);
+        let mut env_sky = base_env.clone();
+        env_sky.weather.sky_temp_c = f64::from_bits(base_env.weather.sky_temp_c.to_bits() + 1);
+        let mut env_ws = base_env.clone();
+        env_ws.weather.wind_speed_m_s = 6.2;
+        let mut env_wd = base_env.clone();
+        env_wd.weather.wind_dir_deg = 10.0;
+
+        for (label, env_case, node_delta) in [
+            ("outdoor_temp_1ulp", env_air, 0.0),
+            ("sky_temp_1ulp", env_sky, 0.0),
+            ("wind_speed", env_ws, 0.0),
+            ("wind_dir", env_wd, 0.0),
+            ("node_temp", base_env.clone(), 1.5),
+        ] {
+            let mut fresh = make_direct_solver(&env_case);
+            if node_delta != 0.0 {
+                cached.x[state_idx] += node_delta;
+                fresh.x[state_idx] = cached.x[state_idx];
+            } else {
+                fresh.x[state_idx] = cached.x[state_idx];
+            }
+            let mut u_cached = DVector::zeros(cached.model.input_dim());
+            let mut u_fresh = DVector::zeros(fresh.model.input_dim());
+            cached
+                .apply_exterior_longwave_inputs_iterative(&mut u_cached, &env_case)
+                .unwrap();
+            fresh
+                .apply_exterior_longwave_inputs_iterative(&mut u_fresh, &env_case)
+                .unwrap();
+            assert_eq!(
+                u_cached[input_idx].to_bits(),
+                u_fresh[input_idx].to_bits(),
+                "memoized solver must match fresh solver bit-for-bit after {label} change"
+            );
+            assert_eq!(
+                cached.opaque_exterior_lwr_w.to_bits(),
+                fresh.opaque_exterior_lwr_w.to_bits(),
+                "memoized solver LWR diagnostic must match fresh solver bit-for-bit after {label} change"
+            );
+            assert_eq!(
+                cached.lwr_coupling_buf, fresh.lwr_coupling_buf,
+                "memoized solver LWR coupling must match fresh solver bit-for-bit after {label} change"
+            );
         }
     }
 }

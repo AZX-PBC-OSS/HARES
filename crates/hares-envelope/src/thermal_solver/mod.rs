@@ -509,7 +509,13 @@ pub struct ThermalSolver {
     /// - EnergyPlus `ConvectionCoefficients.cc:661-678` (linearised `HRad`)
     /// - EnergyPlus `HeatBalanceSurfaceManager.cc:9575-9592` (combined film)
     /// - ASHRAE HoF 2021 Ch.4 §4.2 (linearised radiation coefficient)
-    lwr_coupling_buf: Vec<longwave::ExteriorCouplingEntry>,
+    lwr_coupling_buf: Vec<(usize, usize, f64, f64)>,
+    /// Pre-allocated buffer for eliminated-skin (`rad_frac > 0`) semi-implicit
+    /// damping candidates: `(state_idx, input_idx, damping_w_k, t_node_c)`.
+    /// Populated by `apply_exterior_longwave_inputs_iterative` only for surfaces
+    /// that can cross `SKIN_DAMPING_COUPLING_THRESHOLD`, and materialized by
+    /// `build_coupling` against the step's active flow model `B_eff`.
+    skin_damping_buf: Vec<(usize, usize, f64, f64)>,
     /// Per-zone energy balance residuals [W] from the current timestep's closure check.
     /// Populated by `integrate_inner`, consumed by `format_domain_update` for telemetry.
     energy_balance_residuals: HashMap<ZoneId, f64>,
@@ -2282,6 +2288,7 @@ impl ThermalSolver {
             latent_pairs_buf: Vec::with_capacity(n_zones_for_latent),
             custom_payload_buf: Vec::with_capacity(n_zones_for_latent * 5),
             lwr_coupling_buf: Vec::with_capacity(n_ext_surfaces),
+            skin_damping_buf: Vec::with_capacity(n_ext_surfaces),
             full_system_stored_energy_w: 0.0,
             thermal_balance_q_gains: Vec::with_capacity(n_zones_for_latent.max(1)),
             thermal_balance_q_loss: 0.0,
@@ -12563,6 +12570,9 @@ mod tests {
             solver.prepare_inputs(&ports, &env).unwrap();
             if matches!(mode, CacheMode::Defeated) {
                 solver.env_cache_valid = false;
+                for prep in &mut solver.prepared_exterior_surfaces {
+                    prep.clear_memo();
+                }
             }
             let mut out = DomainUpdate::empty(hares_types::THERMAL);
             solver.integrate(&ports, &env, &mut out).unwrap();
@@ -12702,6 +12712,9 @@ mod tests {
                 solver.prepare_inputs(&ports, &env).unwrap();
                 if matches!(mode, CacheMode::Defeated) {
                     solver.env_cache_valid = false;
+                    for prep in &mut solver.prepared_exterior_surfaces {
+                        prep.clear_memo();
+                    }
                 }
                 // The dispatch: the ideal solve against the prepare build's
                 // inputs, the capacity deposited into the ports.
@@ -12747,6 +12760,9 @@ mod tests {
                 solver.prepare_inputs(&ports, &env).unwrap();
                 if matches!(mode, CacheMode::Defeated) {
                     solver.env_cache_valid = false;
+                    for prep in &mut solver.prepared_exterior_surfaces {
+                        prep.clear_memo();
+                    }
                 }
                 let mut out = DomainUpdate::empty(hares_types::THERMAL);
                 solver.integrate(&ports, &env, &mut out).unwrap();

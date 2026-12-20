@@ -293,7 +293,7 @@ impl ThermalSolver {
             if prep.is_window {
                 continue;
             }
-            let Some(slot) = prep.irr_slot else {
+            let Some(slot) = prep.irr_slot() else {
                 continue;
             };
             let Some(irr) = env.weather.solar_irradiance.get(slot) else {
@@ -700,7 +700,7 @@ impl ThermalSolver {
             .iter_mut()
             .zip(self.config.exterior_surfaces.iter())
         {
-            prep.irr_slot = self.solar_irr_slot_buf.get(&info.surface_id).copied();
+            prep.set_irr_slot(self.solar_irr_slot_buf.get(&info.surface_id).copied());
         }
     }
 

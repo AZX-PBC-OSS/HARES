@@ -27,9 +27,7 @@ use nalgebra::DVector;
 use super::ActiveModelToken;
 use super::ThermalSolver;
 use super::config::{AirflowControl, FilmCoefficientModel, StateSpaceWiring, ThermalSolverError};
-use super::longwave::{
-    ExteriorCouplingEntry, ExteriorCouplingKind, SKIN_DAMPING_COUPLING_THRESHOLD,
-};
+use super::longwave::SKIN_DAMPING_COUPLING_THRESHOLD;
 #[cfg(any(test, debug_assertions))]
 use super::solar::resnet_is_winter;
 use crate::boundary_rc::depth_mm_key;
@@ -712,26 +710,28 @@ impl ThermalSolver {
         //
         // See `apply_exterior_longwave_inputs_iterative` for the linearisation
         // derivation.
-        for &ExteriorCouplingEntry {
-            state_idx,
-            input_idx,
-            coupling_w_k,
-            t_eff_c,
-            kind,
-        } in &self.lwr_coupling_buf
-        {
-            if coupling_w_k.abs() < 1e-15 {
+        for &(state_idx, input_idx, h_rad, t_eff_c) in &self.lwr_coupling_buf {
+            if h_rad.abs() < 1e-15 {
                 continue;
             }
             let b_coeff = b_eff[(state_idx, input_idx)];
-            let d = coupling_w_k * b_coeff;
-            if kind == ExteriorCouplingKind::EliminatedSkinDamping
-                && d <= SKIN_DAMPING_COUPLING_THRESHOLD
-            {
-                continue;
-            }
-            let forcing = coupling_w_k * t_eff_c * b_coeff + d * self.x[state_idx];
+            let d = h_rad * b_coeff;
+            let forcing = h_rad * t_eff_c * b_coeff + d * self.x[state_idx];
             self.coupling_buf.push((state_idx, d, forcing));
+        }
+        if !self.skin_damping_buf.is_empty() {
+            for &(state_idx, input_idx, coupling_w_k, t_node_c) in &self.skin_damping_buf {
+                if coupling_w_k.abs() < 1e-15 {
+                    continue;
+                }
+                let b_coeff = b_eff[(state_idx, input_idx)];
+                let d = coupling_w_k * b_coeff;
+                if d <= SKIN_DAMPING_COUPLING_THRESHOLD {
+                    continue;
+                }
+                let forcing = coupling_w_k * t_node_c * b_coeff + d * self.x[state_idx];
+                self.coupling_buf.push((state_idx, d, forcing));
+            }
         }
     }
 

@@ -402,6 +402,9 @@ impl ThermalSolver {
         // invalidation: a restore does not change them, and a later step's
         // refresh recomputes when they do.
         self.airflow_cache.invalidate();
+        for prep in &mut self.prepared_exterior_surfaces {
+            prep.clear_memo();
+        }
         self.active_flow_model = snap.active_flow_model;
         self.x.copy_from_slice(&snap.x);
         self.last_u.copy_from_slice(&snap.last_u);
