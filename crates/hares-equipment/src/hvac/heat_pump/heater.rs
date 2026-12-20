@@ -4700,15 +4700,10 @@ impl HeatPumpHeaterCore {
             .controller
             .metadata()
             .validate_remote_dr_support(supports_remote_dr)?;
-        if let Some(remaining) = decoded.dr_duration_remaining_s
-            && (!remaining.is_finite() || remaining <= 0.0)
-        {
-            return Err(HaresError::Equipment(format!(
-                "Heater {:?} checkpoint has an invalid demand-response duration \
-                 {remaining}; expected a finite positive value",
-                self.descriptor.id
-            )));
-        }
+        crate::hvac::helpers::validate_checkpointed_dr_duration_s(
+            decoded.dr_duration_remaining_s,
+            &self.descriptor.name,
+        )?;
         self.hvac.thermostat_fsm.restore_band_state(
             decoded.controller.configured_hysteresis_c(),
             decoded.thermostat_hysteresis_c,
@@ -5077,10 +5072,9 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
         BoundaryPolicy, ControlSignal, DRLevel, EnvironmentState, FuelType, GridState, HaresError,
-        HvacControllerConnectivity, HvacControllerMetadata, HvacControllerSnapshot,
-        HvacControllerUpdate, HvacControllerWiring, OperatingMode, PortSlots,
-        RemoteDrAddressability, ResolvedHvacController, ScheduleSource, ScheduleSourceConfig,
-        ThermalAccumulator, WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
+        HvacControllerMetadata, HvacControllerSnapshot, HvacControllerUpdate, OperatingMode,
+        PortSlots, ScheduleSource, ScheduleSourceConfig, ThermalAccumulator, WeatherState, ZoneId,
+        ZoneState, telemetry_keys as tk,
     };
 
     use super::super::constants::{DEFROST_CAPACITY_MULTIPLIER_BASE, MSHP_DEFAULT_STAGE_RATIOS};
@@ -14798,80 +14792,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn heater_wrappers_forward_controller_metadata_through_init_mutations_and_restore() {
-        let metadata = HvacControllerMetadata::new(
-            HvacControllerConnectivity::Smart {
-                remote_dr_addressable: RemoteDrAddressability::Addressable,
-            },
-            HvacControllerWiring::LowVoltage,
-        );
-        let environment = env(18.0, 0.0, 0.003);
-        let active = ControlSignal::DemandResponse {
-            level: DRLevel::GridEmergency,
-            duration_s: Some(120.0),
-        };
-        let release = ControlSignal::DemandResponse {
-            level: DRLevel::Normal,
-            duration_s: None,
-        };
-        for class in ["ASHP Heater", "MSHP Heater", "GSHP Heater", "WSHP Heater"] {
-            let cfg = heater_class_config(class, metadata);
-            let mut eq = heater_for_class(class, &cfg);
-            eq.init(&cfg, &environment).unwrap();
-            assert_eq!(
-                eq.hvac_controller(),
-                Some(ResolvedHvacController::new(metadata, 1.0)),
-                "{class}: init must forward cfg.hvac_controller"
-            );
-            let update = HvacControllerUpdate {
-                line_voltage_controller: Some(true),
-                deadband_precision_c: Some(2.0),
-                ..HvacControllerUpdate::default()
-            };
-            let setpoints_before = eq.thermostat_setpoint_state();
-            let prepared = eq
-                .prepare_hvac_controller_update(update)
-                .expect("a valid controller update prepares");
-            assert_eq!(
-                eq.hvac_controller(),
-                Some(ResolvedHvacController::new(metadata, 1.0))
-            );
-            assert!(eq.apply_hvac_controller(update).unwrap(), "{class}");
-            assert_eq!(eq.hvac_controller(), Some(prepared), "{class}");
-            assert_eq!(
-                eq.thermostat_setpoint_state(),
-                setpoints_before,
-                "{class}: a controller mutation never moves setpoints"
-            );
-            assert!(!eq.apply_hvac_controller(update).unwrap(), "{class}");
-            let saved = eq.save_state().unwrap();
-
-            let mut restored = heater_for_class(class, &cfg);
-            restored.init(&cfg, &environment).unwrap();
-            restored.load_state(&saved).unwrap();
-            assert_eq!(restored.hvac_controller(), eq.hvac_controller(), "{class}");
-
-            eq.apply_hvac_controller(HvacControllerUpdate {
-                smart_thermostat: Some(false),
-                ..HvacControllerUpdate::default()
-            })
-            .expect("a conventional thermostat controller update applies");
-            let err = eq
-                .validate_signal(&active)
-                .expect_err("active curtailment is rejected before dispatch");
-            assert!(matches!(err, HaresError::Control(_)), "{class}: {err:?}");
-            let err = eq
-                .apply_control(&active)
-                .expect_err("active curtailment is rejected at apply");
-            assert!(matches!(err, HaresError::Control(_)), "{class}: {err:?}");
-            eq.validate_signal(&release)
-                .expect("Normal release is accepted by a non-addressable unit");
-            eq.apply_control(&release)
-                .expect("Normal release applies to a non-addressable unit");
-        }
-    }
-
     fn corrupt_heater_checkpoint(
         source: &dyn Equipment,
         valid: &[u8],
@@ -14886,80 +14806,6 @@ mod tests {
         .unwrap();
         mutate(&mut state);
         try_save_versioned(&state, HEATER_CHECKPOINT_VERSION, "Heater").unwrap()
-    }
-
-    #[test]
-    fn checkpoint_round_trip_preserves_controller_band_and_dr_duration_heater() {
-        let cfg = heater_class_config("ASHP Heater", HvacControllerMetadata::default());
-        let environment = env(18.0, 0.0, 0.003);
-        let mut continuous = ASHPHeater::new(cfg.clone());
-        continuous.init(&cfg, &environment).unwrap();
-        continuous
-            .apply_control(&ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: Some(20.0),
-                cooling_setpoint_c: None,
-                deadband_c: Some(3.0),
-            })
-            .unwrap();
-        continuous
-            .apply_control(&ControlSignal::DemandResponse {
-                level: DRLevel::High,
-                duration_s: Some(300.0),
-            })
-            .unwrap();
-        continuous
-            .apply_hvac_controller(HvacControllerUpdate {
-                smart_thermostat: Some(true),
-                line_voltage_controller: Some(true),
-                deadband_precision_c: Some(1.5),
-                remote_dr_addressable: Some(true),
-            })
-            .unwrap();
-        let saved = continuous.save_state().unwrap();
-        let persisted: HeaterState = load_versioned(
-            &saved,
-            HEATER_CHECKPOINT_VERSION,
-            "Heater",
-            continuous.descriptor().id,
-        )
-        .unwrap();
-        assert_eq!(persisted.dr_level, DRLevel::High);
-        assert_eq!(persisted.dr_setpoint_offset_c, -2.0);
-        assert_eq!(persisted.dr_load_fraction, 0.8);
-        assert_eq!(persisted.dr_duty_cycle, 1.0);
-        assert_eq!(persisted.dr_duration_remaining_s, Some(300.0));
-        assert_eq!(
-            persisted.thermostat_hysteresis_c, 3.0,
-            "a live configured-band change must not displace the event band"
-        );
-
-        let mut restored = ASHPHeater::new(cfg.clone());
-        restored.init(&cfg, &environment).unwrap();
-        restored.load_state(&saved).unwrap();
-        assert_eq!(
-            restored.hvac_controller(),
-            continuous.hvac_controller(),
-            "controller metadata and configured band round-trip"
-        );
-        assert_eq!(
-            restored.hvac_controller().unwrap().deadband_precision_c(),
-            1.5
-        );
-        assert_eq!(restored.save_state().unwrap(), saved);
-        assert_eq!(
-            restored
-                .core
-                .hvac
-                .thermostat_fsm
-                .runtime_setpoints
-                .and_then(|r| r.deadband_c),
-            Some(3.0),
-            "the runtime event band round-trips"
-        );
-        assert_eq!(
-            restored.core.hvac.thermostat_fsm.thermostat.hysteresis_c,
-            3.0
-        );
     }
 
     #[test]

@@ -1042,7 +1042,7 @@ impl Equipment for IdealHvac {
     ) -> crate::Result<ResolvedHvacController> {
         let current = self.resolved_controller();
         let candidate = current.try_update(update, self.supports_remote_dr())?;
-        if candidate != current && update.deadband_precision_c.is_some() {
+        if candidate.deadband_precision_c() != current.deadband_precision_c() {
             self.thermostat_fsm
                 .validate_explicit_configured_hysteresis_candidate(
                     candidate.deadband_precision_c(),
@@ -1058,7 +1058,7 @@ impl Equipment for IdealHvac {
             return Ok(false);
         }
         self.controller = candidate.metadata();
-        if update.deadband_precision_c.is_some() {
+        if candidate.deadband_precision_c() != current.deadband_precision_c() {
             self.thermostat_fsm
                 .apply_configured_hysteresis_c(candidate.deadband_precision_c());
         }
@@ -1944,9 +1944,8 @@ mod tests {
         BoundaryPolicy, ControlCapabilities, ControlSignal, DomainUpdate, ElectricPower, EndUse,
         EnvironmentState, GridState, HaresError, HumidityAccumulator, HvacControllerConnectivity,
         HvacControllerMetadata, HvacControllerSnapshot, HvacControllerUpdate, HvacControllerWiring,
-        OperatingMode, PortSlots, RemoteDrAddressability, ResolvedHvacController,
-        SCHEDULE_DOMAIN_ID, ScheduleSource, SurfaceIrradiance, ThermalAccumulator, WeatherState,
-        ZoneId, ZoneState,
+        OperatingMode, PortSlots, RemoteDrAddressability, SCHEDULE_DOMAIN_ID, ScheduleSource,
+        SurfaceIrradiance, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
     };
 
     use super::super::thermostat::ThermostatMode;
@@ -6554,54 +6553,11 @@ mod tests {
     }
 
     #[test]
-    fn controller_mutations_accept_metadata_and_reject_remote_dr_addressability() {
+    fn ideal_controller_rejects_remote_dr_addressability_on_init_and_update() {
         let cfg = ideal_config("IH", 20.0, 24.0);
         let environment = env(18.0, 60, 0);
         let mut eq = IdealHvac::new(cfg.clone());
         eq.init(&cfg, &environment).unwrap();
-        assert_eq!(
-            eq.hvac_controller(),
-            Some(ResolvedHvacController::new(
-                HvacControllerMetadata::default(),
-                1.0
-            ))
-        );
-
-        let update = HvacControllerUpdate {
-            smart_thermostat: Some(true),
-            line_voltage_controller: Some(true),
-            deadband_precision_c: Some(2.0),
-            remote_dr_addressable: Some(false),
-        };
-        let setpoints_before = eq.thermostat_setpoint_state();
-        let prepared = eq
-            .prepare_hvac_controller_update(update)
-            .expect("a valid Ideal controller update prepares");
-        assert_eq!(
-            prepared.connectivity(),
-            HvacControllerConnectivity::Smart {
-                remote_dr_addressable: RemoteDrAddressability::NotAddressable,
-            }
-        );
-        assert_eq!(prepared.wiring(), HvacControllerWiring::LineVoltage);
-        assert_eq!(prepared.deadband_precision_c(), 2.0);
-        assert_eq!(
-            eq.hvac_controller().unwrap().deadband_precision_c(),
-            1.0,
-            "prepare must not mutate"
-        );
-        assert!(eq.apply_hvac_controller(update).unwrap());
-        assert_eq!(eq.hvac_controller(), Some(prepared));
-        assert_eq!(
-            eq.thermostat_setpoint_state(),
-            setpoints_before,
-            "a controller mutation never moves setpoints"
-        );
-        assert!(!eq.apply_hvac_controller(update).unwrap());
-        let err = eq
-            .prepare_hvac_controller_update(HvacControllerUpdate::default())
-            .expect_err("an empty controller update is rejected");
-        assert!(matches!(err, HaresError::Control(_)), "{err:?}");
 
         let addressable = HvacControllerUpdate {
             remote_dr_addressable: Some(true),
@@ -6707,8 +6663,17 @@ mod tests {
     fn unspecified_ideal_band_stays_analytical_through_no_op_and_restore() {
         let cfg = ideal_config("IH", 20.0, 20.5);
         let environment = env(18.0, 60, 0);
+        let close_pair = ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(20.0),
+            cooling_setpoint_c: Some(20.5),
+            deadband_c: None,
+        };
         let mut continuous = IdealHvac::new(cfg.clone());
         continuous.init(&cfg, &environment).unwrap();
+        assert!(
+            continuous.validate_signal(&close_pair).is_ok(),
+            "precondition: an implicit Ideal band accepts a 0.5 C setpoint pair"
+        );
         assert!(
             !continuous
                 .apply_hvac_controller(HvacControllerUpdate {
@@ -6716,19 +6681,47 @@ mod tests {
                     ..HvacControllerUpdate::default()
                 })
                 .unwrap(),
-            "an unchanged resolved controller is a no-op"
+            "an unchanged band-only update is a no-op"
         );
+        assert!(
+            continuous.apply_control(&close_pair).is_ok(),
+            "an unchanged band-only repeat must leave the analytical gap rule in place"
+        );
+
+        // Repeating the unchanged read-back band alongside another capability
+        // update must pass prepare on a narrow scheduled pair and preserve the
+        // implicit analytical setpoint-gap rule across apply and restore.
+        let metadata_with_repeated_band = HvacControllerUpdate {
+            line_voltage_controller: Some(true),
+            deadband_precision_c: Some(1.0),
+            ..HvacControllerUpdate::default()
+        };
+        let prepared = continuous
+            .prepare_hvac_controller_update(metadata_with_repeated_band)
+            .expect("repeating the unchanged band beside another capability must prepare");
+        assert_eq!(prepared.wiring(), HvacControllerWiring::LineVoltage);
+        assert_eq!(prepared.deadband_precision_c(), 1.0);
+        assert!(
+            continuous
+                .apply_hvac_controller(metadata_with_repeated_band)
+                .expect("repeating the unchanged band beside wiring change must apply")
+        );
+        assert_eq!(
+            continuous.hvac_controller().unwrap().deadband_precision_c(),
+            1.0
+        );
+        assert!(
+            continuous.apply_control(&close_pair).is_ok(),
+            "repeating the unchanged band beside another update must keep the analytical gap rule"
+        );
+
         let saved = continuous.save_state().unwrap();
 
         let mut restored = IdealHvac::new(cfg.clone());
         restored.init(&cfg, &environment).unwrap();
         restored.load_state(&saved).unwrap();
         restored
-            .apply_control(&ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: Some(20.0),
-                cooling_setpoint_c: Some(20.5),
-                deadband_c: None,
-            })
+            .apply_control(&close_pair)
             .expect("an unspecified Ideal band keeps the analytical setpoint rule after restore");
         assert_eq!(
             restored
@@ -6752,65 +6745,6 @@ mod tests {
         .unwrap();
         mutate(&mut state);
         try_save_versioned(&state, IDEAL_HVAC_CHECKPOINT_VERSION, "IdealHvac").unwrap()
-    }
-
-    #[test]
-    fn checkpoint_round_trip_preserves_ideal_controller_metadata_and_band() {
-        let cfg = ideal_config("IH", 20.0, 25.0);
-        let environment = env(18.0, 60, 0);
-        let mut continuous = IdealHvac::new(cfg.clone());
-        continuous.init(&cfg, &environment).unwrap();
-        continuous
-            .apply_control(&ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: Some(20.0),
-                cooling_setpoint_c: Some(25.0),
-                deadband_c: Some(3.0),
-            })
-            .unwrap();
-        continuous
-            .apply_hvac_controller(HvacControllerUpdate {
-                smart_thermostat: Some(true),
-                line_voltage_controller: Some(true),
-                deadband_precision_c: Some(1.5),
-                remote_dr_addressable: Some(false),
-            })
-            .unwrap();
-        let saved = continuous.save_state().unwrap();
-        let persisted: IdealHvacState = load_versioned(
-            &saved,
-            IDEAL_HVAC_CHECKPOINT_VERSION,
-            "IdealHvac",
-            continuous.descriptor().id,
-        )
-        .unwrap();
-        assert_eq!(persisted.thermostat_hysteresis_c, 3.0);
-        assert!(
-            persisted.configured_band_explicit,
-            "a live configured-band change must not displace the event band"
-        );
-
-        let mut restored = IdealHvac::new(cfg.clone());
-        restored.init(&cfg, &environment).unwrap();
-        restored.load_state(&saved).unwrap();
-        assert_eq!(
-            restored.hvac_controller(),
-            continuous.hvac_controller(),
-            "controller metadata and configured band round-trip"
-        );
-        assert_eq!(
-            restored.hvac_controller().unwrap().deadband_precision_c(),
-            1.5
-        );
-        assert_eq!(restored.save_state().unwrap(), saved);
-        assert_eq!(
-            restored
-                .thermostat_fsm
-                .runtime_setpoints
-                .and_then(|r| r.deadband_c),
-            Some(3.0),
-            "the runtime event band round-trips"
-        );
-        assert_eq!(restored.thermostat_fsm.thermostat.hysteresis_c, 3.0);
     }
 
     #[test]

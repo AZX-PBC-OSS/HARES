@@ -628,12 +628,17 @@ impl ThermostatFsm {
     /// Applies a live configured-band change without displacing an explicit
     /// event band.
     ///
-    /// The configured band always updates to `new_hyst`, including an Ideal
-    /// unit's explicit setpoint-gap rule. The active hysteresis follows
+    /// A value equal to the current configured band is a no-op and preserves
+    /// an Ideal unit's implicit analytical setpoint-gap provenance. An actual
+    /// configured-band transition updates the configured band (and establishes
+    /// explicit-band provenance on Ideal units), and updates active hysteresis
     /// immediately only when the runtime setpoint override carries no explicit
     /// event band; an event band survives until the release form restores the
     /// newly configured band.
     pub fn apply_configured_hysteresis_c(&mut self, new_hyst: f64) {
+        if new_hyst == self.configured_hysteresis_c {
+            return;
+        }
         self.configured_hysteresis_c = new_hyst;
         if self.thermostat.band_class == ThermostatBandClass::Ideal
             || self.configured_explicit_band_c.is_some()
@@ -795,14 +800,6 @@ impl ThermostatFsm {
              [{SETPOINT_PLAUSIBILITY_MIN_C}, {SETPOINT_PLAUSIBILITY_MAX_C}] °C; setpoints \
              are Celsius, and a Fahrenheit value in a Celsius field is the usual cause"
         )))
-    }
-
-    /// Restores a checkpointed band, held to the thermostat's class like
-    /// any other source of it.
-    pub fn restore_hysteresis(&mut self, hysteresis_c: f64) -> crate::Result<()> {
-        self.thermostat.validate_band(hysteresis_c)?;
-        self.thermostat.hysteresis_c = hysteresis_c;
-        Ok(())
     }
 
     /// Validates and restores a checkpointed thermostat band state atomically:
@@ -2826,6 +2823,25 @@ pub(super) mod tests {
         assert_eq!(
             fsm.thermostat.hysteresis_c, 1.2,
             "a setpoint-only override follows the new configured band"
+        );
+    }
+
+    #[test]
+    fn unchanged_configured_band_preserves_ideal_implicit_provenance() {
+        let mut fsm = fsm_20_24();
+        fsm.thermostat.band_class = ThermostatBandClass::Ideal;
+        assert!(!fsm.has_explicit_configured_band());
+
+        fsm.apply_configured_hysteresis_c(fsm.configured_hysteresis_c());
+        assert!(
+            !fsm.has_explicit_configured_band(),
+            "repeating the current configured band must not establish explicit Ideal provenance"
+        );
+
+        fsm.apply_configured_hysteresis_c(1.5);
+        assert!(
+            fsm.has_explicit_configured_band(),
+            "an actual configured-band transition must establish explicit Ideal provenance"
         );
     }
 

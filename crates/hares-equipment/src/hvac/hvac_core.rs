@@ -699,7 +699,7 @@ impl HvacEquipment {
     ) -> crate::Result<ResolvedHvacController> {
         let current = self.hvac_controller();
         let candidate = current.try_update(update, supports_remote_dr)?;
-        if candidate != current && update.deadband_precision_c.is_some() {
+        if candidate.deadband_precision_c() != current.deadband_precision_c() {
             self.thermostat_fsm
                 .validate_configured_hysteresis_candidate(candidate.deadband_precision_c())?;
         }
@@ -728,7 +728,7 @@ impl HvacEquipment {
             return Ok(false);
         }
         self.controller = candidate.metadata();
-        if update.deadband_precision_c.is_some() {
+        if candidate.deadband_precision_c() != current.deadband_precision_c() {
             self.thermostat_fsm
                 .apply_configured_hysteresis_c(candidate.deadband_precision_c());
         }
@@ -6438,6 +6438,24 @@ mod tests {
                 .expect("an unchanged resolved controller is a no-op")
         );
         assert_eq!(hvac, before);
+
+        let repeated_band_with_wiring = HvacControllerUpdate {
+            line_voltage_controller: Some(true),
+            deadband_precision_c: Some(1.0),
+            ..HvacControllerUpdate::default()
+        };
+        let prepared = hvac
+            .prepare_hvac_controller_update(repeated_band_with_wiring, true)
+            .expect("repeating the unchanged band beside another capability needs no gap check");
+        assert_eq!(
+            prepared.wiring(),
+            hares_types::HvacControllerWiring::LineVoltage
+        );
+        assert!(
+            hvac.apply_hvac_controller(repeated_band_with_wiring, true)
+                .expect("metadata change with repeated unchanged band applies")
+        );
+        assert_eq!(hvac.hvac_controller(), prepared);
     }
 
     #[test]

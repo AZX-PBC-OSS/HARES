@@ -10,6 +10,9 @@
 //! mid-billing checkpoint lands at `2023-01-28T16:30` local: inside the
 //! January billing period and inside an afternoon price period, mid-hour.
 
+mod common;
+
+use common::assert_step_bitwise;
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use std::path::PathBuf;
@@ -398,57 +401,6 @@ fn checkpoint_digest(dwelling: &Dwelling) -> String {
     #[cfg(not(feature = "observe"))]
     let value = serde_json::to_value(checkpoint).expect("checkpoint converts to JSON");
     serde_json::to_string(&value).expect("canonical JSON serializes")
-}
-
-/// Compares every observable step field without `PartialEq`'s signed-zero
-/// blindness or a dependency on the type's `Debug` representation.
-fn assert_step_bitwise(
-    actual: &hares_core::StepResult,
-    expected: &hares_core::StepResult,
-    context: &str,
-) {
-    assert_eq!(actual.timestamp, expected.timestamp, "{context}: timestamp");
-    for (field, actual, expected) in [
-        (
-            "net_electric_power_w",
-            actual.net_electric_power_w,
-            expected.net_electric_power_w,
-        ),
-        (
-            "hvac_heating_w",
-            actual.hvac_heating_w,
-            expected.hvac_heating_w,
-        ),
-        (
-            "hvac_cooling_w",
-            actual.hvac_cooling_w,
-            expected.hvac_cooling_w,
-        ),
-        ("gas_power_w", actual.gas_power_w, expected.gas_power_w),
-    ] {
-        assert_eq!(
-            actual.to_bits(),
-            expected.to_bits(),
-            "{context}: {field} differs on bits"
-        );
-    }
-    assert_eq!(
-        actual.zone_temperatures_c.len(),
-        expected.zone_temperatures_c.len(),
-        "{context}: zone count differs"
-    );
-    for ((actual_zone, actual_temp), (expected_zone, expected_temp)) in actual
-        .zone_temperatures_c
-        .iter()
-        .zip(&expected.zone_temperatures_c)
-    {
-        assert_eq!(actual_zone, expected_zone, "{context}: zone id differs");
-        assert_eq!(
-            actual_temp.to_bits(),
-            expected_temp.to_bits(),
-            "{context}: zone {actual_zone:?} temperature differs on bits"
-        );
-    }
 }
 
 /// A live panel upgrade applied mid-run survives both in-memory and

@@ -795,13 +795,37 @@ pub fn simple_hvac_controller_snapshot(hvac: &HvacEquipment) -> HvacControllerSn
     )
 }
 
+/// Validates a checkpointed finite demand-response duration before a restore
+/// mutates any state.
+///
+/// The step-end countdown clears a timer as soon as it reaches zero, so any
+/// stored value must be finite and strictly positive.
+///
+/// # Errors
+///
+/// [`HaresError::Equipment`] when a stored duration is non-finite or
+/// non-positive.
+pub fn validate_checkpointed_dr_duration_s(
+    dr_duration_remaining_s: Option<f64>,
+    equipment_name: &str,
+) -> crate::Result<()> {
+    if let Some(remaining) = dr_duration_remaining_s
+        && (!remaining.is_finite() || remaining <= 0.0)
+    {
+        return Err(HaresError::Equipment(format!(
+            "{equipment_name}: checkpointed demand-response duration must be finite and \
+             positive, got {remaining}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates a simple heating unit's checkpointed controller snapshot and
 /// finite demand-response timer before the restore mutates any state.
 ///
 /// The snapshot's metadata must satisfy its static demand-response capability,
-/// and a stored DR duration must be finite and strictly positive: the countdown
-/// clears a timer as soon as it reaches zero, so a non-positive or non-finite
-/// stored value is corrupt rather than quiescent.
+/// and a stored DR duration must satisfy
+/// [`validate_checkpointed_dr_duration_s`].
 ///
 /// # Errors
 ///
@@ -817,15 +841,7 @@ pub fn validate_checkpointed_simple_heating_controller(
     snapshot
         .metadata()
         .validate_remote_dr_support(supports_remote_dr)?;
-    if let Some(remaining) = dr_duration_remaining_s
-        && (!remaining.is_finite() || remaining <= 0.0)
-    {
-        return Err(HaresError::Equipment(format!(
-            "{equipment_name}: checkpointed demand-response duration must be finite and \
-             positive, got {remaining}"
-        )));
-    }
-    Ok(())
+    validate_checkpointed_dr_duration_s(dr_duration_remaining_s, equipment_name)
 }
 
 /// Validates a simple heating controller update through the shared HVAC core

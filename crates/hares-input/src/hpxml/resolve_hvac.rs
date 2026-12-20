@@ -3156,8 +3156,7 @@ fn try_build_dehumidifier_config(
                     .into(),
                 )
             })?
-            .with_setpoints_reconciled(setpoints)
-            .with_hvac_controller(extract_hvac_controller(params)),
+            .with_setpoints_reconciled(setpoints),
     )
 }
 

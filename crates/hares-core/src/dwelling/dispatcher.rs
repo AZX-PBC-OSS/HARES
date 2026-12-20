@@ -9,7 +9,7 @@ use std::sync::Arc;
 #[cfg(feature = "observe")]
 use hares_control::PriorityTier;
 use hares_control::{DispatchRequest, DispatchTarget, PRIORITY_TIER_COUNT};
-use hares_equipment::Equipment;
+use hares_equipment::{ControlGateOutcome, Equipment, PreparedControlSignal};
 use hares_types::{ControlSignal, EndUse, HaresError, ThermostatAxis};
 
 use super::warnings::WarningLog;
@@ -453,7 +453,7 @@ impl ControlDispatcher {
                         let mut any_overwrote = false;
                         let mut any_skipped = false;
                         let mut any_non_addressable = 0u64;
-                        let active_dr = hares_equipment::is_active_demand_response(&request.signal);
+                        let prepared_signal = PreparedControlSignal::new(&request.signal);
                         let reach = EndUseReach::of(&request.signal);
 
                         for eq in equipment.iter_mut() {
@@ -486,35 +486,25 @@ impl ControlDispatcher {
                                 continue;
                             }
 
-                            // A broadcast active DR signal is structured
-                            // expected non-delivery on an explicitly
-                            // not-addressable HVAC unit: skip the unit without
-                            // rejecting or warning, count it, and keep it out
-                            // of the priority ledger so a later lower-priority
-                            // local control still reaches it. Unsupported or
-                            // invalid active DR falls through to `apply_control`,
-                            // preserving the static-capability and central
-                            // numeric rejections instead of reclassifying them
-                            // as expected non-delivery.
-                            if active_dr
-                                && hares_types::ensure_signal_supported(
-                                    eq.descriptor().control_capabilities,
-                                    &request.signal,
-                                )
-                                .is_ok()
-                                && request.signal.validate_numeric_bounds().is_ok()
-                                && eq
-                                    .hvac_controller()
-                                    .is_some_and(|controller| !controller.accepts_remote_dr())
-                            {
-                                any_non_addressable = any_non_addressable.saturating_add(1);
-                                tracing::debug!(
-                                    target_equipment = eq_name,
-                                    priority = ?request.priority,
-                                    "broadcast active DR skipped: HVAC unit is not remote DR addressable"
-                                );
-                                continue;
-                            }
+                            // Run the single equipment-owned central gate once
+                            // per matched unit. An addressability-only refusal
+                            // on a broadcast is structured expected
+                            // non-delivery: skip without rejecting, warning, or
+                            // entering the priority ledger so a later
+                            // lower-priority local control still reaches it.
+                            let gate_result = match prepared_signal.evaluate(&**eq) {
+                                ControlGateOutcome::NotRemoteDrAddressable => {
+                                    any_non_addressable = any_non_addressable.saturating_add(1);
+                                    tracing::debug!(
+                                        target_equipment = eq_name,
+                                        priority = ?request.priority,
+                                        "broadcast active DR skipped: HVAC unit is not remote DR addressable"
+                                    );
+                                    continue;
+                                }
+                                ControlGateOutcome::Allowed => Ok(()),
+                                ControlGateOutcome::Rejected(err) => Err(err),
+                            };
 
                             let overwrote = self.seen_targets.iter().any(|&(ref t, prev_tier)| {
                                 matches!(
@@ -535,7 +525,9 @@ impl ControlDispatcher {
                             self.seen_targets
                                 .push((DispatchTarget::ByName(Arc::clone(&by_name)), tier_idx));
 
-                            if let Err(err) = eq.apply_control(&request.signal) {
+                            let apply_result =
+                                gate_result.and_then(|()| eq.apply_signal(&request.signal));
+                            if let Err(err) = apply_result {
                                 if matches!(err, HaresError::HostEquipment { .. }) {
                                     return Err(err);
                                 }

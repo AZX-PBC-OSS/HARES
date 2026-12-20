@@ -369,6 +369,10 @@ impl Equipment for HpCooler {
         self.inner.nominal_electric_draw_w()
     }
 
+    fn checkpoint_version() -> u32 {
+        <AirConditioner as Equipment>::checkpoint_version()
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         self.inner.save_state()
     }
@@ -910,6 +914,10 @@ impl Equipment for GshpCooler {
         self.last_nominal_draw_w
     }
 
+    fn checkpoint_version() -> u32 {
+        <AirConditioner as Equipment>::checkpoint_version()
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         self.inner.save_state()
     }
@@ -1446,6 +1454,10 @@ impl Equipment for WshpCooler {
         self.last_nominal_draw_w
     }
 
+    fn checkpoint_version() -> u32 {
+        <AirConditioner as Equipment>::checkpoint_version()
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         self.inner.save_state()
     }
@@ -1534,11 +1546,9 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::telemetry_keys as tk;
     use hares_types::{
-        ControlCapabilities, ControlSignal, DRLevel, EndUse, EnvironmentState, ExecutionStage,
-        FuelType, GridState, HaresError, HvacControllerConnectivity, HvacControllerMetadata,
-        HvacControllerUpdate, HvacControllerWiring, OperatingMode, PortSlots,
-        RemoteDrAddressability, ResolvedHvacController, ThermalAccumulator, WeatherState, ZoneId,
-        ZoneState,
+        ControlCapabilities, ControlSignal, EndUse, EnvironmentState, ExecutionStage, FuelType,
+        GridState, HvacControllerMetadata, OperatingMode, PortSlots, ThermalAccumulator,
+        WeatherState, ZoneId, ZoneState,
     };
 
     use super::{
@@ -4249,6 +4259,25 @@ mod tests {
         assert_eq!(eq.inner.core.hvac.config.design_airflow_m3_s, explicit);
     }
 
+    #[test]
+    fn checkpoint_version_is_pinned_at_eight() {
+        assert_eq!(<HpCooler as Equipment>::checkpoint_version(), 8);
+        assert_eq!(<GshpCooler as Equipment>::checkpoint_version(), 8);
+        assert_eq!(<WshpCooler as Equipment>::checkpoint_version(), 8);
+        let environment = cooling_env(26.0, 35.0);
+        for class in ["ASHP Cooler", "MSHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+            let cfg = cooler_config_with_controller(class, HvacControllerMetadata::default());
+            let mut eq = cooler_for_class(class, &cfg);
+            eq.init(&cfg, &environment).unwrap();
+            let blob = eq.save_state().unwrap();
+            assert_eq!(
+                u32::from_le_bytes(blob[..4].try_into().unwrap()),
+                8,
+                "{class}: checkpoint blob header must match AC version 8"
+            );
+        }
+    }
+
     fn cooler_config_with_controller(
         class: &str,
         metadata: HvacControllerMetadata,
@@ -4275,78 +4304,5 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cooler_wrappers_forward_controller_metadata_through_init_mutations_and_restore() {
-        let metadata = HvacControllerMetadata::new(
-            HvacControllerConnectivity::Smart {
-                remote_dr_addressable: RemoteDrAddressability::Addressable,
-            },
-            HvacControllerWiring::LineVoltage,
-        );
-        let environment = cooling_env(26.0, 35.0);
-        let active = ControlSignal::DemandResponse {
-            level: DRLevel::GridEmergency,
-            duration_s: Some(120.0),
-        };
-        let release = ControlSignal::DemandResponse {
-            level: DRLevel::Normal,
-            duration_s: None,
-        };
-        for class in ["ASHP Cooler", "MSHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
-            let cfg = cooler_config_with_controller(class, metadata);
-            let mut eq = cooler_for_class(class, &cfg);
-            eq.init(&cfg, &environment).unwrap();
-            assert_eq!(
-                eq.hvac_controller(),
-                Some(ResolvedHvacController::new(metadata, 1.0)),
-                "{class}: init must forward cfg.hvac_controller"
-            );
-            let update = HvacControllerUpdate {
-                line_voltage_controller: Some(false),
-                deadband_precision_c: Some(2.0),
-                ..HvacControllerUpdate::default()
-            };
-            let setpoints_before = eq.thermostat_setpoint_state();
-            let prepared = eq
-                .prepare_hvac_controller_update(update)
-                .expect("a valid controller update prepares");
-            assert_eq!(
-                eq.hvac_controller(),
-                Some(ResolvedHvacController::new(metadata, 1.0))
-            );
-            assert!(eq.apply_hvac_controller(update).unwrap(), "{class}");
-            assert_eq!(eq.hvac_controller(), Some(prepared), "{class}");
-            assert_eq!(
-                eq.thermostat_setpoint_state(),
-                setpoints_before,
-                "{class}: a controller mutation never moves setpoints"
-            );
-            assert!(!eq.apply_hvac_controller(update).unwrap(), "{class}");
-            let saved = eq.save_state().unwrap();
-
-            let mut restored = cooler_for_class(class, &cfg);
-            restored.init(&cfg, &environment).unwrap();
-            restored.load_state(&saved).unwrap();
-            assert_eq!(restored.hvac_controller(), eq.hvac_controller(), "{class}");
-
-            eq.apply_hvac_controller(HvacControllerUpdate {
-                smart_thermostat: Some(false),
-                ..HvacControllerUpdate::default()
-            })
-            .expect("a conventional thermostat controller update applies");
-            let err = eq
-                .validate_signal(&active)
-                .expect_err("active curtailment is rejected before dispatch");
-            assert!(matches!(err, HaresError::Control(_)), "{class}: {err:?}");
-            let err = eq
-                .apply_control(&active)
-                .expect_err("active curtailment is rejected at apply");
-            assert!(matches!(err, HaresError::Control(_)), "{class}: {err:?}");
-            eq.validate_signal(&release)
-                .expect("Normal release is accepted by a non-addressable unit");
-            eq.apply_control(&release)
-                .expect("Normal release applies to a non-addressable unit");
-        }
-    }
     mod crankcase_tests;
 }

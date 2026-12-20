@@ -526,30 +526,88 @@ pub fn is_active_demand_response(signal: &ControlSignal) -> bool {
     }
 }
 
-/// Rejects an active demand-response event on a thermostat-owning HVAC unit
-/// that is explicitly not remote DR addressable.
+/// Result of running the central equipment control-signal gate for one
+/// `(equipment, signal)` pair: static capability check, central numeric bounds,
+/// and remote DR addressability, in that fixed order.
+#[must_use = "control gate outcome must be inspected before dispatching"]
+#[derive(Debug)]
+pub enum ControlGateOutcome {
+    /// Passed every central gate; ready for [`Equipment::apply_signal`].
+    Allowed,
+    /// Passed static capability and central numeric bounds, and was blocked
+    /// only because the unit is an explicitly not-addressable HVAC controller
+    /// receiving an active demand-response event.
+    NotRemoteDrAddressable,
+    /// Rejected by an earlier central gate (missing static capability or
+    /// invalid numeric bounds).
+    Rejected(HaresError),
+}
+
+/// Precomputed signal-invariant checks for the central equipment control gate.
 ///
-/// Non-HVAC equipment and legacy `Unspecified` HVAC metadata accept active
-/// events; only explicit `NotAddressable` blocks curtailment. The caller runs
-/// the static capability check and numeric bounds validation before this
-/// gate, so a malformed or unsupported signal reports its own failure first.
-fn ensure_remote_dr_addressable<E: Equipment + ?Sized>(
-    equipment: &E,
-    signal: &ControlSignal,
-) -> Result<()> {
-    if !is_active_demand_response(signal) {
-        return Ok(());
+/// Evaluates `ControlSignal::validate_numeric_bounds` and
+/// [`is_active_demand_response`] once per request so broadcast dispatch across
+/// multiple matched units avoids repeating signal-invariant validation per unit
+/// while sharing the single central gate order: static capability, central
+/// numeric bounds, then remote DR addressability.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedControlSignal<'a> {
+    signal: &'a ControlSignal,
+    numeric_bounds_ok: bool,
+    active_dr: bool,
+}
+
+impl<'a> PreparedControlSignal<'a> {
+    /// Prepares `signal` for central gate evaluation across one or more units.
+    #[must_use]
+    pub fn new(signal: &'a ControlSignal) -> Self {
+        Self {
+            signal,
+            numeric_bounds_ok: signal.validate_numeric_bounds().is_ok(),
+            active_dr: is_active_demand_response(signal),
+        }
     }
-    if let Some(controller) = equipment.hvac_controller()
-        && !controller.accepts_remote_dr()
-    {
-        return Err(HaresError::Control(format!(
-            "{}: the unit is not remote demand-response addressable and cannot accept \
-             an active demand-response event",
-            equipment.descriptor().name
-        )));
+
+    /// Evaluates the central control gate against `equipment` in canonical
+    /// order: static capability, central numeric bounds, then remote DR
+    /// addressability.
+    pub fn evaluate<E: Equipment + ?Sized>(&self, equipment: &E) -> ControlGateOutcome {
+        if let Err(err) =
+            ensure_signal_supported(equipment.descriptor().control_capabilities, self.signal)
+        {
+            return ControlGateOutcome::Rejected(err);
+        }
+        if !self.numeric_bounds_ok {
+            let err = self
+                .signal
+                .validate_numeric_bounds()
+                .expect_err("numeric_bounds_ok was false");
+            return ControlGateOutcome::Rejected(err);
+        }
+        if self.active_dr
+            && equipment
+                .hvac_controller()
+                .is_some_and(|controller| !controller.accepts_remote_dr())
+        {
+            return ControlGateOutcome::NotRemoteDrAddressable;
+        }
+        ControlGateOutcome::Allowed
     }
-    Ok(())
+
+    /// Evaluates the central control gate and maps
+    /// [`ControlGateOutcome::NotRemoteDrAddressable`] to the standard
+    /// remote-DR addressability rejection error.
+    pub fn validate<E: Equipment + ?Sized>(&self, equipment: &E) -> Result<()> {
+        match self.evaluate(equipment) {
+            ControlGateOutcome::Allowed => Ok(()),
+            ControlGateOutcome::NotRemoteDrAddressable => Err(HaresError::Control(format!(
+                "{}: the unit is not remote demand-response addressable and cannot accept \
+                     an active demand-response event",
+                equipment.descriptor().name
+            ))),
+            ControlGateOutcome::Rejected(err) => Err(err),
+        }
+    }
 }
 
 /// The shared read-only control-signal validation: static capability check,
@@ -558,9 +616,7 @@ fn validate_equipment_signal<E: Equipment + ?Sized>(
     equipment: &E,
     signal: &ControlSignal,
 ) -> Result<()> {
-    ensure_signal_supported(equipment.descriptor().control_capabilities, signal)?;
-    signal.validate_numeric_bounds()?;
-    ensure_remote_dr_addressable(equipment, signal)
+    PreparedControlSignal::new(signal).validate(equipment)
 }
 
 /// Common interface implemented by all equipment models.
@@ -3228,6 +3284,95 @@ mod tests {
             .apply_control(&malformed)
             .expect_err("numeric bounds run before addressability");
         assert!(err.to_string().contains("duration_s"), "{err}");
+    }
+
+    #[test]
+    fn prepared_control_signal_classifies_gate_outcomes_in_canonical_order() {
+        let not_addressable = resolved_controller(
+            HvacControllerConnectivity::Conventional,
+            HvacControllerWiring::Unspecified,
+        );
+        let addressable = resolved_controller(
+            HvacControllerConnectivity::Smart {
+                remote_dr_addressable: RemoteDrAddressability::Addressable,
+            },
+            HvacControllerWiring::Unspecified,
+        );
+        let unspecified = ResolvedHvacController::new(HvacControllerMetadata::default(), 1.0);
+
+        let incapable =
+            mock_with_controller(ControlCapabilities::THERMAL_SETPOINT, Some(not_addressable));
+        let capable_not_addr =
+            mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, Some(not_addressable));
+        let capable_addr =
+            mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, Some(addressable));
+        let capable_unspec =
+            mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, Some(unspecified));
+        let non_hvac = mock_with_controller(ControlCapabilities::DEMAND_RESPONSE, None);
+
+        // Capability precedes numeric bounds and addressability.
+        let malformed = active_dr_signal(DRLevel::Moderate, Some(-5.0));
+        let prepared_malformed = crate::PreparedControlSignal::new(&malformed);
+        match prepared_malformed.evaluate(&incapable) {
+            crate::ControlGateOutcome::Rejected(err) => {
+                assert!(
+                    err.to_string().contains("unsupported control signal"),
+                    "{err}"
+                );
+            }
+            other => panic!("expected capability rejection before numeric bounds, got {other:?}"),
+        }
+        // Numeric bounds precede addressability.
+        match prepared_malformed.evaluate(&capable_not_addr) {
+            crate::ControlGateOutcome::Rejected(err) => {
+                assert!(err.to_string().contains("duration_s"), "{err}");
+            }
+            other => {
+                panic!("expected numeric-bounds rejection before addressability, got {other:?}")
+            }
+        }
+
+        // Valid active DR (both indefinite and finite) classifies only
+        // not-addressable HVAC units as expected non-delivery.
+        for active in [
+            active_dr_signal(DRLevel::High, None),
+            active_dr_signal(DRLevel::GridEmergency, Some(300.0)),
+        ] {
+            let prepared = crate::PreparedControlSignal::new(&active);
+            assert!(matches!(
+                prepared.evaluate(&capable_not_addr),
+                crate::ControlGateOutcome::NotRemoteDrAddressable
+            ));
+            assert!(matches!(
+                prepared.evaluate(&capable_addr),
+                crate::ControlGateOutcome::Allowed
+            ));
+            assert!(matches!(
+                prepared.evaluate(&capable_unspec),
+                crate::ControlGateOutcome::Allowed
+            ));
+            assert!(matches!(
+                prepared.evaluate(&non_hvac),
+                crate::ControlGateOutcome::Allowed
+            ));
+            assert!(matches!(
+                prepared.evaluate(&incapable),
+                crate::ControlGateOutcome::Rejected(_)
+            ));
+        }
+
+        // Releases (Normal and zero-duration) are allowed on not-addressable
+        // DR-capable HVAC units.
+        for release in [
+            active_dr_signal(DRLevel::Normal, None),
+            active_dr_signal(DRLevel::High, Some(0.0)),
+        ] {
+            let prepared = crate::PreparedControlSignal::new(&release);
+            assert!(matches!(
+                prepared.evaluate(&capable_not_addr),
+                crate::ControlGateOutcome::Allowed
+            ));
+        }
     }
 
     #[test]

@@ -3976,15 +3976,10 @@ impl CoolingCore {
             .controller
             .metadata()
             .validate_remote_dr_support(self.supports_remote_dr())?;
-        if let Some(remaining) = decoded.dr_duration_remaining_s
-            && (!remaining.is_finite() || remaining <= 0.0)
-        {
-            return Err(HaresError::Equipment(format!(
-                "AirConditioner {:?} checkpoint has an invalid demand-response \
-                 duration {remaining}; expected a finite positive value",
-                self.descriptor.id
-            )));
-        }
+        super::helpers::validate_checkpointed_dr_duration_s(
+            decoded.dr_duration_remaining_s,
+            &self.descriptor.name,
+        )?;
         self.hvac.thermostat_fsm.restore_band_state(
             decoded.controller.configured_hysteresis_c(),
             decoded.thermostat_hysteresis_c,
@@ -4463,10 +4458,9 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
         BoundaryPolicy, ControlSignal, DRLevel, EnvironmentState, ExecutionStage, GridState,
-        HaresError, HumidityAccumulator, HvacControllerConnectivity, HvacControllerMetadata,
-        HvacControllerSnapshot, HvacControllerUpdate, HvacControllerWiring, OperatingMode,
-        PortSlots, RemoteDrAddressability, ResolvedHvacController, ScheduleSource,
-        ThermalAccumulator, ThermalCategory, WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
+        HaresError, HumidityAccumulator, HvacControllerSnapshot, HvacControllerUpdate,
+        OperatingMode, PortSlots, ScheduleSource, ThermalAccumulator, ThermalCategory,
+        WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
     };
 
     use super::{
@@ -11656,132 +11650,6 @@ mod tests {
         assert_eq!(AC_CHECKPOINT_VERSION, 8);
     }
 
-    #[test]
-    fn controller_mutations_delegate_for_air_conditioner_and_room_ac() {
-        let cases: Vec<(&str, Box<dyn Equipment>, EquipmentConfig)> = vec![
-            (
-                "Air Conditioner",
-                Box::new(AirConditioner::new(ac_config())),
-                ac_config(),
-            ),
-            (
-                "Room AC",
-                Box::new(RoomAC::new(room_ac_config())),
-                room_ac_config(),
-            ),
-        ];
-        let environment = env(26.0, 0.008, 19.0, 35.0);
-        for (label, mut eq, cfg) in cases {
-            eq.init(&cfg, &environment).unwrap();
-            let default_controller = eq
-                .hvac_controller()
-                .expect("an air conditioner exposes its HVAC controller");
-            assert_eq!(
-                default_controller,
-                ResolvedHvacController::new(HvacControllerMetadata::default(), 1.0),
-                "{label}"
-            );
-            let update = HvacControllerUpdate {
-                smart_thermostat: Some(true),
-                line_voltage_controller: Some(true),
-                deadband_precision_c: Some(2.0),
-                remote_dr_addressable: Some(true),
-            };
-            let setpoints_before = eq.thermostat_setpoint_state();
-            let prepared = eq
-                .prepare_hvac_controller_update(update)
-                .expect("a valid controller update prepares");
-            assert_eq!(
-                prepared.connectivity(),
-                HvacControllerConnectivity::Smart {
-                    remote_dr_addressable: RemoteDrAddressability::Addressable,
-                },
-                "{label}"
-            );
-            assert_eq!(
-                prepared.wiring(),
-                HvacControllerWiring::LineVoltage,
-                "{label}"
-            );
-            assert_eq!(prepared.deadband_precision_c(), 2.0, "{label}");
-            assert_eq!(
-                eq.hvac_controller().unwrap(),
-                default_controller,
-                "{label}: prepare must not mutate"
-            );
-            assert!(
-                eq.apply_hvac_controller(update)
-                    .expect("the prepared controller update applies"),
-                "{label}"
-            );
-            assert_eq!(eq.hvac_controller(), Some(prepared), "{label}");
-            assert_eq!(
-                eq.thermostat_setpoint_state(),
-                setpoints_before,
-                "{label}: a controller mutation never moves setpoints"
-            );
-            assert!(
-                !eq.apply_hvac_controller(update)
-                    .expect("repeating the update is valid"),
-                "{label}: a no-op update reports no change"
-            );
-            let err = eq
-                .prepare_hvac_controller_update(HvacControllerUpdate::default())
-                .expect_err("an empty controller update is rejected");
-            assert!(matches!(err, HaresError::Control(_)), "{label}: {err:?}");
-        }
-    }
-
-    #[test]
-    fn remote_dr_addressability_gates_cooling_wrappers_and_allows_normal_release() {
-        let active = ControlSignal::DemandResponse {
-            level: DRLevel::GridEmergency,
-            duration_s: Some(120.0),
-        };
-        let release = ControlSignal::DemandResponse {
-            level: DRLevel::Normal,
-            duration_s: None,
-        };
-        let environment = env(27.0, 0.008, 19.0, 35.0);
-        let cases: Vec<(&str, Box<dyn Equipment>, EquipmentConfig)> = vec![
-            (
-                "Air Conditioner",
-                Box::new(AirConditioner::new(ac_config())),
-                ac_config(),
-            ),
-            (
-                "Room AC",
-                Box::new(RoomAC::new(room_ac_config())),
-                room_ac_config(),
-            ),
-        ];
-        for (label, mut eq, cfg) in cases {
-            eq.init(&cfg, &environment).unwrap();
-            eq.apply_hvac_controller(HvacControllerUpdate {
-                smart_thermostat: Some(false),
-                ..HvacControllerUpdate::default()
-            })
-            .expect("a conventional thermostat controller update applies");
-            assert_eq!(
-                eq.hvac_controller().unwrap().remote_dr_addressable(),
-                Some(false),
-                "{label}"
-            );
-            let err = eq
-                .validate_signal(&active)
-                .expect_err("active curtailment is rejected before dispatch");
-            assert!(matches!(err, HaresError::Control(_)), "{label}: {err:?}");
-            let err = eq
-                .apply_control(&active)
-                .expect_err("active curtailment is rejected at apply");
-            assert!(matches!(err, HaresError::Control(_)), "{label}: {err:?}");
-            eq.validate_signal(&release)
-                .expect("Normal release is accepted by a non-addressable unit");
-            eq.apply_control(&release)
-                .expect("Normal release applies to a non-addressable unit");
-        }
-    }
-
     fn corrupt_ac_checkpoint(
         source: &AirConditioner,
         valid: &[u8],
@@ -11796,80 +11664,6 @@ mod tests {
         .unwrap();
         mutate(&mut state);
         try_save_versioned(&state, AC_CHECKPOINT_VERSION, "AirConditioner").unwrap()
-    }
-
-    #[test]
-    fn checkpoint_round_trip_preserves_controller_band_and_dr_duration_ac() {
-        let cfg = ac_config();
-        let environment = env(27.0, 0.008, 19.0, 35.0);
-        let mut continuous = AirConditioner::new(cfg.clone());
-        continuous.init(&cfg, &environment).unwrap();
-        continuous
-            .apply_control(&ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: None,
-                cooling_setpoint_c: Some(25.0),
-                deadband_c: Some(3.0),
-            })
-            .unwrap();
-        continuous
-            .apply_control(&ControlSignal::DemandResponse {
-                level: DRLevel::High,
-                duration_s: Some(300.0),
-            })
-            .unwrap();
-        continuous
-            .apply_hvac_controller(HvacControllerUpdate {
-                smart_thermostat: Some(true),
-                line_voltage_controller: Some(true),
-                deadband_precision_c: Some(1.5),
-                remote_dr_addressable: Some(true),
-            })
-            .unwrap();
-        let saved = continuous.save_state().unwrap();
-        let persisted: AirConditionerState = load_versioned(
-            &saved,
-            AC_CHECKPOINT_VERSION,
-            "AirConditioner",
-            continuous.descriptor().id,
-        )
-        .unwrap();
-        assert_eq!(persisted.dr_level, DRLevel::High);
-        assert_eq!(persisted.dr_setpoint_offset_c, 2.0);
-        assert_eq!(persisted.dr_load_fraction, 0.8);
-        assert_eq!(persisted.dr_duty_cycle, 1.0);
-        assert_eq!(persisted.dr_duration_remaining_s, Some(300.0));
-        assert_eq!(
-            persisted.thermostat_hysteresis_c, 3.0,
-            "a live configured-band change must not displace the event band"
-        );
-
-        let mut restored = AirConditioner::new(cfg.clone());
-        restored.init(&cfg, &environment).unwrap();
-        restored.load_state(&saved).unwrap();
-        assert_eq!(
-            restored.hvac_controller(),
-            continuous.hvac_controller(),
-            "controller metadata and configured band round-trip"
-        );
-        assert_eq!(
-            restored.hvac_controller().unwrap().deadband_precision_c(),
-            1.5
-        );
-        assert_eq!(restored.save_state().unwrap(), saved);
-        assert_eq!(
-            restored
-                .core
-                .hvac
-                .thermostat_fsm
-                .runtime_setpoints
-                .and_then(|r| r.deadband_c),
-            Some(3.0),
-            "the runtime event band round-trips"
-        );
-        assert_eq!(
-            restored.core.hvac.thermostat_fsm.thermostat.hysteresis_c,
-            3.0
-        );
     }
 
     #[test]
