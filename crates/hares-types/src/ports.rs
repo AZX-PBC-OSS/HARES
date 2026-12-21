@@ -910,10 +910,12 @@ impl PortSlots {
     /// Plans the append-only extension a live port-slot table needs for
     /// `declarations`, without mutating the table.
     ///
-    /// Once stepping has begun the existing accumulators carry live solver
-    /// state, so a roster change may only append slots for newly declared
-    /// ports — never reorder, remove, or overwrite an existing accumulator.
-    /// The allowlist is deliberately narrow:
+    /// Once stepping has begun the port layout is the live step contract
+    /// shared by equipment, solvers, and every parallel buffer (the
+    /// accumulators are zeroed each step, so their values are not state to
+    /// preserve). A roster change may only append slots for newly declared
+    /// ports, never reorder, remove, or overwrite an existing slot. The
+    /// allowlist is deliberately narrow:
     ///
     /// - `Thermal(zone)` and `Humidity(zone)` append when `zone` exists in
     ///   `known_zones`; a nonexistent zone fails closed.

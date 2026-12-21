@@ -4302,8 +4302,8 @@ fn resolved_model_hvac_controller_refreshes_across_updates_and_replacement() {
 }
 
 /// A live spec-backed add and replacement refresh each affected resolved
-/// entry — its parameters, the new spec's setpoint provenance, its live
-/// controller metadata, and the PV/Battery DER rating and grid-code layer —
+/// entry (its parameters, the new spec's setpoint provenance, its live
+/// controller metadata, and the PV/Battery DER rating and grid-code layer)
 /// without perturbing any unrelated `ResolvedModel` section.
 #[test]
 fn live_spec_mutations_refresh_resolved_entries_and_preserve_unrelated_sections() {

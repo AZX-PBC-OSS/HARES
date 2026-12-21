@@ -319,8 +319,8 @@ fn explicit_max_id_is_rejected_and_auto_assignment_uses_a_fresh_id() {
 
 /// The other edge of the `u32::MAX` boundary: once an explicit `MAX - 1`
 /// advances the counter to MAX, no id with a representable successor is
-/// left, so auto-assignment must fail with the loud typed exhaustion error —
-/// never issue MAX and later reuse it.
+/// left, so auto-assignment must fail with the loud typed exhaustion error,
+/// never issuing MAX and later reusing it.
 #[test]
 fn auto_assignment_at_an_exhausted_id_counter_fails_loudly() {
     let tmp = tempfile::tempdir().expect("temp dir");

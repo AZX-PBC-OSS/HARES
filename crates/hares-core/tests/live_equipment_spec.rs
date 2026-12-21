@@ -2279,3 +2279,537 @@ fn failed_live_spec_adds_and_replaces_are_atomically_reverted() {
         );
     }
 }
+
+#[test]
+fn live_autosized_hvac_matches_blueprint_capacity_after_warmup_and_stepping() {
+    let warmup = hares_input::WarmupConfig {
+        min_days: 1,
+        max_days: 1,
+        ..Default::default()
+    };
+    let mut config = base_config_with(&base_fixture(), Duration::hours(6), None);
+    config.settings.sim_config.warmup = hares_input::Warmup::Converge(warmup);
+
+    let cases: &[(&str, &str, &[&str], EndUse)] = &[
+        (
+            "GSHP Heater",
+            "Auto GSHP Heater",
+            &["autosize_heating"],
+            EndUse::HVAC_HEATING,
+        ),
+        (
+            "GSHP Cooler",
+            "Auto GSHP Cooler",
+            &["autosize_cooling"],
+            EndUse::HVAC_COOLING,
+        ),
+    ];
+
+    let rated_capacity = |dwelling: &Dwelling, instance: &str| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == instance)
+            .unwrap_or_else(|| panic!("{instance} must be live"))
+            .resolved_parameters()
+            .into_iter()
+            .find(|param| param.name == "rated_capacity_w")
+            .unwrap_or_else(|| panic!("{instance} must report rated_capacity_w"))
+            .value
+    };
+
+    for (class, instance, flags, end_use) in cases {
+        let spec = common::autosized_equipment_spec(class, instance, flags);
+
+        let mut builder =
+            DwellingBlueprintBuilder::from_config(config.clone()).expect("blueprint builder");
+        builder.remove_equipment_by_end_use(std::slice::from_ref(end_use));
+        builder
+            .add_equipment_spec(spec.clone())
+            .expect("blueprint accepts autosized HVAC spec");
+        let built = builder.build().expect("blueprint dwelling builds");
+        let blueprint_capacity = rated_capacity(&built, instance);
+
+        let mut pre_step_live =
+            Dwelling::from_config(config.clone()).expect("pre-step live dwelling builds");
+        pre_step_live
+            .remove_equipment_by_end_use(std::slice::from_ref(end_use))
+            .expect("pre-step live clears existing HVAC");
+        pre_step_live
+            .add_equipment_spec(spec.clone())
+            .expect("pre-step live accepts autosized HVAC spec");
+        let pre_step_capacity = rated_capacity(&pre_step_live, instance);
+        assert_eq!(
+            pre_step_capacity.to_bits(),
+            blueprint_capacity.to_bits(),
+            "{class}: pre-step (post-warmup) live autosized capacity must match blueprint \
+             assembly bitwise: live={pre_step_capacity}, blueprint={blueprint_capacity}"
+        );
+
+        let mut post_step_live =
+            Dwelling::from_config(config.clone()).expect("post-step live dwelling builds");
+        post_step_live
+            .remove_equipment_by_end_use(std::slice::from_ref(end_use))
+            .expect("post-step live clears existing HVAC");
+        for _ in 0..8 {
+            post_step_live
+                .step()
+                .expect("live step advances thermal state");
+        }
+        post_step_live
+            .add_equipment_spec(spec)
+            .expect("post-step live accepts autosized HVAC spec");
+        let post_step_capacity = rated_capacity(&post_step_live, instance);
+        assert_eq!(
+            post_step_capacity.to_bits(),
+            blueprint_capacity.to_bits(),
+            "{class}: post-step live autosized capacity must match blueprint assembly bitwise: \
+             live={post_step_capacity}, blueprint={blueprint_capacity}"
+        );
+    }
+}
+
+#[test]
+fn removing_or_trait_replacing_a_furnace_reverts_paired_ac_shared_airflow() {
+    let home = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
+    let mut config = base_config_with(&home.join("building.xml"), Duration::hours(1), None);
+    config.settings.sim_config.start_time = denver_offset::denver_offset()
+        .with_ymd_and_hms(2023, 7, 1, 12, 0, 0)
+        .unwrap();
+
+    let ac_airflow = |dwelling: &Dwelling| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().equipment_type.as_ref() == "Air Conditioner")
+            .and_then(|eq| eq.shared_design_airflow_m3_s())
+            .expect("the paired AC reports its shared design airflow")
+    };
+
+    let baseline = Dwelling::from_config(config.clone()).expect("baseline dwelling builds");
+    let furnace_name = baseline
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Gas Furnace")
+        .expect("fixture carries a gas furnace")
+        .descriptor()
+        .name
+        .clone();
+    let paired_airflow = ac_airflow(&baseline);
+
+    let mut unpaired_builder =
+        DwellingBlueprintBuilder::from_config(config.clone()).expect("unpaired builder");
+    unpaired_builder
+        .remove_equipment(&furnace_name)
+        .expect("blueprint removes the furnace");
+    let unpaired = unpaired_builder.build().expect("unpaired blueprint builds");
+    let expected_airflow = ac_airflow(&unpaired);
+    assert!(
+        paired_airflow > expected_airflow,
+        "fixture furnace/AC pair must raise shared airflow above the AC's own maximum"
+    );
+
+    // 1. Direct removal via remove_equipment.
+    let mut via_remove = Dwelling::from_config(config.clone()).expect("remove dwelling builds");
+    via_remove
+        .remove_equipment(&furnace_name)
+        .expect("remove_equipment evicts the furnace");
+    assert_eq!(
+        ac_airflow(&via_remove).to_bits(),
+        expected_airflow.to_bits(),
+        "remove_equipment must revert surviving AC shared airflow: live={}, blueprint={}",
+        ac_airflow(&via_remove),
+        expected_airflow
+    );
+
+    // 2. End-use removal via remove_equipment_by_end_use.
+    let mut via_end_use =
+        Dwelling::from_config(config.clone()).expect("end-use remove dwelling builds");
+    let removed = via_end_use
+        .remove_equipment_by_end_use(&[EndUse::HVAC_HEATING])
+        .expect("remove_equipment_by_end_use evicts the furnace");
+    assert!(removed >= 1, "at least one heating unit must be removed");
+    assert_eq!(
+        ac_airflow(&via_end_use).to_bits(),
+        expected_airflow.to_bits(),
+        "remove_equipment_by_end_use must revert surviving AC shared airflow: live={}, blueprint={}",
+        ac_airflow(&via_end_use),
+        expected_airflow
+    );
+
+    // 3. Trait-object replacement via replace_equipment.
+    let mut donor = Dwelling::from_config(config.clone()).expect("donor dwelling builds");
+    donor
+        .add_equipment_spec(common::live_matrix_spec(
+            "Electric Baseboard",
+            "Trait Replacement Baseboard",
+        ))
+        .expect("donor accepts baseboard");
+    let baseboard = donor
+        .remove_equipment("Trait Replacement Baseboard")
+        .expect("donor detaches baseboard");
+    let mut via_trait_replace =
+        Dwelling::from_config(config).expect("trait-replace dwelling builds");
+    via_trait_replace
+        .replace_equipment(&furnace_name, baseboard)
+        .expect("trait-object replace_equipment replaces the furnace");
+    assert_eq!(
+        ac_airflow(&via_trait_replace).to_bits(),
+        expected_airflow.to_bits(),
+        "trait-object replace_equipment must revert surviving AC shared airflow: live={}, blueprint={}",
+        ac_airflow(&via_trait_replace),
+        expected_airflow
+    );
+}
+
+#[test]
+fn replacing_shared_washer_with_same_named_specless_uses_candidate_volume() {
+    let (_dir, config) = shared_appliance_config();
+    let mut dwelling = Dwelling::from_config(config.clone()).expect("receiver builds");
+    let schedule = dwelling.environment.schedule();
+    let survivor_idx = schedule
+        .column_names
+        .iter()
+        .position(|name| {
+            name.contains("appliance_hot_water_draw") && name.contains("heat_pump_water_heater")
+        })
+        .expect("surviving HP water heater draw column");
+    let before = schedule.columns[survivor_idx].clone();
+    let washer_shape = schedule.columns[schedule.column_index["hot_water_clothes_washer"]].clone();
+    let dishwasher_shape = schedule.columns[schedule.column_index["hot_water_dishwasher"]].clone();
+
+    let mut donor = Dwelling::from_config(config).expect("donor builds");
+    donor
+        .remove_equipment("Clothes Washer")
+        .expect("donor removes fixture washer");
+    let mut custom_washer = shared_washer_spec();
+    custom_washer
+        .parameters
+        .insert("daily_hot_water_m3".to_string(), json!(0.08));
+    donor
+        .add_equipment_spec(custom_washer)
+        .expect("donor adds custom-volume washer");
+    let mut appliance = donor
+        .remove_equipment("Clothes Washer")
+        .expect("donor returns detached washer");
+    appliance
+        .as_detached_equipment_mut()
+        .expect("donor returns detached wrapper")
+        .take_attachment();
+
+    dwelling
+        .replace_equipment("Clothes Washer", appliance)
+        .expect("same-named specless washer replaces fixture washer");
+
+    let after = &dwelling.environment.schedule().columns[survivor_idx];
+    let baseline_daily_m3 = 0.013_341_747_409_386_258;
+    let expected_scale = 0.08 / baseline_daily_m3;
+    let mut checked = 0usize;
+    for row in 0..before.len() {
+        if before.get(row) > 0.0 && washer_shape.get(row) > 0.0 && dishwasher_shape.get(row) == 0.0
+        {
+            let expected = before.get(row) * expected_scale;
+            let actual = after.get(row);
+            assert!(
+                (actual - expected).abs() <= expected.abs().max(1.0) * 1e-12,
+                "shared draw must use candidate volume at row {row}: before={}, expected={expected}, actual={actual}",
+                before.get(row)
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "fixture has shared washer-only draw rows");
+}
+
+#[test]
+fn adding_second_shared_clothes_washer_aggregates_hot_water_draw() {
+    let (_dir, config) = shared_appliance_config();
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    let schedule = dwelling.environment.schedule();
+    let survivor_idx = schedule
+        .column_names
+        .iter()
+        .position(|name| {
+            name.contains("appliance_hot_water_draw") && name.contains("heat_pump_water_heater")
+        })
+        .expect("surviving HP water heater draw column");
+    let before = schedule.columns[survivor_idx].clone();
+    let washer_shape = schedule.columns[schedule.column_index["hot_water_clothes_washer"]].clone();
+    let dishwasher_shape = schedule.columns[schedule.column_index["hot_water_dishwasher"]].clone();
+
+    let mut second = shared_washer_spec();
+    second.instance_name = Some("Second Washer".to_string());
+    second
+        .parameters
+        .insert("daily_hot_water_m3".to_string(), json!(0.08));
+    dwelling
+        .add_equipment_spec(second)
+        .expect("second clothes washer joins");
+
+    let after = &dwelling.environment.schedule().columns[survivor_idx];
+    let baseline_daily_m3 = 0.013_341_747_409_386_258;
+    let expected_scale = (baseline_daily_m3 + 0.08) / baseline_daily_m3;
+    let mut checked = 0usize;
+    for row in 0..before.len() {
+        if before.get(row) > 0.0 && washer_shape.get(row) > 0.0 && dishwasher_shape.get(row) == 0.0
+        {
+            let expected = before.get(row) * expected_scale;
+            let actual = after.get(row);
+            assert!(
+                (actual - expected).abs() <= expected.abs().max(1.0) * 1e-12,
+                "second washer volume must aggregate into shared draw at row {row}: before={}, expected={expected}, actual={actual}",
+                before.get(row)
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "fixture has shared washer-only draw rows");
+}
+
+#[test]
+fn mid_run_autosized_water_heater_matches_blueprint_capacity() {
+    let mut config = base_config_with(&base_fixture(), Duration::days(3), None);
+    config.settings.sim_config.start_time = denver_offset::denver_offset()
+        .with_ymd_and_hms(2023, 7, 1, 12, 0, 0)
+        .unwrap();
+    let spec =
+        common::autosized_equipment_spec("Gas Water Heater", "Auto WH", &["autosize_water_heater"]);
+    let capacity = |dwelling: &Dwelling| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Auto WH")
+            .expect("Auto WH is live")
+            .resolved_parameters()
+            .into_iter()
+            .find(|param| param.name == "heating_capacity_w")
+            .expect("Auto WH reports heating_capacity_w")
+            .value
+    };
+
+    let mut builder =
+        DwellingBlueprintBuilder::from_config(config.clone()).expect("blueprint builder");
+    builder
+        .add_equipment_spec(spec.clone())
+        .expect("blueprint adds autosized water heater");
+    let built = builder.build().expect("blueprint dwelling builds");
+    let blueprint_capacity = capacity(&built);
+
+    let mut live = Dwelling::from_config(config).expect("live dwelling builds");
+    for _ in 0..100 {
+        live.step().expect("step advances mains temperature");
+    }
+    live.add_equipment_spec(spec)
+        .expect("mid-run live add of autosized water heater");
+    let live_capacity = capacity(&live);
+
+    assert_eq!(
+        live_capacity.to_bits(),
+        blueprint_capacity.to_bits(),
+        "mid-run autosized water heater capacity must match blueprint assembly bitwise: \
+         live={live_capacity}, blueprint={blueprint_capacity}"
+    );
+}
+
+#[test]
+fn detached_paired_unit_reverts_on_removal_and_repairs_on_rejoin() {
+    let home = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
+    let config = base_config_with(&home.join("building.xml"), Duration::hours(1), None);
+    let airflow = |dwelling: &Dwelling, class: &str| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().equipment_type.as_ref() == class)
+            .and_then(|eq| eq.shared_design_airflow_m3_s())
+            .unwrap_or_else(|| panic!("the {class} reports its design airflow"))
+    };
+
+    let mut live = Dwelling::from_config(config.clone()).expect("paired dwelling builds");
+    let furnace_name = live
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Gas Furnace")
+        .expect("fixture carries a gas furnace")
+        .descriptor()
+        .name
+        .clone();
+    let ac_name = live
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Air Conditioner")
+        .expect("fixture carries an air conditioner")
+        .descriptor()
+        .name
+        .clone();
+    let paired_furnace = airflow(&live, "Gas Furnace");
+    let paired_ac = airflow(&live, "Air Conditioner");
+
+    let mut furnace_only_builder =
+        DwellingBlueprintBuilder::from_config(config.clone()).expect("furnace-only builder");
+    furnace_only_builder
+        .remove_equipment(&ac_name)
+        .expect("blueprint removes the AC");
+    let furnace_only = furnace_only_builder.build().expect("furnace-only builds");
+    let standalone_furnace = airflow(&furnace_only, "Gas Furnace");
+
+    let mut ac_only_builder =
+        DwellingBlueprintBuilder::from_config(config).expect("AC-only builder");
+    ac_only_builder
+        .remove_equipment(&furnace_name)
+        .expect("blueprint removes the furnace");
+    let ac_only = ac_only_builder.build().expect("AC-only builds");
+    let standalone_ac = airflow(&ac_only, "Air Conditioner");
+    assert!(
+        paired_ac > standalone_ac,
+        "fixture pairing must raise the AC off its standalone airflow"
+    );
+
+    let detached = live
+        .remove_equipment(&ac_name)
+        .expect("remove returns the paired air conditioner");
+    assert_eq!(
+        airflow(&live, "Gas Furnace").to_bits(),
+        standalone_furnace.to_bits(),
+        "removing the AC leaves the surviving furnace on its standalone airflow"
+    );
+    assert_eq!(
+        detached
+            .shared_design_airflow_m3_s()
+            .expect("the detached AC reports its airflow")
+            .to_bits(),
+        standalone_ac.to_bits(),
+        "the returned AC's pair airflow must not travel with it"
+    );
+
+    live.add_equipment(detached)
+        .expect("the detached AC rejoins through the trait entrance");
+    assert_eq!(
+        airflow(&live, "Air Conditioner").to_bits(),
+        paired_ac.to_bits(),
+        "rejoining the detached AC restores its paired airflow"
+    );
+    assert_eq!(
+        airflow(&live, "Gas Furnace").to_bits(),
+        paired_furnace.to_bits(),
+        "the surviving furnace keeps the shared paired airflow"
+    );
+}
+
+#[test]
+fn explicit_design_airflow_is_preserved_across_roster_mutations() {
+    let home = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
+    let mut config = base_config_with(&home.join("building.xml"), Duration::hours(1), None);
+    config.settings.overrides = Some(json!({
+        "Gas Furnace": {"design_airflow_m3_s": 2.75},
+        "Air Conditioner": {"design_airflow_m3_s": 1.25}
+    }));
+    let mut live = Dwelling::from_config(config).expect("explicit-airflow dwelling builds");
+    let furnace_name = live
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Gas Furnace")
+        .expect("fixture carries a gas furnace")
+        .descriptor()
+        .name
+        .clone();
+    let airflow = |dwelling: &Dwelling, class: &str| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().equipment_type.as_ref() == class)
+            .and_then(|eq| eq.shared_design_airflow_m3_s())
+            .unwrap_or_else(|| panic!("the {class} reports its design airflow"))
+    };
+    assert_eq!(airflow(&live, "Gas Furnace"), 2.75);
+    assert_eq!(airflow(&live, "Air Conditioner"), 1.25);
+
+    let furnace = live
+        .remove_equipment(&furnace_name)
+        .expect("explicit-airflow furnace is removed");
+    assert_eq!(
+        airflow(&live, "Air Conditioner"),
+        1.25,
+        "a surviving unit keeps its explicit design airflow after its pair leaves"
+    );
+    assert_eq!(
+        furnace
+            .shared_design_airflow_m3_s()
+            .expect("the evicted furnace reports its airflow"),
+        2.75,
+        "an evicted unit keeps its explicit design airflow"
+    );
+}
+
+#[test]
+fn pre_step_loop_retype_after_warmup_drops_stale_last_known_temps() {
+    let hpxml = project_root().join("tests/fixtures/hpxml/ochre_samples/base-dhw-multiple.xml");
+    let mut config = base_config_with(&hpxml, Duration::hours(24), None);
+    let warmup = hares_input::WarmupConfig {
+        min_days: 1,
+        max_days: 1,
+        ..Default::default()
+    };
+    config.settings.sim_config.warmup = hares_input::Warmup::Converge(warmup);
+
+    let mut dwelling = Dwelling::from_config(config).expect("warm-up dwelling builds");
+    let payload_before = dwelling.fluid_solver.snapshot_payload();
+    assert!(
+        !payload_before.is_empty(),
+        "warm-up must leave last-known fluid loop temperatures at step 0"
+    );
+    let boiler_name = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Gas Boiler")
+        .expect("fixture carries a gas boiler")
+        .descriptor()
+        .name
+        .clone();
+    let loop_id = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == boiler_name)
+        .into_iter()
+        .flat_map(|eq| eq.ports().iter().copied())
+        .filter_map(|decl| decl.loop_id)
+        .next()
+        .expect("the boiler declares a loop");
+    assert!(
+        payload_before
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|chunk| chunk[0] == f64::from(loop_id.0)),
+        "the boiler loop carries warm-up temperatures before the retype"
+    );
+
+    dwelling
+        .remove_equipment("Indirect Tank")
+        .expect("remove the other loop declarer");
+    let spec = common::sample_equipment_spec(
+        "Gas Boiler",
+        &boiler_name,
+        json!({
+            "fraction_load_served": 0.0,
+            "loop_id": loop_id.0,
+            "fluid_type": "Glycol"
+        }),
+    );
+    dwelling
+        .replace_equipment_spec(&boiler_name, spec)
+        .expect("re-typing replaces the boiler");
+    assert_eq!(
+        dwelling.fluid_solver.loop_fluid_type(loop_id),
+        Some(hares_types::FluidType::Glycol)
+    );
+    assert!(
+        !dwelling
+            .fluid_solver
+            .snapshot_payload()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|chunk| chunk[0] == f64::from(loop_id.0)),
+        "re-typed loop must not retain the previous fluid's last-known temperatures"
+    );
+}

@@ -1150,6 +1150,36 @@ impl ThermalSolver {
         self.x.as_slice()
     }
 
+    /// Clones the solver with its state vector replaced by `state`.
+    ///
+    /// Validates the vector length and every entry before mutating the
+    /// clone, so a malformed reference state is rejected without touching
+    /// the live solver. Cached products derived from the current `x` are
+    /// invalidated on the clone.
+    pub fn clone_with_state(&self, state: &[f64]) -> Result<Self> {
+        if state.len() != self.x.len() {
+            return Err(ThermalSolverError::InvalidStateVector(format!(
+                "length {} does not match the solver state dimension {}",
+                state.len(),
+                self.x.len()
+            )));
+        }
+        if let Some((index, value)) = state
+            .iter()
+            .enumerate()
+            .find(|(_, value)| !value.is_finite())
+        {
+            return Err(ThermalSolverError::InvalidStateVector(format!(
+                "entry {index} is not finite ({value})"
+            )));
+        }
+        let mut clone = self.clone();
+        clone.x.copy_from_slice(state);
+        clone.invalidate_shared_prefix();
+        clone.env_cache_valid = false;
+        Ok(clone)
+    }
+
     /// The non-air RC thermal mass node ids this solver's state vector
     /// carries, sorted ascending: the wall, floor, roof and interior-mass
     /// nodes with positive capacitance, keyed by the solver's stable

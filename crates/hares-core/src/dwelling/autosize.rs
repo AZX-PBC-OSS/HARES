@@ -359,6 +359,38 @@ fn inherit_typed_load_fractions(specs: &mut [EquipmentSpec]) {
     }
 }
 
+/// The HVAC autosizing flags a spec carries: heating, cooling, and backup
+/// (cooler specs inherit the heater's backup flag but never consume it).
+fn hvac_autosize_flags(spec: &EquipmentSpec) -> (bool, bool, bool) {
+    let needs_heating = spec
+        .parameters
+        .get("autosize_heating")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let needs_cooling = spec
+        .parameters
+        .get("autosize_cooling")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // Cooler specs share the base params (cloned before heater/cooler split
+    // in resolve_hvac.rs), so they also inherit autosize_backup when a backup
+    // system is declared. Cooler configs do not consume backup_capacity_w,
+    // so computing backup capacity for them is wasted work and surprising.
+    let needs_backup = spec
+        .parameters
+        .get("autosize_backup")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        && !spec.name.ends_with(" Cooler");
+    (needs_heating, needs_cooling, needs_backup)
+}
+
+/// Whether `spec` requests any HVAC design-day autosizing.
+pub(crate) fn needs_hvac_autosize(spec: &EquipmentSpec) -> bool {
+    let (heating, cooling, backup) = hvac_autosize_flags(spec);
+    heating || cooling || backup
+}
+
 /// Autosize HVAC equipment capacities for all specs that are missing
 /// explicit capacity values from HPXML.
 ///
@@ -425,27 +457,7 @@ pub(crate) fn autosize_equipment_capacities(
         compute_default_internal_gains(ctx, building)?;
 
     for spec in specs.iter_mut() {
-        let needs_heating = spec
-            .parameters
-            .get("autosize_heating")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let needs_cooling = spec
-            .parameters
-            .get("autosize_cooling")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        // Cooler specs share the base params (cloned before heater/cooler split
-        // in resolve_hvac.rs), so they also inherit autosize_backup when a backup
-        // system is declared. Cooler configs do not consume backup_capacity_w —
-        // computing backup capacity for them is wasted work and surprising.
-        let needs_backup = spec
-            .parameters
-            .get("autosize_backup")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            && !spec.name.ends_with(" Cooler");
-
+        let (needs_heating, needs_cooling, needs_backup) = hvac_autosize_flags(spec);
         if !needs_heating && !needs_cooling && !needs_backup {
             continue;
         }

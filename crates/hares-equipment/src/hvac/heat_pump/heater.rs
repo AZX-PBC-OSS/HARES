@@ -1069,6 +1069,8 @@ impl HeatPumpHeaterCore {
             self.hvac.config.duct_zone_id =
                 super::super::helpers::parse_zone_id_key(config, "duct_zone_id")?;
         }
+        self.telemetry = default_heater_telemetry();
+        register_ebm_telemetry_keys(&mut self.telemetry);
         self.init_from_typed(config, env)?;
 
         self.operating_mode = OperatingMode::Off;
@@ -1127,8 +1129,6 @@ impl HeatPumpHeaterCore {
         self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         self.fan_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.fan_zip.pf);
         self.pump_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.pump_zip.pf);
-        self.telemetry = default_heater_telemetry();
-        register_ebm_telemetry_keys(&mut self.telemetry);
         self.telemetry.set(
             tk::BIQUADRATIC_CURVE_SOURCE,
             self.hvac.config.biquadratic_curve_source.telemetry_value(),
@@ -17893,5 +17893,107 @@ mod ideal_capacity_tests {
             fuel_eq.aux_strip_power_and_rating_w().is_none(),
             "fuel-fired backup reports no electric strip"
         );
+    }
+
+    #[test]
+    fn init_preserves_configured_lockout_backup_and_compressor_fraction_telemetry() {
+        let mut cfg = EquipmentConfig::from_typed(
+            "HP Lockout Telemetry".to_string(),
+            "ASHP Heater".to_string(),
+            crate::HeatPumpHeaterConfig {
+                reject_unknown_keys: crate::RejectUnknownKeys,
+                common: crate::HeatPumpCommonConfig {
+                    zone_id: Some(1),
+                    heating_capacity_w: Some(8_000.0),
+                    heating_eir: Some(0.33),
+                    backup_capacity_w: Some(5_500.0),
+                    backup_eir: Some(1.05),
+                    number_of_speeds: 1,
+                    min_compressor_fraction: Some(0.5),
+                    setpoint: HvacSetpointConfig {
+                        heating_setpoint_c: Some(21.0),
+                        cooling_setpoint_c: Some(26.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                hp_lockout_temp_c: Some(-7.0),
+                er_lockout_temp_c: Some(2.5),
+                max_oat_supplemental_c: Some(21.0),
+                er_setpoint_offset_c: Some(2.0),
+                er_hard_lockout_time_s: Some(1_200.0),
+                er_soft_lockout_time_s: Some(1_800.0),
+                heating_shr: None,
+                capacity_ratio_at_17f: None,
+                heating_capacity_retention_fraction: None,
+                heating_capacity_retention_temp_c: None,
+                defrost: DefrostConfig::default(),
+                crankcase_capacity_curve_coeffs: None,
+                crankcase_heater_threshold_c: None,
+                crankcase_heater_w: None,
+            },
+        )
+        .unwrap();
+        cfg.test_extras_mut().insert(
+            "biquadratic_coeffs".to_string(),
+            "[[1,0,0,0,0,0],[1,0,0,0,0,0]]".into(),
+        );
+
+        let mut env = make_env(19.0, 900);
+        env.weather.outdoor_temp_c = 0.0;
+
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+
+        let assert_configured_telemetry = |unit: &ASHPHeater, phase: &str| {
+            let t = unit.telemetry();
+            assert_eq!(
+                t.get(tk::HP_LOCKOUT_TEMP_C),
+                Some(-7.0),
+                "{phase}: hp_lockout_temp_c telemetry must match configured value"
+            );
+            assert_eq!(
+                t.get(tk::ER_LOCKOUT_TEMP_C),
+                Some(2.5),
+                "{phase}: er_lockout_temp_c telemetry must match configured value"
+            );
+            assert_eq!(
+                t.get(tk::ER_SETPOINT_OFFSET_C),
+                Some(2.0),
+                "{phase}: er_setpoint_offset_c telemetry must match configured value"
+            );
+            assert_eq!(
+                t.get(tk::ER_HARD_LOCKOUT_TIME_S),
+                Some(1_200.0),
+                "{phase}: er_hard_lockout_time_s telemetry must match configured value"
+            );
+            assert_eq!(
+                t.get(tk::ER_SOFT_LOCKOUT_TIME_S),
+                Some(1_800.0),
+                "{phase}: er_soft_lockout_time_s telemetry must match configured value"
+            );
+            assert_eq!(
+                t.get(tk::BACKUP_CAPACITY_W),
+                Some(5_500.0),
+                "{phase}: backup_capacity_w telemetry must match configured value"
+            );
+            assert_eq!(
+                t.get(tk::BACKUP_EIR),
+                Some(1.05),
+                "{phase}: backup_eir telemetry must match configured value"
+            );
+            assert_eq!(
+                t.get(tk::MIN_COMPRESSOR_FRACTION),
+                Some(0.5),
+                "{phase}: min_compressor_fraction telemetry must match configured value"
+            );
+        };
+
+        assert_configured_telemetry(&eq, "after init");
+
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+        assert_configured_telemetry(&eq, "after step");
     }
 }

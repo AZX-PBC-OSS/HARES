@@ -260,12 +260,15 @@ impl FluidSolver {
     pub fn install_loop_types(&mut self, loop_types: HashMap<LoopId, FluidType>) {
         self.pump_flow_checks = pump_flow_checks(&self.config, &loop_types);
         // Surviving loops keep their last-known temperatures across a monotonic
-        // post-step extension; a loop the new map no longer declares has no
-        // surviving state to recall and is dropped. The table is then sized
-        // for the declared loops so the first flowing step per loop does not
-        // allocate.
-        self.last_known_temps
-            .retain(|loop_id, _| loop_types.contains_key(loop_id));
+        // post-step extension; a loop the new map no longer declares, or whose
+        // fluid type changed, has no surviving state to recall and is
+        // dropped. The table is then sized for the declared loops so the first
+        // flowing step per loop does not allocate.
+        self.last_known_temps.retain(|loop_id, _| {
+            loop_types
+                .get(loop_id)
+                .is_some_and(|new| self.loop_types.get(loop_id) == Some(new))
+        });
         self.last_known_temps
             .reserve(loop_types.len().saturating_sub(self.last_known_temps.len()));
         self.loop_types = loop_types;
@@ -1578,6 +1581,56 @@ mod tests {
                 .windows(3)
                 .any(|chunk| chunk[0] == f64::from(LoopId(1).0)),
             "a loop absent from the installed map no longer keeps stale temperatures"
+        );
+    }
+
+    #[test]
+    fn install_loop_types_drops_last_known_temps_when_loop_fluid_type_changes() {
+        let mut solver = FluidSolver::new(
+            FluidSolverConfig::default(),
+            &[(LoopId(1), FluidType::Water)],
+        )
+        .expect("solver with water loop 1");
+        let mut ports = PortSlots {
+            fluid: vec![FluidAccumulator::new(LoopId(1), FluidType::Water)],
+            ..Default::default()
+        };
+        ports
+            .accumulate(&PortContribution::Fluid {
+                loop_id: LoopId(1),
+                flow_rate_kg_s: 0.5,
+                supply_temp_c: 58.0,
+                return_temp_c: 46.0,
+                fluid_type: FluidType::Water,
+                thermal_power_w: None,
+                node_id: FluidNodeId(0),
+                direction: HeatTransferDirection::Source,
+            })
+            .unwrap();
+        solver
+            .resolve_new(&ports, &env(), Duration::from_secs(60))
+            .expect("the flowing step records loop 1's water temperatures");
+        assert!(
+            solver
+                .snapshot_payload()
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|chunk| chunk[0] == f64::from(LoopId(1).0)),
+            "loop 1 must hold last-known temperatures before re-typing"
+        );
+
+        solver.install_loop_types(HashMap::from([(LoopId(1), FluidType::Glycol)]));
+
+        assert_eq!(solver.loop_fluid_type(LoopId(1)), Some(FluidType::Glycol));
+        assert!(
+            !solver
+                .snapshot_payload()
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|chunk| chunk[0] == f64::from(LoopId(1).0)),
+            "re-typing loop 1 from Water to Glycol must drop the previous fluid's last-known temperatures"
         );
     }
 

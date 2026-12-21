@@ -991,7 +991,7 @@ pub fn inject_schedule_into_specs_with_pre_period(
 }
 
 /// OCHRE schedule.py:390-391: copy zone-specific schedules when the schedule
-/// file lacks them — Basement Lighting follows the interior lighting column
+/// file lacks them: Basement Lighting follows the interior lighting column
 /// when `lighting_basement` is absent but `lighting_interior` is present.
 fn copy_basement_lighting_column(
     schedule: &mut ScheduleTimeSeries,
@@ -1736,9 +1736,9 @@ fn reconcile_live_water_heater_appliance_draws(
     if surviving_specs.is_empty() {
         return Ok(());
     }
-    let washer = WetApplianceDraw::new(wet_appliance_specs, "Clothes Washer");
-    let dishwasher = WetApplianceDraw::new(wet_appliance_specs, "Dishwasher");
-    let washer_col = if washer.daily_l > 0.0 {
+    let washers = WetApplianceDraw::all(wet_appliance_specs, "Clothes Washer");
+    let dishwashers = WetApplianceDraw::all(wet_appliance_specs, "Dishwasher");
+    let washer_col = if washers.iter().any(|draw| draw.daily_l > 0.0) {
         Some(
             csv_col_map
                 .get("hot_water_clothes_washer")
@@ -1750,7 +1750,7 @@ fn reconcile_live_water_heater_appliance_draws(
     } else {
         None
     };
-    let dishwasher_col = if dishwasher.daily_l > 0.0 {
+    let dishwasher_col = if dishwashers.iter().any(|draw| draw.daily_l > 0.0) {
         Some(
             csv_col_map
                 .get("hot_water_dishwasher")
@@ -1766,11 +1766,11 @@ fn reconcile_live_water_heater_appliance_draws(
         if !WATER_HEATER_EQUIPMENT.contains(&spec.name.as_str()) {
             continue;
         }
-        let washer_share = washer.share_for(spec, wh_count);
-        let dishwasher_share = dishwasher.share_for(spec, wh_count);
+        let washer_daily_l = total_daily_l_for(&washers, spec, wh_count);
+        let dishwasher_daily_l = total_daily_l_for(&dishwashers, spec, wh_count);
         let Some(col_idx) = typed_schedule_column_index(spec, "appliance_draw_flow_rate_source")
         else {
-            if washer_share.is_some() || dishwasher_share.is_some() {
+            if washer_daily_l.is_some() || dishwasher_daily_l.is_some() {
                 return Err(HaresError::Equipment(format!(
                     "water heater '{}' has no appliance_draw_flow_rate_source column to \
                      reconcile at the prospective wet-appliance roster; the live change cannot \
@@ -1781,24 +1781,18 @@ fn reconcile_live_water_heater_appliance_draws(
             continue;
         };
         let rho_kg_per_l = water_density_kg_m3(water_heater_hot_supply_temp_c(spec)) / 1000.0;
-        let washer_draw = if let (Some(col_idx), Some(share)) = (washer_col, washer_share) {
+        let washer_draw = if let (Some(col_idx), Some(daily_l)) = (washer_col, washer_daily_l) {
             let source = schedule.columns[col_idx].clone();
             let mean = column_mean(pre_period_columns, col_idx, &source, upsample_factor);
-            Some((
-                source,
-                draw_profile_scale(mean, washer.daily_l * share, rho_kg_per_l),
-            ))
+            Some((source, draw_profile_scale(mean, daily_l, rho_kg_per_l)))
         } else {
             None
         };
         let dishwasher_draw =
-            if let (Some(col_idx), Some(share)) = (dishwasher_col, dishwasher_share) {
+            if let (Some(col_idx), Some(daily_l)) = (dishwasher_col, dishwasher_daily_l) {
                 let source = schedule.columns[col_idx].clone();
                 let mean = column_mean(pre_period_columns, col_idx, &source, upsample_factor);
-                Some((
-                    source,
-                    draw_profile_scale(mean, dishwasher.daily_l * share, rho_kg_per_l),
-                ))
+                Some((source, draw_profile_scale(mean, daily_l, rho_kg_per_l)))
             } else {
                 None
             };
@@ -2064,8 +2058,8 @@ pub fn is_water_heater_equipment(class: &str) -> bool {
 /// injection (every spec in the slice) and the live candidate injection (one
 /// candidate against the live roster's population).
 struct WaterHeaterScheduleRoster {
-    washer: WetApplianceDraw,
-    dishwasher: WetApplianceDraw,
+    washers: Vec<WetApplianceDraw>,
+    dishwashers: Vec<WetApplianceDraw>,
     wh_count: usize,
     index_offset: usize,
 }
@@ -2077,8 +2071,8 @@ impl WaterHeaterScheduleRoster {
         water_heater_count: Option<usize>,
     ) -> Self {
         Self {
-            washer: WetApplianceDraw::new(specs, "Clothes Washer"),
-            dishwasher: WetApplianceDraw::new(specs, "Dishwasher"),
+            washers: WetApplianceDraw::all(specs, "Clothes Washer"),
+            dishwashers: WetApplianceDraw::all(specs, "Dishwasher"),
             wh_count: water_heater_count.unwrap_or_else(|| {
                 specs
                     .iter()
@@ -2109,9 +2103,9 @@ fn inject_water_heater_schedule_columns(
     // appliance with a positive daily volume needs its column: the volume is
     // drawn through the column's shape, so a file without it has no way to
     // express the draw.
-    let washer = &roster.washer;
-    let dishwasher = &roster.dishwasher;
-    let washer_col = if washer.daily_l > 0.0 {
+    let washers = &roster.washers;
+    let dishwashers = &roster.dishwashers;
+    let washer_col = if washers.iter().any(|draw| draw.daily_l > 0.0) {
         Some(
             csv_col_map
                 .get("hot_water_clothes_washer")
@@ -2123,7 +2117,7 @@ fn inject_water_heater_schedule_columns(
     } else {
         None
     };
-    let dishwasher_col = if dishwasher.daily_l > 0.0 {
+    let dishwasher_col = if dishwashers.iter().any(|draw| draw.daily_l > 0.0) {
         Some(
             csv_col_map
                 .get("hot_water_dishwasher")
@@ -2195,27 +2189,21 @@ fn inject_water_heater_schedule_columns(
         // of the appliance's daily volume (hotwater_appliances.rb:474-487),
         // in mass at the drawn water's density (the water heater's hot
         // supply temperature), the same conversion the fixture draw runs.
-        let washer_share = washer.share_for(spec, wh_count);
-        let dishwasher_share = dishwasher.share_for(spec, wh_count);
-        if washer_share.is_some() || dishwasher_share.is_some() {
-            let washer_draw = if let (Some(col_idx), Some(share)) = (washer_col, washer_share) {
+        let washer_daily_l = total_daily_l_for(washers, spec, wh_count);
+        let dishwasher_daily_l = total_daily_l_for(dishwashers, spec, wh_count);
+        if washer_daily_l.is_some() || dishwasher_daily_l.is_some() {
+            let washer_draw = if let (Some(col_idx), Some(daily_l)) = (washer_col, washer_daily_l) {
                 let source = schedule.columns[col_idx].clone();
                 let mean = column_mean(pre_period_columns, col_idx, &source, upsample_factor);
-                Some((
-                    source,
-                    draw_profile_scale(mean, washer.daily_l * share, rho_kg_per_l),
-                ))
+                Some((source, draw_profile_scale(mean, daily_l, rho_kg_per_l)))
             } else {
                 None
             };
             let dishwasher_draw =
-                if let (Some(col_idx), Some(share)) = (dishwasher_col, dishwasher_share) {
+                if let (Some(col_idx), Some(daily_l)) = (dishwasher_col, dishwasher_daily_l) {
                     let source = schedule.columns[col_idx].clone();
                     let mean = column_mean(pre_period_columns, col_idx, &source, upsample_factor);
-                    Some((
-                        source,
-                        draw_profile_scale(mean, dishwasher.daily_l * share, rho_kg_per_l),
-                    ))
+                    Some((source, draw_profile_scale(mean, daily_l, rho_kg_per_l)))
                 } else {
                     None
                 };
@@ -2249,18 +2237,6 @@ fn inject_water_heater_schedule_columns(
     Ok(())
 }
 
-/// The daily hot-water volume [L/day] a wet appliance's spec resolves to
-/// (`daily_hot_water_m3`), 0.0 when the home has no such appliance.
-fn wet_appliance_daily_volume_l(specs: &[EquipmentSpec], name: &str) -> f64 {
-    specs
-        .iter()
-        .find(|s| s.name == name)
-        .and_then(|s| s.parameters.get("daily_hot_water_m3"))
-        .and_then(serde_json::Value::as_f64)
-        .map(hares_physics::units::volume_m3_to_l)
-        .unwrap_or(0.0)
-}
-
 /// A wet appliance's daily volume with the attachment inputs its
 /// apportionment across the water heating systems reads
 /// (`resolve_loads::insert_wet_appliance_apportionment` stored them on the
@@ -2273,18 +2249,34 @@ struct WetApplianceDraw {
 }
 
 impl WetApplianceDraw {
-    fn new(specs: &[EquipmentSpec], name: &str) -> Self {
-        let spec = specs.iter().find(|s| s.name == name);
+    /// Every spec of wet-appliance class `name` in the roster, preserving
+    /// roster order.
+    fn all(specs: &[EquipmentSpec], name: &str) -> Vec<Self> {
+        specs
+            .iter()
+            .filter(|spec| spec.name == name)
+            .map(Self::from_spec)
+            .collect()
+    }
+
+    fn from_spec(spec: &EquipmentSpec) -> Self {
         let param = |key: &str| {
-            spec.and_then(|s| s.parameters.get(key))
+            spec.parameters
+                .get(key)
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
         };
         Self {
-            daily_l: wet_appliance_daily_volume_l(specs, name),
+            daily_l: spec
+                .parameters
+                .get("daily_hot_water_m3")
+                .and_then(serde_json::Value::as_f64)
+                .map(hares_physics::units::volume_m3_to_l)
+                .unwrap_or(0.0),
             is_shared: param("is_shared_appliance"),
             attached_water_heating_system_id: spec
-                .and_then(|s| s.parameters.get("attached_water_heating_system_id"))
+                .parameters
+                .get("attached_water_heating_system_id")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string),
             attached_hot_water_distribution: param("attached_hot_water_distribution"),
@@ -2322,6 +2314,29 @@ impl WetApplianceDraw {
             .unwrap_or(1.0);
         (fraction > 0.0).then_some(fraction)
     }
+}
+
+/// This water heating system's total daily wet-appliance volume [L/day]
+/// across every draw of one class. A single contributor returns
+/// `draw.daily_l * share` directly, preserving the exact value the
+/// single-appliance path produced.
+fn total_daily_l_for(
+    draws: &[WetApplianceDraw],
+    wh: &EquipmentSpec,
+    wh_count: usize,
+) -> Option<f64> {
+    let mut total: Option<f64> = None;
+    for draw in draws {
+        let Some(share) = draw.share_for(wh, wh_count) else {
+            continue;
+        };
+        let contribution = draw.daily_l * share;
+        total = Some(match total {
+            Some(existing) => existing + contribution,
+            None => contribution,
+        });
+    }
+    total
 }
 
 /// The construction error for a schedule file without a column an appliance's
@@ -5561,6 +5576,74 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
+    }
+
+    #[test]
+    fn live_wet_appliance_reconciliation_aggregates_shared_and_in_unit_washers() {
+        let mut schedule = make_schedule_with_column("hot_water_clothes_washer", &[0.0, 1.0]);
+        let source = schedule.columns[0].clone();
+        let derived_idx = schedule
+            .append_derived_column_lazy(
+                "appliance_draw_existing",
+                ScheduleColumn::constant(0.0, source.len()),
+                crate::ColumnAggregation::Mean,
+            )
+            .expect("derived column appends");
+        let mut survivor = make_water_heater_spec("Electric Resistance Water Heater", 200.0);
+        survivor
+            .parameters
+            .insert("fraction_dhw_load_served".to_string(), Value::from(0.25));
+        super::set_typed_schedule_source(
+            &mut survivor,
+            "appliance_draw_flow_rate_source",
+            derived_idx,
+        );
+        let csv_col_map = schedule
+            .column_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.clone(), index))
+            .collect();
+
+        let mut shared_washer = make_spec("Clothes Washer", 0.0);
+        shared_washer.parameters.extend([
+            ("daily_hot_water_m3".to_string(), Value::from(0.04)),
+            ("is_shared_appliance".to_string(), Value::from(true)),
+            (
+                "attached_hot_water_distribution".to_string(),
+                Value::from(true),
+            ),
+        ]);
+        let mut in_unit_washer = make_spec("Clothes Washer", 0.0);
+        in_unit_washer.parameters.extend([
+            ("instance_name".to_string(), Value::from("Second Washer")),
+            ("daily_hot_water_m3".to_string(), Value::from(0.10)),
+            ("is_shared_appliance".to_string(), Value::from(false)),
+        ]);
+        let washers = [shared_washer, in_unit_washer];
+
+        super::reconcile_live_water_heater_appliance_draws(
+            std::slice::from_ref(&survivor),
+            &washers,
+            2,
+            &csv_col_map,
+            &mut schedule,
+            1,
+            None,
+        )
+        .expect("both washers reconcile into the surviving water heater");
+
+        // Shared washer: 40 L / 2 systems = 20 L; in-unit washer: 100 L * 0.25
+        // = 25 L; the surviving heater draws 45 L/day of washer volume.
+        let rho_kg_per_l = hares_physics::water_density_kg_m3(51.67) / 1000.0;
+        let scale = super::draw_profile_scale(0.5, 45.0, rho_kg_per_l)
+            .expect("positive washer volume scales the shape");
+        let expected_row1 = scale / 60.0;
+        let actual_row1 = schedule.columns[derived_idx].get(1);
+        assert!(
+            (actual_row1 - expected_row1).abs() <= expected_row1.abs().max(1.0) * 1e-12,
+            "mixed shared and in-unit washers must aggregate: expected={expected_row1}, actual={actual_row1}"
+        );
     }
 
     #[test]

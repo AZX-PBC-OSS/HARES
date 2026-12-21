@@ -570,6 +570,8 @@ report schema stays frozen and `RunMetrics` end-use accounting evolves.
 Removing or replacing equipment invalidates observation plans compiled
 against its old `EquipmentId`; recompile with
 `Dwelling.observation_plan(fields)`.
+Checkpoints restore onto a dwelling whose final equipment roster and port
+layout match the run; cross-roster checkpoint reconstruction is not supported.
 
 Heat-pump heater wrappers `ASHPHeater` and `MSHPHeater` expose keyword-only
 `cop`, `hp_lockout_temp_c`, and `er_lockout_temp_c`; `cop` maps to the `COP`
@@ -2106,6 +2108,17 @@ Maturin builds against the Python in the active virtualenv. Verify with
   exponential-backward-Euler operator", "The ideal-capacity solve nets the
   current step's environmental and non-HVAC port input vectors", and
   `docs/alignment/DIVERGENCES.md` D-067.
+- 2026-12-21: Live equipment spec roster and additive resolved-parameter
+  read-back. Storage water heaters now publish `ua_w_per_k` in the
+  resolved-parameter read-back (the tank heat-loss value the physics already
+  used; numeric outputs, frames, and metrics are unchanged). All twelve golden
+  manifests were re-captured cleanly from the final source revision with
+  bitwise-identical payloads: `consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, `full_year_900s_dst` (under
+  `-F dst`), `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`, and
+  `weather_wrap_900s`.
 
 - 2026-12-20: Dynamic duct thermal and airflow modeling, direction-aware
   duct-zone exfiltration, corrected static ASHRAE 152 fallback, and supply-only

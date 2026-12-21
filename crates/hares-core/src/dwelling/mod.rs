@@ -2113,6 +2113,13 @@ pub struct Dwelling {
     /// snapshot intentionally steady-state initialises unconditioned zones,
     /// which is not the same pre-step environment.
     initial_environment_zones: Vec<ZoneState>,
+    /// The thermal solver's state vector at assembly, before warm-up and
+    /// before any step. Live HVAC autosizing sizes against this reference so
+    /// a spec added or replaced later matches blueprint assembly bitwise.
+    initial_thermal_state: Vec<f64>,
+    /// The site mains temperature at assembly, before any step. Live water
+    /// heater autosizing sizes against this reference.
+    initial_mains_temp_c: f64,
     latest_env: EnvironmentState,
     /// The finished run's result, `Some` from the first `finish()` on:
     /// every later `finish()` returns the same Arc, and a step past it is
@@ -4046,6 +4053,9 @@ fn assemble_from_blueprint_with_seed(
         .map(|name| (name.clone(), override_root.clone()))
         .collect();
 
+    let initial_thermal_state = solvers.thermal.state_vector().to_vec();
+    let initial_mains_temp_c = initial_env.weather.mains_temp_c;
+
     let mut dwelling = Dwelling {
         bldg_id: config.bldg_id,
         dwelling_id: next_dwelling_id(),
@@ -4121,6 +4131,8 @@ fn assemble_from_blueprint_with_seed(
         billing_summaries: Vec::new(),
         prior_electrical_summary: ElectricalSummary::default(),
         initial_environment_zones: initial_env.zones.clone(),
+        initial_thermal_state,
+        initial_mains_temp_c,
         latest_env: initial_env,
         run_result: None,
         tariff_record: None,
@@ -4445,7 +4457,10 @@ impl Dwelling {
         let settings = self.blueprint.settings.clone();
         Provenance {
             build: BuildInfo::get(),
-            catalogue_digest: crate::result::catalogue_digest_bytes(&self.catalogue()),
+            catalogue_digest: self
+                .roster
+                .frozen_catalogue_digest
+                .unwrap_or_else(|| crate::result::catalogue_digest_bytes(&self.catalogue())),
             settings: DwellingSettings {
                 sim_config: config,
                 overrides: settings.overrides,

@@ -3021,3 +3021,128 @@ def test_mid_run_additions_extend_duct_humidity_and_fluid_ports():
         "the live-added heater runs the dynamic duct model that declares "
         "the mid-run humidity ports"
     )
+
+def _resolved_parameters_by_name(model, name: str) -> dict[str, object]:
+    entry = next(item for item in model["equipment"] if item["name"] == name)
+    return {
+        parameter["name"]: (
+            struct.pack("<d", parameter["value"])
+            if isinstance(parameter["value"], float)
+            else parameter["value"]
+        )
+        for parameter in entry["parameters"]
+    }
+
+
+def test_live_autosized_hvac_matches_blueprint_assembly_bitwise():
+    from hares import (
+        AirConditioner,
+        Dwelling,
+        DwellingBlueprint,
+        EndUse,
+        GasFurnace,
+        SimulationConfig,
+        WarmupConfig,
+    )
+
+    cases = [
+        (
+            "Auto Furnace",
+            EndUse.HVAC_HEATING,
+            lambda name: GasFurnace(name, autosize=True, afue=0.9, zone_id=1),
+        ),
+        (
+            "Auto AC",
+            EndUse.HVAC_COOLING,
+            lambda name: AirConditioner(name, autosize=True, seer=16.0, zone_id=1),
+        ),
+    ]
+
+    def config() -> SimulationConfig:
+        return SimulationConfig(
+            start_time="2023-01-01T00:00:00-07:00",
+            duration=6 * 3600,
+            time_res=900,
+            master_seed=0,
+            metrics=False,
+            reports=[],
+            warmup=WarmupConfig(min_days=1, max_days=1),
+        )
+
+    def build_live():
+        dwelling = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=config(),
+        )
+        dwelling.initialize()
+        return dwelling
+
+    for name, end_use, maker in cases:
+        blueprint = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=config(),
+        )
+        blueprint.remove_equipment_by_end_use([end_use])
+        blueprint.add_equipment(maker(name))
+        reference = _resolved_parameters_by_name(blueprint.validate(), name)
+
+        pre_step = build_live()
+        pre_step.remove_equipment_by_end_use([end_use])
+        pre_step.add_equipment(maker(name))
+        assert _resolved_parameters_by_name(pre_step.resolved_model(), name) == reference, (
+            f"{name}: pre-step live autosizing must match blueprint assembly bitwise"
+        )
+
+        post_step = build_live()
+        post_step.remove_equipment_by_end_use([end_use])
+        for _ in range(8):
+            post_step.step()
+        post_step.add_equipment(maker(name))
+        assert _resolved_parameters_by_name(post_step.resolved_model(), name) == reference, (
+            f"{name}: post-step live autosizing must match blueprint assembly bitwise"
+        )
+
+
+def test_live_added_heat_pump_preserves_configured_telemetry():
+    from hares import ASHPHeater
+
+    dw = make_dwelling(duration_s=3600, time_res_s=900, metrics=False)
+    dw.clear_equipment()
+    dw.add_equipment(
+        ASHPHeater(
+            "Live Heater",
+            capacity_w=12000.0,
+            cop=4.0,
+            zone_id=1,
+            backup_capacity_w=5000.0,
+            hp_lockout_temp_c=-5.0,
+            er_lockout_temp_c=3.5,
+            min_compressor_fraction=0.5,
+        )
+    )
+    expected = {
+        "hp_lockout_temp_c": -5.0,
+        "er_lockout_temp_c": 3.5,
+        "backup_capacity_w": 5000.0,
+        "min_compressor_fraction": 0.5,
+    }
+
+    def assert_configured(phase: str) -> None:
+        telemetry = _equipment_telemetry(dw, "Live Heater")
+        for key, value in expected.items():
+            assert telemetry[key] == value, (
+                f"{phase}: {key} telemetry must keep the configured value {value}, "
+                f"got {telemetry[key]}"
+            )
+
+    assert_configured("after init")
+    dw.step()
+    assert_configured("after step")

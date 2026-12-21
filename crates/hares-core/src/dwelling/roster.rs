@@ -219,6 +219,11 @@ pub(super) struct RosterCaches {
     /// fraction, when the cooler has one. Read on the step path by
     /// `forward_companion_compressor_rtf`.
     pub(super) paired_hp_heater_for_cooler: Vec<Option<usize>>,
+    /// The catalogue digest stamped into the frozen report schemas' metadata,
+    /// `Some` once fresh recorders froze a schema and preserved across
+    /// frozen-schema updates. `None` when no report schema has frozen, so
+    /// provenance falls back to the live catalogue digest.
+    pub(super) frozen_catalogue_digest: Option<[u8; 32]>,
 }
 
 impl Default for RosterCaches {
@@ -244,6 +249,7 @@ impl Default for RosterCaches {
             roster_epoch: 0,
             paired_hp_cooler_for_heater: Vec::new(),
             paired_hp_heater_for_cooler: Vec::new(),
+            frozen_catalogue_digest: None,
         }
     }
 }
@@ -265,12 +271,11 @@ enum RosterPortPlan {
     /// declarations (a departed declarer frees its loop type), while existing
     /// thermal/humidity/custom coverage is retained.
     Rebuild(Box<RebuildPortTables>),
-    /// Once stepping has begun the existing accumulators carry live solver
-    /// state: only append-only extension of newly declared `Thermal`,
-    /// `Humidity`, and non-conflicting `Fluid` ports is allowed, applied
-    /// identically to `ports`, `rollback_ports`, and (under `observe`)
-    /// `port_snapshot_buf`. Undeclared sub-buses and `Custom` domains remain
-    /// fail-closed.
+    /// Once stepping has begun the port layout is fixed: only append-only
+    /// extension of newly declared `Thermal`, `Humidity`, and non-conflicting
+    /// `Fluid` ports is allowed, applied identically to `ports`,
+    /// `rollback_ports`, and (under `observe`) `port_snapshot_buf`.
+    /// Undeclared sub-buses and `Custom` domains remain fail-closed.
     Extend {
         extension: PortSlotExtension,
         fluid_loop_types: HashMap<LoopId, FluidType>,
@@ -317,6 +322,7 @@ struct FrozenOutputCaches {
 /// run requested metrics, rides the same freeze.
 struct FreshOutputCaches {
     recorders: Vec<StreamingRecorder>,
+    frozen_catalogue_digest: Option<[u8; 32]>,
     row_plan: RowPlan,
     bindings: OutputRowBindings,
     hybrid_at_report_freeze: bool,
@@ -1173,8 +1179,23 @@ impl Dwelling {
             ),
             None => None,
         };
+        let shared_airflow = self
+            .plan_roster_shared_airflow(
+                |_| false,
+                staged_detached
+                    .as_ref()
+                    .map(|staged| (&staged.spec, &staged.override_root)),
+            )
+            .map_err(|err| reject_candidate(err, eq.as_mut()))?;
         let mut joined_warnings: Vec<Warning> = Vec::new();
         eq.drain_warnings(&mut joined_warnings);
+        super::live_spec::apply_shared_airflow_updates(
+            &mut self.equipment,
+            &shared_airflow.survivor_updates,
+        );
+        if let Some(airflow_m3_s) = shared_airflow.incoming_airflow_m3_s {
+            eq.set_shared_design_airflow_m3_s(airflow_m3_s);
+        }
         // Post-registration LUT mutation through the Equipment trait
         // setters is rejected from here on.
         eq.mark_initialized();
@@ -1513,7 +1534,22 @@ impl Dwelling {
                 None
             }
         };
-        let removed = self.equipment.remove(pos);
+        let shared_airflow =
+            self.plan_roster_shared_airflow(|candidate| candidate == name, None)?;
+        let evicted_airflow_m3_s = match self.live_equipment_specs.get(name) {
+            Some(spec) => {
+                self.standalone_shared_airflow_m3_s(spec, &self.live_override_root_for(name))?
+            }
+            None => None,
+        };
+        super::live_spec::apply_shared_airflow_updates(
+            &mut self.equipment,
+            &shared_airflow.survivor_updates,
+        );
+        let mut removed = self.equipment.remove(pos);
+        if let Some(airflow_m3_s) = evicted_airflow_m3_s {
+            removed.set_shared_design_airflow_m3_s(airflow_m3_s);
+        }
         self.live_equipment_specs.remove(name);
         self.live_equipment_override_roots.remove(name);
         self.resolved.equipment.remove(pos);
@@ -1628,6 +1664,14 @@ impl Dwelling {
             } else {
                 None
             };
+        let shared_airflow = self.plan_roster_shared_airflow(
+            |candidate| removed_names.iter().any(|removed| removed == candidate),
+            None,
+        )?;
+        super::live_spec::apply_shared_airflow_updates(
+            &mut self.equipment,
+            &shared_airflow.survivor_updates,
+        );
         for name in &removed_names {
             self.live_equipment_specs.remove(name);
             self.live_equipment_override_roots.remove(name);
@@ -1917,6 +1961,23 @@ impl Dwelling {
             ),
             None => None,
         };
+        let shared_airflow = self
+            .plan_roster_shared_airflow(
+                |candidate| candidate == name,
+                staged_replace.as_ref().and_then(|staged| {
+                    staged
+                        .candidate_spec
+                        .as_ref()
+                        .zip(staged.candidate_override_root.as_ref())
+                }),
+            )
+            .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?;
+        let evicted_airflow_m3_s = match self.live_equipment_specs.get(name) {
+            Some(spec) => self
+                .standalone_shared_airflow_m3_s(spec, &self.live_override_root_for(name))
+                .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?,
+            None => None,
+        };
         // The evicted equipment's deferred step warnings drain before it
         // leaves: unstamped before the first step, stamped with the step in
         // flight after. Every call into equipment code happens before the
@@ -1929,6 +1990,13 @@ impl Dwelling {
             }
         }
         new_equipment.drain_warnings(&mut drained);
+        super::live_spec::apply_shared_airflow_updates(
+            &mut self.equipment,
+            &shared_airflow.survivor_updates,
+        );
+        if let Some(airflow_m3_s) = shared_airflow.incoming_airflow_m3_s {
+            new_equipment.set_shared_design_airflow_m3_s(airflow_m3_s);
+        }
         new_equipment.mark_initialized();
 
         self.next_equipment_id = next_equipment_id;
@@ -1936,7 +2004,10 @@ impl Dwelling {
             self.warnings.push_warning(warning);
         }
         let new_name = new_equipment.descriptor().name.clone();
-        let old = std::mem::replace(&mut self.equipment[pos], new_equipment);
+        let mut old = std::mem::replace(&mut self.equipment[pos], new_equipment);
+        if let Some(airflow_m3_s) = evicted_airflow_m3_s {
+            old.set_shared_design_airflow_m3_s(airflow_m3_s);
+        }
         let previous_reconciliation = if candidate_setpoints_reconciled.is_none()
             && new_name == name
             && self.equipment[pos].thermostat_axes().is_some()
@@ -2049,10 +2120,10 @@ impl Dwelling {
     ///
     /// Before the first step every roster plan rebuilds the port-slot table
     /// from the prospective declarations, so every declaration is satisfied
-    /// by construction. Once stepping has begun the existing accumulators
-    /// carry live solver state: a candidate may declare new `Thermal` and
-    /// `Humidity` zones the environment carries and new non-conflicting
-    /// `Fluid` loops, which the roster plan appends monotonically; an
+    /// by construction. Once stepping has begun the port layout is fixed: a
+    /// candidate may declare new `Thermal` and `Humidity` zones the
+    /// environment carries and new non-conflicting `Fluid` loops, which the
+    /// roster plan appends monotonically; an
     /// undeclared non-main electrical sub-bus, an undeclared `Custom` domain,
     /// a nonexistent zone, or a conflicting fluid type is rejected here,
     /// naming the equipment and the orphaned port.
@@ -2581,8 +2652,11 @@ impl Dwelling {
                 recorder.attach_callback(attachment.clone());
             }
         }
+        let frozen_catalogue_digest =
+            (!recorders.is_empty()).then(|| crate::result::catalogue_digest_bytes(catalogue));
         Ok(OutputCachesPlan::FreshSchema(Box::new(FreshOutputCaches {
             recorders,
+            frozen_catalogue_digest,
             row_plan,
             bindings,
             hybrid_at_report_freeze: equipment.iter().any(|eq| eq.has_integrated_dc_pv()),
@@ -2895,6 +2969,7 @@ impl Dwelling {
         match plan.output {
             OutputCachesPlan::Disabled => {
                 self.metrics_calculator = None;
+                self.roster.frozen_catalogue_digest = None;
             }
             OutputCachesPlan::FrozenUpdate(frozen) => {
                 self.metrics_calculator = frozen.metrics_calculator;
@@ -2909,6 +2984,7 @@ impl Dwelling {
             }
             OutputCachesPlan::FreshSchema(fresh) => {
                 self.recorders = fresh.recorders;
+                self.roster.frozen_catalogue_digest = fresh.frozen_catalogue_digest;
                 self.metrics_calculator = fresh.metrics_calculator;
                 self.roster.row_plan = fresh.row_plan;
                 self.roster.hybrid_at_report_freeze = fresh.hybrid_at_report_freeze;
@@ -3192,7 +3268,9 @@ fn schema_column_units(schema: &Schema) -> Vec<hares_types::Unit> {
 /// frozen union schema, leaving the existing fields' order, types, units and
 /// metadata verbatim. The appended fields carry the same unit enrichment a
 /// fresh schema build gives them; the union schema's metadata stays the
-/// freeze-time catalogue digest.
+/// freeze-time catalogue digest. Appended hidden columns follow any
+/// freeze-time diagnostics suffix, so `union_schema` must not be re-wrapped
+/// in `SchemaSurface`, whose diagnostics offset assumes the block is last.
 fn extend_union_schema(
     old_schema: &Schema,
     appended_names: &[String],
