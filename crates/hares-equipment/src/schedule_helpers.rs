@@ -21,6 +21,19 @@ pub(crate) fn restore_schedule_source_state(
     source.restore_state(saved)
 }
 
+/// Collect every schedule column index referenced by `sources`, in source
+/// order. Roster ownership uses this to keep shared derived columns alive
+/// while any surviving equipment still reads them.
+pub(crate) fn schedule_source_column_indices(sources: &[Option<&ScheduleSource>]) -> Vec<usize> {
+    sources
+        .iter()
+        .filter_map(|source| match source {
+            Some(ScheduleSource::ColumnRef { col_idx, .. }) => Some(*col_idx),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Rewrite every `ColumnRef` in `sources` to its new schedule index.
 /// Returns `false` without mutating when any requested old index is absent,
 /// so a caller can reject an unsupported relocation instead of leaving one

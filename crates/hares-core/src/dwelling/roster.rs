@@ -1091,6 +1091,10 @@ impl Dwelling {
             },
             None => None,
         };
+        let candidate_needs_reconciliation = eq.descriptor().end_use == EndUse::WATER_HEATING
+            || super::live_spec::is_wet_appliance_name(eq.descriptor().equipment_type.as_ref())
+            || super::live_spec::is_wet_appliance_name(&eq.descriptor().name);
+        let mut staged_plain_schedule = None;
         if let Some(staged) = staged_detached.as_mut()
             && (super::live_spec::is_water_heater_spec(&staged.spec)
                 || super::live_spec::is_wet_appliance_spec(&staged.spec))
@@ -1099,11 +1103,22 @@ impl Dwelling {
                 staged.schedule = Some(self.environment.schedule().clone());
             }
             let schedule = staged.schedule.as_mut().expect("schedule just staged");
+            if let Err(err) = self.reconcile_restored_roster_schedules(
+                Some(&staged.spec),
+                eq.as_ref(),
+                schedule,
+                None,
+            ) {
+                return Err(reject_candidate(err, eq.as_mut()));
+            }
+        } else if candidate_needs_reconciliation {
+            let mut schedule = self.environment.schedule().clone();
             if let Err(err) =
-                self.reconcile_restored_roster_schedules(Some(&staged.spec), schedule, None)
+                self.reconcile_restored_roster_schedules(None, eq.as_ref(), &mut schedule, None)
             {
                 return Err(reject_candidate(err, eq.as_mut()));
             }
+            staged_plain_schedule = Some(schedule);
         }
         let remaps = staged_detached
             .as_ref()
@@ -1141,13 +1156,13 @@ impl Dwelling {
             planned.map_err(|err| reject_candidate(err, eq.as_mut()))?;
         let (heating_setpoint, cooling_setpoint) = match staged_detached.as_ref() {
             Some(staged) => self
-                .resolved_spec_setpoints(&staged.spec)
+                .resolved_spec_setpoints(&staged.spec, &staged.override_root)
                 .map_err(|err| reject_candidate(err, eq.as_mut()))?,
             None => (None, None),
         };
         let restored_stage_table = match staged_detached.as_ref() {
             Some(staged) => self
-                .restored_spec_stage_table(&staged.spec)
+                .restored_spec_stage_table(&staged.spec, &staged.override_root)
                 .map_err(|err| reject_candidate(err, eq.as_mut()))?,
             None => None,
         };
@@ -1176,15 +1191,21 @@ impl Dwelling {
         // entry so roster-wide spec reconciliation never reads a departed
         // unit's spec. A returned spec-backed box carries its restored spec.
         self.live_equipment_specs.remove(&eq_name);
+        self.live_equipment_override_roots.remove(&eq_name);
         self.setpoints_reconciled_by_equipment.remove(&eq_name);
         if let Some(reconciled) = restored_setpoints_reconciled {
             self.setpoints_reconciled_by_equipment
                 .insert(eq_name.clone(), reconciled);
         }
+        if let Some(schedule) = staged_plain_schedule {
+            *self.environment.schedule_mut() = schedule;
+        }
         if let Some(mut staged) = staged_detached {
             if let Some(schedule) = staged.schedule.take() {
                 *self.environment.schedule_mut() = schedule;
             }
+            self.live_equipment_override_roots
+                .insert(eq_name.clone(), staged.override_root);
             self.live_equipment_specs
                 .insert(eq_name.clone(), staged.spec);
         }
@@ -1407,6 +1428,7 @@ impl Dwelling {
             .drain()
             .map(|(_, spec)| spec)
             .collect();
+        self.live_equipment_override_roots.clear();
         self.resolved.equipment.clear();
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
@@ -1415,6 +1437,7 @@ impl Dwelling {
             super::live_spec::retire_live_spec_derived_columns(
                 self.environment.schedule_mut(),
                 &removed,
+                &[],
                 &[],
             );
         }
@@ -1451,33 +1474,57 @@ impl Dwelling {
             let plan = self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
             (change, plan)
         };
-        let staged_removal = if let Some(removed_spec) = self.live_equipment_specs.get(name) {
-            let mut staged = self.environment.schedule().clone();
-            let surviving: Vec<&EquipmentSpec> = self
-                .live_equipment_specs
-                .iter()
-                .filter(|(surviving, _)| surviving.as_str() != name)
-                .map(|(_, spec)| spec)
-                .collect();
-            let attachment = super::live_spec::detach_live_spec_derived_columns_for_handoff(
-                &mut staged,
-                removed_spec.clone(),
-                &surviving,
-                true,
-            );
-            self.reconcile_removed_roster_schedules(name, removed_spec, &mut staged)?;
-            Some((staged, attachment))
-        } else {
-            None
+        let staged_removal = {
+            let removed_spec = self.live_equipment_specs.get(name);
+            let removed_equipment = self.equipment[pos].as_ref();
+            let needs_reconciliation = removed_spec.is_some()
+                || removed_equipment.descriptor().end_use == EndUse::WATER_HEATING
+                || super::live_spec::is_wet_appliance_name(
+                    removed_equipment.descriptor().equipment_type.as_ref(),
+                )
+                || super::live_spec::is_wet_appliance_name(&removed_equipment.descriptor().name);
+            if needs_reconciliation {
+                let mut staged = self.environment.schedule().clone();
+                let attachment = removed_spec.map(|spec| {
+                    let surviving: Vec<&EquipmentSpec> = self
+                        .live_equipment_specs
+                        .iter()
+                        .filter(|(surviving, _)| surviving.as_str() != name)
+                        .map(|(_, spec)| spec)
+                        .collect();
+                    let surviving_equipment: Vec<&dyn Equipment> = self
+                        .equipment
+                        .iter()
+                        .filter(|equipment| equipment.descriptor().name != name)
+                        .map(AsRef::as_ref)
+                        .collect();
+                    super::live_spec::detach_live_spec_derived_columns_for_handoff(
+                        &mut staged,
+                        spec.clone(),
+                        self.live_override_root_for(name),
+                        &surviving,
+                        &surviving_equipment,
+                        true,
+                    )
+                });
+                self.reconcile_removed_roster_schedules(name, removed_equipment, &mut staged)?;
+                Some((staged, attachment))
+            } else {
+                None
+            }
         };
         let removed = self.equipment.remove(pos);
         self.live_equipment_specs.remove(name);
+        self.live_equipment_override_roots.remove(name);
         self.resolved.equipment.remove(pos);
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
         let removed = if let Some((staged, attachment)) = staged_removal {
             *self.environment.schedule_mut() = staged;
-            super::live_spec::attach_detached_schedule(removed, attachment)
+            match attachment {
+                Some(attachment) => super::live_spec::attach_detached_schedule(removed, attachment),
+                None => removed,
+            }
         } else {
             removed
         };
@@ -1558,10 +1605,17 @@ impl Dwelling {
                         })
                         .map(|(_, spec)| spec)
                         .collect();
+                    let surviving_equipment: Vec<&dyn Equipment> = self
+                        .equipment
+                        .iter()
+                        .filter(|equipment| !removed_names.contains(&equipment.descriptor().name))
+                        .map(AsRef::as_ref)
+                        .collect();
                     super::live_spec::retire_live_spec_derived_columns(
                         &mut staged,
                         &removed_refs,
                         &surviving,
+                        &surviving_equipment,
                     );
                 }
                 self.reconcile_removed_end_uses_schedules(
@@ -1576,6 +1630,7 @@ impl Dwelling {
             };
         for name in &removed_names {
             self.live_equipment_specs.remove(name);
+            self.live_equipment_override_roots.remove(name);
         }
         let previous_entries = std::mem::take(&mut self.resolved.equipment);
         let mut remaining_entries = Vec::with_capacity(previous_entries.len() - removed_count);
@@ -1593,6 +1648,8 @@ impl Dwelling {
             .map(|e| e.descriptor().name.as_str())
             .collect();
         self.live_equipment_specs
+            .retain(|name, _| live_names.contains(name.as_str()));
+        self.live_equipment_override_roots
             .retain(|name, _| live_names.contains(name.as_str()));
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
@@ -1733,7 +1790,23 @@ impl Dwelling {
                 Err(err) => return Err(reject_candidate(err, new_equipment.as_mut())),
             };
         let mut staged_replace: Option<super::live_spec::StagedRosterReplace> = None;
-        if self.live_equipment_specs.contains_key(name) || candidate_attachment.is_some() {
+        let candidate_needs_reconciliation = new_equipment.descriptor().end_use
+            == EndUse::WATER_HEATING
+            || super::live_spec::is_wet_appliance_name(
+                new_equipment.descriptor().equipment_type.as_ref(),
+            )
+            || super::live_spec::is_wet_appliance_name(&new_equipment.descriptor().name);
+        let target_needs_reconciliation = self.equipment[pos].descriptor().end_use
+            == EndUse::WATER_HEATING
+            || super::live_spec::is_wet_appliance_name(
+                self.equipment[pos].descriptor().equipment_type.as_ref(),
+            )
+            || super::live_spec::is_wet_appliance_name(&self.equipment[pos].descriptor().name);
+        if self.live_equipment_specs.contains_key(name)
+            || candidate_attachment.is_some()
+            || candidate_needs_reconciliation
+            || target_needs_reconciliation
+        {
             let mut staged = self.environment.schedule().clone();
             let target_spec = self.live_equipment_specs.get(name).cloned();
             let target_attachment = target_spec.as_ref().map(|evicted_spec| {
@@ -1743,25 +1816,42 @@ impl Dwelling {
                     .filter(|(surviving, _)| surviving.as_str() != name)
                     .map(|(_, spec)| spec)
                     .collect();
+                let mut surviving_equipment: Vec<&dyn Equipment> = self
+                    .equipment
+                    .iter()
+                    .filter(|equipment| equipment.descriptor().name != name)
+                    .map(AsRef::as_ref)
+                    .collect();
+                // A plain trait-object replacement may read the same derived
+                // column as its target. Protect the incoming reference too,
+                // or detaching the target would zero the replacement's input.
+                surviving_equipment.push(new_equipment.as_ref());
                 super::live_spec::detach_live_spec_derived_columns_for_handoff(
                     &mut staged,
                     evicted_spec.clone(),
+                    self.live_override_root_for(name),
                     &protected,
+                    &surviving_equipment,
                     false,
                 )
             });
-            let (candidate_spec, candidate_remaps, lease_guard) = if let Some(attachment) =
-                candidate_attachment
-            {
-                match super::live_spec::restore_detached_schedule_into(&mut staged, attachment) {
-                    Ok(restored) => (Some(restored.spec), restored.remaps, restored.lease_guard),
-                    Err(err) => {
-                        return Err(reject_candidate(err, new_equipment.as_mut()));
+            let (candidate_spec, candidate_override_root, candidate_remaps, lease_guard) =
+                if let Some(attachment) = candidate_attachment {
+                    match super::live_spec::restore_detached_schedule_into(&mut staged, attachment)
+                    {
+                        Ok(restored) => (
+                            Some(restored.spec),
+                            Some(restored.override_root),
+                            restored.remaps,
+                            restored.lease_guard,
+                        ),
+                        Err(err) => {
+                            return Err(reject_candidate(err, new_equipment.as_mut()));
+                        }
                     }
-                }
-            } else {
-                (None, Vec::new(), None)
-            };
+                } else {
+                    (None, None, Vec::new(), None)
+                };
             if !candidate_remaps.is_empty() {
                 match new_equipment.remap_schedule_columns(&candidate_remaps) {
                     Ok(true) => {}
@@ -1778,38 +1868,42 @@ impl Dwelling {
                     Err(err) => return Err(reject_candidate(err, new_equipment.as_mut())),
                 }
             }
-            if (candidate_spec.is_some() || target_spec.is_some())
-                && let Err(err) = self.reconcile_restored_roster_schedules(
-                    candidate_spec.as_ref(),
-                    &mut staged,
-                    Some(name),
-                )
-            {
+            if let Err(err) = self.reconcile_restored_roster_schedules(
+                candidate_spec.as_ref(),
+                new_equipment.as_ref(),
+                &mut staged,
+                Some(name),
+            ) {
                 return Err(reject_candidate(err, new_equipment.as_mut()));
             }
             staged_replace = Some(super::live_spec::StagedRosterReplace {
                 schedule: staged,
                 evicted_attachment: target_attachment,
                 candidate_spec,
+                candidate_override_root,
                 _lease_guard: lease_guard,
             });
         }
-        let candidate_setpoints = match staged_replace
-            .as_ref()
-            .and_then(|staged| staged.candidate_spec.as_ref())
-        {
-            Some(spec) => Some(
-                self.resolved_spec_setpoints(spec)
+        let candidate_setpoints = match staged_replace.as_ref().and_then(|staged| {
+            staged
+                .candidate_spec
+                .as_ref()
+                .zip(staged.candidate_override_root.as_ref())
+        }) {
+            Some((spec, override_root)) => Some(
+                self.resolved_spec_setpoints(spec, override_root)
                     .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?,
             ),
             None => None,
         };
-        let candidate_stage_table = match staged_replace
-            .as_ref()
-            .and_then(|staged| staged.candidate_spec.as_ref())
-        {
-            Some(spec) => self
-                .restored_spec_stage_table(spec)
+        let candidate_stage_table = match staged_replace.as_ref().and_then(|staged| {
+            staged
+                .candidate_spec
+                .as_ref()
+                .zip(staged.candidate_override_root.as_ref())
+        }) {
+            Some((spec, override_root)) => self
+                .restored_spec_stage_table(spec, override_root)
                 .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?,
             None => None,
         };
@@ -1852,9 +1946,11 @@ impl Dwelling {
             None
         };
         let mut restored_candidate_spec = None;
+        let mut restored_candidate_override_root = None;
         let old = if let Some(staged_replace) = staged_replace {
             *self.environment.schedule_mut() = staged_replace.schedule;
             restored_candidate_spec = staged_replace.candidate_spec;
+            restored_candidate_override_root = staged_replace.candidate_override_root;
             match staged_replace.evicted_attachment {
                 Some(attachment) => super::live_spec::attach_detached_schedule(old, attachment),
                 None => old,
@@ -1867,6 +1963,8 @@ impl Dwelling {
         // stage table under the replacement's reused name.
         self.live_equipment_specs.remove(name);
         self.live_equipment_specs.remove(&new_name);
+        self.live_equipment_override_roots.remove(name);
+        self.live_equipment_override_roots.remove(&new_name);
         self.setpoints_reconciled_by_equipment.remove(name);
         self.setpoints_reconciled_by_equipment.remove(&new_name);
         if let Some(reconciled) = candidate_setpoints_reconciled {
@@ -1877,6 +1975,10 @@ impl Dwelling {
                 .insert(new_name.clone(), previous);
         }
         if let Some(spec) = restored_candidate_spec {
+            if let Some(override_root) = restored_candidate_override_root {
+                self.live_equipment_override_roots
+                    .insert(new_name.clone(), override_root);
+            }
             self.live_equipment_specs.insert(new_name.clone(), spec);
         }
         self.hvac_stage_tables.remove(name);

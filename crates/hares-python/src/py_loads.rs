@@ -209,7 +209,11 @@ pub fn cooking_range_spec_from_py(
     params.insert("fuel_type".into(), json!(fuel_type));
     insert_opt(&mut params, "annual_electric_j", annual_electric_j);
     insert_opt(&mut params, "annual_gas_j", annual_gas_j);
-    insert_opt(&mut params, "active_power_w", range.active_power_w);
+    insert_opt(
+        &mut params,
+        "active_power_w",
+        range.active_power_w.map(|watts| watts * multiplier),
+    );
     insert_opt(&mut params, "active_duration_s", range.active_duration_s);
     insert_opt(
         &mut params,
@@ -376,7 +380,11 @@ pub fn clothes_dryer_spec_from_py(
     params.insert("fuel_type".into(), json!(fuel_type));
     insert_opt(&mut params, "annual_electric_j", annual_electric_j);
     insert_opt(&mut params, "annual_gas_j", annual_gas_j);
-    insert_opt(&mut params, "active_power_w", dryer.active_power_w);
+    insert_opt(
+        &mut params,
+        "active_power_w",
+        dryer.active_power_w.map(|watts| watts * multiplier),
+    );
     insert_opt(&mut params, "active_duration_s", dryer.active_duration_s);
     params.insert("sensible_gain_fraction".into(), json!(sensible));
     params.insert("latent_gain_fraction".into(), json!(latent));

@@ -371,6 +371,21 @@ impl PartialEq for StochasticState {
     }
 }
 
+/// Hot-water draw metadata a wet appliance carries for roster reconciliation.
+/// The values come from the equipment config, so a specless trait-object
+/// appliance does not have to borrow another dwelling's defaults.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WetApplianceScheduleInfo {
+    /// Daily hot-water volume [m^3/day]. Zero means no appliance draw.
+    pub daily_hot_water_m3: f64,
+    /// Whether the appliance is shared by the building's water heaters.
+    pub is_shared_appliance: bool,
+    /// Optional attached water-heating system identifier.
+    pub attached_water_heating_system_id: Option<String>,
+    /// Whether a shared appliance has its own hot-water distribution system.
+    pub attached_hot_water_distribution: bool,
+}
+
 /// One schedule-column index move applied when retained equipment rejoins a
 /// dwelling: the old index is replaced by the new index in every schedule
 /// source the equipment holds. Named fields keep the direction unambiguous.

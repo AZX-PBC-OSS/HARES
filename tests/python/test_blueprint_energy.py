@@ -9,6 +9,7 @@ from hares import (
     ASHPCooler,
     ASHPHeater,
     ClothesDryer,
+    ControlSignal,
     CookingRange,
     DwellingBlueprint,
     ElectricResistanceWH,
@@ -16,6 +17,7 @@ from hares import (
     FuelType,
     GasWaterHeater,
     HeatPumpWH,
+    OperatingMode,
     SimulationConfig,
 )
 
@@ -532,6 +534,47 @@ def test_default_appliance_wrappers_match_the_hpxml_resolved_load(
     assert len(wrapped) == len(baseline)
     for actual, expected in zip(wrapped, baseline, strict=True):
         assert actual == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("appliance", "start_time", "duration_s"),
+    [
+        (
+            CookingRange(
+                "Cooking Range", active_power_w=617.0, usage_multiplier=2.0
+            ),
+            "2019-01-01T00:00:00",
+            6 * 3600,
+        ),
+        (
+            ClothesDryer(
+                "Clothes Dryer", active_power_w=617.0, usage_multiplier=2.0
+            ),
+            "2019-01-09T10:00:00",
+            2 * 3600,
+        ),
+    ],
+    ids=["range", "dryer"],
+)
+def test_appliance_active_power_override_drives_forced_active_draw(
+    appliance, start_time: str, duration_s: int
+) -> None:
+    bp = _replace_appliances(
+        _make_blueprint(
+            duration_s=duration_s, time_res_s=600, start_time=start_time
+        ),
+        appliance,
+    )
+    dwelling = bp.build()
+    dwelling.initialize()
+    dwelling.apply_control(
+        appliance.name, ControlSignal.mode_override(OperatingMode.Standby)
+    )
+
+    for _ in dwelling.timesteps():
+        dwelling.step()
+        unit = next(eq for eq in dwelling.equipment() if eq.name == appliance.name)
+        assert unit.telemetry()["active_power_kw"] == pytest.approx(1234.0)
 
 
 def test_cooking_range_sensible_only_override_has_no_default_latent_gain() -> None:

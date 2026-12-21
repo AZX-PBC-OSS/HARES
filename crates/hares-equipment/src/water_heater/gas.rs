@@ -630,6 +630,14 @@ impl GasWH {
 }
 
 impl Equipment for GasWH {
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        crate::schedule_helpers::schedule_source_column_indices(&[
+            self.draw_l_per_min_source.as_ref(),
+            self.mains_temp_c_source.as_ref(),
+            self.appliance_draw_source.as_ref(),
+        ])
+    }
+
     fn remap_schedule_columns(
         &mut self,
         remaps: &[hares_types::ScheduleColumnRemap],

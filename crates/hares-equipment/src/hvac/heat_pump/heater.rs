@@ -5252,6 +5252,7 @@ impl HeatPumpHeaterCore {
     /// The heater's control arm (reached via the `Equipment` trait's
     /// `apply_signal` forwarder above).
     fn apply_control_unchecked(&mut self, signal: &ControlSignal) -> crate::Result<()> {
+        signal.validate_numeric_bounds()?;
         match signal {
             ControlSignal::DutyCycle { on_fraction, .. } => {
                 self.ctrl_duty_cycle = *on_fraction;

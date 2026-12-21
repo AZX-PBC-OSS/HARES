@@ -268,14 +268,12 @@ fn midrun_add_whose_name_prefix_matches_another_equipment_does_not_panic() {
     dwelling.simulate().expect("day-2 simulate");
 }
 
-/// The never-reused id counter must never hand out an id already in the
-/// equipment vector — including at the `u32::MAX` boundary. An explicit
-/// `EquipmentId(u32::MAX)` advances the counter with `saturating_add`, so a
-/// saturated counter re-issues the in-use MAX id to a later auto-assign:
-/// a silent duplicate, the exact identity collapse this initiative's
-/// contract exists to make impossible.
+/// The never-reused id counter cannot advance past an explicit `u32::MAX`,
+/// so accepting that boundary id would let a later automatic assignment
+/// reuse it after removal. It is rejected, and the rejected probe must not
+/// disturb the counter or the next automatic id.
 #[test]
-fn auto_assignment_never_reissues_an_in_use_id_at_the_u32_max_boundary() {
+fn explicit_max_id_is_rejected_and_auto_assignment_uses_a_fresh_id() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let hpxml = write_fixture_hpxml(tmp.path());
 
@@ -285,34 +283,44 @@ fn auto_assignment_never_reissues_an_in_use_id_at_the_u32_max_boundary() {
     ))
     .expect("dwelling builds");
 
-    dwelling
+    let err = dwelling
         .add_equipment(Box::new(BoundaryProbe::new("ProbeMax", u32::MAX)))
-        .expect("explicit u32::MAX id must be accepted (unique in the vector)");
+        .map(|_| ())
+        .expect_err("explicit u32::MAX id must be rejected at the unadvanceable boundary");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ProbeMax") && msg.contains("u32::MAX"),
+        "the boundary rejection must name the equipment and u32::MAX, got: {msg}"
+    );
+    assert!(
+        !dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "ProbeMax"),
+        "the rejected probe must not join the vector"
+    );
+
     dwelling
         .add_equipment(Box::new(BoundaryProbe::new("ProbeAuto", 0)))
         .expect("unassigned probe must be auto-assigned");
-
-    let max_users: Vec<&str> = dwelling
+    let auto_id = dwelling
         .equipment()
         .iter()
-        .filter(|eq| eq.descriptor().id == EquipmentId(u32::MAX))
-        .map(|eq| eq.descriptor().name.as_str())
-        .collect();
-    assert_eq!(
-        max_users.len(),
-        1,
-        "auto-assignment re-issued the in-use id u32::MAX to '{}' — the id \
-         counter saturated and a silent identity duplicate entered the \
-         dwelling (every EquipmentId-keyed map collapses onto it)",
-        max_users.join("', '")
+        .find(|eq| eq.descriptor().name == "ProbeAuto")
+        .expect("the auto-assigned probe joins the vector")
+        .descriptor()
+        .id;
+    assert_ne!(
+        auto_id,
+        EquipmentId(u32::MAX),
+        "the rejected boundary id must not be auto-issued"
     );
 }
 
-/// The other edge of the `u32::MAX` boundary: when the counter is pinned at
-/// MAX and MAX itself is in use (an explicit MAX-1 advances the counter to
-/// MAX; an explicit MAX cannot advance it past itself), auto-assignment has
-/// no free id left and must fail with the loud typed exhaustion error —
-/// never a silent duplicate.
+/// The other edge of the `u32::MAX` boundary: once an explicit `MAX - 1`
+/// advances the counter to MAX, no id with a representable successor is
+/// left, so auto-assignment must fail with the loud typed exhaustion error —
+/// never issue MAX and later reuse it.
 #[test]
 fn auto_assignment_at_an_exhausted_id_counter_fails_loudly() {
     let tmp = tempfile::tempdir().expect("temp dir");
@@ -331,16 +339,11 @@ fn auto_assignment_at_an_exhausted_id_counter_fails_loudly() {
             u32::MAX - 1,
         )))
         .expect("explicit u32::MAX - 1 must be accepted (unique)");
-    // MAX is accepted (unique in the vector) but cannot advance the counter
-    // past itself — the counter stays pinned at the in-use MAX.
-    dwelling
-        .add_equipment(Box::new(BoundaryProbe::new("ProbeMax", u32::MAX)))
-        .expect("explicit u32::MAX must be accepted (unique)");
 
     let err = dwelling
         .add_equipment(Box::new(BoundaryProbe::new("ProbeExhausted", 0)))
         .map(|_| ())
-        .expect_err("auto-assignment with every remaining id in use must fail loudly");
+        .expect_err("auto-assignment at the exhausted counter must fail loudly");
     let msg = err.to_string();
     assert!(
         msg.contains("ProbeExhausted"),
@@ -357,16 +360,24 @@ fn auto_assignment_at_an_exhausted_id_counter_fails_loudly() {
             .any(|eq| eq.descriptor().name == "ProbeExhausted"),
         "the rejected equipment must not join the vector"
     );
-    // The two explicit boundary ids remain the only holders of their ids.
-    for (name, id) in [("ProbeMaxMinusOne", u32::MAX - 1), ("ProbeMax", u32::MAX)] {
-        let holders: Vec<&str> = dwelling
+    let holders: Vec<&str> = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().id.0 == u32::MAX - 1)
+        .map(|eq| eq.descriptor().name.as_str())
+        .collect();
+    assert_eq!(
+        holders,
+        ["ProbeMaxMinusOne"],
+        "u32::MAX - 1 must have exactly one holder"
+    );
+    assert!(
+        !dwelling
             .equipment()
             .iter()
-            .filter(|eq| eq.descriptor().id.0 == id)
-            .map(|eq| eq.descriptor().name.as_str())
-            .collect();
-        assert_eq!(holders, [name], "id {id} must have exactly one holder");
-    }
+            .any(|eq| eq.descriptor().id.0 == u32::MAX),
+        "auto-assignment must never issue the boundary id"
+    );
 }
 
 /// A malformed explicit `equipment_id` must fail the dwelling build loudly.

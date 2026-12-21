@@ -4578,6 +4578,11 @@
             "name": "ua_w_k",
             "unit": "W/K",
             "bits": "0x3ff535691949a72b"
+          },
+          {
+            "name": "ua_w_per_k",
+            "unit": "W/K",
+            "bits": "0x3ff535691949a72b"
           }
         ]
       },

@@ -3843,6 +3843,92 @@ fn resolved_model_readded_spec_equipment_restores_setpoint_provenance() {
     }
 }
 
+/// Moving a spec-backed unit between dwellings keeps the setpoint provenance
+/// and DX metadata resolved from the donor's overrides, not the destination's.
+#[test]
+fn resolved_model_moved_spec_equipment_keeps_donor_override_provenance() {
+    let mut donor_config = config(&fixture("base.xml"));
+    donor_config.settings.overrides = Some(json!({
+        "Gas Furnace": {"setpoint": {"heating_setpoint_c": 22.0}},
+        "Air Conditioner": {
+            "number_of_speeds": 2,
+            "speed_control_mode": "TwoSpeedSetpoint",
+            "stage_capacities_w": [8000.0, 12000.0],
+            "stage_eirs": [0.2, 0.25]
+        },
+    }));
+    let mut donor = Dwelling::from_config(donor_config).expect("donor dwelling builds");
+    let name = "Donor Furnace";
+    donor
+        .add_equipment_spec(common::live_matrix_spec("Gas Furnace", name))
+        .expect("the donor's spec-backed furnace joins");
+    assert_eq!(
+        resolved_entry(&donor, name).heating_setpoint,
+        Some(SetpointSource::OverrideConstant { setpoint_c: 22.0 })
+    );
+
+    let cooler_name = "Donor Cooler";
+    donor
+        .add_equipment_spec(common::live_matrix_spec("Air Conditioner", cooler_name))
+        .expect("the donor's spec-backed cooler joins");
+    let expected_stage_table = donor.hvac_stage_table(cooler_name);
+    assert!(expected_stage_table.is_some());
+
+    let removed = donor
+        .remove_equipment(name)
+        .expect("the furnace leaves with its retained spec");
+    let removed_cooler = donor
+        .remove_equipment(cooler_name)
+        .expect("the cooler leaves with its retained spec");
+    let mut destination =
+        Dwelling::from_config(config(&fixture("base.xml"))).expect("destination dwelling builds");
+    destination
+        .add_equipment(removed)
+        .expect("the donor furnace joins the destination");
+    destination
+        .add_equipment(removed_cooler)
+        .expect("the donor cooler joins the destination");
+
+    assert_eq!(
+        resolved_entry(&destination, name).heating_setpoint,
+        Some(SetpointSource::OverrideConstant { setpoint_c: 22.0 }),
+        "the moved equipment's metadata must not be re-resolved against the destination's overrides"
+    );
+    assert_eq!(
+        destination.hvac_stage_table(cooler_name),
+        expected_stage_table,
+        "the moved DX unit keeps the stage table resolved from the donor's rating"
+    );
+
+    let removed = destination
+        .remove_equipment(name)
+        .expect("the furnace leaves the first destination");
+    let removed_cooler = destination
+        .remove_equipment(cooler_name)
+        .expect("the cooler leaves the first destination");
+    let mut third_config = config(&fixture("base.xml"));
+    third_config.settings.overrides = Some(json!({
+        "Gas Furnace": {"setpoint": {"heating_setpoint_c": 10.0}},
+    }));
+    let mut third = Dwelling::from_config(third_config).expect("third dwelling builds");
+    third
+        .add_equipment(removed)
+        .expect("the furnace joins the third dwelling");
+    third
+        .add_equipment(removed_cooler)
+        .expect("the cooler joins the third dwelling");
+    assert_eq!(
+        resolved_entry(&third, name).heating_setpoint,
+        Some(SetpointSource::OverrideConstant { setpoint_c: 22.0 }),
+        "a second move retains the original donor's provenance"
+    );
+    assert_eq!(
+        third.hvac_stage_table(cooler_name),
+        expected_stage_table,
+        "a second move retains the original DX stage table"
+    );
+}
+
 /// A returned DX unit's post-autosize stage table is restored with its spec
 /// when it rejoins through either trait-object roster entrance.
 #[test]

@@ -27,7 +27,10 @@ use hares_input::{
     ceiling_fan_months_from_monthly_dry_bulb,
 };
 use hares_types::rng::RngStream;
-use hares_types::{EndUse, EquipmentId, HaresError, LoopId, ScheduleColumnRemap, Warning, ZoneId};
+use hares_types::{
+    EndUse, EquipmentId, HaresError, LoopId, ScheduleColumnRemap, Warning,
+    WetApplianceScheduleInfo, ZoneId,
+};
 use serde_json::{Map, Value};
 
 use crate::resolved::ResolvedEquipment;
@@ -41,9 +44,26 @@ fn wet_appliance_class(name: &str) -> Option<&'static str> {
         .find(|class| name == *class)
 }
 
+/// Every schedule column referenced by a surviving spec or trait-object
+/// equipment, whose derived data must survive the roster change.
+fn protected_schedule_column_indices(
+    protected_specs: &[&EquipmentSpec],
+    protected_equipment: &[&dyn Equipment],
+) -> HashSet<usize> {
+    protected_specs
+        .iter()
+        .flat_map(|spec| referenced_schedule_column_indices(spec))
+        .chain(
+            protected_equipment
+                .iter()
+                .flat_map(|equipment| equipment.schedule_column_indices()),
+        )
+        .collect()
+}
+
 /// Retires the schedule-managed derived columns exclusively owned by
 /// `removed_specs`, leaving base columns and columns still referenced by
-/// `protected_specs` untouched.
+/// surviving specs or trait-object equipment untouched.
 ///
 /// The retired slots go onto the schedule's free list (or are trimmed when
 /// trailing), so a replacement's schedule injection reuses the evictee's
@@ -53,14 +73,12 @@ pub(super) fn retire_live_spec_derived_columns(
     schedule: &mut ScheduleTimeSeries,
     removed_specs: &[&EquipmentSpec],
     protected_specs: &[&EquipmentSpec],
+    protected_equipment: &[&dyn Equipment],
 ) {
     if removed_specs.is_empty() {
         return;
     }
-    let protected: HashSet<usize> = protected_specs
-        .iter()
-        .flat_map(|spec| referenced_schedule_column_indices(spec))
-        .collect();
+    let protected = protected_schedule_column_indices(protected_specs, protected_equipment);
     let removed: HashSet<usize> = removed_specs
         .iter()
         .flat_map(|spec| referenced_schedule_column_indices(spec))
@@ -79,6 +97,10 @@ pub(super) fn retire_live_spec_derived_columns(
 /// values, and `spec` restores the live-spec provenance at its new indices.
 pub(super) struct DetachedScheduleAttachment {
     pub(super) spec: EquipmentSpec,
+    /// The override root the equipment was originally prepared with. Moving
+    /// the box between dwellings must not re-resolve its metadata against
+    /// the destination's different overrides.
+    pub(super) override_root: Value,
     pub(super) columns: Vec<DetachedScheduleColumn>,
     pub(super) lease_guard: Option<ScheduleColumnLeaseGuard>,
 }
@@ -89,6 +111,7 @@ pub(super) struct DetachedScheduleAttachment {
 pub(super) struct StagedDetachedSchedule {
     pub(super) schedule: Option<ScheduleTimeSeries>,
     pub(super) spec: EquipmentSpec,
+    pub(super) override_root: Value,
     pub(super) remaps: Vec<ScheduleColumnRemap>,
     pub(super) _lease_guard: Option<ScheduleColumnLeaseGuard>,
 }
@@ -100,6 +123,7 @@ pub(super) struct StagedRosterReplace {
     pub(super) schedule: ScheduleTimeSeries,
     pub(super) evicted_attachment: Option<DetachedScheduleAttachment>,
     pub(super) candidate_spec: Option<EquipmentSpec>,
+    pub(super) candidate_override_root: Option<Value>,
     pub(super) _lease_guard: Option<ScheduleColumnLeaseGuard>,
 }
 
@@ -107,6 +131,7 @@ pub(super) struct StagedRosterReplace {
 /// schedule.
 pub(super) struct RestoredDetachedSchedule {
     pub(super) spec: EquipmentSpec,
+    pub(super) override_root: Value,
     pub(super) remaps: Vec<ScheduleColumnRemap>,
     pub(super) lease_guard: Option<ScheduleColumnLeaseGuard>,
 }
@@ -143,13 +168,12 @@ fn managed_derived_column_indices(
 pub(super) fn detach_live_spec_derived_columns_for_handoff(
     schedule: &mut ScheduleTimeSeries,
     spec: EquipmentSpec,
+    override_root: Value,
     protected_specs: &[&EquipmentSpec],
+    protected_equipment: &[&dyn Equipment],
     reserve_slots: bool,
 ) -> DetachedScheduleAttachment {
-    let protected: HashSet<usize> = protected_specs
-        .iter()
-        .flat_map(|spec| referenced_schedule_column_indices(spec))
-        .collect();
+    let protected = protected_schedule_column_indices(protected_specs, protected_equipment);
     let indices = managed_derived_column_indices(schedule, &spec);
     let exclusive_count = indices
         .iter()
@@ -178,6 +202,7 @@ pub(super) fn detach_live_spec_derived_columns_for_handoff(
     }
     DetachedScheduleAttachment {
         spec,
+        override_root,
         columns,
         lease_guard: lease.map(|(_, guard)| guard),
     }
@@ -226,6 +251,7 @@ pub(super) fn restore_detached_schedule_into(
 ) -> Result<RestoredDetachedSchedule> {
     let DetachedScheduleAttachment {
         mut spec,
+        override_root,
         columns,
         lease_guard,
     } = attachment;
@@ -248,6 +274,7 @@ pub(super) fn restore_detached_schedule_into(
     hares_input::remap_schedule_column_indices(&mut spec, &remaps);
     Ok(RestoredDetachedSchedule {
         spec,
+        override_root,
         remaps,
         lease_guard,
     })
@@ -265,6 +292,7 @@ pub(super) fn stage_detached_schedule(
         return Ok(StagedDetachedSchedule {
             schedule: None,
             spec: attachment.spec,
+            override_root: attachment.override_root,
             remaps: Vec::new(),
             _lease_guard: attachment.lease_guard,
         });
@@ -274,6 +302,7 @@ pub(super) fn stage_detached_schedule(
     Ok(StagedDetachedSchedule {
         schedule: Some(staged),
         spec: restored.spec,
+        override_root: restored.override_root,
         remaps: restored.remaps,
         _lease_guard: restored.lease_guard,
     })
@@ -462,12 +491,19 @@ impl Dwelling {
         Ok(self.commit_spec_replace(prepared, pos, name, change, plan))
     }
 
-    fn local_override_root(&self) -> Value {
+    pub(super) fn local_override_root(&self) -> Value {
         self.blueprint
             .settings
             .overrides
             .clone()
             .unwrap_or_else(|| Value::Object(Map::new()))
+    }
+
+    pub(super) fn live_override_root_for(&self, name: &str) -> Value {
+        self.live_equipment_override_roots
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| self.local_override_root())
     }
 
     fn live_fluid_loops(&self) -> HashSet<LoopId> {
@@ -512,33 +548,82 @@ impl Dwelling {
         })
     }
 
+    fn wet_appliance_spec_from_info(
+        equipment: &dyn Equipment,
+        class: &str,
+        info: WetApplianceScheduleInfo,
+    ) -> EquipmentSpec {
+        let desc = equipment.descriptor();
+        let mut parameters = Map::new();
+        parameters.insert(
+            "daily_hot_water_m3".to_string(),
+            Value::from(info.daily_hot_water_m3),
+        );
+        parameters.insert(
+            "is_shared_appliance".to_string(),
+            Value::from(info.is_shared_appliance),
+        );
+        parameters.insert(
+            "attached_hot_water_distribution".to_string(),
+            Value::from(info.attached_hot_water_distribution),
+        );
+        if let Some(id) = info.attached_water_heating_system_id {
+            parameters.insert(
+                "attached_water_heating_system_id".to_string(),
+                Value::from(id),
+            );
+        }
+        EquipmentSpec {
+            distribution_system_idref: None,
+            name: class.to_string(),
+            instance_name: Some(desc.name.clone()),
+            fuel_type: desc.fuel,
+            parameters,
+            zip_params: None,
+            typed_overrides: Map::new(),
+            typed_config: None,
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+            electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
+        }
+    }
+
+    fn wet_appliance_spec_for(&self, equipment: &dyn Equipment) -> Option<EquipmentSpec> {
+        let desc = equipment.descriptor();
+        let class = wet_appliance_class(desc.equipment_type.as_ref())
+            .or_else(|| wet_appliance_class(&desc.name))?;
+        if let Some(spec) = self
+            .live_equipment_specs
+            .get(&desc.name)
+            .filter(|spec| spec.name == class)
+        {
+            return Some(spec.clone());
+        }
+        if let Some(info) = equipment.wet_appliance_schedule_info() {
+            return Some(Self::wet_appliance_spec_from_info(equipment, class, info));
+        }
+        self.blueprint
+            .equipment_specs
+            .iter()
+            .find(|spec| spec.name == class)
+            .cloned()
+    }
+
     fn live_wet_appliance_specs_excluding(
         &self,
         excluded: impl Fn(&str) -> bool,
     ) -> Vec<EquipmentSpec> {
-        let mut specs = Vec::new();
-        for eq in &self.equipment {
-            let desc = eq.descriptor();
-            if excluded(&desc.name) {
-                continue;
-            }
-            let class = wet_appliance_class(desc.equipment_type.as_ref())
-                .or_else(|| wet_appliance_class(&desc.name));
-            let Some(class) = class else {
-                continue;
-            };
-            if let Some(spec) = self.live_equipment_specs.get(&desc.name) {
-                specs.push(spec.clone());
-            } else if let Some(spec) = self
-                .blueprint
-                .equipment_specs
-                .iter()
-                .find(|spec| spec.name == class)
-            {
-                specs.push(spec.clone());
-            }
-        }
-        specs
+        self.equipment
+            .iter()
+            .filter(|eq| !excluded(&eq.descriptor().name))
+            .filter_map(|eq| self.wet_appliance_spec_for(eq.as_ref()))
+            .collect()
     }
 
     fn live_water_heater_specs(&self, replace_name: Option<&str>) -> Vec<EquipmentSpec> {
@@ -573,7 +658,6 @@ impl Dwelling {
         candidate_cfg: &mut hares_equipment::EquipmentConfig,
         candidate_stage_table: Option<&HvacStageTable>,
         replace_name: Option<&str>,
-        override_root: &Value,
     ) -> Result<Vec<SharedAirflowUpdate>> {
         let mut specs: Vec<EquipmentSpec> = Vec::new();
         let mut configs: Vec<super::design_airflow::PreparedAirflowConfig> = Vec::new();
@@ -588,7 +672,10 @@ impl Dwelling {
             if !super::design_airflow::uses_shared_airflow_resolution(&existing_spec.name) {
                 continue;
             }
-            let cfg = conversions::merged_equipment_config(existing_spec, override_root)?;
+            let cfg = conversions::merged_equipment_config(
+                existing_spec,
+                &self.live_override_root_for(&eq.descriptor().name),
+            )?;
             let stage_table = HvacStageTable::from_spec_and_effective_config(
                 existing_spec,
                 &cfg,
@@ -746,37 +833,33 @@ impl Dwelling {
     pub(super) fn restored_spec_stage_table(
         &self,
         spec: &EquipmentSpec,
+        override_root: &Value,
     ) -> Result<Option<HvacStageTable>> {
-        let cfg = conversions::merged_equipment_config(spec, &self.local_override_root())?;
-        HvacStageTable::from_spec_and_effective_config(
-            spec,
-            &cfg,
-            hares_input::declares_autosize(spec),
-        )
+        let autosize = hares_input::declares_autosize(spec);
+        if HvacStageTable::from_spec_with_autosize(spec, autosize)?.is_none() {
+            return Ok(None);
+        }
+        let cfg = conversions::merged_equipment_config(spec, override_root)?;
+        HvacStageTable::from_spec_and_effective_config(spec, &cfg, autosize)
     }
 
     pub(super) fn restored_spec_setpoints_reconciled(
         &self,
         spec: &EquipmentSpec,
     ) -> Result<Option<Vec<SetpointReconciliation>>> {
-        Ok(
-            conversions::merged_equipment_config(spec, &self.local_override_root())?
-                .setpoints_reconciled,
-        )
+        Ok(spec
+            .typed_config
+            .as_ref()
+            .and_then(|config| config.setpoints_reconciled.clone()))
     }
 
     pub(super) fn resolved_spec_setpoints(
         &self,
         spec: &EquipmentSpec,
+        override_root: &Value,
     ) -> Result<(Option<SetpointSource>, Option<SetpointSource>)> {
         let empty = Map::new();
-        let root = self
-            .blueprint
-            .settings
-            .overrides
-            .as_ref()
-            .and_then(Value::as_object)
-            .unwrap_or(&empty);
+        let root = override_root.as_object().unwrap_or(&empty);
         let layers = hares_input::hpxml::override_layers_for_spec(root, spec)?;
         let heating = match conversions::override_constant_setpoint_value(layers, "heating") {
             Some(setpoint_c) => Some(SetpointSource::OverrideConstant { setpoint_c }),
@@ -890,10 +973,18 @@ impl Dwelling {
             // A candidate that explicitly reuses one of the evicted unit's
             // derived columns keeps that column alive for its own injection.
             protected.push(&spec);
+            let surviving_equipment: Vec<&dyn Equipment> = self
+                .equipment
+                .iter()
+                .filter(|equipment| equipment.descriptor().name != target_name)
+                .map(AsRef::as_ref)
+                .collect();
             detached_evicted = Some(detach_live_spec_derived_columns_for_handoff(
                 &mut staged_schedule,
                 evicted_spec.clone(),
+                self.live_override_root_for(target_name),
                 &protected,
+                &surviving_equipment,
                 false,
             ));
         }
@@ -997,13 +1088,7 @@ impl Dwelling {
             HvacStageTable::from_spec_and_effective_config(&spec, &merged_cfg, autosize_deferred)
                 .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
         let shared_airflow_updates = self
-            .resolve_live_shared_airflow(
-                &spec,
-                &mut merged_cfg,
-                stage_table.as_ref(),
-                replace_name,
-                &override_root,
-            )
+            .resolve_live_shared_airflow(&spec, &mut merged_cfg, stage_table.as_ref(), replace_name)
             .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
         let setpoints_reconciled = merged_cfg.setpoints_reconciled.clone();
         for warning in conversions::cross_tier_setpoint_warnings(&merged_cfg.name, &merged_cfg) {
@@ -1177,7 +1262,7 @@ impl Dwelling {
             ));
         }
         let (heating_setpoint, cooling_setpoint) = self
-            .resolved_spec_setpoints(&spec)
+            .resolved_spec_setpoints(&spec, &override_root)
             .map_err(|err| reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings))?;
         Ok(PreparedLiveSpec {
             equipment: eq,
@@ -1197,11 +1282,13 @@ impl Dwelling {
     pub(super) fn reconcile_removed_roster_schedules(
         &self,
         removed_name: &str,
-        removed_spec: &EquipmentSpec,
+        removed_equipment: &dyn Equipment,
         schedule: &mut ScheduleTimeSeries,
     ) -> Result<()> {
-        let removed_water_heater = is_water_heater_equipment(&removed_spec.name);
-        let removed_wet_appliance = wet_appliance_class(&removed_spec.name).is_some();
+        let removed_water_heater = removed_equipment.descriptor().end_use == EndUse::WATER_HEATING;
+        let removed_wet_appliance =
+            is_wet_appliance_name(removed_equipment.descriptor().equipment_type.as_ref())
+                || is_wet_appliance_name(&removed_equipment.descriptor().name);
         if !removed_water_heater && !removed_wet_appliance {
             return Ok(());
         }
@@ -1257,11 +1344,14 @@ impl Dwelling {
     pub(super) fn reconcile_restored_roster_schedules(
         &self,
         restored_spec: Option<&EquipmentSpec>,
+        candidate: &dyn Equipment,
         schedule: &mut ScheduleTimeSeries,
         replace_name: Option<&str>,
     ) -> Result<()> {
-        let grown_water_heater = restored_spec.is_some_and(is_water_heater_spec);
-        let grown_wet_appliance = restored_spec.is_some_and(is_wet_appliance_spec);
+        let grown_water_heater = candidate.descriptor().end_use == EndUse::WATER_HEATING;
+        let grown_wet_appliance =
+            is_wet_appliance_name(candidate.descriptor().equipment_type.as_ref())
+                || is_wet_appliance_name(&candidate.descriptor().name);
         let replaced = replace_name.and_then(|name| {
             self.equipment
                 .iter()
@@ -1300,6 +1390,16 @@ impl Dwelling {
             if grown_wet_appliance {
                 wet_appliances.push(spec.clone());
             }
+        } else if grown_wet_appliance {
+            let desc = candidate.descriptor();
+            let spec = self.wet_appliance_spec_for(candidate).ok_or_else(|| {
+                HaresError::Equipment(format!(
+                    "wet appliance '{}' has no retained spec or blueprint metadata for \
+                         shared hot-water reconciliation; use the spec-backed roster entrance",
+                    desc.name
+                ))
+            })?;
+            wet_appliances.push(spec);
         }
         let previous_water_heaters = self
             .equipment
@@ -1449,6 +1549,8 @@ impl Dwelling {
             self.equipment[update.equipment_index]
                 .set_shared_design_airflow_m3_s(update.design_airflow_m3_s);
         }
+        self.live_equipment_override_roots
+            .insert(display_name.clone(), self.local_override_root());
         self.live_equipment_specs
             .insert(display_name.clone(), prepared.spec);
         self.equipment.push(prepared.equipment);
@@ -1498,6 +1600,9 @@ impl Dwelling {
             self.equipment[update.equipment_index]
                 .set_shared_design_airflow_m3_s(update.design_airflow_m3_s);
         }
+        self.live_equipment_override_roots.remove(name);
+        self.live_equipment_override_roots
+            .insert(new_display_name.clone(), self.local_override_root());
         self.live_equipment_specs.remove(name);
         self.live_equipment_specs
             .insert(new_display_name.clone(), prepared.spec);

@@ -740,6 +740,11 @@
             "bits": "0x4000e1823ebcb1d5"
           },
           {
+            "name": "ua_w_per_k",
+            "unit": "W/K",
+            "bits": "0x4000e1823ebcb1d5"
+          },
+          {
             "name": "rated_cop",
             "unit": "-",
             "bits": "0x40119e37ed2c3dcb"

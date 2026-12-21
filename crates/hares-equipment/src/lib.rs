@@ -1787,6 +1787,21 @@ pub trait Equipment: Send + Sync {
         None
     }
 
+    /// Schedule column indices whose derived data the live roster must
+    /// preserve. Scheduled-load, event-load, and water-heater types expose
+    /// their sources here so surviving trait-object equipment protects the
+    /// same shared columns as a retained spec.
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Hot-water draw metadata for a wet appliance, when this equipment is
+    /// one. The default is `None` for non-wet equipment; wet appliances return
+    /// their config-derived values, including an explicit zero draw.
+    fn wet_appliance_schedule_info(&self) -> Option<hares_types::WetApplianceScheduleInfo> {
+        None
+    }
+
     /// Rewrites the schedule-column indices held by this equipment after a
     /// retained box rejoins with its detached derived schedule data restored
     /// into different slots. Returns `true` when every requested old index was

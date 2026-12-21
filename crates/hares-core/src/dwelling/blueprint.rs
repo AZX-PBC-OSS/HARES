@@ -1853,11 +1853,11 @@ mod tests {
         );
     }
 
-    /// Replacing a DX unit with a trait object under the same display name
-    /// drops the predecessor's table: the replacement carries no resolved
-    /// spec from which a new inspection table could be derived.
+    /// Replacing a DX unit with a detached spec-backed unit under the same
+    /// display name restores the donor's inspection table rather than
+    /// serving the evicted unit's table or dropping the donor's metadata.
     #[test]
-    fn replacing_dx_equipment_drops_the_predecessors_hvac_stage_table() {
+    fn replacing_dx_equipment_restores_the_donor_hvac_stage_table() {
         let mut builder = builder();
         builder
             .add_equipment_spec(dx_spec(
@@ -1876,8 +1876,8 @@ mod tests {
             .replace_equipment("Programmatic AC", replacement)
             .expect("the trait-object replacement accepts the reused name");
         assert!(
-            dwelling.hvac_stage_table("Programmatic AC").is_none(),
-            "the replacement must not serve the evicted unit's stage table"
+            dwelling.hvac_stage_table("Programmatic AC").is_some(),
+            "the detached donor's stage table is restored with the replacement"
         );
         assert!(
             dwelling.hvac_stage_table("ASHP Cooler").is_none(),

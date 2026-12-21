@@ -1926,6 +1926,10 @@ pub struct Dwelling {
     /// atomically; trait-object additions/replacements have no spec entry.
     /// Kept aligned with every roster mutation, never persisted.
     live_equipment_specs: HashMap<String, EquipmentSpec>,
+    /// The override root each retained spec was prepared with. A returned
+    /// box may join a dwelling with different overrides; its metadata and
+    /// later roster-wide resolution must keep the donor's provenance.
+    live_equipment_override_roots: HashMap<String, serde_json::Value>,
     equipment_id_by_name: HashMap<String, EquipmentId>,
     /// Next never-reused equipment id for `add_equipment` /
     /// `replace_equipment` auto-assignment. Monotonic: advanced past every
@@ -4037,6 +4041,11 @@ fn assemble_from_blueprint_with_seed(
             .collect()
     };
 
+    let live_equipment_override_roots = live_equipment_specs
+        .keys()
+        .map(|name| (name.clone(), override_root.clone()))
+        .collect();
+
     let mut dwelling = Dwelling {
         bldg_id: config.bldg_id,
         dwelling_id: next_dwelling_id(),
@@ -4064,6 +4073,7 @@ fn assemble_from_blueprint_with_seed(
         test_closure_uncounted_loss_w: 0.0,
         equipment,
         live_equipment_specs,
+        live_equipment_override_roots,
         equipment_id_by_name,
         next_equipment_id,
         thermal_solver: solvers.thermal,
@@ -9540,6 +9550,7 @@ destination = "memory"
         }
         dwelling.equipment = equipment;
         dwelling.live_equipment_specs.clear();
+        dwelling.live_equipment_override_roots.clear();
         dwelling.equipment_id_by_name = dwelling
             .equipment
             .iter()

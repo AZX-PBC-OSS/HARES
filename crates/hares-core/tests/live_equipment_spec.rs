@@ -12,7 +12,7 @@ use hares_core::{
     Dwelling, DwellingBlueprintBuilder, DwellingConfig, DwellingSettings, SimulationConfig,
 };
 use hares_input::{DefaultsSource, EquipmentSpec, InputSource, WeatherInput};
-use hares_types::{EquipmentId, HaresError, LoopId, telemetry_keys as tk};
+use hares_types::{EndUse, EquipmentId, HaresError, LoopId, telemetry_keys as tk};
 use serde_json::{Value, json};
 
 #[path = "../../../tests/support/denver_offset.rs"]
@@ -847,6 +847,145 @@ fn shared_power_schedule_survives_when_an_earlier_removed_load_rejoins() {
     );
 }
 
+fn scheduled_load_on_column(
+    name: &str,
+    shared_idx: usize,
+    env: &hares_types::EnvironmentState,
+) -> hares_equipment::scheduled_load::ScheduledLoad {
+    let mut raw = std::collections::HashMap::new();
+    raw.insert("power_schedule_source".to_string(), "column".into());
+    raw.insert("power_schedule_col".to_string(), (shared_idx as f64).into());
+    raw.insert("sensible_gain_fraction".to_string(), 0.5.into());
+    raw.insert("zone_id".to_string(), 1.0.into());
+    let config =
+        hares_equipment::EquipmentConfig::raw(name.to_string(), "ScheduledLoad".to_string(), raw);
+    let mut equipment = hares_equipment::scheduled_load::ScheduledLoad::new(
+        config.clone(),
+        hares_types::EndUse::LIGHTING,
+        "Lighting",
+    );
+    hares_equipment::Equipment::init(&mut equipment, &config, env)
+        .expect("the trait-object load initializes against the shared column");
+    equipment
+}
+
+#[test]
+fn removing_a_spec_load_preserves_a_trait_object_survivor_on_its_schedule_column() {
+    let mut config = resstock_config();
+    config.settings.sim_config.duration = Duration::hours(6);
+    let mut live = Dwelling::from_config(config.clone()).expect("live dwelling builds");
+    let mut continuous = Dwelling::from_config(config).expect("continuous dwelling builds");
+    for dwelling in [&mut live, &mut continuous] {
+        dwelling
+            .add_equipment_spec(live_power_load_spec("Shared Lighting", 1234.5))
+            .expect("the spec-backed lighting load joins");
+    }
+
+    let shared_idx = match live
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Shared Lighting")
+        .and_then(|eq| eq.expected_mean_power_w())
+    {
+        Some(hares_equipment::ExpectedMeanPower::ScheduleColumn { col_idx, .. }) => col_idx,
+        other => panic!("the spec load must publish its schedule column, got {other:?}"),
+    };
+    for dwelling in [&mut live, &mut continuous] {
+        let equipment = scheduled_load_on_column(
+            "Trait Object Survivor",
+            shared_idx,
+            &dwelling.latest_env().clone(),
+        );
+        dwelling
+            .add_equipment(Box::new(equipment))
+            .expect("the trait-object survivor joins without a retained spec");
+    }
+
+    let removed = live
+        .remove_equipment("Shared Lighting")
+        .expect("the spec-backed owner is removed");
+    drop(removed);
+
+    let survivor_power = |dwelling: &Dwelling| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Trait Object Survivor")
+            .and_then(|eq| eq.telemetry().get(tk::ELECTRIC_KW))
+            .expect("the trait-object survivor reports electric power")
+    };
+    let mut checked_nonzero_rows = 0usize;
+    for step in 0..24 {
+        live.step().expect("the surviving trait-object load steps");
+        continuous.step().expect("the continuous twin steps");
+        let expected = survivor_power(&continuous);
+        if expected > 0.0 {
+            checked_nonzero_rows += 1;
+        }
+        assert_eq!(
+            survivor_power(&live).to_bits(),
+            expected.to_bits(),
+            "removing another load must not zero the survivor's shared schedule at step {step}"
+        );
+    }
+    assert!(
+        checked_nonzero_rows > 0,
+        "the fixture crosses nonzero lighting schedule rows"
+    );
+}
+
+#[test]
+fn replacing_a_spec_load_with_a_trait_object_preserves_the_shared_schedule() {
+    let mut config = resstock_config();
+    config.settings.sim_config.duration = Duration::hours(6);
+    let mut live = Dwelling::from_config(config.clone()).expect("live dwelling builds");
+    let mut continuous = Dwelling::from_config(config).expect("continuous dwelling builds");
+    for dwelling in [&mut live, &mut continuous] {
+        dwelling
+            .add_equipment_spec(live_power_load_spec("Shared Lighting", 1234.5))
+            .expect("the spec-backed lighting load joins");
+    }
+    let shared_idx = match live
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Shared Lighting")
+        .and_then(|eq| eq.expected_mean_power_w())
+    {
+        Some(hares_equipment::ExpectedMeanPower::ScheduleColumn { col_idx, .. }) => col_idx,
+        other => panic!("the spec load must publish its schedule column, got {other:?}"),
+    };
+    let replacement =
+        scheduled_load_on_column("Trait Replacement", shared_idx, &live.latest_env().clone());
+    let evicted = live
+        .replace_equipment("Shared Lighting", Box::new(replacement))
+        .expect("the trait-object replacement takes the spec load's slot");
+    drop(evicted);
+
+    let power = |dwelling: &Dwelling, name: &str| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == name)
+            .and_then(|eq| eq.telemetry().get(tk::ELECTRIC_KW))
+            .expect("the compared load reports electric power")
+    };
+    let mut checked_nonzero_rows = 0usize;
+    for step in 0..24 {
+        live.step().expect("the trait-object replacement steps");
+        continuous.step().expect("the continuous spec load steps");
+        let expected = power(&continuous, "Shared Lighting");
+        if expected > 0.0 {
+            checked_nonzero_rows += 1;
+        }
+        assert_eq!(
+            power(&live, "Trait Replacement").to_bits(),
+            expected.to_bits(),
+            "the replacement must retain the target's shared schedule at step {step}"
+        );
+    }
+    assert!(checked_nonzero_rows > 0, "the fixture crosses nonzero rows");
+}
+
 #[test]
 fn removed_spec_equipment_readded_through_replace_equipment_restores_power_schedule() {
     let mut config = resstock_config();
@@ -1405,6 +1544,195 @@ fn wet_appliance_removal_and_addition_reconcile_shared_water_draw() {
                 && survivor_after.get(row) > 0.0
         }),
         "adding the shared washer back restores a positive draw on the surviving heater"
+    );
+}
+
+#[test]
+fn trait_object_water_heater_roster_changes_reapportion_shared_draws() {
+    let (_dir, config) = shared_appliance_config();
+    let mut dwelling = Dwelling::from_config(config).expect("shared-appliance dwelling builds");
+    dwelling
+        .step()
+        .expect("the baseline step starts the live roster");
+    let schedule = dwelling.environment.schedule();
+    let survivor_idx = schedule
+        .column_names
+        .iter()
+        .position(|name| {
+            name.contains("appliance_hot_water_draw") && name.contains("heat_pump_water_heater")
+        })
+        .expect("the assembled water heater has an appliance draw column");
+    let before = schedule.columns[survivor_idx].clone();
+    let washer_shape = schedule.columns[schedule.column_index["hot_water_clothes_washer"]].clone();
+    let dishwasher_shape = schedule.columns[schedule.column_index["hot_water_dishwasher"]].clone();
+    let previous_water_heaters = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == EndUse::WATER_HEATING)
+        .count();
+
+    let trait_water_heater = |name: &str, env: &hares_types::EnvironmentState| {
+        let spec = common::live_matrix_spec("Electric Resistance Water Heater", name);
+        let config = spec
+            .typed_config
+            .expect("the water-heater sample carries a typed config");
+        let mut equipment =
+            hares_equipment::water_heater::resistance::ResistanceWH::new(config.clone());
+        hares_equipment::Equipment::init(&mut equipment, &config, env)
+            .expect("the trait-object water heater initializes");
+        equipment
+    };
+    let equipment = trait_water_heater("Trait Object Water Heater", &dwelling.latest_env().clone());
+    dwelling
+        .add_equipment(Box::new(equipment))
+        .expect("a specless water heater joins through the trait-object entrance");
+
+    let assert_shared_draw = |actual: &hares_input::ScheduleColumn, scale: f64, operation: &str| {
+        let mut checked_rows = 0usize;
+        for row in 0..before.len() {
+            let previous = before.get(row);
+            if previous > 0.0 && washer_shape.get(row) > 0.0 && dishwasher_shape.get(row) == 0.0 {
+                let expected = previous * scale;
+                let actual = actual.get(row);
+                assert!(
+                    (actual - expected).abs() <= expected.abs().max(1.0) * 1e-12,
+                    "{operation} at row {row}: before={previous}, expected={expected}, \
+                         actual={actual}"
+                );
+                checked_rows += 1;
+            }
+        }
+        assert!(checked_rows > 0, "the fixture has shared appliance draw");
+    };
+    let expected_scale = previous_water_heaters as f64 / (previous_water_heaters + 1) as f64;
+    assert_shared_draw(
+        &dwelling.environment.schedule().columns[survivor_idx],
+        expected_scale,
+        "adding a trait-object heater reapportions the surviving shared draw",
+    );
+
+    dwelling
+        .remove_equipment("Trait Object Water Heater")
+        .expect("the specless water heater leaves again");
+    assert_shared_draw(
+        &dwelling.environment.schedule().columns[survivor_idx],
+        1.0,
+        "removing the trait-object heater restores the prior apportionment",
+    );
+
+    let replacement = trait_water_heater(
+        "Trait Replacement Water Heater",
+        &dwelling.latest_env().clone(),
+    );
+    dwelling
+        .replace_equipment("Gas Water Heater", Box::new(replacement))
+        .expect("a specless replacement takes a spec-backed heater's slot");
+    assert_shared_draw(
+        &dwelling.environment.schedule().columns[survivor_idx],
+        1.0,
+        "a spec-backed to trait-object replacement preserves the population",
+    );
+
+    let replacement = trait_water_heater(
+        "Trait Water Heater For Non-Water Slot",
+        &dwelling.latest_env().clone(),
+    );
+    dwelling
+        .replace_equipment("Cooking Range", Box::new(replacement))
+        .expect("a specless water heater takes a non-water slot");
+    assert_shared_draw(
+        &dwelling.environment.schedule().columns[survivor_idx],
+        expected_scale,
+        "a trait-object water heater replacing non-water equipment grows the population",
+    );
+}
+
+#[test]
+fn trait_object_wet_appliance_roster_changes_reconcile_shared_draws() {
+    let (_dir, config) = shared_appliance_config();
+    let mut dwelling =
+        Dwelling::from_config(config.clone()).expect("shared-appliance dwelling builds");
+    dwelling
+        .step()
+        .expect("the baseline step starts the live roster");
+    let survivor_idx = dwelling
+        .environment
+        .schedule()
+        .column_names
+        .iter()
+        .position(|name| {
+            name.contains("appliance_hot_water_draw") && name.contains("heat_pump_water_heater")
+        })
+        .expect("a surviving water heater has an appliance draw column");
+    let before = dwelling.environment.schedule().columns[survivor_idx].clone();
+    let washer_shape = dwelling.environment.schedule().columns
+        [dwelling.environment.schedule().column_index["hot_water_clothes_washer"]]
+        .clone();
+    let dishwasher_shape = dwelling.environment.schedule().columns
+        [dwelling.environment.schedule().column_index["hot_water_dishwasher"]]
+        .clone();
+
+    let mut donor = Dwelling::from_config(config).expect("donor dwelling builds");
+    let mut spec = shared_washer_spec();
+    spec.instance_name = Some("Trait Object Washer".to_string());
+    spec.parameters
+        .insert("daily_hot_water_m3".to_string(), json!(0.08));
+    donor
+        .add_equipment_spec(spec)
+        .expect("the donor's initialized wet appliance joins");
+    let mut appliance = donor
+        .remove_equipment("Trait Object Washer")
+        .expect("the donor's wet appliance leaves with its schedule attachment");
+    appliance
+        .as_detached_equipment_mut()
+        .expect("the donor returns a detached wrapper")
+        .take_attachment();
+    dwelling
+        .replace_equipment("Clothes Washer", appliance)
+        .expect("a specless wet appliance replaces the spec-backed washer");
+
+    let assert_shared_draw = |actual: &hares_input::ScheduleColumn, scale: f64, operation: &str| {
+        let mut checked_rows = 0usize;
+        for row in 0..before.len() {
+            let previous = before.get(row);
+            if previous > 0.0 && washer_shape.get(row) > 0.0 && dishwasher_shape.get(row) == 0.0 {
+                let expected = previous * scale;
+                let actual = actual.get(row);
+                assert!(
+                    (actual - expected).abs() <= expected.abs().max(1.0) * 1e-12,
+                    "{operation} at row {row}: before={previous}, expected={expected}, \
+                     actual={actual}"
+                );
+                checked_rows += 1;
+            }
+        }
+        assert!(checked_rows > 0, "the fixture has shared appliance draw");
+    };
+    // The HPXML fixture's original washer resolves to 0.0133417474 m³/day;
+    // the donor's custom 0.08 m³/day must be used instead of blueprint defaults.
+    let expected_scale = 0.08 / 0.013_341_747_409_386_258;
+    assert_shared_draw(
+        &dwelling.environment.schedule().columns[survivor_idx],
+        expected_scale,
+        "replacing a spec-backed washer with a specless washer preserves the shared draw",
+    );
+
+    let appliance = dwelling
+        .remove_equipment("Trait Object Washer")
+        .expect("the specless wet appliance leaves again");
+    assert_shared_draw(
+        &dwelling.environment.schedule().columns[survivor_idx],
+        0.0,
+        "removing a specless wet appliance removes its shared draw",
+    );
+
+    dwelling
+        .add_equipment(appliance)
+        .expect("the specless wet appliance rejoins through the trait-object entrance");
+    assert_shared_draw(
+        &dwelling.environment.schedule().columns[survivor_idx],
+        expected_scale,
+        "re-adding a specless wet appliance restores its shared draw",
     );
 }
 

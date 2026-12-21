@@ -1791,6 +1791,11 @@
             "name": "ua_w_k",
             "unit": "W/K",
             "bits": "0x4010c63f61e2931a"
+          },
+          {
+            "name": "ua_w_per_k",
+            "unit": "W/K",
+            "bits": "0x4010c63f61e2931a"
           }
         ]
       },
@@ -1958,6 +1963,11 @@
             "name": "ua_w_k",
             "unit": "W/K",
             "bits": "0x3ff29df971aa77ab"
+          },
+          {
+            "name": "ua_w_per_k",
+            "unit": "W/K",
+            "bits": "0x3ff29df971aa77ab"
           }
         ]
       },
@@ -2123,6 +2133,11 @@
           },
           {
             "name": "ua_w_k",
+            "unit": "W/K",
+            "bits": "0x4002d79b8df0188f"
+          },
+          {
+            "name": "ua_w_per_k",
             "unit": "W/K",
             "bits": "0x4002d79b8df0188f"
           }

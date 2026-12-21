@@ -538,7 +538,7 @@ Every typed equipment config class can enter a roster from Python:
 - `DwellingBlueprint.add_equipment(obj)` adds a unit before `build()`, after
   `remove_equipment` / `remove_equipment_by_end_use` clears the unit it
   replaces.
-- `Dwelling.add_equipment(obj)` adds a unit to the live roster, before the
+- `Dwelling.add_equipment(equipment)` adds a unit to the live roster, before the
   first step and mid-run.
 - `Dwelling.replace_equipment(name, equipment)` replaces the named live unit
   with a fresh unit carrying the supplied configuration.

@@ -835,8 +835,8 @@ mod tests {
         assert_eq!(plan.projection(0), &[0, 2]);
         assert_eq!(plan.projection(1), &[0, 1, 2]);
         assert_eq!(plan.row()[..3], row_before[..]);
-        for slot in 0..3 {
-            assert_eq!(plan.valid(slot), valid_before[slot]);
+        for (slot, &was_valid) in valid_before.iter().enumerate() {
+            assert_eq!(plan.valid(slot), was_valid);
         }
         assert!(!plan.valid(3));
         assert!(!plan.valid(4));

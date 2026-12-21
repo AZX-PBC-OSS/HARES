@@ -3431,6 +3431,13 @@ fn inject_event_schedule(
             .flat_map(|f| std::iter::repeat_n(f, factor))
             .sum::<f64>()
             / expanded_len as f64;
+        // An explicit active-power declaration selects the stochastic event
+        // cycle at that power. Annual energy still supplies the deterministic
+        // replay only when no such override exists; otherwise the replay would
+        // take precedence and the declared power would never reach a draw.
+        if spec.parameters.contains_key("active_power_w") {
+            return Ok(());
+        }
         if let Some(max_w) = determine_max_w(spec, mean_fraction) {
             // The compact triples carry the event extraction directly: the
             // step resolution `factor` never materializes as a per-step

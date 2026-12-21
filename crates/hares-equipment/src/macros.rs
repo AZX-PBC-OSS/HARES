@@ -471,6 +471,14 @@ macro_rules! delegate_equipment_body {
             self.$inner.provenance_lines()
         }
 
+        fn schedule_column_indices(&self) -> Vec<usize> {
+            self.$inner.schedule_column_indices()
+        }
+
+        fn wet_appliance_schedule_info(&self) -> Option<hares_types::WetApplianceScheduleInfo> {
+            self.$inner.wet_appliance_schedule_info()
+        }
+
         fn remap_schedule_columns(
             &mut self,
             remaps: &[hares_types::ScheduleColumnRemap],

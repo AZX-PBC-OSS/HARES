@@ -417,6 +417,13 @@ impl ScheduledLoad {
 }
 
 impl Equipment for ScheduledLoad {
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        crate::schedule_helpers::schedule_source_column_indices(&[
+            Some(&self.power_source),
+            self.gas_source.as_ref(),
+        ])
+    }
+
     fn remap_schedule_columns(
         &mut self,
         remaps: &[hares_types::ScheduleColumnRemap],
