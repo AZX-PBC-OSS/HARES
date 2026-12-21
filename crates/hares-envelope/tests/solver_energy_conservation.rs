@@ -1289,53 +1289,12 @@ fn build_coupled_receipt_fixture(
     config: ThermalSolverConfig,
     indoor_temp_c: f64,
 ) -> (ThermalSolver, StateSpaceModel, Vec<f64>) {
-    let c_zone = 200_000.0_f64;
-    let c_wall = 500_000.0_f64;
-    let g_zone_wall = 100.0_f64;
-    let g_zone_out = 50.0_f64;
-    let a_c = DMatrix::from_row_slice(
-        2,
-        2,
-        &[
-            -(g_zone_wall + g_zone_out) / c_zone,
-            g_zone_wall / c_zone,
-            g_zone_wall / c_wall,
-            -g_zone_wall / c_wall,
-        ],
-    );
-    let b_c = DMatrix::from_row_slice(
-        2,
-        3,
-        &[
-            g_zone_out / c_zone,
-            1.0 / c_zone,
-            0.0,
-            0.0,
-            0.0,
-            1.0 / c_wall,
-        ],
-    );
-    let mapping = OutputMapping {
-        output_count: 1,
-        node_to_output: vec![(0, 0, 1.0)],
-        input_to_output: vec![],
-    };
-    let model = StateSpaceModel::from_continuous(&a_c, &b_c, DT_S, &mapping).unwrap();
-    let wiring = StateSpaceWiring {
-        zone_state_indices: HashMap::from([(ZONE, 0)]),
-        zone_output_indices: HashMap::from([(ZONE, 0)]),
-        zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
-        outdoor_temp_input_indices: vec![0],
-        c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
-        node_capacitances: HashMap::from([(NodeId(0), c_zone), (NodeId(1), c_wall)]),
-        node_index: HashMap::from([(NodeId(0), 0), (NodeId(1), 1)]),
-        ..StateSpaceWiring::default()
-    };
+    let (model, wiring, capacitances) = common::two_node_zone_wall_model(DT_S, false);
     let mut env = one_zone_env(indoor_temp_c, 5.0);
     env.time_res = chrono::Duration::seconds(DT_S as i64);
     let solver = ThermalSolver::new(model.clone(), wiring, config, DT_S, &env, indoor_temp_c)
         .expect("coupled receipt fixture constructs");
-    (solver, model, vec![c_zone, c_wall])
+    (solver, model, capacitances)
 }
 
 fn port_vector_for_1000_w() -> DVector<f64> {

@@ -1890,8 +1890,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
   prepared vector, and both floor-buoyancy capacity folds read the
   prepared-plus-late background, so late convective and radiant gains net on
   the ideal solve and a prepared snapshot restore matches the live solve bit
-  for bit. `ThermalInputPhase` replaces the two input-phase booleans at
-  schema `9` and `CHECKPOINT_VERSION` `40`. Eight golden manifests re-captured
+  for bit. This entry owns `ThermalSnapshot` schema `9` and
+  `CHECKPOINT_VERSION` `40`, which add `ThermalInputPhase` in place of the
+  two input-phase booleans and persist the per-zone `non_port_zone_input_w`
+  environmental share. Checkpoints written by v36 and older builds are
+  rejected at load with a version-mismatch error and no migration path.
+  Eight golden manifests re-captured
   cleanly with `git_dirty=false` (`-F dst` selects only `full_year_900s_dst`):
   `der_pv_battery_ev_900s` (heating 9.3374 to 8.6904 kWh, cooling 20.0310 to
   20.9491 kWh, gross 232.0318 to 232.0812 kWh, cooling COP 2.6771 to 2.6862,
@@ -2128,10 +2132,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   bound carries a `1e-9 C` round-off slack so a step that lands on the bound
   does not read a few ulps below it and fall into the mid-band heating
   target, which discarded the cooling and let solar gains free-float past the
-  bound. `ThermalSnapshot` schema moves from `6` to `9` to carry the prepare
-  port input vector, late-arrival delta, and explicit three-phase input state
-  (unprepared, prepared, or integrated), and
-  `CHECKPOINT_VERSION` moves from `37` to `40`
+  bound. `ThermalSnapshot` schema moves from `6` to `8` to carry the prepare
+  port input vector and the late-arrival delta, and
+  `CHECKPOINT_VERSION` moves from `37` to `39`
   (from `5` and `36` before this release's changes). Only an integrate
   immediately after prepare differences against that baseline; standalone
   integration does not reuse an older prepared baseline. Ten
@@ -2223,8 +2226,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   without tolerance changes, and
   `ThermalSnapshot.last_coupling` retypes to the coupling records with
   `THERMAL_SNAPSHOT_SCHEMA_VERSION` advancing from `5` to `6` (and to `9` by
-  the 2026-12-20 port-share repair). `CHECKPOINT_VERSION` advances from `36`
-  to `37` (and to `40` by the same repair); `AC_CHECKPOINT_VERSION`
+  the 2026-12-20 and 2026-12-21 repairs). `CHECKPOINT_VERSION` advances from `36`
+  to `37` (and to `40` by the 2026-12-20 and 2026-12-21 repairs); `AC_CHECKPOINT_VERSION`
   stays `7` and no per-equipment checkpoint bumps. `DefaultsDigest` is
   unchanged and the Python API and stubs are unchanged.
 

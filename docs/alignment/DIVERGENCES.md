@@ -3761,26 +3761,33 @@ the references' differing scopes.
   gain carries the same within-step splitting error the deeper coupling
   removes.
 - **Measured impact:** on the committed `bldg0112631-up00.xml` fixture the
-  3600 s versus 300 s heating drift moves from `-17.1` percent to `+1.5`
-  percent and cooling drift from `-4.5` to `-1.3` percent; the initial change
-  re-captured all twelve golden manifests with `git_dirty=false` and moved
-  the airflow-bearing BESTEST cases (Case 195/395 hold their zero-ULP pins,
-  Case 900FF peak returns inside its ASHRAE 140 band and retires its drift
-  lock, and the remaining moved rows pin at measured baselines). A follow-up
-  repair within the same change, `solve_ideal_capacity_for_target` nets the
-  current step's non-port environmental zone-column injection and its
-  non-HVAC port share (the prepare build's convective non-HVAC gains plus
-  radiant and shortwave air shares, less the HVAC convective categories, and
-  the previous integrate's late-arrival equipment share), re-measuring the
-  conditioned BESTEST rows as recorded in `tests/bestest/mod.rs`: Case 600
-  heating `4796.92 -> 4799.57` kWh and cooling `5376.50 -> 5896.65` kWh
-  (cooling in band, baseline retired), Case 640 heating energy
-  `3065.45 -> 3030.18` kWh, Case 650 cooling `4536.83 -> 5018.40` kWh
-  (baseline added), Case 900 heating `1974.31 -> 1969.53` kWh and cooling
-  `2192.79 -> 2497.96` kWh (cooling in band, baseline retired), Case 920
-  heating `4104.69 -> 4035.94` kWh and cooling `2606.69 -> 2768.23` kWh,
-  and Case 950 cooling `685.11 -> 843.25` kWh (baseline added); free-float
-  Cases 600FF/900FF and the in-depth controls 195/395 stay bitwise unchanged.
+  initial Woodbury change moved the 3600 s versus 300 s heating drift from
+  `-17.1` percent to `+1.5` percent and cooling drift from `-4.5` to `-1.3`
+  percent; after the ideal-capacity netting and floor-buoyancy repairs the
+  committed-fixture drift is `+0.57` percent heating and `+0.60` percent
+  cooling. The initial change re-captured all twelve golden manifests with
+  `git_dirty=false` and moved the airflow-bearing BESTEST cases (Case 900FF
+  peak returns inside its ASHRAE 140 band and retires its drift lock, and the
+  remaining moved rows pin at measured baselines). A follow-up repair within
+  the same change, `solve_ideal_capacity_for_target` nets the current step's
+  non-port environmental zone-column injection and its full non-HVAC port
+  input share (the prepare build's convective, radiant, and shortwave port
+  contributions across every input column, less the HVAC categories, and the
+  previous integrate's late-arrival delta including late radiant and
+  shortwave surface injections), re-measuring the conditioned BESTEST rows as
+  recorded in `tests/bestest/mod.rs`: Case 600 heating `4731.26` kWh and
+  cooling `5941.88` kWh, Case 640 heating energy `2977.37` kWh, Case 650
+  cooling `5067.89` kWh, Case 900 heating `1949.73` kWh and cooling
+  `2521.84` kWh, Case 920 heating `4008.20` kWh and cooling `2787.25` kWh,
+  Case 950 cooling `856.82` kWh, and Case 395 heating `4385.63` kWh and
+  cooling `12.60` kWh. Case 195 stays bitwise unchanged, while Case 395, a
+  structural zero-column-coupling control, moved under the netting and the
+  inclusive cooling-bound slack; free-float Cases 600FF/900FF also stay
+  bitwise unchanged. The netting repair re-captured ten golden manifests and
+  the subsequent floor-buoyancy late-gain repair re-captured eight more, so
+  against the base all twelve manifests changed with `git_dirty=false`:
+  eleven aggregate metrics moved and `resstock_2025_fleet` moved frame digests
+  (movements in `docs/python.md` under "Numeric changes").
   Annual 3600/900/300 s sweeps over the committed `600.toml` and `900.toml`
   fixtures (`duration = 31536000`, start `2024-01-01T00:00:00-07:00`,
   release build) measure Case 600 heating `4731.26/4719.54/4726.87` kWh and
@@ -3788,17 +3795,17 @@ the references' differing scopes.
   `1949.73/1928.64/1926.12` kWh and cooling `2521.84/2542.61/2553.32` kWh,
   all within 3 percent of the 300 s limit. Reproduce the annual figures with
   `cargo test --release -p hares-core --test bestest timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep -- --exact --ignored --nocapture`;
-  the annual check is ignored by default. Ten golden manifests re-capture
-  with `git_dirty=false` after the netting repair (movements in
-  `docs/python.md` under "Numeric changes"). The prepare non-HVAC port input
-  vector and the full-column late-arrival delta, including late radiant and
-  shortwave surface injections, travel in `ThermalSnapshot` schema `9` with
-  the explicit three-phase input state (unprepared, prepared, or integrated),
+  the annual check is ignored by default. The prepare non-HVAC port input
+  vector, the full-column late-arrival delta (including late radiant and
+  shortwave surface injections), and the per-zone non-port environmental
+  zone-column injection travel in `ThermalSnapshot` schema `9` with the
+  explicit three-phase input state (unprepared, prepared, or integrated),
   advancing `CHECKPOINT_VERSION` from
   `37` to `40` (schema `7`/version `38` counted only the zone-column shares,
   and schema `8`/version `39` added the vectors). Only an integrate immediately
   after prepare differences against that baseline; a standalone integrate does
-  not reuse an older prepared baseline.
+  not reuse an older prepared baseline, and a restored prepared or integrated
+  snapshot solves bit-identically without a fresh prepare.
   The ideal controller's
   inclusive cooling bound carries a `1e-9 C` round-off slack so an exact
   landing does not fall into the mid-band heating target. The 13 Rust OCHRE
@@ -3809,10 +3816,12 @@ the references' differing scopes.
   guard) and the inline `crates/hares-envelope/src/state_space.rs` test
   module (singular fail-closed, committed-buffer isolation, scalar tail
   validation), `crates/hares-envelope/tests/solver_energy_conservation.rs`,
-  `crates/hares-envelope/tests/thermal_pathway_physics.rs` (ideal-capacity
+  `crates/hares-envelope/tests/ideal_capacity_netting.rs` (ideal-capacity
   target landing under solar, interior longwave, current-prepare, and
   late-arrival port injections including radiant and shortwave surface
-  shares), `crates/hares-equipment/src/hvac/ideal_hvac.rs` (inclusive
+  shares, and sunlit-zone snapshot restore),
+  `crates/hares-envelope/tests/design_day_autosizing.rs`,
+  `crates/hares-equipment/src/hvac/ideal_hvac.rs` (inclusive
   cooling-bound landing), `crates/hares-core/tests/dr_recovery_metering.rs`,
   `tests/bestest/timestep_sweep.rs`, `tests/bestest/mod.rs`, and
   `frame_golden compare-all` (default and `-F dst`).

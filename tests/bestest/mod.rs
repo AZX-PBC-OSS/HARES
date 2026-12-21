@@ -137,10 +137,12 @@ fn run_single_case(case: &BestestCase) {
 
 /// The explicit-material zero-ULP lock: every metric `run_case` produces for
 /// the ten active BESTEST cases, pinned to its exact `f64::to_bits()` value in
-/// the current production operator. Cases 195 and 395 have no active column
-/// couplings and stay bitwise unchanged; the airflow-bearing cases are
-/// re-measured whenever a deliberate physics change moves them. Re-measure a
-/// pin only with a measured cause.
+/// the current production operator. Cases 195 and 395 carry no active column
+/// coupling, so they are structural zero-column-coupling controls; Case 195
+/// stays bitwise unchanged while Case 395 moved under the ideal-capacity
+/// netting and cooling-bound slack. The airflow-bearing cases are re-measured
+/// whenever a deliberate physics change moves them. Re-measure a pin only with
+/// a measured cause.
 fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
@@ -536,21 +538,23 @@ fn bestest_case_640() {
 
 // Cases 920, 195 and 395: the fixtures and their ASHRAE 140-2023 Annex B8
 // bands are committed (`cases.rs`, `reference_bands.rs`), and the annual
-// band tests below run. Cases 195 (heating 3979.967264, cooling 601.819110)
-// and 395's cooling (11.081156) land in band; 920 cooling (2760.637493)
-// lands in band while its heating (4046.231461) sits above the ceiling on a
-// drift lock. Case 395's heating runs 4385.568651 against the floor 4565 on
+// band tests below run. Case 195 (heating 3979.967264, cooling 601.819110)
+// and Case 395's cooling (12.602707) land in band; 920 cooling (2787.250650)
+// lands in band while its heating (4008.195226) sits above the ceiling on a
+// drift lock. Case 395's heating runs 4385.627135 against the floor 4565 on
 // a drift lock: the modeling-choice aggregate (the star-mesh interior LWR
 // form against E+'s MRT form, and the Kusuda-Achenbach ground mean) whose
-// disposition is the operator's. The 195 and 395 figures are bitwise the
-// parent's: the pair is the zero-column-coupling control. No band widened.
+// disposition is the operator's. Both 195 and 395 are structural
+// zero-column-coupling controls; only Case 195 stays bitwise unchanged
+// against the parent, while Case 395 moved under the ideal-capacity netting
+// and cooling-bound slack. No band widened.
 
 /// Cases 195 and 395 carry zero infiltration, no windows, and only
 /// `rad_frac > 0` exterior surfaces, so their active column-coupling list is
-/// empty on every step. That emptiness is what makes their zero-ULP pins a
-/// true bitwise control for the uncoupled operator: a nonzero LWR column
-/// coupling would move the pins, and their unchanged values prove the
-/// zero-coupling path was preserved.
+/// empty on every step. That emptiness makes them structural controls for the
+/// uncoupled operator: a nonzero LWR column coupling would move the pins.
+/// Case 195 stays bitwise unchanged, while Case 395 moved under the
+/// ideal-capacity netting and cooling-bound slack.
 #[test]
 fn in_depth_cases_are_zero_column_coupling_controls() {
     for id in ["195", "395"] {

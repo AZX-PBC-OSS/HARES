@@ -12,9 +12,9 @@ use super::{ThermalSolver, validate_direct_coupling_site, validate_legacy_diviso
 use crate::state_space::{ColumnCoupling, WoodburyScratch, ZERO_GAIN_EPSILON};
 
 /// The schema version of the serialized [`ThermalSnapshot`], independent of
-/// the dwelling checkpoint's `CHECKPOINT_VERSION`: branches whose checkpoint
-/// schema changes share a `CHECKPOINT_VERSION` reconcile it with one bump at
-/// their fold, while this version tracks this struct's own layout.
+/// the dwelling checkpoint's `CHECKPOINT_VERSION`: this version tracks this
+/// struct's own layout, and `hares_core::checkpoint::DwellingCheckpoint`
+/// embeds it alongside its own format version.
 ///
 /// v1: the ventilation recovery effectiveness the next step reads, the
 /// ideal-capacity failure counts and last-good capacities its degraded
@@ -64,10 +64,11 @@ use crate::state_space::{ColumnCoupling, WoodburyScratch, ZERO_GAIN_EPSILON};
 /// surface injections also travel with the checkpoint and the restored solve
 /// matches the continuous run bit for bit.
 ///
-/// v9: the snapshot records the step's [`ThermalInputPhase`] (unprepared,
-/// prepared, or integrated) in place of two independent booleans, preventing
-/// a post-integrate, standalone-integrate, or restored ideal solve from
-/// adding gains twice and making the redundant fourth state unrepresentable.
+/// v9: the snapshot records the per-zone non-port environmental zone-column
+/// injection and the step's [`ThermalInputPhase`] (unprepared, prepared, or
+/// integrated) in place of two independent booleans, preventing a
+/// post-integrate, standalone-integrate, or restored ideal solve from adding
+/// gains twice and making the redundant fourth state unrepresentable.
 pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 9;
 
 /// The lifecycle phase of the solver's step inputs (`last_u`, the prepared
@@ -94,12 +95,8 @@ pub enum ThermalInputPhase {
 ///
 /// Its serialized form is part of the dwelling checkpoint schema
 /// (`hares_core::checkpoint::DwellingCheckpoint`): a layout change bumps
-/// [`THERMAL_SNAPSHOT_SCHEMA_VERSION`] here and is folded into the next
-/// `CHECKPOINT_VERSION` bump there, which a schema test in that crate
-/// enforces. When branches whose checkpoint changes share the current
-/// `CHECKPOINT_VERSION` fold, that version is bumped once to a fresh value
-/// carrying every change, and this struct's own version is unaffected, so
-/// the reconciliation is trivial.
+/// [`THERMAL_SNAPSHOT_SCHEMA_VERSION`] here and the next `CHECKPOINT_VERSION`
+/// bump there, which a schema test in that crate enforces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThermalSnapshot {
     /// The [`THERMAL_SNAPSHOT_SCHEMA_VERSION`] the snapshot was written
@@ -142,20 +139,24 @@ pub struct ThermalSnapshot {
     /// column (W) from the last integrate, sorted by zone. Cycling equipment
     /// nets this share out of its band-position duty.
     pub non_hvac_zone_input_w: Vec<(ZoneId, f64)>,
+    /// Per-zone non-port environmental zone-column injection (W) from the
+    /// last committed prepare or integrate, sorted by zone: window solar air
+    /// share, window sky-longwave correction, opaque exterior-skin share, and
+    /// interior ScriptF longwave air fraction. The ideal-capacity solve nets
+    /// it out of the absolute zone-column delivery.
+    pub non_port_zone_input_w: Vec<(ZoneId, f64)>,
     /// Non-HVAC port-only input vector from the most recent prepare build,
     /// or from a standalone integrate with no current prepare, one value per
     /// input column (W): convective, radiant, and shortwave port contributions
     /// less the HVAC categories. The ideal-capacity solve adds the late-arrival
     /// delta to a prepared background and nets the zone column's prepared plus
     /// late shares. A standalone integrated background carries its own vector
-    /// with a zero late delta. The non-port environmental injection is not
-    /// serialized and is recomputed by `prepare_inputs`.
+    /// with a zero late delta.
     pub non_hvac_port_input_w: Vec<f64>,
     /// Late-arrival non-HVAC port input delta for the next step, one value
     /// per input column (W): the last integrate's port-only vector less that
     /// step's prepare port-only vector, including late radiant and shortwave
-    /// surface injections. The non-port environmental injection is not
-    /// serialized and is recomputed by `prepare_inputs`.
+    /// surface injections.
     pub late_non_hvac_port_input_delta: Vec<f64>,
     /// The input lifecycle phase: whether `last_u` is an unprepared,
     /// prepared, or integrated background. A prepared background needs the
@@ -170,15 +171,12 @@ pub struct ThermalSnapshot {
     pub natural_ventilation_open_fraction_override: Option<f64>,
 }
 
-/// A positive coupling's forcing is its implicit coefficient `d` times a
-/// reference temperature: `d·(T_drive + x_i)` for infiltration and exterior
-/// longwave, `d·T_other` for interior convection, each term an envelope
-/// temperature [°C]. A restored coupling whose implied reference
-/// `|forcing| / d` exceeds this bound cannot come from envelope
-/// temperatures and drives the coupled solve toward overflow; within it,
-/// the coupled update `(forcing − d·x_i)/(1 + d)` stays within the
-/// reference and state magnitudes. Zero-damping input-column forcing has no
-/// implied reference temperature and is instead bounded directly.
+/// Upper bound on the reference temperatures a restored coupling may carry
+/// [°C]. A Woodbury column record's `driving_temp_c` is that reference and
+/// must stay within this bound; a legacy diagonal record stores `forcing =
+/// d·T_ref`, so its implied `|forcing| / d` must stay within it too. Beyond
+/// the bound the reference cannot come from envelope temperatures and the
+/// coupled solve trends toward overflow.
 const MAX_COUPLING_REFERENCE_TEMPERATURE_C: f64 = 1.0e4;
 
 /// Validate and canonicalize an operable-window open-fraction override: a
@@ -267,6 +265,7 @@ impl ThermalSolver {
             ideal_capacity_failure_counts: sorted_zone_pairs(&self.ideal_capacity_failure_counts),
             last_good_capacity_w: sorted_zone_pairs(&self.last_good_capacity_w),
             non_hvac_zone_input_w: sorted_zone_pairs(&self.non_hvac_zone_input_w),
+            non_port_zone_input_w: sorted_zone_pairs(&self.non_port_zone_input_w),
             non_hvac_port_input_w: self.non_hvac_port_input_w.iter().copied().collect(),
             late_non_hvac_port_input_delta: self
                 .late_non_hvac_port_input_delta
@@ -418,6 +417,9 @@ impl ThermalSolver {
         self.validate_zone_pairs("non_hvac_zone_input_w", &snap.non_hvac_zone_input_w, |w| {
             w.is_finite()
         })?;
+        self.validate_zone_pairs("non_port_zone_input_w", &snap.non_port_zone_input_w, |w| {
+            w.is_finite()
+        })?;
         check_len(
             "non_hvac_port_input_w",
             snap.non_hvac_port_input_w.len(),
@@ -433,17 +435,47 @@ impl ThermalSolver {
             "late_non_hvac_port_input_delta",
             &snap.late_non_hvac_port_input_delta,
         )?;
-        if snap.input_phase == ThermalInputPhase::Unprepared
-            && snap
-                .late_non_hvac_port_input_delta
-                .iter()
-                .any(|&delta| delta != 0.0)
-        {
-            return Err(invalid(
-                "late_non_hvac_port_input_delta must be zero while the snapshot is \
-                 Unprepared"
-                    .to_string(),
-            ));
+        if snap.input_phase == ThermalInputPhase::Unprepared {
+            for (field, non_empty) in [
+                (
+                    "non_port_zone_input_w",
+                    !snap.non_port_zone_input_w.is_empty(),
+                ),
+                (
+                    "non_hvac_zone_input_w",
+                    !snap.non_hvac_zone_input_w.is_empty(),
+                ),
+                ("last_coupling", !snap.last_coupling.is_empty()),
+                (
+                    "last_diag_coupling",
+                    snap.last_diag_coupling
+                        .as_ref()
+                        .is_some_and(|diag| !diag.is_empty()),
+                ),
+            ] {
+                if non_empty {
+                    return Err(invalid(format!(
+                        "{field} must be empty while the snapshot is Unprepared"
+                    )));
+                }
+            }
+            for (field, values) in [
+                (
+                    "non_hvac_port_input_w",
+                    snap.non_hvac_port_input_w.as_slice(),
+                ),
+                (
+                    "late_non_hvac_port_input_delta",
+                    snap.late_non_hvac_port_input_delta.as_slice(),
+                ),
+                ("floor_buoyancy_pre_u", snap.floor_buoyancy_pre_u.as_slice()),
+            ] {
+                if values.iter().any(|&value| value != 0.0) {
+                    return Err(invalid(format!(
+                        "{field} must be zero while the snapshot is Unprepared"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -675,18 +707,10 @@ impl ThermalSolver {
     /// a restored solver has not solved yet, so its first failing solve
     /// logs at warn level again.
     ///
-    /// The step-scoped non-port environmental zone-column injection is also
-    /// cleared: schema v9 does not serialize it separately from `last_u`
-    /// (which carries the previous step's HVAC delivery too), so it cannot be
-    /// reconstructed here. The prepare non-HVAC port input vector, the
-    /// full-column late-arrival delta, and the input phase are restored from
-    /// the snapshot, so a checkpointed run resumes the ideal-capacity solve
-    /// bit-identically.
-    /// `Dwelling::step` always calls `prepare_inputs` (recomputing the
-    /// environmental term from the step environment) before an ideal-capacity
-    /// solve; a standalone caller restoring a snapshot with nonzero solar,
-    /// interior longwave, or sky-longwave injection must call
-    /// [`Self::prepare_inputs`] before [`Self::solve_ideal_capacity_for_target`].
+    /// The non-port environmental zone-column injection, the prepare non-HVAC
+    /// port input vector, the late-arrival delta, and the input phase are all
+    /// restored from the snapshot, so a checkpointed run resumes the ideal
+    /// capacity solve bit-identically.
     pub fn restore_state(&mut self, snap: &ThermalSnapshot) -> Result<()> {
         self.validate_snapshot(snap)?;
 
@@ -760,6 +784,8 @@ impl ThermalSolver {
         self.non_hvac_zone_input_w
             .extend(snap.non_hvac_zone_input_w.iter().copied());
         self.non_port_zone_input_w.clear();
+        self.non_port_zone_input_w
+            .extend(snap.non_port_zone_input_w.iter().copied());
         self.non_port_zone_input_buf.clear();
         self.non_hvac_port_input_w
             .copy_from_slice(&snap.non_hvac_port_input_w);

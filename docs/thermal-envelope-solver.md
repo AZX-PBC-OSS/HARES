@@ -590,8 +590,10 @@ late-arrival delta for gains deposited after prepare, including their late
 radiant and shortwave surface injections. Late equipment gains therefore land
 on the one-step target as well as prepared gains do. The late delta is added
 only to a prepared background; an integrated background already contains it.
-The snapshot serializes both vectors and the explicit input phase
-(unprepared, prepared, or integrated, schema 9) for bitwise restore; a standalone
+The snapshot serializes the prepare port input vector, the late-arrival
+delta, the non-port environmental zone-column injection, and the explicit
+input phase (unprepared, prepared, or integrated, schema 9) for bitwise
+restore; a standalone
 integrate without an immediately preceding prepare does not donate its gains
 as late arrivals to the next prepare's solve or reuse an older baseline. It
 publishes the integrated port vector with a zero late delta, so an ideal solve
@@ -605,12 +607,10 @@ inputs. Every solve runs on the preallocated `SolveScratch` and
 `WoodburyScratch` buffers, so a steady-state call performs no heap
 allocation. The prefix producers and scalar tails behind these paths are
 crate-internal; external callers use the public full-solve methods. The
-prepare port input vector, late-arrival delta, and input phase travel in
-`ThermalSnapshot` schema `9`; the non-port
-environmental term is recomputed
-by `prepare_inputs` and a
-standalone caller restoring a snapshot with nonzero solar or interior
-longwave injection must prepare before solving.
+prepare port input vector, late-arrival delta, non-port environmental
+zone-column injection, and input phase all travel in `ThermalSnapshot`
+schema `9`, so a restored `Prepared` or `Integrated` snapshot solves
+bit-identically to the live run without a fresh prepare.
 
 A failed prepare or integrate does not publish its staged input or coupling
 state. Both phases also roll back the checkpointed exterior and interior
@@ -618,7 +618,7 @@ radiative warm starts, so correcting the input and retrying does not reuse a
 surface state produced by the failed build. `DomainSolver::resolve` wraps its
 prepare and integrate phases in one transaction: if either phase fails, it
 restores the committed state captured at resolve entry, including the
-non-serialized non-port environmental share and other solve-read state, so the
+non-port environmental share and other solve-read state, so the
 untouched-state contract holds at the public boundary as well. Per-step
 diagnostic and reusable scratch buffers may be rebuilt on that retry; they are
 not committed thermal state.

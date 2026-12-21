@@ -2321,13 +2321,19 @@ impl ThermalSolver {
             if state_swapped {
                 std::mem::swap(&mut self.x, &mut self.rhs_buf);
             }
-            // The debug/test port receipt takes its input scratch before the
-            // fallible coupled step and can return without putting it back.
-            // Restore its fixed dimension so a corrected retry cannot panic
-            // on an empty receipt vector. This allocates only after failure.
+            // The debug/test port receipt takes its input and response scratch
+            // before the fallible coupled step and can return without putting
+            // them back. Restore their fixed dimensions so a corrected retry
+            // cannot panic on an empty receipt vector. This allocates only
+            // after failure.
             #[cfg(any(test, debug_assertions))]
-            if self.port_receipt_u_buf.len() != self.model.input_dim() {
-                self.port_receipt_u_buf = DVector::zeros(self.model.input_dim());
+            {
+                if self.port_receipt_u_buf.len() != self.model.input_dim() {
+                    self.port_receipt_u_buf = DVector::zeros(self.model.input_dim());
+                }
+                if self.port_receipt_bd_buf.len() != self.model.state_dim() {
+                    self.port_receipt_bd_buf = DVector::zeros(self.model.state_dim());
+                }
             }
             self.invalidate_solve_prefix();
             self.invalidate_n_x();
@@ -3323,7 +3329,7 @@ impl ThermalSolver {
     /// Restore the committed state captured before `resolve_internal`: both
     /// phases are rolled back together so a failed resolve leaves the
     /// simulation state at its entry point rather than at the committed
-    /// prepare, including the non-serialized non-port environmental share.
+    /// prepare, including the non-port environmental share.
     fn restore_resolve_backup(&mut self) {
         let backup = &self.resolve_backup;
         self.active_flow_model = backup.active_flow_model;

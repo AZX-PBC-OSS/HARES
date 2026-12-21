@@ -11434,6 +11434,101 @@ mod tests {
     }
 
     #[test]
+    fn restore_state_rejects_invalid_non_port_zone_input_w_and_leaves_solver_unchanged() {
+        let env = env_for_temp(22.0, 5.0);
+        let mut solver = one_zone_solver(&env);
+        let valid = solver.snapshot_state();
+        for (non_port_zone_input_w, expected_in_error) in [
+            (vec![(ZoneId(9), 10.0)], "does not solve"),
+            (vec![(ZoneId(1), f64::NAN)], "non_port_zone_input_w[0]"),
+            (
+                vec![(ZoneId(1), 1.0), (ZoneId(1), 2.0)],
+                "strictly increasing zone order",
+            ),
+        ] {
+            let bad_snap = ThermalSnapshot {
+                non_port_zone_input_w,
+                ..valid.clone()
+            };
+            assert_restore_rejected_atomically(&mut solver, &bad_snap, expected_in_error);
+        }
+    }
+
+    #[test]
+    fn restore_state_rejects_unprepared_snapshot_carrying_committed_state() {
+        let env = env_for_temp(22.0, 5.0);
+        let mut solver = one_zone_solver(&env);
+        let valid = solver.snapshot_state();
+        let zone_state = solver.wiring.zone_state_indices[&ZoneId(1)];
+        let zone_input = solver.wiring.zone_sensible_input_indices[&ZoneId(1)];
+        let mut non_zero_port = valid.non_hvac_port_input_w.clone();
+        non_zero_port[zone_input] = 250.0;
+
+        for (bad_snap, expected_in_error) in [
+            (
+                ThermalSnapshot {
+                    non_port_zone_input_w: vec![(ZoneId(1), 120.0)],
+                    ..valid.clone()
+                },
+                "non_port_zone_input_w",
+            ),
+            (
+                ThermalSnapshot {
+                    non_hvac_zone_input_w: vec![(ZoneId(1), 80.0)],
+                    ..valid.clone()
+                },
+                "non_hvac_zone_input_w",
+            ),
+            (
+                ThermalSnapshot {
+                    non_hvac_port_input_w: non_zero_port,
+                    ..valid.clone()
+                },
+                "non_hvac_port_input_w",
+            ),
+            (
+                ThermalSnapshot {
+                    last_coupling: vec![ColumnCoupling {
+                        state_idx: zone_state,
+                        input_col: zone_input,
+                        conductance_w_k: 0.1,
+                        driving_temp_c: 20.0,
+                    }],
+                    ..valid.clone()
+                },
+                "last_coupling",
+            ),
+        ] {
+            assert_restore_rejected_atomically(&mut solver, &bad_snap, expected_in_error);
+        }
+
+        let mut floor_solver = ThermalSolver::new(
+            discrete_floor_model(),
+            discrete_floor_wiring(),
+            ThermalSolverConfig {
+                floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+                ..ThermalSolverConfig::new(ZoneId(1))
+            },
+            60.0,
+            &env,
+            22.0,
+        )
+        .unwrap();
+        let mut non_zero_pre_u = floor_solver.snapshot_state();
+        non_zero_pre_u.floor_buoyancy_pre_u[0] = 10.0;
+        assert_restore_rejected_atomically(
+            &mut floor_solver,
+            &non_zero_pre_u,
+            "floor_buoyancy_pre_u",
+        );
+
+        let (_, mut tarp_solver) = per_step_tarp_solver(&env, 90.0, Vec::new());
+        let mut non_empty_diag = tarp_solver.snapshot_state();
+        non_empty_diag.last_diag_coupling = Some(vec![(0, 0.5, 1.0)]);
+        assert_restore_rejected_atomically(&mut tarp_solver, &non_empty_diag, "last_diag_coupling");
+    }
+
+    #[test]
     fn restore_state_rejects_an_envelope_state_of_the_wrong_length() {
         // The assembled chain's state count is a model property (the
         // band-limited reduction takes the default synthetic building from

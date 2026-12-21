@@ -141,7 +141,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `zone_air_balance_residual_w < 1e-10 W` on the coupled and legacy paths
   alike, zero-coupling steps keep the previous bitwise path, and the
   coarse-timestep (3600 s versus 300 s) load contraction shrinks
-  (committed-fixture drift `+1.5` percent heating and `-1.3` percent cooling,
+  (committed-fixture drift `+0.57` percent heating and `+0.60` percent cooling,
   from `-17.1` and `-4.5` percent). `solve_ideal_capacity_for_target` now
   also subtracts the window solar, exterior-skin, and interior script-F
   longwave written onto the zone sensible column by the step's input build,
@@ -161,14 +161,17 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `ThermalSolverError::AutosizeFailed` error.
   `ThermalSnapshot.last_coupling` is retyped to the coupling records with an
   optional `last_diag_coupling` beside it, and the snapshot (schema `9`)
-  carries the prepare non-HVAC port input vector, the late-arrival delta,
-  and the explicit three-phase input state (unprepared, prepared, or
-  integrated), so post-integrate, standalone-integrate, and restored
-  solves do not count late gains twice: `CHECKPOINT_VERSION` advances from
-  `36` to `40` and `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `9`, with no
-  per-equipment checkpoint or Python API changes. Ten golden manifests are
-  re-captured
-  with `git_dirty=false` and two stay bitwise identical; the numeric log is in
+  carries the prepare non-HVAC port input vector, the late-arrival delta, the
+  per-zone non-port environmental zone-column injection, and the explicit
+  three-phase input state (unprepared, prepared, or integrated), so
+  post-integrate, standalone-integrate, and restored solves do not count late
+  gains twice: `CHECKPOINT_VERSION` advances from `36` to `40` and
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `9`, with no per-equipment
+  checkpoint or Python API changes. Checkpoints written by v36 and older
+  builds are rejected at load with a version-mismatch error and no migration
+  path. All twelve golden manifests are re-captured with `git_dirty=false`:
+  eleven change aggregate metrics and `resstock_2025_fleet` keeps its
+  aggregate metrics while moving frame digests; the numeric log is in
   [docs/python.md](docs/python.md) under "Numeric changes", the physics
   rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md), and
   the divergence record in

@@ -6094,12 +6094,18 @@ is retyped to the coupling records with an optional `last_diag_coupling` beside
 it for the `PerStepTarp` diagonal records, `THERMAL_SNAPSHOT_SCHEMA_VERSION`
 advances from `5` to `9`, and `CHECKPOINT_VERSION` advances from `36` to
 `40` (the port-share repair below adds the prepare non-HVAC port input
-vector, the full-column late-arrival delta, and the explicit three-phase
-input state (unprepared, prepared, integrated) to schema v9). Zero-coupling
-steps keep the previous bitwise path (BESTEST Cases 195 and 395 hold their zero-ULP pins), the coarse-timestep contraction shrinks
-(the committed-fixture 3600 s versus 300 s heating drift moves from `-17.1`
-percent to `+1.5` percent and cooling from `-4.5` to `-1.3` percent,
-`tests/bestest/timestep_sweep.rs`), and all twelve golden manifests are
+vector, the full-column late-arrival delta, the non-port environmental
+zone-column injection, and the explicit three-phase input state (unprepared,
+prepared, integrated) to schema v9). Zero-coupling
+steps keep the previous bitwise path (Case 195 holds its zero-ULP pins at
+this change, while the structural zero-column-coupling control Case 395
+moves under the later ideal-capacity netting and cooling-bound slack), the
+coarse-timestep contraction shrinks (the committed-fixture 3600 s versus
+300 s heating drift moved from `-17.1` percent to `+1.5` percent and
+cooling from `-4.5` to `-1.3` percent at this initial Woodbury change; after
+the ideal-capacity netting and floor-buoyancy repairs it measures `+0.57`
+percent heating and `+0.60` percent cooling, `tests/bestest/timestep_sweep.rs`),
+and all twelve golden manifests are
 re-captured with `git_dirty=false` (the movements are in `docs/python.md`
 under "Numeric changes", and the alignment record in
 `docs/alignment/DIVERGENCES.md` D-063). At that change the restored
@@ -6134,9 +6140,9 @@ a speculative prepare or integrate and restored if that phase fails, so a
 retry cannot inherit surface state from the rejected build. The public
 `DomainSolver::resolve` entry point also runs its prepare and integrate phases
 as one transaction: a failure in either phase restores the committed state
-captured at resolve entry, including the non-serialized non-port environmental
-share and other solve-read state, rather than leaving the just-committed
-prepare in place.
+captured at resolve entry, including the non-port environmental share and
+other solve-read state, rather than leaving the just-committed prepare in
+place.
 
 The first port-share repair also exposed that the previous integrate's
 convective-only share was both stale and incomplete: the production pipeline
@@ -6165,20 +6171,23 @@ read that prepared-plus-late background, so late radiant and shortwave slab
 gains net the same way and a restored snapshot matches the live solve bit for
 bit. The previous integrate's
 convective-only map stays the cycling-duty input (`netted_cycling_duty`).
-`ThermalSnapshot` schema `9` serializes both vectors and the explicit
-three-phase input state (unprepared, prepared, or integrated), so a
-checkpoint preserves the solve phase and a standalone integrate without an
-immediately preceding prepare cannot donate its gains as late arrivals to the
-next prepare or reuse an older prepared baseline. Standalone integration
-publishes its integrated port vector with a zero late delta, so an ideal solve
-before the next prepare nets the same gains as its background. The step-scoped
-non-port environmental injection is still recomputed from the
-step environment, so `restore_state` clears it and a standalone caller must
-call `prepare_inputs` before an ideal-capacity solve (`Dwelling` resume
-always does). `THERMAL_SNAPSHOT_SCHEMA_VERSION` advances from `6` to `9` and
+`ThermalSnapshot` schema `9` serializes the prepare non-HVAC port input
+vector, the full-column late-arrival delta, and the per-zone non-port
+environmental zone-column injection alongside the explicit three-phase
+input state (unprepared, prepared, or integrated), so a checkpoint preserves
+the solve phase and a standalone integrate without an immediately preceding
+prepare cannot donate its gains as late arrivals to the next prepare or reuse
+an older prepared baseline. Standalone integration publishes its integrated
+port vector with a zero late delta, so an ideal solve before the next prepare
+nets the same gains as its background. Because the non-port environmental
+injection travels with the snapshot, a restored prepared or integrated
+snapshot solves bit-identically to the live run without a fresh prepare.
+`THERMAL_SNAPSHOT_SCHEMA_VERSION` advances from `6` to `9` and
 `CHECKPOINT_VERSION` from `37` to `40` over this change (schema
-`7`/version `38` counted only the zone-column shares, and schema
-`8`/version `39` added the full-column vectors).
+`7`/version `38` counted only the zone-column shares, schema `8`/version `39`
+added the full-column vectors, and schema `9`/version `40` added the non-port
+environmental zone-column injection and the explicit three-phase input
+state).
 
 The corrected delivery, combined with the inclusive cooling-bound round-off
 slack, changes the BESTEST rows: from the prior pin Case 600 heating
@@ -6191,7 +6200,9 @@ slack, changes the BESTEST rows: from the prior pin Case 600 heating
 kWh (over, baseline refreshed) and cooling `2768.23 -> 2787.25` kWh (in
 band); Case 950 cooling `843.25 -> 856.82` kWh (over, baseline refreshed);
 Case 395 heating `4385.57 -> 4385.63` kWh and cooling `11.08 -> 12.60` kWh
-(both pinned to the measured bits). Free-float Cases 600FF/900FF stay
+(both pinned to the measured bits). Case 195 stays bitwise unchanged, while
+Case 395, a structural zero-column-coupling control, moved under this netting
+and the inclusive cooling-bound slack. Free-float Cases 600FF/900FF stay
 bitwise unchanged. The annual 3600/900/300 s sweeps over the committed
 `600.toml` and `900.toml` fixtures (`duration = 31536000`, start
 `2024-01-01T00:00:00-07:00`, release build) measure Case 600 heating
@@ -6206,11 +6217,12 @@ it is ignored by default, while the committed 14-day regression suite
 within 5 percent of the finest limit (worst 3600-to-300 drift: Case 640
 heating 3.23 percent; Case 600 cooling 1.08 percent, down from 5.29
 percent before the netting repair) and keeps monotonicity as a diagnostic
-only. The same change re-captures ten golden manifests (values in
-`docs/python.md` under "Numeric changes"), and the alignment record is
-`docs/alignment/DIVERGENCES.md` D-063. Environmental, prepared, and
-late-arrival target landing is pinned by
-`crates/hares-envelope/tests/thermal_pathway_physics.rs`
-(`ideal_capacity_lands_on_target_with_environmental_and_changing_port_injections`),
-with additional delivery checks in `crates/hares-core/tests/dr_recovery_metering.rs`,
+only. The same change re-captures ten golden manifests and the subsequent
+floor-buoyancy late-gain repair eight more, so all twelve move against the
+base with `git_dirty=false` (values in `docs/python.md` under "Numeric
+changes"), and the alignment record is `docs/alignment/DIVERGENCES.md`
+D-063. Environmental, prepared, and late-arrival target landing is pinned by
+`crates/hares-envelope/tests/ideal_capacity_netting.rs` (including the
+sunlit-zone snapshot restore cases), with additional delivery checks in
+`crates/hares-core/tests/dr_recovery_metering.rs`,
 `tests/bestest/mod.rs`, and `tests/bestest/timestep_sweep.rs`.
