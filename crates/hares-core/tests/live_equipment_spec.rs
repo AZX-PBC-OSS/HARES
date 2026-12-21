@@ -2290,22 +2290,32 @@ fn live_autosized_hvac_matches_blueprint_capacity_after_warmup_and_stepping() {
     let mut config = base_config_with(&base_fixture(), Duration::hours(6), None);
     config.settings.sim_config.warmup = hares_input::Warmup::Converge(warmup);
 
-    let cases: &[(&str, &str, &[&str], EndUse)] = &[
+    type AutosizeParityCase<'a> = (&'a str, &'a str, &'a [&'a str], EndUse, &'a [&'a str]);
+    let cases: &[AutosizeParityCase<'_>] = &[
         (
             "GSHP Heater",
             "Auto GSHP Heater",
             &["autosize_heating"],
             EndUse::HVAC_HEATING,
+            &["rated_capacity_w"],
         ),
         (
             "GSHP Cooler",
             "Auto GSHP Cooler",
             &["autosize_cooling"],
             EndUse::HVAC_COOLING,
+            &["rated_capacity_w"],
+        ),
+        (
+            "ASHP Heater",
+            "Auto ASHP Heater",
+            &["autosize_heating", "autosize_backup"],
+            EndUse::HVAC_HEATING,
+            &["rated_capacity_w", "backup_capacity_w"],
         ),
     ];
 
-    let rated_capacity = |dwelling: &Dwelling, instance: &str| {
+    let parameter = |dwelling: &Dwelling, instance: &str, name: &str| {
         dwelling
             .equipment()
             .iter()
@@ -2313,12 +2323,29 @@ fn live_autosized_hvac_matches_blueprint_capacity_after_warmup_and_stepping() {
             .unwrap_or_else(|| panic!("{instance} must be live"))
             .resolved_parameters()
             .into_iter()
-            .find(|param| param.name == "rated_capacity_w")
-            .unwrap_or_else(|| panic!("{instance} must report rated_capacity_w"))
+            .find(|param| param.name == name)
+            .unwrap_or_else(|| panic!("{instance} must report {name}"))
             .value
     };
+    let assert_parity = |live: &Dwelling,
+                         blueprint: &Dwelling,
+                         class: &str,
+                         instance: &str,
+                         names: &[&str],
+                         phase: &str| {
+        for &name in names {
+            let actual = parameter(live, instance, name);
+            let expected = parameter(blueprint, instance, name);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{class}: {phase} live autosized {name} must match blueprint assembly \
+                     bitwise: live={actual}, blueprint={expected}"
+            );
+        }
+    };
 
-    for (class, instance, flags, end_use) in cases {
+    for (class, instance, flags, end_use, parameter_names) in cases {
         let spec = common::autosized_equipment_spec(class, instance, flags);
 
         let mut builder =
@@ -2328,7 +2355,6 @@ fn live_autosized_hvac_matches_blueprint_capacity_after_warmup_and_stepping() {
             .add_equipment_spec(spec.clone())
             .expect("blueprint accepts autosized HVAC spec");
         let built = builder.build().expect("blueprint dwelling builds");
-        let blueprint_capacity = rated_capacity(&built, instance);
 
         let mut pre_step_live =
             Dwelling::from_config(config.clone()).expect("pre-step live dwelling builds");
@@ -2338,12 +2364,13 @@ fn live_autosized_hvac_matches_blueprint_capacity_after_warmup_and_stepping() {
         pre_step_live
             .add_equipment_spec(spec.clone())
             .expect("pre-step live accepts autosized HVAC spec");
-        let pre_step_capacity = rated_capacity(&pre_step_live, instance);
-        assert_eq!(
-            pre_step_capacity.to_bits(),
-            blueprint_capacity.to_bits(),
-            "{class}: pre-step (post-warmup) live autosized capacity must match blueprint \
-             assembly bitwise: live={pre_step_capacity}, blueprint={blueprint_capacity}"
+        assert_parity(
+            &pre_step_live,
+            &built,
+            class,
+            instance,
+            parameter_names,
+            "pre-step (post-warmup)",
         );
 
         let mut post_step_live =
@@ -2359,12 +2386,13 @@ fn live_autosized_hvac_matches_blueprint_capacity_after_warmup_and_stepping() {
         post_step_live
             .add_equipment_spec(spec)
             .expect("post-step live accepts autosized HVAC spec");
-        let post_step_capacity = rated_capacity(&post_step_live, instance);
-        assert_eq!(
-            post_step_capacity.to_bits(),
-            blueprint_capacity.to_bits(),
-            "{class}: post-step live autosized capacity must match blueprint assembly bitwise: \
-             live={post_step_capacity}, blueprint={blueprint_capacity}"
+        assert_parity(
+            &post_step_live,
+            &built,
+            class,
+            instance,
+            parameter_names,
+            "post-step",
         );
     }
 }

@@ -5647,6 +5647,59 @@ mod tests {
     }
 
     #[test]
+    fn assembly_wet_appliance_injection_aggregates_same_class_washers() {
+        let mut schedule = make_schedule_with_column("hot_water_clothes_washer", &[0.0, 1.0]);
+        schedule
+            .add_column_shared(
+                "clothes_washer",
+                ScheduleColumn::constant(0.0, schedule.len()),
+                crate::ColumnAggregation::Mean,
+            )
+            .expect("the washer power column is present");
+        let shared_washer = |name: &str, daily_m3: f64| {
+            let mut washer = make_spec("Clothes Washer", 0.0);
+            washer.instance_name = Some(name.to_string());
+            washer.parameters.extend([
+                ("daily_hot_water_m3".to_string(), Value::from(daily_m3)),
+                ("is_shared_appliance".to_string(), Value::from(true)),
+                (
+                    "attached_hot_water_distribution".to_string(),
+                    Value::from(true),
+                ),
+            ]);
+            washer
+        };
+        let mut specs = vec![
+            make_water_heater_spec("Electric Resistance Water Heater", 200.0),
+            shared_washer("First Washer", 0.04),
+            shared_washer("Second Washer", 0.08),
+        ];
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("assembly injection aggregates both washers");
+
+        let derived_idx =
+            super::typed_schedule_column_index(&specs[0], "appliance_draw_flow_rate_source")
+                .expect("the water heater receives an appliance draw column");
+        // One shared system receives both volumes: 40 L + 80 L = 120 L/day.
+        let rho_kg_per_l = hares_physics::water_density_kg_m3(51.67) / 1000.0;
+        let scale = super::draw_profile_scale(0.5, 120.0, rho_kg_per_l)
+            .expect("positive washer volume scales the shape");
+        let expected_row1 = scale / 60.0;
+        let actual_row1 = schedule.columns[derived_idx].get(1);
+        assert!(
+            (actual_row1 - expected_row1).abs() <= expected_row1.abs().max(1.0) * 1e-12,
+            "assembly must aggregate both washers: expected={expected_row1}, actual={actual_row1}"
+        );
+    }
+
+    #[test]
     fn live_wet_appliance_reconciliation_rejects_a_missing_survivor_source() {
         let mut schedule = make_schedule_with_column("hot_water_clothes_washer", &[0.0, 1.0]);
         let survivor = make_water_heater_spec("Electric Resistance Water Heater", 200.0);
