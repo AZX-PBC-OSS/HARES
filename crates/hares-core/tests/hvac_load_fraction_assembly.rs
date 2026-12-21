@@ -1168,7 +1168,10 @@ fn an_island_suppresses_only_the_sequential_residual() {
     let (_dir, path) = home_with_heating_fraction("0.4");
     let (_full_dir, full_path) = home_with_heating_fraction("1.0");
     let build = |hpxml: &Path| {
-        let mut dwelling = Dwelling::from_config(config(hpxml, 1, 15, 10, 3, None))
+        // The midnight January start keeps a heating load on every step of
+        // the three-hour island comparison; by mid-morning the fixture's
+        // internal gains can satisfy the zone and zero the real heater.
+        let mut dwelling = Dwelling::from_config(config(hpxml, 1, 15, 0, 3, None))
             .expect("the partial-fraction dwelling builds");
         let battery_config = EquipmentConfig::from_typed(
             "Battery".to_string(),

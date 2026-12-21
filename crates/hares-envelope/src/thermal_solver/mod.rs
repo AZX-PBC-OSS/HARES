@@ -1936,7 +1936,10 @@ impl ThermalSolver {
                     continue;
                 };
                 let site = match variant_idx {
-                    Some(idx) => format!("zone {:?} in ventilation flow model {idx}", zone.id),
+                    Some(idx) => format!(
+                        "zone {:?} (ventilation flow model variant {idx})",
+                        zone.id
+                    ),
                     None => format!("zone {:?}", zone.id),
                 };
                 validate_direct_coupling_site(coupling_model, state_idx, input_idx, || site)?;
@@ -1952,7 +1955,7 @@ impl ThermalSolver {
                 }
                 let site = match variant_idx {
                     Some(idx) => format!(
-                        "exterior surface {} in ventilation flow model {idx}",
+                        "exterior surface {} (ventilation flow model variant {idx})",
                         info.surface_id
                     ),
                     None => format!("exterior surface {}", info.surface_id),
@@ -14860,6 +14863,7 @@ mod tests {
             solver.prepared_exterior_surfaces.truncate(1);
             solver.exterior_surface_temps.truncate(1);
             solver.ext_temps_save_buf.truncate(1);
+            solver.resolve_backup.exterior_surface_temps.truncate(1);
             let info = &mut solver.config.exterior_surfaces[0];
             info.rad_frac = 0.0;
             info.rad_res_k_w = 0.0;

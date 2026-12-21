@@ -402,9 +402,31 @@ pub fn two_node_zone_wall_model(
     dt_s: f64,
     split_wall_input: bool,
 ) -> (StateSpaceModel, StateSpaceWiring, Vec<f64>) {
+    two_node_zone_wall_model_with_wall_capacitance(dt_s, split_wall_input, 500_000.0)
+}
+
+/// Same two-node model with a caller-selected wall capacitance, so a
+/// coarse-timestep design-day fixture with a large exterior surface keeps the
+/// explicit exterior exchange inside its stable region while steady-state
+/// sizing is unchanged.
+pub fn two_node_zone_wall_model_with_wall_capacitance(
+    dt_s: f64,
+    split_wall_input: bool,
+    c_wall: f64,
+) -> (StateSpaceModel, StateSpaceWiring, Vec<f64>) {
+    two_node_zone_wall_model_with_parameters(dt_s, split_wall_input, c_wall, 100.0)
+}
+
+/// Same two-node model with caller-selected wall capacitance and zone-wall
+/// conductance for fixtures whose exterior surface carries a large explicit
+/// live-convection exchange at coarse timesteps.
+pub fn two_node_zone_wall_model_with_parameters(
+    dt_s: f64,
+    split_wall_input: bool,
+    c_wall: f64,
+    g_zone_wall: f64,
+) -> (StateSpaceModel, StateSpaceWiring, Vec<f64>) {
     let c_zone = 200_000.0_f64;
-    let c_wall = 500_000.0_f64;
-    let g_zone_wall = 100.0_f64;
     let g_zone_out = 50.0_f64;
     let a_c = DMatrix::from_row_slice(
         2,
@@ -464,6 +486,14 @@ pub fn two_node_zone_wall_model(
     (model, wiring, vec![c_zone, c_wall])
 }
 
+/// Zone-to-wall conductance [W/K] of the opaque-surface design-day fixture.
+/// Large enough that the wall node tracks the zone target closely at the
+/// coarse 3600 s step, isolating the rad_frac current-divider split from the
+/// nonlinear skin convection response.
+pub const DESIGN_DAY_ZONE_WALL_CONDUCTANCE_W_K: f64 = 50_000.0;
+/// Wall-node capacitance [J/K] of the opaque-surface design-day fixture.
+pub const DESIGN_DAY_WALL_CAPACITANCE_J_K: f64 = 5_000_000.0;
+
 /// Builds the opaque-surface design-day fixture used by the design-day and
 /// DC-gain autosizing tests and the failed-step rollback tests.
 pub fn design_day_solver_with_opaque_surface(
@@ -504,7 +534,12 @@ pub fn design_day_solver_with_opaque_surface_layout(
     rad_res_k_w: f64,
     split_surface: bool,
 ) -> ThermalSolver {
-    let (model, wiring, _) = two_node_zone_wall_model(3600.0, split_surface);
+    let (model, wiring, _) = two_node_zone_wall_model_with_parameters(
+        3600.0,
+        split_surface,
+        DESIGN_DAY_WALL_CAPACITANCE_J_K,
+        DESIGN_DAY_ZONE_WALL_CONDUCTANCE_W_K,
+    );
     let mut env = design_day_env(21.0, -10.0, -10.0);
     env.time_res = chrono::Duration::seconds(3600);
     let config = ThermalSolverConfig {
@@ -527,11 +562,7 @@ pub fn design_day_solver_with_opaque_surface_layout(
                     },
                     local_wind_factor: 1.0,
                     roughness_factor: 1.67,
-                    baseline_conductance_w_k: if split_surface {
-                        100.0 * 5.0
-                    } else {
-                        200.0 * 5.0
-                    },
+                    baseline_conductance_w_k: 0.0,
                     absorptance,
                     boundary_category: Some(BoundaryCategory::Wall),
                     u_factor_w_m2_k: 0.0,

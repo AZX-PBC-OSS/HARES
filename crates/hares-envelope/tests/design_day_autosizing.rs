@@ -65,6 +65,8 @@ fn heating_design_day_applies_opaque_exterior_longwave() {
 /// Iterative exterior surfaces inject only their radiation fraction of
 /// absorbed solar during runtime stepping. Design-day sizing must use that
 /// same split rather than injecting the full irradiance into the RC node.
+/// The fixture holds the wall node close to the zone target so the rad_frac
+/// current-divider split is not confounded by the skin-convection response.
 #[test]
 fn cooling_design_day_scales_iterative_surface_solar_with_radiation_fraction() {
     let site = hares_envelope::thermal_solver::SiteLocation {
@@ -125,15 +127,32 @@ fn dc_gain_heating_autosize_converges_iterative_surface_without_solar() {
         let with_iterative_lwr =
             common::design_day_solver_with_opaque_surface_skin(Some(0.5), 0.0, 0.9, rad_res_k_w, 1)
                 .autosize_capacity(ZONE, 21.0, -10.0);
+        // Live zero-wind exterior convection is part of the exterior skin
+        // balance: TARP natural convection h = 1.31 * |T_skin - T_air|^(1/3)
+        // on this vertical wall (Walton 1983 NBSSIR 83-2655), with the
+        // baseline film conductance zero because the synthetic model carries
+        // no static exterior film.
+        let t_ext = -10.0;
+        let g_zone_wall = common::DESIGN_DAY_ZONE_WALL_CONDUCTANCE_W_K;
+        let convection_w = |skin_c: f64| {
+            let h_live = hares_physics::film_coefficients::tarp_h_natural(
+                90.0,
+                (skin_c - t_ext).abs(),
+                skin_c >= t_ext,
+            );
+            h_live * surface.area_m2 * (t_ext - skin_c)
+        };
         let wall_balance = |wall_c: f64| {
-            let initial_skin_c = 0.5 * wall_c + 0.5 * -10.0;
+            let initial_skin_c = 0.5 * wall_c + 0.5 * t_ext;
             let skin_c = if rad_res_k_w == 0.0 {
                 initial_skin_c
             } else {
                 let skin_balance = |skin_c: f64| {
                     skin_c
                         - initial_skin_c
-                        - hares_envelope::exterior_longwave_w(&surface, -10.0, -10.0, skin_c)
+                        - (hares_envelope::exterior_longwave_w(
+                            &surface, t_ext, t_ext, skin_c,
+                        ) + convection_w(skin_c))
                             * rad_res_k_w
                 };
                 let mut lower = -100.0;
@@ -148,8 +167,10 @@ fn dc_gain_heating_autosize_converges_iterative_surface_without_solar() {
                 }
                 0.5 * (lower + upper)
             };
-            let lwr_w = hares_envelope::exterior_longwave_w(&surface, -10.0, -10.0, skin_c);
-            100.0 * (21.0 - wall_c) + 0.5 * lwr_w
+            let exterior_w =
+                hares_envelope::exterior_longwave_w(&surface, t_ext, t_ext, skin_c)
+                    + convection_w(skin_c);
+            g_zone_wall * (21.0 - wall_c) + 0.5 * exterior_w
         };
         let mut lower = -10.0;
         let mut upper = 21.0;
@@ -162,7 +183,7 @@ fn dc_gain_heating_autosize_converges_iterative_surface_without_solar() {
             }
         }
         let wall_c = 0.5 * (lower + upper);
-        let expected_w = 100.0 * (21.0 - wall_c) + 50.0 * (21.0 - -10.0);
+        let expected_w = g_zone_wall * (21.0 - wall_c) + 50.0 * (21.0 - t_ext);
 
         assert!(
             with_iterative_lwr > without_lwr,
@@ -180,8 +201,9 @@ fn dc_gain_heating_autosize_converges_iterative_surface_without_solar() {
 
 /// Public DC-gain cooling autosizing must scale iterative opaque-surface solar
 /// injection by rad_frac rather than injecting full absorbed irradiance.
-/// Uses near-zero emissivity to isolate the solar current-divider split from
-/// nonlinear steady-state longwave reradiation on the insulated wall node.
+/// Uses near-zero emissivity and the high-conductance wall fixture to isolate
+/// the solar current-divider split from nonlinear longwave reradiation and
+/// skin-convection feedback on the insulated wall node.
 #[test]
 fn dc_gain_cooling_autosize_scales_iterative_surface_solar_with_radiation_fraction() {
     let site = hares_envelope::thermal_solver::SiteLocation {
@@ -422,7 +444,7 @@ fn design_day_autosizing_aligns_iterative_solar_slots_with_mismatched_window_reg
                         rad_res_k_w: 0.001,
                         local_wind_factor: 1.0,
                         roughness_factor: 1.67,
-                        baseline_conductance_w_k: 80.0 * 5.0,
+                        baseline_conductance_w_k: 0.0,
                         absorptance: 0.9,
                         boundary_category: Some(BoundaryCategory::Wall),
                         u_factor_w_m2_k: 0.0,
@@ -442,7 +464,7 @@ fn design_day_autosizing_aligns_iterative_solar_slots_with_mismatched_window_reg
                         rad_res_k_w: 0.001,
                         local_wind_factor: 1.0,
                         roughness_factor: 1.67,
-                        baseline_conductance_w_k: 80.0 * 5.0,
+                        baseline_conductance_w_k: 0.0,
                         absorptance: 0.9,
                         boundary_category: Some(BoundaryCategory::Roof),
                         u_factor_w_m2_k: 0.0,
