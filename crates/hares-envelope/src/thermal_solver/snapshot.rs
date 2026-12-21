@@ -127,12 +127,13 @@ pub struct ThermalSnapshot {
     /// nets this share out of its band-position duty.
     pub non_hvac_zone_input_w: Vec<(ZoneId, f64)>,
     /// Non-HVAC port-only input vector from the most recent prepare build,
-    /// one value per input column (W): the pre-prepare convective, radiant,
-    /// and shortwave port contributions less the HVAC categories. The
-    /// ideal-capacity solve adds the late-arrival delta to a prepared
-    /// background and nets the zone column's prepared plus late shares. The
-    /// non-port environmental injection is not serialized and is recomputed by
-    /// `prepare_inputs`.
+    /// or from a standalone integrate with no current prepare, one value per
+    /// input column (W): convective, radiant, and shortwave port contributions
+    /// less the HVAC categories. The ideal-capacity solve adds the late-arrival
+    /// delta to a prepared background and nets the zone column's prepared plus
+    /// late shares. A standalone integrated background carries its own vector
+    /// with a zero late delta. The non-port environmental injection is not
+    /// serialized and is recomputed by `prepare_inputs`.
     pub non_hvac_port_input_w: Vec<f64>,
     /// Late-arrival non-HVAC port input delta for the next step, one value
     /// per input column (W): the last integrate's port-only vector less that
@@ -144,8 +145,9 @@ pub struct ThermalSnapshot {
     /// delta. The ideal solve adds the delta only to a prepared background.
     pub last_inputs_are_integrated: bool,
     /// Whether `non_hvac_port_input_w` holds a committed prepare build. False
-    /// after a standalone integrate before any prepare, so its gains are not
-    /// re-estimated as late arrivals on the next prepare.
+    /// after a standalone integrate without a current prepare. Together with
+    /// the input phase, this prevents such an integrate from re-estimating its
+    /// gains as late arrivals on the next prepare.
     pub non_hvac_port_baseline_valid: bool,
     /// Runtime operable-window opening-fraction override applied in place of
     /// the policy's configured fraction while `Some`, as last set by

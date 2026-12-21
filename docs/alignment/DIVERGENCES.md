@@ -3783,9 +3783,9 @@ the references' differing scopes.
   Cases 600FF/900FF and the in-depth controls 195/395 stay bitwise unchanged.
   Annual 3600/900/300 s sweeps over the committed `600.toml` and `900.toml`
   fixtures (`duration = 31536000`, start `2024-01-01T00:00:00-07:00`,
-  release build) measure Case 600 heating `4799.57/4733.76/4729.54` kWh and
-  cooling `5896.65/6034.27/6071.06` kWh and Case 900 heating
-  `1969.53/1934.08/1927.22` kWh and cooling `2497.96/2535.44/2551.84` kWh,
+  release build) measure Case 600 heating `4731.26/4719.54/4726.87` kWh and
+  cooling `5941.88/6044.99/6073.13` kWh and Case 900 heating
+  `1949.73/1928.64/1926.12` kWh and cooling `2521.84/2542.61/2553.32` kWh,
   all within 3 percent of the 300 s limit. Reproduce the annual figures with
   `cargo test --release -p hares-core --test bestest timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep -- --exact --ignored --nocapture`;
   the annual check is ignored by default. Ten golden manifests re-capture
@@ -3796,7 +3796,9 @@ the references' differing scopes.
   the bits distinguishing prepared and integrated backgrounds and recording
   whether a prepared port baseline exists, advancing `CHECKPOINT_VERSION` from
   `37` to `40` (schema `7`/version `38` counted only the zone-column shares,
-  and schema `8`/version `39` added the vectors).
+  and schema `8`/version `39` added the vectors). Only an integrate immediately
+  after prepare differences against that baseline; a standalone integrate does
+  not reuse an older prepared baseline.
   The ideal controller's
   inclusive cooling bound carries a `1e-9 C` round-off slack so an exact
   landing does not fall into the mid-band heating target. The 13 Rust OCHRE

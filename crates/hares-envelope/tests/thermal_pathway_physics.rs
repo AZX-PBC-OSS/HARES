@@ -96,6 +96,24 @@ fn zone_temp(update: &hares_types::DomainUpdate) -> f64 {
         .1
 }
 
+fn solve_deliver_and_measure_single_zone(
+    solver: &mut ThermalSolver,
+    ports: &mut PortSlots,
+    env: &EnvironmentState,
+    out: &mut hares_types::DomainUpdate,
+    target_c: f64,
+) -> (f64, f64) {
+    let capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    let category = if capacity_w > 0.0 {
+        hares_types::ThermalCategory::HvacHeating
+    } else {
+        hares_types::ThermalCategory::HvacCooling
+    };
+    ports.thermal[0].add(capacity_w, 0.0, 0.0, category);
+    solver.integrate(ports, env, out).unwrap();
+    (capacity_w, zone_temp(out))
+}
+
 // ---------------------------------------------------------------------------
 // Test 1: Ground temperature drives slab correctly
 // ---------------------------------------------------------------------------
@@ -2308,17 +2326,14 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
     env_sunny.weather.solar_azimuth_deg = 180.0;
     solver.prepare_inputs(&ports, &env_sunny).unwrap();
     let target_c = 22.0;
-    let capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    let (capacity_w, actual_c) = solve_deliver_and_measure_single_zone(
+        &mut solver,
+        &mut ports,
+        &env_sunny,
+        &mut out,
+        target_c,
+    );
     assert!(capacity_w.is_finite() && capacity_w != 0.0);
-    let category = if capacity_w > 0.0 {
-        hares_types::ThermalCategory::HvacHeating
-    } else {
-        hares_types::ThermalCategory::HvacCooling
-    };
-    ports.thermal[0].add(capacity_w, 0.0, 0.0, category);
-
-    solver.integrate(&ports, &env_sunny, &mut out).unwrap();
-    let actual_c = zone_temp(&out);
     // The ScriptF interior longwave pass is a warm-started fixed-point loop
     // that legitimately advances between the prepare and integrate builds, so
     // its zone-column air fraction differs by round-off; the bound tolerates
@@ -2349,16 +2364,14 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
     ramp_ports.thermal[0].radiant_gain_w = 400.0;
     ramp_ports.thermal[0].shortwave_gain_w = 200.0;
     solver.prepare_inputs(&ramp_ports, &env_sunny).unwrap();
-    let ramp_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    let (ramp_capacity_w, ramp_actual_c) = solve_deliver_and_measure_single_zone(
+        &mut solver,
+        &mut ramp_ports,
+        &env_sunny,
+        &mut out,
+        target_c,
+    );
     assert!(ramp_capacity_w.is_finite() && ramp_capacity_w != 0.0);
-    let ramp_category = if ramp_capacity_w > 0.0 {
-        hares_types::ThermalCategory::HvacHeating
-    } else {
-        hares_types::ThermalCategory::HvacCooling
-    };
-    ramp_ports.thermal[0].add(ramp_capacity_w, 0.0, 0.0, ramp_category);
-    solver.integrate(&ramp_ports, &env_sunny, &mut out).unwrap();
-    let ramp_actual_c = zone_temp(&out);
     assert!(
         (ramp_actual_c - target_c).abs() < 1e-6,
         "ideal capacity must net current convective, radiant, and shortwave gains: \
@@ -2402,17 +2415,15 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
     solver
         .prepare_inputs(&pre_prepare_ports, &env_sunny)
         .unwrap();
-    let late_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
-    assert!(late_capacity_w.is_finite() && late_capacity_w != 0.0);
-    let late_category = if late_capacity_w > 0.0 {
-        hares_types::ThermalCategory::HvacHeating
-    } else {
-        hares_types::ThermalCategory::HvacCooling
-    };
     let late_without_hvac = late_ports.clone();
-    late_ports.thermal[0].add(late_capacity_w, 0.0, 0.0, late_category);
-    solver.integrate(&late_ports, &env_sunny, &mut out).unwrap();
-    let late_actual_c = zone_temp(&out);
+    let (late_capacity_w, late_actual_c) = solve_deliver_and_measure_single_zone(
+        &mut solver,
+        &mut late_ports,
+        &env_sunny,
+        &mut out,
+        target_c,
+    );
+    assert!(late_capacity_w.is_finite() && late_capacity_w != 0.0);
     assert!(
         (late_actual_c - target_c).abs() < 1e-6,
         "ideal capacity must net convective, radiant, and shortwave equipment gains \
@@ -2423,16 +2434,14 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
     // The public solve also supports the window between integrate and the
     // next prepare. Its background already contains the late surface gains,
     // so adding their estimate again must not distort the hold capacity.
-    let hold_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
-    let hold_category = if hold_capacity_w > 0.0 {
-        hares_types::ThermalCategory::HvacHeating
-    } else {
-        hares_types::ThermalCategory::HvacCooling
-    };
     let mut hold_ports = late_without_hvac;
-    hold_ports.thermal[0].add(hold_capacity_w, 0.0, 0.0, hold_category);
-    solver.integrate(&hold_ports, &env_sunny, &mut out).unwrap();
-    let hold_actual_c = zone_temp(&out);
+    let (hold_capacity_w, hold_actual_c) = solve_deliver_and_measure_single_zone(
+        &mut solver,
+        &mut hold_ports,
+        &env_sunny,
+        &mut out,
+        target_c,
+    );
     assert!(
         (hold_actual_c - target_c).abs() < 1e-6,
         "a post-integrate solve must hold the target without counting late surface \
@@ -2467,26 +2476,62 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
     direct_solver
         .integrate(&pre_prepare_ports, &env_sunny, &mut out)
         .unwrap();
+    let mut standalone_ports = pre_prepare_ports.clone();
+    let (standalone_capacity_w, standalone_actual_c) = solve_deliver_and_measure_single_zone(
+        &mut direct_solver,
+        &mut standalone_ports,
+        &env_sunny,
+        &mut out,
+        target_c,
+    );
+    assert!(
+        (standalone_actual_c - target_c).abs() < 1e-6,
+        "a solve using a standalone integrated background must net that step's gains: \
+         target={target_c}, actual={standalone_actual_c}, capacity={standalone_capacity_w}"
+    );
     direct_solver
         .prepare_inputs(&pre_prepare_ports, &env_sunny)
         .unwrap();
-    let direct_capacity_w = direct_solver.solve_ideal_capacity_for_target(ZONE, target_c);
-    let direct_category = if direct_capacity_w > 0.0 {
-        hares_types::ThermalCategory::HvacHeating
-    } else {
-        hares_types::ThermalCategory::HvacCooling
-    };
     let mut direct_ports = pre_prepare_ports.clone();
-    direct_ports.thermal[0].add(direct_capacity_w, 0.0, 0.0, direct_category);
-    direct_solver
-        .integrate(&direct_ports, &env_sunny, &mut out)
-        .unwrap();
-    let direct_actual_c = zone_temp(&out);
+    let (direct_capacity_w, direct_actual_c) = solve_deliver_and_measure_single_zone(
+        &mut direct_solver,
+        &mut direct_ports,
+        &env_sunny,
+        &mut out,
+        target_c,
+    );
     assert!(
         (direct_actual_c - target_c).abs() < 1e-6,
         "gains from a direct integrate must not become late arrivals after the next \
          prepare: target={target_c}, actual={direct_actual_c}, \
          capacity={direct_capacity_w}"
+    );
+
+    // A direct integrate after an earlier prepare must not difference new
+    // gains against that stale baseline. The next prepare sees all of these
+    // gains itself, so none of them is a late arrival.
+    let mut changed_ports = pre_prepare_ports.clone();
+    changed_ports.thermal[0].add(250.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+    changed_ports.thermal[0].radiant_gain_w += 90.0;
+    changed_ports.thermal[0].shortwave_gain_w += 30.0;
+    direct_solver
+        .integrate(&changed_ports, &env_sunny, &mut out)
+        .unwrap();
+    direct_solver
+        .prepare_inputs(&changed_ports, &env_sunny)
+        .unwrap();
+    let (changed_capacity_w, changed_actual_c) = solve_deliver_and_measure_single_zone(
+        &mut direct_solver,
+        &mut changed_ports,
+        &env_sunny,
+        &mut out,
+        target_c,
+    );
+    assert!(
+        (changed_actual_c - target_c).abs() < 1e-6,
+        "a direct integrate must not carry a stale prepared baseline into the next \
+         solve: target={target_c}, actual={changed_actual_c}, \
+         capacity={changed_capacity_w}"
     );
 }
 

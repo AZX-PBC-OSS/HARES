@@ -592,8 +592,10 @@ on the one-step target as well as prepared gains do. The late delta is added
 only to a prepared background; an integrated background already contains it.
 The snapshot serializes both vectors, that input phase, and whether a
 prepared port baseline exists (schema 9) for bitwise restore; a standalone
-integrate before any prepare does not donate its gains as late arrivals to
-the next prepare's solve.
+integrate without an immediately preceding prepare does not donate its gains
+as late arrivals to the next prepare's solve or reuse an older baseline. It
+publishes the integrated port vector with a zero late delta, so an ideal solve
+before the next prepare nets the gains already present in that background.
 
 `solve_ideal_capacity_for_target()` is called during the step's equipment
 phase. With `prepare_inputs()` already run, it reads the current step's

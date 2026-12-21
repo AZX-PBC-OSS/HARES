@@ -744,10 +744,13 @@ pub struct ThermalSolver {
     /// against it at integrate to derive the late-arrival input vector.
     non_hvac_port_input_buf: DVector<f64>,
     /// Non-HVAC port-only input vector of the most recent committed prepare
-    /// build. `solve_ideal_capacity_for_target` adds the previous integrate's
+    /// build, or of a standalone integrate that had no current prepare.
+    /// `solve_ideal_capacity_for_target` adds the previous integrate's
     /// late-arrival delta to this step's background and subtracts the zone
     /// column's prepared plus late shares, so current pre-prepare gains and
     /// the previous step's post-prepare equipment gains both reach the target.
+    /// A standalone integrate publishes its integrated vector with a zero late
+    /// delta, keeping an immediate solve's netting aligned with its background.
     /// Serialized in the thermal snapshot for bitwise restore.
     non_hvac_port_input_w: DVector<f64>,
     /// Late-arrival non-HVAC port input vector for the current step [per
@@ -765,10 +768,11 @@ pub struct ThermalSolver {
     /// immediately after restore uses the same background as the source.
     last_inputs_are_integrated: bool,
     /// Whether `non_hvac_port_input_w` holds a committed prepare build rather
-    /// than its initial zeros. A standalone integrate before any prepare has
-    /// no prepared baseline to difference against, so its non-HVAC gains are
-    /// not late arrivals for the next prepare's solve. Serialized alongside
-    /// the phase for bitwise restore.
+    /// than its initial zeros. Together with the input phase, this restricts
+    /// late-arrival estimation to an integrate immediately after prepare.
+    /// A standalone integrate before any prepare or after an integrated step
+    /// has no current baseline, so its gains are not late arrivals for the
+    /// next prepare's solve. Serialized alongside the phase for bitwise restore.
     non_hvac_port_baseline_valid: bool,
     /// Solver-owned copy of the ideal-capacity solve background, with the late
     /// non-HVAC port delta added only after prepare; sized to the input

@@ -924,10 +924,10 @@ impl ThermalSolver {
     /// categories) plus the previous integrate's late-arrival delta for
     /// equipment gains deposited after prepare, including late radiant and
     /// shortwave surface injections. The late delta augments a prepared
-    /// background only; an integrated background already contains it, and a
-    /// standalone integrate before any prepare publishes no delta. The
-    /// dispatcher hands the returned HVAC share to equipment that delivers
-    /// exactly it (OCHRE's contract,
+    /// background only; an integrated background already contains it. A
+    /// standalone integrate without an immediately preceding prepare publishes
+    /// no delta. The dispatcher hands the returned HVAC share to equipment that
+    /// delivers exactly it (OCHRE's contract,
     /// HVAC.py:424 "h_desired should be equal to self.delivered_heat"), so
     /// delivering that share with the other gains and stepping lands the zone
     /// on the target for prepared and late gains alike.
@@ -3142,15 +3142,22 @@ impl ThermalSolver {
         // minus this step's prepared vector, across every input column. The
         // prepared vector is left in place, so after integrate the two sum to
         // the integrated non-HVAC port injection. A standalone integrate
-        // before any prepare has no prepared baseline; its gains are part of
-        // the integrated input, not late arrivals to estimate again.
-        if self.non_hvac_port_baseline_valid {
+        // without an immediately preceding prepare has no current baseline;
+        // its gains are part of the integrated input, not late arrivals to
+        // estimate again. Publish that integrated port vector so an ideal solve
+        // before the next prepare nets the same gains its background contains.
+        // The phase check also prevents a direct integrate after an earlier
+        // step from differencing against that stale prepare.
+        if self.non_hvac_port_baseline_valid && !self.last_inputs_are_integrated {
             for i in 0..self.late_non_hvac_port_input_delta.len() {
                 self.late_non_hvac_port_input_delta[i] =
                     self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
             }
         } else {
             self.late_non_hvac_port_input_delta.fill(0.0);
+            self.non_hvac_port_input_w
+                .copy_from(&self.non_hvac_port_input_buf);
+            self.non_hvac_port_baseline_valid = false;
         }
         self.last_inputs_are_integrated = true;
 

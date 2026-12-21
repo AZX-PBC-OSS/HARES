@@ -2103,7 +2103,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   port input vector, late-arrival delta, whether the background already
   contains that delta, and whether a prepared baseline exists, and
   `CHECKPOINT_VERSION` moves from `37` to `40`
-  (from `5` and `36` before this release's changes). Ten
+  (from `5` and `36` before this release's changes). Only an integrate
+  immediately after prepare differences against that baseline; standalone
+  integration does not reuse an older prepared baseline. Ten
   golden manifests re-captured cleanly with `git_dirty=false` under their
   own lanes (`-F dst` selects only `full_year_900s_dst`):
   `consumer_shape_900s` (heating 2634.7030 to 2592.9814 kWh, cooling

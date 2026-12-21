@@ -6155,9 +6155,12 @@ target just as the zone-column terms do. The previous integrate's
 convective-only map stays the cycling-duty input (`netted_cycling_duty`).
 `ThermalSnapshot` schema `9` serializes both vectors, whether the
 background is integrated, and whether a prepared port baseline exists, so a
-checkpoint preserves the solve phase and a standalone integrate before any
-prepare cannot donate its gains as late arrivals to the next prepare; the
-step-scoped non-port environmental injection is still recomputed from the
+checkpoint preserves the solve phase and a standalone integrate without an
+immediately preceding prepare cannot donate its gains as late arrivals to the
+next prepare or reuse an older prepared baseline. Standalone integration
+publishes its integrated port vector with a zero late delta, so an ideal solve
+before the next prepare nets the same gains as its background. The step-scoped
+non-port environmental injection is still recomputed from the
 step environment, so `restore_state` clears it and a standalone caller must
 call `prepare_inputs` before an ideal-capacity solve (`Dwelling` resume
 always does). `THERMAL_SNAPSHOT_SCHEMA_VERSION` advances from `6` to `9` and
