@@ -402,6 +402,7 @@ fn missing_setpoints_resolve_to_the_default_profile_source() {
         source_step_secs: 60,
         column_aggregations: vec![ColumnAggregation::Mean],
         timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+        column_lifecycle: Default::default(),
     };
     let defaults_dir = repo_root().join("python/hares/defaults");
     let mut warnings: Vec<Warning> = Vec::new();

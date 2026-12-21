@@ -420,6 +420,12 @@ fn diversify_generated_schedule(
 }
 
 impl DwellingBlueprintBuilder {
+    /// The parsed building this builder mutates equipment for.
+    #[must_use]
+    pub fn building(&self) -> &hares_input::Building {
+        &self.building
+    }
+
     /// Assemble the builder over handles parsed once and shared across
     /// blueprints: parses nothing, resolves the site and the equipment
     /// from the handles once.

@@ -815,6 +815,7 @@ fn leap_year_schedule_flags_mar_1_and_dec_31_on_their_own_days() {
         source_step_secs: 3600,
         column_aggregations: vec![hares_input::ColumnAggregation::Mean],
         timestamp_origin: hares_input::ScheduleTimestampOrigin::SyntheticAnnual,
+        column_lifecycle: Default::default(),
     };
 
     let periods = vec![

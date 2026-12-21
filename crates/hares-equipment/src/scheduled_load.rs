@@ -417,6 +417,17 @@ impl ScheduledLoad {
 }
 
 impl Equipment for ScheduledLoad {
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        let mut sources = [Some(&mut self.power_source), self.gas_source.as_mut()];
+        Ok(crate::schedule_helpers::remap_schedule_sources(
+            &mut sources,
+            remaps,
+        ))
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The schedule sources at their seeds and cursors: the production
         // phase reads them from the construction position, whatever the

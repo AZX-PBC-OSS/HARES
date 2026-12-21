@@ -371,6 +371,17 @@ impl PartialEq for StochasticState {
     }
 }
 
+/// One schedule-column index move applied when retained equipment rejoins a
+/// dwelling: the old index is replaced by the new index in every schedule
+/// source the equipment holds. Named fields keep the direction unambiguous.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduleColumnRemap {
+    /// The column index the equipment was configured with.
+    pub from: usize,
+    /// The column index now carrying the same source data.
+    pub to: usize,
+}
+
 /// A lazily-evaluated source for schedule values.
 #[non_exhaustive]
 #[derive(Clone, Debug)]

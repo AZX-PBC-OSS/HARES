@@ -240,6 +240,14 @@ impl Equipment for HpCooler {
         self.compressor_pair_id.as_deref()
     }
 
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        self.inner.shared_design_airflow_m3_s()
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.inner.set_shared_design_airflow_m3_s(airflow_m3_s);
+    }
+
     fn last_compressor_rtf(&self) -> f64 {
         self.inner.last_cooling_rtf()
     }
@@ -634,6 +642,14 @@ impl GshpCooler {
 }
 
 impl Equipment for GshpCooler {
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        self.inner.shared_design_airflow_m3_s()
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.inner.set_shared_design_airflow_m3_s(airflow_m3_s);
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
     }
@@ -1207,6 +1223,14 @@ impl WshpCooler {
 }
 
 impl Equipment for WshpCooler {
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        self.inner.shared_design_airflow_m3_s()
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.inner.set_shared_design_airflow_m3_s(airflow_m3_s);
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
     }

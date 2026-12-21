@@ -269,6 +269,16 @@ impl ElectricFurnace {
 }
 
 impl Equipment for ElectricFurnace {
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        Some(self.hvac.config.design_airflow_m3_s)
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.hvac.config.design_airflow_m3_s = airflow_m3_s;
+        let rated_airflow_m3_s = self.rated_capacity_w * self.hvac.config.airflow_m3_s_per_w;
+        self.fan_power_w = self.hvac.fan_power_w(rated_airflow_m3_s);
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.hvac.hvac_load_fraction()
     }
@@ -1212,6 +1222,16 @@ impl GasFurnace {
 }
 
 impl Equipment for GasFurnace {
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        Some(self.hvac.config.design_airflow_m3_s)
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.hvac.config.design_airflow_m3_s = airflow_m3_s;
+        let rated_airflow_m3_s = self.rated_capacity_w * self.hvac.config.airflow_m3_s_per_w;
+        self.fan_power_w = self.hvac.fan_power_w(rated_airflow_m3_s);
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.hvac.hvac_load_fraction()
     }

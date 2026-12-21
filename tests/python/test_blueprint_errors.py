@@ -273,11 +273,13 @@ def test_add_equipment_rejects_unsupported_type():
     """Passing an arbitrary object to add_equipment raises ValueError."""
     bp = _make_blueprint()
     with pytest.raises(ValueError, match="must be a typed"):
-        bp.add_equipment("not an equipment object")
+        bp.add_equipment(
+            "not an equipment object"  # pyright: ignore[reportArgumentType]  # runtime refusal check
+        )
     with pytest.raises(ValueError, match="must be a typed"):
-        bp.add_equipment(42)
+        bp.add_equipment(42)  # pyright: ignore[reportArgumentType]  # runtime refusal check
     with pytest.raises(ValueError, match="must be a typed"):
-        bp.add_equipment(object())
+        bp.add_equipment(object())  # pyright: ignore[reportArgumentType]  # runtime refusal check
 
 
 def test_duplicate_equipment_name_rejected():

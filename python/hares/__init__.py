@@ -211,6 +211,39 @@ from ._hares_types import (
     ZipOverride,
 )
 
+type BlueprintEquipmentInput = (
+    GasFurnace
+    | ElectricFurnace
+    | AirConditioner
+    | RoomAC
+    | ASHPHeater
+    | ASHPCooler
+    | MSHPHeater
+    | MSHPCooler
+    | GSHPHeater
+    | GSHPCooler
+    | IdealHVAC
+    | ElectricBaseboard
+    | GasBoiler
+    | ElectricBoiler
+    | GasWaterHeater
+    | ElectricResistanceWH
+    | HeatPumpWH
+    | TanklessWaterHeater
+    | IndirectTank
+    | CookingRange
+    | ClothesDryer
+)
+
+type EquipmentInput = (
+    BlueprintEquipmentInput
+    | Battery
+    | PV
+    | EV
+    | ProtocolBridge
+    | CustomEquipment
+)
+
 __all__ = [
     "EV",
     "PV",
@@ -227,6 +260,7 @@ __all__ = [
     "BatteryChemistry",
     "BatteryProductId",
     "BillingPeriodSummary",
+    "BlueprintEquipmentInput",
     "BmsAction",
     "BmsMode",
     "BmsScheduleWindow",
@@ -277,6 +311,7 @@ __all__ = [
     "EnvironmentView",
     "EquipmentDescriptor",
     "EquipmentInitContext",
+    "EquipmentInput",
     "EquipmentProvenance",
     "EvArchetypeId",
     "EvConnectionState",

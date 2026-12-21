@@ -1,0 +1,1572 @@
+//! Spec-backed live equipment additions and replacements.
+//!
+//! A live `Dwelling` accepts any typed [`EquipmentSpec`] through one
+//! transactional preparation pipeline: spec normalization, DX resolution,
+//! live fluid-loop allocation, live-building autosizing, staged schedule
+//! injection, dwelling-assigned identity, equipment construction and `init`,
+//! port validation, and roster planning. Every fallible step runs before any
+//! live state is mutated; on failure the candidate is rejected with its
+//! drained warnings and the dwelling is bitwise unchanged. On success the
+//! equipment, its resolved entry and setpoint provenance, its post-autosize
+//! `HvacStageTable`, its `setpoints_reconciled` entry, its built-in actors
+//! and the staged schedule install together.
+
+use std::collections::{HashMap, HashSet};
+
+use hares_equipment::{DetachedEquipment, Equipment, EquipmentRegistry, SetpointReconciliation};
+use hares_input::hpxml::equipment::{
+    ExplicitEquipmentId, explicit_equipment_id, set_spec_equipment_id,
+};
+use hares_input::schedule_resolve::{
+    LiveScheduleInjectionContext, inject_schedule_into_live_spec, is_water_heater_equipment,
+    referenced_schedule_column_indices,
+};
+use hares_input::{
+    DetachedScheduleColumn, EquipmentSpec, HvacStageTable, ScheduleColumnLease,
+    ScheduleColumnLeaseGuard, ScheduleInjectionContext, ScheduleTimeSeries, SetpointSource,
+    ceiling_fan_months_from_monthly_dry_bulb,
+};
+use hares_types::rng::RngStream;
+use hares_types::{EndUse, EquipmentId, HaresError, LoopId, ScheduleColumnRemap, Warning, ZoneId};
+use serde_json::{Map, Value};
+
+use crate::resolved::ResolvedEquipment;
+
+use super::conversions;
+use super::{Dwelling, Result};
+
+fn wet_appliance_class(name: &str) -> Option<&'static str> {
+    ["Clothes Washer", "Dishwasher"]
+        .into_iter()
+        .find(|class| name == *class)
+}
+
+/// Retires the schedule-managed derived columns exclusively owned by
+/// `removed_specs`, leaving base columns and columns still referenced by
+/// `protected_specs` untouched.
+///
+/// The retired slots go onto the schedule's free list (or are trimmed when
+/// trailing), so a replacement's schedule injection reuses the evictee's
+/// column indices instead of appending another generation, while every
+/// surviving `ColumnRef` keeps its index.
+pub(super) fn retire_live_spec_derived_columns(
+    schedule: &mut ScheduleTimeSeries,
+    removed_specs: &[&EquipmentSpec],
+    protected_specs: &[&EquipmentSpec],
+) {
+    if removed_specs.is_empty() {
+        return;
+    }
+    let protected: HashSet<usize> = protected_specs
+        .iter()
+        .flat_map(|spec| referenced_schedule_column_indices(spec))
+        .collect();
+    let removed: HashSet<usize> = removed_specs
+        .iter()
+        .flat_map(|spec| referenced_schedule_column_indices(spec))
+        .collect();
+    for index in removed {
+        if protected.contains(&index) {
+            continue;
+        }
+        schedule.retire_derived_column(index);
+    }
+}
+
+/// Schedule-derived data carried with returned equipment across remove/re-add
+/// and spec replacement. The optional lease guard keeps reserved original
+/// indices unavailable while the box exists; `columns` restores the saved
+/// values, and `spec` restores the live-spec provenance at its new indices.
+pub(super) struct DetachedScheduleAttachment {
+    pub(super) spec: EquipmentSpec,
+    pub(super) columns: Vec<DetachedScheduleColumn>,
+    pub(super) lease_guard: Option<ScheduleColumnLeaseGuard>,
+}
+
+/// Schedule-owned state staged for a detached equipment box rejoining through
+/// the trait-object entrance. `schedule` is `None` for a spec-only attachment
+/// carrying no derived columns.
+pub(super) struct StagedDetachedSchedule {
+    pub(super) schedule: Option<ScheduleTimeSeries>,
+    pub(super) spec: EquipmentSpec,
+    pub(super) remaps: Vec<ScheduleColumnRemap>,
+    pub(super) _lease_guard: Option<ScheduleColumnLeaseGuard>,
+}
+
+/// Staged generic-replacement schedule work: the new schedule and the old
+/// box's detached state, plus any restored candidate attachment's spec and
+/// lease guard held until commit.
+pub(super) struct StagedRosterReplace {
+    pub(super) schedule: ScheduleTimeSeries,
+    pub(super) evicted_attachment: Option<DetachedScheduleAttachment>,
+    pub(super) candidate_spec: Option<EquipmentSpec>,
+    pub(super) _lease_guard: Option<ScheduleColumnLeaseGuard>,
+}
+
+/// The result of restoring a detached attachment into an already-staged
+/// schedule.
+pub(super) struct RestoredDetachedSchedule {
+    pub(super) spec: EquipmentSpec,
+    pub(super) remaps: Vec<ScheduleColumnRemap>,
+    pub(super) lease_guard: Option<ScheduleColumnLeaseGuard>,
+}
+
+pub(super) fn is_water_heater_spec(spec: &EquipmentSpec) -> bool {
+    is_water_heater_equipment(&spec.name)
+}
+
+pub(super) fn is_wet_appliance_spec(spec: &EquipmentSpec) -> bool {
+    wet_appliance_class(&spec.name).is_some()
+}
+
+pub(super) fn is_wet_appliance_name(name: &str) -> bool {
+    wet_appliance_class(name).is_some()
+}
+
+fn managed_derived_column_indices(
+    schedule: &ScheduleTimeSeries,
+    spec: &EquipmentSpec,
+) -> Vec<usize> {
+    referenced_schedule_column_indices(spec)
+        .into_iter()
+        .filter(|index| schedule.is_managed_derived_column(*index))
+        .collect()
+}
+
+/// Detach the derived columns exclusively owned by `spec` and copy columns
+/// shared with surviving specs, so every returned box retains all of its
+/// schedule data. With `reserve_slots`, exclusively owned original indices
+/// stay reserved until the returned box is dropped or rejoins; without it,
+/// those slots are immediately reusable by a replacement candidate and the
+/// old box relocates if it later returns. Shared originals stay live for
+/// their surviving referrers and need no reservation.
+pub(super) fn detach_live_spec_derived_columns_for_handoff(
+    schedule: &mut ScheduleTimeSeries,
+    spec: EquipmentSpec,
+    protected_specs: &[&EquipmentSpec],
+    reserve_slots: bool,
+) -> DetachedScheduleAttachment {
+    let protected: HashSet<usize> = protected_specs
+        .iter()
+        .flat_map(|spec| referenced_schedule_column_indices(spec))
+        .collect();
+    let indices = managed_derived_column_indices(schedule, &spec);
+    let exclusive_count = indices
+        .iter()
+        .filter(|index| !protected.contains(index))
+        .count();
+    let lease = if reserve_slots && exclusive_count > 0 {
+        let lease = ScheduleColumnLease::new();
+        let guard = lease.guard();
+        Some((lease, guard))
+    } else {
+        None
+    };
+    let mut columns = Vec::with_capacity(indices.len());
+    for index in indices {
+        let detached = if protected.contains(&index) {
+            schedule.copy_derived_column(index)
+        } else {
+            match &lease {
+                Some((lease, _)) => schedule.detach_derived_column(index, lease),
+                None => schedule.take_derived_column(index),
+            }
+        };
+        if let Some(column) = detached {
+            columns.push(column);
+        }
+    }
+    DetachedScheduleAttachment {
+        spec,
+        columns,
+        lease_guard: lease.map(|(_, guard)| guard),
+    }
+}
+
+/// Wrap a returned equipment box with its detached schedule state, reusing an
+/// existing wrapper when the box rejoins and is removed again.
+pub(super) fn attach_detached_schedule(
+    mut equipment: Box<dyn Equipment>,
+    attachment: DetachedScheduleAttachment,
+) -> Box<dyn Equipment> {
+    if let Some(wrapper) = equipment.as_detached_equipment_mut() {
+        wrapper.set_attachment(Box::new(attachment));
+        equipment
+    } else {
+        Box::new(DetachedEquipment::new(equipment, Box::new(attachment)))
+    }
+}
+
+/// Take and downcast the detached schedule attachment from a rejoining
+/// equipment box, leaving its behavior untouched if none is present.
+pub(super) fn take_detached_schedule_attachment(
+    equipment: &mut Box<dyn Equipment>,
+) -> Result<Option<DetachedScheduleAttachment>> {
+    let name = equipment.descriptor().name.clone();
+    let Some(wrapper) = equipment.as_detached_equipment_mut() else {
+        return Ok(None);
+    };
+    let Some(attachment) = wrapper.take_attachment() else {
+        return Ok(None);
+    };
+    match attachment.downcast::<DetachedScheduleAttachment>() {
+        Ok(attachment) => Ok(Some(*attachment)),
+        Err(_) => Err(HaresError::Equipment(format!(
+            "equipment '{name}' carries an unrecognized retained roster attachment"
+        ))),
+    }
+}
+
+/// Restore detached derived columns into `schedule` and remap the attached
+/// spec's column references. The caller supplies a staged schedule so a
+/// failure leaves the live schedule untouched.
+pub(super) fn restore_detached_schedule_into(
+    schedule: &mut ScheduleTimeSeries,
+    attachment: DetachedScheduleAttachment,
+) -> Result<RestoredDetachedSchedule> {
+    let DetachedScheduleAttachment {
+        mut spec,
+        columns,
+        lease_guard,
+    } = attachment;
+    let mut remaps = Vec::new();
+    for detached in columns {
+        let original = detached.col_idx();
+        let restored = schedule.restore_detached_column(detached).map_err(|err| {
+            HaresError::Equipment(format!(
+                "restoring equipment '{}' schedule columns: {err}",
+                spec.name
+            ))
+        })?;
+        if original != restored {
+            remaps.push(ScheduleColumnRemap {
+                from: original,
+                to: restored,
+            });
+        }
+    }
+    hares_input::remap_schedule_column_indices(&mut spec, &remaps);
+    Ok(RestoredDetachedSchedule {
+        spec,
+        remaps,
+        lease_guard,
+    })
+}
+
+/// Restore detached derived columns into a staged copy of the live schedule
+/// and remap the attached spec's column references. Returns the staged
+/// schedule only when columns changed; the caller installs it transactionally
+/// on success.
+pub(super) fn stage_detached_schedule(
+    live_schedule: &ScheduleTimeSeries,
+    attachment: DetachedScheduleAttachment,
+) -> Result<StagedDetachedSchedule> {
+    if attachment.columns.is_empty() {
+        return Ok(StagedDetachedSchedule {
+            schedule: None,
+            spec: attachment.spec,
+            remaps: Vec::new(),
+            _lease_guard: attachment.lease_guard,
+        });
+    }
+    let mut staged = live_schedule.clone();
+    let restored = restore_detached_schedule_into(&mut staged, attachment)?;
+    Ok(StagedDetachedSchedule {
+        schedule: Some(staged),
+        spec: restored.spec,
+        remaps: restored.remaps,
+        _lease_guard: restored.lease_guard,
+    })
+}
+
+/// One surviving forced-air unit whose shared blower design airflow changes
+/// when the candidate joins or replaces its pair member.
+struct SharedAirflowUpdate {
+    equipment_index: usize,
+    design_airflow_m3_s: f64,
+}
+
+/// A surviving forced-air spec/config pair in the prospective airflow
+/// resolution, carrying the indices needed to write back the resolved value.
+struct AirflowSurvivor {
+    config_index: usize,
+    equipment_index: usize,
+}
+
+/// The fully prepared candidate, ready to commit as one roster change.
+struct PreparedLiveSpec {
+    equipment: Box<dyn Equipment>,
+    /// The candidate's final effective spec (post autosize, schedule
+    /// injection, identity assignment, and PV roof attachment). Kept aligned
+    /// with the live roster for later roster-wide schedule and blower
+    /// reconciliation.
+    spec: EquipmentSpec,
+    schedule: hares_input::ScheduleTimeSeries,
+    /// Existing forced-air units whose shared blower design airflow changes
+    /// when this candidate joins/replaces, applied in place at commit while
+    /// preserving their dynamic state.
+    shared_airflow_updates: Vec<SharedAirflowUpdate>,
+    next_equipment_id: u32,
+    stage_table: Option<HvacStageTable>,
+    heating_setpoint: Option<SetpointSource>,
+    cooling_setpoint: Option<SetpointSource>,
+    setpoints_reconciled: Option<Vec<SetpointReconciliation>>,
+    /// Detached schedule ownership of the equipment this spec replaces,
+    /// attached to the returned box at commit.
+    detached_evicted: Option<DetachedScheduleAttachment>,
+    warnings: Vec<Warning>,
+}
+
+/// Rejects a candidate with the reason and every warning the candidate raised
+/// before the failure (staged resolution/schedule warnings plus the
+/// equipment's own drained `init` warnings). Mirrors the roster entrances'
+/// `RejectedEquipment` contract.
+fn reject_live_spec(
+    err: HaresError,
+    candidate: Option<&mut dyn Equipment>,
+    staged: &mut Vec<Warning>,
+) -> HaresError {
+    if let Some(eq) = candidate {
+        eq.drain_warnings(staged);
+    }
+    HaresError::RejectedEquipment {
+        reason: Box::new(err),
+        warnings: staged.iter().map(Warning::to_string).collect(),
+    }
+}
+
+/// Wraps an equipment `init` failure the way assembly does, keeping a typed
+/// invalid-parameter error as its own cause and adding operation context to
+/// the rest.
+fn wrap_init_error(name: &str, err: HaresError) -> HaresError {
+    match err {
+        err @ HaresError::InvalidEquipmentParameter { .. } => err,
+        err => HaresError::Equipment(format!("equipment '{name}' init failed: {err}")),
+    }
+}
+
+impl Dwelling {
+    /// Adds an equipment spec to the live dwelling through the shared
+    /// spec-backed preparation pipeline: DX resolution, live-building
+    /// autosizing, loop allocation over the live fluid declarations, staged
+    /// schedule injection, dwelling-assigned never-reused identity,
+    /// `initialize_equipment` with the live electrical service, port
+    /// validation, and transactional roster planning.
+    ///
+    /// The returned equipment is discoverable through
+    /// [`Self::equipment`], its resolved parameters and setpoint provenance
+    /// through [`Self::resolved_model`], and its post-autosize stage table
+    /// through [`Self::hvac_stage_table`].
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::RejectedEquipment`] carrying the candidate's drained
+    /// warnings when validation, resolution, autosizing, loop allocation,
+    /// schedule injection, RNG-stream allocation, `init`, or roster planning
+    /// fails; the dwelling is unchanged in that case.
+    pub fn add_equipment_spec(&mut self, spec: EquipmentSpec) -> Result<()> {
+        let display_name = spec.effective_instance_name().to_string();
+        if self
+            .equipment
+            .iter()
+            .any(|eq| eq.descriptor().name == display_name)
+        {
+            return Err(HaresError::RejectedEquipment {
+                reason: Box::new(HaresError::Equipment(format!(
+                    "duplicate equipment name '{display_name}' is not allowed"
+                ))),
+                warnings: Vec::new(),
+            });
+        }
+        let prepared = self.prepare_live_spec(spec, None)?;
+        let planned = self.plan_spec_add(&prepared);
+        let (change, plan) = match planned {
+            Ok(value) => value,
+            Err(err) => {
+                let mut prepared = prepared;
+                let mut warnings = std::mem::take(&mut prepared.warnings);
+                return Err(reject_live_spec(
+                    err,
+                    Some(prepared.equipment.as_mut()),
+                    &mut warnings,
+                ));
+            }
+        };
+        self.commit_spec_add(prepared, change, plan);
+        Ok(())
+    }
+
+    /// Replaces the equipment named `name` with a fresh spec-backed unit
+    /// prepared by the same transactional pipeline as
+    /// [`Self::add_equipment_spec`], returning the evicted equipment.
+    ///
+    /// Replacement uses `Fresh` semantics (no state transfer from the
+    /// evictee); the replacement receives a never-reused `EquipmentId` and
+    /// its resolved entry carries the new spec's setpoint provenance.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::RejectedEquipment`] with the candidate's drained warnings
+    /// when the target does not exist or preparation, validation, `init`, or
+    /// roster planning fails; the dwelling is unchanged in that case.
+    pub fn replace_equipment_spec(
+        &mut self,
+        name: &str,
+        spec: EquipmentSpec,
+    ) -> Result<Box<dyn Equipment>> {
+        let pos = match self
+            .equipment
+            .iter()
+            .position(|eq| eq.descriptor().name == name)
+        {
+            Some(pos) => pos,
+            None => {
+                return Err(HaresError::RejectedEquipment {
+                    reason: Box::new(HaresError::Dwelling(format!(
+                        "equipment '{name}' not found"
+                    ))),
+                    warnings: Vec::new(),
+                });
+            }
+        };
+        let display_name = spec.effective_instance_name().to_string();
+        if self
+            .equipment
+            .iter()
+            .enumerate()
+            .any(|(i, eq)| i != pos && eq.descriptor().name == display_name)
+        {
+            return Err(HaresError::RejectedEquipment {
+                reason: Box::new(HaresError::Equipment(format!(
+                    "duplicate equipment name '{display_name}' is not allowed: it is held by \
+                     a surviving equipment; a replacement may reuse only the replaced \
+                     equipment's own name"
+                ))),
+                warnings: Vec::new(),
+            });
+        }
+        let prepared = self.prepare_live_spec(spec, Some(name))?;
+        let planned = self.plan_spec_replace(&prepared, pos, name);
+        let (change, plan) = match planned {
+            Ok(value) => value,
+            Err(err) => {
+                let mut prepared = prepared;
+                let mut warnings = std::mem::take(&mut prepared.warnings);
+                return Err(reject_live_spec(
+                    err,
+                    Some(prepared.equipment.as_mut()),
+                    &mut warnings,
+                ));
+            }
+        };
+        Ok(self.commit_spec_replace(prepared, pos, name, change, plan))
+    }
+
+    fn local_override_root(&self) -> Value {
+        self.blueprint
+            .settings
+            .overrides
+            .clone()
+            .unwrap_or_else(|| Value::Object(Map::new()))
+    }
+
+    fn live_fluid_loops(&self) -> HashSet<LoopId> {
+        let mut loops: HashSet<LoopId> = self.fluid_solver.loop_types().keys().copied().collect();
+        for eq in &self.equipment {
+            for decl in eq.ports() {
+                if let Some(loop_id) = decl.loop_id {
+                    loops.insert(loop_id);
+                }
+            }
+        }
+        loops
+    }
+
+    fn live_boiler_loops(&self, replace_name: Option<&str>) -> HashSet<LoopId> {
+        self.equipment
+            .iter()
+            .filter(|eq| {
+                replace_name.is_none_or(|name| eq.descriptor().name != name)
+                    && matches!(
+                        eq.descriptor().equipment_type.as_ref(),
+                        "Gas Boiler" | "Electric Boiler"
+                    )
+            })
+            .flat_map(|eq| eq.ports())
+            .filter_map(|decl| decl.loop_id)
+            .collect()
+    }
+
+    fn live_pre_period_columns(&self) -> Result<Option<Vec<hares_input::ScheduleColumn>>> {
+        let bp = &self.blueprint;
+        let mut pre_period_schedule = (*bp.resampled_schedule).clone();
+        hares_input::apply_unavailable_periods(
+            &mut pre_period_schedule,
+            &bp.building.unavailable_periods,
+        )
+    }
+
+    fn live_wet_appliance_specs(&self, replace_name: Option<&str>) -> Vec<EquipmentSpec> {
+        self.live_wet_appliance_specs_excluding(|name| {
+            replace_name.is_some_and(|target| target == name)
+        })
+    }
+
+    fn live_wet_appliance_specs_excluding(
+        &self,
+        excluded: impl Fn(&str) -> bool,
+    ) -> Vec<EquipmentSpec> {
+        let mut specs = Vec::new();
+        for eq in &self.equipment {
+            let desc = eq.descriptor();
+            if excluded(&desc.name) {
+                continue;
+            }
+            let class = wet_appliance_class(desc.equipment_type.as_ref())
+                .or_else(|| wet_appliance_class(&desc.name));
+            let Some(class) = class else {
+                continue;
+            };
+            if let Some(spec) = self.live_equipment_specs.get(&desc.name) {
+                specs.push(spec.clone());
+            } else if let Some(spec) = self
+                .blueprint
+                .equipment_specs
+                .iter()
+                .find(|spec| spec.name == class)
+            {
+                specs.push(spec.clone());
+            }
+        }
+        specs
+    }
+
+    fn live_water_heater_specs(&self, replace_name: Option<&str>) -> Vec<EquipmentSpec> {
+        self.live_water_heater_specs_excluding(|name| {
+            replace_name.is_some_and(|target| target == name)
+        })
+    }
+
+    fn live_water_heater_specs_excluding(
+        &self,
+        excluded: impl Fn(&str) -> bool,
+    ) -> Vec<EquipmentSpec> {
+        self.equipment
+            .iter()
+            .filter(|eq| {
+                !excluded(&eq.descriptor().name) && eq.descriptor().end_use == EndUse::WATER_HEATING
+            })
+            .filter_map(|eq| self.live_equipment_specs.get(&eq.descriptor().name))
+            .filter(|spec| is_water_heater_equipment(&spec.name))
+            .cloned()
+            .collect()
+    }
+
+    /// Resolves shared blower design airflow across the prospective roster
+    /// (surviving forced-air specs plus the candidate), writes a paired or
+    /// reverted value onto `candidate_cfg`, and returns the in-place updates
+    /// for surviving equipment whose value changes. The candidate is only
+    /// constructed after this resolution, matching assembly's ordering.
+    fn resolve_live_shared_airflow(
+        &self,
+        candidate_spec: &EquipmentSpec,
+        candidate_cfg: &mut hares_equipment::EquipmentConfig,
+        candidate_stage_table: Option<&HvacStageTable>,
+        replace_name: Option<&str>,
+        override_root: &Value,
+    ) -> Result<Vec<SharedAirflowUpdate>> {
+        let mut specs: Vec<EquipmentSpec> = Vec::new();
+        let mut configs: Vec<super::design_airflow::PreparedAirflowConfig> = Vec::new();
+        let mut survivors: Vec<AirflowSurvivor> = Vec::new();
+        for (eq_idx, eq) in self.equipment.iter().enumerate() {
+            if replace_name.is_some_and(|name| eq.descriptor().name == name) {
+                continue;
+            }
+            let Some(existing_spec) = self.live_equipment_specs.get(&eq.descriptor().name) else {
+                continue;
+            };
+            if !super::design_airflow::uses_shared_airflow_resolution(&existing_spec.name) {
+                continue;
+            }
+            let cfg = conversions::merged_equipment_config(existing_spec, override_root)?;
+            let stage_table = HvacStageTable::from_spec_and_effective_config(
+                existing_spec,
+                &cfg,
+                hares_input::declares_autosize(existing_spec),
+            )?;
+            let spec_index = specs.len();
+            specs.push(existing_spec.clone());
+            let config_index = configs.len();
+            configs.push(super::design_airflow::PreparedAirflowConfig {
+                spec_index,
+                config: cfg,
+                stage_table,
+            });
+            survivors.push(AirflowSurvivor {
+                config_index,
+                equipment_index: eq_idx,
+            });
+        }
+        let candidate_index =
+            if super::design_airflow::uses_shared_airflow_resolution(&candidate_spec.name) {
+                let spec_index = specs.len();
+                specs.push(candidate_spec.clone());
+                let config_index = configs.len();
+                configs.push(super::design_airflow::PreparedAirflowConfig {
+                    spec_index,
+                    config: candidate_cfg.clone(),
+                    stage_table: candidate_stage_table.cloned(),
+                });
+                Some(config_index)
+            } else {
+                None
+            };
+        if configs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resolved =
+            super::design_airflow::resolve_live_shared_design_airflow(&specs, &mut configs);
+        if let Some(index) = candidate_index {
+            *candidate_cfg = configs[index].config.clone();
+        }
+        let mut updates = Vec::new();
+        for survivor in survivors {
+            let Some(design_airflow_m3_s) = resolved[survivor.config_index] else {
+                continue;
+            };
+            let current = self.equipment[survivor.equipment_index].shared_design_airflow_m3_s();
+            if current.is_some_and(|current| current.to_bits() != design_airflow_m3_s.to_bits()) {
+                updates.push(SharedAirflowUpdate {
+                    equipment_index: survivor.equipment_index,
+                    design_airflow_m3_s,
+                });
+            }
+        }
+        Ok(updates)
+    }
+
+    fn zone_capacitances_j_per_k(&self) -> Result<HashMap<ZoneId, f64>> {
+        let bp = &self.blueprint;
+        let inputs: Vec<hares_envelope::ZoneInput> = self
+            .resolved
+            .zones
+            .iter()
+            .map(|zone| hares_envelope::ZoneInput {
+                floor_area_m2: zone.floor_area_m2,
+                volume_m3: Some(zone.volume_m3),
+                temperature_capacitance_multiplier: bp.building.temperature_capacitance_multiplier,
+            })
+            .collect();
+        let pressure =
+            hares_physics::air_properties::standard_pressure_pa(bp.site_location.elevation_m);
+        let capacitances = hares_envelope::derive_zone_capacitances(&inputs, pressure)
+            .map_err(|err| HaresError::Envelope(err.to_string()))?;
+        Ok(self
+            .resolved
+            .zones
+            .iter()
+            .map(|zone| zone.id)
+            .zip(capacitances)
+            .collect())
+    }
+
+    /// Assigns the candidate's dwelling equipment identity through its config
+    /// channel: an absent id receives the next never-reused id; an explicit
+    /// non-zero id is collision-checked against the entire live roster
+    /// (including a replace target), rejected below the never-reused
+    /// high-water mark, and rejected at `u32::MAX` where the counter cannot
+    /// advance; an explicit zero or malformed id is left for the
+    /// post-construction unassigned-id diagnosis.
+    fn assign_live_spec_identity(&self, spec: &mut EquipmentSpec) -> Result<u32> {
+        let name = spec.effective_instance_name().to_string();
+        match explicit_equipment_id(spec) {
+            ExplicitEquipmentId::Absent => {
+                let mut candidate = self.next_equipment_id;
+                while self
+                    .equipment
+                    .iter()
+                    .any(|eq| eq.descriptor().id.0 == candidate)
+                {
+                    candidate = candidate.checked_add(1).ok_or_else(|| {
+                        HaresError::Equipment(format!(
+                            "equipment '{name}': no free equipment id: the never-reused \
+                             id counter is exhausted at u32::MAX and every remaining id \
+                             is already in use; the dwelling cannot accept more equipment"
+                        ))
+                    })?;
+                }
+                if candidate == u32::MAX {
+                    return Err(HaresError::Equipment(format!(
+                        "equipment '{name}': no free equipment id remains below u32::MAX; \
+                         issuing the boundary id would exhaust the never-reused counter and \
+                         allow its later reuse"
+                    )));
+                }
+                set_spec_equipment_id(spec, candidate);
+                Ok(self.next_equipment_id.max(candidate + 1))
+            }
+            ExplicitEquipmentId::Malformed(_) | ExplicitEquipmentId::Valid(0) => {
+                Ok(self.next_equipment_id)
+            }
+            ExplicitEquipmentId::Valid(id) => {
+                if let Some(existing) = self.equipment.iter().find(|eq| eq.descriptor().id.0 == id)
+                {
+                    return Err(HaresError::Equipment(format!(
+                        "duplicate equipment id {:?}: equipment '{name}' cannot join \
+                         a dwelling that already has '{}' on that id; ids are \
+                         dwelling-assigned; omit the explicit id and the dwelling \
+                         will assign one",
+                        EquipmentId(id),
+                        existing.descriptor().name
+                    )));
+                }
+                if id < self.next_equipment_id {
+                    return Err(HaresError::Equipment(format!(
+                        "equipment id {:?}: equipment '{name}' cannot reuse an id below the \
+                         dwelling's next never-reused id {}; ids are dwelling-assigned; omit \
+                         the explicit id and the dwelling will assign one",
+                        EquipmentId(id),
+                        self.next_equipment_id
+                    )));
+                }
+                if id == u32::MAX {
+                    return Err(HaresError::Equipment(format!(
+                        "equipment id {:?}: equipment '{name}' cannot advance the dwelling's \
+                         never-reused id counter past u32::MAX; accepting and later removing \
+                         this id would let a subsequent automatic assignment reuse it",
+                        EquipmentId(id)
+                    )));
+                }
+                set_spec_equipment_id(spec, id);
+                Ok(self.next_equipment_id.max(id + 1))
+            }
+        }
+    }
+
+    pub(super) fn restored_spec_stage_table(
+        &self,
+        spec: &EquipmentSpec,
+    ) -> Result<Option<HvacStageTable>> {
+        let cfg = conversions::merged_equipment_config(spec, &self.local_override_root())?;
+        HvacStageTable::from_spec_and_effective_config(
+            spec,
+            &cfg,
+            hares_input::declares_autosize(spec),
+        )
+    }
+
+    pub(super) fn restored_spec_setpoints_reconciled(
+        &self,
+        spec: &EquipmentSpec,
+    ) -> Result<Option<Vec<SetpointReconciliation>>> {
+        Ok(
+            conversions::merged_equipment_config(spec, &self.local_override_root())?
+                .setpoints_reconciled,
+        )
+    }
+
+    pub(super) fn resolved_spec_setpoints(
+        &self,
+        spec: &EquipmentSpec,
+    ) -> Result<(Option<SetpointSource>, Option<SetpointSource>)> {
+        let empty = Map::new();
+        let root = self
+            .blueprint
+            .settings
+            .overrides
+            .as_ref()
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        let layers = hares_input::hpxml::override_layers_for_spec(root, spec)?;
+        let heating = match conversions::override_constant_setpoint_value(layers, "heating") {
+            Some(setpoint_c) => Some(SetpointSource::OverrideConstant { setpoint_c }),
+            None => spec.heating_setpoint_source.clone(),
+        };
+        let cooling = match conversions::override_constant_setpoint_value(layers, "cooling") {
+            Some(setpoint_c) => Some(SetpointSource::OverrideConstant { setpoint_c }),
+            None => spec.cooling_setpoint_source.clone(),
+        };
+        Ok((heating, cooling))
+    }
+
+    /// The shared preparation pipeline: everything fallible before the live
+    /// roster is touched. `replace_name` carries the target equipment's name
+    /// on the replacement path so boiler-loop coupling, water-heater
+    /// apportionment, and shared blower design airflow are resolved against
+    /// the surviving roster rather than the equipment being evicted.
+    fn prepare_live_spec(
+        &self,
+        mut spec: EquipmentSpec,
+        replace_name: Option<&str>,
+    ) -> Result<PreparedLiveSpec> {
+        let bp = &self.blueprint;
+        let defaults = bp.inputs.defaults.store();
+        let override_root = self.local_override_root();
+        let mut staged_warnings: Vec<Warning> = Vec::new();
+
+        conversions::apply_spec_bag_to_typed_config(&mut spec)
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        if spec.zip_params.is_none()
+            && spec
+                .typed_config
+                .as_ref()
+                .is_none_or(|typed| typed.zip.is_none())
+        {
+            spec.zip_params = defaults.zip_params(&spec.name).cloned();
+        }
+        hares_input::resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut staged_warnings)
+            .map_err(|err| {
+                reject_live_spec(
+                    HaresError::Equipment(err.to_string()),
+                    None,
+                    &mut staged_warnings,
+                )
+            })?;
+        let autosize_deferred = hares_input::declares_autosize(&spec);
+
+        let live_loops = self.live_fluid_loops();
+        let live_boiler_loops = self.live_boiler_loops(replace_name);
+        super::loop_allocator::allocate_loop_ids_live(&mut spec, &live_loops, &live_boiler_loops)
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+
+        let duct_params = hares_input::hpxml::resolve_hvac::compute_duct_dse_params(
+            &bp.building,
+            Some(&bp.site_location),
+        )
+        .map_err(|err| {
+            reject_live_spec(
+                HaresError::Dwelling(format!("autosizing: duct DSE parameters: {err}")),
+                None,
+                &mut staged_warnings,
+            )
+        })?;
+        let indoor_zone = self.thermal_solver.config().indoor_zone_id;
+        let autosize_ctx = super::autosize::AutosizeContext {
+            design_conditions: bp.design_conditions,
+            weather_lat: bp.site_location.latitude_deg,
+            weather_lon: bp.site_location.longitude_deg,
+            weather_elevation_m: bp.site_location.elevation_m,
+            duct_params,
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        super::autosize::autosize_equipment_capacities(
+            std::slice::from_mut(&mut spec),
+            &self.thermal_solver,
+            &autosize_ctx,
+            &bp.building,
+            indoor_zone,
+            &override_root,
+        )
+        .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+
+        let n_bedrooms =
+            hares_input::hpxml::extract_bedroom_count(&bp.building, bp.settings.patches.as_ref())
+                .map_err(|err| {
+                reject_live_spec(
+                    HaresError::Dwelling(format!("water heater autosizing: {err}")),
+                    None,
+                    &mut staged_warnings,
+                )
+            })?;
+        super::autosize::autosize_water_heater_capacities(
+            std::slice::from_mut(&mut spec),
+            Some(n_bedrooms),
+            self.latest_env.weather.mains_temp_c,
+        )
+        .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+
+        let mut staged_schedule = self.environment.schedule().clone();
+        let mut detached_evicted = None;
+        if let Some(target_name) = replace_name
+            && let Some(evicted_spec) = self.live_equipment_specs.get(target_name)
+        {
+            let mut protected: Vec<&EquipmentSpec> = self
+                .live_equipment_specs
+                .iter()
+                .filter(|(name, _)| name.as_str() != target_name)
+                .map(|(_, surviving)| surviving)
+                .collect();
+            // A candidate that explicitly reuses one of the evicted unit's
+            // derived columns keeps that column alive for its own injection.
+            protected.push(&spec);
+            detached_evicted = Some(detach_live_spec_derived_columns_for_handoff(
+                &mut staged_schedule,
+                evicted_spec.clone(),
+                &protected,
+                false,
+            ));
+        }
+        // The pre-period columns are the assembly-time pre-zeroing shape; the
+        // live environment schedule already carries the zeroed columns.
+        let pre_period_columns = self
+            .live_pre_period_columns()
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        let schedule_upsample_factor = self.environment.schedule_upsample_factor();
+        let needs_ceiling_fan_climate =
+            spec.name == "Ceiling Fan" && !spec.parameters.contains_key("max_electric_power_w");
+        let ceiling_fan_months = needs_ceiling_fan_climate
+            .then(|| {
+                bp.inputs
+                    .weather
+                    .monthly_avg_dry_bulb_c()
+                    .map(|monthly_c| ceiling_fan_months_from_monthly_dry_bulb(&monthly_c))
+            })
+            .flatten();
+        let candidate_is_water_heater = is_water_heater_equipment(&spec.name);
+        let replaced_water_heaters = replace_name
+            .and_then(|name| {
+                self.equipment
+                    .iter()
+                    .find(|eq| eq.descriptor().name == name)
+            })
+            .filter(|eq| eq.descriptor().end_use == EndUse::WATER_HEATING)
+            .map_or(0, |_| 1);
+        let previous_water_heaters = self
+            .equipment
+            .iter()
+            .filter(|eq| eq.descriptor().end_use == EndUse::WATER_HEATING)
+            .count();
+        let live_water_heaters = previous_water_heaters - replaced_water_heaters
+            + usize::from(candidate_is_water_heater);
+        let replaced_is_wet_appliance = replace_name
+            .and_then(|name| {
+                self.equipment
+                    .iter()
+                    .find(|eq| eq.descriptor().name == name)
+            })
+            .is_some_and(|eq| {
+                let desc = eq.descriptor();
+                wet_appliance_class(desc.equipment_type.as_ref()).is_some()
+                    || wet_appliance_class(&desc.name).is_some()
+            });
+        let candidate_is_wet_appliance = wet_appliance_class(&spec.name).is_some();
+        let mut wet_appliance_specs = self.live_wet_appliance_specs(replace_name);
+        if candidate_is_wet_appliance {
+            wet_appliance_specs.push(spec.clone());
+        }
+        let surviving_water_heater_specs = self.live_water_heater_specs(replace_name);
+        let profiles = bp.inputs.defaults.profiles();
+        inject_schedule_into_live_spec(
+            &mut spec,
+            &mut staged_schedule,
+            pre_period_columns.as_deref(),
+            schedule_upsample_factor,
+            Some(profiles.as_ref()),
+            ScheduleInjectionContext { ceiling_fan_months },
+            LiveScheduleInjectionContext {
+                wet_appliance_specs: &wet_appliance_specs,
+                water_heater_count: live_water_heaters,
+                previous_water_heater_count: previous_water_heaters,
+                wet_appliance_changed: replaced_is_wet_appliance || candidate_is_wet_appliance,
+                water_heater_slot: self.equipment.len(),
+                surviving_water_heater_specs: &surviving_water_heater_specs,
+            },
+            &mut staged_warnings,
+        )
+        .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+
+        let planned_next_equipment_id = self
+            .assign_live_spec_identity(&mut spec)
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+
+        // Run the same roof-attachment pass assembly applies to a PV-owning
+        // candidate, reserving the live resident arrays' collector area
+        // first, so a live addition without an explicit attachment lands on
+        // the same roof the blueprint assembly would choose.
+        let mut pv_warnings = super::WarningLog::new();
+        super::attach_pv_to_roofs(
+            std::slice::from_mut(&mut spec),
+            &bp.building,
+            self.environment.surface_geometry(),
+            &mut pv_warnings,
+            &override_root,
+            &self
+                .equipment
+                .iter()
+                .filter(|eq| replace_name.is_none_or(|name| eq.descriptor().name != name))
+                .flat_map(|eq| eq.pv_roof_attachments())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        staged_warnings.extend(pv_warnings.take());
+
+        let mut merged_cfg = conversions::merged_equipment_config(&spec, &override_root)
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        let stage_table =
+            HvacStageTable::from_spec_and_effective_config(&spec, &merged_cfg, autosize_deferred)
+                .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        let shared_airflow_updates = self
+            .resolve_live_shared_airflow(
+                &spec,
+                &mut merged_cfg,
+                stage_table.as_ref(),
+                replace_name,
+                &override_root,
+            )
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        let setpoints_reconciled = merged_cfg.setpoints_reconciled.clone();
+        for warning in conversions::cross_tier_setpoint_warnings(&merged_cfg.name, &merged_cfg) {
+            staged_warnings.push(warning);
+        }
+        conversions::validate_battery_controls(
+            std::slice::from_ref(&spec),
+            &override_root,
+            &bp.inputs.hpxml.record().display(),
+        )
+        .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+
+        let zone_capacitances = self
+            .zone_capacitances_j_per_k()
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        let zone_map = super::zone_role_map(&bp.building);
+
+        merged_cfg.bldg_id = self.bldg_id;
+        let registry = EquipmentRegistry::new();
+        let mut eq = super::create_equipment_from_config(&registry, merged_cfg.clone())
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        if eq.descriptor().id.0 == 0 {
+            let err = super::unassigned_equipment_id_rejection(&spec, &eq.descriptor().name);
+            return Err(reject_live_spec(
+                err,
+                Some(eq.as_mut()),
+                &mut staged_warnings,
+            ));
+        }
+        merged_cfg.zone_map = Some(zone_map.clone());
+        if eq.uses_rng_stream() {
+            let identity = super::rng_identity(&spec);
+            if identity.starts_with(hares_types::rng::SCHEDULE_DIVERSITY_IDENTITY_PREFIX)
+                || identity == hares_types::rng::SCENARIO_SAMPLER_IDENTITY
+            {
+                let err = HaresError::Dwelling(format!(
+                    "event load '{}' (identity '{identity}') carries a reserved stream \
+                     identity: the '{}'-prefixed and the '{}' identities are the \
+                     schedule diversity's and the scenario sampler's alone; give the \
+                     equipment a different HPXML SystemIdentifier id or instance name",
+                    merged_cfg.name,
+                    hares_types::rng::SCHEDULE_DIVERSITY_IDENTITY_PREFIX,
+                    hares_types::rng::SCENARIO_SAMPLER_IDENTITY,
+                ));
+                return Err(reject_live_spec(
+                    err,
+                    Some(eq.as_mut()),
+                    &mut staged_warnings,
+                ));
+            }
+            let stream = RngStream::event_load(self.rng.get_seed(), &identity);
+            if let Some(other) = self.equipment.iter().find(|other| {
+                replace_name.is_none_or(|replaced| other.descriptor().name.as_str() != replaced)
+                    && other.rng_stream_state().is_some_and(|state| {
+                        state.seed == stream.seed && state.stream == stream.stream
+                    })
+            }) {
+                let err = HaresError::Dwelling(format!(
+                    "equipment '{}' and equipment '{}' map to the same random stream; \
+                     give each a unique random-stream identity",
+                    merged_cfg.name,
+                    other.descriptor().name
+                ));
+                return Err(reject_live_spec(
+                    err,
+                    Some(eq.as_mut()),
+                    &mut staged_warnings,
+                ));
+            }
+            merged_cfg.rng_stream = Some(stream);
+        }
+        let zone_id = merged_cfg
+            .zone_id()
+            .map_err(|err| reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings))?
+            .or_else(|| zone_map.get(hares_types::ZoneRole::Indoor));
+        if let Some(zone_id) = zone_id
+            && let Some(&cap) = zone_capacitances.get(&zone_id)
+        {
+            merged_cfg.zone_capacitance_j_per_k = cap;
+        }
+        // A PV-owning candidate (standalone PV or a hybrid battery's DC array)
+        // validates its irradiance surface against the environment state it
+        // initializes from. Stage the new orientation(s) onto a cloned
+        // environment manager and evaluate them for the live step, leaving the
+        // dwelling's environment untouched until the roster change commits.
+        let mut staged_pv_environment = None;
+        if let Some(owner) = super::resolve_pv_owner(&spec, &override_root)
+            .map_err(|err| reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings))?
+        {
+            let display = spec.effective_instance_name();
+            let orientations = owner
+                .harvest_spec()
+                .irradiance_orientations(display)
+                .map_err(|err| {
+                    reject_live_spec(
+                        HaresError::Dwelling(format!("{}: {err}", owner.describe(display))),
+                        Some(eq.as_mut()),
+                        &mut staged_warnings,
+                    )
+                })?;
+            if !orientations.is_empty() {
+                let mut staged_env = self.environment.clone();
+                for orientation in orientations {
+                    staged_env
+                        .register_pv_orientation(orientation)
+                        .map_err(|err| {
+                            reject_live_spec(
+                                HaresError::Dwelling(format!("{}: {err}", owner.describe(display))),
+                                Some(eq.as_mut()),
+                                &mut staged_warnings,
+                            )
+                        })?;
+                }
+                let mut env_clock = self.clock.clone();
+                if env_clock.current_step > 0 {
+                    env_clock.current_step -= 1;
+                }
+                let state = staged_env
+                    .update(&env_clock, &self.latest_env.zones)
+                    .map_err(|err| {
+                        reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings)
+                    })?;
+                staged_pv_environment = Some(state);
+            }
+        }
+        let init_env = staged_pv_environment.as_ref().unwrap_or(&self.latest_env);
+        if let Err(err) =
+            super::initialize_equipment(eq.as_mut(), self.electrical_service, &merged_cfg, init_env)
+        {
+            let err = wrap_init_error(&merged_cfg.name, err);
+            return Err(reject_live_spec(
+                err,
+                Some(eq.as_mut()),
+                &mut staged_warnings,
+            ));
+        }
+        let mut allocated_loop_ids: HashSet<u16> = live_loops.iter().map(|id| id.0).collect();
+        allocated_loop_ids.insert(0);
+        allocated_loop_ids.insert(hares_equipment::DHW_DEMAND_LOOP.0);
+        for loop_id in
+            super::loop_allocator::collect_allocated_loop_ids(std::slice::from_ref(&spec))
+                .map_err(|err| reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings))?
+        {
+            allocated_loop_ids.insert(loop_id);
+        }
+        // A spec pending autosizing carries its allocated loop id in its
+        // parameters until a rebuild writes the typed config; include the
+        // parameter mirror so its declared fluid port validates.
+        for key in ["loop_id", "boiler_loop_id"] {
+            if let Some(id) = spec
+                .parameters
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|id| u16::try_from(id).ok())
+            {
+                allocated_loop_ids.insert(id);
+            }
+        }
+        if let Err(err) = super::validate_equipment_loops(eq.ports(), &allocated_loop_ids) {
+            return Err(reject_live_spec(
+                err,
+                Some(eq.as_mut()),
+                &mut staged_warnings,
+            ));
+        }
+        if let Err(err) = self.validate_candidate_ports(eq.as_ref()) {
+            return Err(reject_live_spec(
+                err,
+                Some(eq.as_mut()),
+                &mut staged_warnings,
+            ));
+        }
+        let (heating_setpoint, cooling_setpoint) = self
+            .resolved_spec_setpoints(&spec)
+            .map_err(|err| reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings))?;
+        Ok(PreparedLiveSpec {
+            equipment: eq,
+            spec,
+            schedule: staged_schedule,
+            shared_airflow_updates,
+            next_equipment_id: planned_next_equipment_id,
+            stage_table,
+            heating_setpoint,
+            cooling_setpoint,
+            setpoints_reconciled,
+            detached_evicted,
+            warnings: staged_warnings,
+        })
+    }
+
+    pub(super) fn reconcile_removed_roster_schedules(
+        &self,
+        removed_name: &str,
+        removed_spec: &EquipmentSpec,
+        schedule: &mut ScheduleTimeSeries,
+    ) -> Result<()> {
+        let removed_water_heater = is_water_heater_equipment(&removed_spec.name);
+        let removed_wet_appliance = wet_appliance_class(&removed_spec.name).is_some();
+        if !removed_water_heater && !removed_wet_appliance {
+            return Ok(());
+        }
+        let water_heaters = self.live_water_heater_specs(Some(removed_name));
+        let wet_appliances = self.live_wet_appliance_specs(Some(removed_name));
+        let previous_water_heaters = self
+            .equipment
+            .iter()
+            .filter(|eq| eq.descriptor().end_use == EndUse::WATER_HEATING)
+            .count();
+        let wh_count = previous_water_heaters - usize::from(removed_water_heater);
+        let pre_period = self.live_pre_period_columns()?;
+        hares_input::reconcile_live_water_heater_schedules(
+            &water_heaters,
+            &wet_appliances,
+            wh_count,
+            schedule,
+            self.environment.schedule_upsample_factor(),
+            pre_period.as_deref(),
+        )
+    }
+
+    pub(super) fn reconcile_removed_end_uses_schedules(
+        &self,
+        removed_names: &[String],
+        removed_water_heaters: usize,
+        removed_wet_appliance: bool,
+        schedule: &mut ScheduleTimeSeries,
+    ) -> Result<()> {
+        if removed_water_heaters == 0 && !removed_wet_appliance {
+            return Ok(());
+        }
+        let excluded = |name: &str| removed_names.iter().any(|removed| removed == name);
+        let water_heaters = self.live_water_heater_specs_excluding(excluded);
+        let wet_appliances = self.live_wet_appliance_specs_excluding(excluded);
+        let previous_water_heaters = self
+            .equipment
+            .iter()
+            .filter(|eq| eq.descriptor().end_use == EndUse::WATER_HEATING)
+            .count();
+        let wh_count = previous_water_heaters - removed_water_heaters;
+        let pre_period = self.live_pre_period_columns()?;
+        hares_input::reconcile_live_water_heater_schedules(
+            &water_heaters,
+            &wet_appliances,
+            wh_count,
+            schedule,
+            self.environment.schedule_upsample_factor(),
+            pre_period.as_deref(),
+        )
+    }
+
+    pub(super) fn reconcile_restored_roster_schedules(
+        &self,
+        restored_spec: Option<&EquipmentSpec>,
+        schedule: &mut ScheduleTimeSeries,
+        replace_name: Option<&str>,
+    ) -> Result<()> {
+        let grown_water_heater = restored_spec.is_some_and(is_water_heater_spec);
+        let grown_wet_appliance = restored_spec.is_some_and(is_wet_appliance_spec);
+        let replaced = replace_name.and_then(|name| {
+            self.equipment
+                .iter()
+                .find(|eq| eq.descriptor().name == name)
+        });
+        let replaced_water_heaters = replaced
+            .filter(|eq| eq.descriptor().end_use == EndUse::WATER_HEATING)
+            .map_or(0, |_| 1);
+        let replaced_wet_appliance = replaced.is_some_and(|eq| {
+            let desc = eq.descriptor();
+            is_wet_appliance_name(desc.equipment_type.as_ref()) || is_wet_appliance_name(&desc.name)
+        });
+        if !grown_water_heater
+            && !grown_wet_appliance
+            && replaced_water_heaters == 0
+            && !replaced_wet_appliance
+        {
+            return Ok(());
+        }
+        let mut water_heaters: Vec<EquipmentSpec> = self
+            .equipment
+            .iter()
+            .filter(|eq| {
+                replace_name.is_none_or(|name| eq.descriptor().name != name)
+                    && eq.descriptor().end_use == EndUse::WATER_HEATING
+            })
+            .filter_map(|eq| self.live_equipment_specs.get(&eq.descriptor().name))
+            .filter(|spec| is_water_heater_equipment(&spec.name))
+            .cloned()
+            .collect();
+        let mut wet_appliances = self.live_wet_appliance_specs(replace_name);
+        if let Some(spec) = restored_spec {
+            if grown_water_heater {
+                water_heaters.push(spec.clone());
+            }
+            if grown_wet_appliance {
+                wet_appliances.push(spec.clone());
+            }
+        }
+        let previous_water_heaters = self
+            .equipment
+            .iter()
+            .filter(|eq| eq.descriptor().end_use == EndUse::WATER_HEATING)
+            .count();
+        let wh_count =
+            previous_water_heaters - replaced_water_heaters + usize::from(grown_water_heater);
+        let pre_period = self.live_pre_period_columns()?;
+        hares_input::reconcile_live_water_heater_schedules(
+            &water_heaters,
+            &wet_appliances,
+            wh_count,
+            schedule,
+            self.environment.schedule_upsample_factor(),
+            pre_period.as_deref(),
+        )
+    }
+
+    fn plan_spec_add(
+        &self,
+        prepared: &PreparedLiveSpec,
+    ) -> std::result::Result<
+        (super::roster::ActorRosterChange, super::roster::RosterPlan),
+        HaresError,
+    > {
+        let mut change = self.actor_change(vec![true; self.actors.len()]);
+        self.seed_built_in_actors(
+            &mut change,
+            std::slice::from_ref(&prepared.equipment),
+            self.tariff_evaluator.as_ref(),
+            &[],
+        )?;
+        self.check_actor_change_rng_pairs(&change)?;
+        let mut equipment = self.equipment_refs();
+        equipment.push(prepared.equipment.as_ref());
+        let plan = self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
+        Ok((change, plan))
+    }
+
+    pub(super) fn validate_surviving_indirect_tanks(
+        &self,
+        equipment: &[&dyn Equipment],
+    ) -> Result<()> {
+        let boiler_loops: HashSet<LoopId> = equipment
+            .iter()
+            .filter(|eq| {
+                matches!(
+                    eq.descriptor().equipment_type.as_ref(),
+                    "Gas Boiler" | "Electric Boiler"
+                )
+            })
+            .flat_map(|eq| eq.ports())
+            .filter_map(|decl| decl.loop_id)
+            .collect();
+        let current_boiler_loops = self.live_boiler_loops(None);
+        for tank in equipment
+            .iter()
+            .filter(|eq| eq.descriptor().equipment_type.as_ref() == "Indirect Tank")
+        {
+            for loop_id in tank
+                .ports()
+                .iter()
+                .filter_map(|decl| decl.loop_id)
+                .filter(|id| *id != hares_equipment::DHW_DEMAND_LOOP)
+            {
+                if !boiler_loops.contains(&loop_id) {
+                    // A legacy assembly may already carry an unwired tank on
+                    // its own allocated loop. Unrelated later changes remain
+                    // valid; only a change that introduces that tank or
+                    // strands it by removing its boiler fails closed.
+                    let already_uncoupled = self.equipment.iter().any(|current| {
+                        current.descriptor().name == tank.descriptor().name
+                            && current.descriptor().id == tank.descriptor().id
+                            && current
+                                .ports()
+                                .iter()
+                                .any(|decl| decl.loop_id == Some(loop_id))
+                            && !current_boiler_loops.contains(&loop_id)
+                    });
+                    if already_uncoupled {
+                        continue;
+                    }
+                    return Err(HaresError::Dwelling(format!(
+                        "equipment '{}' (Indirect Tank) names boiler fluid loop {} which no \
+                         live boiler in the replacement roster declares",
+                        tank.descriptor().name,
+                        loop_id.0
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_spec_replace(
+        &self,
+        prepared: &PreparedLiveSpec,
+        pos: usize,
+        name: &str,
+    ) -> std::result::Result<
+        (super::roster::ActorRosterChange, super::roster::RosterPlan),
+        HaresError,
+    > {
+        let candidate = prepared.equipment.as_ref();
+        let seed_unchanged = self.equipment[pos].actor_seed() == candidate.actor_seed();
+        let mut equipment = self.equipment_refs();
+        equipment[pos] = candidate;
+        let mut change = self.equipment_change_actors(&equipment, |actor| {
+            seed_unchanged
+                || !self.auto_registered_actor_names.contains(actor.name())
+                || !actor
+                    .dispatch_targets()
+                    .iter()
+                    .any(|t| matches!(&t.target, hares_control::DispatchTarget::ByName(n) if **n == *name))
+        });
+        self.seed_built_in_actors(
+            &mut change,
+            std::slice::from_ref(&prepared.equipment),
+            self.tariff_evaluator.as_ref(),
+            &[],
+        )?;
+        let plan = self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
+        Ok((change, plan))
+    }
+
+    fn commit_spec_add(
+        &mut self,
+        mut prepared: PreparedLiveSpec,
+        change: super::roster::ActorRosterChange,
+        plan: super::roster::RosterPlan,
+    ) {
+        prepared.equipment.drain_warnings(&mut prepared.warnings);
+        prepared.equipment.mark_initialized();
+        let display_name = prepared.equipment.descriptor().name.clone();
+        let stage_table = prepared.stage_table.take();
+        let entry = ResolvedEquipment::from_equipment(
+            prepared.equipment.as_ref(),
+            prepared.heating_setpoint,
+            prepared.cooling_setpoint,
+        );
+        self.next_equipment_id = prepared.next_equipment_id;
+        for warning in prepared.warnings {
+            self.warnings.push_warning(warning);
+        }
+        for update in prepared.shared_airflow_updates {
+            self.equipment[update.equipment_index]
+                .set_shared_design_airflow_m3_s(update.design_airflow_m3_s);
+        }
+        self.live_equipment_specs
+            .insert(display_name.clone(), prepared.spec);
+        self.equipment.push(prepared.equipment);
+        self.resolved.equipment.push(entry);
+        *self.environment.schedule_mut() = prepared.schedule;
+        self.setpoints_reconciled_by_equipment
+            .insert(display_name.clone(), prepared.setpoints_reconciled);
+        self.commit_actor_change(change);
+        self.install_roster_caches(plan);
+        if let Some(table) = stage_table {
+            self.hvac_stage_tables.insert(display_name, table);
+        }
+        self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
+    }
+
+    fn commit_spec_replace(
+        &mut self,
+        mut prepared: PreparedLiveSpec,
+        pos: usize,
+        name: &str,
+        change: super::roster::ActorRosterChange,
+        plan: super::roster::RosterPlan,
+    ) -> Box<dyn Equipment> {
+        let mut drained: Vec<Warning> = Vec::new();
+        self.equipment[pos].drain_warnings(&mut drained);
+        if self.clock.current_step > 0 {
+            for warning in &mut drained {
+                warning.step_index = Some(self.clock.current_step);
+            }
+        }
+        drained.extend(prepared.warnings);
+        prepared.equipment.drain_warnings(&mut drained);
+        prepared.equipment.mark_initialized();
+        let new_display_name = prepared.equipment.descriptor().name.clone();
+        let stage_table = prepared.stage_table.take();
+        let entry = ResolvedEquipment::from_equipment(
+            prepared.equipment.as_ref(),
+            prepared.heating_setpoint,
+            prepared.cooling_setpoint,
+        );
+
+        self.next_equipment_id = prepared.next_equipment_id;
+        for warning in drained {
+            self.warnings.push_warning(warning);
+        }
+        for update in prepared.shared_airflow_updates {
+            self.equipment[update.equipment_index]
+                .set_shared_design_airflow_m3_s(update.design_airflow_m3_s);
+        }
+        self.live_equipment_specs.remove(name);
+        self.live_equipment_specs
+            .insert(new_display_name.clone(), prepared.spec);
+        let old = std::mem::replace(&mut self.equipment[pos], prepared.equipment);
+        let old = match prepared.detached_evicted.take() {
+            Some(attachment) => attach_detached_schedule(old, attachment),
+            None => old,
+        };
+        self.hvac_stage_tables.remove(name);
+        self.resolved.equipment[pos] = entry;
+        *self.environment.schedule_mut() = prepared.schedule;
+        if self.setpoints_reconciled_by_equipment.contains_key(name) && new_display_name != name {
+            self.setpoints_reconciled_by_equipment.remove(name);
+        }
+        self.setpoints_reconciled_by_equipment
+            .insert(new_display_name.clone(), prepared.setpoints_reconciled);
+        self.commit_actor_change(change);
+        self.install_roster_caches(plan);
+        if let Some(table) = stage_table {
+            self.hvac_stage_tables.insert(new_display_name, table);
+        }
+        self.snapshot_equipment_entry(pos);
+        self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
+        old
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hares_types::{HaresError, Warning};
+
+    use super::{reject_live_spec, wrap_init_error};
+
+    /// The init-failure wrapper keeps a typed invalid-parameter error as its
+    /// own cause and adds equipment context to every other failure.
+    #[test]
+    fn wrap_init_error_preserves_typed_parameter_failures_and_contextualizes_others() {
+        let typed = HaresError::InvalidEquipmentParameter {
+            equipment: "Boiler".to_string(),
+            key: "capacity_w".to_string(),
+            reason: "must be positive".to_string(),
+        };
+        assert_eq!(wrap_init_error("Boiler", typed.clone()), typed);
+
+        let wrapped = wrap_init_error("Boiler", HaresError::Equipment("bad init".to_string()));
+        let message = wrapped.to_string();
+        assert!(
+            message.contains("equipment 'Boiler' init failed") && message.contains("bad init"),
+            "the wrapper adds the equipment and init context: {message}"
+        );
+    }
+
+    /// A rejected live spec carries its staged candidate warnings on the
+    /// `RejectedEquipment` error rather than leaking them into the run log.
+    #[test]
+    fn reject_live_spec_wraps_the_reason_and_carries_candidate_warnings() {
+        let mut staged = vec![Warning::new("schedule", "candidate warning")];
+        let err = reject_live_spec(
+            HaresError::Dwelling("rejected".to_string()),
+            None,
+            &mut staged,
+        );
+        match err {
+            HaresError::RejectedEquipment { reason, warnings } => {
+                assert_eq!(*reason, HaresError::Dwelling("rejected".to_string()));
+                assert_eq!(warnings.len(), 1);
+                assert!(warnings[0].contains("candidate warning"));
+            }
+            other => panic!("expected RejectedEquipment, got: {other:?}"),
+        }
+    }
+}

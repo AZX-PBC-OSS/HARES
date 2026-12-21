@@ -2257,6 +2257,34 @@ impl PyDwelling {
         Ok(())
     }
 
+    /// Add a typed equipment config object to the live roster.
+    ///
+    /// Any typed HVAC, water heater, or appliance config object lowers
+    /// through the same spec-backed pipeline `DwellingBlueprint.add_equipment`
+    /// uses (DX resolution, autosizing, fluid loop allocation, schedule
+    /// injection, and atomic roster commit). `Battery`, `PV`, `EV`, and
+    /// `ProtocolBridge` use their specialized construction paths, and a
+    /// `CustomEquipment` instance enters the direct host-equipment path. A
+    /// rejected addition leaves the dwelling unchanged.
+    pub fn add_equipment(&mut self, equipment: &Bound<'_, PyAny>) -> PyResult<()> {
+        if equipment.is_instance_of::<crate::py_custom_equipment::PyCustomEquipment>() {
+            return self.add_custom_equipment(equipment);
+        }
+        let spec = {
+            let building = self.blueprint.inputs().hpxml.building();
+            crate::py_spec::try_equipment_spec_from_py(equipment, &building)?
+        };
+        if let Some(spec) = spec {
+            let mut dwelling = self.acquire()?;
+            dwelling.add_equipment_spec(spec).map_err(to_py_err)?;
+            return Ok(());
+        }
+        let mut dwelling = self.acquire()?;
+        let prepared = self.prepare_equipment(equipment, &dwelling)?;
+        dwelling.add_equipment(prepared).map_err(to_py_err)?;
+        Ok(())
+    }
+
     /// Registers a Python `CustomEquipment` instance directly. The entrance
     /// assigns its final identity, hands it the resolved electrical service
     /// and runs its `init` before the roster commit, so its `init` observes
@@ -2287,7 +2315,13 @@ impl PyDwelling {
         self.map_nonterminal(|| dwelling.check_control(&equipment, &signal.signal))
     }
 
-    /// Replace equipment by name with a new equipment config object (Battery, PV, EV, or ProtocolBridge).
+    /// Replace equipment by name with a new typed equipment config object.
+    ///
+    /// Every typed HVAC, water heater, and appliance config object lowers
+    /// through the same spec-backed pipeline as `add_equipment`, replacing
+    /// the evicted unit with fresh runtime state; `Battery`, `PV`, `EV`,
+    /// `ProtocolBridge`, and `CustomEquipment` use their own construction and
+    /// host-equipment paths.
     ///
     /// Actors bound to the replaced name stay and drive the replacement
     /// when it keeps that name and accepts their signals; they are removed
@@ -2316,6 +2350,17 @@ impl PyDwelling {
                     .replace_uninitialized_equipment(&name, adapter)
                     .map(|_| ())
             });
+        }
+        let spec = {
+            let building = self.blueprint.inputs().hpxml.building();
+            crate::py_spec::try_equipment_spec_from_py(equipment, &building)?
+        };
+        if let Some(spec) = spec {
+            let mut dwelling = self.acquire()?;
+            dwelling
+                .replace_equipment_spec(&name, spec)
+                .map_err(to_py_err)?;
+            return Ok(());
         }
         let mut dwelling = self.acquire()?;
         let prepared = self.prepare_equipment(equipment, &dwelling)?;
@@ -3648,7 +3693,8 @@ impl PyDwelling {
             return self.prepare_protocol_bridge(&bridge, dwelling);
         }
         Err(PyValueError::new_err(
-            "equipment must be a Battery, PV, EV, or ProtocolBridge instance",
+            "equipment must be a typed HVAC, water heater, appliance, Battery, PV, EV, or \
+             ProtocolBridge config object",
         ))
     }
 }

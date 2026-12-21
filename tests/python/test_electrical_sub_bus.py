@@ -392,6 +392,35 @@ class TestDynamicBusMutations:
         assert "Replacement" not in dw.equipment_names()
         dw.step()
 
+    def test_spec_backed_mutation_uses_a_declared_bus_and_fails_closed(self) -> None:
+        from hares import ElectricResistanceWH
+
+        def water_heater(name: str, bus: int) -> ElectricResistanceWH:
+            return ElectricResistanceWH(
+                name,
+                tank_volume_m3=0.19,
+                uniform_energy_factor=0.95,
+                heating_capacity_w=4500.0,
+                zone_id=1,
+                avg_water_draw_l_per_day=150.0,
+                electrical_bus_id=bus,
+            )
+
+        dw = _make_sub_bus_dwelling()
+        dw.step()
+        dw.add_equipment(water_heater("Backed Spec WH", 1))
+        backed = next(
+            eq for eq in dw.equipment() if eq.name == "Backed Spec WH"
+        )
+        assert backed.electrical_bus_id == 1
+        dw.step()
+
+        with pytest.raises(HaresEquipmentError, match="Late Spec WH"):
+            dw.add_equipment(water_heater("Late Spec WH", 2))
+        assert "Late Spec WH" not in dw.equipment_names()
+        assert "Backed Spec WH" in dw.equipment_names()
+        dw.step()
+
 
 class TestFactoryBusWiring:
     """The common equipment factories expose ``electrical_bus_id`` and the

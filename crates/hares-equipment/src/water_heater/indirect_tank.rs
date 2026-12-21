@@ -392,6 +392,21 @@ impl IndirectTank {
 }
 
 impl Equipment for IndirectTank {
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        let mut sources = [
+            self.draw_l_per_min_source.as_mut(),
+            self.mains_temp_c_source.as_mut(),
+            self.appliance_draw_source.as_mut(),
+        ];
+        Ok(crate::schedule_helpers::remap_schedule_sources(
+            &mut sources,
+            remaps,
+        ))
+    }
+
     /// v3 carries the latched runtime usage multiplier beside v2's
     /// draw, mains and appliance schedule sources' positions; a v2 blob
     /// decoded against the new shape would read a field that is not there,

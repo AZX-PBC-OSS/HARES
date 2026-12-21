@@ -2534,6 +2534,7 @@ pub(crate) fn build_synthetic_schedule(
             source_step_secs: step_secs,
             column_aggregations,
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         },
         event_window_schedule_col,
         event_probability_schedule_col,

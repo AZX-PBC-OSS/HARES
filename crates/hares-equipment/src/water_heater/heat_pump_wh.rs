@@ -2068,6 +2068,21 @@ impl HeatPumpWH {
 }
 
 impl Equipment for HeatPumpWH {
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        let mut sources = [
+            self.draw_flow_rate_source.as_mut(),
+            self.mains_temp_c_source.as_mut(),
+            self.appliance_draw_source.as_mut(),
+        ];
+        Ok(crate::schedule_helpers::remap_schedule_sources(
+            &mut sources,
+            remaps,
+        ))
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The draw, mains and appliance sources at their seeds and
         // cursors: the production phase reads them from the construction

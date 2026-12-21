@@ -2941,3 +2941,301 @@ fn ev_soc_check_fails_loudly_when_core_output_soc_is_absent() {
         "the failure must name the check and the equipment, got: {msg}"
     );
 }
+
+/// Live spec-backed additions and replacements follow the same never-reused
+/// identity contract as the trait-object entrances: auto-assignment starts
+/// past the live roster's ids, a replacement takes a fresh id, an explicit
+/// unique id is honoured and advances the counter, and a colliding, zero, or
+/// unassigned id is rejected without consuming the counter.
+#[test]
+fn live_spec_mutations_follow_the_never_reused_identity_contract() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let max_id_before = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| eq.descriptor().id.0)
+        .max()
+        .expect("fixture has equipment");
+
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec("Electric Baseboard", "Spec A"))
+        .expect("first live spec add succeeds");
+    let id_a = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Spec A")
+        .expect("Spec A is live")
+        .descriptor()
+        .id;
+    assert!(
+        id_a.0 > max_id_before,
+        "auto-assigned spec id {} must exceed the live roster's max {max_id_before}",
+        id_a.0
+    );
+
+    let old = dwelling
+        .replace_equipment_spec(
+            "Spec A",
+            common::live_matrix_spec("Electric Baseboard", "Spec B"),
+        )
+        .expect("spec replacement succeeds");
+    assert_eq!(old.descriptor().id, id_a);
+    let id_b = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Spec B")
+        .expect("Spec B is live")
+        .descriptor()
+        .id;
+    assert_ne!(
+        id_b, id_a,
+        "a fresh replacement never reuses the evicted equipment's id"
+    );
+    assert!(id_b.0 > id_a.0, "the replacement id advances monotonically");
+
+    // An explicit unique id survives and advances the next auto-assignment.
+    let mut explicit = common::live_matrix_spec("Electric Baseboard", "Spec Explicit");
+    explicit
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(5000));
+    dwelling
+        .add_equipment_spec(explicit)
+        .expect("explicit unique id is accepted");
+    let explicit_id = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Spec Explicit")
+        .expect("Spec Explicit is live")
+        .descriptor()
+        .id;
+    assert_eq!(explicit_id, EquipmentId(5000));
+
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec("Electric Baseboard", "Spec C"))
+        .expect("the next auto-assigned spec succeeds");
+    let id_c = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Spec C")
+        .expect("Spec C is live")
+        .descriptor()
+        .id;
+    assert!(
+        id_c.0 > 5000,
+        "the counter advanced past the explicit id, got {}",
+        id_c.0
+    );
+
+    // A colliding explicit id is rejected with the duplicate-id diagnosis and
+    // leaves the counter untouched.
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+    let mut colliding = common::live_matrix_spec("Electric Baseboard", "Spec Collision");
+    colliding
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(id_c.0));
+    let err = dwelling
+        .add_equipment_spec(colliding)
+        .expect_err("colliding explicit id must reject");
+    assert!(
+        matches!(err, HaresError::RejectedEquipment { .. })
+            && err.to_string().contains("duplicate equipment id"),
+        "the collision names the duplicate id: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before
+    );
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec(
+            "Electric Baseboard",
+            "Spec After Collision",
+        ))
+        .expect("the rejected collision consumed no id");
+    let id_after = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Spec After Collision")
+        .expect("Spec After Collision is live")
+        .descriptor()
+        .id;
+    assert!(
+        id_after.0 > id_c.0,
+        "the next id after a rejected collision advances from the last accepted id"
+    );
+
+    // Explicit zero is rejected through the four-way unassigned-id diagnosis.
+    let mut zero_id = common::live_matrix_spec("Electric Baseboard", "Spec Zero");
+    zero_id
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(0));
+    let err = dwelling
+        .add_equipment_spec(zero_id)
+        .expect_err("explicit zero must reject");
+    assert!(
+        matches!(err, HaresError::RejectedEquipment { .. })
+            && err.to_string().contains("sentinel")
+            && err.to_string().contains("remove the field"),
+        "explicit zero is diagnosed as the unassigned sentinel: {err}"
+    );
+}
+
+#[test]
+fn live_spec_add_rejects_an_id_retired_by_an_earlier_removal() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let target = dwelling.equipment()[0].descriptor().name.clone();
+    let retired_id = dwelling.equipment()[0].descriptor().id;
+    let _removed = dwelling
+        .remove_equipment(&target)
+        .expect("the original equipment leaves the roster");
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+    let mut replacement = common::live_matrix_spec("Electric Baseboard", "Historical Id Reuse");
+    replacement
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(retired_id.0));
+
+    let err = dwelling
+        .add_equipment_spec(replacement)
+        .expect_err("an id retired by an earlier removal must never be issued again");
+    assert!(
+        err.to_string().contains("equipment id"),
+        "the historical identity rejection names the equipment id: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected historical id reuse leaves the dwelling unchanged"
+    );
+}
+
+/// An explicit `u32::MAX` cannot advance the spec identity high-water mark.
+/// It must be refused rather than accepted, removed, and automatically issued
+/// again to a later spec-backed unit.
+#[test]
+fn live_spec_add_rejects_explicit_max_without_advancing_identity_history() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+    let mut boundary = common::live_matrix_spec("Electric Baseboard", "Boundary Id");
+    boundary
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(u32::MAX));
+
+    let err = dwelling
+        .add_equipment_spec(boundary)
+        .expect_err("an id past the representable high-water mark must fail closed");
+    assert!(
+        err.to_string().contains("u32::MAX"),
+        "the boundary rejection names the unadvanceable id: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected boundary id leaves the dwelling unchanged"
+    );
+}
+
+/// Once an explicit `MAX - 1` advances the counter to `MAX`, automatic
+/// assignment is exhausted and must fail before issuing a removable id.
+#[test]
+fn live_spec_auto_assignment_fails_closed_at_exhausted_identity_counter() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let mut predecessor = common::live_matrix_spec("Electric Baseboard", "Last Usable Id");
+    predecessor
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(u32::MAX - 1));
+    dwelling
+        .add_equipment_spec(predecessor)
+        .expect("the last id with a representable successor joins");
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+
+    let err = dwelling
+        .add_equipment_spec(common::live_matrix_spec(
+            "Electric Baseboard",
+            "Exhausted Id",
+        ))
+        .expect_err("automatic assignment must stop at the exhausted counter");
+    assert!(
+        err.to_string().contains("u32::MAX"),
+        "the exhaustion rejection names the boundary: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the exhausted automatic assignment leaves the dwelling unchanged"
+    );
+}
+
+#[test]
+fn trait_object_add_rejects_explicit_max_without_advancing_identity_history() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+
+    let err = dwelling
+        .add_equipment(Box::new(IdentityFixtureEquipment::new(
+            "Trait Boundary Id",
+            u32::MAX,
+        )))
+        .expect_err("the trait-object boundary id must fail closed");
+    assert!(
+        err.to_string().contains("u32::MAX"),
+        "the boundary rejection names the unadvanceable id: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected trait-object boundary id leaves the dwelling unchanged"
+    );
+}
+
+#[test]
+fn trait_object_auto_assignment_fails_closed_at_exhausted_identity_counter() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    dwelling
+        .add_equipment(Box::new(IdentityFixtureEquipment::new(
+            "Trait Last Usable Id",
+            u32::MAX - 1,
+        )))
+        .expect("the last id with a representable successor joins");
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+
+    let err = dwelling
+        .add_equipment(Box::new(IdentityFixtureEquipment::new(
+            "Trait Exhausted Id",
+            0,
+        )))
+        .expect_err("automatic trait-object assignment must stop at the exhausted counter");
+    assert!(
+        err.to_string().contains("u32::MAX"),
+        "the exhaustion rejection names the boundary: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the exhausted trait-object assignment leaves the dwelling unchanged"
+    );
+}
+
+#[test]
+fn live_spec_replacement_rejects_reusing_the_evicted_equipment_id() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let target = dwelling.equipment()[0].descriptor().name.clone();
+    let evicted_id = dwelling.equipment()[0].descriptor().id;
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+    let mut replacement = common::live_matrix_spec("Electric Baseboard", &target);
+    replacement
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(evicted_id.0));
+
+    let err = match dwelling.replace_equipment_spec(&target, replacement) {
+        Ok(_) => panic!("a replacement must never reuse the evicted equipment's identity"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("duplicate equipment id"),
+        "the reused identity is rejected as a live collision: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected replacement leaves the original equipment and identity intact"
+    );
+}

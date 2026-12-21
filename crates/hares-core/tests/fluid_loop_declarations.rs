@@ -23,6 +23,9 @@ use hares_types::{
     HeatTransferDirection, LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots,
     Telemetry,
 };
+use serde_json::json;
+
+mod common;
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -615,4 +618,136 @@ impl Equipment for FluidLoopEquipment {
     fn apply_signal(&mut self, _signal: &ControlSignal) -> Result<(), HaresError> {
         Ok(())
     }
+}
+
+/// The live fluid loop declarations ordered by id, excluding the unassigned
+/// sentinel and the reserved shared DHW demand loop.
+fn live_supply_loop_ids(dwelling: &Dwelling) -> Vec<u16> {
+    let mut ids: Vec<u16> = dwelling
+        .fluid_solver
+        .loop_types()
+        .keys()
+        .map(|id| id.0)
+        .filter(|&id| id != 0 && id != DHW_DEMAND_LOOP.0)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn added_supply_loop(dwelling: &Dwelling, name: &str) -> LoopId {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == name)
+        .unwrap_or_else(|| panic!("the dwelling carries '{name}'"))
+        .ports()
+        .iter()
+        .filter(|p| p.port_type == hares_types::PortType::Fluid)
+        .filter_map(|p| p.loop_id)
+        .find(|id| *id != DHW_DEMAND_LOOP)
+        .unwrap_or_else(|| panic!("'{name}' declares a supply fluid loop"))
+}
+
+#[test]
+fn live_spec_loop_allocation_is_strictly_above_live_declarations() {
+    let sim = sim_config(Duration::hours(2));
+    let mut dwelling = Dwelling::from_config(ochre_base_dhw_multiple_config(sim))
+        .expect("the multiple-DHW sample builds");
+    let live_max_before = live_supply_loop_ids(&dwelling)
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec("Electric Boiler", "Live Boiler"))
+        .expect("a live boiler allocates a loop above the live declarations");
+    let boiler_loop = added_supply_loop(&dwelling, "Live Boiler");
+    let live_max_after_boiler = live_supply_loop_ids(&dwelling).into_iter().max().unwrap();
+    assert!(
+        boiler_loop.0 > live_max_before,
+        "allocated loop {} must be strictly above the live max {live_max_before}",
+        boiler_loop.0
+    );
+    assert_eq!(live_max_after_boiler, boiler_loop.0);
+
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec("Gas Water Heater", "Live Gas WH"))
+        .expect("a live water heater allocates the next loop above the live declarations");
+    let wh_loop = added_supply_loop(&dwelling, "Live Gas WH");
+    assert!(
+        wh_loop.0 > live_max_after_boiler,
+        "the second allocation {} must be strictly above the live max {live_max_after_boiler}",
+        wh_loop.0
+    );
+
+    // An explicitly attached high loop id also raises the next allocation
+    // above it: allocation is over live declarations, not the constructor
+    // defaults.
+    dwelling
+        .add_equipment_spec(common::sample_equipment_spec(
+            "Electric Boiler",
+            "Explicit High Loop",
+            json!({"fraction_load_served": 0.0, "loop_id": 40}),
+        ))
+        .expect("an explicit high loop id joins");
+    assert_eq!(
+        added_supply_loop(&dwelling, "Explicit High Loop"),
+        LoopId(40)
+    );
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec(
+            "Electric Boiler",
+            "Above High Loop",
+        ))
+        .expect("the next live boiler allocates above the explicit live loop");
+    let above_high = added_supply_loop(&dwelling, "Above High Loop");
+    assert!(
+        above_high.0 > 40,
+        "allocation {} must exceed the live explicit loop 40",
+        above_high.0
+    );
+    dwelling.step().expect("the loop-extended dwelling steps");
+}
+
+#[test]
+fn live_spec_conflicting_fluid_loop_is_rejected_atomically() {
+    let sim = sim_config(Duration::hours(1));
+    let mut dwelling = Dwelling::from_config(ochre_base_dhw_multiple_config(sim))
+        .expect("the multiple-DHW sample builds");
+    let live_loops = dwelling.fluid_solver.loop_types().clone();
+    let existing_loop = live_supply_loop_ids(&dwelling)
+        .into_iter()
+        .next()
+        .expect("the fixture declares a live supply fluid loop");
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+    let spec = common::sample_equipment_spec(
+        "Gas Boiler",
+        "Conflicting Glycol Boiler",
+        json!({
+            "fraction_load_served": 0.0,
+            "loop_id": existing_loop,
+            "fluid_type": "Glycol"
+        }),
+    );
+    let err = dwelling
+        .add_equipment_spec(spec)
+        .expect_err("a conflicting fluid type on a live loop must fail closed");
+    assert!(
+        matches!(err, HaresError::RejectedEquipment { .. }),
+        "expected RejectedEquipment, got: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("conflicting fluid"),
+        "the refusal names the fluid conflict: {err}"
+    );
+    assert_eq!(
+        dwelling.fluid_solver.loop_types(),
+        &live_loops,
+        "the fluid loop-type map is untouched"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected add leaves the dwelling bitwise unchanged"
+    );
 }

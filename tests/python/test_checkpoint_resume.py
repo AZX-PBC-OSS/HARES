@@ -682,3 +682,89 @@ class TestHvacControllerCheckpointResume:
             restored.resolved_model()
             == source.resolved_model()
         )
+
+
+def _live_spec_checkpoint_dwelling():
+    from conftest import make_dwelling
+
+    from hares import CookingRange, FuelType, GasWaterHeater
+
+    dw = make_dwelling(duration_s=3600, time_res_s=60)
+    dw.step()
+    dw.replace_equipment(
+        "Electric Resistance Water Heater",
+        GasWaterHeater(
+            "Electric Resistance Water Heater",
+            autosize=True,
+            uniform_energy_factor=0.65,
+            zone_id=1,
+            avg_water_draw_l_per_day=150.0,
+        ),
+    )
+    dw.replace_equipment(
+        "Cooking Range",
+        CookingRange(
+            "Cooking Range",
+            fuel_type=FuelType.Electric,
+            is_induction=True,
+            annual_electric_j=500.0 * 3.6e6,
+        ),
+    )
+    dw.step()
+    return dw
+
+
+def _bitwise_step(step):
+    return tuple(
+        sorted(
+            (key, struct.pack("<d", value) if isinstance(value, float) else value)
+            for key, value in step.items()
+        )
+    )
+
+
+class TestLiveRosterCheckpointRoundTrip:
+    def test_same_roster_checkpoint_and_snapshot_round_trip_bitwise(self):
+        import json
+
+        continuous = _live_spec_checkpoint_dwelling()
+        checkpoint = bytes(continuous.save_checkpoint())
+        snapshot = bytes(continuous.snapshot_state())
+        assert json.loads(checkpoint)["format_version"] == 36
+        assert json.loads(snapshot)["format_version"] == 36
+        forward = [_bitwise_step(continuous.step()) for _ in range(2)]
+
+        restored_cp = _live_spec_checkpoint_dwelling()
+        restored_cp.load_state(checkpoint)
+        assert json.loads(
+            bytes(restored_cp.save_checkpoint()), parse_float=str
+        ) == json.loads(checkpoint, parse_float=str)
+        assert [_bitwise_step(restored_cp.step()) for _ in range(2)] == forward
+
+        restored_snap = _live_spec_checkpoint_dwelling()
+        restored_snap.restore_state(snapshot)
+        assert json.loads(
+            bytes(restored_snap.save_checkpoint()), parse_float=str
+        ) == json.loads(checkpoint, parse_float=str)
+        assert [_bitwise_step(restored_snap.step()) for _ in range(2)] == forward
+
+    def test_divergent_roster_restore_fails_closed(self):
+        from hares import CookingRange, FuelType
+        from hares._hares import HaresConfigError
+
+        source = _live_spec_checkpoint_dwelling()
+        checkpoint = bytes(source.save_checkpoint())
+        divergent = _live_spec_checkpoint_dwelling()
+        divergent.replace_equipment(
+            "Cooking Range",
+            CookingRange(
+                "Cooking Range",
+                fuel_type=FuelType.Gas,
+                annual_electric_j=30.0 * 3.6e6,
+                annual_gas_j=25.0 * 105_505_600.0,
+            ),
+        )
+        before = divergent.resolved_model()
+        with pytest.raises(HaresConfigError, match="equipment id mismatch"):
+            divergent.load_state(checkpoint)
+        assert divergent.resolved_model() == before

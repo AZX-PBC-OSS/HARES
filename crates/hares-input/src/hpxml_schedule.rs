@@ -214,6 +214,7 @@ pub fn generate_default_schedule_with_tail(
         source_step_secs: interval.num_seconds() as u32,
         column_aggregations,
         timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+        column_lifecycle: Default::default(),
     })
 }
 

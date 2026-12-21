@@ -788,6 +788,37 @@ pub struct ScheduleInjectionContext {
     pub ceiling_fan_months: Option<[f64; 12]>,
 }
 
+/// The live-roster context a single candidate spec's schedule injection
+/// reads: the wet-appliance specs supplying the hot-water draw's daily
+/// volumes, the surviving water-heating specs whose existing shared-appliance
+/// draw columns must follow prospective hot-water apportionment, and the
+/// water-heating population counts the derived column naming and
+/// appliance-share apportionment use.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveScheduleInjectionContext<'a> {
+    /// Prospective wet-appliance specs (`Clothes Washer`, `Dishwasher`)
+    /// whose daily hot-water volumes the candidate and surviving water
+    /// heaters apportion.
+    pub wet_appliance_specs: &'a [EquipmentSpec],
+    /// Water heating system count in the live roster after the candidate
+    /// joins (or after a replacement evicts its target).
+    pub water_heater_count: usize,
+    /// Water heating system count in the live roster before the change; when
+    /// it differs from `water_heater_count`, surviving shared-appliance draw
+    /// columns are re-apportioned in place for the prospective population.
+    pub previous_water_heater_count: usize,
+    /// Whether the prospective roster adds, removes, or replaces a clothes
+    /// washer or dishwasher. A wet-appliance change requires survivor
+    /// reconciliation even when the water-heating population stays constant.
+    pub wet_appliance_changed: bool,
+    /// Zero-based roster slot the candidate's derived column names use.
+    pub water_heater_slot: usize,
+    /// Surviving water-heating specs (excluding a replaced target) whose
+    /// existing `appliance_draw_flow_rate_source` columns are reconciled when
+    /// the water-heater population or a wet appliance changes.
+    pub surviving_water_heater_specs: &'a [EquipmentSpec],
+}
+
 /// Inject resolved power/event schedule metadata into equipment specs.
 ///
 /// `profiles` are the default schedule profiles, parsed once by the
@@ -852,37 +883,11 @@ pub fn inject_schedule_into_specs_with_pre_period(
         .enumerate()
         .map(|(i, name)| (name.clone(), i))
         .collect();
-
-    // OCHRE schedule.py:390-391: copy zone-specific schedules when the
-    // schedule file lacks them — Basement Lighting follows the interior
-    // lighting column when `lighting_basement` is absent but
-    // `lighting_interior` is present. A Basement Lighting spec exists only
-    // for a Finished Basement foundation (gated in resolve_loads), so no
-    // extra foundation check is needed.
-    if specs.iter().any(|s| s.name == "Basement Lighting")
-        && !csv_col_map.contains_key("lighting_basement")
-        && let Some(&interior_idx) = csv_col_map.get("lighting_interior")
-    {
-        // The copy shares the interior column's values by pointer: the two
-        // columns stay one allocation until one of them is detached.
-        let values = schedule.columns[interior_idx].clone();
-        let aggregation = schedule
-            .column_aggregations
-            .get(interior_idx)
-            .copied()
-            .unwrap_or(ColumnAggregation::Mean);
-        schedule
-            .add_column_shared("lighting_basement", values, aggregation)
-            .map_err(|error| {
-                HaresError::Io(format!(
-                    "copying lighting_interior to lighting_basement for Basement Lighting \
-                     failed: {error}"
-                ))
-            })?;
-        if let Some(&idx) = schedule.column_index.get("lighting_basement") {
-            csv_col_map.insert("lighting_basement".to_string(), idx);
-        }
-    }
+    copy_basement_lighting_column(
+        schedule,
+        &mut csv_col_map,
+        specs.iter().any(|s| s.name == "Basement Lighting"),
+    )?;
 
     // Invariant: check for unknown CSV columns before any processing. A
     // column neither the mapping table nor the environment reads is reported
@@ -980,6 +985,141 @@ pub fn inject_schedule_into_specs_with_pre_period(
         schedule,
         upsample_factor,
         pre_period_columns,
+        warnings,
+    )?;
+    Ok(())
+}
+
+/// OCHRE schedule.py:390-391: copy zone-specific schedules when the schedule
+/// file lacks them — Basement Lighting follows the interior lighting column
+/// when `lighting_basement` is absent but `lighting_interior` is present.
+fn copy_basement_lighting_column(
+    schedule: &mut ScheduleTimeSeries,
+    csv_col_map: &mut HashMap<String, usize>,
+    needed: bool,
+) -> Result<(), HaresError> {
+    if needed
+        && !csv_col_map.contains_key("lighting_basement")
+        && let Some(&interior_idx) = csv_col_map.get("lighting_interior")
+    {
+        // The copy shares the interior column's values by pointer: the two
+        // columns stay one allocation until one of them is detached.
+        let values = schedule.columns[interior_idx].clone();
+        let aggregation = schedule
+            .column_aggregations
+            .get(interior_idx)
+            .copied()
+            .unwrap_or(ColumnAggregation::Mean);
+        schedule
+            .add_column_shared("lighting_basement", values, aggregation)
+            .map_err(|error| {
+                HaresError::Io(format!(
+                    "copying lighting_interior to lighting_basement for Basement Lighting \
+                     failed: {error}"
+                ))
+            })?;
+        if let Some(&idx) = schedule.column_index.get("lighting_basement") {
+            csv_col_map.insert("lighting_basement".to_string(), idx);
+        }
+    }
+    Ok(())
+}
+
+/// Inject the schedule metadata one candidate spec needs when it joins a live
+/// dwelling, without re-running the assembly's roster-wide normalization
+/// (CSV-column synthesis, unknown-column warnings, or column copies for
+/// equipment already present). The injection shares every per-equipment
+/// resolver with [`inject_schedule_into_specs_with_pre_period`], and receives
+/// the live roster's water-heating context so the candidate's hot-water draw
+/// apportions against the existing systems rather than against itself alone.
+///
+/// # Errors
+///
+/// The same equipment/schedule resolution errors the assembly-time injection
+/// raises (a malformed power source, an implausible setpoint column, a missing
+/// wet-appliance column for a positive draw, or a schedule that cannot hold
+/// the resolved setpoint source).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the live schedule entry point threads the candidate spec, staged schedule, pre-period context, profiles, roster slices, and warning sink"
+)]
+pub fn inject_schedule_into_live_spec(
+    spec: &mut EquipmentSpec,
+    schedule: &mut ScheduleTimeSeries,
+    pre_period_columns: Option<&[ScheduleColumn]>,
+    upsample_factor: u32,
+    profiles: Option<&DefaultProfiles>,
+    context: ScheduleInjectionContext,
+    roster: LiveScheduleInjectionContext<'_>,
+    warnings: &mut Vec<Warning>,
+) -> Result<(), HaresError> {
+    let mut csv_col_map: HashMap<String, usize> = schedule
+        .column_names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(i, name)| (name.clone(), i))
+        .collect();
+    copy_basement_lighting_column(schedule, &mut csv_col_map, spec.name == "Basement Lighting")?;
+
+    let loaded_profiles;
+    let profiles = match profiles {
+        Some(shared) => shared,
+        None => {
+            loaded_profiles = DefaultProfiles::default();
+            &loaded_profiles
+        }
+    };
+
+    let schedule_family = schedule_format_family(&csv_col_map);
+    let mapping_by_equipment: HashMap<&str, &ColumnMapping> = COLUMN_MAPPINGS
+        .iter()
+        .filter(|m| {
+            m.applies_to(schedule_family)
+                && matches!(
+                    m.category,
+                    ScheduleCategory::Power
+                        | ScheduleCategory::EventWindow
+                        | ScheduleCategory::Occupancy
+                )
+        })
+        .map(|m| (m.equipment_name, m))
+        .collect();
+
+    if spec.name == "Ventilation Fan" {
+        inject_constant_power_schedule(spec, schedule.len())?;
+    } else if let Some(mapping) = mapping_by_equipment.get(spec.name.as_str()) {
+        match mapping.category {
+            ScheduleCategory::Power => {
+                inject_power_schedule(
+                    spec,
+                    mapping,
+                    &csv_col_map,
+                    schedule,
+                    upsample_factor,
+                    profiles,
+                    pre_period_columns,
+                    context.ceiling_fan_months,
+                )?;
+            }
+            ScheduleCategory::EventWindow => {
+                inject_event_schedule(spec, mapping, &csv_col_map, schedule, upsample_factor)?;
+            }
+            ScheduleCategory::Occupancy => {
+                inject_occupancy_schedule(spec, schedule, profiles);
+            }
+            ScheduleCategory::Setpoint | ScheduleCategory::WaterHeater => {}
+            ScheduleCategory::NotUsed { .. } => {}
+        }
+    }
+
+    inject_live_setpoint_schedule(
+        spec,
+        &csv_col_map,
+        schedule,
+        upsample_factor,
+        pre_period_columns,
+        roster,
         warnings,
     )?;
     Ok(())
@@ -1295,8 +1435,10 @@ fn inject_setpoint_schedules(
         ));
     }
 
+    let water_heater_roster = WaterHeaterScheduleRoster::from_specs(specs, 0, None);
     inject_water_heater_schedule_columns(
         specs,
+        &water_heater_roster,
         csv_col_map,
         schedule,
         upsample_factor,
@@ -1304,13 +1446,418 @@ fn inject_setpoint_schedules(
     )?;
 
     for spec in specs.iter_mut() {
-        if HEATING_EQUIPMENT.contains(&spec.name.as_str()) {
-            match heating_col {
-                // Schedule CSV provides a per-timestep heating column.
-                Some(col_idx) => {
-                    set_typed_setpoint_source(spec, "heating", col_idx)?;
-                    let source = SetpointSource::ScheduleColumn {
-                        column: "heating_setpoint".to_string(),
+        inject_setpoints_for_spec(spec, heating_col, cooling_col, warnings)?;
+    }
+    Ok(())
+}
+
+/// Inject the setpoint metadata one live candidate needs: validates only the
+/// side(s) the candidate consumes, records the candidate's HPXML/schedule
+/// overlap warning, apportions its water-heater draw against the live roster,
+/// and resolves its setpoint sources.
+fn inject_live_setpoint_schedule(
+    spec: &mut EquipmentSpec,
+    csv_col_map: &HashMap<String, usize>,
+    schedule: &mut ScheduleTimeSeries,
+    upsample_factor: u32,
+    pre_period_columns: Option<&[ScheduleColumn]>,
+    roster: LiveScheduleInjectionContext<'_>,
+    warnings: &mut Vec<Warning>,
+) -> Result<(), HaresError> {
+    if csv_col_map.contains_key("water_heater_setpoint") {
+        return Err(HaresError::Equipment(
+            "schedule CSV column 'water_heater_setpoint': HARES does not apply a \
+             water-heater setpoint column (the tank setpoint comes from the HPXML); \
+             remove the column from the schedule file"
+                .to_string(),
+        ));
+    }
+
+    let heating_col = csv_col_map.get("heating_setpoint").copied();
+    let cooling_col = csv_col_map.get("cooling_setpoint").copied();
+
+    if let Some(col_idx) = heating_col
+        && HEATING_EQUIPMENT.contains(&spec.name.as_str())
+    {
+        validate_setpoint_column(
+            schedule,
+            col_idx,
+            "heating_setpoint",
+            HEATING_DISABLED_SETPOINT_C,
+        )?;
+        if spec_has_setpoint_source(spec, "heating") {
+            warnings.push(Warning::new(
+                "schedule",
+                "both the 'heating_setpoint' schedule column and the HPXML heating setpoints \
+                 (the HVACControl's SetpointTempHeatingSeason element or its \
+                 WeekdaySetpointTempsHeatingSeason and WeekendSetpointTempsHeatingSeason \
+                 arrays) are provided; the HPXML heating setpoints are ignored",
+            ));
+        }
+    }
+    if let Some(col_idx) = cooling_col
+        && COOLING_EQUIPMENT.contains(&spec.name.as_str())
+    {
+        validate_setpoint_column(
+            schedule,
+            col_idx,
+            "cooling_setpoint",
+            COOLING_DISABLED_SETPOINT_C,
+        )?;
+        if spec_has_setpoint_source(spec, "cooling") {
+            warnings.push(Warning::new(
+                "schedule",
+                "both the 'cooling_setpoint' schedule column and the HPXML cooling setpoints \
+                 (the HVACControl's SetpointTempCoolingSeason element or its \
+                 WeekdaySetpointTempsCoolingSeason and WeekendSetpointTempsCoolingSeason \
+                 arrays) are provided; the HPXML cooling setpoints are ignored",
+            ));
+        }
+    }
+
+    let water_heater_roster = WaterHeaterScheduleRoster::from_specs(
+        roster.wet_appliance_specs,
+        roster.water_heater_slot,
+        Some(roster.water_heater_count),
+    );
+    inject_water_heater_schedule_columns(
+        std::slice::from_mut(spec),
+        &water_heater_roster,
+        csv_col_map,
+        schedule,
+        upsample_factor,
+        pre_period_columns,
+    )?;
+    if roster.previous_water_heater_count != roster.water_heater_count
+        || roster.wet_appliance_changed
+    {
+        reconcile_live_water_heater_appliance_draws(
+            roster.surviving_water_heater_specs,
+            roster.wet_appliance_specs,
+            roster.water_heater_count,
+            csv_col_map,
+            schedule,
+            upsample_factor,
+            pre_period_columns,
+        )?;
+    }
+
+    inject_setpoints_for_spec(spec, heating_col, cooling_col, warnings)
+}
+
+/// Rewrite every schedule-column reference in `spec` according to `remaps`,
+/// matching the parameter bag's `*_schedule_col` keys, the typed overrides,
+/// and nested typed-config `ColumnRef` objects. This keeps a retained
+/// equipment spec aligned with the slot relocation that restored its derived
+/// columns into new schedule indices.
+pub fn remap_schedule_column_indices(
+    spec: &mut EquipmentSpec,
+    remaps: &[hares_types::ScheduleColumnRemap],
+) {
+    if remaps.is_empty() {
+        return;
+    }
+    remap_schedule_columns_in_map(&mut spec.parameters, remaps);
+    remap_schedule_columns_in_map(&mut spec.typed_overrides, remaps);
+    if let Some(typed) = &mut spec.typed_config
+        && let ConfigPayload::Typed { data, .. } = &mut typed.payload
+    {
+        remap_schedule_columns_in_value(data, remaps);
+    }
+}
+
+fn remap_schedule_column_index(
+    raw: u64,
+    remaps: &[hares_types::ScheduleColumnRemap],
+) -> Option<u64> {
+    let index = usize::try_from(raw).ok()?;
+    let remap = remaps.iter().find(|remap| remap.from == index)?;
+    u64::try_from(remap.to).ok()
+}
+
+fn remap_schedule_columns_in_map(
+    map: &mut Map<String, Value>,
+    remaps: &[hares_types::ScheduleColumnRemap],
+) {
+    for (key, value) in map.iter_mut() {
+        if key.ends_with("_schedule_col")
+            && let Some(raw) = value.as_u64()
+            && let Some(mapped) = remap_schedule_column_index(raw, remaps)
+        {
+            *value = Value::from(mapped);
+        }
+        remap_schedule_columns_in_value(value, remaps);
+    }
+}
+
+fn remap_schedule_columns_in_value(value: &mut Value, remaps: &[hares_types::ScheduleColumnRemap]) {
+    match value {
+        Value::Object(map) => {
+            if map.get("kind").and_then(Value::as_str) == Some("column_ref")
+                && let Some(mapped) = map
+                    .get("col_idx")
+                    .and_then(Value::as_u64)
+                    .and_then(|raw| remap_schedule_column_index(raw, remaps))
+            {
+                map.insert("col_idx".to_string(), Value::from(mapped));
+            }
+            for nested in map.values_mut() {
+                remap_schedule_columns_in_value(nested, remaps);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                remap_schedule_columns_in_value(item, remaps);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every schedule column index referenced by `spec`, from both the parameter
+/// bag and the typed config's `ColumnRef` sources.
+///
+/// The live roster uses this to decide which schedule-managed derived columns
+/// an evicted equipment exclusively owned. Base columns and columns still
+/// referenced by a surviving spec are never retired; callers filter through
+/// [`ScheduleTimeSeries::is_managed_derived_column`](crate::ScheduleTimeSeries::is_managed_derived_column).
+#[must_use]
+pub fn referenced_schedule_column_indices(spec: &EquipmentSpec) -> Vec<usize> {
+    let mut indices = BTreeSet::new();
+    collect_schedule_columns_from_map(&spec.parameters, &mut indices);
+    collect_schedule_columns_from_map(&spec.typed_overrides, &mut indices);
+    if let Some(typed) = &spec.typed_config
+        && let ConfigPayload::Typed { data, .. } = &typed.payload
+    {
+        collect_schedule_columns_from_value(data, &mut indices);
+    }
+    indices.into_iter().collect()
+}
+
+fn collect_schedule_columns_from_map(map: &Map<String, Value>, out: &mut BTreeSet<usize>) {
+    for (key, value) in map {
+        if key.ends_with("_schedule_col")
+            && let Some(index) = value.as_u64().and_then(|raw| usize::try_from(raw).ok())
+        {
+            out.insert(index);
+        }
+        collect_schedule_columns_from_value(value, out);
+    }
+}
+
+fn collect_schedule_columns_from_value(value: &Value, out: &mut BTreeSet<usize>) {
+    match value {
+        Value::Object(map) => {
+            if map.get("kind").and_then(Value::as_str) == Some("column_ref")
+                && let Some(index) = map
+                    .get("col_idx")
+                    .and_then(Value::as_u64)
+                    .and_then(|raw| usize::try_from(raw).ok())
+            {
+                out.insert(index);
+            }
+            collect_schedule_columns_from_map(map, out);
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_schedule_columns_from_value(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The typed schedule column index stamped on `spec` for `field`, when that
+/// source is a `ColumnRef`.
+fn typed_schedule_column_index(spec: &EquipmentSpec, field: &str) -> Option<usize> {
+    let typed = spec.typed_config.as_ref()?;
+    let ConfigPayload::Typed {
+        data: Value::Object(data),
+        ..
+    } = &typed.payload
+    else {
+        return None;
+    };
+    let source: ScheduleSourceConfig = serde_json::from_value(data.get(field)?.clone()).ok()?;
+    if let ScheduleSourceConfig::ColumnRef { col_idx, .. } = source {
+        Some(col_idx)
+    } else {
+        None
+    }
+}
+
+/// Recompute every listed water heater's existing appliance-draw column for
+/// the current wet-appliance roster and water-heater population. Used when a
+/// returned equipment box rejoins through the trait-object roster API and
+/// changes the hot-water population without a new spec injection.
+pub fn reconcile_live_water_heater_schedules(
+    water_heater_specs: &[EquipmentSpec],
+    wet_appliance_specs: &[EquipmentSpec],
+    wh_count: usize,
+    schedule: &mut ScheduleTimeSeries,
+    upsample_factor: u32,
+    pre_period_columns: Option<&[ScheduleColumn]>,
+) -> Result<(), HaresError> {
+    let csv_col_map: HashMap<String, usize> = schedule
+        .column_names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(index, name)| (name.clone(), index))
+        .collect();
+    reconcile_live_water_heater_appliance_draws(
+        water_heater_specs,
+        wet_appliance_specs,
+        wh_count,
+        &csv_col_map,
+        schedule,
+        upsample_factor,
+        pre_period_columns,
+    )
+}
+
+/// Re-apportions surviving water heaters' existing combined wet-appliance
+/// draw series at the prospective population `wh_count`, rewriting each
+/// existing derived column in place so the `ColumnRef` index live equipment
+/// already holds stays valid. Each heater's series is recomputed from the
+/// base washer/dishwasher columns with that heater's own shares, so mixed
+/// shared-distribution and in-unit components move independently and in-unit
+/// shares never scale with the population. A surviving heater whose new
+/// shares contribute nothing zeroes its column rather than leaving stale draw.
+fn reconcile_live_water_heater_appliance_draws(
+    surviving_specs: &[EquipmentSpec],
+    wet_appliance_specs: &[EquipmentSpec],
+    wh_count: usize,
+    csv_col_map: &HashMap<String, usize>,
+    schedule: &mut ScheduleTimeSeries,
+    upsample_factor: u32,
+    pre_period_columns: Option<&[ScheduleColumn]>,
+) -> Result<(), HaresError> {
+    if surviving_specs.is_empty() {
+        return Ok(());
+    }
+    let washer = WetApplianceDraw::new(wet_appliance_specs, "Clothes Washer");
+    let dishwasher = WetApplianceDraw::new(wet_appliance_specs, "Dishwasher");
+    let washer_col = if washer.daily_l > 0.0 {
+        Some(
+            csv_col_map
+                .get("hot_water_clothes_washer")
+                .copied()
+                .ok_or_else(|| {
+                    missing_schedule_column_error("Clothes Washer", "hot_water_clothes_washer")
+                })?,
+        )
+    } else {
+        None
+    };
+    let dishwasher_col = if dishwasher.daily_l > 0.0 {
+        Some(
+            csv_col_map
+                .get("hot_water_dishwasher")
+                .copied()
+                .ok_or_else(|| {
+                    missing_schedule_column_error("Dishwasher", "hot_water_dishwasher")
+                })?,
+        )
+    } else {
+        None
+    };
+    for spec in surviving_specs {
+        if !WATER_HEATER_EQUIPMENT.contains(&spec.name.as_str()) {
+            continue;
+        }
+        let washer_share = washer.share_for(spec, wh_count);
+        let dishwasher_share = dishwasher.share_for(spec, wh_count);
+        let Some(col_idx) = typed_schedule_column_index(spec, "appliance_draw_flow_rate_source")
+        else {
+            if washer_share.is_some() || dishwasher_share.is_some() {
+                return Err(HaresError::Equipment(format!(
+                    "water heater '{}' has no appliance_draw_flow_rate_source column to \
+                     reconcile at the prospective wet-appliance roster; the live change cannot \
+                     install a new source on an already-initialized heater",
+                    spec.effective_instance_name(),
+                )));
+            }
+            continue;
+        };
+        let rho_kg_per_l = water_density_kg_m3(water_heater_hot_supply_temp_c(spec)) / 1000.0;
+        let washer_draw = if let (Some(col_idx), Some(share)) = (washer_col, washer_share) {
+            let source = schedule.columns[col_idx].clone();
+            let mean = column_mean(pre_period_columns, col_idx, &source, upsample_factor);
+            Some((
+                source,
+                draw_profile_scale(mean, washer.daily_l * share, rho_kg_per_l),
+            ))
+        } else {
+            None
+        };
+        let dishwasher_draw =
+            if let (Some(col_idx), Some(share)) = (dishwasher_col, dishwasher_share) {
+                let source = schedule.columns[col_idx].clone();
+                let mean = column_mean(pre_period_columns, col_idx, &source, upsample_factor);
+                Some((
+                    source,
+                    draw_profile_scale(mean, dishwasher.daily_l * share, rho_kg_per_l),
+                ))
+            } else {
+                None
+            };
+        let values = match combine_appliance_draws(washer_draw, dishwasher_draw) {
+            Some(series) => series.materialize(),
+            None => vec![0.0; schedule.len()],
+        };
+        let schedule_len = schedule.columns.len();
+        let column = schedule.column_mut(col_idx).ok_or_else(|| {
+            HaresError::Equipment(format!(
+                "water heater '{}': appliance_draw_flow_rate_source points at column {col_idx}, \
+                 but the schedule has only {schedule_len} columns",
+                spec.effective_instance_name(),
+            ))
+        })?;
+        if column.len() != values.len() {
+            return Err(HaresError::Equipment(format!(
+                "water heater '{}': appliance draw column {col_idx} has {} rows, expected {}",
+                spec.effective_instance_name(),
+                column.len(),
+                values.len()
+            )));
+        }
+        column.copy_from_slice(&values);
+    }
+    Ok(())
+}
+
+/// Resolve one spec's heating and cooling setpoint sources from the schedule
+/// columns, the spec's HPXML profile, or the OS-HPXML default.
+fn inject_setpoints_for_spec(
+    spec: &mut EquipmentSpec,
+    heating_col: Option<usize>,
+    cooling_col: Option<usize>,
+    warnings: &mut Vec<Warning>,
+) -> Result<(), HaresError> {
+    if HEATING_EQUIPMENT.contains(&spec.name.as_str()) {
+        match heating_col {
+            // Schedule CSV provides a per-timestep heating column.
+            Some(col_idx) => {
+                set_typed_setpoint_source(spec, "heating", col_idx)?;
+                let source = SetpointSource::ScheduleColumn {
+                    column: "heating_setpoint".to_string(),
+                };
+                tracing::debug!(
+                    equipment = %spec.name,
+                    side = "heating",
+                    source = %source.label(),
+                    "setpoint source chosen",
+                );
+                spec.heating_setpoint_source = Some(source);
+            }
+            None => match hpxml_setpoint_profile(spec, "heating") {
+                Some((weekday_c, weekend_c)) => {
+                    validate_setpoint_profile("heating", &weekday_c)?;
+                    validate_setpoint_profile("heating", &weekend_c)?;
+                    let source = SetpointSource::Hpxml {
+                        weekday_c,
+                        weekend_c,
                     };
                     tracing::debug!(
                         equipment = %spec.name,
@@ -1320,51 +1867,51 @@ fn inject_setpoint_schedules(
                     );
                     spec.heating_setpoint_source = Some(source);
                 }
-                None => match hpxml_setpoint_profile(spec, "heating") {
-                    Some((weekday_c, weekend_c)) => {
-                        validate_setpoint_profile("heating", &weekday_c)?;
-                        validate_setpoint_profile("heating", &weekend_c)?;
-                        let source = SetpointSource::Hpxml {
-                            weekday_c,
-                            weekend_c,
-                        };
-                        tracing::debug!(
-                            equipment = %spec.name,
-                            side = "heating",
-                            source = %source.label(),
-                            "setpoint source chosen",
-                        );
-                        spec.heating_setpoint_source = Some(source);
-                    }
-                    None => {
-                        inject_default_setpoint(
-                            spec,
-                            "heating",
-                            OS_HPXML_DEFAULT_HEATING_SETPOINT_F,
-                            HEATING_DISABLED_SETPOINT_C,
-                            warnings,
-                        )?;
-                        let source = SetpointSource::DefaultProfile {
-                            profile: SetpointSource::MANUAL_THERMOSTAT.to_string(),
-                        };
-                        tracing::debug!(
-                            equipment = %spec.name,
-                            side = "heating",
-                            source = %source.label(),
-                            "setpoint source chosen",
-                        );
-                        spec.heating_setpoint_source = Some(source);
-                    }
-                },
-            }
+                None => {
+                    inject_default_setpoint(
+                        spec,
+                        "heating",
+                        OS_HPXML_DEFAULT_HEATING_SETPOINT_F,
+                        HEATING_DISABLED_SETPOINT_C,
+                        warnings,
+                    )?;
+                    let source = SetpointSource::DefaultProfile {
+                        profile: SetpointSource::MANUAL_THERMOSTAT.to_string(),
+                    };
+                    tracing::debug!(
+                        equipment = %spec.name,
+                        side = "heating",
+                        source = %source.label(),
+                        "setpoint source chosen",
+                    );
+                    spec.heating_setpoint_source = Some(source);
+                }
+            },
         }
-        if COOLING_EQUIPMENT.contains(&spec.name.as_str()) {
-            match cooling_col {
-                // Schedule CSV provides a per-timestep cooling column.
-                Some(col_idx) => {
-                    set_typed_setpoint_source(spec, "cooling", col_idx)?;
-                    let source = SetpointSource::ScheduleColumn {
-                        column: "cooling_setpoint".to_string(),
+    }
+    if COOLING_EQUIPMENT.contains(&spec.name.as_str()) {
+        match cooling_col {
+            // Schedule CSV provides a per-timestep cooling column.
+            Some(col_idx) => {
+                set_typed_setpoint_source(spec, "cooling", col_idx)?;
+                let source = SetpointSource::ScheduleColumn {
+                    column: "cooling_setpoint".to_string(),
+                };
+                tracing::debug!(
+                    equipment = %spec.name,
+                    side = "cooling",
+                    source = %source.label(),
+                    "setpoint source chosen",
+                );
+                spec.cooling_setpoint_source = Some(source);
+            }
+            None => match hpxml_setpoint_profile(spec, "cooling") {
+                Some((weekday_c, weekend_c)) => {
+                    validate_setpoint_profile("cooling", &weekday_c)?;
+                    validate_setpoint_profile("cooling", &weekend_c)?;
+                    let source = SetpointSource::Hpxml {
+                        weekday_c,
+                        weekend_c,
                     };
                     tracing::debug!(
                         equipment = %spec.name,
@@ -1374,43 +1921,26 @@ fn inject_setpoint_schedules(
                     );
                     spec.cooling_setpoint_source = Some(source);
                 }
-                None => match hpxml_setpoint_profile(spec, "cooling") {
-                    Some((weekday_c, weekend_c)) => {
-                        validate_setpoint_profile("cooling", &weekday_c)?;
-                        validate_setpoint_profile("cooling", &weekend_c)?;
-                        let source = SetpointSource::Hpxml {
-                            weekday_c,
-                            weekend_c,
-                        };
-                        tracing::debug!(
-                            equipment = %spec.name,
-                            side = "cooling",
-                            source = %source.label(),
-                            "setpoint source chosen",
-                        );
-                        spec.cooling_setpoint_source = Some(source);
-                    }
-                    None => {
-                        inject_default_setpoint(
-                            spec,
-                            "cooling",
-                            OS_HPXML_DEFAULT_COOLING_SETPOINT_F,
-                            COOLING_DISABLED_SETPOINT_C,
-                            warnings,
-                        )?;
-                        let source = SetpointSource::DefaultProfile {
-                            profile: SetpointSource::MANUAL_THERMOSTAT.to_string(),
-                        };
-                        tracing::debug!(
-                            equipment = %spec.name,
-                            side = "cooling",
-                            source = %source.label(),
-                            "setpoint source chosen",
-                        );
-                        spec.cooling_setpoint_source = Some(source);
-                    }
-                },
-            }
+                None => {
+                    inject_default_setpoint(
+                        spec,
+                        "cooling",
+                        OS_HPXML_DEFAULT_COOLING_SETPOINT_F,
+                        COOLING_DISABLED_SETPOINT_C,
+                        warnings,
+                    )?;
+                    let source = SetpointSource::DefaultProfile {
+                        profile: SetpointSource::MANUAL_THERMOSTAT.to_string(),
+                    };
+                    tracing::debug!(
+                        equipment = %spec.name,
+                        side = "cooling",
+                        source = %source.label(),
+                        "setpoint source chosen",
+                    );
+                    spec.cooling_setpoint_source = Some(source);
+                }
+            },
         }
     }
     Ok(())
@@ -1522,8 +2052,47 @@ const WATER_HEATER_EQUIPMENT: &[&str] = &[
     "Indirect Tank",
 ];
 
+/// Whether `class` is one of the water-heating equipment classes whose
+/// schedule draw and mains-temperature sources the water-heater resolver
+/// injects.
+#[must_use]
+pub fn is_water_heater_equipment(class: &str) -> bool {
+    WATER_HEATER_EQUIPMENT.contains(&class)
+}
+
+/// The roster-side water-heater schedule context shared by the assembly-time
+/// injection (every spec in the slice) and the live candidate injection (one
+/// candidate against the live roster's population).
+struct WaterHeaterScheduleRoster {
+    washer: WetApplianceDraw,
+    dishwasher: WetApplianceDraw,
+    wh_count: usize,
+    index_offset: usize,
+}
+
+impl WaterHeaterScheduleRoster {
+    fn from_specs(
+        specs: &[EquipmentSpec],
+        index_offset: usize,
+        water_heater_count: Option<usize>,
+    ) -> Self {
+        Self {
+            washer: WetApplianceDraw::new(specs, "Clothes Washer"),
+            dishwasher: WetApplianceDraw::new(specs, "Dishwasher"),
+            wh_count: water_heater_count.unwrap_or_else(|| {
+                specs
+                    .iter()
+                    .filter(|s| WATER_HEATER_EQUIPMENT.contains(&s.name.as_str()))
+                    .count()
+            }),
+            index_offset,
+        }
+    }
+}
+
 fn inject_water_heater_schedule_columns(
     specs: &mut [EquipmentSpec],
+    roster: &WaterHeaterScheduleRoster,
     csv_col_map: &HashMap<String, usize>,
     schedule: &mut ScheduleTimeSeries,
     upsample_factor: u32,
@@ -1540,8 +2109,8 @@ fn inject_water_heater_schedule_columns(
     // appliance with a positive daily volume needs its column: the volume is
     // drawn through the column's shape, so a file without it has no way to
     // express the draw.
-    let washer = WetApplianceDraw::new(specs, "Clothes Washer");
-    let dishwasher = WetApplianceDraw::new(specs, "Dishwasher");
+    let washer = &roster.washer;
+    let dishwasher = &roster.dishwasher;
     let washer_col = if washer.daily_l > 0.0 {
         Some(
             csv_col_map
@@ -1571,12 +2140,10 @@ fn inject_water_heater_schedule_columns(
         return Ok(());
     }
 
-    let wh_count = specs
-        .iter()
-        .filter(|s| WATER_HEATER_EQUIPMENT.contains(&s.name.as_str()))
-        .count();
+    let wh_count = roster.wh_count;
 
-    for (i, spec) in specs.iter_mut().enumerate() {
+    for (offset, spec) in specs.iter_mut().enumerate() {
+        let i = roster.index_offset + offset;
         if !WATER_HEATER_EQUIPMENT.contains(&spec.name.as_str()) {
             continue;
         }
@@ -3256,6 +3823,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: Vec::new(),
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -3300,6 +3868,7 @@ mod tests {
                 crate::ColumnAggregation::Mean,
             ],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -3320,6 +3889,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -3359,6 +3929,7 @@ mod tests {
                 crate::ColumnAggregation::Mean,
             ],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -4983,6 +5554,43 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
+    }
+
+    #[test]
+    fn live_wet_appliance_reconciliation_rejects_a_missing_survivor_source() {
+        let mut schedule = make_schedule_with_column("hot_water_clothes_washer", &[0.0, 1.0]);
+        let survivor = make_water_heater_spec("Electric Resistance Water Heater", 200.0);
+        let mut washer = make_spec("Clothes Washer", 0.0);
+        washer.parameters.extend([
+            ("daily_hot_water_m3".to_string(), Value::from(0.04)),
+            ("is_shared_appliance".to_string(), Value::from(true)),
+            (
+                "attached_hot_water_distribution".to_string(),
+                Value::from(true),
+            ),
+        ]);
+        let csv_col_map = schedule
+            .column_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.clone(), index))
+            .collect();
+
+        let err = super::reconcile_live_water_heater_appliance_draws(
+            std::slice::from_ref(&survivor),
+            std::slice::from_ref(&washer),
+            1,
+            &csv_col_map,
+            &mut schedule,
+            1,
+            None,
+        )
+        .expect_err("a missing survivor source must not silently drop the added draw");
+        assert!(
+            err.to_string()
+                .contains("no appliance_draw_flow_rate_source column"),
+            "the refusal names the missing source: {err}"
+        );
     }
 
     #[test]
@@ -7042,6 +7650,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: Vec::new(),
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         };
 
         let mut specs = vec![make_occupancy_spec(
@@ -7099,6 +7708,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: Vec::new(),
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         };
 
         let mut month_mult = [1.0; 12];
@@ -7304,6 +7914,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: vec![crate::schedule::ColumnAggregation::Mean],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -7332,6 +7943,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean; 2],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -7364,6 +7976,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean; 3],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -7830,6 +8443,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: vec![ColumnAggregation::Mean; 3],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         };
 
         let mut params = Map::new();
@@ -7921,6 +8535,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -8058,6 +8673,7 @@ mod tests {
                 crate::ColumnAggregation::Mean,
             ],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         };
         let basement_original = schedule.columns[1].clone();
         // Powered specs: the subject here is column preservation, not the

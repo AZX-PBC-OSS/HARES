@@ -611,6 +611,14 @@ impl Equipment for HeatPumpHeaterCore {
         self.compressor_pair_id.as_deref()
     }
 
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        Some(self.hvac.config.design_airflow_m3_s)
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.hvac.config.design_airflow_m3_s = airflow_m3_s;
+    }
+
     fn crankcase_threshold_c(&self) -> Option<f64> {
         (self.crankcase_rated_w > 0.0).then_some(self.crankcase_threshold_c)
     }

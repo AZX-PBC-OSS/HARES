@@ -652,6 +652,14 @@ impl RoomAC {
 }
 
 impl Equipment for AirConditioner {
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        Some(self.core.hvac.config.design_airflow_m3_s)
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.core.hvac.config.design_airflow_m3_s = airflow_m3_s;
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.core.hvac.hvac_load_fraction()
     }
@@ -834,6 +842,14 @@ impl Equipment for AirConditioner {
 }
 
 impl Equipment for RoomAC {
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        Some(self.core.hvac.config.design_airflow_m3_s)
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.core.hvac.config.design_airflow_m3_s = airflow_m3_s;
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.core.hvac.hvac_load_fraction()
     }

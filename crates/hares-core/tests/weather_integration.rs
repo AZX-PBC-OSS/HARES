@@ -151,6 +151,7 @@ fn minimal_schedule() -> ScheduleTimeSeries {
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean],
         timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+        column_lifecycle: Default::default(),
     }
 }
 
@@ -647,6 +648,7 @@ fn leap_year_dec31_reads_correct_weather_row() {
             source_step_secs: 3600,
             column_aggregations: vec![ColumnAggregation::Mean],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     };
 

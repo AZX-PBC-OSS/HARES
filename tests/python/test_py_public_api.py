@@ -47,6 +47,49 @@ class TestAllConsistency:
             f"Names imported from _hares but absent from __all__: {missing_from_all}"
         )
 
+    def test_equipment_input_unions_cover_every_equipment_wrapper(self) -> None:
+        import typing
+
+        blueprint = set(typing.get_args(hares.BlueprintEquipmentInput.__value__))
+        expected_blueprint = {
+            hares.GasFurnace,
+            hares.ElectricFurnace,
+            hares.AirConditioner,
+            hares.RoomAC,
+            hares.ASHPHeater,
+            hares.ASHPCooler,
+            hares.MSHPHeater,
+            hares.MSHPCooler,
+            hares.GSHPHeater,
+            hares.GSHPCooler,
+            hares.IdealHVAC,
+            hares.ElectricBaseboard,
+            hares.GasBoiler,
+            hares.ElectricBoiler,
+            hares.GasWaterHeater,
+            hares.ElectricResistanceWH,
+            hares.HeatPumpWH,
+            hares.TanklessWaterHeater,
+            hares.IndirectTank,
+            hares.CookingRange,
+            hares.ClothesDryer,
+        }
+        assert blueprint == expected_blueprint
+
+        equipment: set[type] = set()
+        for member in typing.get_args(hares.EquipmentInput.__value__):
+            if member is hares.BlueprintEquipmentInput:
+                equipment.update(blueprint)
+            else:
+                equipment.add(member)
+        assert equipment == expected_blueprint | {
+            hares.Battery,
+            hares.PV,
+            hares.EV,
+            hares.ProtocolBridge,
+            hares.CustomEquipment,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Typed handles: pyright checks these against _hares.pyi, pytest executes them
@@ -418,6 +461,7 @@ class TestDwellingInterface:
             "telemetry",
             "equipment_descriptors",
             "equipment_names",
+            "add_equipment",
             "add_battery",
             "add_pv",
             "add_ev",

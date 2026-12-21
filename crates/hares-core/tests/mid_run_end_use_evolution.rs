@@ -16,7 +16,7 @@ use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{Equipment, EquipmentConfig};
 use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
 use hares_output::callback::{BatchCallback, BatchContext, CallbackError};
-use hares_types::{BusId, EndUse};
+use hares_types::{BusId, EndUse, ZoneId};
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -421,4 +421,193 @@ fn checkpoint_round_trips_on_a_matching_evolved_layout_and_refuses_a_divergent_r
         message.contains("MidRun Fan Load") && message.contains("equipment id mismatch"),
         "the refusal names the divergent equipment and its identity: {message}"
     );
+}
+
+/// A mid-run spec replacement that introduces a new end use, a new fluid
+/// loop, and dynamic-duct humidity ports steps cleanly: active report schemas
+/// stay frozen, `EvolvingMetrics` closes the new end use exactly, the stale
+/// observation plan fails closed while a recompiled plan reads the
+/// replacement, and the matching final roster checkpoint round-trips bitwise.
+#[test]
+fn mid_run_spec_mutations_evolve_end_use_and_ports_with_frozen_reports() {
+    let reports = "\n[[reports]]\nname = \"memory\"\nselection = { verbosity = 3 }\ndestination = \"memory\"\n";
+    let build = || {
+        let mut dwelling = dwelling(simulation_config(reports, true));
+        let water_heater = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().end_use == EndUse::WATER_HEATING)
+            .expect("fixture carries a water heater")
+            .descriptor()
+            .name
+            .clone();
+        let fields = vec![format!("equipment_power[{water_heater}]")];
+
+        dwelling.step().expect("baseline step records a row");
+        let schema_at_step_zero = dwelling
+            .flushed_batches()
+            .first()
+            .expect("baseline step flushed a batch")
+            .schema();
+        assert!(
+            !schema_at_step_zero
+                .fields()
+                .iter()
+                .any(|field| field.name() == "Ceiling Fan End Use Electric Power (kW)"),
+            "precondition: the ceiling-fan end-use column is absent before the fan joins"
+        );
+        let stale_plan = dwelling
+            .observation_plan(&fields)
+            .expect("pre-mutation observation plan resolves");
+
+        // Replace the water heater with a spec on a newly allocated live
+        // fluid loop: the port table extends monotonically with the new Fluid
+        // accumulator and loop type.
+        let live_loop_count = dwelling.fluid_solver.loop_types().len();
+        let replacement_wh = common::sample_equipment_spec(
+            "Gas Water Heater",
+            &water_heater,
+            serde_json::json!({"loop_id": null, "avg_water_draw_l_per_day": 150.0}),
+        );
+        dwelling
+            .replace_equipment_spec(&water_heater, replacement_wh)
+            .expect("the spec-backed water-heater replacement joins mid-run");
+        assert!(
+            dwelling.fluid_solver.loop_types().len() > live_loop_count,
+            "the replacement's new loop type extends the fluid solver's map"
+        );
+
+        // Add both dynamic-duct heater classes: their declared humidity ports
+        // for the served and duct zones extend the live humidity table after
+        // step 0.
+        let duct_zone = dwelling
+            .latest_env()
+            .zones
+            .iter()
+            .map(|zone| zone.id)
+            .find(|zone| *zone != ZoneId(1))
+            .expect("fixture carries an unconditioned duct zone");
+        for (class, name) in [
+            ("ASHP Heater", "MidRun Dynamic ASHP"),
+            ("MSHP Heater", "MidRun Dynamic MSHP"),
+        ] {
+            let dynamic_hp = common::sample_equipment_spec(
+                class,
+                name,
+                serde_json::json!({
+                    "fraction_heating_load_served": 0.0,
+                    "fraction_cooling_load_served": 0.0,
+                    "duct": {
+                        "duct_zone_id": duct_zone.0,
+                        "duct_zone_type": "attic_vented",
+                        "duct_house_volume_m3": 500.0,
+                        "duct_supply_leakage_frac": 0.05,
+                        "duct_return_leakage_frac": 0.03,
+                        "duct_supply_ua_w_k": 30.0,
+                        "duct_return_ua_w_k": 12.0,
+                        "duct_supply_area_m2": 20.0,
+                        "duct_return_area_m2": 10.0,
+                        "duct_supply_r_m2_k_w": 1.0,
+                        "duct_return_r_m2_k_w": 1.0
+                    }
+                }),
+            );
+            dwelling
+                .add_equipment_spec(dynamic_hp)
+                .unwrap_or_else(|err| panic!("the dynamic-duct {class} joins mid-run: {err}"));
+        }
+        let humidity_zones: Vec<ZoneId> =
+            dwelling.ports.humidity.iter().map(|acc| acc.zone).collect();
+        assert!(
+            humidity_zones.contains(&ZoneId(1)) && humidity_zones.contains(&duct_zone),
+            "the dynamic-duct heaters' humidity ports are live, got {humidity_zones:?}"
+        );
+
+        // Add a raw Ceiling Fan spec: its end use was absent at report freeze.
+        let mut fan =
+            common::sample_equipment_spec("Ceiling Fan", "MidRun Fan", serde_json::json!({}));
+        fan.parameters
+            .insert("zone_id".into(), serde_json::json!(1));
+        fan.parameters.insert(
+            "power_schedule_source".into(),
+            serde_json::json!("constant"),
+        );
+        fan.parameters
+            .insert("power_constant_w".into(), serde_json::json!(1000.0));
+        fan.parameters
+            .insert("max_electric_power_w".into(), serde_json::json!(1000.0));
+        dwelling
+            .add_equipment_spec(fan)
+            .expect("the ceiling-fan spec joins mid-run");
+
+        dwelling.step().expect("the post-mutation step runs");
+        let mut stale_out = [0.0_f64; 1];
+        let err = dwelling
+            .observe_into(&stale_plan, &mut stale_out)
+            .expect_err("the stale observation plan must fail closed after replacement");
+        assert!(
+            err.to_string().contains(&water_heater) && err.to_string().contains("equipment_power"),
+            "the stale refusal names the replaced equipment and field: {err}"
+        );
+        let fresh_plan = dwelling
+            .observation_plan(&fields)
+            .expect("a recompiled observation plan resolves against the live roster");
+        let mut fresh_out = [0.0_f64; 1];
+        dwelling
+            .observe_into(&fresh_plan, &mut fresh_out)
+            .expect("the recompiled plan reads the replacement");
+        assert!(
+            fresh_out[0].is_finite(),
+            "the recompiled plan observes the replacement's finite power"
+        );
+        (dwelling, schema_at_step_zero)
+    };
+
+    let (mut continuous, schema_at_step_zero) = build();
+    let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
+    let (mut restored, _) = build();
+    restored
+        .load_checkpoint(checkpoint.clone())
+        .expect("the checkpoint restores onto the matching mutated roster");
+    assert_eq!(
+        restored
+            .save_checkpoint()
+            .expect("restored checkpoint saves"),
+        checkpoint,
+        "the matching evolved-roster checkpoint round-trips bitwise"
+    );
+
+    let continuous_result = continuous.simulate().expect("continuous run finishes");
+    let restored_result = restored.simulate().expect("restored run finishes");
+    assert_eq!(
+        restored_result.metrics, continuous_result.metrics,
+        "metrics finalise equal after the checkpoint round-trip"
+    );
+    let metrics = continuous_result
+        .metrics
+        .as_ref()
+        .expect("metrics requested");
+    let fan_energy = metrics
+        .total_energy_kwh
+        .per_end_use
+        .get("ceiling_fan")
+        .copied()
+        .expect("the mid-run ceiling-fan end use appears in per_end_use");
+    assert!(
+        fan_energy > 0.0,
+        "the fan contributed energy, got {fan_energy}"
+    );
+    let sum: f64 = metrics.total_energy_kwh.per_end_use.values().copied().sum();
+    let net = metrics.total_energy_kwh.net_energy_kwh;
+    assert!(
+        (sum - net).abs() <= 1e-9 * net.abs().max(1.0),
+        "per_end_use must sum to net_energy_kwh: sum={sum}, net={net}"
+    );
+    for batch in continuous.flushed_batches() {
+        assert_eq!(
+            batch.schema(),
+            schema_at_step_zero,
+            "every recorded batch keeps the step-zero Arrow schema verbatim"
+        );
+    }
 }

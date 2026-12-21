@@ -17,7 +17,7 @@ use arrow::datatypes::Schema;
 use chrono_tz::Tz;
 use hares_control::DispatchTarget;
 use hares_equipment::Equipment;
-use hares_input::Selection;
+use hares_input::{EquipmentSpec, Selection};
 use hares_output::{
     Catalogue, CatalogueInput, MetricsCalculator, RowPlan, StreamingRecorder, build_catalogue,
     build_schema as build_schema_from_catalogue, build_schema_for_columns,
@@ -328,7 +328,7 @@ struct FreshOutputCaches {
 
 /// Everything [`Dwelling::plan_roster_caches`] derives from a prospective
 /// roster, installed verbatim by [`Dwelling::install_roster_caches`].
-struct RosterPlan {
+pub(super) struct RosterPlan {
     equipment_id_by_name: HashMap<String, EquipmentId>,
     dispatch_targets: Vec<DispatchTarget>,
     ambient_locations: Vec<AmbientLocation>,
@@ -379,7 +379,7 @@ struct RosterPlan {
 /// Built-in actors are placed after the leading run of kept built-in
 /// actors, so built-in actors stay ahead of user actors in registration
 /// order; caller-supplied actors are appended as user actors.
-struct ActorRosterChange {
+pub(super) struct ActorRosterChange {
     keep: Vec<bool>,
     /// The warning for each live actor the change evicts because it leaves
     /// one of the actor's targets with no equipment to act on.
@@ -409,7 +409,7 @@ impl ActorRosterChange {
         arranged
     }
 
-    fn prospective<'a>(&'a self, live: &'a [Box<dyn Actor>]) -> Vec<&'a dyn Actor> {
+    pub(super) fn prospective<'a>(&'a self, live: &'a [Box<dyn Actor>]) -> Vec<&'a dyn Actor> {
         Self::arrange(
             live.iter()
                 .zip(&self.keep)
@@ -441,12 +441,10 @@ fn reject_candidate(err: HaresError, candidate: &mut dyn Equipment) -> HaresErro
 /// is verified against the descriptor. Returns the next never-reused id.
 ///
 /// The counter is monotonic past every id it issued and every explicit id
-/// that could advance it, so the skip loop is normally zero iterations. The
-/// single id that can be in use at the counter is an explicit `u32::MAX` (a
-/// checked advance cannot pass it, so the counter stays below), and the skip
-/// hands the auto-assign the next genuinely free id instead of re-issuing the
-/// in-use boundary value. Exhaustion is a loud typed error, never a silent
-/// duplicate.
+/// that could advance it, so the skip loop is normally zero iterations.
+/// `u32::MAX` is rejected explicitly: accepting and later removing it would
+/// let automatic assignment issue the same boundary id again. Exhaustion is a
+/// loud typed error, never a silent duplicate.
 ///
 /// The write lands only when the id actually changes: an equipment being
 /// re-registered after `remove_equipment` still carries the initialized mark
@@ -472,8 +470,23 @@ pub(super) fn assign_equipment_identity(
                 ))
             })?;
         }
+        if candidate == u32::MAX {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{name}': no free equipment id remains below u32::MAX; \
+                 issuing the boundary id would exhaust the never-reused counter and \
+                 allow its later reuse"
+            )));
+        }
         EquipmentId(candidate)
     } else {
+        if requested.0 == u32::MAX {
+            return Err(HaresError::Equipment(format!(
+                "equipment id {:?}: equipment '{name}' cannot advance the dwelling's \
+                 never-reused id counter past u32::MAX; accepting and later removing \
+                 this id would let a subsequent automatic assignment reuse it",
+                requested
+            )));
+        }
         // The exemption applies only on the replace path, where it excludes
         // exactly the evictee (names are unique). The add path has no
         // evictee, so `None` exempts nobody.
@@ -509,9 +522,8 @@ pub(super) fn assign_equipment_identity(
             eq.descriptor().id
         )));
     }
-    // Advance past every entering id, checked rather than saturating: an
-    // explicit `u32::MAX` cannot be advanced past, so the counter stays where
-    // it is and the skip loop above keeps the boundary safe.
+    // Advance past every entering id. The explicit and automatic arms above
+    // reject `u32::MAX`, so this advance always has a representable successor.
     Ok(match assigned.0.checked_add(1) {
         Some(next) => next_id.max(next),
         None => next_id,
@@ -519,7 +531,7 @@ pub(super) fn assign_equipment_identity(
 }
 
 impl Dwelling {
-    fn equipment_refs(&self) -> Vec<&dyn Equipment> {
+    pub(super) fn equipment_refs(&self) -> Vec<&dyn Equipment> {
         self.equipment.iter().map(AsRef::as_ref).collect()
     }
 
@@ -694,9 +706,15 @@ impl Dwelling {
         }
     }
 
+    /// Checks the RNG-stream uniqueness contract across a planned actor
+    /// change (its supplied and built-in actors against the live actors).
+    pub(super) fn check_actor_change_rng_pairs(&self, change: &ActorRosterChange) -> Result<()> {
+        self.ensure_actor_rng_pairs_free(&change.supplied, &change.built_in)
+    }
+
     /// An actor roster change that keeps the live actors `keep` selects
     /// and adds nothing yet.
-    fn actor_change(&self, keep: Vec<bool>) -> ActorRosterChange {
+    pub(super) fn actor_change(&self, keep: Vec<bool>) -> ActorRosterChange {
         let insert_at = self
             .actors
             .iter()
@@ -718,7 +736,7 @@ impl Dwelling {
     /// actor stays when `keep` selects it, unless the change takes away
     /// the equipment of one of its targets ([`Actor::dispatch_targets`]);
     /// such an actor is evicted with a warning.
-    fn equipment_change_actors(
+    pub(super) fn equipment_change_actors(
         &self,
         after: &[&dyn Equipment],
         keep: impl Fn(&dyn Actor) -> bool,
@@ -757,7 +775,7 @@ impl Dwelling {
     /// build, priced by `tariff`. A seed whose actor name the changed
     /// roster already carries builds nothing; a driver rebuilt under the
     /// name of one of `rebuilt` takes over its state.
-    fn seed_built_in_actors(
+    pub(super) fn seed_built_in_actors(
         &self,
         change: &mut ActorRosterChange,
         equipment: &[Box<dyn Equipment>],
@@ -793,7 +811,7 @@ impl Dwelling {
         Ok(())
     }
 
-    fn commit_actor_change(&mut self, change: ActorRosterChange) {
+    pub(super) fn commit_actor_change(&mut self, change: ActorRosterChange) {
         let built_in_names: Vec<String> = change
             .built_in
             .iter()
@@ -1061,9 +1079,45 @@ impl Dwelling {
             )));
         }
         let supplies_actors = !actors.is_empty();
+        let attachment = super::live_spec::take_detached_schedule_attachment(&mut eq)
+            .map_err(|err| reject_candidate(err, eq.as_mut()))?;
+        let mut staged_detached = match attachment {
+            Some(attachment) => match super::live_spec::stage_detached_schedule(
+                self.environment.schedule(),
+                attachment,
+            ) {
+                Ok(staged) => Some(staged),
+                Err(err) => return Err(reject_candidate(err, eq.as_mut())),
+            },
+            None => None,
+        };
+        if let Some(staged) = staged_detached.as_mut()
+            && (super::live_spec::is_water_heater_spec(&staged.spec)
+                || super::live_spec::is_wet_appliance_spec(&staged.spec))
+        {
+            if staged.schedule.is_none() {
+                staged.schedule = Some(self.environment.schedule().clone());
+            }
+            let schedule = staged.schedule.as_mut().expect("schedule just staged");
+            if let Err(err) =
+                self.reconcile_restored_roster_schedules(Some(&staged.spec), schedule, None)
+            {
+                return Err(reject_candidate(err, eq.as_mut()));
+            }
+        }
+        let remaps = staged_detached
+            .as_ref()
+            .map_or(&[][..], |staged| staged.remaps.as_slice());
         let planned = self
             .validate_candidate_equipment(&mut eq)
             .and_then(|next_equipment_id| {
+                if !remaps.is_empty() && !eq.remap_schedule_columns(remaps)? {
+                    return Err(HaresError::Equipment(format!(
+                        "equipment '{}' cannot relocate schedule column references for its \
+                         restored derived schedule data",
+                        eq.descriptor().name
+                    )));
+                }
                 if initialize {
                     self.initialize_host_equipment(eq.as_mut(), None)?;
                 }
@@ -1085,6 +1139,25 @@ impl Dwelling {
             });
         let (next_equipment_id, change, plan) =
             planned.map_err(|err| reject_candidate(err, eq.as_mut()))?;
+        let (heating_setpoint, cooling_setpoint) = match staged_detached.as_ref() {
+            Some(staged) => self
+                .resolved_spec_setpoints(&staged.spec)
+                .map_err(|err| reject_candidate(err, eq.as_mut()))?,
+            None => (None, None),
+        };
+        let restored_stage_table = match staged_detached.as_ref() {
+            Some(staged) => self
+                .restored_spec_stage_table(&staged.spec)
+                .map_err(|err| reject_candidate(err, eq.as_mut()))?,
+            None => None,
+        };
+        let restored_setpoints_reconciled = match staged_detached.as_ref() {
+            Some(staged) => Some(
+                self.restored_spec_setpoints_reconciled(&staged.spec)
+                    .map_err(|err| reject_candidate(err, eq.as_mut()))?,
+            ),
+            None => None,
+        };
         let mut joined_warnings: Vec<Warning> = Vec::new();
         eq.drain_warnings(&mut joined_warnings);
         // Post-registration LUT mutation through the Equipment trait
@@ -1095,9 +1168,30 @@ impl Dwelling {
         for warning in joined_warnings {
             self.warnings.push_warning(warning);
         }
-        let resolved_entry = ResolvedEquipment::from_equipment(eq.as_ref(), None, None);
+        let resolved_entry =
+            ResolvedEquipment::from_equipment(eq.as_ref(), heating_setpoint, cooling_setpoint);
+        let eq_name = eq.descriptor().name.clone();
         self.equipment.push(eq);
+        // A plain trait-object equipment carries no spec; clear any stale
+        // entry so roster-wide spec reconciliation never reads a departed
+        // unit's spec. A returned spec-backed box carries its restored spec.
+        self.live_equipment_specs.remove(&eq_name);
+        self.setpoints_reconciled_by_equipment.remove(&eq_name);
+        if let Some(reconciled) = restored_setpoints_reconciled {
+            self.setpoints_reconciled_by_equipment
+                .insert(eq_name.clone(), reconciled);
+        }
+        if let Some(mut staged) = staged_detached {
+            if let Some(schedule) = staged.schedule.take() {
+                *self.environment.schedule_mut() = schedule;
+            }
+            self.live_equipment_specs
+                .insert(eq_name.clone(), staged.spec);
+        }
         self.resolved.equipment.push(resolved_entry);
+        if let Some(table) = restored_stage_table {
+            self.hvac_stage_tables.insert(eq_name, table);
+        }
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
         // The caller's supplied actors register with the equipment: the
@@ -1202,7 +1296,7 @@ impl Dwelling {
     /// begun every declared port must already be carried by the live table
     /// or be an appendable `Thermal`, `Humidity`, or non-conflicting `Fluid`
     /// slot.
-    fn validate_candidate_ports(&self, eq: &dyn Equipment) -> Result<()> {
+    pub(super) fn validate_candidate_ports(&self, eq: &dyn Equipment) -> Result<()> {
         let env_zone_ids: HashSet<ZoneId> = self.latest_env.zones.iter().map(|z| z.id).collect();
         validate_equipment_zones(eq.ports(), &env_zone_ids)?;
         validate_equipment_stage(eq)?;
@@ -1308,9 +1402,22 @@ impl Dwelling {
         let change = self.equipment_change_actors(&[], |_| true);
         let plan = self.plan_roster_caches(&[], &change.prospective(&self.actors))?;
         self.equipment.clear();
+        let removed_specs: Vec<EquipmentSpec> = self
+            .live_equipment_specs
+            .drain()
+            .map(|(_, spec)| spec)
+            .collect();
         self.resolved.equipment.clear();
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
+        if !removed_specs.is_empty() {
+            let removed: Vec<&EquipmentSpec> = removed_specs.iter().collect();
+            super::live_spec::retire_live_spec_derived_columns(
+                self.environment.schedule_mut(),
+                &removed,
+                &[],
+            );
+        }
         self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         Ok(())
     }
@@ -1344,10 +1451,36 @@ impl Dwelling {
             let plan = self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
             (change, plan)
         };
+        let staged_removal = if let Some(removed_spec) = self.live_equipment_specs.get(name) {
+            let mut staged = self.environment.schedule().clone();
+            let surviving: Vec<&EquipmentSpec> = self
+                .live_equipment_specs
+                .iter()
+                .filter(|(surviving, _)| surviving.as_str() != name)
+                .map(|(_, spec)| spec)
+                .collect();
+            let attachment = super::live_spec::detach_live_spec_derived_columns_for_handoff(
+                &mut staged,
+                removed_spec.clone(),
+                &surviving,
+                true,
+            );
+            self.reconcile_removed_roster_schedules(name, removed_spec, &mut staged)?;
+            Some((staged, attachment))
+        } else {
+            None
+        };
         let removed = self.equipment.remove(pos);
+        self.live_equipment_specs.remove(name);
         self.resolved.equipment.remove(pos);
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
+        let removed = if let Some((staged, attachment)) = staged_removal {
+            *self.environment.schedule_mut() = staged;
+            super::live_spec::attach_detached_schedule(removed, attachment)
+        } else {
+            removed
+        };
         self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         Ok(removed)
     }
@@ -1381,6 +1514,69 @@ impl Dwelling {
             let plan = self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
             (change, plan)
         };
+        let removed_names: Vec<String> = self
+            .equipment
+            .iter()
+            .zip(&removed)
+            .filter(|(_, is_removed)| **is_removed)
+            .map(|(equipment, _)| equipment.descriptor().name.clone())
+            .collect();
+        let removed_water_heaters = self
+            .equipment
+            .iter()
+            .zip(&removed)
+            .filter(|(eq, is_removed)| {
+                **is_removed && eq.descriptor().end_use == EndUse::WATER_HEATING
+            })
+            .count();
+        let removed_wet_appliance = self.equipment.iter().zip(&removed).any(|(eq, is_removed)| {
+            if !*is_removed {
+                return false;
+            }
+            let desc = eq.descriptor();
+            super::live_spec::is_wet_appliance_name(desc.equipment_type.as_ref())
+                || super::live_spec::is_wet_appliance_name(&desc.name)
+        });
+        let mut removed_specs: Vec<EquipmentSpec> = Vec::new();
+        for (equipment, is_removed) in self.equipment.iter().zip(&removed) {
+            if *is_removed
+                && let Some(spec) = self.live_equipment_specs.get(&equipment.descriptor().name)
+            {
+                removed_specs.push(spec.clone());
+            }
+        }
+        let staged_removal =
+            if !removed_specs.is_empty() || removed_water_heaters > 0 || removed_wet_appliance {
+                let mut staged = self.environment.schedule().clone();
+                if !removed_specs.is_empty() {
+                    let removed_refs: Vec<&EquipmentSpec> = removed_specs.iter().collect();
+                    let surviving: Vec<&EquipmentSpec> = self
+                        .live_equipment_specs
+                        .iter()
+                        .filter(|(surviving, _)| {
+                            !removed_names.iter().any(|removed| removed == *surviving)
+                        })
+                        .map(|(_, spec)| spec)
+                        .collect();
+                    super::live_spec::retire_live_spec_derived_columns(
+                        &mut staged,
+                        &removed_refs,
+                        &surviving,
+                    );
+                }
+                self.reconcile_removed_end_uses_schedules(
+                    &removed_names,
+                    removed_water_heaters,
+                    removed_wet_appliance,
+                    &mut staged,
+                )?;
+                Some(staged)
+            } else {
+                None
+            };
+        for name in &removed_names {
+            self.live_equipment_specs.remove(name);
+        }
         let previous_entries = std::mem::take(&mut self.resolved.equipment);
         let mut remaining_entries = Vec::with_capacity(previous_entries.len() - removed_count);
         for (entry, is_removed) in previous_entries.into_iter().zip(removed) {
@@ -1391,8 +1587,18 @@ impl Dwelling {
         self.resolved.equipment = remaining_entries;
         self.equipment
             .retain(|e| !end_uses.contains(&e.descriptor().end_use));
+        let live_names: HashSet<&str> = self
+            .equipment
+            .iter()
+            .map(|e| e.descriptor().name.as_str())
+            .collect();
+        self.live_equipment_specs
+            .retain(|name, _| live_names.contains(name.as_str()));
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
+        if let Some(staged) = staged_removal {
+            *self.environment.schedule_mut() = staged;
+        }
         self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         Ok(removed_count)
     }
@@ -1521,6 +1727,102 @@ impl Dwelling {
             });
         let (pos, next_equipment_id, change, plan) =
             planned.map_err(|err| reject_candidate(err, new_equipment.as_mut()))?;
+        let candidate_attachment =
+            match super::live_spec::take_detached_schedule_attachment(&mut new_equipment) {
+                Ok(attachment) => attachment,
+                Err(err) => return Err(reject_candidate(err, new_equipment.as_mut())),
+            };
+        let mut staged_replace: Option<super::live_spec::StagedRosterReplace> = None;
+        if self.live_equipment_specs.contains_key(name) || candidate_attachment.is_some() {
+            let mut staged = self.environment.schedule().clone();
+            let target_spec = self.live_equipment_specs.get(name).cloned();
+            let target_attachment = target_spec.as_ref().map(|evicted_spec| {
+                let protected: Vec<&EquipmentSpec> = self
+                    .live_equipment_specs
+                    .iter()
+                    .filter(|(surviving, _)| surviving.as_str() != name)
+                    .map(|(_, spec)| spec)
+                    .collect();
+                super::live_spec::detach_live_spec_derived_columns_for_handoff(
+                    &mut staged,
+                    evicted_spec.clone(),
+                    &protected,
+                    false,
+                )
+            });
+            let (candidate_spec, candidate_remaps, lease_guard) = if let Some(attachment) =
+                candidate_attachment
+            {
+                match super::live_spec::restore_detached_schedule_into(&mut staged, attachment) {
+                    Ok(restored) => (Some(restored.spec), restored.remaps, restored.lease_guard),
+                    Err(err) => {
+                        return Err(reject_candidate(err, new_equipment.as_mut()));
+                    }
+                }
+            } else {
+                (None, Vec::new(), None)
+            };
+            if !candidate_remaps.is_empty() {
+                match new_equipment.remap_schedule_columns(&candidate_remaps) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(reject_candidate(
+                            HaresError::Equipment(format!(
+                                "equipment '{}' cannot relocate schedule column references \
+                                 for its restored derived schedule data",
+                                new_equipment.descriptor().name
+                            )),
+                            new_equipment.as_mut(),
+                        ));
+                    }
+                    Err(err) => return Err(reject_candidate(err, new_equipment.as_mut())),
+                }
+            }
+            if (candidate_spec.is_some() || target_spec.is_some())
+                && let Err(err) = self.reconcile_restored_roster_schedules(
+                    candidate_spec.as_ref(),
+                    &mut staged,
+                    Some(name),
+                )
+            {
+                return Err(reject_candidate(err, new_equipment.as_mut()));
+            }
+            staged_replace = Some(super::live_spec::StagedRosterReplace {
+                schedule: staged,
+                evicted_attachment: target_attachment,
+                candidate_spec,
+                _lease_guard: lease_guard,
+            });
+        }
+        let candidate_setpoints = match staged_replace
+            .as_ref()
+            .and_then(|staged| staged.candidate_spec.as_ref())
+        {
+            Some(spec) => Some(
+                self.resolved_spec_setpoints(spec)
+                    .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?,
+            ),
+            None => None,
+        };
+        let candidate_stage_table = match staged_replace
+            .as_ref()
+            .and_then(|staged| staged.candidate_spec.as_ref())
+        {
+            Some(spec) => self
+                .restored_spec_stage_table(spec)
+                .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?,
+            None => None,
+        };
+        let candidate_setpoints_reconciled = match staged_replace
+            .as_ref()
+            .and_then(|staged| staged.candidate_spec.as_ref())
+        {
+            Some(spec) => Some(
+                self.restored_spec_setpoints_reconciled(spec)
+                    .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?,
+            ),
+            None => None,
+        };
         // The evicted equipment's deferred step warnings drain before it
         // leaves: unstamped before the first step, stamped with the step in
         // flight after. Every call into equipment code happens before the
@@ -1539,18 +1841,62 @@ impl Dwelling {
         for warning in drained {
             self.warnings.push_warning(warning);
         }
+        let new_name = new_equipment.descriptor().name.clone();
         let old = std::mem::replace(&mut self.equipment[pos], new_equipment);
+        let previous_reconciliation = if candidate_setpoints_reconciled.is_none()
+            && new_name == name
+            && self.equipment[pos].thermostat_axes().is_some()
+        {
+            self.setpoints_reconciled_by_equipment.get(name).cloned()
+        } else {
+            None
+        };
+        let mut restored_candidate_spec = None;
+        let old = if let Some(staged_replace) = staged_replace {
+            *self.environment.schedule_mut() = staged_replace.schedule;
+            restored_candidate_spec = staged_replace.candidate_spec;
+            match staged_replace.evicted_attachment {
+                Some(attachment) => super::live_spec::attach_detached_schedule(old, attachment),
+                None => old,
+            }
+        } else {
+            old
+        };
         // A trait-object replacement carries no resolved spec from which to
         // refresh inspection metadata. Never serve the evicted DX unit's
         // stage table under the replacement's reused name.
+        self.live_equipment_specs.remove(name);
+        self.live_equipment_specs.remove(&new_name);
+        self.setpoints_reconciled_by_equipment.remove(name);
+        self.setpoints_reconciled_by_equipment.remove(&new_name);
+        if let Some(reconciled) = candidate_setpoints_reconciled {
+            self.setpoints_reconciled_by_equipment
+                .insert(new_name.clone(), reconciled);
+        } else if let Some(previous) = previous_reconciliation {
+            self.setpoints_reconciled_by_equipment
+                .insert(new_name.clone(), previous);
+        }
+        if let Some(spec) = restored_candidate_spec {
+            self.live_equipment_specs.insert(new_name.clone(), spec);
+        }
         self.hvac_stage_tables.remove(name);
+        if let Some(table) = candidate_stage_table {
+            self.hvac_stage_tables.insert(new_name.clone(), table);
+        }
         // The replacement's read-back may describe a different equipment
         // (name, identity, end use, resolved parameters and live DER
         // metadata), so rebuild its whole entry.
-        self.resolved.equipment[pos] = ResolvedEquipment::from_replacement(
-            self.equipment[pos].as_ref(),
-            self.resolved.equipment.get(pos),
-        );
+        self.resolved.equipment[pos] = match candidate_setpoints {
+            Some((heating_setpoint, cooling_setpoint)) => ResolvedEquipment::from_equipment(
+                self.equipment[pos].as_ref(),
+                heating_setpoint,
+                cooling_setpoint,
+            ),
+            None => ResolvedEquipment::from_replacement(
+                self.equipment[pos].as_ref(),
+                self.resolved.equipment.get(pos),
+            ),
+        };
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
         // Name-based filtering cannot distinguish replacement-in-kind from
@@ -1744,12 +2090,18 @@ impl Dwelling {
     /// prospective equipment, an output-schema drift, a fluid-loop
     /// conflict, and the creation of the output recorder (which creates
     /// the output file).
-    fn plan_roster_caches(
+    pub(super) fn plan_roster_caches(
         &self,
         equipment: &[&dyn Equipment],
         actors: &[&dyn Actor],
     ) -> Result<RosterPlan> {
         let prospective = actor_equipment(equipment);
+        // Assembly retains its legacy unwired-tank allocation behavior. Every
+        // later roster plan, including pre-step trait-object changes, must
+        // keep each indirect tank coupled to a surviving boiler loop.
+        if self.roster.roster_epoch > 0 {
+            self.validate_surviving_indirect_tanks(equipment)?;
+        }
         for actor in actors {
             actor.validate_equipment(&prospective)?;
         }
@@ -2279,7 +2631,7 @@ impl Dwelling {
     /// name accessor and [`Actor::resolve_equipment_id`], which must not
     /// panic. Every entrance commits its new equipment and actor rosters
     /// immediately before calling this.
-    fn install_roster_caches(&mut self, plan: RosterPlan) {
+    pub(super) fn install_roster_caches(&mut self, plan: RosterPlan) {
         self.roster.roster_epoch = self
             .roster
             .roster_epoch
@@ -2300,6 +2652,8 @@ impl Dwelling {
         // removal, end-use removal, and clearing; replacements explicitly
         // drop the old table above because their reused name stays live.
         self.hvac_stage_tables
+            .retain(|name, _| plan.equipment_id_by_name.contains_key(name));
+        self.setpoints_reconciled_by_equipment
             .retain(|name, _| plan.equipment_id_by_name.contains_key(name));
         self.equipment_id_by_name = plan.equipment_id_by_name;
         self.roster.catalogue = plan.catalogue;

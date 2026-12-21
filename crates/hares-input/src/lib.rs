@@ -107,15 +107,20 @@ pub use resstock_csv::parse_resstock_csv;
 pub use sample_weight::{SampleWeightClass, classify_sample_weight};
 pub use schedule::resolve_occupancy_column;
 pub use schedule::{
-    ColumnAggregation, ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin,
+    ColumnAggregation, DetachedScheduleColumn, ScheduleColumn, ScheduleColumnLease,
+    ScheduleColumnLeaseGuard, ScheduleColumnLifecycle, ScheduleTimeSeries, ScheduleTimestampOrigin,
     ScheduleTimestamps, parse_schedule_csv,
 };
 pub use schedule_resolve::check_hvac_setpoint_invariants;
 pub use schedule_resolve::parse_default_profiles_str;
-pub use schedule_resolve::{DefaultProfiles, DefaultScheduleProfile, load_default_profiles};
 pub use schedule_resolve::{
-    ScheduleInjectionContext, inject_schedule_into_specs,
-    inject_schedule_into_specs_with_pre_period,
+    DefaultProfiles, DefaultScheduleProfile, load_default_profiles,
+    reconcile_live_water_heater_schedules, remap_schedule_column_indices,
+};
+pub use schedule_resolve::{
+    LiveScheduleInjectionContext, ScheduleInjectionContext, inject_schedule_into_live_spec,
+    inject_schedule_into_specs, inject_schedule_into_specs_with_pre_period,
+    is_water_heater_equipment, referenced_schedule_column_indices,
 };
 pub use setpoint_source::SetpointSource;
 pub use site_location::{

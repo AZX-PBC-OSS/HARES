@@ -41,6 +41,7 @@ mod py_resolved;
 mod py_result;
 mod py_scenario;
 mod py_schema;
+mod py_spec;
 mod py_tariff;
 mod py_telemetry;
 mod py_water_heater;

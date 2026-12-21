@@ -14,6 +14,8 @@ use hares_physics::solar::{
 use serde_json::json;
 use std::path::PathBuf;
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -1722,6 +1724,50 @@ fn multi_pv_allocation_is_independent_of_declaration_order() {
             "{name}: the 6 kW array must shade the smaller roof"
         );
     }
+}
+
+#[test]
+fn live_pv_add_reserves_resident_area_and_replacement_releases_the_evicted_array() {
+    let roofs = [("Roof1", 430.56), ("Roof2", 645.83)];
+    let xml = flat_roof_pv_xml(&roofs, &[(11_000.0, 0.0, 180.0)]);
+    let mut dwelling = base_pv_dwelling("live-roof-reservation", &xml)
+        .expect("the initial 11 kW array builds on the larger roof");
+    let registered = flat_roofs_by_area(&dwelling, &xml);
+    let small = &registered[0];
+    let large = &registered[1];
+    assert_eq!(
+        pv_attachment(&dwelling, "PV"),
+        Some((large.surface_id, 11_000.0))
+    );
+
+    dwelling
+        .add_equipment_spec(common::sample_equipment_spec(
+            "PV",
+            "Second PV",
+            json!({"capacity_w": 6_000.0, "tilt_deg": 0.0, "azimuth_deg": 180.0}),
+        ))
+        .expect("the second live array joins on the roof with more remaining area");
+    assert_eq!(
+        pv_attachment(&dwelling, "Second PV"),
+        Some((small.surface_id, 6_000.0)),
+        "the resident 11 kW array reserves the larger roof's area"
+    );
+
+    dwelling
+        .replace_equipment_spec(
+            "PV",
+            common::sample_equipment_spec(
+                "PV",
+                "PV",
+                json!({"capacity_w": 11_000.0, "tilt_deg": 0.0, "azimuth_deg": 180.0}),
+            ),
+        )
+        .expect("the replacement fits on the larger roof once its evictee leaves");
+    assert_eq!(
+        pv_attachment(&dwelling, "PV"),
+        Some((large.surface_id, 11_000.0)),
+        "the evicted array must not reserve area against its own replacement"
+    );
 }
 
 /// An explicit standalone attachment reserves its collector area before

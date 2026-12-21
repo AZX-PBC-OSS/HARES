@@ -219,6 +219,7 @@ fn a_stamp_unaligned_to_its_own_step_still_expands() {
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean],
         timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+        column_lifecycle: Default::default(),
     };
 
     let resampled = source.resample(900).expect("upsample should work");

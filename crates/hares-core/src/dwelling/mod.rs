@@ -11,6 +11,7 @@ pub use checkpointing::PreparedDwellingRestore;
 pub(crate) mod conversions;
 mod dispatcher;
 mod envelope_lut;
+mod live_spec;
 mod loop_allocator;
 mod premise_zip;
 mod recording;
@@ -75,8 +76,9 @@ use hares_equipment::{
     RegularGridInterpolator, SetpointReconciliation, UNegTable,
 };
 use hares_input::{
-    Building, DefaultsSource, Destination, InputSource, PvPanelDefaults, ScheduleInjectionContext,
-    SetpointSource, SimulationConfig, WeatherInput, ceiling_fan_months_from_monthly_dry_bulb,
+    Building, DefaultsSource, Destination, EquipmentSpec, InputSource, PvPanelDefaults,
+    ScheduleInjectionContext, SetpointSource, SimulationConfig, WeatherInput,
+    ceiling_fan_months_from_monthly_dry_bulb,
 };
 use hares_output::DEFAULT_SETPOINT_DEADBAND_C;
 use hares_output::callback::{BatchCallback, CallbackAttachment};
@@ -1189,6 +1191,7 @@ fn attach_pv_to_roofs(
     geometry: &[crate::environment::SurfaceGeometry],
     warnings: &mut WarningLog,
     overrides: &Value,
+    existing_attachments: &[(u32, f64)],
 ) -> Result<()> {
     use hares_input::hpxml::building::BoundaryType;
 
@@ -1341,6 +1344,14 @@ fn attach_pv_to_roofs(
         .enumerate()
         .map(|(pos, roof)| (roof.index, pos))
         .collect();
+    // Arrays already on the live roster reserve their collector area before
+    // this candidate's automatic placement, so a live addition never
+    // over-subscribes a roof its resident panels already cover.
+    for &(boundary_id, capacity_w) in existing_attachments {
+        if let Some(&pos) = roof_pos_by_index.get(&boundary_id) {
+            remaining_area_m2[pos] -= capacity_w * COLLECTOR_AREA_PER_W;
+        }
+    }
 
     /// One array eligible for automatic attachment.
     struct Candidate {
@@ -1908,6 +1919,13 @@ pub struct Dwelling {
     /// checkpoint schema untouched.
     hvac_stage_tables: HashMap<String, hares_input::HvacStageTable>,
     equipment: Vec<Box<dyn Equipment>>,
+    /// The effective post-preparation `EquipmentSpec` each live built-in
+    /// equipment was constructed from, keyed by display name. The live spec
+    /// pipeline reads it to resolve roster-wide blower design airflow and to
+    /// re-apportion surviving water heaters' shared-appliance draw columns
+    /// atomically; trait-object additions/replacements have no spec entry.
+    /// Kept aligned with every roster mutation, never persisted.
+    live_equipment_specs: HashMap<String, EquipmentSpec>,
     equipment_id_by_name: HashMap<String, EquipmentId>,
     /// Next never-reused equipment id for `add_equipment` /
     /// `replace_equipment` auto-assignment. Monotonic: advanced past every
@@ -3264,6 +3282,7 @@ fn assemble_from_blueprint_with_seed(
         &surface_geometry,
         warnings,
         &override_root,
+        &[],
     )?;
     register_pv_roof_shading(
         &equipment_specs,
@@ -4006,6 +4025,17 @@ fn assemble_from_blueprint_with_seed(
         .iter()
         .map(|(&z, &w)| (z, w))
         .collect();
+    let live_equipment_specs: HashMap<String, EquipmentSpec> = {
+        let built_names: HashSet<&str> = equipment
+            .iter()
+            .map(|eq| eq.descriptor().name.as_str())
+            .collect();
+        equipment_specs
+            .iter()
+            .filter(|spec| built_names.contains(spec.effective_instance_name()))
+            .map(|spec| (spec.effective_instance_name().to_string(), spec.clone()))
+            .collect()
+    };
 
     let mut dwelling = Dwelling {
         bldg_id: config.bldg_id,
@@ -4033,6 +4063,7 @@ fn assemble_from_blueprint_with_seed(
         #[cfg(any(test, debug_assertions))]
         test_closure_uncounted_loss_w: 0.0,
         equipment,
+        live_equipment_specs,
         equipment_id_by_name,
         next_equipment_id,
         thermal_solver: solvers.thermal,
@@ -9508,6 +9539,7 @@ destination = "memory"
             dwelling.next_equipment_id = dwelling.next_equipment_id.max(next);
         }
         dwelling.equipment = equipment;
+        dwelling.live_equipment_specs.clear();
         dwelling.equipment_id_by_name = dwelling
             .equipment
             .iter()

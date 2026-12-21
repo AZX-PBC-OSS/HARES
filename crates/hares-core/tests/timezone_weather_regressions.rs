@@ -142,6 +142,7 @@ fn hourly_schedule(start: DateTime<FixedOffset>) -> ScheduleTimeSeries {
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean],
         timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+        column_lifecycle: Default::default(),
     }
 }
 

@@ -26,6 +26,8 @@ use hares_types::{
     PortSlots, Telemetry, TelemetryField,
 };
 
+mod common;
+
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -267,5 +269,73 @@ fn replace_equipment_with_the_same_name_keeps_the_identity_contract() {
         core_entries,
         dwelling.equipment().len(),
         "equipment_core must hold one entry per equipment after a replace + step"
+    );
+}
+
+/// The spec-backed replacement entrance enforces the same surviving-name
+/// uniqueness contract as the trait-object entrance: a replacement may reuse
+/// only the evicted equipment's name, never a surviving equipment's, and a
+/// rejected replacement leaves the target and the dwelling untouched.
+#[test]
+fn replace_equipment_spec_rejects_a_surviving_name_and_allows_replace_in_kind() {
+    let mut dwelling = build_dwelling();
+    let target = dwelling.equipment()[0].descriptor().name.clone();
+    let surviving = dwelling.equipment()[1].descriptor().name.clone();
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+
+    let err = match dwelling.replace_equipment_spec(
+        &target,
+        common::live_matrix_spec("Electric Baseboard", &surviving),
+    ) {
+        Ok(_) => panic!("a replacement with a surviving equipment's name must reject"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, HaresError::RejectedEquipment { .. })
+            && err.to_string().contains("duplicate equipment name"),
+        "the rejection names the duplicate surviving name: {err}"
+    );
+    assert!(
+        dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == target),
+        "the target survives the rejected replacement"
+    );
+    assert_eq!(
+        dwelling
+            .save_checkpoint()
+            .expect("checkpoint after rejection"),
+        checkpoint_before,
+        "the rejected replacement leaves the dwelling bitwise unchanged"
+    );
+
+    let old_id = dwelling.equipment()[0].descriptor().id;
+    let old = dwelling
+        .replace_equipment_spec(
+            &target,
+            common::live_matrix_spec("Electric Baseboard", &target),
+        )
+        .expect("a replace-in-kind reusing the evicted name succeeds");
+    assert_eq!(old.descriptor().name, target);
+    let new_id = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == target)
+        .expect("the replacement is live")
+        .descriptor()
+        .id;
+    assert_ne!(
+        new_id, old_id,
+        "the replacement takes a fresh never-reused id"
+    );
+    assert_eq!(
+        dwelling
+            .equipment()
+            .iter()
+            .filter(|eq| eq.descriptor().name == target)
+            .count(),
+        1,
+        "the replaced name remains unique"
     );
 }

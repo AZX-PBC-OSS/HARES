@@ -337,6 +337,53 @@ pub(crate) fn resolve_shared_design_airflow(
     }
 }
 
+/// Whether `class` participates in shared forced-air blower design-airflow
+/// resolution (paired heat pumps, furnaces, and central air conditioners).
+pub(crate) fn uses_shared_airflow_resolution(class: &str) -> bool {
+    matches!(
+        AirflowRole::for_class(class),
+        AirflowRole::HeatPumpHeater
+            | AirflowRole::HeatPumpCooler
+            | AirflowRole::Furnace
+            | AirflowRole::CentralAc
+    )
+}
+
+/// Resolve shared blower design airflow across a prospective live roster and
+/// return each forced-air HVAC entry's effective design airflow [m^3/s]
+/// (`None` for non-forced-air equipment). Unlike the assembly entry point,
+/// this also reports the unit's own maximum airflow when no pair sets a
+/// shared value, so a live change can revert a previously paired unit that
+/// lost its companion to its own maximum. `configs` is mutated exactly as
+/// [`resolve_shared_design_airflow`] mutates it.
+pub(crate) fn resolve_live_shared_design_airflow(
+    specs: &[EquipmentSpec],
+    configs: &mut [PreparedAirflowConfig],
+) -> Vec<Option<f64>> {
+    resolve_shared_design_airflow(specs, configs);
+    configs
+        .iter()
+        .map(|prepared| {
+            let spec = &specs[prepared.spec_index];
+            let role = AirflowRole::for_class(&spec.name);
+            if !matches!(
+                role,
+                AirflowRole::HeatPumpHeater
+                    | AirflowRole::HeatPumpCooler
+                    | AirflowRole::Furnace
+                    | AirflowRole::CentralAc
+            ) {
+                return None;
+            }
+            let data = typed_object(&prepared.config)?;
+            positive_f64(data.get("design_airflow_m3_s")).or_else(|| {
+                candidate_for(spec, &prepared.config, prepared.stage_table.as_ref())
+                    .own_max_airflow_m3_s
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use hares_types::FuelType;

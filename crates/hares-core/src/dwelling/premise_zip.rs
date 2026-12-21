@@ -639,6 +639,7 @@ mod tests {
             source_step_secs: 60,
             column_aggregations: Vec::new(),
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -1624,6 +1625,7 @@ mod tests {
             source_step_secs: 60,
             column_aggregations: Vec::new(),
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         };
         // Negative placeholder values draw no power, matching load semantics.
         assert_eq!(schedule_column_mean_w(&schedule, 0, 1), Some(2.0));
@@ -1646,6 +1648,7 @@ mod tests {
             source_step_secs: 60,
             column_aggregations: Vec::new(),
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         };
         let expanded: Vec<f64> = source_values
             .iter()
@@ -1677,6 +1680,7 @@ mod tests {
             source_step_secs: 60,
             column_aggregations: Vec::new(),
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         };
         assert_eq!(
             schedule_column_mean_w(&schedule, 0, 1),
@@ -1698,6 +1702,7 @@ mod tests {
                 source_step_secs: 60,
                 column_aggregations: Vec::new(),
                 timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+                column_lifecycle: Default::default(),
             };
             assert_eq!(schedule_column_mean_w(&schedule, 0, 1), None);
         }
@@ -1719,6 +1724,7 @@ mod tests {
             source_step_secs: 60,
             column_aggregations: Vec::new(),
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         };
         let equipment: Vec<Box<dyn Equipment>> = vec![
             governing_load(
@@ -1876,6 +1882,7 @@ mod tests {
             source_step_secs: 60,
             column_aggregations: Vec::new(),
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         };
         assert_eq!(schedule_column_mean_w(&schedule, 0, 1), None);
     }

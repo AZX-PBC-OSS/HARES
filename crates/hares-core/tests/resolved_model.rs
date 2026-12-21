@@ -3802,6 +3802,85 @@ fn resolved_model_replacement_preserves_setpoints_only_in_kind() {
     );
 }
 
+/// A returned spec-backed unit keeps its setpoint provenance when it rejoins
+/// through either trait-object roster entrance, not only its schedule data.
+#[test]
+fn resolved_model_readded_spec_equipment_restores_setpoint_provenance() {
+    for use_replacement in [false, true] {
+        let mut dwelling =
+            Dwelling::from_config(config(&fixture("base.xml"))).expect("the base dwelling builds");
+        let name = "Readded Furnace";
+        dwelling
+            .add_equipment_spec(common::live_matrix_spec("Gas Furnace", name))
+            .expect("the spec-backed furnace joins");
+        let expected = resolved_entry(&dwelling, name).heating_setpoint.clone();
+        assert!(expected.is_some());
+        let removed = dwelling
+            .remove_equipment(name)
+            .expect("the furnace leaves with its retained spec");
+
+        if use_replacement {
+            dwelling
+                .add_equipment_spec(common::live_matrix_spec(
+                    "Electric Baseboard",
+                    "Swap Target",
+                ))
+                .expect("the replacement target joins");
+            dwelling
+                .replace_equipment("Swap Target", removed)
+                .expect("the returned furnace rejoins through replacement");
+        } else {
+            dwelling
+                .add_equipment(removed)
+                .expect("the returned furnace rejoins through addition");
+        }
+
+        assert_eq!(
+            resolved_entry(&dwelling, name).heating_setpoint,
+            expected,
+            "the trait-object entrance must restore the retained spec's provenance"
+        );
+    }
+}
+
+/// A returned DX unit's post-autosize stage table is restored with its spec
+/// when it rejoins through either trait-object roster entrance.
+#[test]
+fn resolved_model_readded_spec_equipment_restores_hvac_stage_table() {
+    for use_replacement in [false, true] {
+        let mut dwelling =
+            Dwelling::from_config(config(&fixture("base.xml"))).expect("the base dwelling builds");
+        let name = "Readded Cooler";
+        dwelling
+            .add_equipment_spec(common::live_matrix_spec("ASHP Cooler", name))
+            .expect("the spec-backed cooler joins");
+        let expected = dwelling.hvac_stage_table(name);
+        assert!(expected.is_some());
+        let removed = dwelling
+            .remove_equipment(name)
+            .expect("the cooler leaves with its retained spec");
+        assert!(dwelling.hvac_stage_table(name).is_none());
+
+        if use_replacement {
+            dwelling
+                .add_equipment_spec(common::live_matrix_spec(
+                    "Electric Baseboard",
+                    "Swap Target",
+                ))
+                .expect("the replacement target joins");
+            dwelling
+                .replace_equipment("Swap Target", removed)
+                .expect("the returned cooler rejoins through replacement");
+        } else {
+            dwelling
+                .add_equipment(removed)
+                .expect("the returned cooler rejoins through addition");
+        }
+
+        assert_eq!(dwelling.hvac_stage_table(name), expected);
+    }
+}
+
 /// A same-name replacement keeps only setpoint sources for thermostat axes
 /// the new equipment actually serves.
 #[test]
@@ -4133,5 +4212,335 @@ fn resolved_model_hvac_controller_refreshes_across_updates_and_replacement() {
     assert_eq!(
         resolved_entry(&dwelling, "Gas Furnace").hvac_controller,
         Some(controller)
+    );
+}
+
+/// A live spec-backed add and replacement refresh each affected resolved
+/// entry — its parameters, the new spec's setpoint provenance, its live
+/// controller metadata, and the PV/Battery DER rating and grid-code layer —
+/// without perturbing any unrelated `ResolvedModel` section.
+#[test]
+fn live_spec_mutations_refresh_resolved_entries_and_preserve_unrelated_sections() {
+    use hares_types::{
+        HvacControllerConnectivity, HvacControllerMetadata, HvacControllerWiring,
+        RemoteDrAddressability,
+    };
+
+    let mut base = config(&fixture("base.xml"));
+    base.settings.overrides = Some(json!({
+        "Gas Furnace": {"setpoint": {"heating_setpoint_c": 22.0}},
+    }));
+    let mut dwelling = Dwelling::from_config(base).expect("base dwelling builds");
+    let before = dwelling.resolved_model().clone();
+
+    let controller_metadata = HvacControllerMetadata::new(
+        HvacControllerConnectivity::Smart {
+            remote_dr_addressable: RemoteDrAddressability::NotAddressable,
+        },
+        HvacControllerWiring::Unspecified,
+    );
+    let mut furnace = common::sample_equipment_spec(
+        "Gas Furnace",
+        "Live Target",
+        json!({"fraction_load_served": 0.0}),
+    );
+    furnace
+        .typed_config
+        .as_mut()
+        .expect("sample furnace config is typed")
+        .hvac_controller = controller_metadata;
+    dwelling
+        .add_equipment_spec(furnace)
+        .expect("live furnace spec add succeeds");
+
+    let entry = resolved_entry(&dwelling, "Live Target");
+    let equipment = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Live Target")
+        .expect("added furnace is live");
+    assert_eq!(entry.id, equipment.descriptor().id);
+    assert_eq!(entry.parameters, equipment.resolved_parameters());
+    assert_eq!(
+        entry.heating_setpoint,
+        Some(SetpointSource::OverrideConstant { setpoint_c: 22.0 }),
+        "the added spec's heating setpoint provenance comes from its override layer"
+    );
+    assert_eq!(
+        entry
+            .hvac_controller
+            .expect("controller metadata captured")
+            .metadata(),
+        controller_metadata
+    );
+
+    // Replace the same display name with a non-DX class: the entry carries the
+    // new spec's provenance (not the evicted furnace's) and no stale controller.
+    let baseboard = common::sample_equipment_spec(
+        "Electric Baseboard",
+        "Live Target",
+        json!({"fraction_load_served": 0.0}),
+    );
+    dwelling
+        .replace_equipment_spec("Live Target", baseboard)
+        .expect("live baseboard replacement succeeds");
+    let entry = resolved_entry(&dwelling, "Live Target");
+    assert_eq!(entry.end_use, EndUse::HVAC_HEATING);
+    assert_eq!(
+        entry.heating_setpoint,
+        Some(SetpointSource::DefaultProfile {
+            profile: SetpointSource::MANUAL_THERMOSTAT.to_string()
+        }),
+        "replacement entry carries the new spec's setpoint provenance, not the evicted furnace's"
+    );
+    let replacement = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Live Target")
+        .expect("replacement is live");
+    assert_eq!(entry.hvac_controller, replacement.hvac_controller());
+    assert_ne!(
+        entry
+            .hvac_controller
+            .expect("baseboard exposes a controller")
+            .metadata(),
+        controller_metadata,
+        "the replacement must not inherit the evicted furnace's controller metadata"
+    );
+    assert!(dwelling.hvac_stage_table("Live Target").is_none());
+
+    // A live PV spec add captures its inverter rating and configured grid-code
+    // layer; replacing it refreshes both and its resolved parameters.
+    let pv = common::sample_equipment_spec(
+        "PV",
+        "Live PV",
+        json!({
+            "capacity_w": 4500.0,
+            "inverter_capacity_va": 5400.0,
+            "der_1547": {"category": "II"}
+        }),
+    );
+    dwelling
+        .add_equipment_spec(pv)
+        .expect("live PV add succeeds");
+    let entry = resolved_entry(&dwelling, "Live PV");
+    let pv_equipment = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Live PV")
+        .expect("added PV is live");
+    assert_eq!(entry.inverter_capacity_va, Some(5400.0));
+    assert_eq!(
+        entry.inverter_capacity_va,
+        pv_equipment.inverter_capacity_va()
+    );
+    assert_eq!(entry.der_1547, pv_equipment.resolved_der());
+    assert_eq!(
+        entry
+            .der_1547
+            .expect("PV grid-code layer resolved")
+            .grid_code,
+        GridCode::Ieee1547CatII
+    );
+    let nameplate_before = entry
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "nameplate_w")
+        .expect("PV reports its nameplate")
+        .value;
+
+    let replacement_pv = common::sample_equipment_spec(
+        "PV",
+        "Live PV",
+        json!({
+            "capacity_w": 6000.0,
+            "inverter_capacity_va": 6500.0,
+            "der_1547": {"category": "III"}
+        }),
+    );
+    dwelling
+        .replace_equipment_spec("Live PV", replacement_pv)
+        .expect("live PV replacement succeeds");
+    let entry = resolved_entry(&dwelling, "Live PV");
+    let pv_equipment = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Live PV")
+        .expect("replacement PV is live");
+    assert_eq!(entry.inverter_capacity_va, Some(6500.0));
+    assert_eq!(
+        entry.inverter_capacity_va,
+        pv_equipment.inverter_capacity_va()
+    );
+    assert_eq!(entry.der_1547, pv_equipment.resolved_der());
+    assert_eq!(
+        entry
+            .der_1547
+            .expect("replacement PV grid-code layer")
+            .grid_code,
+        GridCode::Ieee1547CatIII
+    );
+    let nameplate_after = entry
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "nameplate_w")
+        .expect("replacement PV reports its nameplate")
+        .value;
+    assert_ne!(
+        nameplate_after, nameplate_before,
+        "the replacement's resolved parameters refresh from its spec"
+    );
+
+    let after = dwelling.resolved_model();
+    assert_eq!(after.electrical_service, before.electrical_service);
+    assert_eq!(after.zones, before.zones);
+    assert_eq!(after.boundaries, before.boundaries);
+    assert_eq!(after.windows, before.windows);
+    assert_eq!(after.infiltration, before.infiltration);
+    assert_eq!(after.natural_ventilation, before.natural_ventilation);
+    assert_eq!(after.site, before.site);
+    assert_eq!(after.clock, before.clock);
+    assert_eq!(after.warnings, before.warnings);
+}
+
+/// A live autosized DX add captures its post-autosize `HvacStageTable`, and
+/// replacing that DX unit with a non-DX class removes the table.
+#[test]
+fn live_dx_spec_add_captures_autosized_stage_table_and_non_dx_replace_removes_it() {
+    let mut base = config(&fixture("base.xml"));
+    base.settings.overrides = Some(json!({
+        "Gas Furnace": {"fraction_load_served": 0.0},
+        "Air Conditioner": {"fraction_load_served": 0.0},
+    }));
+    let mut dwelling = Dwelling::from_config(base).expect("base dwelling builds");
+    dwelling
+        .add_equipment_spec(common::autosized_equipment_spec(
+            "ASHP Cooler",
+            "Live Autosized Cooler",
+            &["autosize_cooling"],
+        ))
+        .expect("live autosized DX add succeeds");
+
+    let table = dwelling
+        .hvac_stage_table("Live Autosized Cooler")
+        .expect("the live autosized DX unit exposes its stage table");
+    assert!(table.autosize, "the table records the deferred autosize");
+    let capacities = table
+        .stage_capacities_w
+        .expect("autosizing fills the absolute stage ladder");
+    assert!(!capacities.is_empty());
+    assert!(capacities.iter().all(|c| c.is_finite() && *c > 0.0));
+    let entry = resolved_entry(&dwelling, "Live Autosized Cooler");
+    let rated = entry
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "rated_capacity_w")
+        .expect("DX unit reports rated_capacity_w")
+        .value;
+    assert_eq!(
+        rated.to_bits(),
+        capacities.last().copied().unwrap().to_bits(),
+        "the resolved capacity and stage table record the same autosized top stage"
+    );
+
+    let replacement = common::sample_equipment_spec(
+        "Electric Baseboard",
+        "Live Autosized Cooler",
+        json!({"fraction_load_served": 0.0}),
+    );
+    dwelling
+        .replace_equipment_spec("Live Autosized Cooler", replacement)
+        .expect("replacing the DX unit with a non-DX unit succeeds");
+    assert!(
+        dwelling.hvac_stage_table("Live Autosized Cooler").is_none(),
+        "replacing a DX unit with a non-DX unit removes the evicted stage table"
+    );
+    assert!(
+        dwelling.hvac_stage_table("Air Conditioner").is_some(),
+        "unrelated live DX stage tables survive the roster change"
+    );
+}
+
+/// Setpoint reconciliation is roster metadata, not a historical name cache:
+/// removal drops it, a returned spec-backed box restores it, and a plain
+/// trait-object replacement cannot inherit the evictee's records.
+#[test]
+fn roster_mutations_keep_setpoint_reconciliation_readback_aligned() {
+    let mut dwelling =
+        Dwelling::from_config(config(&fixture("base.xml"))).expect("base dwelling builds");
+    let original = dwelling
+        .setpoints_reconciled()
+        .get("Gas Furnace")
+        .cloned()
+        .expect("the assembled furnace has a reconciliation entry");
+
+    let removed = dwelling
+        .remove_equipment("Gas Furnace")
+        .expect("the spec-backed furnace leaves");
+    assert!(
+        !dwelling.setpoints_reconciled().contains_key("Gas Furnace"),
+        "a removed unit must not leave a phantom reconciliation entry"
+    );
+
+    dwelling
+        .add_equipment(removed)
+        .expect("the returned furnace rejoins");
+    assert_eq!(
+        dwelling.setpoints_reconciled().get("Gas Furnace"),
+        Some(&original),
+        "the returned spec-backed furnace restores its own reconciliation records"
+    );
+
+    let in_kind_config = EquipmentConfig::from_typed(
+        "Gas Furnace".to_string(),
+        "Gas Furnace".to_string(),
+        GasFurnaceConfig {
+            afue: 0.9,
+            capacity_w: 12_000.0,
+            fan_power_w: Some(0.0),
+            zone_id: Some(1),
+            ..GasFurnaceConfig::default()
+        },
+    )
+    .expect("in-kind replacement config builds");
+    let mut in_kind = EquipmentRegistry::new()
+        .create("Gas Furnace", in_kind_config.clone())
+        .expect("in-kind replacement constructs");
+    in_kind
+        .init(&in_kind_config, dwelling.latest_env())
+        .expect("in-kind replacement initializes");
+    dwelling
+        .replace_equipment("Gas Furnace", in_kind)
+        .expect("the same-name, in-kind replacement joins");
+    assert_eq!(
+        dwelling.setpoints_reconciled().get("Gas Furnace"),
+        Some(&original),
+        "an in-kind replacement preserves the same setpoint reconciliation contract"
+    );
+
+    let replacement_config = EquipmentConfig::from_typed(
+        "Gas Furnace".to_string(),
+        "ProtocolBridge".to_string(),
+        hares_equipment::ProtocolBridgeConfig::default(),
+    )
+    .expect("plain replacement config builds");
+    let mut replacement = EquipmentRegistry::new()
+        .create("Protocol Bridge", replacement_config.clone())
+        .expect("plain replacement constructs");
+    replacement
+        .init(&replacement_config, dwelling.latest_env())
+        .expect("plain replacement initializes");
+    dwelling
+        .replace_equipment("Gas Furnace", replacement)
+        .expect("the plain trait-object replacement joins");
+    assert!(
+        !dwelling.setpoints_reconciled().contains_key("Gas Furnace"),
+        "a non-spec replacement must not inherit the evictee's reconciliation records"
+    );
+
+    dwelling.clear_equipment().expect("the roster clears");
+    assert!(
+        dwelling.setpoints_reconciled().is_empty(),
+        "clearing the roster clears every reconciliation entry"
     );
 }

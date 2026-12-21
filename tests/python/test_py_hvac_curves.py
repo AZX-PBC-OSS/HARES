@@ -97,8 +97,8 @@ def _blueprint(
 def _replace_hvac(
     bp: DwellingBlueprint,
     *,
-    heating: object | None = None,
-    cooling: object | None = None,
+    heating: hares.BlueprintEquipmentInput | None = None,
+    cooling: hares.BlueprintEquipmentInput | None = None,
 ) -> DwellingBlueprint:
     """Remove the base HPXML's HVAC on the replaced sides, then add the given
     equipment. The base fixture's heating and cooling classes differ from the

@@ -844,6 +844,21 @@ impl ResistanceWH {
 }
 
 impl Equipment for ResistanceWH {
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        let mut sources = [
+            self.draw_l_per_min_source.as_mut(),
+            self.mains_temp_c_source.as_mut(),
+            self.appliance_draw_source.as_mut(),
+        ];
+        Ok(crate::schedule_helpers::remap_schedule_sources(
+            &mut sources,
+            remaps,
+        ))
+    }
+
     fn checkpoint_version() -> u32 {
         RESISTANCE_WH_CHECKPOINT_VERSION
     }
