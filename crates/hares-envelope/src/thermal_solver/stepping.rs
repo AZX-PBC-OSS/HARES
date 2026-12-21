@@ -2321,6 +2321,14 @@ impl ThermalSolver {
             if state_swapped {
                 std::mem::swap(&mut self.x, &mut self.rhs_buf);
             }
+            // The debug/test port receipt takes its input scratch before the
+            // fallible coupled step and can return without putting it back.
+            // Restore its fixed dimension so a corrected retry cannot panic
+            // on an empty receipt vector. This allocates only after failure.
+            #[cfg(any(test, debug_assertions))]
+            if self.port_receipt_u_buf.len() != self.model.input_dim() {
+                self.port_receipt_u_buf = DVector::zeros(self.model.input_dim());
+            }
             self.invalidate_solve_prefix();
             self.invalidate_n_x();
             self.invalidate_woodbury_factorization();

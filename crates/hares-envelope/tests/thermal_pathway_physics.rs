@@ -1544,6 +1544,7 @@ fn failed_resolve_preserves_committed_simulation_state() {
     let committed_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, 21.0);
     assert!(committed_capacity_w.is_finite());
     let committed_snapshot = solver.snapshot_state();
+    let mut retry_reference = solver.clone();
 
     let mut ports = common::radiant_ports(0.0);
     ports.thermal[0].add(
@@ -1567,6 +1568,34 @@ fn failed_resolve_preserves_committed_simulation_state() {
         committed_capacity_w.to_bits(),
         "a failed resolve must preserve the non-serialized non-port environmental share: \
          before={committed_capacity_w}, after={recovered_capacity_w}"
+    );
+
+    let mut retried_out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    let mut reference_out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver
+        .resolve(
+            &PortSlots::default(),
+            &env,
+            Duration::from_secs(3600),
+            &mut retried_out,
+        )
+        .unwrap();
+    retry_reference
+        .resolve(
+            &PortSlots::default(),
+            &env,
+            Duration::from_secs(3600),
+            &mut reference_out,
+        )
+        .unwrap();
+    assert_eq!(
+        solver.snapshot_state(),
+        retry_reference.snapshot_state(),
+        "a corrected retry must match a solver that never saw the failed step"
+    );
+    assert_eq!(
+        retried_out, reference_out,
+        "a corrected retry must publish the same zone temperatures as the reference"
     );
 }
 
