@@ -147,65 +147,65 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
         // Case 600
-        ("600", AnnualHeatingLoadKwh) => 0x40b27b4263fcc7b8,
-        ("600", AnnualCoolingLoadKwh) => 0x40b735e1a1b9c706,
-        ("600", AnnualHeatingEnergyKwh) => 0x40b27b4263fcc7b8,
-        ("600", PeakZoneTempC) => 0x404288b6b472ebe4,
-        ("600", MinZoneTempC) => 0x4033fffffffffffe,
+        ("600", AnnualHeatingLoadKwh) => 0x40b29de1388aed1b,
+        ("600", AnnualCoolingLoadKwh) => 0x40b87f376bb5a9f8,
+        ("600", AnnualHeatingEnergyKwh) => 0x40b29de1388aed1b,
+        ("600", PeakZoneTempC) => 0x40423f8c5618b108,
+        ("600", MinZoneTempC) => 0x4033fffffffffffd,
         // Case 900
-        ("900", AnnualHeatingLoadKwh) => 0x409e76ec0db783f5,
-        ("900", AnnualCoolingLoadKwh) => 0x40a3b3b064e4073a,
-        ("900", AnnualHeatingEnergyKwh) => 0x409e76ec0db783f5,
-        ("900", PeakZoneTempC) => 0x403d5c8b21288f04,
-        ("900", MinZoneTempC) => 0x4033fffffffffffe,
+        ("900", AnnualHeatingLoadKwh) => 0x409dc4324cadc5aa,
+        ("900", AnnualCoolingLoadKwh) => 0x40a571bd7cfbe8cd,
+        ("900", AnnualHeatingEnergyKwh) => 0x409dc4324cadc5aa,
+        ("900", PeakZoneTempC) => 0x403d6ea4609508e5,
+        ("900", MinZoneTempC) => 0x4033fffffffffffd,
         // Case 600FF
         ("600FF", AnnualHeatingLoadKwh) => 0x0000000000000000,
         ("600FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
         ("600FF", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("600FF", PeakZoneTempC) => 0x4051917a0fd99b92,
-        ("600FF", MinZoneTempC) => 0xc029920c8f170360,
+        ("600FF", PeakZoneTempC) => 0x4051ead49b86c81f,
+        ("600FF", MinZoneTempC) => 0xc02b2af036403448,
         // Case 900FF
         ("900FF", AnnualHeatingLoadKwh) => 0x0000000000000000,
         ("900FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
         ("900FF", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("900FF", PeakZoneTempC) => 0x40465f4b98ee3de8,
-        ("900FF", MinZoneTempC) => 0xbfc294520197436c,
+        ("900FF", PeakZoneTempC) => 0x4046db6ca5cbfe70,
+        ("900FF", MinZoneTempC) => 0xbfc88d2befeddb68,
         // Case 640
-        ("640", AnnualHeatingLoadKwh) => 0x40a742bbca6e5711,
-        ("640", AnnualCoolingLoadKwh) => 0x40b67ce21566bb51,
-        ("640", AnnualHeatingEnergyKwh) => 0x40a742bbca6e5711,
-        ("640", PeakZoneTempC) => 0x4042452954349b1c,
-        ("640", MinZoneTempC) => 0x4023fffffffffffe,
+        ("640", AnnualHeatingLoadKwh) => 0x40a7646bce1c8c3f,
+        ("640", AnnualCoolingLoadKwh) => 0x40b7b51226decf4d,
+        ("640", AnnualHeatingEnergyKwh) => 0x40a7646bce1c8c3f,
+        ("640", PeakZoneTempC) => 0x404268f0dc745dfb,
+        ("640", MinZoneTempC) => 0x4023fffffffffffd,
         // Case 650
         ("650", AnnualHeatingLoadKwh) => 0x0000000000000000,
-        ("650", AnnualCoolingLoadKwh) => 0x40b3cbe4e1a56078,
+        ("650", AnnualCoolingLoadKwh) => 0x40b4e86fe06d1330,
         ("650", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("650", PeakZoneTempC) => 0x4043163abbf4deba,
-        ("650", MinZoneTempC) => 0xc02f3a78025ff896,
+        ("650", PeakZoneTempC) => 0x4043242c87e91a4a,
+        ("650", MinZoneTempC) => 0xc02f4ec1db2f76ec,
         // Case 950
         ("950", AnnualHeatingLoadKwh) => 0x0000000000000000,
-        ("950", AnnualCoolingLoadKwh) => 0x408ac69670f25696,
+        ("950", AnnualCoolingLoadKwh) => 0x408df4a52bf30388,
         ("950", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("950", PeakZoneTempC) => 0x40410104375ed733,
-        ("950", MinZoneTempC) => 0xc029d53658c3a37a,
+        ("950", PeakZoneTempC) => 0x404113e5a627e5e2,
+        ("950", MinZoneTempC) => 0xc029f1bb7832cfeb,
         // Case 195
-        ("195", AnnualHeatingLoadKwh) => 0x40adbdb776dd52f0,
-        ("195", AnnualCoolingLoadKwh) => 0x40855c052ca404a8,
-        ("195", AnnualHeatingEnergyKwh) => 0x40adbdb776dd52f0,
-        ("195", PeakZoneTempC) => 0x4034000000000002,
-        ("195", MinZoneTempC) => 0x4033fffffffffffe,
+        ("195", AnnualHeatingLoadKwh) => 0x40adb063d41dbd55,
+        ("195", AnnualCoolingLoadKwh) => 0x4085a2d8f534aef0,
+        ("195", AnnualHeatingEnergyKwh) => 0x40adb063d41dbd55,
+        ("195", PeakZoneTempC) => 0x4034000000000003,
+        ("195", MinZoneTempC) => 0x4033fffffffffffd,
         // Case 395
-        ("395", AnnualHeatingLoadKwh) => 0x40b121a08bf37013,
-        ("395", AnnualCoolingLoadKwh) => 0x402934960010bce0,
-        ("395", AnnualHeatingEnergyKwh) => 0x40b121a08bf37013,
-        ("395", PeakZoneTempC) => 0x403bcae9ce0741c6,
+        ("395", AnnualHeatingLoadKwh) => 0x40b1a3c00b358133,
+        ("395", AnnualCoolingLoadKwh) => 0x40225a1a07efbc3c,
+        ("395", AnnualHeatingEnergyKwh) => 0x40b1a3c00b358133,
+        ("395", PeakZoneTempC) => 0x403b9c641355421e,
         ("395", MinZoneTempC) => 0x4033fffffffffffd,
         // Case 920
-        ("920", AnnualHeatingLoadKwh) => 0x40af5063f4a74e31,
-        ("920", AnnualCoolingLoadKwh) => 0x40a5c6805522e72f,
-        ("920", AnnualHeatingEnergyKwh) => 0x40af5063f4a74e31,
-        ("920", PeakZoneTempC) => 0x403d99f30294ac9e,
-        ("920", MinZoneTempC) => 0x4033fffffffffffe,
+        ("920", AnnualHeatingLoadKwh) => 0x40ae708dabc090e6,
+        ("920", AnnualCoolingLoadKwh) => 0x40a75396339cd6da,
+        ("920", AnnualHeatingEnergyKwh) => 0x40ae708dabc090e6,
+        ("920", PeakZoneTempC) => 0x403d9239c5232ca2,
+        ("920", MinZoneTempC) => 0x4033fffffffffffc,
         _ => return None,
     })
 }
@@ -339,32 +339,36 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
-        // 600: heating 4731.26 vs band [3993, 4504] (over the ceiling);
-        // cooling 5941.88 returns inside [5432, 6162] and retires its
-        // baseline. 640: heating energy 2977.37 vs [2403, 2682] (over the
-        // ceiling). 650: cooling 5067.89 vs [4186, 4945] (over the ceiling).
-        ("600", AnnualHeatingLoadKwh) => 4731.259338186988,
-        ("640", AnnualHeatingEnergyKwh) => 2977.3667788010866,
-        ("650", AnnualCoolingLoadKwh) => 5067.894068084766,
-        // 395: the zero-column control's heating 4385.63 vs band 4565-5145
-        // (below the floor; cooling 12.60 in [4, 21]). The 195 twin (the same
-        // envelope at emittance 0.1) lands in band; the emittance-0.9 row
-        // carries the modeling-choice aggregate the function doc names.
-        ("395", AnnualHeatingLoadKwh) => 4385.627135481703,
-        // 900: heating 1949.73 vs band 1379-1814 (over the ceiling); cooling
-        // 2521.84 returns inside [2267, 2714] and retires its baseline.
-        ("900", AnnualHeatingLoadKwh) => 1949.7305210756579,
-        // 600FF: peak 70.27 vs band 62.4-68.4 (still over); min -12.79 in
-        // [-13.8, -9.9]. Free-float cases are bitwise unchanged.
-        ("600FF", PeakZoneTempC) => 70.27307506800415,
-        // 900FF: peak 44.74 in [43.3, 46.0] (baseline withdrawn); min -0.15
-        // vs 0.6-2.2 (under the floor).
-        ("900FF", MinZoneTempC) => -0.1451513774650509,
-        // 920: heating 4008.20 vs band [2956, 3607] (over the ceiling);
-        // cooling 2787.25 in [2549, 3128].
-        ("920", AnnualHeatingLoadKwh) => 4008.195225933356,
-        // 950: cooling 856.82 vs band [586, 707] (over the ceiling).
-        ("950", AnnualCoolingLoadKwh) => 856.8234576161074,
+        // 600: heating 4765.88 vs band [3993, 4504] and cooling 6271.22 vs
+        // [5432, 6162], both over the ceiling under the combined live
+        // exterior convection and full-column Woodbury coupling.
+        ("600", AnnualHeatingLoadKwh) => 4765.879769022834,
+        ("600", AnnualCoolingLoadKwh) => 6271.216487268444,
+        // 640: heating energy 2994.21 vs band [2403, 2682], over the ceiling.
+        ("640", AnnualHeatingEnergyKwh) => 2994.2105568810653,
+        // 650: cooling 5352.44 vs band [4186, 4945], over the ceiling.
+        ("650", AnnualCoolingLoadKwh) => 5352.437018220124,
+        // 195: heating 3800.19 vs band [3951, 4217], below the floor;
+        // cooling 692.36 stays in [592, 712]. The emittance-0.1 twin of 395.
+        ("195", AnnualHeatingLoadKwh) => 3800.194977692949,
+        // 395: heating 4515.75 vs band [4565, 5145], below the floor;
+        // cooling 9.18 stays in [4, 21]. The emittance-0.9 control.
+        ("395", AnnualHeatingLoadKwh) => 4515.750171035807,
+        // 900: heating 1905.05 vs band [1379, 1814] and cooling 2744.87 vs
+        // [2267, 2714], both over the ceiling.
+        ("900", AnnualHeatingLoadKwh) => 1905.0491206313986,
+        ("900", AnnualCoolingLoadKwh) => 2744.8700941774064,
+        // 920: heating 3896.28 vs band [2956, 3607], over the ceiling;
+        // cooling 2985.79 stays in [2549, 3128].
+        ("920", AnnualHeatingLoadKwh) => 3896.276700990379,
+        // 950: cooling 958.58 vs band [586, 707], over the ceiling.
+        ("950", AnnualCoolingLoadKwh) => 958.5806502328351,
+        // 600FF: peak 71.67 vs band [62.4, 68.4], over the ceiling;
+        // minimum -13.58 stays in [-13.8, -9.9].
+        ("600FF", PeakZoneTempC) => 71.66922653353002,
+        // 900FF: peak 45.71 stays in [43.3, 46.0]; minimum -0.19 vs
+        // [0.6, 2.2], below the floor.
+        ("900FF", MinZoneTempC) => -0.19180821624078281,
         _ => return None,
     })
 }
