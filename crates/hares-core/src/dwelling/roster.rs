@@ -26,8 +26,9 @@ use hares_output::{
 use hares_tariff::{ElectricTariff, TariffEvaluator};
 use hares_types::{
     AmbientLocation, BusId, CoreOutput, CustomAccumulator, EndUse, EquipmentId, ExecutionStage,
-    FluidType, HaresError, HumidityAccumulator, LoopId, PortDeclaration, PortSlots, Telemetry,
-    TelemetrySlotCache, ThermalAccumulator, Warning, ZoneId, telemetry_keys as tk,
+    FluidType, HaresError, HumidityAccumulator, LoopId, PortDeclaration, PortSlotExtension,
+    PortSlots, Telemetry, TelemetrySlotCache, ThermalAccumulator, Warning, ZoneId,
+    telemetry_keys as tk,
 };
 
 use crate::Actor;
@@ -150,15 +151,21 @@ pub(super) struct RosterCaches {
     /// Empty until assembly installs the first plan; every write on the step
     /// path goes through its precomputed indices.
     pub(super) row_plan: RowPlan,
-    /// The union schema the producer bindings resolved against: the columns
-    /// every report's selections span, first-seen across the reports. A
-    /// mid-run roster change rebuilds the bindings against this frozen
-    /// schema.
+    /// The union schema the producer bindings resolve against: the columns
+    /// every report's selections span, plus the hidden catalogue suffix a
+    /// metrics-enabled mid-run roster change appended. A roster change
+    /// rebuilds the bindings against this schema while report projections
+    /// keep using only the frozen prefix.
     pub(super) union_schema: Schema,
-    /// The columns the reports promise (the union of the selections
-    /// resolved against the catalogue): an expected column the frozen
-    /// schema cannot place is schema drift.
+    /// The columns the bindings may expect (the reports' union plus any
+    /// hidden metrics suffix appended by a roster change): an expected
+    /// column the union schema cannot place is schema drift.
     pub(super) expected_columns: std::collections::HashSet<String>,
+    /// Whether the roster already carried an integrated DC-PV hybrid when
+    /// the active report schemas froze. A pre-hybrid report keeps its
+    /// original single-aggregate fallback after a hybrid joins; a fresh
+    /// hybrid report keeps the balanced producer semantics.
+    pub(super) hybrid_at_report_freeze: bool,
     /// The recording layer the step's record path writes through: the
     /// producer bindings, the envelope gain columns and the zone column
     /// caches frozen beside them, and the per-report projections and
@@ -224,6 +231,7 @@ impl Default for RosterCaches {
             row_plan: RowPlan::default(),
             union_schema: Schema::empty(),
             expected_columns: std::collections::HashSet::new(),
+            hybrid_at_report_freeze: false,
             recording: RecordingLayer::default(),
             catalogue: Arc::new(Catalogue::default()),
             invariant_reads: Vec::new(),
@@ -240,14 +248,33 @@ impl Default for RosterCaches {
     }
 }
 
-/// The port-slot tables and fluid loop-type map, re-derived from the
-/// prospective roster's declarations while no step has run. Once stepping
-/// has begun they are frozen, and a candidate is checked against them by
-/// [`Dwelling::ensure_ports_satisfied`] instead.
-struct PreStepRosterCaches {
+/// The pre-step port tables and fluid loop-type map, rebuilt from the
+/// prospective roster's declarations while no step has run.
+struct RebuildPortTables {
     ports: PortSlots,
     rollback_ports: PortSlots,
     fluid_loop_types: HashMap<LoopId, FluidType>,
+}
+
+/// What a roster plan does to the live port-slot tables and fluid loop-type
+/// map, decided from the prospective roster's declarations without mutating
+/// live state.
+enum RosterPortPlan {
+    /// Before the first step the table is pure layout, rebuilt from the
+    /// prospective roster's declarations. Fluid loops follow the live
+    /// declarations (a departed declarer frees its loop type), while existing
+    /// thermal/humidity/custom coverage is retained.
+    Rebuild(Box<RebuildPortTables>),
+    /// Once stepping has begun the existing accumulators carry live solver
+    /// state: only append-only extension of newly declared `Thermal`,
+    /// `Humidity`, and non-conflicting `Fluid` ports is allowed, applied
+    /// identically to `ports`, `rollback_ports`, and (under `observe`)
+    /// `port_snapshot_buf`. Undeclared sub-buses and `Custom` domains remain
+    /// fail-closed.
+    Extend {
+        extension: PortSlotExtension,
+        fluid_loop_types: HashMap<LoopId, FluidType>,
+    },
 }
 
 /// The output-pipeline part of a roster plan.
@@ -259,20 +286,28 @@ enum OutputCachesPlan {
     /// roster, with the row plan, its producer bindings and one recorder
     /// per report created for it.
     FreshSchema(Box<FreshOutputCaches>),
-    /// Rows already recorded: the schema and the row plan are frozen with
-    /// the reports' destinations; only the producer bindings follow the
-    /// prospective roster. The bindings resolve columns by name against
-    /// the frozen union schema (rebuilt here, at freeze time, never
-    /// stored), so surviving entities keep their own columns and entities
-    /// added after recording began get none: missing values, never values
-    /// written into another entity's columns.
+    /// Rows already recorded: every report's schema, columns, and
+    /// projection stay frozen with its destination. The producer bindings
+    /// rebuild against the union schema, so surviving entities keep their
+    /// own columns and entities added after recording began write only
+    /// their own appended columns (or miss their per-equipment column and
+    /// leave it null, never writing into another entity's column). When
+    /// metrics are requested, the hidden producer suffix of the union row
+    /// absorbs newly introduced catalogue columns so the metrics input plan
+    /// and per-end-use accumulators can evolve without widening any report.
     FrozenUpdate(Box<FrozenOutputCaches>),
 }
 
-/// The frozen-update plan's payload: the producer bindings rebuilt against
-/// the frozen union schema.
+/// The frozen-update plan's payload: the report prefix stays frozen while
+/// the hidden union producer row may append the catalogue fields a mid-run
+/// roster mutation introduced, with the producer bindings, the evolved
+/// metrics calculator and the extended union schema installed together.
 struct FrozenOutputCaches {
+    row_plan: RowPlan,
     bindings: OutputRowBindings,
+    union_schema: Schema,
+    expected_columns: std::collections::HashSet<String>,
+    metrics_calculator: Option<MetricsCalculator>,
 }
 
 /// The fresh-schema plan's payload: one recorder per report, the row plan
@@ -284,6 +319,7 @@ struct FreshOutputCaches {
     recorders: Vec<StreamingRecorder>,
     row_plan: RowPlan,
     bindings: OutputRowBindings,
+    hybrid_at_report_freeze: bool,
     envelope_columns: Vec<super::recording::EnvelopeColumn>,
     union_schema: Schema,
     expected_columns: std::collections::HashSet<String>,
@@ -296,7 +332,7 @@ struct RosterPlan {
     equipment_id_by_name: HashMap<String, EquipmentId>,
     dispatch_targets: Vec<DispatchTarget>,
     ambient_locations: Vec<AmbientLocation>,
-    pre_step: Option<PreStepRosterCaches>,
+    port_plan: RosterPortPlan,
     equipment_execution_order: Vec<usize>,
     /// Per equipment (index-aligned with the prospective `equipment` slice),
     /// whether the unit is an indoor space-conditioning HVAC unit serving the
@@ -1111,7 +1147,7 @@ impl Dwelling {
     /// The entrance validation `add_equipment` runs before a candidate may
     /// join the dwelling: duplicate-name rejection, identity assignment,
     /// declared-zone and ambient-location validation, and (once stepping
-    /// has begun) frozen port-slot satisfaction. Returns the `next_equipment_id` counter
+    /// has begun) live port-slot extension feasibility. Returns the `next_equipment_id` counter
     /// value this assignment plans to advance to; the caller writes it only
     /// once the roster change is committed (see
     /// [`Self::assign_equipment_identity`]).
@@ -1131,7 +1167,7 @@ impl Dwelling {
     /// The entrance validation `replace_equipment` runs before the swap:
     /// the duplicate-surviving-name contract (the evictee exempt), identity
     /// assignment, declared-zone and ambient-location validation, and (once
-    /// stepping has begun) frozen port-slot satisfaction.
+    /// stepping has begun) live port-slot extension feasibility.
     fn validate_replacement_equipment(
         &self,
         eq: &mut Box<dyn Equipment>,
@@ -1163,8 +1199,9 @@ impl Dwelling {
     /// A declared zone must exist in the environment model (a contribution
     /// to an unknown zone would be silently dropped), the building must be
     /// able to supply the candidate's ambient air, and once stepping has
-    /// begun the frozen port-slot table must already carry an accumulator
-    /// for every declared port.
+    /// begun every declared port must already be carried by the live table
+    /// or be an appendable `Thermal`, `Humidity`, or non-conflicting `Fluid`
+    /// slot.
     fn validate_candidate_ports(&self, eq: &dyn Equipment) -> Result<()> {
         let env_zone_ids: HashSet<ZoneId> = self.latest_env.zones.iter().map(|z| z.id).collect();
         validate_equipment_zones(eq.ports(), &env_zone_ids)?;
@@ -1173,7 +1210,7 @@ impl Dwelling {
             self.environment.check_ambient_location(location)?;
         }
         if self.clock.current_step > 0 {
-            self.ensure_ports_satisfied(eq)?;
+            self.ensure_ports_satisfied(eq, &env_zone_ids)?;
         }
         Ok(())
     }
@@ -1559,72 +1596,29 @@ impl Dwelling {
         rebuilt
     }
 
-    /// Post-step port-slot guard for equipment joining after stepping has
-    /// begun.
+    /// Post-step port-slot guard for equipment joining or replacing after
+    /// stepping has begun.
     ///
     /// Before the first step every roster plan rebuilds the port-slot table
     /// from the prospective declarations, so every declaration is satisfied
-    /// by construction. Once stepping has begun the table is frozen
-    /// (per-step accumulator state and solver wiring are live), so
-    /// equipment joining mid-run must declare only ports the frozen table
-    /// already carries an accumulator for; an unsatisfied declaration is
-    /// rejected, naming the equipment and the orphaned port.
-    fn ensure_ports_satisfied(&self, eq: &dyn Equipment) -> Result<()> {
-        for decl in eq.ports() {
-            let satisfied = match decl.port_type {
-                // The main bus is always present via `PortSlots::default`; a
-                // non-main electrical declaration must name a bus the frozen
-                // table already carries, else the equipment's contributions
-                // would land nowhere at step time.
-                hares_types::PortType::Electrical => {
-                    let bus_id = decl.electrical_bus_id.unwrap_or(hares_types::BusId::MAIN);
-                    self.ports.electrical_on_bus(bus_id).is_some()
-                }
-                // Fuel is a singleton, always present via `PortSlots::default`.
-                hares_types::PortType::Fuel => true,
-                hares_types::PortType::Thermal => decl
-                    .zone
-                    .is_some_and(|z| self.ports.thermal.iter().any(|t| t.zone == z)),
-                hares_types::PortType::Humidity => decl
-                    .zone
-                    .is_some_and(|z| self.ports.humidity.iter().any(|h| h.zone == z)),
-                hares_types::PortType::Fluid => match (decl.loop_id, decl.fluid_type) {
-                    (Some(loop_id), Some(fluid_type)) => {
-                        let node_id = decl.fluid_node_id.unwrap_or(hares_types::FluidNodeId(0));
-                        self.ports.fluid.iter().any(|f| {
-                            f.loop_id == loop_id
-                                && f.fluid_type == fluid_type
-                                && f.node_id == node_id
-                        })
-                    }
-                    // A declaration without loop/type is inert; the
-                    // assembly-time validation is its home.
-                    (None, _) | (_, None) => true,
-                },
-                hares_types::PortType::Custom => decl
-                    .domain_id
-                    .is_some_and(|d| self.ports.custom.iter().any(|c| c.domain_id == d)),
-            };
-            if !satisfied {
-                return Err(HaresError::Equipment(format!(
-                    "equipment '{}' declares a {:?} port (zone={:?}, loop={:?}, \
-                     domain={:?}, electrical_bus={:?}) with no accumulator in the \
-                     dwelling's port-slot table, and the table is frozen because \
-                     stepping has begun (step {}): its contributions through that \
-                     port would be silently miswired or dropped. Add the equipment \
-                     before the first step, or declare it against a zone/loop/domain \
-                     the dwelling already carries.",
-                    eq.descriptor().name,
-                    decl.port_type,
-                    decl.zone,
-                    decl.loop_id,
-                    decl.domain_id,
-                    decl.electrical_bus_id,
-                    self.clock.current_step
-                )));
-            }
-        }
-        Ok(())
+    /// by construction. Once stepping has begun the existing accumulators
+    /// carry live solver state: a candidate may declare new `Thermal` and
+    /// `Humidity` zones the environment carries and new non-conflicting
+    /// `Fluid` loops, which the roster plan appends monotonically; an
+    /// undeclared non-main electrical sub-bus, an undeclared `Custom` domain,
+    /// a nonexistent zone, or a conflicting fluid type is rejected here,
+    /// naming the equipment and the orphaned port.
+    fn ensure_ports_satisfied(
+        &self,
+        eq: &dyn Equipment,
+        env_zone_ids: &HashSet<ZoneId>,
+    ) -> Result<()> {
+        self.ports
+            .plan_extension(eq.ports(), env_zone_ids, self.fluid_solver.loop_types())
+            .map(|_| ())
+            .map_err(|err| {
+                HaresError::Equipment(format!("equipment '{}' {err}", eq.descriptor().name))
+            })
     }
 
     pub(super) fn zone_names(&self) -> Vec<(ZoneId, String)> {
@@ -1779,22 +1773,39 @@ impl Dwelling {
         self.environment
             .validate_pv_roof_coverage(&pv_roof_attachments)?;
 
-        let pre_step = if self.clock.current_step == 0 {
-            let declarations: Vec<PortDeclaration> = equipment
-                .iter()
-                .flat_map(|eq| eq.ports())
-                .copied()
-                .collect();
+        let declarations: Vec<PortDeclaration> = equipment
+            .iter()
+            .flat_map(|eq| eq.ports())
+            .copied()
+            .collect();
+        let port_plan = if self.clock.current_step == 0 {
             let fluid_loop_types = hares_envelope::fluid_solver::plan_loop_types(
                 &hares_types::ports::fluid_loop_declarations(&declarations),
             )?;
-            Some(PreStepRosterCaches {
+            RosterPortPlan::Rebuild(Box::new(RebuildPortTables {
                 ports: Self::rebuild_port_slots(&declarations, &self.ports),
                 rollback_ports: Self::rebuild_port_slots(&declarations, &self.rollback_ports),
                 fluid_loop_types,
-            })
+            }))
         } else {
-            None
+            let env_zone_ids: HashSet<ZoneId> =
+                self.latest_env.zones.iter().map(|zone| zone.id).collect();
+            // Plan the append-only extension on a staged copy of the live
+            // layout: `extend_from_declarations` validates the allowlist and
+            // appends the new slots to the staging copy, and the returned
+            // extension is what commit applies identically to the live
+            // `ports`, `rollback_ports`, and observe `port_snapshot_buf`.
+            let mut staged_ports = self.ports.clone();
+            let extension = staged_ports.extend_from_declarations(
+                &declarations,
+                &env_zone_ids,
+                self.fluid_solver.loop_types(),
+            )?;
+            let fluid_loop_types = extension.merged_loop_types(self.fluid_solver.loop_types());
+            RosterPortPlan::Extend {
+                extension,
+                fluid_loop_types,
+            }
         };
         // An actor whose telemetry is not built from its declarations, or
         // whose telemetry holds a key the declarations omit, is rejected at
@@ -1831,21 +1842,7 @@ impl Dwelling {
         } else if !self.recording_started() {
             self.plan_fresh_schema(equipment, actors, &catalogue, &topology.topology)?
         } else {
-            // The freeze-time column index of the frozen union schema, the
-            // one index the rebuilt bindings resolve against (the zone
-            // columns' caches below resolve against the same schema).
-            let column_index = build_output_column_index(&self.roster.union_schema);
-            OutputCachesPlan::FrozenUpdate(Box::new(FrozenOutputCaches {
-                bindings: build_output_row_bindings(
-                    &self.roster.union_schema,
-                    &column_index,
-                    equipment,
-                    &actor_telemetry_views(actors),
-                    &self.roster.expected_columns,
-                    topology.topology.buses(),
-                    topology.topology.components(),
-                )?,
-            }))
+            self.plan_frozen_update(equipment, actors, &catalogue, &topology.topology)?
         };
 
         // The freeze-time column index of the schema the zone columns
@@ -1853,9 +1850,10 @@ impl Dwelling {
         // path never sees one).
         let column_index = match &output {
             OutputCachesPlan::FreshSchema(fresh) => build_output_column_index(&fresh.union_schema),
-            OutputCachesPlan::Disabled | OutputCachesPlan::FrozenUpdate(_) => {
-                build_output_column_index(&self.roster.union_schema)
+            OutputCachesPlan::FrozenUpdate(frozen) => {
+                build_output_column_index(&frozen.union_schema)
             }
+            OutputCachesPlan::Disabled => build_output_column_index(&self.roster.union_schema),
         };
         let zones = build_zone_column_caches(
             &self.latest_env.zones,
@@ -1903,7 +1901,7 @@ impl Dwelling {
             equipment_id_by_name,
             dispatch_targets: compute_equipment_dispatch_targets(equipment),
             ambient_locations,
-            pre_step,
+            port_plan,
             equipment_execution_order,
             is_indoor_hvac: equipment
                 .iter()
@@ -2052,18 +2050,7 @@ impl Dwelling {
             .collect();
         // The union schema's value columns' declared units ride the plan:
         // the write converts each producer's SI value once.
-        let units: Vec<hares_types::Unit> = union_schema
-            .fields()
-            .iter()
-            .skip(1)
-            .map(|field| {
-                field
-                    .metadata()
-                    .get("unit")
-                    .and_then(|symbol| hares_types::Unit::from_symbol(symbol))
-                    .unwrap_or(hares_types::Unit::None)
-            })
-            .collect();
+        let units = schema_column_units(&union_schema);
         let row_plan = RowPlan::from_resolved_projections(
             union_schema.fields().len().saturating_sub(1),
             units,
@@ -2144,6 +2131,7 @@ impl Dwelling {
             recorders,
             row_plan,
             bindings,
+            hybrid_at_report_freeze: equipment.iter().any(|eq| eq.has_integrated_dc_pv()),
             envelope_columns,
             union_schema,
             expected_columns,
@@ -2151,13 +2139,97 @@ impl Dwelling {
         })))
     }
 
-    /// Builds a fresh metrics accumulator against `union_schema` and
-    /// `catalogue` when the run requested metrics, or `None` when it did not.
-    pub(super) fn build_metrics_calculator(
+    /// Plans a frozen-schema roster change: the reports keep their frozen
+    /// schemas and projections, the hidden union producer row appends the
+    /// catalogue fields the prospective roster introduced when the run
+    /// requested metrics, the producer bindings rebuild against the extended
+    /// union schema, and the metrics calculator evolves onto the rebuilt
+    /// input plan. Everything is staged here, side-effect free; a failure
+    /// leaves the live plan, schema, bindings and calculator untouched.
+    fn plan_frozen_update(
+        &self,
+        equipment: &[&dyn Equipment],
+        actors: &[&dyn Actor],
+        catalogue: &Catalogue,
+        topology: &bus_topology::BusTopology,
+    ) -> Result<OutputCachesPlan> {
+        let old_schema = &self.roster.union_schema;
+        let old_expected = &self.roster.expected_columns;
+        let mut union_schema = old_schema.clone();
+        let mut expected_columns = old_expected.clone();
+        let mut row_plan = self.roster.row_plan.clone();
+
+        if self.sim_config.metrics {
+            let mut target: Vec<String> = catalogue
+                .variables_at_verbosity(u8::MAX)
+                .into_iter()
+                .map(|def| def.name.to_string())
+                .collect();
+            if self.diagnostics {
+                target.extend(
+                    resolve_selection(&Selection::Diagnostics, catalogue)
+                        .map_err(|err| HaresError::Dwelling(err.to_string()))?,
+                );
+            }
+            let mut seen: HashSet<String> = old_schema
+                .fields()
+                .iter()
+                .skip(1)
+                .map(|field| field.name().clone())
+                .collect();
+            let appended: Vec<String> = target
+                .into_iter()
+                .filter(|name| seen.insert(name.clone()))
+                .collect();
+            if !appended.is_empty() {
+                union_schema = extend_union_schema(old_schema, &appended, equipment, catalogue);
+                let old_slots = row_plan.slots();
+                let new_units: Vec<hares_types::Unit> = schema_column_units(&union_schema)
+                    .into_iter()
+                    .skip(old_slots)
+                    .collect();
+                row_plan.extend_hidden_columns(new_units);
+                expected_columns.extend(appended);
+            }
+        }
+
+        let column_index = build_output_column_index(&union_schema);
+        let bindings = build_output_row_bindings(
+            &union_schema,
+            &column_index,
+            equipment,
+            &actor_telemetry_views(actors),
+            &expected_columns,
+            topology.buses(),
+            topology.components(),
+        )?;
+        let metrics_calculator = match self.metrics_calculator.as_ref() {
+            Some(calculator) => match self.metrics_input_plan(&union_schema, catalogue)? {
+                Some(plan) => Some(calculator.evolve_plan(plan).map_err(|err| {
+                    HaresError::InvalidState(format!("metrics plan evolution failed: {err}"))
+                })?),
+                None => None,
+            },
+            None => self.build_metrics_calculator(&union_schema, catalogue)?,
+        };
+        Ok(OutputCachesPlan::FrozenUpdate(Box::new(
+            FrozenOutputCaches {
+                row_plan,
+                bindings,
+                union_schema,
+                expected_columns,
+                metrics_calculator,
+            },
+        )))
+    }
+
+    /// Builds the metrics input plan against `union_schema` and `catalogue`
+    /// when the run requested metrics, or `None` when it did not.
+    fn metrics_input_plan(
         &self,
         union_schema: &Schema,
         catalogue: &Catalogue,
-    ) -> Result<Option<MetricsCalculator>> {
+    ) -> Result<Option<hares_output::MetricsInputPlan>> {
         if !self.sim_config.metrics {
             return Ok(None);
         }
@@ -2167,9 +2239,6 @@ impl Dwelling {
             .skip(1)
             .map(|f| f.name().clone())
             .collect();
-        let time_res_secs = self.sim_config.time_res_secs_u32().map_err(|err| {
-            HaresError::InvalidState(format!("metrics calculator time resolution: {err}"))
-        })?;
         let plan = hares_output::MetricsInputPlan::build(
             &available,
             &self.sim_config,
@@ -2177,6 +2246,22 @@ impl Dwelling {
         )
         .map_err(|err| {
             HaresError::InvalidState(format!("metrics calculator init failed: {err}"))
+        })?;
+        Ok(Some(plan))
+    }
+
+    /// Builds a fresh metrics accumulator against `union_schema` and
+    /// `catalogue` when the run requested metrics, or `None` when it did not.
+    pub(super) fn build_metrics_calculator(
+        &self,
+        union_schema: &Schema,
+        catalogue: &Catalogue,
+    ) -> Result<Option<MetricsCalculator>> {
+        let Some(plan) = self.metrics_input_plan(union_schema, catalogue)? else {
+            return Ok(None);
+        };
+        let time_res_secs = self.sim_config.time_res_secs_u32().map_err(|err| {
+            HaresError::InvalidState(format!("metrics calculator time resolution: {err}"))
         })?;
         Ok(Some(
             MetricsCalculator::new(plan, time_res_secs, &self.sim_config).map_err(|err| {
@@ -2318,11 +2403,30 @@ impl Dwelling {
             .set_dispatch_targets(plan.dispatch_targets);
         self.environment
             .install_ambient_locations(plan.ambient_locations);
-        if let Some(pre_step) = plan.pre_step {
-            self.ports = pre_step.ports;
-            self.rollback_ports = pre_step.rollback_ports;
-            self.fluid_solver
-                .install_loop_types(pre_step.fluid_loop_types);
+        match plan.port_plan {
+            RosterPortPlan::Rebuild(tables) => {
+                self.ports = tables.ports;
+                self.rollback_ports = tables.rollback_ports;
+                // Keep the observe build's step-start port snapshot on the
+                // same layout from the start so its first fill never pays the
+                // buffers' capacity allocation.
+                #[cfg(feature = "observe")]
+                self.port_snapshot_buf.copy_into(&self.ports);
+                self.fluid_solver
+                    .install_loop_types(tables.fluid_loop_types);
+            }
+            RosterPortPlan::Extend {
+                extension,
+                fluid_loop_types,
+            } => {
+                extension.apply_to(&mut self.ports);
+                extension.apply_to(&mut self.rollback_ports);
+                #[cfg(feature = "observe")]
+                extension.apply_to(&mut self.port_snapshot_buf);
+                if !extension.is_empty() {
+                    self.fluid_solver.install_loop_types(fluid_loop_types);
+                }
+            }
         }
         self.roster.zone_temp_scratch = plan
             .zones
@@ -2337,18 +2441,28 @@ impl Dwelling {
                 self.metrics_calculator = None;
             }
             OutputCachesPlan::FrozenUpdate(frozen) => {
+                self.metrics_calculator = frozen.metrics_calculator;
+                self.roster.row_plan = frozen.row_plan;
                 self.roster.recording.bindings = frozen.bindings;
+                self.roster.recording.install_projections(
+                    &self.roster.row_plan,
+                    self.roster.hybrid_at_report_freeze,
+                );
+                self.roster.union_schema = frozen.union_schema;
+                self.roster.expected_columns = frozen.expected_columns;
             }
             OutputCachesPlan::FreshSchema(fresh) => {
                 self.recorders = fresh.recorders;
                 self.metrics_calculator = fresh.metrics_calculator;
                 self.roster.row_plan = fresh.row_plan;
-                self.roster
-                    .recording
-                    .install_projections(&self.roster.row_plan);
+                self.roster.hybrid_at_report_freeze = fresh.hybrid_at_report_freeze;
+                self.roster.recording.bindings = fresh.bindings;
+                self.roster.recording.install_projections(
+                    &self.roster.row_plan,
+                    self.roster.hybrid_at_report_freeze,
+                );
                 self.roster.union_schema = fresh.union_schema;
                 self.roster.expected_columns = fresh.expected_columns;
-                self.roster.recording.bindings = fresh.bindings;
                 self.roster.recording.envelope_columns = fresh.envelope_columns;
                 #[cfg(feature = "observe")]
                 self.log_output_keys_without_columns();
@@ -2599,4 +2713,45 @@ impl Dwelling {
             }
         }
     }
+}
+
+/// The declared reporting units of a schema's value columns, in slot order:
+/// the row plan converts each producer's SI value once through them.
+fn schema_column_units(schema: &Schema) -> Vec<hares_types::Unit> {
+    schema
+        .fields()
+        .iter()
+        .skip(1)
+        .map(|field| {
+            field
+                .metadata()
+                .get("unit")
+                .and_then(|symbol| hares_types::Unit::from_symbol(symbol))
+                .unwrap_or(hares_types::Unit::None)
+        })
+        .collect()
+}
+
+/// Appends the catalogue fields a mid-run roster mutation introduced to the
+/// frozen union schema, leaving the existing fields' order, types, units and
+/// metadata verbatim. The appended fields carry the same unit enrichment a
+/// fresh schema build gives them; the union schema's metadata stays the
+/// freeze-time catalogue digest.
+fn extend_union_schema(
+    old_schema: &Schema,
+    appended_names: &[String],
+    equipment: &[&dyn Equipment],
+    catalogue: &Catalogue,
+) -> Schema {
+    if appended_names.is_empty() {
+        return old_schema.clone();
+    }
+    let extension = enrich_schema_with_telemetry_units(
+        build_schema_for_columns(catalogue, appended_names),
+        equipment,
+        catalogue,
+    );
+    let mut fields: Vec<_> = old_schema.fields().iter().cloned().collect();
+    fields.extend(extension.fields().iter().skip(1).cloned());
+    Schema::new_with_metadata(fields, old_schema.metadata().clone())
 }

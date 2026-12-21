@@ -733,6 +733,10 @@ pub struct OutputRowBindings {
     /// End-use aggregate electric-power column of each equipment, in
     /// equipment-vector order.
     pub end_use_aggregates: Vec<Option<usize>>,
+    /// The Battery aggregate a hybrid books its grid-facing flow and DC
+    /// charging into. Kept beside the PV slot so a report projection that
+    /// lacks the balancing PV column can retain net-battery semantics.
+    pub hybrid_battery_end_use_slot: Option<usize>,
     /// The shared PV end-use aggregate column a hybrid battery books its
     /// utilized solar into, when the roster carries one. `None` when no
     /// hybrid is present or the frozen schema lacks the column.
@@ -928,6 +932,13 @@ pub fn build_output_row_bindings(
     let has_standalone_pv = equipment
         .iter()
         .any(|eq| eq.descriptor().end_use == EndUse::PV);
+    let hybrid_battery_end_use_slot = has_hybrid
+        .then(|| {
+            column_index
+                .get(&end_use_electric_power_column(&EndUse::BATTERY))
+                .copied()
+        })
+        .flatten();
     let pv_end_use_slot = has_hybrid
         .then(|| {
             column_index
@@ -982,6 +993,7 @@ pub fn build_output_row_bindings(
         dwelling,
         equipment: equipment_columns,
         end_use_aggregates,
+        hybrid_battery_end_use_slot,
         pv_end_use_slot,
         actors: build_actor_column_map(actors, column_index),
         always_valid_slots,

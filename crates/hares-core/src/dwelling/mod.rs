@@ -8987,6 +8987,114 @@ destination = "memory"
         );
     }
 
+    /// The observe build's post-step port extension parity and allocation
+    /// contract: appending new Thermal, Humidity, and Fluid slots at roster
+    /// commit gives `ports`, `rollback_ports`, and `port_snapshot_buf` the
+    /// identical layout, so `PortSlots::copy_into` allocates nothing on
+    /// subsequent observed steps and the port-snapshot allocation site stays
+    /// at zero.
+    #[cfg(feature = "observe")]
+    #[test]
+    fn port_snapshot_buffer_is_allocation_free_after_post_step_port_extension() {
+        let (_dir, toml_path) = temp_toml("port_snapshot_post_extension_alloc");
+        write_minimal_toml(&toml_path);
+        let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
+        dwelling.enable_observer(4);
+        dwelling.run_timestep(false).expect("first step");
+        for _ in 0..4 {
+            dwelling.run_timestep(false).expect("warm-in step");
+        }
+
+        let zone = dwelling
+            .latest_env
+            .zones
+            .first()
+            .map(|z| z.id)
+            .expect("the synthetic dwelling has a zone");
+        assert!(
+            !dwelling.ports.humidity.iter().any(|h| h.zone == zone),
+            "the extension must append a new humidity slot"
+        );
+        let thermal_before = dwelling.ports.thermal.len();
+        let new_loop = LoopId(9001);
+        let mut extension =
+            FunctionalPortEquipment::new("Port Extension", 0.0, ExecutionStage::Independent);
+        extension.descriptor.id = EquipmentId(0);
+        extension.ports.push(PortDeclaration::thermal(zone));
+        extension.ports.push(PortDeclaration::humidity(zone));
+        extension
+            .ports
+            .push(PortDeclaration::fluid(new_loop, FluidType::Water));
+        dwelling
+            .add_equipment(Box::new(extension))
+            .expect("the post-step extension joins");
+
+        assert!(
+            dwelling.ports.thermal.len() > thermal_before
+                && dwelling.ports.thermal.iter().any(|t| t.zone == zone),
+            "the thermal accumulator was appended"
+        );
+        assert!(
+            dwelling.ports.humidity.iter().any(|h| h.zone == zone),
+            "the humidity accumulator was appended"
+        );
+        assert!(
+            dwelling.ports.fluid.iter().any(|f| f.loop_id == new_loop),
+            "the fluid accumulator was appended"
+        );
+        for label in ["thermal", "humidity", "fluid"] {
+            let ports_len = match label {
+                "thermal" => dwelling.ports.thermal.len(),
+                "humidity" => dwelling.ports.humidity.len(),
+                _ => dwelling.ports.fluid.len(),
+            };
+            let rollback_len = match label {
+                "thermal" => dwelling.rollback_ports.thermal.len(),
+                "humidity" => dwelling.rollback_ports.humidity.len(),
+                _ => dwelling.rollback_ports.fluid.len(),
+            };
+            let snapshot_len = match label {
+                "thermal" => dwelling.port_snapshot_buf.thermal.len(),
+                "humidity" => dwelling.port_snapshot_buf.humidity.len(),
+                _ => dwelling.port_snapshot_buf.fluid.len(),
+            };
+            assert_eq!(
+                (ports_len, rollback_len, snapshot_len),
+                (ports_len, ports_len, ports_len),
+                "all three port buffers must carry the identical {label} layout"
+            );
+        }
+
+        // Settle any first-step equipment state, then measure the observed
+        // step after the extension.
+        dwelling
+            .run_timestep(false)
+            .expect("post-extension settle step");
+        dwelling.observe_allocations = ObserveAllocations::default();
+        for _ in 0..4 {
+            dwelling
+                .run_timestep(false)
+                .expect("measured post-extension step");
+        }
+        let delta = dwelling.observe_allocations.port_snapshot_buf;
+        assert_eq!(
+            delta, 0,
+            "the port snapshot buffer allocated {delta} times over 4 observed \
+             steps after a post-step port extension: the extension must reach \
+             `ports`, `rollback_ports`, and `port_snapshot_buf` identically"
+        );
+
+        let before = thread_allocations().expect("the counting allocator is installed");
+        dwelling.rollback_ports.copy_into(&dwelling.ports);
+        dwelling.port_snapshot_buf.copy_into(&dwelling.ports);
+        let after = thread_allocations().expect("the counting allocator is installed");
+        assert_eq!(
+            after, before,
+            "copying the extended layout into the rollback and snapshot buffers \
+             must allocate nothing"
+        );
+    }
+
     /// A der-shaped dwelling (the cz6b parity fixture, the battery's BMS
     /// in `SelfConsumption`: the two registered actors, the census's
     /// actor-bearing secondary's own roster) at 900 s steps, no reports,
@@ -16545,6 +16653,7 @@ occupancy = 0.0
         core_output: CoreOutput,
         power_w: f64,
         ports: Vec<PortDeclaration>,
+        island_transfer: hares_types::IslandTransfer,
     }
 
     impl FunctionalPortEquipment {
@@ -16567,6 +16676,7 @@ occupancy = 0.0
                 core_output: CoreOutput::default(),
                 power_w,
                 ports: vec![PortDeclaration::electrical()],
+                island_transfer: hares_types::IslandTransfer::StepLag,
             }
         }
     }
@@ -16593,6 +16703,10 @@ occupancy = 0.0
 
         fn ports(&self) -> &[PortDeclaration] {
             &self.ports
+        }
+
+        fn island_transfer(&self) -> hares_types::IslandTransfer {
+            self.island_transfer
         }
 
         fn init(
@@ -19912,7 +20026,7 @@ destination = "memory"
     }
 
     /// After the first step, a candidate declaring a running loop with a
-    /// conflicting fluid type is rejected by the frozen-table guard
+    /// conflicting fluid type is rejected by the post-step port guard
     /// (`ensure_ports_satisfied`), and the rejection leaves the roster,
     /// the fluid-loop map and the output schema exactly as they were.
     #[test]
@@ -19923,7 +20037,7 @@ destination = "memory"
 
         dwelling
             .run_timestep(false)
-            .expect("the dwelling steps once, freezing the port-slot table");
+            .expect("the dwelling steps once, activating the post-step port guard");
 
         let names_before: Vec<String> = dwelling
             .equipment()
@@ -19954,12 +20068,327 @@ destination = "memory"
         assert_eq!(
             dwelling.fluid_solver.loop_fluid_type(LoopId(7)),
             loop_type_before,
-            "a rejected post-step add must not perturb the frozen fluid-loop map"
+            "a rejected post-step add must not perturb the live fluid-loop map"
         );
         assert_eq!(
             dwelling.frozen_output_fingerprint(),
             row_plan_before,
             "a rejected post-step add must not perturb the frozen output schema"
+        );
+    }
+
+    /// Every post-step port-boundary rejection (nonexistent zone, conflicting
+    /// fluid loop, undeclared non-main bus, undeclared custom domain) is
+    /// atomic: `ports`, `rollback_ports`, the observe build's
+    /// `port_snapshot_buf`, and the fluid solver's loop map and last-known
+    /// temperatures stay bitwise untouched, and no rejected candidate joins
+    /// the roster.
+    #[test]
+    fn post_step_port_extension_rejection_leaves_live_buffers_untouched() {
+        let mut dwelling = bestest_dwelling();
+        let water = boiler_on_loop("Boiler-Water", 7, FluidType::Water, &dwelling.latest_env);
+        dwelling.add_equipment(water).expect("accepted pre-step");
+        #[cfg(feature = "observe")]
+        dwelling.enable_observer(4);
+        dwelling.run_timestep(false).expect("first step");
+
+        let ports_before = format!("{:?}", dwelling.ports);
+        let rollback_before = format!("{:?}", dwelling.rollback_ports);
+        #[cfg(feature = "observe")]
+        let snapshot_before = format!("{:?}", dwelling.port_snapshot_buf);
+        let fluid_payload_before = dwelling.fluid_solver.snapshot_payload();
+        let mut fluid_loops_before: Vec<_> = dwelling
+            .fluid_solver
+            .loop_types()
+            .iter()
+            .map(|(loop_id, fluid_type)| (*loop_id, *fluid_type))
+            .collect();
+        fluid_loops_before.sort_by_key(|(loop_id, _)| loop_id.0);
+        let names_before: Vec<String> = dwelling
+            .equipment()
+            .iter()
+            .map(|eq| eq.descriptor().name.clone())
+            .collect();
+
+        let mut late_zone =
+            FunctionalPortEquipment::new("Late Zone", 0.0, ExecutionStage::Independent);
+        late_zone.ports.push(PortDeclaration::thermal(ZoneId(999)));
+        let err = dwelling
+            .add_equipment(Box::new(late_zone))
+            .expect_err("a nonexistent zone fails closed");
+        assert!(
+            err.to_string()
+                .contains("does not exist in the environment model"),
+            "the error names the nonexistent zone, got: {err}"
+        );
+
+        let mut late_custom =
+            FunctionalPortEquipment::new("Late Custom", 0.0, ExecutionStage::Independent);
+        late_custom
+            .ports
+            .push(PortDeclaration::custom(hares_types::DomainId(99)));
+        let err = dwelling
+            .add_equipment(Box::new(late_custom))
+            .expect_err("an undeclared custom domain fails closed");
+        assert!(
+            err.to_string().contains("custom domain"),
+            "the error names the custom-domain boundary, got: {err}"
+        );
+
+        let mut late_bus =
+            FunctionalPortEquipment::new("Late Bus", 0.0, ExecutionStage::Independent);
+        late_bus
+            .ports
+            .push(PortDeclaration::electrical_on_bus(BusId(9)));
+        let err = dwelling
+            .add_equipment(Box::new(late_bus))
+            .expect_err("an undeclared non-main electrical bus fails closed");
+        assert!(
+            err.to_string().contains("electrical_bus=Some(BusId(9))"),
+            "the error names the undeclared bus, got: {err}"
+        );
+
+        let glycol = boiler_on_loop("Boiler-Glycol", 7, FluidType::Glycol, &dwelling.latest_env);
+        let err = dwelling
+            .add_equipment(glycol)
+            .expect_err("a conflicting fluid type fails closed");
+        assert!(
+            matches!(rejection_reason(&err), HaresError::Equipment(_)),
+            "got: {err:?}"
+        );
+
+        assert_eq!(
+            format!("{:?}", dwelling.ports),
+            ports_before,
+            "a rejected extension must leave `ports` untouched"
+        );
+        assert_eq!(
+            format!("{:?}", dwelling.rollback_ports),
+            rollback_before,
+            "a rejected extension must leave `rollback_ports` untouched"
+        );
+        #[cfg(feature = "observe")]
+        assert_eq!(
+            format!("{:?}", dwelling.port_snapshot_buf),
+            snapshot_before,
+            "a rejected extension must leave `port_snapshot_buf` untouched"
+        );
+        assert_eq!(
+            dwelling.fluid_solver.snapshot_payload(),
+            fluid_payload_before,
+            "a rejected extension must preserve the solver's last-known temperatures"
+        );
+        let mut fluid_loops_after: Vec<_> = dwelling
+            .fluid_solver
+            .loop_types()
+            .iter()
+            .map(|(loop_id, fluid_type)| (*loop_id, *fluid_type))
+            .collect();
+        fluid_loops_after.sort_by_key(|(loop_id, _)| loop_id.0);
+        assert_eq!(
+            fluid_loops_after, fluid_loops_before,
+            "a rejected extension must leave the solver's loop map untouched"
+        );
+        assert_eq!(
+            dwelling
+                .equipment()
+                .iter()
+                .map(|eq| eq.descriptor().name.clone())
+                .collect::<Vec<_>>(),
+            names_before,
+            "no rejected candidate may join the roster"
+        );
+    }
+
+    /// A failure after port planning must discard the staged extension too:
+    /// the candidate's port declarations are valid, but its island transfer
+    /// cannot fit the timestep, so the later roster check rejects the whole
+    /// change without touching any live port or fluid-solver state.
+    #[test]
+    fn post_step_port_extension_is_atomic_when_later_roster_validation_fails() {
+        let mut dwelling = bestest_dwelling();
+        let water = boiler_on_loop("Boiler-Water", 7, FluidType::Water, &dwelling.latest_env);
+        dwelling.add_equipment(water).expect("accepted pre-step");
+        #[cfg(feature = "observe")]
+        dwelling.enable_observer(4);
+        dwelling.run_timestep(false).expect("first step");
+
+        let ports_before = dwelling.ports.clone();
+        let rollback_before = dwelling.rollback_ports.clone();
+        #[cfg(feature = "observe")]
+        let snapshot_before = dwelling.port_snapshot_buf.clone();
+        let fluid_payload_before = dwelling.fluid_solver.snapshot_payload();
+        let fluid_loops_before = dwelling.fluid_solver.loop_types().clone();
+        let names_before: Vec<String> = dwelling
+            .equipment()
+            .iter()
+            .map(|eq| eq.descriptor().name.clone())
+            .collect();
+
+        let new_loop = LoopId(9002);
+        assert!(
+            !dwelling
+                .ports
+                .fluid
+                .iter()
+                .any(|acc| acc.loop_id == new_loop)
+        );
+        let mut candidate =
+            FunctionalPortEquipment::new("Invalid Transfer", 0.0, ExecutionStage::Independent);
+        candidate.descriptor.id = EquipmentId(0);
+        candidate
+            .ports
+            .push(PortDeclaration::fluid(new_loop, FluidType::Water));
+        candidate.island_transfer = hares_types::IslandTransfer::Immediate {
+            switchover_ms: dwelling.clock.time_res.num_milliseconds() as f64 + 1.0,
+        };
+
+        let err = dwelling
+            .add_equipment(Box::new(candidate))
+            .expect_err("the later island-transfer validation rejects the roster change");
+        assert!(
+            err.to_string().contains("does not fit in the dt_ms"),
+            "the failure must come after port planning, got: {err}"
+        );
+        assert_eq!(dwelling.ports, ports_before);
+        assert_eq!(dwelling.rollback_ports, rollback_before);
+        #[cfg(feature = "observe")]
+        assert_eq!(dwelling.port_snapshot_buf, snapshot_before);
+        assert_eq!(dwelling.fluid_solver.loop_types(), &fluid_loops_before);
+        assert_eq!(
+            dwelling.fluid_solver.snapshot_payload(),
+            fluid_payload_before
+        );
+        assert_eq!(
+            dwelling
+                .equipment()
+                .iter()
+                .map(|eq| eq.descriptor().name.clone())
+                .collect::<Vec<_>>(),
+            names_before
+        );
+    }
+
+    /// Output evolution is part of the same transaction as port planning:
+    /// a new end use can stage a wider union and evolved metrics plan, but a
+    /// later roster rejection must discard all of it.
+    #[test]
+    fn post_step_output_evolution_rolls_back_when_later_roster_validation_fails() {
+        let mut dwelling = bestest_dwelling();
+        dwelling.sim_config.metrics = true;
+        dwelling
+            .add_equipment(Box::new(FunctionalPortEquipment::new(
+                "Baseline",
+                0.0,
+                ExecutionStage::Independent,
+            )))
+            .expect("the pre-step baseline installs the metrics producer surface");
+        dwelling.run_timestep(false).expect("first step");
+
+        let schema_before = dwelling.roster.union_schema.clone();
+        let expected_before = dwelling.roster.expected_columns.clone();
+        let row_plan_before = format!("{:?}", dwelling.roster.row_plan);
+        let bindings_before = format!("{:?}", dwelling.roster.recording.bindings);
+        let metrics_before = dwelling
+            .metrics_calculator
+            .as_ref()
+            .expect("metrics were enabled before the first step")
+            .snapshot();
+
+        let mut candidate =
+            FunctionalPortEquipment::new("Invalid New End Use", 0.0, ExecutionStage::Independent);
+        candidate.descriptor.id = EquipmentId(0);
+        candidate.descriptor.end_use = EndUse::CEILING_FAN;
+        candidate.island_transfer = hares_types::IslandTransfer::Immediate {
+            switchover_ms: dwelling.clock.time_res.num_milliseconds() as f64 + 1.0,
+        };
+        let err = dwelling
+            .add_equipment(Box::new(candidate))
+            .expect_err("the later island-transfer validation rejects the change");
+        assert!(
+            err.to_string().contains("does not fit in the dt_ms"),
+            "the failure must follow output planning, got: {err}"
+        );
+
+        assert_eq!(dwelling.roster.union_schema, schema_before);
+        assert_eq!(dwelling.roster.expected_columns, expected_before);
+        assert_eq!(format!("{:?}", dwelling.roster.row_plan), row_plan_before);
+        assert_eq!(
+            format!("{:?}", dwelling.roster.recording.bindings),
+            bindings_before
+        );
+        assert_eq!(
+            dwelling
+                .metrics_calculator
+                .as_ref()
+                .expect("the live calculator remains installed")
+                .snapshot(),
+            metrics_before
+        );
+    }
+
+    /// A steady-state step after a post-step port extension allocates
+    /// nothing: the appended Thermal, Humidity, and Fluid accumulators reach
+    /// `ports` and `rollback_ports` identically, so the step's rollback
+    /// copy and per-step writes reuse the extended buffers' capacity.
+    #[test]
+    fn post_step_port_extension_allocates_nothing_on_subsequent_steps() {
+        let (_dir, toml_path) = temp_toml("post_step_port_extension_alloc");
+        write_minimal_toml(&toml_path);
+        let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
+        dwelling.run_timestep(false).expect("first step");
+        let zone = dwelling
+            .latest_env
+            .zones
+            .first()
+            .map(|z| z.id)
+            .expect("the synthetic dwelling has a zone");
+        let mut extension =
+            FunctionalPortEquipment::new("Port Extension", 0.0, ExecutionStage::Independent);
+        extension.descriptor.id = EquipmentId(0);
+        extension.ports.push(PortDeclaration::thermal(zone));
+        extension.ports.push(PortDeclaration::humidity(zone));
+        extension
+            .ports
+            .push(PortDeclaration::fluid(LoopId(9001), FluidType::Water));
+        dwelling
+            .add_equipment(Box::new(extension))
+            .expect("the post-step extension joins");
+        assert_eq!(
+            (
+                dwelling.ports.thermal.len(),
+                dwelling.ports.humidity.len(),
+                dwelling.ports.fluid.len(),
+            ),
+            (
+                dwelling.rollback_ports.thermal.len(),
+                dwelling.rollback_ports.humidity.len(),
+                dwelling.rollback_ports.fluid.len(),
+            ),
+            "the extension reaches ports and rollback_ports identically"
+        );
+
+        // The first step after the extension fills the new loop's solver
+        // scratch; every step after must reuse the extended buffers. Step
+        // through one reused result buffer so the measurement covers the
+        // step path rather than the by-value wrapper's fresh result.
+        let mut step_result = StepResult::default();
+        dwelling
+            .step_into(&mut step_result)
+            .expect("post-extension settle step");
+        let before = thread_allocations().expect("the test build installs the counting allocator");
+        for _ in 0..8 {
+            dwelling
+                .step_into(&mut step_result)
+                .expect("measured post-extension step");
+        }
+        let after = thread_allocations().expect("the test build installs the counting allocator");
+        assert_eq!(
+            after,
+            before,
+            "steps after a post-step port extension allocated {} times: the \
+             extended port and rollback buffers must not reallocate",
+            after.saturating_sub(before)
         );
     }
 
@@ -25095,7 +25524,7 @@ occupancy = 0.0
         dwelling
             .roster
             .recording
-            .install_projections(&dwelling.roster.row_plan);
+            .install_projections(&dwelling.roster.row_plan, false);
         dwelling.roster.union_schema = schema;
         dwelling.roster.expected_columns = expected;
         dwelling.roster.recording.bindings = bindings;
@@ -25207,7 +25636,7 @@ occupancy = 0.0
         dwelling
             .roster
             .recording
-            .install_projections(&dwelling.roster.row_plan);
+            .install_projections(&dwelling.roster.row_plan, false);
         dwelling.roster.union_schema = schema;
         dwelling.roster.expected_columns = golden_columns.keys().cloned().collect();
         dwelling.roster.recording.bindings = bindings;

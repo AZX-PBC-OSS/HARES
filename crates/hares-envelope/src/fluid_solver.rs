@@ -252,20 +252,31 @@ impl FluidSolver {
         })
     }
 
-    /// Assigns an already-validated loop-type map (from [`plan_loop_types`])
-    /// and rebuilds the pump-flow-check wiring that depends on it.
-    /// Infallible: every rejection a loop-type change can produce already
-    /// happened in [`plan_loop_types`], so installing its result cannot
-    /// fail.
+    /// Assigns an already-validated loop-type map (from [`plan_loop_types`] or
+    /// a post-step [`hares_types::ports::PortSlotExtension`]) and rebuilds the
+    /// pump-flow-check wiring that depends on it. Infallible: every rejection a
+    /// loop-type change can produce already happened during planning, so
+    /// installing its result cannot fail.
     pub fn install_loop_types(&mut self, loop_types: HashMap<LoopId, FluidType>) {
         self.pump_flow_checks = pump_flow_checks(&self.config, &loop_types);
-        // The last-known map's table is sized for the declared loops at
-        // install: the loop types install after construction (the roster
-        // plan), and each loop's entry inserts the first time the loop
-        // carries flow, so the table must be sized here or the first
-        // flowing step pays the allocation.
-        self.last_known_temps.reserve(loop_types.len());
+        // Surviving loops keep their last-known temperatures across a monotonic
+        // post-step extension; a loop the new map no longer declares has no
+        // surviving state to recall and is dropped. The table is then sized
+        // for the declared loops so the first flowing step per loop does not
+        // allocate.
+        self.last_known_temps
+            .retain(|loop_id, _| loop_types.contains_key(loop_id));
+        self.last_known_temps
+            .reserve(loop_types.len().saturating_sub(self.last_known_temps.len()));
         self.loop_types = loop_types;
+    }
+
+    /// The live map of declared fluid loops: the fluid solver's source of
+    /// truth consulted by the roster planner when validating a monotonic
+    /// post-step port extension.
+    #[must_use]
+    pub fn loop_types(&self) -> &HashMap<LoopId, FluidType> {
+        &self.loop_types
     }
 
     #[must_use]
@@ -382,9 +393,9 @@ impl DomainSolver for FluidSolver {
         }
 
         for &loop_id in &self.seen_loops {
-            // The loop-type map is rebuilt from the live equipment's fluid
-            // port declarations at assembly and on every equipment-list
-            // refresh, so every loop carrying an accumulator is declared.
+            // The loop-type map is built from the equipment's fluid port
+            // declarations before stepping and extended monotonically with
+            // later roster changes, so every accumulator's loop is declared.
             // A loop here without a declaration would mean the port-slot
             // table and the loop map diverged; that is an invariant
             // violation, not a case for a substitute value.
@@ -1488,6 +1499,86 @@ mod tests {
             ],
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn install_loop_types_preserves_surviving_last_known_temps_and_sizes_new_loops() {
+        let mut solver = FluidSolver::new(
+            FluidSolverConfig::default(),
+            &[(LoopId(1), FluidType::Water)],
+        )
+        .expect("solver with loop 1");
+        let mut ports = PortSlots {
+            fluid: vec![FluidAccumulator::new(LoopId(1), FluidType::Water)],
+            ..Default::default()
+        };
+        ports
+            .accumulate(&PortContribution::Fluid {
+                loop_id: LoopId(1),
+                flow_rate_kg_s: 0.5,
+                supply_temp_c: 58.0,
+                return_temp_c: 46.0,
+                fluid_type: FluidType::Water,
+                thermal_power_w: None,
+                node_id: FluidNodeId(0),
+                direction: HeatTransferDirection::Source,
+            })
+            .unwrap();
+        solver
+            .resolve_new(&ports, &env(), Duration::from_secs(60))
+            .expect("the flowing step records loop 1's last-known temperatures");
+        let before = solver.snapshot_payload();
+        assert!(!before.is_empty());
+
+        solver.install_loop_types(HashMap::from([
+            (LoopId(1), FluidType::Water),
+            (LoopId(2), FluidType::Glycol),
+        ]));
+
+        assert_eq!(
+            solver.snapshot_payload(),
+            before,
+            "installing an extended loop-type map must preserve surviving last-known temperatures"
+        );
+        assert_eq!(solver.loop_fluid_type(LoopId(2)), Some(FluidType::Glycol));
+
+        // A new loop with zero flow recalls no stale temperatures; once it
+        // flows, its temperatures are recorded alongside loop 1's.
+        let mut new_loop_ports = PortSlots {
+            fluid: vec![FluidAccumulator::new(LoopId(2), FluidType::Glycol)],
+            ..Default::default()
+        };
+        new_loop_ports
+            .accumulate(&PortContribution::Fluid {
+                loop_id: LoopId(2),
+                flow_rate_kg_s: 0.3,
+                supply_temp_c: 70.0,
+                return_temp_c: 50.0,
+                fluid_type: FluidType::Glycol,
+                thermal_power_w: None,
+                node_id: FluidNodeId(0),
+                direction: HeatTransferDirection::Source,
+            })
+            .unwrap();
+        solver
+            .resolve_new(&new_loop_ports, &env(), Duration::from_secs(60))
+            .expect("the new loop resolves");
+        assert!(
+            solver
+                .snapshot_payload()
+                .windows(3)
+                .any(|chunk| chunk[0] == f64::from(LoopId(2).0)),
+            "the new loop's temperatures were recorded"
+        );
+
+        solver.install_loop_types(HashMap::from([(LoopId(2), FluidType::Glycol)]));
+        assert!(
+            !solver
+                .snapshot_payload()
+                .windows(3)
+                .any(|chunk| chunk[0] == f64::from(LoopId(1).0)),
+            "a loop absent from the installed map no longer keeps stale temperatures"
+        );
     }
 
     #[test]

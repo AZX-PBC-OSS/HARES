@@ -134,7 +134,7 @@ pub enum RowPlanError {
 /// 0.0. A declared-not-nullable variable a producer claims and did not
 /// write is a wiring defect the step reports (the producer bindings carry
 /// that gate's slots).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RowPlan {
     slots: usize,
     /// Per-slot declared reporting unit: the write applies the unit's
@@ -218,6 +218,26 @@ impl RowPlan {
     /// The producer-slot count (the union row's width).
     pub fn slots(&self) -> usize {
         self.slots
+    }
+
+    /// Appends hidden producer columns after the frozen prefix: the
+    /// catalogue fields a mid-run roster mutation introduced that no report
+    /// projects. Existing slots, units, projections, row values and
+    /// validity bits stay at their exact indices; the new slots start zeroed
+    /// and invalid, and are written by the producers only. Called on a
+    /// clone while planning a roster change so a rejected plan leaves the
+    /// live plan untouched.
+    pub fn extend_hidden_columns(&mut self, additional_units: Vec<Unit>) {
+        if additional_units.is_empty() {
+            return;
+        }
+        self.units.extend(additional_units);
+        self.slots = self.units.len();
+        self.row.resize(self.slots, 0.0);
+        let words = validity_word_count(self.slots);
+        if words > self.validity.len() {
+            self.validity.resize(words, 0);
+        }
     }
 
     /// The projection of selection `selection`, as slot indices.
@@ -791,6 +811,72 @@ mod tests {
             writer.validity_words(),
             &[1u64 | (1u64 << 63), (1u64 << 0) | (1u64 << 5)][..],
         );
+    }
+
+    #[test]
+    fn extend_hidden_columns_preserves_the_frozen_prefix_and_appends_write_slots() {
+        let mut plan = RowPlan::from_resolved_projections(
+            3,
+            vec![Unit::Kilowatt, Unit::None, Unit::Celsius],
+            vec![vec![0, 2], vec![0, 1, 2]],
+        );
+        plan.begin_row(123);
+        {
+            let mut writer = plan.writer();
+            writer.write(0, 1_000.0);
+            writer.write(1, 2.5);
+        }
+        let row_before = plan.row().to_vec();
+        let valid_before: Vec<bool> = (0..3).map(|slot| plan.valid(slot)).collect();
+
+        plan.extend_hidden_columns(vec![Unit::Kilowatt, Unit::KilogramPerKilogram]);
+
+        assert_eq!(plan.slots(), 5);
+        assert_eq!(plan.projection(0), &[0, 2]);
+        assert_eq!(plan.projection(1), &[0, 1, 2]);
+        assert_eq!(plan.row()[..3], row_before[..]);
+        for slot in 0..3 {
+            assert_eq!(plan.valid(slot), valid_before[slot]);
+        }
+        assert!(!plan.valid(3));
+        assert!(!plan.valid(4));
+        assert_eq!(plan.row()[3], 0.0);
+        assert_eq!(plan.row()[4], 0.0);
+
+        {
+            let mut writer = plan.writer();
+            writer.write(3, 500.0);
+            writer.write(4, 0.25);
+        }
+        assert_eq!(plan.row()[3], 0.5, "the appended slot converts SI once");
+        assert_eq!(plan.row()[4], 0.25);
+        assert!(plan.valid(3));
+        assert!(plan.valid(4));
+        for projection in plan.projections() {
+            assert!(
+                projection.iter().all(|&slot| slot < 3),
+                "a report projection stays inside the frozen prefix"
+            );
+        }
+    }
+
+    #[test]
+    fn extend_hidden_columns_preserves_validity_across_a_word_boundary() {
+        let mut plan =
+            RowPlan::from_resolved_projections(64, vec![Unit::None; 64], vec![vec![0, 63]]);
+        plan.begin_row(0);
+        plan.writer().write(63, 7.0);
+
+        plan.extend_hidden_columns(vec![Unit::None]);
+
+        assert_eq!(plan.slots(), 65);
+        assert!(plan.valid(63));
+        assert!(!plan.valid(64));
+        plan.writer().write(64, 9.0);
+        assert!(plan.valid(63));
+        assert!(plan.valid(64));
+        assert_eq!(plan.row()[63], 7.0);
+        assert_eq!(plan.row()[64], 9.0);
     }
 
     #[test]

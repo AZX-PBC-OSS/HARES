@@ -10,11 +10,15 @@
 //! precomputed index and feeds every report's recorder.
 //!
 //! The freeze contract: every binding, envelope column and projection
-//! resolves once, at the row plan's freeze, against one column index of
-//! one schema; a roster change that keeps the frozen schema re-resolves
-//! only the roster-facing bindings. The steady-state step allocates
-//! nothing here: the row and the projected-row buffers are the layer's
-//! own, reused every step, and every read is by precomputed index.
+//! resolves against one column index of one schema when the plan is
+//! installed. A roster change keeps every report's frozen schema and column
+//! selection: the roster-facing bindings re-resolve against the union
+//! schema, and a metrics extension may append hidden producer columns
+//! (widening the row plan and reclassifying projections against the frozen
+//! prefix) without changing any report's published schema. The steady-state
+//! step allocates nothing here: the row and the projected-row buffers are
+//! the layer's own, reused every step, and every read is by precomputed
+//! index.
 //!
 //! The producers' values enter as borrowed views ([`StepRecordInputs`]);
 //! the layer reads no dwelling state beyond them, so the record path is
@@ -29,7 +33,7 @@ use hares_output::recording::{DiagnosticsBindings, OutputRowBindings, ZoneColumn
 use hares_output::{
     MetricsCalculator, OutputError, RowPlan, RowWriter, StreamingRecorder, unmet_hvac_load_c,
 };
-use hares_types::{EndUse, EnvironmentState, HaresError, PortSlots, ZoneId};
+use hares_types::{EndUse, EnvironmentState, HaresError, PortSlots, Unit, ZoneId};
 
 use crate::Actor;
 
@@ -286,26 +290,90 @@ pub(super) fn build_envelope_columns(column_index: &HashMap<String, usize>) -> V
 /// One report's projection of the union row, classified once when the row
 /// plan is installed: the identity mapping lets the step push the union row
 /// straight to the recorder, every other mapping gathers through the reused
-/// scratch buffers. The classification is not per step: the plan is frozen
-/// for the run, so each report's projection is either the whole row or a
-/// fixed subset for its whole life.
+/// scratch buffers. The classification is not per step: it runs only when
+/// the plan is installed, so each report's selected columns stay fixed even
+/// when a hidden union extension widens the producer row.
 #[derive(Debug)]
 pub(super) enum ReportProjection {
     /// The report's columns are the union row's slots `0..union_slots` in
     /// order, so the union row is already the report's row.
     Identity,
     /// The union slots the report's columns select, in the report's own
-    /// column order.
-    Gather(Vec<usize>),
+    /// column order. When a hybrid joins after the reports froze and its
+    /// balancing aggregate is absent from a report, the projected cell must
+    /// remove the hidden leg so the report keeps its frozen producer
+    /// semantics: `hybrid_adjustment` identifies that cell and which side of
+    /// the balanced PV/Battery transfer it restores.
+    Gather {
+        slots: Vec<usize>,
+        hybrid_adjustment: Option<HybridProjectionAdjustment>,
+    },
+}
+
+/// The projected cell a pre-hybrid frozen report adjusts to remove a hidden
+/// hybrid leg. `Battery` carries the report's Battery cell, which must drop
+/// the hidden PV transfer to keep the net-battery fallback; `Pv` carries the
+/// report's PV cell, which must drop the hidden Battery-led PV leg to keep
+/// standalone PV values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HybridProjectionAdjustment {
+    Battery(usize),
+    Pv(usize),
+}
+
+impl HybridProjectionAdjustment {
+    #[inline]
+    fn apply(self, row: &mut [f64], hybrid_pv_adjustment_kw: f64) {
+        match self {
+            Self::Battery(position) => row[position] -= hybrid_pv_adjustment_kw,
+            Self::Pv(position) => row[position] += hybrid_pv_adjustment_kw,
+        }
+    }
 }
 
 impl ReportProjection {
     /// Classifies one report's projection against the union row's width.
-    fn classify(projection: &[usize], union_slots: usize) -> Self {
+    /// `hybrid_slots` carries the premise-total, Battery and PV producer
+    /// slots when the roster has a fully bound hybrid.
+    /// `hybrid_at_report_freeze` distinguishes a fresh hybrid's balanced
+    /// producer semantics from a pre-hybrid report's frozen fallback. In the
+    /// latter case the visible cell needs repair whenever its balancing
+    /// aggregate is absent from that report, whether the hidden counterpart
+    /// existed at freeze or was appended by a later metrics extension.
+    fn classify(
+        projection: &[usize],
+        union_slots: usize,
+        hybrid_slots: Option<(usize, usize, usize)>,
+        hybrid_at_report_freeze: bool,
+    ) -> Self {
         if projection.len() == union_slots && projection.iter().copied().eq(0..union_slots) {
             Self::Identity
         } else {
-            Self::Gather(projection.to_vec())
+            let hybrid_adjustment = hybrid_slots.and_then(|(total, battery, pv)| {
+                if hybrid_at_report_freeze {
+                    return None;
+                }
+                if projection.contains(&battery) && !projection.contains(&pv) {
+                    projection
+                        .iter()
+                        .position(|&slot| slot == battery)
+                        .map(HybridProjectionAdjustment::Battery)
+                } else if projection.contains(&pv)
+                    && !projection.contains(&battery)
+                    && projection.contains(&total)
+                {
+                    projection
+                        .iter()
+                        .position(|&slot| slot == pv)
+                        .map(HybridProjectionAdjustment::Pv)
+                } else {
+                    None
+                }
+            });
+            Self::Gather {
+                slots: projection.to_vec(),
+                hybrid_adjustment,
+            }
         }
     }
 }
@@ -327,10 +395,10 @@ pub(super) struct RecordingLayer {
     /// attribution) go through them, and the state-snapshot phase's
     /// zone-temperature fill reads the environment indices.
     pub(super) zones: ZoneColumnCaches,
-    /// The row plan's per-report projections, classified at freeze: an
-    /// identity report pushes the union row itself, a gather report its
-    /// selected slots. The layer pushes each report's row to its recorder
-    /// through these.
+    /// The row plan's per-report projections, classified at plan install:
+    /// an identity report pushes the union row itself, a gather report its
+    /// selected slots (plus any frozen-visibility hybrid repair). The layer
+    /// pushes each report's row to its recorder through these.
     pub(super) projections: Vec<ReportProjection>,
     /// Reused scratch for the per-report projected rows: the union row's
     /// values one report's projection selects, pushed to that report's
@@ -403,13 +471,49 @@ impl RecordingLayer {
     /// each once here (at plan install) into the identity fast path or a
     /// gather. The bindings and the plan are frozen together, so a plan
     /// install is the only place a projection can change.
-    pub(super) fn install_projections(&mut self, plan: &RowPlan) {
+    pub(super) fn install_projections(&mut self, plan: &RowPlan, hybrid_at_report_freeze: bool) {
         let union_slots = plan.slots();
+        let hybrid_slots = match (
+            self.bindings.dwelling.total_electric,
+            self.bindings.hybrid_battery_end_use_slot,
+            self.bindings.pv_end_use_slot,
+        ) {
+            (Some(total), Some(battery), Some(pv)) => Some((total, battery, pv)),
+            _ => None,
+        };
         self.projections = plan
             .projections()
             .iter()
-            .map(|projection| ReportProjection::classify(projection, union_slots))
+            .map(|projection| {
+                ReportProjection::classify(
+                    projection,
+                    union_slots,
+                    hybrid_slots,
+                    hybrid_at_report_freeze,
+                )
+            })
             .collect();
+        // Reserve the gather scratch for the widest projected row here, at
+        // plan install, so the first step after an install (including a
+        // frozen union extension that turns an identity report into a
+        // gather of the frozen prefix) allocates nothing.
+        let widest = self
+            .projections
+            .iter()
+            .map(|projection| match projection {
+                ReportProjection::Identity => 0,
+                ReportProjection::Gather { slots, .. } => slots.len(),
+            })
+            .max()
+            .unwrap_or(0);
+        if self.projected_row_buf.capacity() < widest {
+            self.projected_row_buf
+                .reserve(widest - self.projected_row_buf.len());
+        }
+        if self.projected_valid_buf.capacity() < widest {
+            self.projected_valid_buf
+                .reserve(widest - self.projected_valid_buf.len());
+        }
     }
 
     /// Writes one step's row and feeds every report's recorder: the
@@ -667,14 +771,16 @@ impl RecordingLayer {
             // negated. The two cancel in the premise total, and the battery
             // round-trip efficiency stays physical without `metrics.rs`
             // knowing the hybrid exists. When a hybrid joins after recording
-            // began, the frozen schema may lack one or both columns: if the
-            // Battery aggregate exists without a PV aggregate, the `else if`
-            // branch falls back to booking net consumption to Battery; if a
-            // full row has standalone PV and a premise total but no Battery
-            // aggregate, both branches are skipped so no unbalanced negative
-            // PV leg is written (matching how frozen schemas omit unmapped
-            // mid-run equipment). A PV-only projection has no premise total
-            // to balance and keeps the hybrid's utilized solar directly.
+            // began and the frozen schema lacks one aggregate, the `else if`
+            // branch falls back to booking net consumption to Battery (if
+            // Battery exists but PV does not); if a full row has standalone
+            // PV and a premise total but no Battery aggregate, both branches
+            // are skipped so no unbalanced negative PV leg is written. When
+            // metrics already carry the counterpart in the hidden union (or
+            // append it), the balanced write lands in both slots and
+            // `ReportProjection` restores the pre-hybrid frozen report's
+            // visible cell. A PV-only projection has no premise total to
+            // balance and keeps the hybrid's utilized solar directly.
             if eq.power_attribution().is_some()
                 && let Some(pv_idx) = self.bindings.pv_end_use_slot
                 && (agg_idx_opt.is_some() || dwelling_columns.total_electric.is_none())
@@ -944,12 +1050,36 @@ impl RecordingLayer {
                     HaresError::InvalidState(format!("metrics accumulation failed: {err}"))
                 })?;
         }
+        let needs_hybrid_adjustment = self.projections.iter().any(|projection| {
+            matches!(
+                projection,
+                ReportProjection::Gather {
+                    hybrid_adjustment: Some(_),
+                    ..
+                }
+            )
+        });
+        let hybrid_pv_adjustment_w: f64 = if needs_hybrid_adjustment {
+            inputs
+                .equipment
+                .iter()
+                .zip(inputs.step_failed)
+                .filter(|(_, failed)| !**failed)
+                .filter_map(|(eq, _)| eq.power_attribution())
+                .map(|attribution| {
+                    attribution.dc_pv_to_battery_w + attribution.dc_pv_ac_generation_w
+                })
+                .sum()
+        } else {
+            0.0
+        };
         for (recorder, projection) in recorders.iter_mut().zip(self.projections.iter()) {
             push_report_row(
                 recorder,
                 projection,
                 writer,
                 time_ms,
+                hybrid_pv_adjustment_w,
                 &mut self.projected_row_buf,
                 &mut self.projected_valid_buf,
             )
@@ -970,6 +1100,7 @@ fn push_report_row(
     projection: &ReportProjection,
     writer: &RowWriter<'_>,
     time_ms: i64,
+    hybrid_pv_adjustment_w: f64,
     gather_row: &mut Vec<f64>,
     gather_valid: &mut Vec<bool>,
 ) -> std::result::Result<(), OutputError> {
@@ -981,9 +1112,15 @@ fn push_report_row(
                 recorder.push_row_bits(time_ms, writer.row(), writer.validity_words())
             }
         }
-        ReportProjection::Gather(slots) => {
+        ReportProjection::Gather {
+            slots,
+            hybrid_adjustment,
+        } => {
             gather_row.clear();
             gather_row.extend(slots.iter().map(|&slot| writer.row()[slot]));
+            if let Some(adjustment) = hybrid_adjustment {
+                adjustment.apply(gather_row, Unit::Kilowatt.from_si(hybrid_pv_adjustment_w));
+            }
             gather_valid.clear();
             gather_valid.extend(slots.iter().map(|&slot| writer.valid(slot)));
             recorder.push_row(time_ms, gather_row, gather_valid)
@@ -1109,26 +1246,26 @@ mod tests {
     fn projection_classification_matches_the_union_row() {
         // The full row in order is the identity mapping.
         assert!(matches!(
-            ReportProjection::classify(&[0, 1, 2], 3),
+            ReportProjection::classify(&[0, 1, 2], 3, None, false),
             ReportProjection::Identity
         ));
         // A proper subset, a reordering, and an empty projection against a
         // non-empty row all gather.
         assert!(matches!(
-            ReportProjection::classify(&[0, 1], 3),
-            ReportProjection::Gather(_)
+            ReportProjection::classify(&[0, 1], 3, None, false),
+            ReportProjection::Gather { .. }
         ));
         assert!(matches!(
-            ReportProjection::classify(&[2, 0], 3),
-            ReportProjection::Gather(_)
+            ReportProjection::classify(&[2, 0], 3, None, false),
+            ReportProjection::Gather { .. }
         ));
         assert!(matches!(
-            ReportProjection::classify(&[], 3),
-            ReportProjection::Gather(_)
+            ReportProjection::classify(&[], 3, None, false),
+            ReportProjection::Gather { .. }
         ));
         // An empty union row is trivially the identity.
         assert!(matches!(
-            ReportProjection::classify(&[], 0),
+            ReportProjection::classify(&[], 0, None, false),
             ReportProjection::Identity
         ));
     }
@@ -1150,7 +1287,7 @@ mod tests {
             vec![vec![0, 1, 2], vec![2, 0]],
         );
         let mut layer = RecordingLayer::default();
-        layer.install_projections(&plan);
+        layer.install_projections(&plan, false);
 
         let mut recorders = vec![
             memory_recorder(value_schema(&["A", "B", "C"]), 4),
@@ -1181,6 +1318,7 @@ mod tests {
                     projection,
                     &writer,
                     timestamp,
+                    0.0,
                     &mut scratch_row,
                     &mut scratch_valid,
                 )
@@ -1199,6 +1337,64 @@ mod tests {
         assert!(
             identity[1].iter().any(|&(valid, _)| !valid),
             "the mixed-null steps must record a null through both paths"
+        );
+    }
+
+    /// Appending hidden producer columns turns a formerly identity report
+    /// into a gather of the frozen prefix. Plan installation reserves that
+    /// gather's scratch, so its first push allocates no more than steady state.
+    #[test]
+    fn frozen_union_extension_gathers_without_allocating() {
+        let mut plan = RowPlan::from_resolved_projections(2, vec![Unit::None; 2], vec![vec![0, 1]]);
+        let mut layer = RecordingLayer::default();
+        layer.install_projections(&plan, false);
+        let mut recorder = memory_recorder(value_schema(&["A", "B"]), 8);
+
+        // Warm both columns' independent null builders: the measured
+        // transition isolates gather scratch from first-null allocation.
+        for (timestamp, produced_slot) in [(0, 0), (500, 1)] {
+            plan.begin_row(timestamp);
+            let mut writer = plan.writer();
+            writer.write(produced_slot, 1.0);
+            push_report_row(
+                &mut recorder,
+                &layer.projections[0],
+                &writer,
+                timestamp,
+                0.0,
+                &mut layer.projected_row_buf,
+                &mut layer.projected_valid_buf,
+            )
+            .expect("identity warm-up push");
+        }
+
+        plan.extend_hidden_columns(vec![Unit::None]);
+        layer.install_projections(&plan, false);
+        assert!(matches!(
+            layer.projections[0],
+            ReportProjection::Gather { .. }
+        ));
+        plan.begin_row(1_000);
+        let writer = plan.writer();
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the test allocator is installed");
+        push_report_row(
+            &mut recorder,
+            &layer.projections[0],
+            &writer,
+            1_000,
+            0.0,
+            &mut layer.projected_row_buf,
+            &mut layer.projected_valid_buf,
+        )
+        .expect("first gather push");
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the test allocator is installed");
+        assert_eq!(
+            after,
+            before,
+            "the first gather after a hidden union extension allocated {} times",
+            after - before
         );
     }
 

@@ -93,6 +93,8 @@ pub enum MetricsError {
         "table batches do not share one schema: batch {batch} differs from the first at column `{column}`"
     )]
     InconsistentBatches { batch: usize, column: String },
+    #[error("the evolved metrics input plan is incompatible with the live accumulators: {0}")]
+    IncompatiblePlan(String),
 }
 
 /// Total accumulated electric energy over the simulation period.
@@ -800,6 +802,184 @@ impl MetricsInputPlan {
             .collect();
         (keys, bindings)
     }
+
+    /// Whether the plan carries any envelope gain column: the gate
+    /// `finish` uses to decide whether an envelope load block exists.
+    fn has_envelope_columns(&self) -> bool {
+        self.window_solar_w_slot.is_some()
+            || self.infiltration_w_slot.is_some()
+            || self.interior_lwr_w_slot.is_some()
+            || self.internal_gains_w_slot.is_some()
+            || self.opaque_conduction_w_slot.is_some()
+            || self.window_conduction_w_slot.is_some()
+            || self.internal_mass_w_slot.is_some()
+            || self.forced_ventilation_w_slot.is_some()
+            || self.natural_ventilation_w_slot.is_some()
+            || self.duct_loss_w_slot.is_some()
+            || self.hvac_heating_delivered_w_slot.is_some()
+            || self.hvac_cooling_delivered_w_slot.is_some()
+    }
+
+    /// Validates that `next` can replace this plan without mixing producer
+    /// columns in the scalar accumulators: a slot this plan already resolved
+    /// cannot move or disappear, because every scalar, envelope, HVAC,
+    /// battery and comfort accumulator was fed from that column. A slot this
+    /// plan left unresolved (`None`) may gain a column when the extended
+    /// producer surface introduces the capability.
+    fn validate_evolution_to(&self, next: &Self) -> Result<(), MetricsError> {
+        if next.total_electric_power_slot != self.total_electric_power_slot {
+            return Err(MetricsError::IncompatiblePlan(format!(
+                "total electric power moved from producer slot {} to {}",
+                self.total_electric_power_slot, next.total_electric_power_slot
+            )));
+        }
+        if next.grid_power_slot != self.grid_power_slot {
+            return Err(MetricsError::IncompatiblePlan(format!(
+                "grid power moved from producer slot {} to {}",
+                self.grid_power_slot, next.grid_power_slot
+            )));
+        }
+        let stable = |old: Option<usize>, new: Option<usize>, name: &str| {
+            if let Some(slot) = old
+                && new != Some(slot)
+            {
+                return Err(MetricsError::IncompatiblePlan(format!(
+                    "resolved input `{name}` moved from producer slot {slot} to {new:?}"
+                )));
+            }
+            Ok(())
+        };
+        // An end-use-derived capability column can leave the evolved plan
+        // when the mid-run mutation removes that end use's last equipment:
+        // its historical accumulators stay, and a column that remains must
+        // stay at the same slot. Every other resolved input must remain.
+        let end_use_derived = |old: Option<usize>, new: Option<usize>, name: &str| match (old, new)
+        {
+            (Some(slot), Some(next)) if slot != next => Err(MetricsError::IncompatiblePlan(
+                format!("resolved input `{name}` moved from producer slot {slot} to {next}"),
+            )),
+            _ => Ok(()),
+        };
+        stable(
+            self.total_gas_power_slot,
+            next.total_gas_power_slot,
+            "total gas power",
+        )?;
+        end_use_derived(self.pv_power_slot, next.pv_power_slot, "PV power")?;
+        stable(
+            self.window_solar_w_slot,
+            next.window_solar_w_slot,
+            "window solar gain",
+        )?;
+        stable(
+            self.infiltration_w_slot,
+            next.infiltration_w_slot,
+            "infiltration gain",
+        )?;
+        stable(
+            self.interior_lwr_w_slot,
+            next.interior_lwr_w_slot,
+            "interior LWR exchange",
+        )?;
+        stable(
+            self.internal_gains_w_slot,
+            next.internal_gains_w_slot,
+            "internal gains",
+        )?;
+        stable(
+            self.opaque_conduction_w_slot,
+            next.opaque_conduction_w_slot,
+            "opaque conduction gain",
+        )?;
+        stable(
+            self.window_conduction_w_slot,
+            next.window_conduction_w_slot,
+            "window conduction gain",
+        )?;
+        stable(
+            self.internal_mass_w_slot,
+            next.internal_mass_w_slot,
+            "internal mass gain",
+        )?;
+        stable(
+            self.forced_ventilation_w_slot,
+            next.forced_ventilation_w_slot,
+            "forced ventilation gain",
+        )?;
+        stable(
+            self.natural_ventilation_w_slot,
+            next.natural_ventilation_w_slot,
+            "natural ventilation gain",
+        )?;
+        stable(
+            self.duct_loss_w_slot,
+            next.duct_loss_w_slot,
+            "duct loss gain",
+        )?;
+        stable(
+            self.hvac_heating_delivered_w_slot,
+            next.hvac_heating_delivered_w_slot,
+            "HVAC heating delivered",
+        )?;
+        stable(
+            self.hvac_cooling_delivered_w_slot,
+            next.hvac_cooling_delivered_w_slot,
+            "HVAC cooling delivered",
+        )?;
+        end_use_derived(
+            self.hvac_heating_kw_slot,
+            next.hvac_heating_kw_slot,
+            "HVAC heating electric power",
+        )?;
+        end_use_derived(
+            self.hvac_cooling_kw_slot,
+            next.hvac_cooling_kw_slot,
+            "HVAC cooling electric power",
+        )?;
+        end_use_derived(
+            self.battery_kw_slot,
+            next.battery_kw_slot,
+            "battery electric power",
+        )?;
+        match (&self.setpoints, &next.setpoints) {
+            (Some(_), None) => {
+                return Err(MetricsError::IncompatiblePlan(
+                    "the setpoint inputs disappeared from the evolved plan".to_string(),
+                ));
+            }
+            (Some(old), Some(new)) => {
+                if old.zone_temperature_slot != new.zone_temperature_slot {
+                    return Err(MetricsError::IncompatiblePlan(format!(
+                        "indoor temperature moved from producer slot {} to {}",
+                        old.zone_temperature_slot, new.zone_temperature_slot
+                    )));
+                }
+                if old.deadband_c.to_bits() != new.deadband_c.to_bits() {
+                    return Err(MetricsError::IncompatiblePlan(format!(
+                        "setpoint deadband changed from {} to {} across accumulators",
+                        old.deadband_c, new.deadband_c
+                    )));
+                }
+                for (axis, old_axis, new_axis) in [
+                    ("heating", &old.heating, &new.heating),
+                    ("cooling", &old.cooling, &new.cooling),
+                ] {
+                    stable(
+                        old_axis.scheduled_slot,
+                        new_axis.scheduled_slot,
+                        &format!("{axis} scheduled setpoint"),
+                    )?;
+                    stable(
+                        old_axis.runtime_slot,
+                        new_axis.runtime_slot,
+                        &format!("{axis} runtime setpoint"),
+                    )?;
+                }
+            }
+            (None, _) => {}
+        }
+        Ok(())
+    }
 }
 
 /// The metrics input plan's resolved slots, as a checkpoint section: the
@@ -1223,18 +1403,7 @@ impl MetricsCalculator {
         let peak_by_end_use_w = vec![f64::NEG_INFINITY; end_use_keys.len()];
         let rolling_peak = RollingPeakBuffer::new(timestep_h);
 
-        let has_envelope_columns = plan.window_solar_w_slot.is_some()
-            || plan.infiltration_w_slot.is_some()
-            || plan.interior_lwr_w_slot.is_some()
-            || plan.internal_gains_w_slot.is_some()
-            || plan.opaque_conduction_w_slot.is_some()
-            || plan.window_conduction_w_slot.is_some()
-            || plan.internal_mass_w_slot.is_some()
-            || plan.forced_ventilation_w_slot.is_some()
-            || plan.natural_ventilation_w_slot.is_some()
-            || plan.duct_loss_w_slot.is_some()
-            || plan.hvac_heating_delivered_w_slot.is_some()
-            || plan.hvac_cooling_delivered_w_slot.is_some();
+        let has_envelope_columns = plan.has_envelope_columns();
 
         Ok(Self {
             timestep_h,
@@ -1536,6 +1705,75 @@ impl MetricsCalculator {
         let mut restored = self.clone();
         restored.apply_snapshot(snapshot)?;
         Ok(restored)
+    }
+
+    /// Evolves this calculator onto a rebuilt input plan against an extended
+    /// producer surface, leaving the source calculator untouched: the clone
+    /// carries the new plan only once the plan proves compatible. Every
+    /// scalar, envelope, comfort, HVAC COP, battery, rolling-peak and
+    /// row-count accumulator is preserved bitwise; the per-end-use energy and
+    /// peak accumulators are remapped by end-use key, so a newly introduced
+    /// end use starts clean and an end use whose equipment left the roster
+    /// keeps its prior total even when the evolved plan no longer binds a
+    /// column for it.
+    ///
+    /// # Errors
+    ///
+    /// [`MetricsError::IncompatiblePlan`] when the evolved plan moves or
+    /// drops a slot the live accumulators were fed from (the extended
+    /// surface may add previously unresolved columns, never re-address an
+    /// existing one).
+    pub fn evolve_plan(&self, plan: MetricsInputPlan) -> Result<Self, MetricsError> {
+        self.plan.validate_evolution_to(&plan)?;
+        let (plan_keys, _) = plan.end_use_slots();
+        let old_index: BTreeMap<&str, usize> = self
+            .end_use_keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| (key.as_str(), index))
+            .collect();
+        let mut keys = plan_keys;
+        for key in &self.end_use_keys {
+            if !keys.iter().any(|candidate| candidate == key) {
+                keys.push(key.clone());
+            }
+        }
+        keys.sort();
+        let end_use_bindings = plan
+            .end_use_columns
+            .iter()
+            .map(|(key, slot)| {
+                let index = keys
+                    .binary_search(key)
+                    .expect("the key is in the canonical set collected above");
+                (*slot, index)
+            })
+            .collect();
+        let energy_by_end_use_j = keys
+            .iter()
+            .map(|key| {
+                old_index
+                    .get(key.as_str())
+                    .map_or(0.0, |&index| self.energy_by_end_use_j[index])
+            })
+            .collect();
+        let peak_by_end_use_w = keys
+            .iter()
+            .map(|key| {
+                old_index
+                    .get(key.as_str())
+                    .map_or(f64::NEG_INFINITY, |&index| self.peak_by_end_use_w[index])
+            })
+            .collect();
+        let has_envelope_columns = plan.has_envelope_columns();
+        let mut evolved = self.clone();
+        evolved.plan = plan;
+        evolved.end_use_keys = keys;
+        evolved.energy_by_end_use_j = energy_by_end_use_j;
+        evolved.peak_by_end_use_w = peak_by_end_use_w;
+        evolved.end_use_bindings = end_use_bindings;
+        evolved.has_envelope_columns = has_envelope_columns;
+        Ok(evolved)
     }
 
     /// Read the total electric power slot's value from the row view,
@@ -5589,6 +5827,184 @@ mod tests {
             before,
             "a refused section leaves the live calculator unchanged"
         );
+    }
+
+    /// Evolving onto an appended producer surface keeps every scalar,
+    /// envelope, comfort, efficiency, rolling-peak and row-count accumulator
+    /// bitwise, carries existing end-use totals, and starts the newly
+    /// introduced end use clean before it accumulates.
+    #[test]
+    fn evolve_plan_preserves_accumulators_and_admits_a_new_end_use() {
+        let config = test_config(None);
+        let old_names: Vec<String> = [
+            TOTAL_ELECTRIC_POWER_KW,
+            TOTAL_GAS_POWER_THERMS,
+            GRID_ELECTRIC_POWER_KW,
+            "PV End Use Electric Power (kW)",
+            "HVAC Heating End Use Electric Power (kW)",
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            "Window Transmitted Solar Gain (W)",
+            "HVAC Heating Delivered (W)",
+        ]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+        let old_plan = MetricsInputPlan::build(&old_names, &config, &[]).expect("old plan builds");
+        let mut source =
+            MetricsCalculator::new(old_plan, 3600, &config).expect("old calculator builds");
+        source
+            .accumulate_row(&[10.0, 0.5, 10.0, -2.0, 4.0, 21.0, 20.0, 300.0, 1_500.0])
+            .expect("first row");
+        source
+            .accumulate_row(&[12.5, 0.25, 12.5, -1.5, 2.5, 19.0, 20.0, 100.0, 1_000.0])
+            .expect("second row");
+        let before = source.snapshot();
+
+        let mut new_names = old_names.clone();
+        new_names.push("EV End Use Electric Power (kW)".to_string());
+        let new_plan =
+            MetricsInputPlan::build(&new_names, &config, &[]).expect("evolved plan builds");
+        let evolved = source.evolve_plan(new_plan).expect("plan evolves");
+        assert_eq!(
+            source.snapshot(),
+            before,
+            "evolving leaves the source calculator untouched"
+        );
+
+        let after = evolved.snapshot();
+        let mut expected_accumulators = before.accumulators.clone();
+        expected_accumulators
+            .energy_by_end_use
+            .insert("ev".to_string(), 0.0);
+        expected_accumulators
+            .peak_by_end_use
+            .insert("ev".to_string(), None);
+        assert_eq!(
+            after.accumulators, expected_accumulators,
+            "every existing accumulator is preserved bitwise and the new end use starts clean"
+        );
+        assert!(
+            after
+                .plan
+                .end_use_columns
+                .iter()
+                .any(|(key, _)| key == "ev"),
+            "the evolved plan binds the new end-use column"
+        );
+
+        let mut evolved = evolved;
+        evolved
+            .accumulate_row(&[4.0, 0.0, 4.0, 0.0, 1.0, 20.0, 20.0, 0.0, 1_000.0, 3.0])
+            .expect("post-evolution row");
+        let metrics = evolved.finish().expect("finish");
+        let per_end_use = &metrics.total_energy_kwh.per_end_use;
+        assert_eq!(per_end_use["hvac_heating"], 7.5);
+        assert_eq!(per_end_use["ev"], 3.0);
+        assert_eq!(metrics.peak_power_kw.per_end_use["ev"], 3.0);
+    }
+
+    /// An end use whose column the evolved plan no longer carries keeps its
+    /// prior energy and peak total: evolution remaps accumulators by key
+    /// instead of dropping the departed key's history.
+    #[test]
+    fn evolve_plan_retains_a_removed_end_use_history() {
+        let config = test_config(None);
+        let old_names: Vec<String> = [
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "Battery End Use Electric Power (kW)",
+        ]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+        let old_plan = MetricsInputPlan::build(&old_names, &config, &[]).expect("old plan builds");
+        let mut source =
+            MetricsCalculator::new(old_plan, 3600, &config).expect("old calculator builds");
+        source
+            .accumulate_row(&[6.0, 4.0, 2.0])
+            .expect("pre-evolution row");
+
+        let new_names: Vec<String> = [
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+        ]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+        let new_plan =
+            MetricsInputPlan::build(&new_names, &config, &[]).expect("evolved plan builds");
+        let mut evolved = source.evolve_plan(new_plan).expect("plan evolves");
+        let snapshot = evolved.snapshot();
+        assert_eq!(
+            snapshot.accumulators.energy_by_end_use["battery"],
+            2.0 * 3.6e6,
+            "the removed end use keeps its accumulated energy"
+        );
+        assert_eq!(
+            snapshot.accumulators.peak_by_end_use["battery"],
+            Some(2000.0)
+        );
+        assert!(
+            snapshot
+                .plan
+                .end_use_columns
+                .iter()
+                .all(|(key, _)| key != "battery")
+        );
+        let restored = evolved
+            .restored(&snapshot)
+            .expect("the evolved calculator restores its own snapshot layout");
+        assert_eq!(restored.snapshot(), snapshot);
+
+        evolved
+            .accumulate_row(&[3.0, 1.0])
+            .expect("post-evolution row");
+        let metrics = evolved.finish().expect("finish");
+        assert_eq!(metrics.total_energy_kwh.per_end_use["battery"], 2.0);
+        assert_eq!(metrics.total_energy_kwh.per_end_use["hvac_heating"], 5.0);
+    }
+
+    /// An evolved plan that moves or drops a column an accumulator was fed
+    /// from is refused with a typed error, leaving the source calculator
+    /// untouched.
+    #[test]
+    fn evolve_plan_rejects_incompatible_plans_without_mutating_the_source() {
+        let config = test_config(None);
+        let names: Vec<String> = [TOTAL_ELECTRIC_POWER_KW, TOTAL_GAS_POWER_THERMS]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let plan = MetricsInputPlan::build(&names, &config, &[]).expect("plan builds");
+        let source = MetricsCalculator::new(plan, 3600, &config).expect("calculator builds");
+        let before = source.snapshot();
+
+        let moved_names: Vec<String> = [TOTAL_GAS_POWER_THERMS, TOTAL_ELECTRIC_POWER_KW]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let moved =
+            MetricsInputPlan::build(&moved_names, &config, &[]).expect("the moved plan builds");
+        let err = source
+            .evolve_plan(moved)
+            .expect_err("moving total electric power must refuse");
+        assert!(
+            matches!(err, MetricsError::IncompatiblePlan(_)),
+            "got: {err:?}"
+        );
+        assert_eq!(source.snapshot(), before);
+
+        let narrowed =
+            MetricsInputPlan::build(&[TOTAL_ELECTRIC_POWER_KW.to_string()], &config, &[])
+                .expect("the narrowed plan builds");
+        let err = source
+            .evolve_plan(narrowed)
+            .expect_err("dropping the resolved gas slot must refuse");
+        assert!(
+            matches!(err, MetricsError::IncompatiblePlan(_)),
+            "got: {err:?}"
+        );
+        assert_eq!(source.snapshot(), before);
     }
 
     /// Several columns that resolve to one end-use key fold into a single

@@ -19,8 +19,9 @@ use hares_equipment::{
 };
 use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, EndUse, EquipmentDescriptor,
-    EquipmentId, ExecutionStage, FluidType, FuelType, HaresError, LoopId, OperatingMode,
-    PortDeclaration, PortSlots, Telemetry,
+    EquipmentId, ExecutionStage, FluidNodeId, FluidType, FuelType, HaresError,
+    HeatTransferDirection, LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots,
+    Telemetry,
 };
 
 fn project_root() -> PathBuf {
@@ -232,7 +233,7 @@ fn runtime_added_equipment_declares_its_loops() {
 
     // Re-add and step: the declared loop must survive into the run, and the
     // step must not fail the loop as undeclared. After the first step the
-    // map is frozen exactly like the port-slot table it mirrors.
+    // map and port-slot table extend monotonically with later roster changes.
     dwelling
         .add_equipment(built_probe_wh(dwelling.latest_env()))
         .expect("re-add before the first step");
@@ -251,8 +252,11 @@ fn conflicting_port_fluid_types_are_a_construction_error() {
     let mut dwelling = Dwelling::from_config(config).expect("dwelling builds from fixture");
 
     dwelling
-        .add_equipment(Box::new(GlycolDemandPortEquipment::new(
+        .add_equipment(Box::new(FluidLoopEquipment::new(
             "Glycol Probe".to_string(),
+            DHW_DEMAND_LOOP,
+            FluidType::Glycol,
+            0.0,
         )))
         .expect_err(
             "adding a Glycol port on the Water-declared DHW demand loop must \
@@ -260,23 +264,267 @@ fn conflicting_port_fluid_types_are_a_construction_error() {
         );
 }
 
-/// A minimal equipment whose single fluid port declares the DHW demand loop
-/// as `Glycol`.
-struct GlycolDemandPortEquipment {
+/// A flow-carrying equipment added after the first step extends the live
+/// fluid loop table and solver monotonically: the new loop's accumulator is
+/// appended without disturbing the existing layout, its loop type installs
+/// beside the surviving loops, and the surviving loop's last-known
+/// temperatures survive the install bit-for-bit. The next step resolves both
+/// loops without failing as undeclared.
+#[test]
+fn post_step_fluid_loop_extension_preserves_surviving_loop_temperatures() {
+    let config = resstock_bldg0000007_config(sim_config(Duration::hours(1)));
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds from fixture");
+    dwelling
+        .add_equipment(Box::new(FluidLoopEquipment::new(
+            "Primary Loop Flow".to_string(),
+            LoopId(7),
+            FluidType::Water,
+            0.2,
+        )))
+        .expect("the primary loop equipment joins before the first step");
+    dwelling
+        .step()
+        .expect("the primary loop flows on the first step");
+
+    let payload_before = dwelling.fluid_solver.snapshot_payload();
+    assert!(
+        payload_before
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|chunk| chunk[0] == f64::from(7_u16)),
+        "the first step must record loop 7's last-known temperatures, payload={payload_before:?}"
+    );
+    let existing_fluid: Vec<_> = dwelling
+        .ports
+        .fluid
+        .iter()
+        .map(|acc| (acc.loop_id, acc.fluid_type, acc.node_id))
+        .collect();
+
+    dwelling
+        .add_equipment(Box::new(FluidLoopEquipment::new(
+            "Secondary Loop Flow".to_string(),
+            LoopId(8),
+            FluidType::Glycol,
+            0.3,
+        )))
+        .expect("a post-step new non-conflicting fluid loop extends the live table");
+
+    assert_eq!(
+        dwelling.fluid_solver.loop_fluid_type(LoopId(7)),
+        Some(FluidType::Water),
+        "the surviving loop keeps its declared type"
+    );
+    assert_eq!(
+        dwelling.fluid_solver.loop_fluid_type(LoopId(8)),
+        Some(FluidType::Glycol),
+        "the new loop's type is merged into the solver's map"
+    );
+    assert_eq!(
+        dwelling.fluid_solver.snapshot_payload(),
+        payload_before,
+        "installing the extended loop-type map preserves surviving last-known temperatures"
+    );
+    let extended_fluid: Vec<_> = dwelling
+        .ports
+        .fluid
+        .iter()
+        .map(|acc| (acc.loop_id, acc.fluid_type, acc.node_id))
+        .collect();
+    assert_eq!(
+        extended_fluid[..existing_fluid.len()],
+        existing_fluid[..],
+        "existing fluid accumulators keep their order"
+    );
+    assert_eq!(
+        extended_fluid.last().copied(),
+        Some((LoopId(8), FluidType::Glycol, FluidNodeId(0))),
+        "exactly the new loop accumulator is appended"
+    );
+
+    dwelling
+        .step()
+        .expect("both the surviving and newly added loops resolve on the next step");
+    let loop_8 = dwelling
+        .fluid_solver
+        .loop_state(LoopId(8))
+        .expect("the new loop carries state after the step");
+    assert_eq!(loop_8.fluid_type, FluidType::Glycol);
+    let payload_after = dwelling.fluid_solver.snapshot_payload();
+    for loop_id in [7_u16, 8] {
+        assert!(
+            payload_after
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|chunk| chunk[0] == f64::from(loop_id)),
+            "loop {loop_id}'s temperatures are recorded after the step, payload={payload_after:?}"
+        );
+    }
+}
+
+/// Replacing a loop's only declarer after step 0 keeps the evicted loop's
+/// accumulator and temperature history while appending the replacement's new
+/// loop. Both loops remain resolvable on the following step.
+#[test]
+fn post_step_replacement_extends_fluid_loops_without_dropping_evicted_loop() {
+    let config = resstock_bldg0000007_config(sim_config(Duration::hours(1)));
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds from fixture");
+    dwelling
+        .add_equipment(Box::new(FluidLoopEquipment::new(
+            "Primary Loop Flow".to_string(),
+            LoopId(7),
+            FluidType::Water,
+            0.2,
+        )))
+        .expect("the primary loop equipment joins before the first step");
+    dwelling.step().expect("the primary loop flows");
+    let payload_before = dwelling.fluid_solver.snapshot_payload();
+    assert!(!payload_before.is_empty());
+
+    dwelling
+        .replace_equipment(
+            "Primary Loop Flow",
+            Box::new(FluidLoopEquipment::new(
+                "Replacement Loop Flow".to_string(),
+                LoopId(8),
+                FluidType::Glycol,
+                0.3,
+            )),
+        )
+        .expect("the replacement's new loop extends the live layout");
+
+    assert_eq!(
+        dwelling.fluid_solver.loop_fluid_type(LoopId(7)),
+        Some(FluidType::Water),
+        "the evicted equipment's loop remains declared monotonically"
+    );
+    assert_eq!(
+        dwelling.fluid_solver.loop_fluid_type(LoopId(8)),
+        Some(FluidType::Glycol)
+    );
+    assert_eq!(
+        dwelling.fluid_solver.snapshot_payload(),
+        payload_before,
+        "the evicted loop's last-known temperatures survive replacement"
+    );
+    assert!(
+        dwelling
+            .ports
+            .fluid
+            .iter()
+            .any(|acc| acc.loop_id == LoopId(7))
+            && dwelling
+                .ports
+                .fluid
+                .iter()
+                .any(|acc| acc.loop_id == LoopId(8))
+    );
+
+    dwelling
+        .step()
+        .expect("both loops resolve after replacement");
+    let payload_after = dwelling.fluid_solver.snapshot_payload();
+    for loop_id in [7_u16, 8] {
+        assert!(
+            payload_after
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|chunk| chunk[0] == f64::from(loop_id)),
+            "loop {loop_id} retains or gains temperature history, payload={payload_after:?}"
+        );
+    }
+}
+
+/// A post-step candidate redeclaring an existing loop with another fluid type
+/// fails closed and leaves the roster, port layout, solver loop map and
+/// last-known temperatures untouched.
+#[test]
+fn post_step_conflicting_fluid_extension_leaves_state_untouched() {
+    let config = resstock_bldg0000007_config(sim_config(Duration::hours(1)));
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds from fixture");
+    dwelling
+        .add_equipment(Box::new(FluidLoopEquipment::new(
+            "Primary Loop Flow".to_string(),
+            LoopId(7),
+            FluidType::Water,
+            0.2,
+        )))
+        .expect("the primary loop equipment joins before the first step");
+    dwelling
+        .step()
+        .expect("the primary loop flows on the first step");
+
+    let names_before: Vec<String> = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| eq.descriptor().name.clone())
+        .collect();
+    let fluid_before = dwelling.ports.fluid.clone();
+    let payload_before = dwelling.fluid_solver.snapshot_payload();
+
+    let err = dwelling
+        .add_equipment(Box::new(FluidLoopEquipment::new(
+            "Conflict Loop Flow".to_string(),
+            LoopId(7),
+            FluidType::Glycol,
+            0.1,
+        )))
+        .expect_err("a conflicting fluid type on an existing loop must be rejected");
+    let message = err.to_string();
+    assert!(
+        message.contains("Conflict Loop Flow")
+            && message.contains("LoopId(7)")
+            && message.contains("Water")
+            && message.contains("Glycol"),
+        "the rejection names the equipment, loop and both fluid types, got: {message}"
+    );
+
+    assert_eq!(
+        dwelling
+            .equipment()
+            .iter()
+            .map(|eq| eq.descriptor().name.clone())
+            .collect::<Vec<_>>(),
+        names_before,
+        "the rejected equipment must not join the roster"
+    );
+    assert_eq!(
+        dwelling.ports.fluid, fluid_before,
+        "the rejected extension must not append or mutate fluid accumulators"
+    );
+    assert_eq!(
+        dwelling.fluid_solver.loop_fluid_type(LoopId(7)),
+        Some(FluidType::Water),
+        "the live loop type must be unchanged"
+    );
+    assert_eq!(
+        dwelling.fluid_solver.snapshot_payload(),
+        payload_before,
+        "the surviving loop temperatures must be unchanged"
+    );
+}
+
+/// A minimal equipment whose single fluid port declares one loop and, when
+/// `flow_rate_kg_s > 0`, deposits a source contribution on it each step.
+struct FluidLoopEquipment {
     descriptor: EquipmentDescriptor,
     ports: Vec<PortDeclaration>,
     telemetry: Telemetry,
     core_output: CoreOutput,
+    flow_rate_kg_s: f64,
 }
 
-impl GlycolDemandPortEquipment {
-    fn new(name: String) -> Self {
+impl FluidLoopEquipment {
+    fn new(name: String, loop_id: LoopId, fluid_type: FluidType, flow_rate_kg_s: f64) -> Self {
         Self {
             descriptor: EquipmentDescriptor {
                 id: EquipmentId(0),
                 name,
                 end_use: EndUse::OTHER,
-                equipment_type: std::borrow::Cow::Borrowed("GlycolDemandPortEquipment"),
+                equipment_type: std::borrow::Cow::Borrowed("FluidLoopEquipment"),
                 zone: None,
                 fuel: FuelType::Electric,
                 stage: ExecutionStage::Independent,
@@ -285,14 +533,15 @@ impl GlycolDemandPortEquipment {
                 telemetry_fields: vec![],
                 zone_type: None,
             },
-            ports: vec![PortDeclaration::fluid(DHW_DEMAND_LOOP, FluidType::Glycol)],
+            ports: vec![PortDeclaration::fluid(loop_id, fluid_type)],
             telemetry: Telemetry::with_capacity(1),
             core_output: CoreOutput::default(),
+            flow_rate_kg_s,
         }
     }
 }
 
-impl Equipment for GlycolDemandPortEquipment {
+impl Equipment for FluidLoopEquipment {
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }
@@ -329,8 +578,21 @@ impl Equipment for GlycolDemandPortEquipment {
         &mut self,
         _env: &hares_types::EnvironmentState,
         _dt: std::time::Duration,
-        _ports: &mut PortSlots,
+        ports: &mut PortSlots,
     ) -> Result<(), HaresError> {
+        if self.flow_rate_kg_s > 0.0 {
+            let decl = self.ports[0];
+            ports.accumulate(&PortContribution::Fluid {
+                loop_id: decl.loop_id.expect("fluid declaration carries a loop"),
+                flow_rate_kg_s: self.flow_rate_kg_s,
+                supply_temp_c: 60.0,
+                return_temp_c: 50.0,
+                fluid_type: decl.fluid_type.expect("fluid declaration carries a type"),
+                thermal_power_w: None,
+                node_id: decl.fluid_node_id.unwrap_or(FluidNodeId(0)),
+                direction: HeatTransferDirection::Source,
+            })?;
+        }
         Ok(())
     }
 
