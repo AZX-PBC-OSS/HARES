@@ -241,7 +241,7 @@ fn starved_ideal_steps_are_counted_in_run_health() {
     );
 }
 
-/// The first post-curtailment cooling step delivers at most the zone's
+/// Every post-curtailment cooling step delivers at most the zone's
 /// computed need, and the recovery never drives the zone below the
 /// cooling setpoint.
 #[test]
@@ -272,24 +272,22 @@ fn post_event_cooling_delivery_stays_within_the_zone_computed_need() {
     // by the proven margin. Steps past the recovery, where the zone has
     // reached the setpoint, carry no cooling need and no bound (their
     // residual hold noise is what the trajectory bound below governs).
-    // The energy bound applies to the release step, where the zone starts
-    // above the setpoint and the correction need is material. Later recovery
-    // steps hold near the setpoint with the wall mass still discharging the
-    // shed's stored heat; the single-capacitance oracle cannot see that
-    // discharge, so those steps are governed by the trajectory bound below:
-    // an unmetered raw-duty dump drives the zone kelvins below the setpoint.
-    let release = &records[first_delivery];
-    let correction_j = capacitance_j_per_c * (release.zone_before_c - setpoint);
-    let delivered_j = release.delivered_w * STEP_SECS;
-    let bound_j = correction_j * CORRECTION_MARGIN + offset_j;
-    assert!(
-        delivered_j <= bound_j,
-        "the post-curtailment cooling step delivered {delivered_j} J \
-         against a computed need of {correction_j} J of correction plus \
-         {offset_j} J of gains offset (bound {bound_j} J): the recovery \
-         must be metered to the zone's need, not dumped at the unit's \
-         raw duty"
-    );
+    for record in &records[first_delivery..] {
+        let correction_j = capacitance_j_per_c * (record.zone_before_c - setpoint);
+        if correction_j <= 0.0 {
+            break;
+        }
+        let delivered_j = record.delivered_w * STEP_SECS;
+        let bound_j = correction_j * CORRECTION_MARGIN + offset_j;
+        assert!(
+            delivered_j <= bound_j,
+            "the post-curtailment cooling step delivered {delivered_j} J \
+             against a computed need of {correction_j} J of correction plus \
+             {offset_j} J of gains offset (bound {bound_j} J): the recovery \
+             must be metered to the zone's need, not dumped at the unit's \
+             raw duty"
+        );
+    }
 
     // The recovery never crosses below the setpoint on a step that
     // delivered cooling: the metered delivery lands the zone from above.
