@@ -11,7 +11,13 @@ from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER
 
 from hares import (
     DwellingBlueprint,
+    ElectricResistanceWH,
+    EndUse,
+    GasWaterHeater,
     GridServiceConfig,
+    GSHPCooler,
+    GSHPHeater,
+    HeatPumpWH,
     NaturalVentilationConfig,
     SimulationConfig,
 )
@@ -19,7 +25,12 @@ from hares._hares import HaresEquipmentError
 from hares._hares_types import ResolvedElectricalServiceDict
 
 
-def _blueprint(duration_s=48 * 3600, time_res=3600, overrides=None):
+def _blueprint(
+    duration_s=48 * 3600,
+    time_res=3600,
+    overrides=None,
+    start_time="2023-01-01T00:00:00",
+):
     return DwellingBlueprint.from_hpxml(
         HPXML,
         SCHEDULE,
@@ -27,7 +38,7 @@ def _blueprint(duration_s=48 * 3600, time_res=3600, overrides=None):
         defaults=str(HARES_DEFAULTS),
         bldg_id=1,
         config=SimulationConfig(
-            duration=duration_s, time_res=time_res, start_time="2023-01-01T00:00:00"
+            duration=duration_s, time_res=time_res, start_time=start_time
         ),
         overrides=overrides,
     )
@@ -393,3 +404,112 @@ def test_validate_exposes_connected_device_controller_metadata():
             if candidate["name"] == name
         )
         assert model_entry["hvac_controller"] == entry["hvac_controller"], name
+
+
+def _resolved_parameters(model: dict, name: str) -> dict[str, float]:
+    entry = next(entry for entry in model["equipment"] if entry["name"] == name)
+    return {parameter["name"]: parameter["value"] for parameter in entry["parameters"]}
+
+
+@pytest.mark.parametrize(
+    ("factory", "extra"),
+    [
+        (
+            GasWaterHeater,
+            {"uniform_energy_factor": 0.65, "heating_capacity_w": 40_000.0},
+        ),
+        (
+            ElectricResistanceWH,
+            {"uniform_energy_factor": 0.95, "heating_capacity_w": 4_500.0},
+        ),
+        (HeatPumpWH, {"cop": 3.5, "backup_capacity_w": 4_500.0}),
+    ],
+    ids=["gas", "electric", "heat-pump"],
+)
+@pytest.mark.parametrize("autosize", [False, True], ids=["direct", "autosized"])
+def test_water_heater_ua_and_jacket_reach_resolved_parameters(
+    factory, extra, autosize: bool
+) -> None:
+    blueprint = _blueprint(duration_s=3600, time_res=3600)
+    blueprint.remove_equipment_by_end_use([EndUse.WATER_HEATING])
+    blueprint.add_equipment(
+        factory(
+            "WH",
+            autosize=autosize,
+            tank_volume_m3=0.19,
+            avg_water_draw_l_per_day=200.0,
+            zone_id=1,
+            ua_w_per_k=2.5,
+            jacket_r_value_m2_k_w=1.5,
+            **extra,
+        )
+    )
+
+    parameters = _resolved_parameters(blueprint.validate(), "WH")
+    assert parameters["ua_w_per_k"] == pytest.approx(2.5)
+    assert parameters["jacket_r_value_m2_k_w"] == pytest.approx(1.5)
+    assert 0.0 < parameters["ua_w_k"] < 2.5
+
+
+@pytest.mark.parametrize("autosize", [False, True], ids=["direct", "autosized"])
+@pytest.mark.parametrize(
+    ("start_time", "active_unit"),
+    [
+        ("2023-01-01T00:00:00", "GH"),
+        ("2023-07-15T12:00:00", "GC"),
+    ],
+    ids=["heating", "cooling"],
+)
+def test_gshp_wrappers_validate_build_and_step(
+    autosize: bool, start_time: str, active_unit: str
+) -> None:
+    blueprint = _blueprint(duration_s=6 * 3600, time_res=3600, start_time=start_time)
+    blueprint.remove_equipment_by_end_use([EndUse.HVAC_HEATING, EndUse.HVAC_COOLING])
+    blueprint.add_equipment(
+        GSHPHeater(
+            "GH",
+            autosize=autosize,
+            capacity_w=None if autosize else 12_000.0,
+            cop=3.6,
+            zone_id=1,
+        )
+    )
+    blueprint.add_equipment(
+        GSHPCooler(
+            "GC",
+            autosize=autosize,
+            capacity_w=None if autosize else 10_000.0,
+            eer=20.0,
+            zone_id=1,
+        )
+    )
+
+    model = blueprint.validate()
+    heater = _resolved_parameters(model, "GH")
+    cooler = _resolved_parameters(model, "GC")
+    assert heater["rated_capacity_w"] > 0.0
+    assert heater["rated_eir"] == pytest.approx(1.0 / 3.6)
+    assert cooler["rated_capacity_w"] > 0.0
+    assert cooler["rated_eir"] == pytest.approx(3.412_141_633 / 20.0)
+
+    dwelling = blueprint.build()
+    dwelling.initialize()
+    descriptors = {d.name: d for d in dwelling.equipment_descriptors()}
+    assert descriptors["GH"].equipment_type == "GSHP Heater"
+    assert descriptors["GC"].equipment_type == "GSHP Cooler"
+    active_samples = []
+    for _ in dwelling.timesteps():
+        result = dwelling.step()
+        assert abs(result["net_electric_power_w"]) < 1e9
+        unit = next(eq for eq in dwelling.equipment() if eq.name == active_unit)
+        telemetry = unit.telemetry()
+        power = (
+            telemetry["hp_capacity_w"]
+            if active_unit == "GH"
+            else telemetry["compressor_kw"]
+        )
+        if power > 0.0:
+            active_samples.append(telemetry)
+    assert active_samples, f"{active_unit} never ran its compressor"
+    if active_unit == "GC":
+        assert active_samples[0]["pump_power_kw"] > 0.0

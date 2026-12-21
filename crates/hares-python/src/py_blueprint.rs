@@ -16,16 +16,20 @@ use crate::py_dwelling::{PyDwelling, construct_detached, to_py_err};
 use crate::py_enums::PyEndUse;
 use crate::py_hvac::{
     PyASHPCooler, PyASHPHeater, PyAirConditioner, PyElectricBaseboard, PyElectricBoiler,
-    PyElectricFurnace, PyGasBoiler, PyGasFurnace, PyIdealHVAC, PyMSHPCooler, PyMSHPHeater,
-    PyRoomAC, ac_spec_from_py, ashp_cooler_spec_from_py, ashp_heater_spec_from_py,
-    baseboard_spec_from_py, electric_boiler_spec_from_py, electric_furnace_spec_from_py,
-    gas_boiler_spec_from_py, gas_furnace_spec_from_py, hvac_stage_table_to_py,
+    PyElectricFurnace, PyGSHPCooler, PyGSHPHeater, PyGasBoiler, PyGasFurnace, PyIdealHVAC,
+    PyMSHPCooler, PyMSHPHeater, PyRoomAC, ac_spec_from_py, ashp_cooler_spec_from_py,
+    ashp_heater_spec_from_py, baseboard_spec_from_py, electric_boiler_spec_from_py,
+    electric_furnace_spec_from_py, gas_boiler_spec_from_py, gas_furnace_spec_from_py,
+    gshp_cooler_spec_from_py, gshp_heater_spec_from_py, hvac_stage_table_to_py,
     ideal_hvac_spec_from_py, mshp_cooler_spec_from_py, mshp_heater_spec_from_py,
     room_ac_spec_from_py,
 };
 use crate::py_inputs::{
     DefaultsArg, HpxmlArg, PyParsedDefaults, PyParsedHpxml, PyParsedSchedule, PyParsedWeather,
     ScheduleArg, WeatherArg, hpxml_arg, schedule_arg, weather_arg,
+};
+use crate::py_loads::{
+    PyClothesDryer, PyCookingRange, clothes_dryer_spec_from_py, cooking_range_spec_from_py,
 };
 use crate::py_resolved::resolved_model_to_py;
 use crate::py_water_heater::{
@@ -201,7 +205,7 @@ impl PyDwellingBlueprint {
             .builder
             .as_mut()
             .ok_or_else(|| PyValueError::new_err("DwellingBlueprint has already been built"))?;
-        let spec = py_any_to_equipment_spec(obj)?;
+        let spec = py_any_to_equipment_spec(obj, bp.building())?;
         bp.add_equipment_spec(spec).map_err(to_py_err)?;
         Ok(())
     }
@@ -443,7 +447,10 @@ pub(crate) fn schedule_arg_maybe(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Opt
     }
 }
 
-fn py_any_to_equipment_spec(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::EquipmentSpec> {
+fn py_any_to_equipment_spec(
+    obj: &Bound<'_, PyAny>,
+    building: &hares_input::Building,
+) -> PyResult<hares_input::EquipmentSpec> {
     let spec = if let Ok(f) = obj.extract::<PyRef<'_, PyGasFurnace>>() {
         gas_furnace_spec_from_py(&f)?
     } else if let Ok(ac) = obj.extract::<PyRef<'_, PyAirConditioner>>() {
@@ -480,9 +487,17 @@ fn py_any_to_equipment_spec(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::Equ
         // An indirect tank has no electrical port: its spec carries no bus,
         // so the uniform electrical_bus_id read below does not apply.
         return indirect_tank_spec_from_py(&it);
+    } else if let Ok(hp) = obj.extract::<PyRef<'_, PyGSHPHeater>>() {
+        gshp_heater_spec_from_py(&hp)?
+    } else if let Ok(hp) = obj.extract::<PyRef<'_, PyGSHPCooler>>() {
+        gshp_cooler_spec_from_py(&hp)?
+    } else if let Ok(range) = obj.extract::<PyRef<'_, PyCookingRange>>() {
+        cooking_range_spec_from_py(&range, building)?
+    } else if let Ok(dryer) = obj.extract::<PyRef<'_, PyClothesDryer>>() {
+        clothes_dryer_spec_from_py(&dryer, building)?
     } else {
         return Err(PyValueError::new_err(
-            "equipment must be a typed HVAC or water heater config object",
+            "equipment must be a typed HVAC, water heater, or appliance config object",
         ));
     };
     // The wrapper's declared bus reaches the spec here, one seam for every

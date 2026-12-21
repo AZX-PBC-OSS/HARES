@@ -1081,7 +1081,7 @@ impl hares_types::DescribeFields for GasWaterHeaterConfig {
             (
                 "ua_w_per_k",
                 hares_types::FieldMeta {
-                    description: Some("the battery's UA, W/K"),
+                    description: Some("the tank's UA, W/K"),
                     ..Default::default()
                 },
             ),
@@ -1313,7 +1313,7 @@ impl hares_types::DescribeFields for ElectricResistanceWaterHeaterConfig {
             (
                 "ua_w_per_k",
                 hares_types::FieldMeta {
-                    description: Some("the battery's UA, W/K"),
+                    description: Some("the tank's UA, W/K"),
                     ..Default::default()
                 },
             ),
@@ -1666,7 +1666,7 @@ impl hares_types::DescribeFields for IndirectTankConfig {
             (
                 "ua_w_per_k",
                 hares_types::FieldMeta {
-                    description: Some("the battery's UA, W/K"),
+                    description: Some("the tank's UA, W/K"),
                     ..Default::default()
                 },
             ),
@@ -1856,7 +1856,7 @@ impl hares_types::DescribeFields for HeatPumpWaterHeaterConfig {
             (
                 "ua_w_per_k",
                 hares_types::FieldMeta {
-                    description: Some("the battery's UA, W/K"),
+                    description: Some("the tank's UA, W/K"),
                     ..Default::default()
                 },
             ),
@@ -3542,5 +3542,44 @@ mod branch_circuit_tests {
             ValueType::Object,
             "the nested branch circuit must publish as an object, not a number"
         );
+    }
+}
+
+#[cfg(test)]
+mod schema_description_tests {
+    use hares_types::DescribeFields;
+
+    use super::*;
+
+    #[test]
+    fn water_heater_ua_descriptions_name_the_tank() {
+        for (config_type, fields) in [
+            (
+                "GasWaterHeaterConfig",
+                <GasWaterHeaterConfig as DescribeFields>::fields(),
+            ),
+            (
+                "ElectricResistanceWaterHeaterConfig",
+                <ElectricResistanceWaterHeaterConfig as DescribeFields>::fields(),
+            ),
+            (
+                "IndirectTankConfig",
+                <IndirectTankConfig as DescribeFields>::fields(),
+            ),
+            (
+                "HeatPumpWaterHeaterConfig",
+                <HeatPumpWaterHeaterConfig as DescribeFields>::fields(),
+            ),
+        ] {
+            let ua = fields
+                .iter()
+                .find(|field| field.name == "ua_w_per_k")
+                .unwrap_or_else(|| panic!("{config_type} publishes ua_w_per_k"));
+            assert_eq!(
+                ua.description.as_deref(),
+                Some("the tank's UA, W/K"),
+                "{config_type} must describe ua_w_per_k as the tank's UA"
+            );
+        }
     }
 }

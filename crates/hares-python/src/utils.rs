@@ -6,7 +6,7 @@ use hares_input::EquipmentSpec;
 use hares_types::{DayFilter, ElectricalService, FuelType, PriceSignal, ResolvedHvacController};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 use serde_json::{Map, Value, json};
 
 /// Whether the keyword names a `SimulationConfig` field: the error names
@@ -500,6 +500,36 @@ pub(crate) fn validate_thermal_setpoint_band(
 ) -> PyResult<()> {
     hares_types::validate_thermal_setpoint_deadband(heating_c, cooling_c, deadband_c)
         .map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
+/// Extract an optional finite number across the Python boundary, rejecting
+/// `bool` (a subclass of `int` that would silently coerce to 1.0/0.0) and
+/// every non-finite value with a field-named error.
+pub(crate) fn optional_finite_f64(
+    value: Option<&Bound<'_, PyAny>>,
+    name: &str,
+) -> PyResult<Option<f64>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a number, not bool"
+        )));
+    }
+    let number = value.extract::<f64>().map_err(|_| {
+        let type_name = value
+            .get_type()
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|_| "?".to_string());
+        PyValueError::new_err(format!("{name} must be a number, got {type_name}"))
+    })?;
+    validate_finite(number, name)?;
+    Ok(Some(number))
 }
 
 /// Reject non-finite f64 values at the boundary, naming the field.

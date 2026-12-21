@@ -84,6 +84,75 @@ class TestTypedHandles:
         assert b.name == "b" and b.capacity_j == 18000000
         assert b.island_transfer == hares.IslandTransfer.step_lag()
 
+    def test_equipment_config_parity_and_wrapper_handles(self) -> None:
+        heater = hares.ASHPHeater(
+            "HP",
+            autosize=True,
+            cop=4.0,
+            hp_lockout_temp_c=9.0,
+            er_lockout_temp_c=2.0,
+        )
+        assert_type(heater, hares.ASHPHeater)
+        assert_type(heater.cop, float | None)
+        assert_type(heater.hp_lockout_temp_c, float | None)
+        assert_type(heater.er_lockout_temp_c, float | None)
+
+        wh = hares.HeatPumpWH(
+            "WH",
+            autosize=True,
+            zone_id=1,
+            ua_w_per_k=2.5,
+            jacket_r_value_m2_k_w=1.5,
+        )
+        assert_type(wh, hares.HeatPumpWH)
+        assert_type(wh.ua_w_per_k, float | None)
+        assert_type(wh.jacket_r_value_m2_k_w, float | None)
+
+        gshp_heater = hares.GSHPHeater(
+            "GH",
+            autosize=True,
+            cop=3.6,
+            borehole_depth_m=60.0,
+            number_of_boreholes=2,
+        )
+        assert_type(gshp_heater, hares.GSHPHeater)
+        assert_type(gshp_heater.cop, float | None)
+        assert_type(gshp_heater.borehole_depth_m, float | None)
+        assert_type(gshp_heater.number_of_boreholes, int | None)
+        assert_type(gshp_heater.secondary_pf, hares.SecondaryMotorPf | None)
+
+        gshp_cooler = hares.GSHPCooler(
+            "GC",
+            autosize=True,
+            eer=20.0,
+            pump_loop_depth_m=60.0,
+        )
+        assert_type(gshp_cooler, hares.GSHPCooler)
+        assert_type(gshp_cooler.eer, float | None)
+        assert_type(gshp_cooler.pump_loop_depth_m, float | None)
+
+        cooking_range = hares.CookingRange(
+            "Range",
+            fuel_type=hares.FuelType.Electric,
+            is_induction=True,
+            annual_electric_j=500.0 * 3.6e6,
+        )
+        assert_type(cooking_range, hares.CookingRange)
+        assert_type(cooking_range.fuel_type, hares.FuelType)
+        assert_type(cooking_range.is_induction, bool)
+        assert_type(cooking_range.annual_electric_j, float | None)
+
+        dryer = hares.ClothesDryer(
+            "Dryer",
+            fuel_type=hares.FuelType.Electric,
+            vented=False,
+            combined_energy_factor=5.2,
+        )
+        assert_type(dryer, hares.ClothesDryer)
+        assert_type(dryer.vented, bool)
+        assert_type(dryer.combined_energy_factor, float | None)
+        assert_type(dryer.fuel_type, hares.FuelType)
+
     def test_island_transfer_handle(self) -> None:
         lag = hares.IslandTransfer.step_lag()
         imm = hares.IslandTransfer.immediate(20.0)

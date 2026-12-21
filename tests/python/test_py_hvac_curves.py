@@ -1301,3 +1301,73 @@ class TestSecondaryMotorPf:
 
         assert overridden_p == baseline_p
         assert overridden_q > baseline_q
+
+
+class TestHeatPumpHeaterCopAndLockouts:
+    @pytest.mark.parametrize("factory", [ASHPHeater, MSHPHeater], ids=["ashp", "mshp"])
+    @pytest.mark.parametrize("autosize", [False, True], ids=["direct", "autosized"])
+    def test_cop_maps_to_the_cop_rating_and_lockouts_reach_runtime(
+        self, factory, autosize: bool
+    ) -> None:
+        unit = factory(
+            "Cop HP",
+            autosize=autosize,
+            capacity_w=None if autosize else 10_000.0,
+            cop=4.0,
+            backup_capacity_w=5_000.0,
+            hp_lockout_temp_c=9.0,
+            er_lockout_temp_c=2.0,
+        )
+        rating_unit = factory(
+            "Rating HP",
+            autosize=autosize,
+            capacity_w=None if autosize else 10_000.0,
+            rating={"kind": "COP", "value": 4.0},
+            backup_capacity_w=5_000.0,
+        )
+        bp_cop = _replace_hvac(_blueprint(duration_s=3600, time_res_s=3600), heating=unit)
+        bp_rating = _replace_hvac(
+            _blueprint(duration_s=3600, time_res_s=3600), heating=rating_unit
+        )
+
+        dw = bp_cop.build()
+        cop_eir = _resolved_parameters(dw, "Cop HP")["rated_eir"]
+        rating_eir = _resolved_parameters(bp_rating.build(), "Rating HP")["rated_eir"]
+        assert cop_eir == pytest.approx(1.0 / 4.0)
+        assert cop_eir == pytest.approx(rating_eir)
+
+        dw.initialize()
+        dw.step()
+        locked_out = next(eq for eq in dw.equipment() if eq.name == "Cop HP").telemetry()
+        assert locked_out["hp_capacity_w"] == 0.0, (
+            "hp_lockout_temp_c above the winter outdoor temperature must lock out the compressor"
+        )
+        assert locked_out["backup_er_kw"] > 0.0, (
+            "an allowed ER backup must carry the heating call below the HP lockout"
+        )
+
+        # Reversing the two lockouts lets the compressor carry the call and
+        # holds the backup element off, proving both configured temperatures
+        # reached the runtime controller.
+        unlocked_unit = factory(
+            "Unlocked HP",
+            autosize=autosize,
+            capacity_w=None if autosize else 10_000.0,
+            cop=4.0,
+            backup_capacity_w=5_000.0,
+            hp_lockout_temp_c=-100.0,
+            er_lockout_temp_c=-100.0,
+        )
+        unlocked_bp = _replace_hvac(
+            _blueprint(duration_s=3600, time_res_s=3600), heating=unlocked_unit
+        )
+        unlocked = unlocked_bp.build()
+        unlocked.initialize()
+        unlocked.step()
+        running = next(eq for eq in unlocked.equipment() if eq.name == "Unlocked HP").telemetry()
+        assert running["hp_capacity_w"] > 0.0, (
+            "a low HP lockout must allow the compressor to deliver heating"
+        )
+        assert running["backup_er_kw"] == 0.0, (
+            "er_lockout_temp_c below the outdoor temperature must hold the backup element off"
+        )

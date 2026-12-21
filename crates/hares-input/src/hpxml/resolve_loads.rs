@@ -163,6 +163,136 @@ pub(super) fn adjusted_bedroom_count(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ApplianceEnergyContext {
+    n_bedrooms: f64,
+    washer_rated_kwh: f64,
+    washer_imef: f64,
+    washer_capacity_ft3: f64,
+}
+
+fn resolve_appliance_energy_context(
+    details: &XmlNode,
+) -> Result<ApplianceEnergyContext, HpxmlError> {
+    let n_bedrooms = resolve_bedroom_count_for_appliances(details)?;
+    // OCHRE passes the actual ClothesWasher to parse_clothes_dryer. Missing
+    // washer elements or fields take the reference's standard defaults.
+    let washer_node = details
+        .child(&APPLIANCES)
+        .and_then(|appliances| appliances.children_named(&CLOTHES_WASHER).next());
+    Ok(ApplianceEnergyContext {
+        n_bedrooms,
+        washer_rated_kwh: washer_node
+            .map(|node| child_f64(node, &RATED_ANNUALK_WH))
+            .transpose()?
+            .flatten()
+            .unwrap_or(400.0),
+        washer_imef: washer_node
+            .map(|node| child_f64(node, &INTEGRATED_MODIFIED_ENERGY_FACTOR))
+            .transpose()?
+            .flatten()
+            .unwrap_or(1.0),
+        washer_capacity_ft3: washer_node
+            .map(|node| child_f64(node, &CAPACITY))
+            .transpose()?
+            .flatten()
+            .unwrap_or(3.0),
+    })
+}
+
+fn default_range_annual_energy(
+    context: &ApplianceEnergyContext,
+    fuel: FuelType,
+    is_induction: bool,
+) -> (Option<f64>, Option<f64>) {
+    let burner_ef = if is_induction { 0.91 } else { 1.0 };
+    let oven_ef = 1.0;
+    if fuel == FuelType::Electric {
+        let annual_kwh = burner_ef * oven_ef * (331.0 + 39.0 * context.n_bedrooms);
+        (Some(annual_kwh * 3.6e6), None)
+    } else {
+        let annual_kwh = 22.6 + 2.7 * context.n_bedrooms;
+        let annual_therm = oven_ef * (22.6 + 2.7 * context.n_bedrooms);
+        let annual_gas_j =
+            uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(annual_therm)
+                .get::<uom::si::energy::joule>();
+        (Some(annual_kwh * 3.6e6), Some(annual_gas_j))
+    }
+}
+
+fn default_dryer_annual_energy(
+    context: &ApplianceEnergyContext,
+    fuel: FuelType,
+    combined_energy_factor: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    let cef = combined_energy_factor.unwrap_or(3.01);
+    let washer_capacity = context.washer_capacity_ft3;
+    let rmc = (0.97 * (washer_capacity / context.washer_imef) - context.washer_rated_kwh / 312.0)
+        / ((2.0104 * washer_capacity + 1.4242) * 0.455)
+        + 0.04;
+    let acy = (164.0 + 46.5 * context.n_bedrooms)
+        * ((3.0 * 2.08 + 1.59) / (washer_capacity * 2.08 + 1.59));
+    let base_kwh = (((rmc - 0.04) * 100.0) / 55.5) * (8.45 / cef) * acy;
+    if fuel == FuelType::Electric {
+        (Some(base_kwh * 3.6e6), None)
+    } else {
+        // Gas dryer: ~7% electric parasitic, ~93% gas combustion.
+        let annual_kwh = base_kwh * 0.07 * (3.73 / 3.30);
+        let annual_therm = base_kwh * BTU_PER_KWH * (1.0 - 0.07) * (3.73 / 3.30) / 100_000.0;
+        let annual_gas_j =
+            uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(annual_therm)
+                .get::<uom::si::energy::joule>();
+        (Some(annual_kwh * 3.6e6), Some(annual_gas_j))
+    }
+}
+
+/// Resolve the dryer's sensible and latent gain fractions from its venting.
+/// Vented dryers exhaust 85% of their input energy outdoors; 90% of the
+/// remainder is sensible heat.
+pub fn default_clothes_dryer_gain_fractions(vented: bool) -> (f64, f64) {
+    let frac_lost = if vented {
+        DRYER_EXHAUST_FRACTION_VENTED
+    } else {
+        0.0
+    };
+    let sensible = (1.0 - frac_lost) * DRYER_SENSIBLE_SHARE;
+    (sensible, 1.0 - sensible - frac_lost)
+}
+
+/// Resolve the cooking range's default annual electric and combustion energy
+/// from the building's adjusted bedroom count.
+///
+/// # Errors
+///
+/// The bedroom-count or washer-field parse error from the building.
+pub fn default_cooking_range_annual_energy(
+    building: &Building,
+    fuel: FuelType,
+    is_induction: bool,
+) -> Result<(Option<f64>, Option<f64>), HpxmlError> {
+    let context = resolve_appliance_energy_context(&building.details_xml)?;
+    Ok(default_range_annual_energy(&context, fuel, is_induction))
+}
+
+/// Resolve the clothes dryer's default annual electric and combustion energy
+/// from the building's adjusted bedroom count and actual washer inputs.
+///
+/// # Errors
+///
+/// The bedroom-count or washer-field parse error from the building.
+pub fn default_clothes_dryer_annual_energy(
+    building: &Building,
+    fuel: FuelType,
+    combined_energy_factor: Option<f64>,
+) -> Result<(Option<f64>, Option<f64>), HpxmlError> {
+    let context = resolve_appliance_energy_context(&building.details_xml)?;
+    Ok(default_dryer_annual_energy(
+        &context,
+        fuel,
+        combined_energy_factor,
+    ))
+}
+
 /// The `extension/UsageMultiplier` of a load element, 1.0 when absent.
 ///
 /// A present value is validated fail-closed: a malformed, non-finite or
@@ -533,26 +663,8 @@ pub(super) fn resolve_scheduled_loads(
     }
 
     if let Some(appliances) = details.child(&APPLIANCES) {
-        let n_bedrooms = resolve_bedroom_count_for_appliances(details)?;
-
-        // Pre-extract washer params for dryer energy calculation (OCHRE passes
-        // the actual ClothesWasher to parse_clothes_dryer).
-        let washer_node = appliances.children_named(&CLOTHES_WASHER).next();
-        let washer_rated_kwh = washer_node
-            .map(|n| child_f64(n, &RATED_ANNUALK_WH))
-            .transpose()?
-            .flatten()
-            .unwrap_or(400.0);
-        let washer_imef = washer_node
-            .map(|n| child_f64(n, &INTEGRATED_MODIFIED_ENERGY_FACTOR))
-            .transpose()?
-            .flatten()
-            .unwrap_or(1.0);
-        let washer_capacity_ft3 = washer_node
-            .map(|n| child_f64(n, &CAPACITY))
-            .transpose()?
-            .flatten()
-            .unwrap_or(3.0);
+        let energy_context = resolve_appliance_energy_context(details)?;
+        let n_bedrooms = energy_context.n_bedrooms;
 
         for (kind, name) in [
             (ApplianceTag::ClothesWasher, "Clothes Washer"),
@@ -727,20 +839,13 @@ pub(super) fn resolve_scheduled_loads(
                                     .into(),
                             });
                         }
-                        let frac_lost = if vented {
-                            DRYER_EXHAUST_FRACTION_VENTED
-                        } else {
-                            0.0
-                        };
-                        let frac_sens = (1.0 - frac_lost) * DRYER_SENSIBLE_SHARE;
-                        let frac_lat = 1.0 - frac_sens - frac_lost;
+                        let (frac_sens, frac_lat) = default_clothes_dryer_gain_fractions(vented);
                         params.insert("sensible_gain_fraction".to_string(), json!(frac_sens));
                         params.insert("latent_gain_fraction".to_string(), json!(frac_lat));
 
                         // Default annual energy when HPXML doesn't provide it
-                        // (OCHRE hpxml.py parse_clothes_dryer). Uses default washer values
-                        // (RatedAnnualkWh=400, IMEF=1.0, Capacity=3.0 ft³) since washer params
-                        // are not accessible here.
+                        // (OCHRE hpxml.py parse_clothes_dryer), using the actual
+                        // washer inputs resolved from the building.
                         if !params.contains_key("annual_electric_j")
                             && !params.contains_key("annual_gas_j")
                         {
@@ -752,46 +857,17 @@ pub(super) fn resolve_scheduled_loads(
                                         .get("energy_factor")
                                         .and_then(|v| v.as_f64())
                                         .map(|ef| ef / 1.15)
-                                })
-                                .unwrap_or(3.01);
-                            let washer_capacity = washer_capacity_ft3;
-                            let rmc = (0.97 * (washer_capacity / washer_imef)
-                                - washer_rated_kwh / 312.0)
-                                / ((2.0104 * washer_capacity + 1.4242) * 0.455)
-                                + 0.04;
-                            let acy = (164.0 + 46.5 * n_bedrooms)
-                                * ((3.0 * 2.08 + 1.59) / (washer_capacity * 2.08 + 1.59));
-                            let base_kwh = (((rmc - 0.04) * 100.0) / 55.5) * (8.45 / cef) * acy;
+                                });
+                            let (annual_electric_j, annual_gas_j) =
+                                default_dryer_annual_energy(&energy_context, fuel, cef);
                             // The usage multiplier is applied once below,
                             // after both the explicit-energy and formula
                             // stages, so this base energy stays unscaled.
-                            if fuel == FuelType::Electric {
-                                params.insert(
-                                    "annual_electric_j".to_string(),
-                                    json!(base_kwh * 3.6e6),
-                                );
-                            } else {
-                                // Gas dryer: ~7% electric parasitic, ~93% gas combustion
-                                // OCHRE hpxml.py:1312-1313
-                                let annual_kwh = base_kwh * 0.07 * (3.73 / 3.30);
-                                let annual_therm =
-                                    base_kwh * BTU_PER_KWH * (1.0 - 0.07) * (3.73 / 3.30)
-                                        / 100_000.0;
-                                // One conversion at the write: kWh to J,
-                                // therms through the HARES therm.
-                                params.insert(
-                                    "annual_electric_j".to_string(),
-                                    json!(annual_kwh * 3.6e6),
-                                );
-                                params.insert(
-                                    "annual_gas_j".to_string(),
-                                    json!(
-                                        uom::si::f64::Energy::new::<
-                                            hares_types::si_units::energy::therm,
-                                        >(annual_therm)
-                                        .get::<uom::si::energy::joule>()
-                                    ),
-                                );
+                            if let Some(joules) = annual_electric_j {
+                                params.insert("annual_electric_j".to_string(), json!(joules));
+                            }
+                            if let Some(joules) = annual_gas_j {
+                                params.insert("annual_gas_j".to_string(), json!(joules));
                             }
                         }
                     }
@@ -865,33 +941,16 @@ pub(super) fn resolve_scheduled_loads(
                                 "Cooking Range",
                             )?
                             .unwrap_or(false);
+                            let (annual_electric_j, annual_gas_j) =
+                                default_range_annual_energy(&energy_context, fuel, is_induction);
                             // The usage multiplier is applied once below,
                             // after both the explicit-energy and formula
                             // stages, so this base energy stays unscaled.
-                            let burner_ef = if is_induction { 0.91_f64 } else { 1.0_f64 };
-                            let oven_ef = 1.0_f64;
-                            if fuel == FuelType::Electric {
-                                let annual_kwh = burner_ef * oven_ef * (331.0 + 39.0 * n_bedrooms);
-                                params.insert(
-                                    "annual_electric_j".to_string(),
-                                    json!(annual_kwh * 3.6e6),
-                                );
-                            } else {
-                                let annual_kwh = 22.6 + 2.7 * n_bedrooms;
-                                let annual_therm = oven_ef * (22.6 + 2.7 * n_bedrooms);
-                                params.insert(
-                                    "annual_electric_j".to_string(),
-                                    json!(annual_kwh * 3.6e6),
-                                );
-                                params.insert(
-                                    "annual_gas_j".to_string(),
-                                    json!(
-                                        uom::si::f64::Energy::new::<
-                                            hares_types::si_units::energy::therm,
-                                        >(annual_therm)
-                                        .get::<uom::si::energy::joule>()
-                                    ),
-                                );
+                            if let Some(joules) = annual_electric_j {
+                                params.insert("annual_electric_j".to_string(), json!(joules));
+                            }
+                            if let Some(joules) = annual_gas_j {
+                                params.insert("annual_gas_j".to_string(), json!(joules));
                             }
                         }
                     }
@@ -1789,7 +1848,7 @@ fn appliance_site(
 /// sensible (4797-4803); `hvac.rb` puts all ceiling fan power into
 /// conditioned space as sensible heat (1629-1638). The dryer's split
 /// depends on its venting and is set where the dryer is resolved.
-pub(super) fn default_gain_fractions(name: &str, fuel_type: FuelType) -> Option<(f64, f64)> {
+pub fn default_gain_fractions(name: &str, fuel_type: FuelType) -> Option<(f64, f64)> {
     match name {
         "Cooking Range" => {
             if fuel_type == FuelType::Electric {
@@ -1847,7 +1906,7 @@ pub(super) fn default_gain_fractions(name: &str, fuel_type: FuelType) -> Option<
 /// ceiling fans, all of whose power is sensible, `frac_radiant: 0.558`
 /// (`hvac.rb` 1635). Lights in a space are `FractionRadiant` 0.6 of their
 /// power (`model.rb` 249), all of it sensible.
-pub(super) fn default_radiant_share(name: &str) -> Option<f64> {
+pub fn default_radiant_share(name: &str) -> Option<f64> {
     match name {
         "Cooking Range" | "Clothes Washer" | "Clothes Dryer" | "Dishwasher" | "Refrigerator"
         | "Freezer" | "MELs" | "Plug Loads" | "TV" | "Gas Fireplace" | "Gas Grill"

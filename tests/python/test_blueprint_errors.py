@@ -1,5 +1,7 @@
 """Test autosizing and error handling for equipment."""
 
+from typing import Any
+
 import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
 
@@ -7,6 +9,8 @@ from hares import (
     AirConditioner,
     ASHPCooler,
     ASHPHeater,
+    ClothesDryer,
+    CookingRange,
     DwellingBlueprint,
     ElectricBaseboard,
     ElectricBoiler,
@@ -17,8 +21,11 @@ from hares import (
     GasBoiler,
     GasFurnace,
     GasWaterHeater,
+    GSHPCooler,
+    GSHPHeater,
     HeatPumpWH,
     IndirectTank,
+    MSHPHeater,
     NaturalVentilationConfig,
     SimulationConfig,
     TanklessWaterHeater,
@@ -637,3 +644,186 @@ def test_set_natural_ventilation_refuses_an_override_already_on_the_blueprint():
     )
     with pytest.raises(ValueError, match="natural_ventilation.*already set"):
         blueprint.set_natural_ventilation(NaturalVentilationConfig(mode="no_vent"))
+
+
+@pytest.mark.parametrize("factory", [ASHPHeater, MSHPHeater], ids=["ashp", "mshp"])
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"hspf": 9.0},
+        {"rating": {"kind": "COP", "value": 4.0}},
+        {"stage_eirs": [0.3, 0.28]},
+    ],
+    ids=["hspf", "rating", "stage-eirs"],
+)
+def test_heat_pump_heater_cop_rejects_conflicting_efficiency(factory, conflict) -> None:
+    with pytest.raises(ValueError, match="cop.*conflicts"):
+        factory("HP", autosize=True, cop=4.0, **conflict)
+
+
+@pytest.mark.parametrize("factory", [ASHPHeater, MSHPHeater], ids=["ashp", "mshp"])
+@pytest.mark.parametrize(
+    "bad_cop",
+    [0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, "4.0"],
+    ids=["zero", "negative", "nan", "inf", "neg-inf", "bool", "text"],
+)
+def test_heat_pump_heater_rejects_invalid_cop(factory, bad_cop: Any) -> None:
+    constructor: Any = factory
+    with pytest.raises((TypeError, ValueError), match="cop"):
+        constructor("HP", autosize=True, cop=bad_cop)
+
+
+@pytest.mark.parametrize("factory", [ASHPHeater, MSHPHeater], ids=["ashp", "mshp"])
+@pytest.mark.parametrize(
+    "field",
+    ["hp_lockout_temp_c", "er_lockout_temp_c"],
+)
+@pytest.mark.parametrize(
+    "bad",
+    [float("nan"), float("inf"), float("-inf"), True, "cold"],
+    ids=["nan", "inf", "neg-inf", "bool", "text"],
+)
+def test_heat_pump_heater_rejects_invalid_lockout(factory, field: str, bad: Any) -> None:
+    constructor: Any = factory
+    with pytest.raises((TypeError, ValueError), match=field):
+        constructor("HP", autosize=True, **{field: bad})
+
+
+@pytest.mark.parametrize("factory", [ASHPHeater, MSHPHeater], ids=["ashp", "mshp"])
+def test_heat_pump_heater_cop_and_lockout_round_trip(factory) -> None:
+    unit = factory(
+        "HP",
+        autosize=True,
+        cop=4.0,
+        hp_lockout_temp_c=-5.0,
+        er_lockout_temp_c=3.5,
+    )
+    assert unit.cop == 4.0
+    assert unit.hp_lockout_temp_c == -5.0
+    assert unit.er_lockout_temp_c == 3.5
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [GasWaterHeater, ElectricResistanceWH, HeatPumpWH],
+    ids=["gas", "electric", "heat-pump"],
+)
+@pytest.mark.parametrize(
+    "bad_ua",
+    [0.0, -1.0, float("nan"), float("inf"), True, "2.5"],
+    ids=["zero", "negative", "nan", "inf", "bool", "text"],
+)
+def test_water_heater_rejects_invalid_ua(factory, bad_ua: Any) -> None:
+    constructor: Any = factory
+    with pytest.raises((TypeError, ValueError), match="ua_w_per_k"):
+        constructor("WH", zone_id=1, ua_w_per_k=bad_ua)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [GasWaterHeater, ElectricResistanceWH, HeatPumpWH],
+    ids=["gas", "electric", "heat-pump"],
+)
+@pytest.mark.parametrize(
+    "bad_jacket",
+    [-0.1, float("nan"), float("inf"), True, "1.5"],
+    ids=["negative", "nan", "inf", "bool", "text"],
+)
+def test_water_heater_rejects_invalid_jacket(factory, bad_jacket: Any) -> None:
+    constructor: Any = factory
+    with pytest.raises((TypeError, ValueError), match="jacket_r_value_m2_k_w"):
+        constructor("WH", zone_id=1, jacket_r_value_m2_k_w=bad_jacket)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [GasWaterHeater, ElectricResistanceWH, HeatPumpWH],
+    ids=["gas", "electric", "heat-pump"],
+)
+def test_water_heater_ua_and_jacket_round_trip(factory) -> None:
+    unit = factory("WH", zone_id=1, ua_w_per_k=2.5, jacket_r_value_m2_k_w=0.0)
+    assert unit.ua_w_per_k == 2.5
+    assert unit.jacket_r_value_m2_k_w == 0.0
+
+
+def test_clothes_dryer_rejects_unvented_combustion_fuel() -> None:
+    with pytest.raises(ValueError, match="vented"):
+        ClothesDryer("Dryer", fuel_type=FuelType.Gas, vented=False)
+    heat_pump = ClothesDryer(
+        "Dryer",
+        fuel_type=FuelType.Electric,
+        vented=False,
+        combined_energy_factor=5.2,
+    )
+    assert heat_pump.vented is False
+    assert heat_pump.combined_energy_factor == 5.2
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [GSHPHeater, GSHPCooler],
+    ids=["gshp-heater", "gshp-cooler"],
+)
+@pytest.mark.parametrize(
+    "bad",
+    [0.0, -1.0, float("nan"), float("inf"), True, "large"],
+    ids=["zero", "negative", "nan", "inf", "bool", "text"],
+)
+def test_gshp_rejects_invalid_borehole_fields(factory, bad: Any) -> None:
+    constructor: Any = factory
+    with pytest.raises((TypeError, ValueError), match="borehole_depth_m"):
+        constructor("GSHP", autosize=True, borehole_depth_m=bad)
+
+
+@pytest.mark.parametrize(
+    "factory, extra",
+    [
+        (GSHPHeater, {"cop": 3.6}),
+        (GSHPCooler, {"eer": 20.0}),
+    ],
+    ids=["gshp-heater", "gshp-cooler"],
+)
+def test_gshp_requires_capacity_without_autosize(factory, extra) -> None:
+    with pytest.raises(ValueError, match="capacity_w is required"):
+        factory("GSHP", autosize=False, **extra)
+
+
+def test_gshp_declared_fields_round_trip() -> None:
+    heater = GSHPHeater(
+        "GH",
+        autosize=True,
+        cop=3.6,
+        borehole_depth_m=60.0,
+        number_of_boreholes=2,
+        pump_flow_rate_m3_per_s=0.0002,
+    )
+    cooler = GSHPCooler(
+        "GC",
+        autosize=True,
+        eer=20.0,
+        borehole_depth_m=75.0,
+        number_of_boreholes=3,
+    )
+    assert heater.cop == 3.6
+    assert heater.borehole_depth_m == 60.0
+    assert heater.number_of_boreholes == 2
+    assert heater.pump_flow_rate_m3_per_s == 0.0002
+    assert cooler.eer == 20.0
+    assert cooler.borehole_depth_m == 75.0
+    assert cooler.number_of_boreholes == 3
+
+
+def test_cooking_range_declared_fields_round_trip() -> None:
+    cooking_range = CookingRange(
+        "Range",
+        fuel_type=FuelType.Electric,
+        is_induction=True,
+        annual_electric_j=500.0 * 3.6e6,
+        zone_id=1,
+        usage_multiplier=1.25,
+    )
+    assert cooking_range.fuel_type == FuelType.Electric
+    assert cooking_range.is_induction is True
+    assert cooking_range.annual_electric_j == 500.0 * 3.6e6
+    assert cooking_range.zone_id == 1
+    assert cooking_range.usage_multiplier == 1.25

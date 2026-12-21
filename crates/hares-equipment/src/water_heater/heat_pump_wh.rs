@@ -137,6 +137,10 @@ pub struct HeatPumpWH {
     /// The configured setpoint and deadband, which the release form restores.
     configured_setpoint_c: f64,
     configured_deadband_c: f64,
+    /// The configured base tank UA and add-on jacket R-value, retained for
+    /// resolved-parameter read-back.
+    configured_ua_w_per_k: f64,
+    configured_jacket_r_value_m2_k_w: Option<f64>,
     duty_cycle: f64,
     /// Per-component duty cycle override for compressor (1.0 = full, 0.0 = off).
     hp_duty_cycle: f64,
@@ -732,6 +736,8 @@ impl HeatPumpWH {
             deadband_c: DEFAULT_DEADBAND_C,
             configured_setpoint_c: DEFAULT_SETPOINT_C,
             configured_deadband_c: DEFAULT_DEADBAND_C,
+            configured_ua_w_per_k: DEFAULT_UA_W_PER_K,
+            configured_jacket_r_value_m2_k_w: None,
             duty_cycle: 1.0,
             hp_duty_cycle: 1.0,
             er_duty_cycle: 1.0,
@@ -1744,12 +1750,15 @@ impl HeatPumpWH {
             .initial_tank_temp_c
             .unwrap_or(self.setpoint_c - self.deadband_c / 10.0);
 
+        let configured_ua_w_per_k = c.ua_w_per_k.unwrap_or(DEFAULT_UA_W_PER_K);
+        self.configured_ua_w_per_k = configured_ua_w_per_k;
+        self.configured_jacket_r_value_m2_k_w = c.jacket_r_value_m2_k_w;
         self.tank = StratifiedTank::new(StratifiedTankConfig {
             n_nodes,
             height_m,
             diameter_m,
             ua_w_per_k: super::apply_jacket_r_value(
-                c.ua_w_per_k.unwrap_or(DEFAULT_UA_W_PER_K),
+                configured_ua_w_per_k,
                 height_m,
                 diameter_m,
                 c.jacket_r_value_m2_k_w,
@@ -2083,7 +2092,7 @@ impl Equipment for HeatPumpWH {
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
-        vec![
+        let mut parameters = vec![
             hares_types::ResolvedParameter::new(
                 "heating_capacity_w",
                 self.compressor_power_w,
@@ -2105,11 +2114,24 @@ impl Equipment for HeatPumpWH {
                 hares_types::Unit::WattPerKelvin,
             ),
             hares_types::ResolvedParameter::new(
+                "ua_w_per_k",
+                self.configured_ua_w_per_k,
+                hares_types::Unit::WattPerKelvin,
+            ),
+            hares_types::ResolvedParameter::new(
                 "rated_cop",
                 self.rated_cop,
                 hares_types::Unit::Dimensionless,
             ),
-        ]
+        ];
+        if let Some(jacket) = self.configured_jacket_r_value_m2_k_w {
+            parameters.push(hares_types::ResolvedParameter::new(
+                "jacket_r_value_m2_k_w",
+                jacket,
+                hares_types::Unit::None,
+            ));
+        }
+        parameters
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {
