@@ -900,7 +900,21 @@ pub(crate) fn autosize_equipment_capacities(
                     duct_keys.push("duct_airflow_m3_s_per_w");
                 }
                 if ctx.duct_params.has_duct_zone_type() {
-                    duct_keys.extend_from_slice(&["dse_cool", "dse_heat", "duct_zone_id"]);
+                    duct_keys.extend_from_slice(&[
+                        "duct_zone_id",
+                        "duct_supply_leakage_frac",
+                        "duct_return_leakage_frac",
+                        "duct_supply_ua_w_k",
+                        "duct_return_ua_w_k",
+                        "duct_supply_area_m2",
+                        "duct_return_area_m2",
+                        "duct_supply_r_m2_k_w",
+                        "duct_return_r_m2_k_w",
+                        "duct_house_volume_m3",
+                        "duct_zone_type",
+                        "duct_latitude_deg",
+                        "duct_longitude_deg",
+                    ]);
                 }
                 merge_rebuilt_typed_config(previous, &rebuilt, &resolved_keys, &duct_keys).map_err(
                     |e| hares_types::HaresError::Dwelling(format!("autosize rebuild: {e}")),
@@ -3071,8 +3085,17 @@ mod tests {
                 "zone_id": 1,
                 "duct": {
                     "dse_cool": 0.82,
-                    "duct_zone_id": 2,
-                    "duct_supply_area_m2": 123.0
+                    "duct_zone_id": 99,
+                    "duct_supply_leakage_frac": 0.9,
+                    "duct_return_leakage_frac": 0.8,
+                    "duct_supply_ua_w_k": 999.0,
+                    "duct_return_ua_w_k": 999.0,
+                    "duct_supply_area_m2": 123.0,
+                    "duct_return_area_m2": 456.0,
+                    "duct_supply_r_m2_k_w": 9.0,
+                    "duct_return_r_m2_k_w": 9.0,
+                    "duct_house_volume_m3": 100.0,
+                    "duct_zone_type": "garage"
                 }
             }),
         );
@@ -3111,17 +3134,30 @@ mod tests {
             floor_area_m2: Some(100.0),
             volume_m3: Some(250.0),
             height_m: Some(2.5),
-            hpxml_location: None,
+            hpxml_location: Some("attic - vented".to_string()),
             attached_wall_ids: Vec::new(),
-            duct_systems: vec![DuctSystem {
-                id: "supply".to_string(),
-                leakage_fraction: Some(0.1),
-                leakage_cfm25: None,
-                insulation_r_value_m2_k_w: Some(1.0),
-                surface_area_m2: Some(20.0),
-                location: DuctLocation::OutsideConditionedSpace,
-                duct_type: DuctType::Supply,
-            }],
+            duct_systems: vec![
+                DuctSystem {
+                    id: "supply".to_string(),
+                    leakage_fraction: Some(0.1),
+                    leakage_cfm25: None,
+                    insulation_r_value_m2_k_w: Some(1.0),
+                    effective_r_value_m2_k_w: Some(2.0),
+                    surface_area_m2: Some(20.0),
+                    location: DuctLocation::OutsideConditionedSpace,
+                    duct_type: DuctType::Supply,
+                },
+                DuctSystem {
+                    id: "return".to_string(),
+                    leakage_fraction: Some(0.05),
+                    leakage_cfm25: None,
+                    insulation_r_value_m2_k_w: Some(1.0),
+                    effective_r_value_m2_k_w: Some(2.0),
+                    surface_area_m2: Some(10.0),
+                    location: DuctLocation::OutsideConditionedSpace,
+                    duct_type: DuctType::Return,
+                },
+            ],
             vented: true,
             ventilation_ach: None,
             ventilation_sla: None,
@@ -3179,25 +3215,95 @@ mod tests {
         let hares_equipment::ConfigPayload::Typed { data, .. } = &config.payload else {
             panic!("the autosized config stays typed")
         };
+        for key in [
+            "duct_supply_leakage_frac",
+            "duct_return_leakage_frac",
+            "duct_supply_ua_w_k",
+            "duct_return_ua_w_k",
+            "duct_supply_area_m2",
+            "duct_return_area_m2",
+            "duct_supply_r_m2_k_w",
+            "duct_return_r_m2_k_w",
+            "duct_house_volume_m3",
+            "duct_zone_type",
+            "duct_latitude_deg",
+            "duct_longitude_deg",
+        ] {
+            assert_eq!(
+                data["duct"].get(key),
+                expected_data["duct"].get(key),
+                "the autosized rebuild must overlay recomputed duct key '{key}'"
+            );
+        }
         assert_eq!(
-            data["duct"].get("dse_cool"),
-            expected_data["duct"].get("dse_cool"),
-            "the autosized ASHRAE 152 DSE must replace the placeholder value"
+            data["duct"].get("duct_latitude_deg"),
+            Some(&json!(39.74)),
+            "the recomputed duct site latitude must survive the rebuild"
         );
-        assert_ne!(
-            data["duct"].get("dse_cool"),
-            Some(&json!(0.82)),
-            "the fixture must distinguish the recomputed DSE from its placeholder"
+        assert_eq!(
+            data["duct"].get("duct_longitude_deg"),
+            Some(&json!(-104.87)),
+            "the recomputed duct site longitude must survive the rebuild"
         );
         assert_eq!(
             data["duct"].get("duct_zone_id"),
-            expected_data["duct"].get("duct_zone_id"),
-            "the rebuilt duct-loss zone must replace the placeholder zone"
+            Some(&json!(1)),
+            "the rebuilt duct zone must replace the placeholder zone"
+        );
+        assert_eq!(
+            data["duct"].get("duct_supply_leakage_frac"),
+            Some(&json!(0.1)),
+            "the recomputed supply leakage must survive the rebuild"
+        );
+        assert_eq!(
+            data["duct"].get("duct_return_leakage_frac"),
+            Some(&json!(0.05)),
+            "the recomputed return leakage must survive the rebuild"
+        );
+        assert_eq!(
+            data["duct"].get("duct_supply_ua_w_k"),
+            Some(&json!(10.0)),
+            "the recomputed supply UA must survive the rebuild"
+        );
+        assert_eq!(
+            data["duct"].get("duct_return_ua_w_k"),
+            Some(&json!(5.0)),
+            "the recomputed return UA must survive the rebuild"
         );
         assert_eq!(
             data["duct"].get("duct_supply_area_m2"),
-            Some(&json!(123.0)),
-            "unrelated caller-supplied duct fields must survive the overlay"
+            Some(&json!(20.0)),
+            "the recomputed supply area must replace the placeholder"
+        );
+        assert_eq!(
+            data["duct"].get("duct_return_area_m2"),
+            Some(&json!(10.0)),
+            "the recomputed return area must replace the placeholder"
+        );
+        assert_eq!(
+            data["duct"].get("duct_supply_r_m2_k_w"),
+            Some(&json!(1.0)),
+            "the recomputed supply nominal R must survive the rebuild"
+        );
+        assert_eq!(
+            data["duct"].get("duct_return_r_m2_k_w"),
+            Some(&json!(1.0)),
+            "the recomputed return nominal R must survive the rebuild"
+        );
+        assert_eq!(
+            data["duct"].get("duct_house_volume_m3"),
+            Some(&json!(400.0)),
+            "the recomputed house volume must survive the rebuild"
+        );
+        assert_eq!(
+            data["duct"].get("duct_zone_type"),
+            Some(&json!("attic_vented")),
+            "the recomputed duct zone type must survive the rebuild"
+        );
+        assert_eq!(
+            data["duct"].get("dse_cool"),
+            Some(&json!(0.82)),
+            "a caller-supplied explicit DSE override is not in the recomputed key list and survives"
         );
         assert_eq!(
             config.setpoints_reconciled,
@@ -3214,6 +3320,131 @@ mod tests {
         assert_eq!(raw_config.zip, Some(zip));
         assert_eq!(raw_config.electrical_bus_id, hares_types::BusId(9));
         assert_eq!(raw_config.hvac_controller, controller);
+    }
+
+    /// A multi-location rebuild clears stale single-zone dynamic geometry so
+    /// the merged config retains the required static Credit fallback.
+    #[test]
+    fn autosize_rebuild_clears_stale_dynamic_geometry_for_multi_zone_fallback() {
+        use hares_input::hpxml::building::{DuctLocation, DuctSystem, DuctType};
+        use hares_input::hpxml::resolve_hvac::compute_duct_dse_params;
+        use hares_input::hpxml::{Zone, ZoneType};
+
+        let mut spec = typed_autosize_spec(
+            "Air Conditioner",
+            "autosize_cooling",
+            json!({
+                "capacity_w": 12_000.0,
+                "eir": 0.25,
+                "zone_id": 1,
+                "duct": {
+                    "duct_zone_id": 99,
+                    "duct_supply_leakage_frac": 0.9,
+                    "duct_return_leakage_frac": 0.8,
+                    "duct_supply_ua_w_k": 999.0,
+                    "duct_return_ua_w_k": 999.0,
+                    "duct_supply_area_m2": 123.0,
+                    "duct_return_area_m2": 456.0,
+                    "duct_supply_r_m2_k_w": 9.0,
+                    "duct_return_r_m2_k_w": 9.0,
+                    "duct_house_volume_m3": 100.0,
+                    "duct_zone_type": "garage"
+                }
+            }),
+        );
+        let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
+            .expect("the shipped defaults tree loads");
+        hares_input::resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+            .expect("the typed autosized spec resolves");
+
+        let duct = |id: &str, duct_type| DuctSystem {
+            id: id.to_string(),
+            leakage_fraction: (duct_type == DuctType::Return).then_some(0.0),
+            leakage_cfm25: None,
+            insulation_r_value_m2_k_w: Some(1.0),
+            effective_r_value_m2_k_w: Some(2.0),
+            surface_area_m2: Some(if duct_type == DuctType::Supply {
+                20.0
+            } else {
+                10.0
+            }),
+            location: DuctLocation::OutsideConditionedSpace,
+            duct_type,
+        };
+        let zone = |zone_type, location: &str, duct_systems| Zone {
+            zone_type,
+            floor_area_m2: Some(100.0),
+            volume_m3: Some(250.0),
+            height_m: Some(2.5),
+            hpxml_location: Some(location.to_string()),
+            attached_wall_ids: Vec::new(),
+            duct_systems,
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+        };
+        let mut building = minimal_building();
+        building.zones.push(zone(
+            ZoneType::Attic,
+            "attic - unvented",
+            vec![duct("supply", DuctType::Supply)],
+        ));
+        building.zones.push(zone(
+            ZoneType::Garage,
+            "garage",
+            vec![duct("return", DuctType::Return)],
+        ));
+        let duct_params = compute_duct_dse_params(&building, None)
+            .expect("the multi-location duct measurements resolve");
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 39.74,
+            weather_lon: -104.87,
+            weather_elevation_m: 0.0,
+            duct_params,
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        let mut specs = vec![spec];
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE)
+            .expect("the typed equipment autosizes");
+
+        let config = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing produces a typed config")
+            .typed::<hares_equipment::hvac::cooling_config::CentralAirConditionerConfig>()
+            .expect("the autosized central AC config deserializes");
+        assert_eq!(
+            config.duct.duct_zone_id, None,
+            "multi-location ducts must not inherit the placeholder zone"
+        );
+        assert_eq!(
+            config.duct.duct_supply_ua_w_k, None,
+            "multi-location supply ducts must not retain dynamic UA"
+        );
+        assert_eq!(
+            config.duct.duct_return_ua_w_k, None,
+            "multi-location return ducts must not retain dynamic UA"
+        );
+        assert_eq!(
+            config.duct.duct_supply_leakage_frac, None,
+            "absent rebuilt leakage must not inherit an explicit placeholder fraction"
+        );
+        assert_eq!(
+            config.duct.duct_return_leakage_frac,
+            Some(0.0),
+            "an explicit zero rebuilt leakage must remain distinct from absence"
+        );
+        assert_eq!(
+            config.duct.duct_zone_type.as_deref(),
+            Some("attic_unvented")
+        );
     }
 
     /// A direct `eir` carried only by a typed, autosized resistance-heating

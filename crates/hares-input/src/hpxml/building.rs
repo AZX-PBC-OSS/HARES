@@ -386,6 +386,10 @@ pub struct DuctSystem {
     /// fan airflow is known, because the parser cannot convert without fan flow.
     pub leakage_cfm25: Option<f64>,
     pub insulation_r_value_m2_k_w: Option<f64>,
+    /// The duct's effective thermal resistance including air films, from
+    /// `<DuctEffectiveRValue>` (converted to SI m^2*K/W). `None` when the
+    /// document does not declare one.
+    pub effective_r_value_m2_k_w: Option<f64>,
     /// The duct's effective surface area: `<DuctSurfaceArea>` scaled by an
     /// explicit `extension/DuctSurfaceAreaMultiplier`, or the parsed area
     /// bitwise unchanged when the multiplier is absent or `1.0`.
@@ -4733,6 +4737,7 @@ struct ParsedDuct {
     duct_type_text: String,
     duct_type: DuctType,
     insulation_r_value_m2_k_w: Option<f64>,
+    effective_r_value_m2_k_w: Option<f64>,
     /// `<DuctSurfaceArea>` scaled by `surface_area_multiplier`, or the raw
     /// parsed area bitwise when the multiplier is `1.0`.
     effective_surface_area_m2: Option<f64>,
@@ -4811,6 +4816,21 @@ fn parse_duct_systems(
                 ValueKind::RValue,
             )?;
             let insulation_r_value_m2_k_w = insulation_primary.or(insulation_fallback);
+
+            let effective_r_value_m2_k_w = parse_value_with_units(
+                duct_node.first_descendant(&DUCT_EFFECTIVE_R_VALUE),
+                ValueKind::RValue,
+            )?;
+            if let Some(r_eff) = effective_r_value_m2_k_w
+                && !(r_eff.is_finite() && r_eff > 0.0)
+            {
+                return Err(invalid_duct_geometry(
+                    &id,
+                    "Ducts/DuctEffectiveRValue",
+                    r_eff,
+                    "DuctEffectiveRValue must be a finite, positive R-value",
+                ));
+            }
 
             let surface_area_m2 = parse_value_with_units(
                 duct_node.first_descendant(&DUCT_SURFACE_AREA),
@@ -4922,6 +4942,7 @@ fn parse_duct_systems(
                 duct_type_text,
                 duct_type,
                 insulation_r_value_m2_k_w,
+                effective_r_value_m2_k_w,
                 effective_surface_area_m2,
                 fraction_duct_area,
                 surface_area_multiplier,
@@ -4983,6 +5004,7 @@ fn parse_duct_systems(
                 leakage_fraction,
                 leakage_cfm25,
                 insulation_r_value_m2_k_w: duct.insulation_r_value_m2_k_w,
+                effective_r_value_m2_k_w: duct.effective_r_value_m2_k_w,
                 surface_area_m2: duct.effective_surface_area_m2,
                 location: duct.classified.location.clone(),
                 duct_type: duct.duct_type,

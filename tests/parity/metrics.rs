@@ -6,8 +6,8 @@ use super::tolerance::{
     ANNUAL_WATER_HEATER_ENERGY_REL_PCT_MAX, EV_SOC_MAE_ABS_MAX, MetricCheck,
     PEAK_HVAC_POWER_REL_PCT_MAX, SHORT_WINDOW_HVAC_ENERGY_REL_PCT_MAX,
     SHORT_WINDOW_TOTAL_SITE_ENERGY_REL_PCT_MAX, ToleranceBand, ZONE_TEMP_CONDITIONED_C_MAE_MAX,
-    ZONE_TEMP_UNCONDITIONED_C_MAE_MAX, check_absolute_mae, check_recorded_divergence,
-    check_relative_percent,
+    ZONE_TEMP_UNCONDITIONED_C_MAE_MAX, check_absolute_mae, check_recorded_absolute_mae,
+    check_recorded_divergence, check_relative_percent,
 };
 
 const METRIC_ZONE_TEMP_CONDITIONED: &str = "zone_temperature_conditioned_mae_c";
@@ -57,13 +57,16 @@ const HVAC_PREFIXES: &[&str] = &[
 const RESSTOCK_WH_RECORDED_ACTUAL_KWH: f64 = 13.364_038_917_333_597;
 const RESSTOCK_WH_RECORDED_REFERENCE_KWH: f64 = 4.084_585_877_656_337;
 
-/// The recorded anchors for the `resstock_bldg0112631_24h` HVAC divergence
-/// (D-052): OCHRE reconciles the fixture's inverted 72 F / 68 F pair with its
-/// 1 C gap while OpenStudio-HPXML (and HARES) uses the exact midpoint, so the
-/// reference's HVAC energy and peak power sit well below HARES' over the
-/// 24 h window. The lock catches a drift of either side independently
-/// rather than pretending they agree.
-const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 57.175_2;
+/// The recorded anchors for the `resstock_bldg0112631_24h` HVAC divergence:
+/// OCHRE reconciles the fixture's inverted 72 F / 68 F pair with its 1 C gap
+/// while OpenStudio-HPXML (and HARES) uses the exact midpoint (D-052), live
+/// DOE-2 exterior convection changes the exterior heat balance (D-064), and
+/// OCHRE credits duct thermal regain a second time while HARES's dynamic duct
+/// model moves the physical conductor and leakage heat through the crawlspace
+/// duct zone (D-065). The reference's HVAC energy and peak power therefore sit
+/// below HARES' over the 24 h window. The lock catches a drift of either side
+/// independently rather than pretending they agree.
+const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 55.327_5;
 const RESSTOCK_HVAC_RECORDED_REFERENCE_KWH: f64 = 44.649_261_038_425_84;
 const RESSTOCK_HVAC_RECORDED_ACTUAL_PEAK_KW: f64 = 0.920_7;
 const RESSTOCK_HVAC_RECORDED_REFERENCE_PEAK_KW: f64 = 0.514_664_062_500_000_1;
@@ -218,24 +221,31 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
         // edge is over-coupled relative to OCHRE's full T^4 radiation
         // (4*e*s*T_ref^3 overstates the true coefficient near 258.4 K by
         // ~46-47%). Restoring the inter-zone exterior edge moved the attic
-        // residual from 0.489 C to 1.037 C, and the live DOE-2 exterior
-        // convection on the attic roof and walls moved it to 1.250 C (the
-        // static terrain/height baseline alone measured 1.017 C). The shift
-        // is the calm-wind TARP natural branch on the sky-exposed attic roof
-        // at 0.0 m/s first-hour wind (D-064); the fixture band is the measured
-        // residual plus margin, and the conditioned zone stays inside its
-        // 0.6 C band.
+        // residual from 0.489 C to 1.037 C, live DOE-2 exterior convection
+        // on the attic roof and walls (D-064) moved it to 1.251 C, and the
+        // corrected static duct fallback splitting the duct zone with
+        // no-regain delivery effectiveness and the fixture's resolved Denver
+        // site station (D-065) moves the measured attic residual to
+        // 1.541979 C; a two-sided residual lock holds the intentional
+        // divergence within 2 percent in either direction instead of widening
+        // a one-sided band, and the conditioned zone stays inside its 0.6 C
+        // band.
         ("cz4a_ashp_hpwh_active", ParityMetric::ZoneTempUnconditioned { .. }) => {
-            Some(ToleranceBand::AbsoluteMae { max_abs: 1.4 })
+            Some(ToleranceBand::RecordedAbsoluteMae {
+                recorded_mae: 1.541_979,
+                max_drift_percent: 2.0,
+            })
         }
         // resstock_bldg0112631_24h HVAC energy and peak power: the fixture's
         // inverted 72 F / 68 F pair. OCHRE separates the pair by its fixed
         // 1 C minimum (20.611 / 21.611 C) while OpenStudio-HPXML and HARES
         // reconcile it to the exact midpoint (21.111 / 21.111 C), a genuine
-        // reference divergence (D-052) rather than a HARES defect. The
-        // two-sided locks hold each side within 2 % of its recorded value
-        // independently, so a drift of either side fails even as the raw
-        // divergence moves.
+        // reference divergence (D-052), live DOE-2 exterior convection shifts
+        // the exterior heat balance (D-064), and OCHRE double-counts duct
+        // thermal regain while the dynamic duct model moves the physical heat
+        // through the crawlspace duct zone (D-065). The two-sided locks hold each side
+        // within 2 % of its recorded value independently, so a drift of
+        // either side fails even as the raw divergence moves.
         ("resstock_bldg0112631_24h", ParityMetric::ShortWindowHvacEnergy) => {
             Some(ToleranceBand::RecordedDivergence {
                 recorded_actual: RESSTOCK_HVAC_RECORDED_ACTUAL_KWH,
@@ -679,13 +689,28 @@ fn evaluate_metric(
                 METRIC_ZONE_TEMP_UNCONDITIONED,
                 ParquetSide::Reference.label(),
             )?;
-            let max_abs = absolute_band_max(band, fixture_id, METRIC_ZONE_TEMP_UNCONDITIONED)?;
-            Ok(check_absolute_mae(
-                METRIC_ZONE_TEMP_UNCONDITIONED,
-                &actual_series,
-                &reference_series,
-                max_abs,
-            ))
+            match band {
+                ToleranceBand::AbsoluteMae { max_abs } => Ok(check_absolute_mae(
+                    METRIC_ZONE_TEMP_UNCONDITIONED,
+                    &actual_series,
+                    &reference_series,
+                    max_abs,
+                )),
+                ToleranceBand::RecordedAbsoluteMae {
+                    recorded_mae,
+                    max_drift_percent,
+                } => Ok(check_recorded_absolute_mae(
+                    METRIC_ZONE_TEMP_UNCONDITIONED,
+                    &actual_series,
+                    &reference_series,
+                    recorded_mae,
+                    max_drift_percent,
+                )),
+                other => Err(format!(
+                    "fixture={fixture_id} metric={METRIC_ZONE_TEMP_UNCONDITIONED}: expected an \
+                     absolute or recorded MAE band, got {other}"
+                )),
+            }
         }
         ParityMetric::ShortWindowHvacEnergy => {
             let actual_kwh = hvac_energy_kwh(
@@ -721,10 +746,12 @@ fn evaluate_metric(
                     reference_kwh,
                     max_percent,
                 )),
-                ToleranceBand::AbsoluteMae { .. } => Err(format!(
-                    "fixture={fixture_id} metric={METRIC_SHORT_WINDOW_HVAC_ENERGY}: an absolute \
+                ToleranceBand::AbsoluteMae { .. } | ToleranceBand::RecordedAbsoluteMae { .. } => {
+                    Err(format!(
+                        "fixture={fixture_id} metric={METRIC_SHORT_WINDOW_HVAC_ENERGY}: an absolute \
                      MAE band does not apply to a fuel-total comparison"
-                )),
+                    ))
+                }
             }
         }
         ParityMetric::WaterHeaterEnergy => {
@@ -763,10 +790,12 @@ fn evaluate_metric(
                     reference_kwh,
                     max_percent,
                 )),
-                ToleranceBand::AbsoluteMae { .. } => Err(format!(
-                    "fixture={fixture_id} metric={METRIC_ANNUAL_WATER_HEATER_ENERGY}: an absolute \
+                ToleranceBand::AbsoluteMae { .. } | ToleranceBand::RecordedAbsoluteMae { .. } => {
+                    Err(format!(
+                        "fixture={fixture_id} metric={METRIC_ANNUAL_WATER_HEATER_ENERGY}: an absolute \
                      MAE band does not apply to a fuel-total comparison"
-                )),
+                    ))
+                }
             }
         }
         ParityMetric::ShortWindowTotalSiteEnergy => {
@@ -832,10 +861,12 @@ fn evaluate_metric(
                     reference_peak,
                     max_percent,
                 )),
-                ToleranceBand::AbsoluteMae { .. } => Err(format!(
-                    "fixture={fixture_id} metric={METRIC_PEAK_HVAC_POWER}: an absolute MAE band \
+                ToleranceBand::AbsoluteMae { .. } | ToleranceBand::RecordedAbsoluteMae { .. } => {
+                    Err(format!(
+                        "fixture={fixture_id} metric={METRIC_PEAK_HVAC_POWER}: an absolute MAE band \
                      does not apply to a power comparison"
-                )),
+                    ))
+                }
             }
         }
         ParityMetric::EvSoc => {
@@ -1570,6 +1601,26 @@ mod parity_metric_contract_tests {
                 "the resstock {metric:?} rule must be a two-sided recorded divergence: {rule:?}"
             );
         }
+    }
+
+    #[test]
+    fn active_hpwh_attic_mae_uses_a_two_sided_residual_record() {
+        let rule = fixture_rule(
+            "cz4a_ashp_hpwh_active",
+            ParityMetric::ZoneTempUnconditioned {
+                column: ATTIC_TEMPERATURE_COLUMN,
+            },
+        );
+        assert!(
+            matches!(
+                rule,
+                Some(ToleranceBand::RecordedAbsoluteMae {
+                    recorded_mae,
+                    max_drift_percent: 2.0,
+                }) if (recorded_mae - 1.541_979).abs() < 1e-12
+            ),
+            "the active fixture's attic MAE must be locked in both directions: {rule:?}"
+        );
     }
 
     #[test]

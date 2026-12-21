@@ -4631,17 +4631,19 @@ fn parse_ochre_sample(sample: &str) -> hares_input::Building {
     parse_hpxml(&path).unwrap_or_else(|e| panic!("{sample} should parse: {e:?}"))
 }
 
-/// The heating and cooling ASHRAE 152 DSE a fixture's unconditioned ducts
-/// resolve to through the real parse-to-resolve path, with the resolved
-/// equipment capacities that set the fan flows.
-struct DuctDse {
-    heating: f64,
+/// The resolved heating and cooling duct leakage fractions a fixture's
+/// unconditioned ducts carry through the real parse-to-resolve path, with the
+/// resolved equipment capacities that set the fan flows.
+struct DuctLeakage {
+    heating_supply: Option<f64>,
+    heating_return: Option<f64>,
     heating_capacity_w: f64,
-    cooling: f64,
+    cooling_supply: Option<f64>,
+    cooling_return: Option<f64>,
     cooling_capacity_w: f64,
 }
 
-fn resolve_duct_dse(building: &hares_input::Building) -> DuctDse {
+fn resolve_duct_leakage(building: &hares_input::Building) -> DuctLeakage {
     use hares_equipment::hvac::cooling_config::CentralAirConditionerConfig;
     use hares_equipment::hvac::heating_config::GasFurnaceConfig;
 
@@ -4675,14 +4677,16 @@ fn resolve_duct_dse(building: &hares_input::Building) -> DuctDse {
         .typed()
         .expect("the central AC typed config must deserialize");
 
-    DuctDse {
-        heating: furnace_cfg.ducts.dse_heat.expect("heating DSE"),
+    DuctLeakage {
+        heating_supply: furnace_cfg.ducts.duct_supply_leakage_frac,
+        heating_return: furnace_cfg.ducts.duct_return_leakage_frac,
         heating_capacity_w: furnace
             .parameters
             .get("heating_capacity_w")
             .and_then(|v| v.as_f64())
             .expect("the gas furnace must carry a resolved heating capacity"),
-        cooling: ac_cfg.duct.dse_cool.expect("cooling DSE"),
+        cooling_supply: ac_cfg.duct.duct_supply_leakage_frac,
+        cooling_return: ac_cfg.duct.duct_return_leakage_frac,
         cooling_capacity_w: ac
             .parameters
             .get("cooling_capacity_w")
@@ -4864,10 +4868,18 @@ fn unconditioned_basement_ducts_resolve_to_the_foundation_dse_zone() {
             .and_then(|v| v.as_str()),
         Some("basement_ins_ceiling")
     );
-    let dse_heat = furnace_cfg.ducts.dse_heat.expect("heating DSE");
     assert!(
-        dse_heat.is_finite() && dse_heat > 0.0 && dse_heat < 1.0,
-        "dse_heat={dse_heat}"
+        furnace_cfg.ducts.dse_heat.is_none(),
+        "HPXML resolves duct geometry rather than a precomputed static DSE"
+    );
+    assert!(
+        furnace_cfg.ducts.duct_zone_type.as_deref() == Some("basement_ins_ceiling"),
+        "the furnace carries the resolved basement duct zone type"
+    );
+    assert!(
+        furnace_cfg.ducts.duct_supply_area_m2.is_some()
+            && furnace_cfg.ducts.duct_return_area_m2.is_some(),
+        "the furnace carries the resolved duct areas"
     );
 
     let ac = specs
@@ -4885,19 +4897,22 @@ fn unconditioned_basement_ducts_resolve_to_the_foundation_dse_zone() {
         ac.parameters.get("duct_zone_type").and_then(|v| v.as_str()),
         Some("basement_ins_ceiling")
     );
-    let dse_cool = ac_cfg.duct.dse_cool.expect("cooling DSE");
     assert!(
-        dse_cool.is_finite() && dse_cool > 0.0 && dse_cool < 1.0,
-        "dse_cool={dse_cool}"
+        ac_cfg.duct.dse_cool.is_none(),
+        "HPXML resolves duct geometry rather than a precomputed static DSE"
+    );
+    assert!(
+        ac_cfg.duct.duct_zone_type.as_deref() == Some("basement_ins_ceiling"),
+        "the central AC carries the resolved basement duct zone type"
     );
 }
 
 /// The unconditioned attic ducts in `base-pv-battery` declare their leakage as
-/// `CFM25` (75 supply / 25 return). The real parse-to-resolve path must reach
-/// both heating and cooling ASHRAE 152 DSE, matching the DSE of the same ducts
-/// expressed as the equivalent direct fraction.
+/// `CFM25` (75 supply / 25 return). The real parse-to-resolve path must convert
+/// each axis's CFM25 against its fan flow and match the equivalent direct
+/// fraction.
 #[test]
-fn cfm25_unconditioned_ducts_match_the_equivalent_direct_fraction_dse() {
+fn cfm25_unconditioned_ducts_match_the_equivalent_direct_fraction_leakage() {
     let building = parse_ochre_sample("base-pv-battery.xml");
     for (duct_type, expected_cfm25) in [(DuctType::Supply, 75.0), (DuctType::Return, 25.0)] {
         let actual = building
@@ -4912,37 +4927,62 @@ fn cfm25_unconditioned_ducts_match_the_equivalent_direct_fraction_dse() {
             "the real fixture must preserve its {duct_type:?} CFM25 measurement"
         );
     }
-    let cfm25_dse = resolve_duct_dse(&building);
-    assert!(
-        cfm25_dse.heating.is_finite() && (0.0..1.0).contains(&cfm25_dse.heating),
-        "the CFM25 ducts must reach a real heating DSE, got {}",
-        cfm25_dse.heating
-    );
-    assert!(
-        cfm25_dse.cooling.is_finite() && (0.0..1.0).contains(&cfm25_dse.cooling),
-        "the CFM25 ducts must reach a real cooling DSE, got {}",
-        cfm25_dse.cooling
-    );
+    let cfm25_leakage = resolve_duct_leakage(&building);
+    for (label, value) in [
+        ("heating supply", cfm25_leakage.heating_supply),
+        ("heating return", cfm25_leakage.heating_return),
+        ("cooling supply", cfm25_leakage.cooling_supply),
+        ("cooling return", cfm25_leakage.cooling_return),
+    ] {
+        let fraction = value.unwrap_or_else(|| panic!("{label}: CFM25 resolves to a fraction"));
+        assert!(
+            fraction.is_finite() && (0.0..1.0).contains(&fraction),
+            "{label}: CFM25 must resolve to a real fraction, got {fraction}"
+        );
+    }
 
     // Heating and cooling use different fan flows (350 vs 400 CFM/ton), so the
     // equivalent direct fraction differs per axis.
-    let heating_equivalent =
-        cfm25_as_direct_fraction(&building, fan_flow_cfm(cfm25_dse.heating_capacity_w, 350.0));
-    let cooling_equivalent =
-        cfm25_as_direct_fraction(&building, fan_flow_cfm(cfm25_dse.cooling_capacity_w, 400.0));
+    let heating_equivalent = cfm25_as_direct_fraction(
+        &building,
+        fan_flow_cfm(cfm25_leakage.heating_capacity_w, 350.0),
+    );
+    let cooling_equivalent = cfm25_as_direct_fraction(
+        &building,
+        fan_flow_cfm(cfm25_leakage.cooling_capacity_w, 400.0),
+    );
 
-    let heating_direct = resolve_duct_dse(&heating_equivalent).heating;
-    let cooling_direct = resolve_duct_dse(&cooling_equivalent).cooling;
-    assert!(
-        (cfm25_dse.heating - heating_direct).abs() < 1e-12,
-        "heating DSE from CFM25 ({}) must match the direct fraction ({heating_direct})",
-        cfm25_dse.heating
-    );
-    assert!(
-        (cfm25_dse.cooling - cooling_direct).abs() < 1e-12,
-        "cooling DSE from CFM25 ({}) must match the direct fraction ({cooling_direct})",
-        cfm25_dse.cooling
-    );
+    let heating_direct = resolve_duct_leakage(&heating_equivalent);
+    let cooling_direct = resolve_duct_leakage(&cooling_equivalent);
+    for (label, cfm25_value, direct_value) in [
+        (
+            "heating supply",
+            cfm25_leakage.heating_supply,
+            heating_direct.heating_supply,
+        ),
+        (
+            "heating return",
+            cfm25_leakage.heating_return,
+            heating_direct.heating_return,
+        ),
+        (
+            "cooling supply",
+            cfm25_leakage.cooling_supply,
+            cooling_direct.cooling_supply,
+        ),
+        (
+            "cooling return",
+            cfm25_leakage.cooling_return,
+            cooling_direct.cooling_return,
+        ),
+    ] {
+        let cfm25_value = cfm25_value.expect("CFM25 leakage resolves");
+        let direct_value = direct_value.expect("direct leakage exists");
+        assert!(
+            (cfm25_value - direct_value).abs() < 1e-12,
+            "{label}: CFM25 leakage ({cfm25_value}) must match the direct fraction ({direct_value})"
+        );
+    }
 }
 
 #[test]
@@ -5155,7 +5195,7 @@ fn split_same_zone_unconditioned_ducts_conserve_dse_inputs() {
         )
     }
 
-    fn furnace_dse_inputs(xml: &str) -> (f64, f64, f64, f64, f64) {
+    fn furnace_duct_inputs(xml: &str) -> (f64, f64, f64, f64, Option<u16>) {
         let building = parse_building(xml).expect("the document must parse");
         let supply_cfm25 = building
             .zones
@@ -5177,35 +5217,31 @@ fn split_same_zone_unconditioned_ducts_conserve_dse_inputs() {
             .iter()
             .find(|spec| spec.name == "Gas Furnace")
             .expect("the gas furnace must resolve");
-        let read = |key: &str| {
-            furnace
-                .parameters
-                .get(key)
-                .and_then(|value| value.as_f64())
-                .unwrap_or_else(|| panic!("missing {key}"))
-        };
         let config: hares_equipment::hvac::heating_config::GasFurnaceConfig = furnace
             .typed_config
             .as_ref()
             .expect("the gas furnace must have a typed config")
             .typed()
             .expect("the typed config must deserialize");
-        let dse_heat = config
-            .ducts
-            .dse_heat
-            .expect("the unconditioned supply duct must produce heating DSE");
         (
-            read("duct_supply_leakage_frac"),
+            config
+                .ducts
+                .duct_supply_leakage_frac
+                .expect("the unconditioned supply duct must resolve a leakage fraction"),
             supply_cfm25,
-            read("duct_supply_area_m2"),
-            read("duct_supply_r_m2_k_w"),
-            dse_heat,
+            config
+                .ducts
+                .duct_supply_area_m2
+                .expect("the supply duct area must resolve"),
+            config
+                .ducts
+                .duct_supply_r_m2_k_w
+                .expect("the supply nominal R must resolve"),
+            config.ducts.duct_zone_id,
         )
     }
 
-    for (units, value, expected_leakage, expected_cfm25) in
-        [("Percent", "0.10", 0.10, 0.0), ("CFM25", "100", 0.0, 100.0)]
-    {
+    for (units, value, expected_cfm25) in [("Percent", "0.10", 0.0), ("CFM25", "100", 100.0)] {
         let unsplit = crawlspace_document(&crawlspace_duct("SupplyDuct", 100.0), units, value);
         let split = crawlspace_document(
             &format!(
@@ -5217,14 +5253,21 @@ fn split_same_zone_unconditioned_ducts_conserve_dse_inputs() {
             value,
         );
 
-        let (unsplit_leakage, unsplit_cfm25, unsplit_area, unsplit_r, unsplit_dse) =
-            furnace_dse_inputs(&unsplit);
-        let (split_leakage, split_cfm25, split_area, split_r, split_dse) =
-            furnace_dse_inputs(&split);
-        assert!(
-            (unsplit_leakage - expected_leakage).abs() < 1e-12,
-            "{units}: the unsplit control keeps {expected_leakage}, got {unsplit_leakage}"
-        );
+        let (unsplit_leakage, unsplit_cfm25, unsplit_area, unsplit_r, unsplit_zone) =
+            furnace_duct_inputs(&unsplit);
+        let (split_leakage, split_cfm25, split_area, split_r, split_zone) =
+            furnace_duct_inputs(&split);
+        if units == "Percent" {
+            assert!(
+                (unsplit_leakage - 0.10).abs() < 1e-12,
+                "{units}: the unsplit control keeps 0.10, got {unsplit_leakage}"
+            );
+        } else {
+            assert!(
+                unsplit_leakage > 0.0 && unsplit_leakage < 1.0,
+                "{units}: the unsplit control converts CFM25 to a real fraction, got                  {unsplit_leakage}"
+            );
+        }
         assert!(
             (unsplit_cfm25 - expected_cfm25).abs() < 1e-12,
             "{units}: the unsplit control keeps {expected_cfm25} CFM25, got {unsplit_cfm25}"
@@ -5245,9 +5288,9 @@ fn split_same_zone_unconditioned_ducts_conserve_dse_inputs() {
             (split_r - unsplit_r).abs() < 1e-12,
             "{units}: split R {split_r} must equal unsplit {unsplit_r}"
         );
-        assert!(
-            (split_dse - unsplit_dse).abs() < 1e-12,
-            "{units}: split DSE {split_dse} must equal unsplit {unsplit_dse}"
+        assert_eq!(
+            split_zone, unsplit_zone,
+            "{units}: split ducts must route to the same unconditioned duct zone"
         );
     }
 }

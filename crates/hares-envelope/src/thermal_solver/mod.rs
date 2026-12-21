@@ -727,6 +727,12 @@ pub struct ThermalSolver {
     /// solve produced flow worth closing the windows for. Zero until the
     /// first build.
     last_prepared_natural_vent_flow_m3_s: f64,
+    /// The live duct airflow context the most recent prepare build produced
+    /// for the indoor zone: fan-off infiltration plus the directional
+    /// mechanical supply/exhaust baseline. Read by the dwelling pipeline
+    /// after every prepare and re-prepare, then pushed to ducted HVAC
+    /// equipment. Recomputed on every prepare and never checkpointed.
+    last_prepared_duct_step_context: hares_physics::duct_model::DuctStepContext,
     /// Non-air RC thermal mass nodes with positive capacitance, sorted
     /// ascending by stable [`crate::NodeId`], paired with their immutable
     /// state-vector index. Precomputed once at construction so telemetry
@@ -2339,6 +2345,7 @@ impl ThermalSolver {
             env_cache_valid: false,
             environment_evaluations: 0,
             last_prepared_natural_vent_flow_m3_s: 0.0,
+            last_prepared_duct_step_context: hares_physics::duct_model::DuctStepContext::default(),
             mass_nodes,
             // Pre-allocate the observe-gated per-zone jacket-loss buffer at
             // init (hot-path discipline: no per-timestep heap allocation).
@@ -2797,12 +2804,23 @@ impl ThermalSolver {
             // The prepare build's natural-ventilation flow, read by the
             // dwelling pipeline after its open-window prepare to decide
             // whether that solve produced flow worth closing the windows for.
-            self.last_prepared_natural_vent_flow_m3_s = self
-                .infiltration_buf
-                .iter()
-                .find(|c| c.zone == indoor_zone)
-                .map(|c| c.nat_flow_m3_s)
-                .unwrap_or(0.0);
+            let indoor_coupling = self.infiltration_buf.iter().find(|c| c.zone == indoor_zone);
+            self.last_prepared_natural_vent_flow_m3_s =
+                indoor_coupling.map(|c| c.nat_flow_m3_s).unwrap_or(0.0);
+            // The same prepare's live duct airflow context, read by the
+            // dwelling pipeline before ideal evaluation. The direction is
+            // configuration state; the infiltration and mechanical flow are
+            // the step's own solved values.
+            let raw_infiltration_m3_s = indoor_coupling.map(|c| c.raw_inf_m3_s).unwrap_or(0.0);
+            let forced_flow_m3_s = indoor_coupling.map(|c| c.forced_flow_m3_s).unwrap_or(0.0);
+            let mechanical_direction = self.config.ventilation.mechanical_direction;
+            self.last_prepared_duct_step_context = hares_physics::duct_model::DuctStepContext {
+                raw_infiltration_m3_s,
+                mechanical_supply_m3_s: 0.0,
+                mechanical_exhaust_m3_s: 0.0,
+                mechanical_direction,
+            };
+            self.set_last_prepared_duct_mechanical_flow(forced_flow_m3_s);
         }
 
         // The step's model variant: the scheduled flow's read selects the
@@ -3302,6 +3320,42 @@ impl ThermalSolver {
         self.prepare_inputs_inner(ports, env, control)
     }
 
+    /// Prepare the legacy envelope inputs, then align only the exposed duct
+    /// mechanical baseline with the equipment's current-step flow preview.
+    /// The optional flow never rewrites `ventilation_flow_m3_s`, the prepared
+    /// input vector, or the selected flow model, so refreshing duct context
+    /// cannot shift the legacy ideal-capacity calculation. `None` retains the
+    /// mechanical flow solved from configuration by the prepare itself. A
+    /// configured flow schedule remains authoritative over this constant-flow
+    /// preview, matching [`Self::set_ventilation_flow`].
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] from the environment, airflow or coupling build, or an
+    /// optional duct flow that is not finite and non-negative.
+    pub fn prepare_inputs_with_control_and_duct_flow(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        control: AirflowControl,
+        duct_flow_m3_s: Option<f64>,
+    ) -> std::result::Result<(), HaresError> {
+        if let Some(flow) = duct_flow_m3_s
+            && (!flow.is_finite() || flow < 0.0)
+        {
+            return Err(HaresError::Envelope(
+                ThermalSolverError::InvalidVentilationFlow { value: flow }.to_string(),
+            ));
+        }
+        self.prepare_inputs_with_control(ports, env, control)?;
+        if self.config.ventilation.flow_schedule_col.is_none()
+            && let Some(flow) = duct_flow_m3_s
+        {
+            self.set_last_prepared_duct_mechanical_flow(flow);
+        }
+        Ok(())
+    }
+
     pub fn integrate(
         &mut self,
         ports: &PortSlots,
@@ -3352,6 +3406,33 @@ impl ThermalSolver {
     #[must_use]
     pub fn last_prepared_natural_vent_flow_m3_s(&self) -> f64 {
         self.last_prepared_natural_vent_flow_m3_s
+    }
+
+    fn set_last_prepared_duct_mechanical_flow(&mut self, forced_flow_m3_s: f64) {
+        let (supply, exhaust) = match self.last_prepared_duct_step_context.mechanical_direction {
+            hares_physics::duct_model::MechanicalVentilationDirection::Balanced => {
+                (forced_flow_m3_s, forced_flow_m3_s)
+            }
+            hares_physics::duct_model::MechanicalVentilationDirection::Supply => {
+                (forced_flow_m3_s, 0.0)
+            }
+            hares_physics::duct_model::MechanicalVentilationDirection::Exhaust => {
+                (0.0, forced_flow_m3_s)
+            }
+            hares_physics::duct_model::MechanicalVentilationDirection::Unknown => (0.0, 0.0),
+        };
+        self.last_prepared_duct_step_context.mechanical_supply_m3_s = supply;
+        self.last_prepared_duct_step_context.mechanical_exhaust_m3_s = exhaust;
+    }
+
+    /// The live duct airflow context the most recent prepare build produced
+    /// for the indoor zone: fan-off infiltration plus the directional
+    /// mechanical supply/exhaust baseline. The dwelling pipeline reads it
+    /// after every prepare and re-prepare and pushes it to ducted HVAC
+    /// equipment before ideal evaluation.
+    #[must_use]
+    pub fn last_prepared_duct_step_context(&self) -> hares_physics::duct_model::DuctStepContext {
+        self.last_prepared_duct_step_context
     }
 }
 
@@ -8187,6 +8268,154 @@ mod tests {
                 .unwrap();
         solver.x[0] = env.zones[0].temperature_c;
         solver
+    }
+
+    /// The prepared duct context carries the live fan-off infiltration and the
+    /// directional mechanical supply/exhaust baseline for every direction,
+    /// including the raw-parameter `Unknown` fallback whose flows stay zero.
+    #[test]
+    fn prepared_duct_context_carries_live_infiltration_and_direction() {
+        use hares_physics::duct_model::MechanicalVentilationDirection as Direction;
+
+        let env = env_for_temp(22.0, 0.0);
+        let ports = PortSlots::default();
+        let flow_m3_s = 0.05;
+        let cases = [
+            (Direction::Balanced, true, flow_m3_s, flow_m3_s),
+            (Direction::Supply, false, flow_m3_s, 0.0),
+            (Direction::Exhaust, false, 0.0, flow_m3_s),
+            (Direction::Unknown, false, 0.0, 0.0),
+        ];
+        for (direction, balanced, supply, exhaust) in cases {
+            let mut solver = solver_with_ventilation(
+                &env,
+                MechanicalVentilationParams {
+                    balanced,
+                    mechanical_direction: direction,
+                    ..Default::default()
+                },
+                flow_m3_s,
+            );
+            solver.config.infiltration = vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })];
+            solver
+                .prepare_inputs_with_control(&ports, &env, AirflowControl::default())
+                .unwrap();
+            let context = solver.last_prepared_duct_step_context();
+            let expected_raw_inf = 0.5 * 200.0 / 3600.0;
+            assert_eq!(context.mechanical_direction, direction);
+            assert!(
+                (context.raw_infiltration_m3_s - expected_raw_inf).abs() < 1e-12,
+                "{direction:?}: raw infiltration {} must equal {expected_raw_inf}",
+                context.raw_infiltration_m3_s
+            );
+            assert_eq!(context.mechanical_supply_m3_s, supply);
+            assert_eq!(context.mechanical_exhaust_m3_s, exhaust);
+        }
+    }
+
+    /// Refreshing the equipment-facing duct flow leaves the legacy prepare
+    /// inputs bitwise unchanged, including the configured ventilation load.
+    #[test]
+    fn duct_flow_preview_does_not_change_legacy_prepare_inputs() {
+        let env = env_for_temp(22.0, 0.0);
+        let ports = PortSlots::default();
+        let ventilation = MechanicalVentilationParams {
+            balanced: true,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+            ..Default::default()
+        };
+        let mut baseline = solver_with_ventilation(&env, ventilation.clone(), 0.05);
+        let mut refreshed = solver_with_ventilation(&env, ventilation, 0.05);
+        baseline
+            .prepare_inputs_with_control(&ports, &env, AirflowControl::default())
+            .unwrap();
+        refreshed
+            .prepare_inputs_with_control_and_duct_flow(
+                &ports,
+                &env,
+                AirflowControl::default(),
+                Some(0.0),
+            )
+            .unwrap();
+
+        let baseline_capacity = baseline.solve_ideal_capacity_for_target(ZoneId(1), 20.0);
+        let refreshed_capacity = refreshed.solve_ideal_capacity_for_target(ZoneId(1), 20.0);
+        assert_eq!(refreshed_capacity.to_bits(), baseline_capacity.to_bits());
+        assert_eq!(refreshed.config().ventilation_flow_m3_s, 0.05);
+        assert_eq!(refreshed.component_gains().forced_vent_m3_s, 0.05);
+        let context = refreshed.last_prepared_duct_step_context();
+        assert_eq!(context.mechanical_supply_m3_s, 0.0);
+        assert_eq!(context.mechanical_exhaust_m3_s, 0.0);
+    }
+
+    /// A configured flow schedule remains more specific than the constant
+    /// equipment preview, matching the legacy ventilation-flow propagation.
+    #[test]
+    fn scheduled_flow_remains_authoritative_over_duct_preview() {
+        let mut env = env_for_temp(22.0, 0.0);
+        let scheduled_flow_m3_s = 0.07;
+        env.domains.schedule.payload_mut().push(scheduled_flow_m3_s);
+        let ports = PortSlots::default();
+        let mut solver = flow_variant_solver(&env, &[scheduled_flow_m3_s]);
+        solver.config.ventilation.balanced = true;
+        solver.config.ventilation.mechanical_direction =
+            hares_physics::duct_model::MechanicalVentilationDirection::Balanced;
+
+        solver
+            .prepare_inputs_with_control_and_duct_flow(
+                &ports,
+                &env,
+                AirflowControl::default(),
+                Some(0.0),
+            )
+            .unwrap();
+
+        let context = solver.last_prepared_duct_step_context();
+        assert_eq!(context.mechanical_supply_m3_s, scheduled_flow_m3_s);
+        assert_eq!(context.mechanical_exhaust_m3_s, scheduled_flow_m3_s);
+    }
+
+    /// The context is recomputed from each prepare's solved airflow: a changed
+    /// zone volume changes the fan-off infiltration, and a scheduled
+    /// mechanical flow replaces the constant baseline on the same prepare.
+    #[test]
+    fn prepared_duct_context_tracks_live_infiltration_and_scheduled_flow() {
+        use hares_physics::duct_model::MechanicalVentilationDirection as Direction;
+
+        let mut env = env_for_temp(22.0, 0.0);
+        let scheduled_flow_m3_s = 0.07;
+        env.domains.schedule.payload_mut().push(scheduled_flow_m3_s);
+        let ports = PortSlots::default();
+        let mut solver = flow_variant_solver(&env, &[scheduled_flow_m3_s]);
+        solver.config.ventilation.balanced = true;
+        solver.config.ventilation.mechanical_direction = Direction::Balanced;
+        solver.config.infiltration = vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })];
+
+        solver
+            .prepare_inputs_with_control(&ports, &env, AirflowControl::default())
+            .unwrap();
+        let first = solver.last_prepared_duct_step_context();
+        let first_coupling_raw = solver.infiltration_buf[0].raw_inf_m3_s;
+        assert_eq!(first.raw_infiltration_m3_s, first_coupling_raw);
+        assert_eq!(first.mechanical_supply_m3_s, scheduled_flow_m3_s);
+        assert_eq!(first.mechanical_exhaust_m3_s, scheduled_flow_m3_s);
+
+        env.zones[0].volume_m3 = 400.0;
+        solver
+            .prepare_inputs_with_control(&ports, &env, AirflowControl::default())
+            .unwrap();
+        let second = solver.last_prepared_duct_step_context();
+        assert_eq!(
+            second.raw_infiltration_m3_s,
+            solver.infiltration_buf[0].raw_inf_m3_s
+        );
+        assert!(
+            (second.raw_infiltration_m3_s - 2.0 * first.raw_infiltration_m3_s).abs() < 1e-12,
+            "doubling the zone volume must double the live infiltration flow"
+        );
+        assert_eq!(second.mechanical_supply_m3_s, scheduled_flow_m3_s);
+        assert_eq!(second.mechanical_exhaust_m3_s, scheduled_flow_m3_s);
     }
 
     /// HRV with 70% sensible recovery should reduce ventilation sensible load

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::NodeId;
 use crate::state_space::VentilationFlowModel;
+use hares_physics::duct_model::MechanicalVentilationDirection;
 use hares_physics::infiltration::TerrainClass;
 use hares_physics::natural_ventilation::{DEFAULT_DISCHARGE_COEFFICIENT, OpeningSpec};
 use hares_physics::solar::{GlazingCurve, OverhangGeometry};
@@ -198,8 +199,9 @@ impl Default for InfiltrationMethod {
 ///
 /// Distinct from the equipment-level `VentilationConfig` in `hares-equipment`, which owns
 /// the full ERV/HRV specification. This struct holds only the parameters the infiltration
-/// solver needs: flow distribution per zone, whether the system is balanced, and recovery
-/// efficiencies.
+/// solver needs: flow distribution per zone, whether the system is balanced, recovery
+/// efficiencies, and the config-only mechanical direction the live duct step context
+/// carries.
 ///
 /// # Default recovery efficiencies
 ///
@@ -226,6 +228,11 @@ pub struct MechanicalVentilationParams {
     /// Recovery efficiencies are only applied for balanced systems.
     /// Unbalanced fans use quadrature combination with infiltration.
     pub balanced: bool,
+    /// Direction classification of the mechanical ventilation system,
+    /// derived from configuration at assembly. Config-only and never
+    /// checkpointed: a restored solver keeps its configuration, and each
+    /// prepare captures the live context afresh.
+    pub mechanical_direction: MechanicalVentilationDirection,
     /// Sensible heat recovery efficiency [0.0–1.0].
     /// Reduces the sensible ventilation load for balanced systems.
     pub sensible_recovery_efficiency: f64,
@@ -2340,18 +2347,28 @@ mod tests {
             flow_schedule_col: None,
             flow_models: Vec::new(),
             balanced: true,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
             sensible_recovery_efficiency: 0.75,
             latent_recovery_efficiency: 0.50,
         };
 
         assert_eq!(params.zone_flow_m3_s[&ZoneId(1)], 0.035);
         assert!(params.balanced);
+        assert_eq!(
+            params.mechanical_direction,
+            hares_physics::duct_model::MechanicalVentilationDirection::Balanced
+        );
         assert_eq!(params.sensible_recovery_efficiency, 0.75);
         assert_eq!(params.latent_recovery_efficiency, 0.50);
 
         let default = MechanicalVentilationParams::default();
         assert!(default.zone_flow_m3_s.is_empty());
         assert!(!default.balanced);
+        assert_eq!(
+            default.mechanical_direction,
+            hares_physics::duct_model::MechanicalVentilationDirection::Unknown
+        );
         assert_eq!(default.sensible_recovery_efficiency, 0.0);
         assert_eq!(default.latent_recovery_efficiency, 0.0);
     }

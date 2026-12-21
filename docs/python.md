@@ -1884,6 +1884,106 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-20: Dynamic duct thermal and airflow modeling, direction-aware
+  duct-zone exfiltration, corrected static ASHRAE 152 fallback, and supply-only
+  ventilation classification. Ducted HVAC equipment now resolves HPXML
+  sum-per-duct `area / R_eff` conductance from `<DuctEffectiveRValue>`, keeps
+  explicit-zero leakage distinct from absent leakage, and runs a coupled
+  zero-allocation duct forward and inverse model over the supply/return plenum,
+  airstream, duct zone, outdoor makeup, and general mechanical supply/exhaust
+  imbalance when one modeled duct zone has complete geometry and a known
+  mechanical direction. A depressurized duct zone receives outdoor makeup; a
+  pressurized duct zone receives none (recorded as the intentional divergence
+  from the non-conservative EnergyPlus EMS `@Abs(Qducts)` shortcut,
+  DIVERGENCES D-066). Static fallback with a modeled duct zone uses
+  `ThermalRegainPolicy::AlreadyModeled` (`DSE_no_regain` capped at clamped `DE`
+  served, `1 - DE` duct zone, remainder outdoors), removing the double credit
+  of duct thermal regain while OCHRE keeps that double credit (DIVERGENCES
+  D-065); the static climate-station lookup reads the dwelling's resolved site
+  coordinates through `DuctConfig`, `GasFurnace` passes its configured stage
+  count plus low-stage capacity and airflow, and `ElectricFurnace` passes its
+  configured stage count with high-speed substitution for absent low-stage
+  fields. Multi-location ducts warn and fall back to static `Credit` with no
+  modeled duct zone. Fixed-stage heating and cooling inverses resolve stage PLF
+  bounds and isolate clamp, saturation, and mechanical-crossover breakpoints
+  analytically while preserving direct `1.0 - cd * (1.0 - plr)` evaluation when
+  no quadratic curve is configured, above-capacity single-airstream requests
+  saturate at the reachable delivery peak, and supply-only and CFIS fans
+  resolve to the coreless `SupplyFan` type. Dynamic ducted heating declares
+  humidity ports on both zones, `duct_infiltration_w` is added as an
+  internal-only telemetry channel, and the dead `seasonal_multiplier` helper is
+  removed. `CHECKPOINT_VERSION` (`36`), the per-equipment HVAC checkpoint
+  versions (`BASEBOARD` `4`, `FURNACE` `5`, `BOILER` `6`, `AC` `8`, `HEATER`
+  `9`, `IDEAL_HVAC` `4`), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`5`),
+  `HARESFS\0 ENVELOPE_VERSION` (`3`), `EnvironmentState`, and the Python API
+  and stubs are unchanged.
+
+  Ten of the twelve committed golden manifests moved in payload relative to
+  `c1e766e54` and all twelve were captured cleanly from `bd44e7225`
+  (`git_dirty: false`, identical under default and `-F dst` `compare-all`;
+  `fleet_same_offset_300s` and `resstock_2025_fleet` keep bitwise-identical
+  payloads with refreshed reachable provenance, where `resstock_2025_fleet`
+  aggregates only its no-duct home because the other two homes are degraded
+  and excluded by the fleet health policy): `consumer_shape_900s` (heating
+  `2417.0894` to `2325.0871 kWh`, cooling `3720.1321` to `3645.9544 kWh`,
+  duct loss `-97.6624` to `59.0926 kWh`, gross `12291.6335` to `12351.9780
+  kWh`, net `2353.3192` to `2413.6637 kWh`, heating COP `58.5080` to
+  `50.4486`, cooling COP `2.4299` to `2.2980`, seasonal EER `8.2911` to
+  `7.8412`, comfort `8671.0` to `8655.75 h`, unmet `89.0` to `104.25 h`),
+  `der_pv_battery_900s` (cooling `6.4926` to `6.4950 kWh`, duct loss
+  `-1.7387` to `-1.4259 kWh`, gross `160.8068` to `160.8537 kWh`, net
+  `-45.9953` to `-45.9483 kWh`, cooling COP `2.7174` to `2.6660`, seasonal
+  EER `9.2722` to `9.0968`), `der_pv_battery_ev_900s` (heating `7.4537` to
+  `7.4515 kWh`, cooling `29.7535` to `29.7252 kWh`, duct loss `-3.9028` to
+  `-2.5422 kWh`, gross `234.9200` to `235.0340 kWh`, net `86.1515` to
+  `86.2656 kWh`, heating COP `2.3378` to `2.3128`, cooling COP `2.6570` to
+  `2.6355`, seasonal EER `9.0662` to `8.9926`, comfort `163.75` to `163.5 h`,
+  unmet `4.25` to `4.5 h`), `economizer_shoulder_season` (heating `232.4717`
+  to `232.8065 kWh`, cooling `22.6700` to `22.6500 kWh`, duct loss `56.1301`
+  to `42.8283 kWh`, gross and net `345.1760` to `345.4151 kWh`, heating COP
+  `21.9906` to `21.6374`, cooling COP `1.5777` to `1.5708`, seasonal EER
+  `5.3834` to `5.3598`), `fleet_mixed_offset` (home 2 heating `114.3759` to
+  `110.0161 kWh`, duct loss `21.9427` to `41.9430 kWh`, gross `237.9157` to
+  `238.1291 kWh`, net `181.0032` to `181.2166 kWh`, heating COP `58.5080` to
+  `50.7405`), `full_year_hourly` (heating `9338.5727` to `9357.2081 kWh`,
+  cooling `785.1599` to `785.8572 kWh`, duct loss `2283.7535` to `1743.9368
+  kWh`, gross and net `9332.7577` to `9345.4728 kWh`, heating COP `21.9906`
+  to `21.6374`, cooling COP `1.4565` to `1.4446`, seasonal EER `4.9699` to
+  `4.9293`), `leap_year_february_900s` (heating `197.6938` to `199.3414 kWh`,
+  duct loss `43.8056` to `30.5972 kWh`, gross and net `163.8624` to
+  `165.5966 kWh`, heating COP `2.0469` to `2.0277`),
+  `month_boundary_billing_3600s` (heating `758.8471` to `760.4191 kWh`, duct
+  loss `200.2994` to `153.2807 kWh`, gross and net `361.1697` to `361.8057
+  kWh`, heating COP `21.9906` to `21.6374`), `weather_wrap_900s` (heating
+  `299.9084` to `300.2523 kWh`, duct loss `66.4546` to `46.0861 kWh`, gross
+  and net `235.9341` to `237.8155 kWh`, heating COP `1.7513` to `1.7316`),
+  and `full_year_900s_dst` under `-F dst` (heating `10416.5133` to
+  `10446.5415 kWh`, cooling `577.2387` to `581.1283 kWh`, duct loss
+  `2200.3626` to `1531.3943 kWh`, gross and net `11281.3761` to `11347.8348
+  kWh`, heating COP `2.0024` to `1.9826`, cooling COP `2.6960` to `2.6696`,
+  seasonal EER `9.1990` to `9.1089`, comfort `8665.5` to `8660.75 h`, unmet
+  `94.5` to `99.25 h`).
+
+  All 13 Rust OCHRE parity fixtures pass: `resstock_bldg0112631_24h` recorded
+  HVAC energy moves `57.1752` to `55.3275 kWh` (two-sided 2 percent lock
+  against the unchanged OCHRE side; peak HVAC power `0.9207 kW` and water
+  heating `13.3640 kWh` unchanged), and `cz4a_ashp_hpwh_active` unconditioned
+  attic MAE moves `1.251` to `1.541979 C` under a two-sided 2 percent
+  `RecordedAbsoluteMae` lock. In the Python OCHRE suite (62 passed, 10 strict
+  xfails across `-m ochre`), the 24 h HARES heating record moves `21.8109` to
+  `22.0459 kWh` and total `43.2183` to `43.4534 kWh` (water heating `11.3668
+  kWh` unchanged), and the 48 h trace moves `20.4142` to `20.6495 kWh`
+  heating, `2.1927` to `2.1901 C` worst 6 h, `0.4461` to `0.4450 C` mean,
+  `1.0684` to `1.0564 C` overnight worst, and `0.4235` to `0.4232 C`
+  overnight mean. The `cz4a_ashp_hpwh` diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) keeps its
+  pre-HVAC initial steps (`17.9895 C` zone 1, `-4.0088 C` zone 2) and moves
+  last-step `electrical_net_w` `2810.4949` to `2829.7959 W`. See
+  `docs/PHYSICS_DECISIONS.md` "Dynamic ducts resolve the return plenum,
+  airstream, duct zone, and mechanical imbalance" and "Duct distribution uses
+  four ordered tiers with a corrected static ASHRAE 152 fallback", and
+  `docs/alignment/DIVERGENCES.md` D-065 and D-066.
+
 - 2026-12-20: terrain- and height-corrected dynamic DOE-2 exterior convection,
   safeguarded-Newton exterior-skin balance, and full-column infiltration
   coupling. Outdoor opaque surfaces now evaluate live DOE-2 convection per step

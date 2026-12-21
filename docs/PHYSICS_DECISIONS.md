@@ -3883,8 +3883,12 @@ a heat-recovery core declares none.
 ventilation type: a 50/50 supply/exhaust fan with no heat-recovery core, so
 zero sensible and latent effectiveness (a supplied non-zero rating fails
 the build), no bypass and no defrost derating. It never inherits the HRV
-type's 70% default recovery. Exhaust-only, supply-only, whole-house and
-unrecognized fan types keep their existing unbalanced resolution.
+type's 70% default recovery. Exhaust-only, whole-house and unrecognized fan
+types keep their existing unbalanced resolution. Supply-only fan types
+(including central fan integrated supply) resolve to the dedicated coreless
+`SupplyFan` type with supply-side fan power, zero sensible and latent
+recovery, no bypass, and no defrost derating; a supplied non-zero recovery
+rating fails the build there too.
 
 Out of scope for this change, recorded as follow-ups: supply-fan waste-heat
 injection to the zone thermal port, multi-fan flow-weighted aggregation, and
@@ -3904,7 +3908,7 @@ three config fields `bypass_temp_min_c`, `bypass_temp_max_c` and
 disabled. An incomplete triple fails closed at init naming every missing
 field, a non-finite value fails naming the field and value, an inverted
 outdoor band fails naming both bounds, and any bypass field on a coreless
-`ExhaustFan` or `Balanced` unit fails naming the unit and type. The old
+`ExhaustFan`, `SupplyFan`, or `Balanced` unit fails naming the unit and type. The old
 `18..24 °C` default silently actuated a bypass damper on every HPXML
 HRV/ERV, zeroing recovery and cutting supply-fan power even when outdoor
 air was warmer than the zone or the zone already wanted heat.
@@ -3936,8 +3940,9 @@ economizer bypass is opt-in (`EconomizerFlag = false` with no
 `DifferentialDryBulbAndEnthalpy` control gates on outdoor enthalpy.
 
 `resolved_parameters()` reports `bypass_configured` only for heat-recovery
-units (`Hrv` and `Erv`, omitting it on coreless `ExhaustFan` and `Balanced`
-units) and reports the three thresholds in Celsius only when configured.
+units (`Hrv` and `Erv`, omitting it on coreless `ExhaustFan`, `SupplyFan`,
+and `Balanced` units) and reports the three thresholds in Celsius only when
+configured.
 `VentilationCheckpoint` is unchanged: the bypass is configuration, not state.
 
 Source: EnergyPlus `HVACStandAloneERV.cc` and `MixedAir.cc` economizer
@@ -4057,7 +4062,7 @@ economizer fixtures. The ten moving slab-bearing golden manifests are
 re-captured; `resstock_2025_fleet` and `fleet_same_offset_300s` are
 bitwise identical. See `docs/alignment/DIVERGENCES.md` D-043 and D-018.
 
-## ASHRAE 152 DSE is the sole HPXML duct-leakage infiltration owner
+## HPXML duct leakage has one owner: the dynamic duct model or the static ASHRAE 152 fallback
 
 An HPXML duct system leaks air through two distinct paths, and HARES
 charges each one exactly once. The ASHRAE 152 duct distribution
@@ -4079,16 +4084,27 @@ aggregated HPXML `Percent` leakage into
 in `build_default_solvers`, so an HPXML-built dwelling paid the ASHRAE
 152 infiltration term twice on every HVAC-active step. That aggregation
 is removed: an HPXML-built dwelling leaves both dynamic fields at their
-`0.0` default and ASHRAE 152 DSE is the sole owner. This matches the
+`0.0` default. Historically that made static ASHRAE 152 DSE the sole owner;
+the current single-owner rule is dynamic-or-static, with the live coupled
+duct model owning duct leakage when geometry and direction are known and
+static ASHRAE 152 DSE owning it otherwise. This matches the
 vendored OCHRE reference (`ochre/utils/equipment.py` applies DSE only;
 its envelope model carries no dynamic duct-leakage infiltration) and
 OpenStudio-HPXML, which treats detailed EMS dynamic ducts and static DSE
 as mutually exclusive rather than combining them.
 
 The two dynamic fields remain public and functional for a standalone,
-non-DSE `ThermalSolver` caller that models ducts itself. Their
-`duct_leakage_infiltration_m3_s` interaction is evaluated in the IP units
-for which ASHRAE 152 defines its empirical equation. The expression is not
+non-DSE `ThermalSolver` caller that models ducts itself. An HPXML dwelling
+with complete duct geometry and a known mechanical-flow direction now uses
+the live coupled duct model (`duct_model.rs`) for duct leakage,
+conduction, and mechanical-imbalance infiltration; the static ASHRAE 152 DSE
+path remains the fallback when dynamic geometry is incomplete or the
+mechanical direction is unknown. In both cases an HPXML-built dwelling keeps
+`ThermalSolverConfig::{supply_duct_leakage_m3_s, return_duct_leakage_m3_s}`
+at `0.0`, so the envelope solver never charges the same leakage a second
+time. The envelope solver's `duct_leakage_infiltration_m3_s` interaction is
+evaluated in the IP units for which ASHRAE 152 defines its empirical
+equation. The expression is not
 unit-scale invariant (`1.5 * 0.67 = 1.005`, not `1.0`), so direct SI
 evaluation would not reproduce the standard: the function converts the
 house volume to `ft^3` and the leakage flows to `CFM`, evaluates the three
@@ -4950,7 +4966,14 @@ the `(1 - dse)` share of gross equipment output to the duct zone under
 `ThermalCategory::DuctLoss`. With available capacity, fan-free heating
 closes the solved post-DSE sensible demand exactly, and a heat-pump
 backup residual subtracts blower heat before filling the remaining
-demand. Other fan-powered heating retains that heat. On cooling the
+demand. Other fan-powered heating retains that heat. When the live dynamic
+duct model is active, `pre_dse_capacity_w` returns the served-zone demand
+unchanged and the static DSE pre-division is never applied: the equipment
+inverts the signed served-zone demand through the coupled duct forward
+model itself, including return-plenum conduction, leakage, and mechanical
+imbalance, so the physical duct losses and regain are solved once. The
+static `AlreadyModeled` and `Credit` tiers keep the pre-DSE inversion
+contract described here. On cooling the
 inverted pre-DSE net-sensible request is further inverted through coil
 `SHR`, economizer credit, and fan heat as described below; after routing,
 the served zone's net sensible delivery closes the original demand.
@@ -5780,3 +5803,206 @@ rounds, median head/base ratios) measures
 `single_building/30_day` `1.1289` (`388.6` to `435.8 ms`), and
 `single_building/1_year` `1.1380` (`4.332` to `4.926 s`), all within the 20
 percent release ceiling. See `docs/alignment/DIVERGENCES.md` D-064.
+
+## Dynamic ducts resolve the return plenum, airstream, duct zone, and mechanical imbalance
+
+`crates/hares-physics/src/duct_model.rs` implements one zero-allocation
+coupled forward and inverse duct model shared by cooling and heating
+equipment. For a prepared stage with full-on dry-air mass flow `m_on`,
+supply and return conductances `UA_s` and `UA_r`, and leakage fractions
+`f_s` and `f_r`, preparation validates the geometry and evaluates the two
+duct effectiveness exponentials exactly once:
+`B_s = exp(-UA_s / (m_on * cp))`, `B_r = exp(-UA_r / (m_on * cp))`, and
+`k = B_s - f_s`. A stage whose `k` is not strictly positive, whose
+conductance or flow is non-finite, or whose leakage leaves `[0, 1)` fails
+closed with a typed error.
+
+The on-cycle forward model couples the upstream return plenum, the supply
+airstream, and the unconditioned duct zone. With
+`delta = T_dz - T_in` and full-on signed airstream heat `Q_on` (coil,
+blower, in-series emergency resistance, and active resistive defrost
+terms), the return-plenum rise is
+`delta_T_rp = ((1 - B_r) + f_r) * delta` and the supply-air state is
+`T_sa = T_in + delta_T_rp + Q_on / (m_on * cp)`. The supply conduction
+coefficient is
+`C_conduction = m_on * cp * ((1 - B_s) + k * ((1 - B_r) + f_r)) * delta`,
+and the duct-zone on-cycle gain is
+`DZ_on = (1 - B_s + f_s) * m_on * cp * (T_sa - T_dz) + (1 - B_r) * m_on * cp * (T_in - T_dz)`.
+The exact sensible identity
+`A_on + DZ_on = Q_on + (f_r - f_s) * m_on * cp * delta` closes to better
+than `1e-12 W` across balanced, supply-only, exhaust-only, duct-pressurized,
+and duct-depressurized regimes. Latent heat is
+`Q_air_latent = (1 - f_s) * G_l(plr)` for the served zone and
+`DZ_latent = f_s * (G_l(plr) + r * m_on * h_fg * (W_in - W_dz))` for the
+duct zone, with the corresponding moisture flow dividing by `h_fg` so the
+humidity port conserves water exactly.
+
+Part-load composition separates the average airstream output from fan
+runtime. The fan runtime fraction is `r = clamp(plr / plf(plr), 0, 1)`,
+while the average sensible airstream is
+`Q_air_sensible = k * G_s(plr) + r * C_conduction` and the duct-zone gain
+is `DZ_sensible = r * DZ_on`. Mechanical ventilation and duct leakage share
+one general imbalance composition: for a fan-off infiltration flow `Q_inf`
+and baseline supply and exhaust flows `(S0, E0)`, adding the duct imbalance
+`x = r * K` to the supply or exhaust leg gives
+`delta_q(r) = (F - F0) + Q_inf^2 / (Q_inf + I) - Q_inf^2 / (Q_inf + I0)`,
+with `F = max(S, E)`, `I = |S - E|`, and the `Q_inf == 0` limit handled
+explicitly. The outdoor sensible and moisture load
+`rho_out * delta_q(r) * cp * (T_out - T_in)` and
+`rho_out * delta_q(r) * (W_out - W_in)` reaches the conditioned zone, and
+direct interzone mixing is linear in `r`. Outdoor makeup reaches a
+depressurized duct zone (`f_r > f_s`) and is zero for a pressurized duct
+zone (`f_s > f_r`), the direction-aware First-Law choice recorded as D-066
+in [DIVERGENCES.md](alignment/DIVERGENCES.md).
+
+The inverse solver is unified behind the same committing forward function.
+When `plr == rtf` and the mechanical baseline is balanced, it solves the
+quadratic
+`K * (A + B_out * K) * r^2 + (A * Q_inf - K * Z) * r - Z * Q_inf = 0`
+with explicit `K == 0`, `B_out == 0`, `Q_inf == 0`, and linear-degeneracy
+handling, numerically stable Citardauq roots, a forward residual check, the
+smallest admissible root in `[0, 1]`, and the concave stationary peak
+`r_star = (Q_inf / K) * (sqrt(B_out * K / (A + B_out * K)) - 1)` when it
+lies in `(0, 1)`. With `PLF != 1.0` or an unbalanced baseline `(S0, E0)`,
+the solver partitions `[0, 1]` at the PLF clamp bounds, capacity caps, the
+mechanical-imbalance crossover `x = I0`, and model critical points, then
+uses deterministic zero-allocation closed-form or bracketed roots with a
+final forward residual check. Cold-snap negative delivery fails closed to
+an affine emergency-resistance backup: with `k > 0`, the heater runs the
+heat pump at full PLR and its resolved runtime fraction, then computes
+`Q_er_req = (Z - Q_cond(Q_hp + Q_fan, full PLR)) / (B_s - f_s)` clamped to
+`[0, Q_er_max]`, holding off when even the maximum backup leaves net
+delivery non-positive. The backup equation includes `defrost_resistive_thermal_w`
+and `continuous_defrost_thermal_w` while preserving
+`defrost_power_capacity_w` for compressor power, and is continuous at
+`Q_er_req == 0`. Cooling composes per-stage airflow and cubic blower power
+through stack-allocated `IdealStageEvaluation` values, reuses the existing
+`ideal_stage_cache` without duplicating coil or psychrometric solves, and
+never pre-divides the served demand by a static DSE while dynamic ducts are
+active. `IdealStageCacheKey` is unchanged. When a single-airstream heating
+or cooling request exceeds the reachable delivery, equipment commits the best
+reachable operating point rather than defaulting to full runtime. This
+includes interior peaks caused by duct-driven infiltration and
+caller-supplied PLF curves. Supplemental resistance instead follows the
+full-on affine backup rule above.
+
+The live context crosses the equipment boundary as a `Copy`
+`DuctStepContext`. `MechanicalVentilationParams` carries a config-only
+`MechanicalVentilationDirection` derived from `VentilationConfig`
+(`resolved_mechanical_direction`, with `Unknown` for raw unbalanced
+configurations without a declared ventilation type); the field is never
+checkpointed and `THERMAL_SNAPSHOT_SCHEMA_VERSION` stays `5`.
+`ThermalSolver::last_prepared_duct_step_context` returns the prepared
+context and `Equipment::set_duct_step_context` forwards it to every HVAC
+wrapper. `step_pipeline.rs` injects it at all prepare and re-prepare sites
+before ideal evaluation, including the first post-restore step, and a
+dynamic unit that is evaluated without a received context fails closed
+with a typed error rather than silently assuming a default airflow. A
+restored unit clears its context until the next prepare.
+
+`CHECKPOINT_VERSION` stays `36`, the per-equipment HVAC checkpoint versions
+stay unchanged (`BASEBOARD` `4`, `FURNACE` `5`, `BOILER` `6`, `AC` `8`,
+`HEATER` `9`, `IDEAL_HVAC` `4`), `THERMAL_SNAPSHOT_SCHEMA_VERSION` stays `5`,
+`HARESFS\0 ENVELOPE_VERSION` stays `3`, and `EnvironmentState` is unchanged.
+All evaluation uses stack
+storage and deterministic `libm` transcendentals, so the hot step performs
+no heap allocation. `tk::DUCT_INFILTRATION_W` is an additive internal
+telemetry channel for the served-zone infiltration load and never becomes
+an output column.
+
+Measured impact and golden recapture: ten of twelve `frame_golden`
+manifests move and are re-captured with `git_dirty=false`; the hydronic
+`fleet_same_offset_300s` stays bitwise identical, and `resstock_2025_fleet`
+stays bitwise identical because only its no-duct home contributes to the
+aggregate while the other two homes, including the dynamic-duct crawlspace
+home, are degraded and excluded by the fleet health policy. Exact movements
+are in [python.md](python.md) under "Numeric changes". The 24 h and 48 h
+OCHRE records, the `resstock_bldg0112631_24h` recorded HVAC energy, and the
+`cz4a_ashp_hpwh_active` unconditioned attic MAE residual record are
+re-measured in D-065.
+
+Pinning tests: `crates/hares-physics/src/duct_model.rs` (First-Law
+closure across all five imbalance regimes, direction-aware makeup,
+PLR/RTF separation, unbalanced mechanical breakpoint, zero-infiltration
+and stationary-peak cases, exact inverse round trips, negative-delivery
+cold-snap closure and continuity, and fail-closed validation),
+`crates/hares-physics/tests/duct_model_zero_alloc.rs`,
+`crates/hares-core/tests/duct_step_context_plumbing.rs`,
+`crates/hares-core/tests/duct_leakage_percent.rs`,
+`crates/hares-core/tests/ducted_ideal_capacity.rs`,
+`crates/hares-core/tests/equipment_zone_resolution.rs`,
+`crates/hares-core/tests/whole_step_allocation.rs`, and the equipment
+unit tests in `duct_distribution.rs`, `air_conditioner.rs`,
+`heat_pump/heater.rs`, and `furnace.rs`.
+
+## Duct distribution uses four ordered tiers with a corrected static ASHRAE 152 fallback
+
+All four ducted HVAC families share
+`HvacEquipment::init_duct_distribution`. The precedence is:
+
+1. An explicit per-season `dse_heat` or `dse_cool` override on `DuctConfig`.
+   The served fraction is the clamped DSE, `DE = DSE`, and the `(1 - DSE)`
+   remainder is discarded outdoors with no modeled duct zone.
+2. The live dynamic duct model when one unconditioned duct zone is modeled
+   with complete geometry (supply and return summed UA, leakage fractions,
+   conditioned volume, and positive fan flow) and a known mechanical-flow
+   direction.
+3. The corrected static ASHRAE 152 split. With one modeled duct zone, the
+   `AlreadyModeled` policy caps the served share at the clamped `DE` from
+   `DSE_no_regain`, sends `1 - DE` to the duct zone under
+   `ThermalCategory::DuctLoss`, and discards any remaining share outdoors;
+   return-dominant outcomes whose empirical DSE exceeds `DE` are capped
+   conservatively rather than rejected. With an unmodeled or multi-location
+   duct zone, the `Credit` policy serves the bitwise `calculate_dse` result
+   with no modeled duct zone; direct callers with exterior-wall ducts and a
+   modeled `duct_zone_id` take `AlreadyModeled`. This removes the previous double credit of thermal regain (D-065 in
+   [DIVERGENCES.md](alignment/DIVERGENCES.md)).
+4. Unity `1.0` for conditioned-space ducts or absent ducts.
+
+HPXML ducts carry summed per-duct conductance from
+`<DuctEffectiveRValue>` (parsing in `building.rs`, aggregation and fallback
+in `resolve_hvac.rs`), converted from IP to SI and validated finite and
+positive. The resolver accumulates exact `area / R_eff` per duct rather
+than an area-weighted mean R, keeps an explicit `Some(0.0)` leakage
+distinct from absent `None`, and carries the complete geometry through
+`autosize.rs`'s `duct_keys` allowlist so a capacity rebuild does not drop
+dynamic duct fields. When ducts span more than one distinct unconditioned
+zone, the resolver emits a structured warning naming the locations and
+falls back to static ASHRAE 152 `Credit` with `duct_zone_id: None` rather
+than assigning combined losses to the first zone. If a dynamic unit's
+prepared context has `Unknown` direction, the unit logs a once-per-unit
+warning and uses its corrected static fallback. The resolver carries the
+resolved site latitude and longitude onto `DuctConfig` and through the
+autosize `duct_keys` allowlist, so the static ASHRAE 152 climate-station
+lookup uses the dwelling's site rather than legacy default coordinates;
+standalone configs with no site keep the legacy default. `GasFurnace` passes
+its configured stage count plus low-stage capacity and airflow into the
+shared initializer, while `ElectricFurnace` passes its configured stage count
+with no low-stage capacity or airflow (the initializer substitutes the
+high-speed values when selecting the multi-speed static factors).
+
+Dynamic ducted heating declares humidity ports by passing
+`self.hvac.dynamic_ducts_active()` as `rebuild_thermal_ports`'s
+`needs_humidity` flag, so served-zone and duct-zone moisture transport
+reaches the humidity solver. The dead
+`seasonal_multiplier` helper and the fictional table tests were deleted
+from `ashrae152.rs`; the normative `Credit` wrapper remains bitwise
+compatible with `calculate_dse`. Served delivery stays under the
+equipment's `ThermalCategory::HvacHeating` or `HvacCooling`, the duct zone
+receives only its pure physical gain under `ThermalCategory::DuctLoss`,
+and `tk::DUCT_LOSS_W` reports pre-duct airstream output minus net conditioned
+delivery (including duct-induced infiltration and interzone mixing) beside the
+additive internal `tk::DUCT_INFILTRATION_W`, which separately reports the
+infiltration component.
+
+Pinning tests: `crates/hares-physics/src/ashrae152.rs` (bitwise `Credit`,
+`AlreadyModeled` conservative cap and non-positive-DE rejection, and removed
+multiplier),
+`crates/hares-equipment/src/hvac/duct_distribution.rs` (all four tiers,
+dynamic context fail-closed and unknown-direction fallback, humidity ports,
+and `DUCT_INFILTRATION_W`), `crates/hares-input/src/hpxml/resolve_hvac.rs`
+(`<DuctEffectiveRValue>` parsing, summed UA, explicit-zero leakage,
+multi-location warning and fallback, autosize rebuild preservation),
+`crates/hares-core/src/dwelling/autosize.rs`, and the assembled HPXML
+integration tests in `crates/hares-core/tests/ducted_ideal_capacity.rs`,
+`duct_leakage_percent.rs`, and `equipment_zone_resolution.rs`.

@@ -624,6 +624,17 @@ pub struct HvacEquipment {
     /// duplicated here: it is derived on demand from
     /// `thermostat_fsm.configured_hysteresis_c()`.
     pub(crate) controller: HvacControllerMetadata,
+    /// The thermal solver's live per-step duct airflow context, pushed before
+    /// ideal-capacity evaluation. `Copy` and transient: never checkpointed,
+    /// recomputed by every prepare.
+    pub duct_step_context: hares_physics::duct_model::DuctStepContext,
+    /// Whether a duct step context has been injected for this step. Transient;
+    /// a dynamic-duct unit fails closed until the thermal solver pushes one.
+    pub(crate) duct_step_context_received: bool,
+    /// Resolved duct distribution tier and dynamic model state.
+    pub(crate) duct_distribution: super::duct_distribution::DuctDistributionState,
+    /// One-shot diagnostic latch for the unknown-direction static fallback.
+    pub(crate) dynamic_duct_direction_warned: OneShotFlag,
 }
 
 impl HvacConfig {
@@ -733,6 +744,12 @@ impl HvacEquipment {
                 .apply_configured_hysteresis_c(candidate.deadband_precision_c());
         }
         Ok(true)
+    }
+
+    /// Stores the thermal solver's live per-step duct airflow context.
+    pub fn set_duct_step_context(&mut self, ctx: hares_physics::duct_model::DuctStepContext) {
+        self.duct_step_context = ctx;
+        self.duct_step_context_received = true;
     }
 
     /// The cooling capacity fractions (`cap[i] / cap[last]`), read by the
@@ -855,6 +872,10 @@ impl HvacEquipment {
             hvac_is_backup: false,
             force_ideal_capacity: false,
             controller: HvacControllerMetadata::default(),
+            duct_step_context: hares_physics::duct_model::DuctStepContext::default(),
+            duct_step_context_received: false,
+            duct_distribution: super::duct_distribution::DuctDistributionState::Legacy,
+            dynamic_duct_direction_warned: OneShotFlag::new(),
         }
     }
 

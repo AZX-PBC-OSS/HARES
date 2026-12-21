@@ -3,11 +3,12 @@
 //! The fixtures declare their duct leakage through HPXML `Percent` and
 //! `CFM25` measurements. This suite drives the real `Dwelling` entry point
 //! and pins the single-owner contract: the parser keeps the declared leakage,
-//! the ASHRAE 152 duct distribution efficiency the HVAC equipment applies is
-//! materially lower than a lower-leakage control, and the thermal solver's
-//! standalone duct-leakage infiltration fields stay zero because DSE already
-//! folds the leakage into its load factor. A synthetic `ThermalSolver` case
-//! pins the standalone, non-DSE path's IP-consistent superposition ratio.
+//! the effective duct distribution the HVAC equipment applies is materially
+//! lower than a lower-leakage control, and the thermal solver's standalone
+//! duct-leakage infiltration fields stay zero because HPXML duct leakage
+//! travels through the equipment duct distribution model. A synthetic
+//! `ThermalSolver` case pins the standalone non-DSE path's IP-consistent
+//! superposition ratio.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -172,7 +173,7 @@ fn observed_duct_dse(dwelling: &mut Dwelling, steps: usize) -> f64 {
 
 /// The parser stores the fixture's HPXML `Percent` duct leakage verbatim
 /// while the thermal solver's standalone duct-leakage infiltration fields
-/// stay zero: the ASHRAE 152 DSE path is the sole HPXML owner.
+/// stay zero: the equipment duct distribution model is the sole HPXML owner.
 #[test]
 fn resstock_percent_duct_leakage_stays_out_of_dynamic_infiltration() {
     let dwelling = build(&fixture_dir().join("building.xml"));
@@ -203,8 +204,9 @@ fn resstock_percent_duct_leakage_stays_out_of_dynamic_infiltration() {
 }
 
 /// A control copy of the fixture with 100 times less leakage: the pre-fix
-/// under-count. The true fixture must apply a materially lower ASHRAE 152
-/// DSE than the control, because duct leakage is a distribution loss.
+/// under-count. The true fixture must deliver a materially lower duct
+/// distribution efficiency than the control, because duct leakage is a
+/// distribution loss.
 #[test]
 fn resstock_duct_leakage_lowers_dse_against_negligible_leakage_control() {
     let xml = std::fs::read_to_string(fixture_dir().join("building.xml"))
@@ -256,19 +258,22 @@ fn split_crawlspace_supply(xml: &str) -> String {
     let block = &xml[open..close];
     let split = "<Ducts><SystemIdentifier id='Ducts1a'/><DuctType>supply</DuctType>\
          <DuctInsulationRValue>6.0</DuctInsulationRValue>\
+         <DuctEffectiveRValue dataSource='software'>5.6152</DuctEffectiveRValue>\
          <DuctLocation>crawlspace - vented</DuctLocation>\
          <DuctSurfaceArea>206.307</DuctSurfaceArea></Ducts>\
          <Ducts><SystemIdentifier id='Ducts1b'/><DuctType>supply</DuctType>\
          <DuctInsulationRValue>6.0</DuctInsulationRValue>\
+         <DuctEffectiveRValue dataSource='software'>5.6152</DuctEffectiveRValue>\
          <DuctLocation>crawlspace - vented</DuctLocation>\
          <DuctSurfaceArea>137.538</DuctSurfaceArea></Ducts>";
     xml.replacen(block, split, 1)
 }
 
 /// A 60/40 split of the fixture's single crawlspace supply duct and the
-/// unsplit control resolve to the same ASHRAE 152 DSE while both leave the
-/// standalone dynamic duct-leakage fields at zero: the parsed shares conserve
-/// the measurement instead of double-counting it on every same-side sibling.
+/// unsplit control resolve to the same duct distribution efficiency while both
+/// leave the standalone dynamic duct-leakage fields at zero: the parsed shares
+/// conserve the measurement instead of double-counting it on every same-side
+/// sibling.
 #[test]
 fn split_crawlspace_supply_conserves_dse() {
     let xml = std::fs::read_to_string(fixture_dir().join("building.xml"))
@@ -309,8 +314,8 @@ fn split_crawlspace_supply_conserves_dse() {
     let split_dse = observed_duct_dse(&mut split, 1440);
     assert!(
         approx_eq(split_dse, unsplit_dse, 1e-9),
-        "the split and unsplit configurations must produce the same ASHRAE 152 \
-         DSE: split {split_dse} vs unsplit {unsplit_dse}"
+        "the split and unsplit configurations must produce the same duct \
+         distribution efficiency: split {split_dse} vs unsplit {unsplit_dse}"
     );
 }
 

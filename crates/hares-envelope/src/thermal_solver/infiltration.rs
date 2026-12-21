@@ -1262,6 +1262,7 @@ mod tests {
                 zone_flow_m3_s: HashMap::new(),
                 flow_schedule_col: None,
                 flow_models: Vec::new(),
+                ..Default::default()
             },
             ..ThermalSolverConfig::new(ZoneId(1))
         };
@@ -1369,6 +1370,7 @@ mod tests {
                 zone_flow_m3_s: HashMap::new(),
                 flow_schedule_col: None,
                 flow_models: Vec::new(),
+                ..Default::default()
             },
             ..ThermalSolverConfig::new(ZoneId(1))
         };
@@ -1432,6 +1434,7 @@ mod tests {
                 zone_flow_m3_s: HashMap::new(),
                 flow_schedule_col: None,
                 flow_models: Vec::new(),
+                ..Default::default()
             },
             ..ThermalSolverConfig::new(ZoneId(1))
         };

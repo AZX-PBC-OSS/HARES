@@ -704,6 +704,14 @@ fn ducts_outside_conditioned_space_resolve_when_site_data_present() {
             .and_then(|v| v.as_f64()),
         Some(-105.0),
     );
+    let typed = furnace
+        .typed_config
+        .as_ref()
+        .expect("the resolved furnace carries its typed config")
+        .typed::<hares_equipment::hvac::heating_config::GasFurnaceConfig>()
+        .expect("the furnace config deserializes");
+    assert_eq!(typed.ducts.duct_latitude_deg, Some(40.0));
+    assert_eq!(typed.ducts.duct_longitude_deg, Some(-105.0));
 }
 
 // --- Ticket 085: missing HeatingCapacity triggers autosizing flag, not silent drop -----

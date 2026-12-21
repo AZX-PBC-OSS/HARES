@@ -64,6 +64,44 @@ enum InterlockDispatchCapture {
     Standalone,
 }
 
+/// Prepares the thermal solver's inputs and pushes the freshly prepared live
+/// duct airflow context to every equipment model before ideal-capacity
+/// evaluation. A ventilation fan's read-only preview aligns only the exposed
+/// duct baseline with this step's control and environment, leaving the legacy
+/// envelope inputs unchanged; the solver captures the indoor zone's fan-off
+/// infiltration and directional mechanical baseline.
+/// The equipment hook is a no-op for equipment that does not model ducts.
+/// Zero allocation: the context is `Copy` and the loops reuse the equipment
+/// slice.
+fn prepare_thermal_inputs_and_sync_ducts(
+    thermal_solver: &mut hares_envelope::ThermalSolver,
+    ports: &hares_types::PortSlots,
+    env: &hares_types::EnvironmentState,
+    equipment_models: &mut [Box<dyn hares_equipment::Equipment>],
+    control: AirflowControl,
+) -> Result<()> {
+    let mut duct_flow_m3_s = None;
+    for equipment in equipment_models.iter() {
+        if let Some(flow) = equipment.preview_effective_ventilation_flow_m3_s(env) {
+            duct_flow_m3_s = Some(flow?);
+            // The solver builder selects the first ventilation spec, so the
+            // exposed duct baseline must use that same fan.
+            break;
+        }
+    }
+    thermal_solver.prepare_inputs_with_control_and_duct_flow(
+        ports,
+        env,
+        control,
+        duct_flow_m3_s,
+    )?;
+    let context = thermal_solver.last_prepared_duct_step_context();
+    for equipment in equipment_models {
+        equipment.set_duct_step_context(context);
+    }
+    Ok(())
+}
+
 /// Whether a post-solver actor request addresses an indoor HVAC unit through
 /// the same name or end-use routing the dispatcher will apply.
 fn request_targets_indoor_hvac(d: &Dwelling, request: &DispatchRequest) -> bool {
@@ -825,8 +863,25 @@ impl StepPipeline {
         // the opt-out policy's delivery telemetry alive, but skip the work
         // only when no natural-ventilation policy exists at all.
         let nv_configured = d.thermal_solver.config().natural_ventilation.is_some();
+        let preview_calls = nv_closes || (cfg!(feature = "observe") && nv_configured);
+        if preview_calls {
+            // Dynamic-duct previews need this step's open-window airflow, not
+            // the previous step's context. Prepare before the call decision;
+            // a calling unit is re-prepared below with its windows closed.
+            prepare_thermal_inputs_and_sync_ducts(
+                &mut d.thermal_solver,
+                &d.ports,
+                &d.latest_env,
+                &mut d.equipment,
+                AirflowControl {
+                    close_windows_for_hvac: false,
+                    hvac_delivery_call: false,
+                    actual_dehumidifier_active: None,
+                },
+            )?;
+        }
         let mut direct_call_1c = false;
-        if nv_closes || (cfg!(feature = "observe") && nv_configured) {
+        if preview_calls {
             for &idx in &d.roster.equipment_execution_order {
                 if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
                     // Sequential members are ideal-capacity driven. Their
@@ -854,15 +909,19 @@ impl StepPipeline {
         let mut close_windows = nv_closes && direct_call_1c;
         d.step_close_windows_for_hvac = close_windows;
         d.step_hvac_delivery_call = direct_call_1c;
-        d.thermal_solver.prepare_inputs_with_control(
-            &d.ports,
-            &d.latest_env,
-            AirflowControl {
-                close_windows_for_hvac: close_windows,
-                hvac_delivery_call: direct_call_1c,
-                actual_dehumidifier_active: None,
-            },
-        )?;
+        if !preview_calls || direct_call_1c {
+            prepare_thermal_inputs_and_sync_ducts(
+                &mut d.thermal_solver,
+                &d.ports,
+                &d.latest_env,
+                &mut d.equipment,
+                AirflowControl {
+                    close_windows_for_hvac: close_windows,
+                    hvac_delivery_call: direct_call_1c,
+                    actual_dehumidifier_active: None,
+                },
+            )?;
+        }
 
         // Steps 1e to 1f: phase-ordered actor execution driven by the scheduler's
         // plan (explicit phase registration, within-phase priority ordering),
@@ -949,9 +1008,11 @@ impl StepPipeline {
                         close_windows = true;
                         d.step_close_windows_for_hvac = true;
                         d.step_hvac_delivery_call = true;
-                        d.thermal_solver.prepare_inputs_with_control(
+                        prepare_thermal_inputs_and_sync_ducts(
+                            &mut d.thermal_solver,
                             &d.ports,
                             &d.latest_env,
+                            &mut d.equipment,
                             AirflowControl {
                                 close_windows_for_hvac: true,
                                 hvac_delivery_call: true,
@@ -1296,9 +1357,11 @@ impl StepPipeline {
         if !final_close && close_windows {
             // An actor forced the only calling unit off: evaluate the open
             // solve to see whether an ideal-only unit still delivers.
-            d.thermal_solver.prepare_inputs_with_control(
+            prepare_thermal_inputs_and_sync_ducts(
+                &mut d.thermal_solver,
                 &d.ports,
                 &d.latest_env,
+                &mut d.equipment,
                 AirflowControl {
                     close_windows_for_hvac: false,
                     hvac_delivery_call: false,
@@ -1337,9 +1400,11 @@ impl StepPipeline {
         if final_close != prepared_close || any_ideal_target_changed {
             // The final state or the ideal target changed: size the ideal
             // solve against the corrected window state.
-            d.thermal_solver.prepare_inputs_with_control(
+            prepare_thermal_inputs_and_sync_ducts(
+                &mut d.thermal_solver,
                 &d.ports,
                 &d.latest_env,
+                &mut d.equipment,
                 AirflowControl {
                     close_windows_for_hvac: final_close,
                     hvac_delivery_call: final_close,
@@ -1362,9 +1427,11 @@ impl StepPipeline {
                 )
             {
                 final_close = true;
-                d.thermal_solver.prepare_inputs_with_control(
+                prepare_thermal_inputs_and_sync_ducts(
+                    &mut d.thermal_solver,
                     &d.ports,
                     &d.latest_env,
+                    &mut d.equipment,
                     AirflowControl {
                         close_windows_for_hvac: true,
                         hvac_delivery_call: true,

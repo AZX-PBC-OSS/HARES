@@ -129,13 +129,15 @@ divergence moves. The recorded anchors live in the `fixture_rule` table in
 The same fixture locks its HVAC energy and peak power the same way. Its
 HPXML declares an inverted 72 F / 68 F pair: OCHRE separates the pair by its
 fixed `1.0 C` minimum (`20.611 / 21.611 C`) while OpenStudio-HPXML and HARES
-reconcile it to the exact midpoint (`21.111 / 21.111 C`), so the reference's
-HVAC energy and peak power sit below HARES' over the window (see
-`docs/alignment/DIVERGENCES.md` D-052). The two-sided
-locks hold each side within `2.0 %` of its recorded value independently,
-keeping the divergence visible rather than hiding it behind a loose band. The
-conditioned-zone MAE stays under its `0.63 C` fixture rule, and the fixture
-runs with no step-0 cooling and no simultaneous heating and cooling.
+reconcile it to the exact midpoint (`21.111 / 21.111 C`), and OCHRE credits
+duct thermal regain twice while HARES's dynamic duct model moves the physical
+heat through the crawlspace duct zone (see `docs/alignment/DIVERGENCES.md`
+D-052, D-064, and D-065), so the reference's HVAC energy and peak power sit below
+HARES' over the window. The two-sided locks hold each side within `2.0 %` of
+its recorded value independently, keeping the divergence visible rather than
+hiding it behind a loose band. The conditioned-zone MAE stays under its
+`0.63 C` fixture rule, and the fixture runs with no step-0 cooling and no
+simultaneous heating and cooling.
 
 ## Unsupported surfaces
 

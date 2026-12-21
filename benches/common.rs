@@ -24,6 +24,8 @@ use hares_types::{
 
 #[path = "../tests/support/day_schedule_csv.rs"]
 mod day_schedule_csv;
+#[path = "../tests/support/ducted_hpxml.rs"]
+mod ducted_hpxml;
 #[path = "../tests/support/fixture_start.rs"]
 mod fixture_start;
 
@@ -112,6 +114,13 @@ fn write_schedule_csv_pattern(path: &PathBuf, days: usize, variant: usize) {
 }
 
 pub fn write_weather_epw(path: &PathBuf) {
+    write_weather_epw_at(path, 19.0);
+}
+
+/// Write an EPW at a constant dry-bulb temperature, for benchmark fixtures
+/// that need active heating or cooling rather than the neutral schedule
+/// weather above.
+pub fn write_weather_epw_at(path: &PathBuf, dry_bulb_c: f64) {
     use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Timelike};
 
     let mut lines = vec![
@@ -141,8 +150,8 @@ pub fn write_weather_epw(path: &PathBuf) {
             hour.to_string(),
             "0".to_string(),
             "A0A0A0A0*0*0*0*0*0*0*0*0*0*0".to_string(),
-            "19.0".to_string(),
-            "10.0".to_string(),
+            format!("{dry_bulb_c:.1}"),
+            format!("{:.1}", (dry_bulb_c - 5.0).min(10.0)),
             "50".to_string(),
             "101325".to_string(),
             "0".to_string(),
@@ -291,6 +300,89 @@ pub fn build_dwelling_config(
             None,
         ),
     }
+}
+
+/// The dynamic-duct benchmark fixture: a synthetic two-zone HPXML dwelling
+/// with explicit duct geometry and leakage (so the dwelling reaches
+/// `DuctDistributionState::Dynamic`) and cold winter weather that drives the
+/// heat pump to step actively.
+pub fn dynamic_duct_config(dir: &Path, duration: Duration) -> DwellingConfig {
+    let geometry = ducted_hpxml::DuctGeometry::first();
+    let hpxml = ducted_hpxml::synthetic_hpxml(&geometry, ducted_hpxml::cold_snap_heat_pump_plant());
+    let hpxml_path = dir.join("hares-bench-dynamic-duct.xml");
+    fs::write(&hpxml_path, hpxml).expect("failed to write dynamic duct HPXML fixture");
+    let schedule_path = numbered_path(dir, "hares-bench-dynamic-schedule", "csv");
+    fs::write(
+        &schedule_path,
+        day_schedule_csv::day_schedule_csv("Time,Dummy", &["0.0"]),
+    )
+    .expect("failed to write dynamic duct schedule");
+    let weather_path = numbered_path(dir, "hares-bench-dynamic-weather", "epw");
+    write_weather_epw_at(&weather_path, -5.0);
+
+    DwellingConfig {
+        hpxml: InputSource::Path(hpxml_path),
+        schedule: Some(InputSource::Path(schedule_path)),
+        weather: WeatherInput::Path(weather_path),
+        defaults: DefaultsSource::directory(repo_defaults_path()),
+        settings: DwellingSettings::new(
+            SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+                daylight_saving: hares_input::DaylightSavingMode::default(),
+                grid: Default::default(),
+                max_memory_rows: None,
+                scenario_seed: None,
+                schedule_diversity: Default::default(),
+                start_time: fixture_start::fixture_start(),
+                duration,
+                time_res: Duration::seconds(900),
+                reports: Vec::new(),
+                diagnostics: false,
+                metrics: false,
+                output_chunk_size: 1024,
+                setpoint_deadband_c: None,
+                master_seed: 0,
+                civil_timezone: None,
+                site_location: hares_input::SiteLocationOverride::default(),
+                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+                health_policy: hares_input::HealthPolicy::default(),
+                first_hour_interpolation: hares_input::FirstHour::default(),
+                weather_year: hares_input::WeatherYear::default(),
+                warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
+            },
+            None,
+            1,
+            None,
+        ),
+    }
+}
+
+/// Prove the dynamic-duct benchmark fixture reaches the live coupled duct
+/// model rather than a static or unity tier: step until the heat pump
+/// publishes a non-zero duct infiltration heat load.
+pub fn assert_dynamic_ducts_active(config: &DwellingConfig, max_steps: usize) {
+    let mut dwelling =
+        Dwelling::from_config(config.clone()).expect("dynamic duct benchmark dwelling builds");
+    for step in 0..max_steps {
+        dwelling.step().unwrap_or_else(|err| {
+            panic!("dynamic duct benchmark warm-up step {step} fails: {err}")
+        });
+        let observed = dwelling.equipment().iter().any(|equipment| {
+            equipment
+                .telemetry()
+                .get(hares_types::telemetry_keys::DUCT_INFILTRATION_W)
+                .is_some_and(|value| value.is_finite() && value.abs() > 1e-9)
+        });
+        if observed {
+            return;
+        }
+    }
+    panic!(
+        "dynamic duct benchmark fixture never published live duct infiltration over {max_steps} steps"
+    );
 }
 
 pub fn synthetic_toml(duration_s: i64, time_res_s: i64) -> String {

@@ -39,9 +39,10 @@ pub const EV_SOC_MAE_ABS_MAX: f64 = 0.01;
 
 /// A metric's tolerance band. `AbsoluteMae` bounds the mean absolute
 /// error of two equal-length series, `RelativePercent` bounds a single
-/// derived value's relative deviation, and `RecordedDivergence` locks a
+/// derived value's relative deviation, `RecordedDivergence` locks a
 /// documented, intentional divergence to a recorded pair rather than
-/// pretending the two sides agree.
+/// pretending the two sides agree, and `RecordedAbsoluteMae` applies the
+/// same two-sided drift discipline to a residual with no scalar pair.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ToleranceBand {
     AbsoluteMae {
@@ -61,6 +62,12 @@ pub enum ToleranceBand {
         recorded_reference: f64,
         max_drift_percent: f64,
     },
+    /// Two-sided drift lock for an absolute-MAE residual whose two input
+    /// series do not reduce to an independent actual/reference scalar pair.
+    RecordedAbsoluteMae {
+        recorded_mae: f64,
+        max_drift_percent: f64,
+    },
 }
 
 impl ToleranceBand {
@@ -72,6 +79,9 @@ impl ToleranceBand {
             Self::AbsoluteMae { max_abs } => max_abs,
             Self::RelativePercent { max_percent } => max_percent,
             Self::RecordedDivergence {
+                max_drift_percent, ..
+            }
+            | Self::RecordedAbsoluteMae {
                 max_drift_percent, ..
             } => max_drift_percent,
         }
@@ -86,12 +96,11 @@ pub struct MetricCheck {
     pub metric: &'static str,
     pub band: ToleranceBand,
     /// The observed deviation: the MAE for an absolute band, the relative
-    /// percent for a relative band, and the larger of the two sides'
-    /// recorded drifts for a recorded-divergence band.
+    /// percent for a relative band, and the recorded drift for either kind
+    /// of recorded band (the larger side's drift for a recorded pair).
     pub deviation: f64,
-    /// The observed `(actual, reference)` pair behind a
-    /// `RecordedDivergence` band, present exactly there so `summary_line`
-    /// can report both sides without losing data.
+    /// The observed values behind a recorded band, present for those bands
+    /// so `summary_line` can report the measurement and its record.
     pub recorded_pair: Option<(f64, f64)>,
     pub passed: bool,
 }
@@ -120,6 +129,21 @@ impl MetricCheck {
                 self.metric
             );
         }
+        if let (
+            ToleranceBand::RecordedAbsoluteMae {
+                recorded_mae,
+                max_drift_percent,
+            },
+            Some((measured, recorded)),
+        ) = (self.band, self.recorded_pair)
+        {
+            let drift = relative_percent_deviation(measured, recorded);
+            return format!(
+                "{status} {:<34} measured_mae={measured:.6} (recorded {recorded_mae:.6}, drift \
+                 {drift:.2}%; <= {max_drift_percent:.2}%)",
+                self.metric
+            );
+        }
         format!(
             "{status} {:<34} deviation={:.6} allowed={:.6} ({})",
             self.metric,
@@ -145,6 +169,13 @@ impl fmt::Display for ToleranceBand {
                 f,
                 "recorded divergence <= {max_drift_percent:.2}% (actual recorded \
                  {recorded_actual:.4}, reference recorded {recorded_reference:.4})"
+            ),
+            Self::RecordedAbsoluteMae {
+                recorded_mae,
+                max_drift_percent,
+            } => write!(
+                f,
+                "recorded absolute MAE <= {max_drift_percent:.2}% drift (recorded {recorded_mae:.6})"
             ),
         }
     }
@@ -187,6 +218,38 @@ pub fn check_relative_percent(
         band: ToleranceBand::RelativePercent { max_percent },
         deviation,
         recorded_pair: None,
+        passed,
+    }
+}
+
+/// Locks an absolute-MAE residual to its recorded value in either direction.
+/// This is for a documented divergence where the two series produce one
+/// residual rather than independent actual/reference scalar anchors.
+#[must_use]
+pub fn check_recorded_absolute_mae(
+    metric: &'static str,
+    actual: &[f64],
+    reference: &[f64],
+    recorded_mae: f64,
+    max_drift_percent: f64,
+) -> MetricCheck {
+    let measured_mae = mae(actual, reference);
+    let drift = relative_percent_deviation(measured_mae, recorded_mae);
+    let passed = measured_mae.is_finite()
+        && recorded_mae.is_finite()
+        && recorded_mae >= 0.0
+        && max_drift_percent.is_finite()
+        && max_drift_percent >= 0.0
+        && drift.is_finite()
+        && drift <= max_drift_percent;
+    MetricCheck {
+        metric,
+        band: ToleranceBand::RecordedAbsoluteMae {
+            recorded_mae,
+            max_drift_percent,
+        },
+        deviation: drift,
+        recorded_pair: Some((measured_mae, recorded_mae)),
         passed,
     }
 }
@@ -329,6 +392,34 @@ mod tests {
         );
         assert_eq!(relative_percent_deviation(0.5, 0.0), f64::INFINITY);
         assert!(!check_relative_percent("m", 0.5, 0.0, 100.0).passed);
+    }
+
+    #[test]
+    fn recorded_absolute_mae_locks_both_drift_directions() {
+        let actual = [1.0, 2.0, 3.0];
+        let reference = [1.0, 4.0, 3.0];
+        let recorded = 2.0 / 3.0;
+        let exact = check_recorded_absolute_mae("m", &actual, &reference, recorded, 2.0);
+        assert!(exact.passed, "{}", exact.summary_line());
+        assert!(exact.summary_line().contains("measured_mae="));
+
+        let upward = check_recorded_absolute_mae("m", &actual, &reference, 0.65, 2.0);
+        assert!(!upward.passed, "{}", upward.summary_line());
+        let downward = check_recorded_absolute_mae("m", &actual, &reference, 0.69, 2.0);
+        assert!(!downward.passed, "{}", downward.summary_line());
+    }
+
+    #[test]
+    fn recorded_absolute_mae_fails_closed_on_invalid_inputs() {
+        let actual = [1.0, 2.0, 3.0];
+        let reference = [1.0, 4.0, 3.0];
+        assert!(!check_recorded_absolute_mae("m", &actual, &reference, 0.65, -1.0).passed);
+        assert!(!check_recorded_absolute_mae("m", &actual, &reference, -0.65, 2.0).passed);
+        assert!(!check_recorded_absolute_mae("m", &actual, &reference, f64::NAN, 2.0).passed);
+        assert!(!check_recorded_absolute_mae("m", &actual, &reference, 0.65, f64::INFINITY).passed);
+        assert!(!check_recorded_absolute_mae("m", &[], &[], 0.0, 2.0).passed);
+        assert!(!check_recorded_absolute_mae("m", &[f64::NAN], &[0.0], 0.0, 2.0).passed);
+        assert!(!check_recorded_absolute_mae("m", &[0.5], &[0.0], 0.0, 100.0).passed);
     }
 
     #[test]

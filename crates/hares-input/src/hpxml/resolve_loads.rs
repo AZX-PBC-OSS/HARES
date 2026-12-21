@@ -4604,6 +4604,124 @@ mod tests {
         (specs, warnings, log)
     }
 
+    /// HPXML supply-only and central-fan-integrated-supply fans must flow
+    /// through the production resolver into a coreless supply-fan unit whose
+    /// step publishes supply-side fan power and zero exhaust power.
+    #[test]
+    fn supply_only_and_cfis_fans_initialize_and_step_as_supply_fans() {
+        use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
+        use hares_equipment::Equipment;
+        use hares_equipment::ventilation::Ventilation;
+        use hares_types::{
+            EnvironmentState, GridState, PortSlots, WeatherState, ZoneId, ZoneState, telemetry_keys,
+        };
+
+        let env = EnvironmentState {
+            ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
+            zones: vec![ZoneState {
+                id: ZoneId(1),
+                temperature_c: 20.0,
+                humidity_ratio: 0.008,
+                volume_m3: 200.0,
+            }],
+            weather: WeatherState {
+                outdoor_temp_c: 5.0,
+                outdoor_humidity_ratio: 0.003,
+                pressure_kpa: 101.325,
+                ..WeatherState::default()
+            },
+            grid: GridState {
+                voltage_pu: 1.0,
+                frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
+                island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
+            },
+            schedule_row: None,
+            unavailable_periods: hares_types::UnavailablePeriodState::default(),
+            domains: hares_types::DomainSlots::default(),
+            equipment_telemetry: std::collections::HashMap::new(),
+            equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
+            current_time: FixedOffset::east_opt(0)
+                .unwrap()
+                .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+                .single()
+                .expect("valid time"),
+            time_res: ChronoDuration::minutes(1),
+            price_signal: Default::default(),
+            electrical: Default::default(),
+        };
+
+        for fan_type in ["supply only", "central fan integrated supply"] {
+            let building = building_with_details(
+                &format!(
+                    "<BuildingDetails>\
+                     <BuildingSummary><BuildingConstruction>\
+                     <NumberofBedrooms>3</NumberofBedrooms>\
+                     </BuildingConstruction></BuildingSummary>\
+                     <Systems><MechanicalVentilation><VentilationFans>\
+                     <VentilationFan>\
+                     <UsedForWholeBuildingVentilation>true</UsedForWholeBuildingVentilation>\
+                     <FanType>{fan_type}</FanType><RatedFlowRate>50</RatedFlowRate>\
+                     <FanPower>40</FanPower>\
+                     </VentilationFan></VentilationFans></MechanicalVentilation></Systems>\
+                     </BuildingDetails>"
+                ),
+                vec![conditioned_zone()],
+            );
+            let mut warnings = Vec::new();
+            let specs = crate::hpxml::equipment::resolve_equipment(
+                &building,
+                None,
+                None,
+                &DefaultsStore::empty(),
+                None,
+                &mut warnings,
+            )
+            .unwrap_or_else(|err| panic!("{fan_type}: resolve_equipment failed: {err}"));
+            assert!(warnings.is_empty(), "{fan_type}: got {warnings:?}");
+            let mut cfg = specs
+                .iter()
+                .find(|spec| spec.name == "Ventilation Fan")
+                .expect("the ventilation fan must resolve")
+                .typed_config
+                .clone()
+                .expect("ventilation spec carries typed config");
+            let mut zone_map = hares_types::ZoneMap::new();
+            zone_map.insert(hares_types::ZoneRole::Indoor, ZoneId(1));
+            cfg.zone_map = Some(zone_map);
+            let mut fan = Ventilation::new(cfg.clone());
+            fan.init(&cfg, &env)
+                .unwrap_or_else(|err| panic!("{fan_type}: init failed: {err}"));
+            assert_eq!(
+                fan.descriptor().equipment_type,
+                "SupplyFan",
+                "{fan_type} must resolve to the supply-fan equipment type"
+            );
+            let mut ports = PortSlots::from_declarations(fan.ports());
+            fan.step(&env, std::time::Duration::from_secs(300), &mut ports)
+                .unwrap_or_else(|err| panic!("{fan_type}: step failed: {err}"));
+            let supply = fan
+                .telemetry()
+                .get(telemetry_keys::VENT_SUPPLY_FAN_POWER_W)
+                .expect("supply fan telemetry");
+            let exhaust = fan
+                .telemetry()
+                .get(telemetry_keys::VENT_EXHAUST_FAN_POWER_W)
+                .expect("exhaust fan telemetry");
+            assert!(
+                supply > 0.0,
+                "{fan_type}: supply-side fan power must be published, got {supply}"
+            );
+            assert_eq!(
+                exhaust, 0.0,
+                "{fan_type}: exhaust-side fan power must be zero"
+            );
+        }
+    }
+
     /// An unrecognized `FanType` is a genuine fallback: the missing power
     /// default and the missing ventilation type each surface a structured
     /// warning alongside the tracing line.

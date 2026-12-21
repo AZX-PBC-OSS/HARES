@@ -351,8 +351,6 @@ def test_output_columns_present(
 # inclusive) hold each measured pair so the reasons cannot go stale.
 # ---------------------------------------------------------------------------
 
-TRACE_WORST_6H_C = 2.1927
-TRACE_MEAN_48H_C = 0.4461
 TRACE_HEATING_OCHRE_KWH = 47.052
 # OVERNIGHT_WORST_C updated by the opaque-R precedence row (the
 # numeric-fixes ledger's opaque-R precedence entry, 2026-10-16): the declared
@@ -468,17 +466,28 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # divergence moves 1.0704 to 1.0684 C, and the overnight mean moves 0.4112 to
 # 0.4235 C (the OCHRE side at 47.052 kWh and the window solar records are
 # unchanged).
-TRACE_HEATING_HARES_KWH = 20.4142
-OVERNIGHT_WORST_C = 1.0684
-OVERNIGHT_MEAN_C = 0.4235
+# Re-captured 2026-12-20 for dynamic duct thermal/airflow modeling and the
+# corrected static ASHRAE 152 fallback with site-resolved climate station
+# lookup (DIVERGENCES D-065): the 48 h heating draw moves 20.4142 to
+# 20.6495 kWh, the worst-6 h zone divergence moves 2.1927 to 2.1901 C, the
+# 48 h mean moves 0.4461 to 0.4450 C, the overnight worst divergence moves
+# 1.0684 to 1.0564 C, and the overnight mean moves 0.4235 to 0.4232 C (the
+# OCHRE side at 47.052 kWh and the window solar records are unchanged).
+TRACE_WORST_6H_C = 2.1901
+TRACE_MEAN_48H_C = 0.4450
+TRACE_HEATING_HARES_KWH = 20.6495
+OVERNIGHT_WORST_C = 1.0564
+OVERNIGHT_MEAN_C = 0.4232
 SOLAR_MEAN_RATIO = 0.7393
 SOLAR_WORST_REL_ERR = 0.3913
 
 ENVELOPE_RESPONSE = (
     "The cause is the two envelope models' thermal response "
-    "(OCHRE's fitted RC network, DIVERGENCES D-012's class); the window-solar "
-    "column bug and the step-1 infiltration lead are cleared, and the "
-    "divergence grows over the run rather than starting at step 1."
+    "(OCHRE's fitted RC network, DIVERGENCES D-012's class), with OCHRE's "
+    "double-counted duct thermal regain removed on the HARES side "
+    "(DIVERGENCES D-065); the window-solar column bug and the step-1 "
+    "infiltration lead are cleared, and the divergence grows over the run "
+    "rather than starting at step 1."
 )
 
 

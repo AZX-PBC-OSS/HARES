@@ -663,6 +663,15 @@ pub trait Equipment: Send + Sync {
     /// stay silent and allocation-free on that commit path.
     fn set_electrical_service(&mut self, _service: ElectricalService) {}
 
+    /// Receive the thermal solver's live per-step duct airflow context.
+    ///
+    /// Called by the dwelling pipeline after every prepare and re-prepare
+    /// before ideal-capacity evaluation. Ducted HVAC equipment stores the
+    /// `Copy` context on its shared HVAC state; the default is a no-op for
+    /// equipment that does not model ducts. The context is transient: it is
+    /// not checkpointed and is recomputed by the next prepare.
+    fn set_duct_step_context(&mut self, _ctx: hares_physics::duct_model::DuctStepContext) {}
+
     /// Read-only pre-flight for a candidate electrical service, run before the
     /// Phase-2 [`Equipment::set_electrical_service`] commit on both live
     /// mutations and checkpoint restores.
@@ -1303,6 +1312,18 @@ pub trait Equipment: Send + Sync {
     /// reported flow and the ventilation load. `None` for non-ventilation
     /// equipment.
     fn effective_ventilation_flow_m3_s(&self) -> Option<f64> {
+        None
+    }
+
+    /// Read-only preview of the ventilation device's effective forced flow
+    /// for `env` under its current control state. The dwelling reads this
+    /// before preparing ideal HVAC capacity so the duct airflow context uses
+    /// this step's fan state rather than the prior step's committed value.
+    /// `None` identifies non-ventilation equipment.
+    fn preview_effective_ventilation_flow_m3_s(
+        &self,
+        _env: &EnvironmentState,
+    ) -> Option<Result<f64>> {
         None
     }
 

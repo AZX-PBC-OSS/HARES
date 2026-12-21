@@ -524,7 +524,18 @@ fn malformed_duct_and_basement_zone_ids_fail_equipment_init() {
                 "capacity_w": 10000.0,
                 "eir": 0.25,
                 "setpoint": {},
-                "duct": { "dse_cool": 0.85 }
+                "duct": {
+                    "duct_zone_type": "attic_vented",
+                    "duct_house_volume_m3": 500.0,
+                    "duct_supply_leakage_frac": 0.05,
+                    "duct_return_leakage_frac": 0.03,
+                    "duct_supply_ua_w_k": 20.0,
+                    "duct_return_ua_w_k": 10.0,
+                    "duct_supply_area_m2": 20.0,
+                    "duct_return_area_m2": 10.0,
+                    "duct_supply_r_m2_k_w": 1.0,
+                    "duct_return_r_m2_k_w": 1.0
+                }
             }),
         ),
         (
@@ -537,7 +548,18 @@ fn malformed_duct_and_basement_zone_ids_fail_equipment_init() {
                 "heating_eir": 0.35,
                 "backup_capacity_w": 5000.0,
                 "setpoint": {},
-                "duct": { "dse_heat": 0.85 }
+                "duct": {
+                    "duct_zone_type": "attic_vented",
+                    "duct_house_volume_m3": 500.0,
+                    "duct_supply_leakage_frac": 0.05,
+                    "duct_return_leakage_frac": 0.03,
+                    "duct_supply_ua_w_k": 20.0,
+                    "duct_return_ua_w_k": 10.0,
+                    "duct_supply_area_m2": 20.0,
+                    "duct_return_area_m2": 10.0,
+                    "duct_supply_r_m2_k_w": 1.0,
+                    "duct_return_r_m2_k_w": 1.0
+                }
             }),
         ),
         (
@@ -549,7 +571,18 @@ fn malformed_duct_and_basement_zone_ids_fail_equipment_init() {
                 "cooling_capacity_w": 10000.0,
                 "cooling_eir": 0.28,
                 "setpoint": {},
-                "duct": { "dse_cool": 0.85 }
+                "duct": {
+                    "duct_zone_type": "attic_vented",
+                    "duct_house_volume_m3": 500.0,
+                    "duct_supply_leakage_frac": 0.05,
+                    "duct_return_leakage_frac": 0.03,
+                    "duct_supply_ua_w_k": 20.0,
+                    "duct_return_ua_w_k": 10.0,
+                    "duct_supply_area_m2": 20.0,
+                    "duct_return_area_m2": 10.0,
+                    "duct_supply_r_m2_k_w": 1.0,
+                    "duct_return_r_m2_k_w": 1.0
+                }
             }),
         ),
         (
@@ -561,7 +594,18 @@ fn malformed_duct_and_basement_zone_ids_fail_equipment_init() {
                 "capacity_w": 12000.0,
                 "afue": 0.85,
                 "setpoint": {},
-                "ducts": { "dse_heat": 0.85 }
+                "ducts": {
+                    "duct_zone_type": "attic_vented",
+                    "duct_house_volume_m3": 500.0,
+                    "duct_supply_leakage_frac": 0.05,
+                    "duct_return_leakage_frac": 0.03,
+                    "duct_supply_ua_w_k": 20.0,
+                    "duct_return_ua_w_k": 10.0,
+                    "duct_supply_area_m2": 20.0,
+                    "duct_return_area_m2": 10.0,
+                    "duct_supply_r_m2_k_w": 1.0,
+                    "duct_return_r_m2_k_w": 1.0
+                }
             }),
         ),
         (
@@ -573,7 +617,18 @@ fn malformed_duct_and_basement_zone_ids_fail_equipment_init() {
                 "capacity_w": 12000.0,
                 "eir": 1.0,
                 "setpoint": {},
-                "ducts": { "dse_heat": 0.85 }
+                "ducts": {
+                    "duct_zone_type": "attic_vented",
+                    "duct_house_volume_m3": 500.0,
+                    "duct_supply_leakage_frac": 0.05,
+                    "duct_return_leakage_frac": 0.03,
+                    "duct_supply_ua_w_k": 20.0,
+                    "duct_return_ua_w_k": 10.0,
+                    "duct_supply_area_m2": 20.0,
+                    "duct_return_area_m2": 10.0,
+                    "duct_supply_r_m2_k_w": 1.0,
+                    "duct_return_r_m2_k_w": 1.0
+                }
             }),
         ),
     ];
@@ -1016,10 +1071,17 @@ struct DuctZoneObservations {
     served_cooling_w: Vec<f64>,
     /// The ducted HVAC equipment's reported post-DSE thermal output each step.
     equipment_output_w: Vec<f64>,
+    /// The ducted heating equipment's reported served-zone latent gain each
+    /// step, complementing the sensible-only solver gain.
+    equipment_heating_latent_w: Vec<f64>,
     /// The ducted HVAC equipment's reported post-DSE latent cooling each step
     /// (negative when cooling). This is the conditioned delivery after the
     /// duct zone's latent share, complementing the sensible-only solver gain.
     equipment_latent_cooling_w: Vec<f64>,
+    /// The ducted HVAC equipment's live duct-infiltration sensible telemetry
+    /// each step, summed over the heating and cooling equipment. A non-zero
+    /// value proves the dynamic Tier-2 duct model is active.
+    equipment_duct_infiltration_w: Vec<f64>,
     /// The run's `envelope_loads_kwh.duct_loss_kwh` (metrics were requested).
     envelope_duct_loss_kwh: f64,
     /// The unconditioned thermal port the built ducted HVAC declares.
@@ -1110,7 +1172,9 @@ fn observe_duct_zone_run(
         served_heating_w: Vec::with_capacity(hours as usize),
         served_cooling_w: Vec::with_capacity(hours as usize),
         equipment_output_w: Vec::with_capacity(hours as usize),
+        equipment_heating_latent_w: Vec::with_capacity(hours as usize),
         equipment_latent_cooling_w: Vec::with_capacity(hours as usize),
+        equipment_duct_infiltration_w: Vec::with_capacity(hours as usize),
         envelope_duct_loss_kwh: 0.0,
         duct_zone_id,
         zone_delivered_wh: Vec::new(),
@@ -1146,6 +1210,20 @@ fn observe_duct_zone_run(
                 .filter_map(|eq| eq.core_output().flows.thermal_output_w)
                 .sum(),
         );
+        observations.equipment_heating_latent_w.push(
+            dwelling
+                .equipment()
+                .iter()
+                .filter(|eq| {
+                    let end_use = &eq.descriptor().end_use;
+                    *end_use == EndUse::HVAC_HEATING
+                })
+                .filter_map(|eq| {
+                    eq.telemetry()
+                        .get(hares_types::telemetry_keys::HEATING_LATENT_W)
+                })
+                .sum(),
+        );
         observations.equipment_latent_cooling_w.push(
             dwelling
                 .equipment()
@@ -1155,6 +1233,20 @@ fn observe_duct_zone_run(
                     *end_use == EndUse::HVAC_COOLING
                 })
                 .filter_map(|eq| eq.core_output().flows.latent_cooling_w)
+                .sum(),
+        );
+        observations.equipment_duct_infiltration_w.push(
+            dwelling
+                .equipment()
+                .iter()
+                .filter(|eq| {
+                    let end_use = &eq.descriptor().end_use;
+                    *end_use == EndUse::HVAC_HEATING || *end_use == EndUse::HVAC_COOLING
+                })
+                .filter_map(|eq| {
+                    eq.telemetry()
+                        .get(hares_types::telemetry_keys::DUCT_INFILTRATION_W)
+                })
                 .sum(),
         );
     }
@@ -1250,6 +1342,19 @@ fn unconditioned_duct_zone_receives_signed_duct_loss() {
     );
     assert_duct_zone_delivery(&winter, "furnace heating");
     assert_duct_zone_delivery(&summer, "central AC cooling");
+    for (label, run) in [
+        ("furnace heating", &winter),
+        ("central AC cooling", &summer),
+    ] {
+        assert!(
+            run.equipment_duct_infiltration_w
+                .iter()
+                .any(|w| w.abs() > 1e-9),
+            "{label}: the single-zone HPXML dwelling must run the dynamic Tier-2 duct model \
+             with live duct infiltration telemetry, got {:?}",
+            run.equipment_duct_infiltration_w
+        );
+    }
 
     // An air-source heat pump with ducts in a vented crawlspace (Oregon).
     let ashp_winter =
@@ -1268,37 +1373,62 @@ fn unconditioned_duct_zone_receives_signed_duct_loss() {
     );
     assert_duct_zone_delivery(&ashp_winter, "ASHP heating");
     assert_duct_zone_delivery(&ashp_summer, "ASHP cooling");
+    for (label, run) in [
+        ("ASHP heating", &ashp_winter),
+        ("ASHP cooling", &ashp_summer),
+    ] {
+        assert!(
+            run.equipment_duct_infiltration_w
+                .iter()
+                .any(|w| w.abs() > 1e-9),
+            "{label}: the single-zone HPXML heat pump must run the dynamic Tier-2 duct model \
+             with live duct infiltration telemetry, got {:?}",
+            run.equipment_duct_infiltration_w
+        );
+    }
 }
 
-/// The zone heat split of an HPXML-built ducted unit is the DSE split: the
-/// served conditioned zone receives exactly the unit's post-DSE delivery, and
-/// the unconditioned duct zone receives the balance, so the two shares sum to
-/// the gross the unit distributed. If the served zone received the full gross,
-/// its delivery would exceed the unit's own reported post-DSE output.
+/// The served conditioned zone receives the unit's reported net delivery,
+/// while the modeled unconditioned duct zone receives the physical duct share.
+/// The heating comparison includes the served-zone latent gain reported by the
+/// heat pump heater, and the cooling comparison includes the coil's latent
+/// removal, so both pin net sensible-plus-latent delivery at the tight bound.
 #[test]
-fn served_zone_receives_only_the_dse_share() {
-    // The furnace's heating split into the conditioned zone and the attic.
-    let winter = observe_duct_zone_run("bldg0000022", "G2600350_2018.csv", -5, 1, 15, 24, None);
+fn served_zone_receives_net_delivery() {
+    // The air-source heat pump's heating split into the conditioned zone and
+    // the crawlspace. Its heating telemetry carries the served latent gain the
+    // sensible solver channel omits.
+    let winter = observe_duct_zone_run("bldg0442669", "G4100510_2018.csv", -8, 1, 15, 24, None);
     let mut heating_steps = 0;
-    for ((duct, served), output) in winter
-        .duct_loss_w
-        .iter()
-        .zip(&winter.served_heating_w)
-        .zip(&winter.equipment_output_w)
+    let mut latent_heating_steps = 0;
+    for ((duct, served), (output, latent)) in
+        winter.duct_loss_w.iter().zip(&winter.served_heating_w).zip(
+            winter
+                .equipment_output_w
+                .iter()
+                .zip(&winter.equipment_heating_latent_w),
+        )
     {
         if *duct <= 1.0 || *output <= 1.0 {
             continue;
         }
+        let delivered = served + latent;
         assert!(
-            (served - output).abs() <= 1e-6 * output.abs(),
-            "the served zone's heating {served} W must equal the unit's post-DSE \
-             output {output} W, not the full gross"
+            (delivered - output).abs() <= 1e-6 * output.abs(),
+            "the served zone's heating {served} W plus served latent {latent} W \
+             must equal the unit's net output {output} W, not the full gross"
         );
         heating_steps += 1;
+        latent_heating_steps += usize::from(latent.abs() > 1e-6);
     }
     assert!(
         heating_steps > 0,
         "the heating run must carry a duct-loss step"
+    );
+    assert!(
+        latent_heating_steps > 0,
+        "the compared heating steps must exercise the served latent term, not reduce to a \
+         sensible-only assertion"
     );
 
     // The heat pump's cooling split into the conditioned zone and the
@@ -1469,13 +1599,13 @@ fn ductless_and_conditioned_duct_systems_deposit_no_duct_loss() {
     }
 }
 
-/// Active ducted HVAC units configured with `duct_zone_id == Some(served_zone)`
-/// and nominal DSE < 1.0 keep their duct losses inside the conditioned space
-/// (effective DSE = 1.0). Every ducted step implementation must route and meter
-/// full gross capacity so `Dwelling::step` passes per-equipment thermal
-/// consistency without `InvalidState` and reports zero external duct loss.
+/// Active ducted HVAC units carrying an explicit per-season DSE override use
+/// the Tier-1 outdoor-discard contract: the served zone receives the inverted
+/// demand, the modeled duct zone receives zero, and the equipment reports the
+/// discarded outdoor share on its own telemetry. Both the explicit override
+/// and the unity control must pass per-equipment thermal consistency.
 #[test]
-fn same_zone_duct_configuration_delivers_full_gross_and_passes_step_validation() {
+fn explicit_dse_override_serves_solved_load_and_reports_outdoor_discard() {
     let run_with_override = |hpxml: PathBuf,
                              schedule: Option<PathBuf>,
                              weather: PathBuf,
@@ -1617,15 +1747,16 @@ fn same_zone_duct_configuration_delivers_full_gross_and_passes_step_validation()
             name,
             same_zone_override,
         );
-        let (baseline_served, baseline_meter, _, _) = run_with_override(
-            hpxml,
-            schedule,
-            weather,
-            offset,
-            month,
-            name,
-            unity_dse_override,
-        );
+        let (baseline_served, baseline_meter, baseline_solver_duct, baseline_equip_duct) =
+            run_with_override(
+                hpxml,
+                schedule,
+                weather,
+                offset,
+                month,
+                name,
+                unity_dse_override,
+            );
 
         let active_steps = served
             .iter()
@@ -1635,21 +1766,26 @@ fn same_zone_duct_configuration_delivers_full_gross_and_passes_step_validation()
             active_steps > 0,
             "{name}: unit must operate during the run; served={served:?}"
         );
-        assert_eq!(
-            served, baseline_served,
-            "{name}: same-zone ducts with nominal DSE 0.8 must deposit full gross capacity \
-             identical to DSE 1.0"
-        );
-        assert_eq!(
-            meter, baseline_meter,
-            "{name}: same-zone ducts with nominal DSE 0.8 must meter full gross thermal_output_w \
-             identical to DSE 1.0"
-        );
+        for (step, (actual, baseline)) in served.iter().zip(&baseline_served).enumerate() {
+            assert!(
+                (actual - baseline).abs() <= 1e-7 * baseline.abs().max(1.0),
+                "{name}: step {step}: explicit DSE 0.8 must serve the same solved load as DSE \
+                 1.0, got {actual} vs {baseline}"
+            );
+        }
+        for (step, (actual, baseline)) in meter.iter().zip(&baseline_meter).enumerate() {
+            assert!(
+                (actual - baseline).abs() <= 1e-7 * baseline.abs().max(1.0),
+                "{name}: step {step}: explicit DSE 0.8 must meter the same net load as DSE 1.0, \
+                 got {actual} vs {baseline}"
+            );
+        }
         // The solver's DuctLoss is the dwelling total, so another ducted
         // unit (the fixture's furnace) can contribute on steps this unit is
-        // idle. Scope the assertion to the steps the targeted unit operates,
-        // where its same-zone ducts must route every watt back to the served
-        // zone.
+        // idle. Scope the assertion to the steps the targeted unit operates:
+        // Tier-1 explicit DSE deposits zero into the modeled duct zone while
+        // reporting its outdoor discard on the equipment telemetry, and the
+        // DSE 1.0 control reports zero on both.
         for (step, ((served_w, solver_w), equip_w)) in
             served.iter().zip(&solver_duct).zip(&equip_duct).enumerate()
         {
@@ -1663,13 +1799,31 @@ fn same_zone_duct_configuration_delivers_full_gross_and_passes_step_validation()
             }
             assert_eq!(
                 *solver_w, 0.0,
-                "{name}: step {step}: solver must record zero unconditioned DuctLoss while the \
-                 unit operates, got {solver_w}"
+                "{name}: step {step}: Tier-1 explicit DSE must record zero unconditioned \
+                 DuctLoss while the unit operates, got {solver_w}"
+            );
+            assert!(
+                *equip_w > 0.0,
+                "{name}: step {step}: Tier-1 explicit DSE must report its outdoor discard on \
+                 DUCT_LOSS_W telemetry, got {equip_w}"
+            );
+        }
+        for step in 0..served.len() {
+            let baseline_operating = if is_cooling {
+                baseline_served[step] < -1.0
+            } else {
+                baseline_served[step] > 1.0
+            };
+            if !baseline_operating {
+                continue;
+            }
+            assert_eq!(
+                baseline_solver_duct[step], 0.0,
+                "{name}: step {step}: unity DSE must record zero DuctLoss"
             );
             assert_eq!(
-                *equip_w, 0.0,
-                "{name}: step {step}: equipment telemetry must record zero DUCT_LOSS_W while the \
-                 unit operates, got {equip_w}"
+                baseline_equip_duct[step], 0.0,
+                "{name}: step {step}: unity DSE must record zero DUCT_LOSS_W telemetry"
             );
         }
     }

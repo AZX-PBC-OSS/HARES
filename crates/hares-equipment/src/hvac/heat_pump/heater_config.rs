@@ -17,6 +17,7 @@ pub(super) fn default_heater_telemetry() -> Telemetry {
     telemetry.insert(tk::COMPRESSOR_KW, 0.0);
     telemetry.insert(tk::MAIN_POWER_KW, 0.0);
     telemetry.insert(tk::DUCT_LOSS_W, 0.0);
+    telemetry.insert(tk::DUCT_INFILTRATION_W, 0.0);
     telemetry.insert(tk::DEFROST_TIME_FRACTION, 0.0);
     telemetry.insert(tk::DEFROST_EXTRA_POWER_W, 0.0);
     telemetry.insert(tk::DEFROST_Q_W, 0.0);
@@ -107,7 +108,11 @@ pub(super) fn heater_telemetry_fields() -> Vec<TelemetryField> {
         ),
         TelemetryField::power_w(
             tk::DUCT_LOSS_W,
-            "Duct distribution losses per ASHRAE 152: served_capacity * (1 - dse)",
+            "Duct distribution loss: static gross capacity times (1 - DSE), or dynamic pre-duct delivery minus net conditioned delivery",
+        ),
+        TelemetryField::power_w(
+            tk::DUCT_INFILTRATION_W,
+            "Sensible load on the conditioned zone from duct-driven envelope infiltration",
         ),
         TelemetryField::ratio(
             tk::DEFROST_TIME_FRACTION,

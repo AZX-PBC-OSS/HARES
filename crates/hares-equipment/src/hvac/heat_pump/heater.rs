@@ -29,6 +29,7 @@ use super::super::{
         ASHP_CRANKCASE_HEATER_THRESHOLD_C, DEFAULT_CRANKCASE_HEATER_W,
         DEFAULT_MSHP_CRANKCASE_HEATER_W, MSHP_CRANKCASE_HEATER_THRESHOLD_C, crankcase_power_w,
     },
+    duct_distribution::{DuctDistributionInputs, DuctSeason, DynamicDuctResolution},
     helpers::{
         HvacHelperTelemetryCaches, cycling_load_fraction, lookup_zone, netted_cycling_duty,
         outage_forces_off, publish_high_side_curve_clamp, register_ebm_telemetry_keys,
@@ -38,6 +39,7 @@ use super::super::{
     thermostat::DrSetpoint,
 };
 mod defrost_availability;
+mod dynamic_duct;
 
 use super::constants::{
     DEFAULT_BACKUP_CAPACITY_W, DEFAULT_BACKUP_EIR, DEFAULT_ER_HARD_LOCKOUT_TIME_S,
@@ -55,6 +57,7 @@ use super::heater_config::{default_heater_telemetry, heater_telemetry_fields};
 use super::mini_split::mini_split_fallback_capacity_ratios;
 use crate::config::{constructor_equipment_id, constructor_zone_id};
 use defrost_availability::{HpCurveSelection, StepDefrost, StepDefrostDelivery};
+use dynamic_duct::{DynamicHeaterDecision, DynamicHeaterOutcome, DynamicHeaterStaging};
 use hares_physics::constants::KW_TO_W;
 use hares_physics::ground::SourceTemperature;
 
@@ -316,6 +319,7 @@ struct HeaterTelemetryCaches {
     crankcase_kw: TelemetrySlotCache,
     main_power_kw: TelemetrySlotCache,
     duct_loss_w: TelemetrySlotCache,
+    duct_infiltration_w: TelemetrySlotCache,
     defrost_time_fraction: TelemetrySlotCache,
     defrost_extra_power_w: TelemetrySlotCache,
     defrost_q_w: TelemetrySlotCache,
@@ -476,6 +480,9 @@ struct ErLockoutDecision {
 #[derive(Clone, Copy)]
 struct HeaterStep {
     thermal_output_w: f64,
+    /// Full-on sensible airstream heat matching the committed average output
+    /// and runtime composition, used by the dynamic duct forward model.
+    on_cycle_sensible_w: f64,
     electric_w: f64,
     /// Compressor-only electric power [W], excluding fan, ER backup, and pan heater.
     /// Used for COP per AHRI/SEER convention.
@@ -626,6 +633,10 @@ impl Equipment for HeatPumpHeaterCore {
 
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
         self.hvac.set_sequential_allocation_mode(enabled);
+    }
+
+    fn set_duct_step_context(&mut self, ctx: hares_physics::duct_model::DuctStepContext) {
+        self.hvac.set_duct_step_context(ctx);
     }
 
     fn reset_stochastic_state(&mut self) {
@@ -1350,35 +1361,6 @@ impl HeatPumpHeaterCore {
                         2 => SpeedControlMode::TwoSpeedTime,
                         _ => SpeedControlMode::MultiSpeedInterpolated,
                     });
-            let rated_cap = self
-                .hvac
-                .config
-                .heating_capacities_w
-                .last()
-                .copied()
-                .unwrap_or(0.0);
-            let fan_flow = self.hvac.config.airflow_m3_s_per_w * rated_cap;
-            let n_speeds = self.hvac.config.heating_capacities_w.len().min(255) as u8;
-            let cap_low = (n_speeds > 1)
-                .then(|| self.hvac.config.heating_capacities_w.first().copied())
-                .flatten();
-            let flow_low = cap_low.map(|c| self.hvac.config.airflow_m3_s_per_w * c);
-            self.hvac.config.duct_dse = if let Some(dse) = cfg.common.duct.dse_heat {
-                dse
-            } else {
-                super::super::helpers::resolve_duct_dse(
-                    config,
-                    &super::super::helpers::DuctDseContext {
-                        is_heating: true,
-                        capacity_w: rated_cap,
-                        fan_flow_m3_s: fan_flow,
-                        n_speeds,
-                        capacity_low_w: cap_low,
-                        fan_flow_low_m3_s: flow_low,
-                        is_heat_pump: true,
-                    },
-                )?
-            };
         }
         self.hvac.config.duct_zone_id = cfg.common.duct.duct_zone_id.map(hares_types::ZoneId);
 
@@ -1449,8 +1431,34 @@ impl HeatPumpHeaterCore {
                 own_max_airflow_m3_s,
             )?;
 
-        self.hvac.update_zone_heat_fractions()?;
-        self.hvac.rebuild_thermal_ports(&mut self.ports, false);
+        if is_mini_split {
+            self.hvac.config.duct_dse = 1.0;
+            self.hvac.update_zone_heat_fractions()?;
+            self.hvac.rebuild_thermal_ports(&mut self.ports, false);
+        } else {
+            let rated_cap = own_max_capacity_w;
+            let fan_flow = own_max_airflow_m3_s;
+            let n_speeds = self.hvac.config.heating_capacities_w.len().min(255) as u8;
+            let cap_low = (n_speeds > 1)
+                .then(|| self.hvac.config.heating_capacities_w.first().copied())
+                .flatten();
+            let flow_low = cap_low.map(|c| self.hvac.config.airflow_m3_s_per_w * c);
+            self.hvac.init_duct_distribution(
+                &cfg.common.duct,
+                &DuctDistributionInputs {
+                    season: DuctSeason::Heating,
+                    capacity_w: rated_cap,
+                    fan_flow_m3_s: fan_flow,
+                    n_speeds,
+                    capacity_low_w: cap_low,
+                    fan_flow_low_m3_s: flow_low,
+                    is_heat_pump: true,
+                },
+            )?;
+            let needs_humidity = self.hvac.dynamic_ducts_active();
+            self.hvac
+                .rebuild_thermal_ports(&mut self.ports, needs_humidity);
+        }
         self.descriptor.zone = self.hvac.config.zone_id;
 
         // Backup heating from typed config. An active ASHP heating axis
@@ -2016,14 +2024,19 @@ impl HeatPumpHeaterCore {
             discrete_cycle,
             discrete_defrosting: discrete_cycle && self.defrost_cycle_tracker.is_defrosting(),
         });
-        let step = self.compute_step(env, dt_s, discrete_cycle, step_defrost)?;
+        let mut step = self.compute_step(env, dt_s, discrete_cycle, step_defrost)?;
+        let crankcase_nominal_draw_w = if self.hvac.dynamic_ducts_active() && step.crankcase_w > 0.0
+        {
+            Some(step.crankcase_w / self.voltage_response_multipliers(env).2)
+        } else {
+            None
+        };
         // An immediate island transfer energizes the bus for only part of
         // the outage's first step: the compressor, fans, pump, backup heat,
         // and delivered heat run for the energized fraction.
         let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
         let full_electric_w = step.electric_w;
-        let switchover_unserved_w = availability.unserved(full_electric_w);
-        let mut step = step;
+        let full_crankcase_w = step.crankcase_w;
         step.electric_w = availability.served(step.electric_w);
         step.thermal_output_w = availability.served(step.thermal_output_w);
         step.latent_gain_w = availability.served(step.latent_gain_w);
@@ -2041,17 +2054,71 @@ impl HeatPumpHeaterCore {
         step.crankcase_w = availability.served(step.crankcase_w);
         self.crankcase_heater_w = step.crankcase_w;
 
+        let dynamic_delivery = self.compute_step_dynamic_delivery(env, &step)?;
+        let dynamic_held_off = dynamic_delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.held_off);
+        if dynamic_held_off {
+            step.thermal_output_w = 0.0;
+            step.on_cycle_sensible_w = 0.0;
+            step.latent_gain_w = 0.0;
+            step.hp_capacity_w = 0.0;
+            step.er_capacity_w = 0.0;
+            step.backup_thermal_w = 0.0;
+            step.er_stages_on = 0;
+            step.defrost_active = false;
+            step.defrost_time_fraction = 0.0;
+            step.defrost_capacity_multiplier = 1.0;
+            step.defrost_q_w = 0.0;
+            step.defrost_extra_power_w = 0.0;
+            step.fuel_w = 0.0;
+            step.compressor_w = 0.0;
+            step.fan_w = 0.0;
+            step.backup_er_w = 0.0;
+            step.pan_heater_w = 0.0;
+            step.pump_w = 0.0;
+            step.electric_w = step.crankcase_w;
+            step.nominal_draw_w = crankcase_nominal_draw_w;
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.hvac.runtime.plf_state = 1.0;
+            self.operating_mode = OperatingMode::Off;
+        }
+        let full_electric_w = if dynamic_held_off {
+            full_crankcase_w
+        } else {
+            full_electric_w
+        };
+        let switchover_unserved_w = availability.unserved(full_electric_w);
         // The declared load fraction no longer scales the served extensive
         // thermal, defrost, and borehole surfaces; the sequential allocator
         // sets the control request and the control pass holds a zero fraction
         // in `Standby`.
-        let served_thermal_output_w = step.thermal_output_w;
-        let served_latent_gain_w = step.latent_gain_w;
+        let served_thermal_output_w = match &dynamic_delivery {
+            Some(delivery) => delivery.served_sensible_w + delivery.served_latent_w,
+            None => step.thermal_output_w,
+        };
+        let served_latent_gain_w = match &dynamic_delivery {
+            Some(delivery) => delivery.served_latent_w,
+            None => step.latent_gain_w,
+        };
         let served_hp_capacity_w = step.hp_capacity_w;
         let served_er_capacity_w = step.er_capacity_w;
         let served_defrost_q_w = step.defrost_q_w;
         let served_defrost_extra_power_w = step.defrost_extra_power_w;
-        if served_thermal_output_w > 0.0 {
+        if let Some(ref delivery) = dynamic_delivery {
+            if !delivery.held_off
+                && (delivery.served_sensible_w != 0.0
+                    || delivery.served_latent_w != 0.0
+                    || delivery.duct_zone_sensible_w != 0.0
+                    || delivery.duct_zone_latent_w != 0.0)
+            {
+                self.hvac.write_dynamic_duct_contributions(
+                    ports,
+                    delivery,
+                    ThermalCategory::HvacHeating,
+                )?;
+            }
+        } else if served_thermal_output_w > 0.0 {
             let sensible_gain_w = served_thermal_output_w - served_latent_gain_w;
             self.hvac.write_zone_thermal_contributions(
                 ports,
@@ -2060,7 +2127,7 @@ impl HeatPumpHeaterCore {
                 ThermalCategory::HvacHeating,
             )?;
         }
-        let scaled_electric_w = availability.served(full_electric_w);
+        let scaled_electric_w = step.electric_w;
         // Rule R1: Q from the already-computed real power, per component
         // (see `hvac::reactive`): compressor at the unit ZIP (pf 0.84),
         // blower/outdoor fan at pf 0.87, loop pump at pf 0.84. The ER
@@ -2126,14 +2193,23 @@ impl HeatPumpHeaterCore {
 
         // Telemetry reports delivered (post-DSE) thermal output for the conditioned zone.
         let dse = self.hvac.effective_duct_dse();
-        let delivered_thermal_w = served_thermal_output_w * dse;
+        let delivered_thermal_w = match &dynamic_delivery {
+            Some(_) => served_thermal_output_w,
+            None => served_thermal_output_w * dse,
+        };
         // ASHRAE 152: duct_loss = served_capacity * (1 - dse).
         // Use the served hp + er capacity (pure pre-DSE thermal capacity) without
         // fan heat. The served thermal output includes fan heat, which is dissipated
         // at the indoor unit / zone side, not upstream in the duct; fan heat is not
         // subject to duct distribution losses.
         let served_capacity_w = served_hp_capacity_w + served_er_capacity_w;
-        let duct_loss_w = served_capacity_w * (1.0 - dse);
+        let duct_loss_w = match &dynamic_delivery {
+            Some(delivery) => delivery.duct_loss_w,
+            None => served_capacity_w * (1.0 - dse),
+        };
+        let duct_infiltration_w = dynamic_delivery
+            .as_ref()
+            .map_or(0.0, |delivery| delivery.infiltration_sensible_w);
         // OCHRE HVAC.py:1464-1467: ASHP heater Main Power = compressor-only (excludes ER).
         // For ASHP/MSHP: main_power = total_input - fan - er_backup - pan_heater.
         // OCHRE HVAC.py:575 defines main_power = total_input_w - fan_w.
@@ -2262,6 +2338,11 @@ impl HeatPumpHeaterCore {
             &mut self.telemetry_caches.duct_loss_w,
             tk::DUCT_LOSS_W,
             duct_loss_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.duct_infiltration_w,
+            tk::DUCT_INFILTRATION_W,
+            duct_infiltration_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.defrost_time_fraction,
@@ -2608,10 +2689,13 @@ impl HeatPumpHeaterCore {
             )
         };
 
-        let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
+        let mut gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
+        let dynamic_ducts_active = self.hvac.dynamic_ducts_active() && self.use_ideal;
         // Forced modes own their stage selection; only solver-driven staging
-        // reselects a discrete ideal bracket.
+        // reselects a discrete ideal bracket. Dynamic ducts own their own
+        // inverse operating point, so the static bracket policies stay off.
         let ideal_discrete_call = self.use_ideal
+            && !dynamic_ducts_active
             && self.ctrl_mode_override.is_none()
             && is_discrete_speed_mode
             && num_speeds > 1
@@ -2686,6 +2770,7 @@ impl HeatPumpHeaterCore {
         let ideal_variable_speed_call = self.hvac.config.speed_control_mode
             == SpeedControlMode::VariableSpeedIdeal
             && self.use_ideal
+            && !dynamic_ducts_active
             && gross_ideal_capacity_w > f64::EPSILON;
         let discrete_operating_point = if ideal_discrete_call && hp_on_control {
             Some(self.hp_available_operating_point_at_step(
@@ -2723,6 +2808,50 @@ impl HeatPumpHeaterCore {
         } else {
             0.0
         };
+        let mut dynamic_plr_override: Option<f64> = None;
+        let mut dynamic_er_override: Option<f64> = None;
+        if self.hvac.dynamic_ducts_active()
+            && self.use_ideal
+            && self.ideal_capacity_w > f64::EPSILON
+            && !ideal_request_holds_off
+        {
+            let hp_allowed = self.hvac.control.max_capacity_fraction > 0.0
+                && matches!(
+                    self.operating_mode,
+                    OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
+                );
+            let er_allowed = matches!(
+                self.operating_mode,
+                OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
+            );
+            if let Some(outcome) = self.resolve_dynamic_heater_ideal(
+                env,
+                step_defrost,
+                DynamicHeaterStaging {
+                    speed_index,
+                    speed_frac,
+                    hp_allowed,
+                    er_allowed,
+                },
+                self.ideal_capacity_w,
+            )? {
+                match outcome {
+                    DynamicHeaterOutcome::StaticFallback { served_fraction } => {
+                        gross_ideal_capacity_w = if served_fraction > 0.0 {
+                            self.ideal_capacity_w / served_fraction
+                        } else {
+                            0.0
+                        };
+                    }
+                    DynamicHeaterOutcome::Dynamic(decision) => {
+                        let held_off = decision.held_off || (!decision.hp_on && !decision.er_on);
+                        dynamic_plr_override = Some(if held_off { 0.0 } else { decision.plr });
+                        dynamic_er_override =
+                            Some(if held_off { 0.0 } else { decision.er_thermal_w });
+                    }
+                }
+            }
+        }
         // The bracket's duty cycle describes the compressor's operating point.
         // When the compressor is off (ER-only), the fan must instead follow the
         // delivered ER load, so the ER-only case falls through to the
@@ -2730,6 +2859,9 @@ impl HeatPumpHeaterCore {
         let plr = if ideal_request_holds_off {
             self.hvac.runtime.duty_cycle = 0.0;
             0.0
+        } else if let Some(p) = dynamic_plr_override {
+            self.hvac.runtime.duty_cycle = p;
+            p
         } else if let Some(point) = discrete_operating_point {
             let p = point.part_load_ratio;
             self.hvac.runtime.last_speed_index = point.speed_index;
@@ -3204,12 +3336,16 @@ impl HeatPumpHeaterCore {
         let mut er_capacity_w;
         let mut er_stages_on: u8 = 0;
         if er_on && self.use_ideal {
-            let residual_w = (gross_ideal_capacity_w.max(0.0)
-                - hp_capacity_w
-                - fan_power_w
-                - defrost_resistive_thermal_w
-                - continuous_defrost_thermal_w)
-                .max(0.0);
+            let residual_w = if let Some(dynamic_er_w) = dynamic_er_override {
+                dynamic_er_w.max(0.0)
+            } else {
+                (gross_ideal_capacity_w.max(0.0)
+                    - hp_capacity_w
+                    - fan_power_w
+                    - defrost_resistive_thermal_w
+                    - continuous_defrost_thermal_w)
+                    .max(0.0)
+            };
             er_capacity_w = residual_w.min(self.backup_capacity_w);
             // `er_stage_capacity_w` is strictly positive whenever `er_capacity_w`
             // is (it is derived from the same positive `backup_capacity_w` and
@@ -3564,9 +3700,46 @@ impl HeatPumpHeaterCore {
         } else {
             None
         };
+        let on_cycle_sensible_w = if self.hvac.dynamic_ducts_active() {
+            let latent_fraction = if hp_on_control
+                && defrost_active
+                && self.defrost_config.strategy == DefrostStrategy::ReverseCycle
+                && self.heating_shr < 1.0
+            {
+                (1.0 - self.heating_shr).max(0.0) * defrost_time_fraction
+            } else {
+                0.0
+            };
+            let hp_full_on_w = if hp_on_control {
+                staged_capacity_w.min(capacity_ceiling).max(0.0)
+            } else {
+                0.0
+            };
+            let hp_full_sensible_w =
+                hp_full_on_w * (1.0 - latent_fraction) * effective_load * power_limit_ratio;
+            let fan_full_sensible_w = if plr > 0.0 {
+                fan_power_w * effective_load * power_limit_ratio / plr
+            } else {
+                0.0
+            };
+            let continuous_full_w = if rtf > 0.0 {
+                step_continuous_defrost_thermal_w / rtf
+            } else {
+                0.0
+            };
+            let resistance_w = if !hp_on_control && dynamic_plr_override.is_some() && plr > 0.0 {
+                step_er_capacity_w / plr
+            } else {
+                step_er_capacity_w
+            };
+            hp_full_sensible_w + fan_full_sensible_w + continuous_full_w + resistance_w
+        } else {
+            0.0
+        };
 
         Ok(HeaterStep {
             thermal_output_w,
+            on_cycle_sensible_w,
             electric_w,
             compressor_w: compressor_w.max(0.0),
             fan_w: fan_w.max(0.0),
@@ -3747,7 +3920,7 @@ impl HeatPumpHeaterCore {
         hp_available: bool,
     ) -> HeaterControl {
         let ideal_heating_call = self.use_ideal && self.ideal_capacity_w > f64::EPSILON;
-        let gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
+        let mut gross_ideal_capacity_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
         let deadband = self.hvac.thermostat_fsm.thermostat.hysteresis_c.max(0.1);
 
         let is_discrete_speed_mode = self
@@ -3829,6 +4002,64 @@ impl HeatPumpHeaterCore {
         // at default settings, but max_oat_supplemental_c is the hard safety ceiling.
         let er_allowed_by_temp = self.er_allowed_by_temp(env);
         let er_allowed_by_cycle = self.er_cycle_ready(env.current_time);
+
+        if self.hvac.dynamic_ducts_active()
+            && ideal_heating_call
+            && gross_ideal_capacity_w > f64::EPSILON
+        {
+            let er_allowed = self.backup_capacity_w > 0.0
+                && er_allowed_by_temp
+                && er_allowed_by_cycle
+                && er_allowed_by_lockout;
+            let step_defrost = self.step_defrost(env, env.time_step_secs().max(0.0));
+            let dynamic_speed = self.dynamic_heater_speed_selection(
+                env,
+                step_defrost,
+                zone_temp_c,
+                gross_ideal_capacity_w,
+                speed,
+                hp_available,
+            );
+            let dynamic_outcome = match self.resolve_dynamic_heater_ideal(
+                env,
+                step_defrost,
+                DynamicHeaterStaging {
+                    speed_index: dynamic_speed.speed_index,
+                    speed_frac: dynamic_speed.speed_frac,
+                    hp_allowed: hp_available,
+                    er_allowed,
+                },
+                self.ideal_capacity_w,
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    self.hvac.record_control_error(err);
+                    return HeaterControl::off();
+                }
+            };
+            match dynamic_outcome {
+                Some(DynamicHeaterOutcome::Dynamic(decision)) => {
+                    if decision.held_off || (!decision.hp_on && !decision.er_on) {
+                        return HeaterControl::off();
+                    }
+                    return HeaterControl {
+                        hp_on: decision.hp_on,
+                        er_on: decision.er_on,
+                        speed_index: dynamic_speed.speed_index,
+                        speed_frac: dynamic_speed.speed_frac,
+                        duty_cycle: decision.plr,
+                    };
+                }
+                Some(DynamicHeaterOutcome::StaticFallback { served_fraction }) => {
+                    gross_ideal_capacity_w = if served_fraction > 0.0 {
+                        gross_ideal_capacity_w / served_fraction
+                    } else {
+                        0.0
+                    };
+                }
+                None => {}
+            }
+        }
 
         // ER thermostat hysteresis band (matches OCHRE temp_turn_on / temp_turn_off).
         // Turn on:  zone <= setpoint - er_offset
@@ -4228,7 +4459,58 @@ impl HeatPumpHeaterCore {
         setpoint: f64,
         requested_w: f64,
     ) -> bool {
-        let gross_requested_w = self.hvac.pre_dse_capacity_w(requested_w);
+        let mut static_fallback_fraction = None;
+        if self.hvac.dynamic_ducts_active() && self.use_ideal && requested_w > f64::EPSILON {
+            let hp_available = self.hp_available_at(env.weather.outdoor_temp_c);
+            let er_allowed = self.er_eligible(env, self.step_er_allowed_by_lockout);
+            let fallback_speed =
+                self.hvac
+                    .speed_selection_with_zone_temp(1.0, Some(zone_temp_c), true);
+            let step_defrost = self.step_defrost(env, env.time_step_secs().max(0.0));
+            let speed = self.dynamic_heater_speed_selection(
+                env,
+                step_defrost,
+                zone_temp_c,
+                requested_w,
+                fallback_speed,
+                hp_available,
+            );
+            let inputs = self.dynamic_heater_inputs(
+                env,
+                step_defrost,
+                speed.speed_index,
+                speed.speed_frac,
+                hp_available && self.compressor_delivers(),
+                er_allowed,
+            );
+            match self
+                .hvac
+                .resolve_dynamic_duct_at_capacity(env, inputs.fan_capacity_w)
+            {
+                Ok(resolution @ DynamicDuctResolution::Dynamic { .. }) => {
+                    return self.dynamic_heating_delivers(
+                        env,
+                        requested_w,
+                        &resolution,
+                        inputs,
+                        step_defrost,
+                    );
+                }
+                Ok(DynamicDuctResolution::StaticFallback {
+                    served_fraction, ..
+                }) => static_fallback_fraction = Some(served_fraction),
+                Err(_) => return false,
+            }
+        }
+        let gross_requested_w = if let Some(served_fraction) = static_fallback_fraction {
+            if served_fraction > 0.0 {
+                requested_w / served_fraction
+            } else {
+                0.0
+            }
+        } else {
+            self.hvac.pre_dse_capacity_w(requested_w)
+        };
         let hp_available = self.hp_available_at(env.weather.outdoor_temp_c);
         let cycling_duty = {
             let ((heat_zero, heat_full), _) = self.hvac.thermostat_fsm.duty_bands();
@@ -4316,6 +4598,34 @@ impl HeatPumpHeaterCore {
         } else {
             StepDefrostDelivery::default()
         };
+        if self.hvac.dynamic_ducts_active() && !self.use_ideal {
+            let hp_planned = hp_available && self.compressor_delivers() && cycling_duty > 0.0;
+            let er_planned = self.er_eligible(env, self.step_er_allowed_by_lockout)
+                && self.er_thermostat_call(zone_temp_c, setpoint);
+            let plr = if hp_planned {
+                operating_point.part_load_ratio.clamp(0.0, 1.0)
+            } else {
+                cycling_duty.clamp(0.0, 1.0)
+            };
+            if let Some(delivers) = self.dynamic_projected_control_delivers(
+                env,
+                DynamicHeaterDecision {
+                    hp_on: hp_planned,
+                    er_on: er_planned,
+                    plr,
+                    er_thermal_w: if er_planned {
+                        self.backup_capacity_w
+                    } else {
+                        0.0
+                    },
+                    held_off: false,
+                },
+                selection.speed_index,
+                selection.speed_frac,
+            ) {
+                return delivers;
+            }
+        }
         let discrete_fan_power_w = operating_point
             .discrete
             .map_or(0.0, |bracket| bracket.fan_power_w);
@@ -4432,8 +4742,75 @@ impl HeatPumpHeaterCore {
         forced_mode: OperatingMode,
         requested_w: f64,
     ) -> bool {
-        let gross_requested_w = self.hvac.pre_dse_capacity_w(requested_w);
         let control = self.forced_control(forced_mode);
+        let mut static_fallback_fraction = None;
+        if self.hvac.dynamic_ducts_active() {
+            if self.use_ideal && requested_w > f64::EPSILON {
+                let step_defrost = self.step_defrost(env, env.time_step_secs().max(0.0));
+                let inputs = self.dynamic_heater_inputs(
+                    env,
+                    step_defrost,
+                    control.speed_index,
+                    control.speed_frac,
+                    control.hp_on,
+                    control.er_on,
+                );
+                match self
+                    .hvac
+                    .resolve_dynamic_duct_at_capacity(env, inputs.fan_capacity_w)
+                {
+                    Ok(resolution @ DynamicDuctResolution::Dynamic { .. }) => {
+                        let decision = match self.solve_dynamic_heater_decision(
+                            &resolution,
+                            inputs,
+                            requested_w,
+                        ) {
+                            Ok(decision) => decision,
+                            Err(_) => return false,
+                        };
+                        return self.dynamic_decision_delivers(
+                            env,
+                            &resolution,
+                            inputs,
+                            step_defrost,
+                            decision,
+                        );
+                    }
+                    Ok(DynamicDuctResolution::StaticFallback {
+                        served_fraction, ..
+                    }) => static_fallback_fraction = Some(served_fraction),
+                    Err(_) => return false,
+                }
+            } else {
+                if let Some(delivers) = self.dynamic_projected_control_delivers(
+                    env,
+                    DynamicHeaterDecision {
+                        hp_on: control.hp_on,
+                        er_on: control.er_on,
+                        plr: control.duty_cycle,
+                        er_thermal_w: if control.er_on {
+                            self.backup_capacity_w
+                        } else {
+                            0.0
+                        },
+                        held_off: false,
+                    },
+                    control.speed_index,
+                    control.speed_frac,
+                ) {
+                    return delivers;
+                }
+            }
+        }
+        let gross_requested_w = if let Some(served_fraction) = static_fallback_fraction {
+            if served_fraction > 0.0 {
+                requested_w / served_fraction
+            } else {
+                0.0
+            }
+        } else {
+            self.hvac.pre_dse_capacity_w(requested_w)
+        };
         let stage_capacity_w = self.stage_nominal_capacity_w(control.speed_index, 0.0);
         let compressor_operating_point = if control.hp_on {
             let Ok(zone_id) = self.hvac.config.served_zone() else {
@@ -4718,6 +5095,7 @@ impl HeatPumpHeaterCore {
         // retaining a capacity request, load fraction, or parked error from
         // the replaced run's unfinished step.
         self.hvac.clear_control_preparation();
+        self.hvac.clear_duct_step_context();
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
         self.ctrl_load_fraction = 1.0;
@@ -4791,6 +5169,7 @@ impl HeatPumpHeaterCore {
             .insert(tk::PART_LOAD_FACTOR, decoded.plf_state);
         self.telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
         self.telemetry.insert(tk::CRANKCASE_KW, 0.0);
+        self.telemetry.insert(tk::DUCT_INFILTRATION_W, 0.0);
         self.telemetry.insert(
             tk::DEFROST_ACTIVE,
             if decoded.defrost_active { 1.0 } else { 0.0 },
@@ -4917,6 +5296,13 @@ impl HeatPumpHeaterCore {
             || self.dr_load_fraction <= 0.0
             || self.hvac.config.space_fraction <= 0.0
             || !self.hvac.has_served_zone_delivery()
+        {
+            return false;
+        }
+        if self.hvac.dynamic_ducts_active()
+            && self.use_ideal
+            && self.ideal_capacity_signal_arrived
+            && self.ideal_capacity_w <= f64::EPSILON
         {
             return false;
         }
@@ -7466,8 +7852,8 @@ mod tests {
         );
         if heater_channel(reference, "DUCT_LOSS_W").abs() > 1e-6 {
             assert!(
-                reference.thermal_ports.len() >= 2,
-                "{label}: a ducted reference must carry both conditioned and duct-zone ports"
+                !reference.thermal_ports.is_empty(),
+                "{label}: a ducted reference must carry its conditioned thermal port"
             );
         }
         if heater_channel(reference, "HEATING_LATENT_W").abs() > 1e-6 {
@@ -14122,6 +14508,38 @@ mod tests {
             .capture_state()
     }
 
+    #[test]
+    fn heat_pump_heater_classes_forward_duct_step_context_to_their_hvac_core() {
+        let ctx = hares_physics::duct_model::DuctStepContext {
+            raw_infiltration_m3_s: 0.025,
+            mechanical_supply_m3_s: 0.035,
+            mechanical_exhaust_m3_s: 0.035,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+        };
+        let fresh = hares_physics::duct_model::DuctStepContext::default();
+
+        let mut ashp = ASHPHeater::new(ashp_heater_at(1.0));
+        assert_eq!(ashp.core.hvac.duct_step_context, fresh);
+        ashp.set_duct_step_context(ctx);
+        assert_eq!(ashp.core.hvac.duct_step_context, ctx);
+
+        let mut mshp = MinisplitHeater::new(mshp_heater_at(1.0));
+        assert_eq!(mshp.core.hvac.duct_step_context, fresh);
+        mshp.set_duct_step_context(ctx);
+        assert_eq!(mshp.core.hvac.duct_step_context, ctx);
+
+        let mut gshp = GshpHeater::new(gshp_heater_at(1.0));
+        assert_eq!(gshp.core.hvac.duct_step_context, fresh);
+        gshp.set_duct_step_context(ctx);
+        assert_eq!(gshp.core.hvac.duct_step_context, ctx);
+
+        let mut wshp = WshpHeater::new(wshp_heater_at(1.0));
+        assert_eq!(wshp.core.hvac.duct_step_context, fresh);
+        wshp.set_duct_step_context(ctx);
+        assert_eq!(wshp.core.hvac.duct_step_context, ctx);
+    }
+
     /// Every wrapper newtype must forward `reset_stochastic_state` to its
     /// core: after ten draws, the trait call through the wrapper must
     /// rewind the thermostat's noisy setpoint source to its construction
@@ -14918,6 +15336,7 @@ mod ideal_capacity_tests {
     };
 
     use super::{ASHPHeater, GshpHeater};
+    use crate::hvac::SpeedControlMode;
     use crate::{DefrostConfig, Equipment, EquipmentConfig, HvacSetpointConfig};
 
     /// Build an `EnvironmentState` with a configurable zone temperature and time resolution.
@@ -15884,6 +16303,7 @@ mod ideal_capacity_tests {
 
     mod defrost_tests;
     mod discrete_heating_staging_tests;
+    mod dynamic_duct_tests;
 
     /// A blended bracket below the request does not imply that backup heat is
     /// needed: the highest stage can cover 7.5 kW, so ideal control delivers it

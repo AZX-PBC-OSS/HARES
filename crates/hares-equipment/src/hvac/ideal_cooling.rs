@@ -179,7 +179,7 @@ pub(super) fn solve_ideal_cooling(inputs: &IdealCoolingInputs<'_>) -> IdealCooli
 
 /// How an adjacent-stage bracket blends coil SHR across the stage weight `f`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BracketBlend {
+pub(super) enum BracketBlend {
     /// Variable-speed ideal: intensive linear SHR interpolation
     /// `s(f) = (1 - f) * s_lo + f * s_hi`.
     IntensiveShr,
@@ -487,7 +487,36 @@ fn canonicalize_bracket(lo: usize, hi: usize, frac: f64) -> (usize, f64) {
     }
 }
 
-fn bracket_breakpoints(
+/// Blend one adjacent-stage bracket at weight `frac` under the selected SHR
+/// blend rule. Used by the dynamic-duct cooling solver so both paths share
+/// the exact extensive capacity, SHR, and fan blend definitions.
+pub(super) fn bracket_stage_at(
+    blend: BracketBlend,
+    bracket: (IdealCoolingStage, IdealCoolingStage),
+    frac: f64,
+) -> IdealCoolingStage {
+    let (low, high) = bracket;
+    let b = (1.0 - frac) * low.capacity_w + frac * high.capacity_w;
+    let shr = match blend {
+        BracketBlend::IntensiveShr => (1.0 - frac) * low.shr + frac * high.shr,
+        BracketBlend::CapacityWeightedShr => {
+            if b <= 0.0 {
+                0.0
+            } else {
+                let sensible_ext =
+                    (1.0 - frac) * low.shr * low.capacity_w + frac * high.shr * high.capacity_w;
+                sensible_ext / b
+            }
+        }
+    };
+    IdealCoolingStage {
+        capacity_w: b,
+        shr,
+        blower_fan_w: (1.0 - frac) * low.blower_fan_w + frac * high.blower_fan_w,
+    }
+}
+
+pub(super) fn bracket_breakpoints(
     bracket: (IdealCoolingStage, IdealCoolingStage),
     cap_pre_startup: f64,
     startup: f64,
@@ -887,8 +916,8 @@ fn bracket_max_net(
 #[cfg(test)]
 mod tests {
     use super::{
-        IdealCoolingInputs, IdealCoolingMode, IdealCoolingOutcome, IdealCoolingSolution,
-        IdealCoolingStage, delivery_w, solve_ideal_cooling,
+        BracketBlend, IdealCoolingInputs, IdealCoolingMode, IdealCoolingOutcome,
+        IdealCoolingSolution, IdealCoolingStage, bracket_stage_at, delivery_w, solve_ideal_cooling,
     };
     use crate::hvac::speed_control::StartupConfig;
 
@@ -1684,5 +1713,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shared_bracket_stage_blend_reproduces_both_solver_bracket_roots() {
+        // Variable-speed intensive SHR blend: the shared helper must return
+        // the exact stage properties the solver's bracket delivery inverted.
+        let variable_stages = [stage(2_000.0, 1.0, 0.0), stage(8_000.0, 0.5, 1_000.0)];
+        let variable = solution(solve(
+            &variable_stages,
+            IdealCoolingMode::VariableSpeed,
+            3_200.0,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+        ));
+        let frac = variable.speed_frac;
+        let blended = bracket_stage_at(
+            BracketBlend::IntensiveShr,
+            (variable_stages[0], variable_stages[1]),
+            frac,
+        );
+        let expected_net = delivery_w(
+            blended.capacity_w.min(8_000.0),
+            blended.shr,
+            0.0,
+            blended.blower_fan_w,
+        );
+        assert_eq!(blended.capacity_w, 2_000.0 + 6_000.0 * frac);
+        assert_eq!(blended.shr, 1.0 - 0.5 * frac);
+        assert_eq!(blended.blower_fan_w, 1_000.0 * frac);
+        assert!((expected_net - variable.net_sensible_w).abs() < 1e-9);
+
+        // Discrete capacity-weighted SHR blend: the extensive sensible blend
+        // divided by the blended capacity reproduces the solver root.
+        let discrete_stages = [stage(2_000.0, 0.75, 100.0), stage(4_000.0, 0.6, 200.0)];
+        let request_w = 2_016.666_7;
+        let discrete = solution(solve(
+            &discrete_stages,
+            IdealCoolingMode::Discrete,
+            request_w,
+            1.0,
+            300.0,
+            0.0,
+            1.0,
+        ));
+        let frac = discrete.speed_frac;
+        let blended = bracket_stage_at(
+            BracketBlend::CapacityWeightedShr,
+            (discrete_stages[0], discrete_stages[1]),
+            frac,
+        );
+        let b = 2_000.0 + 2_000.0 * frac;
+        let sensible_ext = 1_500.0 + 900.0 * frac;
+        let fan = 100.0 + 100.0 * frac;
+        assert_eq!(blended.capacity_w, b);
+        assert!((blended.shr - sensible_ext / b).abs() < 1e-12);
+        assert_eq!(blended.blower_fan_w, fan);
+        let expected_net = delivery_w(b, blended.shr, 300.0, blended.blower_fan_w);
+        assert!((expected_net - discrete.net_sensible_w).abs() < 1e-5);
     }
 }

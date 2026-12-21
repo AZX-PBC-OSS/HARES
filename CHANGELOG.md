@@ -13,6 +13,45 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: dynamic duct thermal and airflow physics, direction-aware
+  duct-zone exfiltration, and the corrected static ASHRAE 152 fallback.
+  Ducted HVAC equipment now parses `<DuctEffectiveRValue>`, accumulates exact
+  per-duct `area / R_eff` conductance, preserves explicit zero leakage, and
+  runs a live coupled duct model over the supply and return plenum, airstream,
+  duct zone, mechanical ventilation imbalance, and duct-driven envelope
+  infiltration whenever one modeled unconditioned duct zone has complete
+  geometry and a known mechanical-flow direction. A pressurized duct zone
+  receives no outdoor makeup and a depressurized one receives the exact
+  makeup, matching the First Law instead of the EnergyPlus EMS `@Abs(Qducts)`
+  shortcut (DIVERGENCES D-066). Static fallback for a modeled duct zone uses
+  the no-regain delivery effectiveness for the served zone and splits the
+  duct and outdoor remainders without crediting OCHRE's double-counted thermal
+  regain (DIVERGENCES D-065); the static climate-station lookup reads the
+  dwelling's resolved site coordinates through `DuctConfig`, `GasFurnace`
+  passes its configured stage count plus low-stage capacity and airflow into
+  the shared initializer, and `ElectricFurnace` passes its configured stage
+  count with high-speed fallback for the low-stage values. Multi-location ducts
+  warn and fall back to static `Credit` with no modeled duct zone. Dynamic
+  ducted heating declares humidity ports, `duct_infiltration_w` is an internal
+  telemetry channel, and the dead `seasonal_multiplier` helper is removed.
+  `CHECKPOINT_VERSION` (`36`), the per-equipment HVAC checkpoint versions
+  (`BASEBOARD` `4`, `FURNACE` `5`, `BOILER` `6`, `AC` `8`, `HEATER` `9`,
+  `IDEAL_HVAC` `4`), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`5`),
+  `HARESFS\0 ENVELOPE_VERSION` (`3`), `EnvironmentState`, and the Python API
+  are unchanged, and the hot step stays allocation-free. Above-capacity
+  single-airstream heating requests saturate at the actual reachable delivery
+  peak when duct-driven infiltration makes full runtime less effective, while
+  supplemental resistance retains its full-on affine backup rule. Restored air
+  conditioners and furnaces require freshly prepared duct airflow.
+  Return-dominant static `AlreadyModeled` duct splits cap the served share at
+  the clamped delivery effectiveness instead of rejecting valid ducts,
+  fixed-stage heating and cooling inverses resolve stage PLF bounds and isolate
+  clamp, saturation, and mechanical-crossover breakpoints analytically, and
+  supply-only and CFIS ventilation fans resolve to the coreless `SupplyFan`
+  type with supply-side fan power, no recovery, no bypass, and no defrost
+  derating. The numeric log is in [docs/python.md](docs/python.md) under
+  "Numeric changes".
+
 - Changed: outdoor opaque envelope surfaces now evaluate live, terrain- and
   height-corrected DOE-2 exterior convection per timestep instead of the frozen
   construction-time exterior film, and per-step infiltration coupling spreads

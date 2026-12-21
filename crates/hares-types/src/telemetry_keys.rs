@@ -747,6 +747,13 @@ pub const MAIN_POWER_KW: &str = "main_power_kw";
 /// scope: output
 pub const DUCT_LOSS_W: &str = "duct_loss_w";
 
+/// Signed sensible load on the conditioned zone from duct-driven envelope
+/// infiltration (W). Dedicated additive internal channel; never emitted to an
+/// output column.
+///
+/// scope: internal
+pub const DUCT_INFILTRATION_W: &str = "duct_infiltration_w";
+
 /// scope: output
 pub const BACKUP_ER_KW: &str = "backup_er_kw";
 
@@ -1400,6 +1407,7 @@ mod tests {
             FAN_POWER_W,
             MAIN_POWER_KW,
             DUCT_LOSS_W,
+            DUCT_INFILTRATION_W,
             BACKUP_ER_KW,
             PAN_HEATER_KW,
             HP_CAPACITY_W,
@@ -1481,6 +1489,10 @@ mod tests {
             FUEL_CELL_STACK_HEAT_W,
         ];
 
+        assert!(
+            !OUTPUT_SCOPE_KEYS.contains(&DUCT_INFILTRATION_W),
+            "duct infiltration telemetry must remain internal"
+        );
         for &key in all_keys {
             let is_output = OUTPUT_SCOPE_KEYS.contains(&key);
             let is_internal = !is_output;
@@ -1677,6 +1689,7 @@ mod tests {
             FAN_POWER_W,
             MAIN_POWER_KW,
             DUCT_LOSS_W,
+            DUCT_INFILTRATION_W,
             BACKUP_ER_KW,
             PAN_HEATER_KW,
             HP_CAPACITY_W,

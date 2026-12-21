@@ -38,6 +38,10 @@ macro_rules! delegate_equipment {
                 self.$inner.set_electrical_service(service)
             }
 
+            fn set_duct_step_context(&mut self, ctx: hares_physics::duct_model::DuctStepContext) {
+                self.$inner.set_duct_step_context(ctx)
+            }
+
             fn validate_electrical_service(
                 &self,
                 service: hares_types::ElectricalService,
@@ -160,6 +164,13 @@ macro_rules! delegate_equipment {
 
             fn preview_hvac_call(&self, env: &hares_types::EnvironmentState) -> bool {
                 self.$inner.preview_hvac_call(env)
+            }
+
+            fn preview_effective_ventilation_flow_m3_s(
+                &self,
+                env: &hares_types::EnvironmentState,
+            ) -> Option<$crate::Result<f64>> {
+                self.$inner.preview_effective_ventilation_flow_m3_s(env)
             }
 
             fn ideal_capacity_has_delivery(

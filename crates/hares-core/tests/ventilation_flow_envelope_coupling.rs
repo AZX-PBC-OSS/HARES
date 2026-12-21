@@ -227,6 +227,120 @@ fn the_unset_balanced_field_agrees_with_the_type_derivation() {
     }
 }
 
+/// The prepared duct context carries the ventilation configuration's own
+/// mechanical supply/exhaust direction and flow split. A balanced type fills
+/// both sides, an exhaust-only type fills only the exhaust, a supply-only
+/// type fills only the supply, and an explicit unbalanced declaration with no
+/// type falls back to `Unknown` with no directional flow.
+#[test]
+fn prepared_duct_context_carries_the_configured_mechanical_direction() {
+    use hares_physics::duct_model::MechanicalVentilationDirection as Direction;
+
+    let payload = |ventilation_type: Option<&str>, balanced: Option<bool>| {
+        let mut data = serde_json::json!({
+            "flow_rate_m3_s": 0.035,
+            "fan_power_w": 50.0
+        });
+        if let Some(value) = ventilation_type {
+            data["ventilation_type"] = serde_json::json!(value);
+        }
+        if let Some(value) = balanced {
+            data["balanced"] = serde_json::json!(value);
+        }
+        data
+    };
+    let weather = fixture_weather(FIXTURE_WINTER_EPW);
+    let cases = [
+        (
+            "hrv",
+            payload(Some("hrv"), None),
+            Direction::Balanced,
+            0.035,
+            0.035,
+        ),
+        (
+            "erv",
+            payload(Some("erv"), None),
+            Direction::Balanced,
+            0.035,
+            0.035,
+        ),
+        (
+            "exhaust only",
+            payload(Some("exhaust only"), None),
+            Direction::Exhaust,
+            0.0,
+            0.035,
+        ),
+        (
+            "supply only",
+            payload(Some("supply only"), None),
+            Direction::Supply,
+            0.035,
+            0.0,
+        ),
+        (
+            "explicit unbalanced without type",
+            payload(None, Some(false)),
+            Direction::Unknown,
+            0.0,
+            0.0,
+        ),
+    ];
+    for (label, ventilation, expected_direction, expected_supply, expected_exhaust) in cases {
+        let mut dwelling = fan_override_dwelling(ventilation, None, weather.clone());
+        dwelling.step().expect("the fixture step succeeds");
+        let context = dwelling.thermal_solver().last_prepared_duct_step_context();
+        assert_eq!(
+            context.mechanical_direction, expected_direction,
+            "{label}: the prepared context carries the configuration's direction"
+        );
+        assert!(
+            (context.mechanical_supply_m3_s - expected_supply).abs() < 1e-12,
+            "{label}: supply flow {} must equal {expected_supply}",
+            context.mechanical_supply_m3_s
+        );
+        assert!(
+            (context.mechanical_exhaust_m3_s - expected_exhaust).abs() < 1e-12,
+            "{label}: exhaust flow {} must equal {expected_exhaust}",
+            context.mechanical_exhaust_m3_s
+        );
+    }
+}
+
+/// A fan stopped by control for this step contributes no mechanical flow to
+/// this step's prepared duct context. The context must not retain the prior
+/// running step's effective flow until after ideal-capacity evaluation.
+#[test]
+fn prepared_duct_context_tracks_fan_control_on_the_same_step() {
+    let mut dwelling = built_dwelling(None, None);
+    dwelling.step().expect("the running fan step succeeds");
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_duct_step_context()
+            .mechanical_supply_m3_s,
+        0.035
+    );
+
+    dwelling.apply_control(
+        "Ventilation Fan",
+        hares_types::ControlSignal::ModeOverride {
+            mode: hares_types::OperatingMode::Off,
+        },
+    );
+    dwelling.step().expect("the controlled-off step succeeds");
+    let committed_fan_flow = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.descriptor().name == "Ventilation Fan")
+        .and_then(|equipment| equipment.effective_ventilation_flow_m3_s());
+    assert_eq!(committed_fan_flow, Some(0.0));
+    let context = dwelling.thermal_solver().last_prepared_duct_step_context();
+    assert_eq!(context.mechanical_supply_m3_s, 0.0);
+    assert_eq!(context.mechanical_exhaust_m3_s, 0.0);
+}
+
 // ===========================================================================
 // HPXML end to end: ERV latent recovery and the Balanced fan
 // ===========================================================================

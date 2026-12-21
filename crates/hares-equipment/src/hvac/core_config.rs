@@ -219,18 +219,33 @@ pub struct DuctConfig {
     pub duct_supply_area_m2: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duct_supply_r_m2_k_w: Option<f64>,
+    /// Summed supply duct conductance UA (W/K) across the distribution ducts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duct_supply_ua_w_k: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duct_return_leakage_frac: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duct_return_area_m2: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duct_return_r_m2_k_w: Option<f64>,
+    /// Summed return duct conductance UA (W/K) across the distribution ducts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duct_return_ua_w_k: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duct_zone_type: Option<String>,
+    /// Site latitude in degrees used by the static ASHRAE 152 climate-station
+    /// lookup. Absent standalone configs keep the legacy default site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duct_latitude_deg: Option<f64>,
+    /// Site longitude in degrees paired with `duct_latitude_deg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duct_longitude_deg: Option<f64>,
 }
 
 impl DuctConfig {
-    /// Reject a zero `duct_zone_id` (zones are 1-indexed).
+    /// Reject a zero `duct_zone_id` (zones are 1-indexed), invalid summed
+    /// conductance, and a missing, non-finite, or out-of-range site coordinate
+    /// pair.
     pub fn validate(&self, config_name: &str) -> crate::Result<()> {
         if self.duct_zone_id == Some(0) {
             return Err(HaresError::Equipment(format!(
@@ -238,6 +253,33 @@ impl DuctConfig {
                  a finite integer in 1..={} (zones are 1-indexed)",
                 u16::MAX
             )));
+        }
+        for (name, value) in [
+            ("duct_supply_ua_w_k", self.duct_supply_ua_w_k),
+            ("duct_return_ua_w_k", self.duct_return_ua_w_k),
+        ] {
+            if let Some(value) = value
+                && (!value.is_finite() || value < 0.0)
+            {
+                return Err(HaresError::Equipment(format!(
+                    "{config_name}: {name} must be finite and non-negative, got {value}"
+                )));
+            }
+        }
+        match (self.duct_latitude_deg, self.duct_longitude_deg) {
+            (None, None) => {}
+            (Some(latitude_deg), Some(longitude_deg))
+                if latitude_deg.is_finite()
+                    && (-90.0..=90.0).contains(&latitude_deg)
+                    && longitude_deg.is_finite()
+                    && (-180.0..=180.0).contains(&longitude_deg) => {}
+            (latitude_deg, longitude_deg) => {
+                return Err(HaresError::Equipment(format!(
+                    "{config_name}: duct_latitude_deg and duct_longitude_deg must be a \
+                     finite coordinate pair within [-90, 90] and [-180, 180], got \
+                     ({latitude_deg:?}, {longitude_deg:?})"
+                )));
+            }
         }
         Ok(())
     }
@@ -981,6 +1023,13 @@ impl hares_types::DescribeFields for DuctConfig {
                 },
             ),
             (
+                "duct_supply_ua_w_k",
+                hares_types::FieldMeta {
+                    description: Some("the summed supply duct conductance, W/K"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "duct_return_leakage_frac",
                 hares_types::FieldMeta {
                     description: Some("the return duct's leakage fraction"),
@@ -1002,9 +1051,30 @@ impl hares_types::DescribeFields for DuctConfig {
                 },
             ),
             (
+                "duct_return_ua_w_k",
+                hares_types::FieldMeta {
+                    description: Some("the summed return duct conductance, W/K"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "duct_zone_type",
                 hares_types::FieldMeta {
                     description: Some("the zone type the duct losses deposit in"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "duct_latitude_deg",
+                hares_types::FieldMeta {
+                    description: Some("the site latitude for the ASHRAE 152 duct lookup, degrees"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "duct_longitude_deg",
+                hares_types::FieldMeta {
+                    description: Some("the site longitude for the ASHRAE 152 duct lookup, degrees"),
                     ..Default::default()
                 },
             ),
@@ -1326,5 +1396,21 @@ mod tests {
             err.to_string().contains("not_a_component"),
             "the error names the unknown key; got {err}"
         );
+    }
+
+    /// The duct distribution schema publishes the summed supply/return UA
+    /// fields beside the per-side geometry and leakage keys.
+    #[test]
+    fn duct_config_schema_publishes_the_summed_ua_fields() {
+        use hares_types::DescribeFields;
+
+        let fields = DuctConfig::fields();
+        for name in ["duct_supply_ua_w_k", "duct_return_ua_w_k"] {
+            let field = fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("the DuctConfig schema publishes {name}"));
+            assert_eq!(field.default, serde_json::Value::Null);
+        }
     }
 }

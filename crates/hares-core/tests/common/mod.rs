@@ -434,3 +434,66 @@ pub fn assert_step_bitwise(
         );
     }
 }
+
+/// Builds a synthetic single-zone dwelling with an operable south window and
+/// the supplied `[natural_ventilation]` table body. Shared by the suites that
+/// exercise the operable-window HVAC interlock and the duct-context plumbing
+/// through the real `Dwelling` entry point.
+pub fn synthetic_natural_ventilation_dwelling(
+    heating_c: f64,
+    cooling_c: f64,
+    deadband_c: f64,
+    nv_section: &str,
+) -> Dwelling {
+    let toml = format!(
+        r#"
+building_id = 1
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 172800
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = {deadband_c}
+
+[setpoints]
+heating_c = {heating_c}
+cooling_c = {cooling_c}
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+occupants_present = false
+
+[[windows]]
+id = "win-1"
+area_m2 = 6.0
+azimuth_deg = 180.0
+u_factor_w_m2_k = 3.0
+shgc = 0.7
+attached_to_wall_id = "wall-south"
+fraction_operable = 0.67
+
+[natural_ventilation]
+{nv_section}
+"#
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("interlock.toml");
+    std::fs::write(&path, toml).expect("write the synthetic interlock TOML");
+    Dwelling::from_toml_config(&path).expect("the synthetic interlock dwelling builds")
+}

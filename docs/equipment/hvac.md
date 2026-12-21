@@ -20,7 +20,7 @@ There is exactly one numeric encoding of operating modes: `OperatingMode::as_cod
 
 ## Sub-Metering Telemetry
 
-The served extensive telemetry channels carry the unit's actual delivered values at up to 100 percent of its nameplate: the declared HPXML load fraction is not a runtime multiplier (see [Sequential HVAC Load Allocation](#sequential-hvac-load-allocation)), it is consumed by the sequential plan and by autosizing. The per-component power sub-meters (`compressor_kw`, `fan_kw`, `crankcase_kw`, `backup_er_kw`, `pan_heater_kw`, `pump_power_kw`), the thermal and moisture channels, and the capacity and duct-loss channels sum to the unit total; verbosity 8 reports `Crankcase Power (kW)` on heat-pump heaters beside the other heater diagnostic columns. The served cooling channels (`coil_sensible_cooling_w`, `coil_latent_cooling_w`, `sensible_cooling_w`, `latent_cooling_w`, `latent_gains_w`, `fan_heat_w`, `duct_loss_w`, `economizer_free_cooling_w`, `economizer_oa_flow_m3_s`) and the served heating channels (`thermal_output_w`, `hp_capacity_w`, `er_capacity_w`, `heating_latent_w`, `defrost_q_w`, `defrost_extra_power_w`, `duct_loss_w`) feed the step's thermal-port and humidity-port contributions, EBM thermal input, and `CoreOutput` flows, with DSE and fan/economizer netting applied where those boundaries require it. The GSHP cooling borehole balance pairs served coil sensible and latent cooling with the compressor draw (`last_compressor_w`, post-voltage). The GSHP heating balance records `-(hp_capacity_w - step.compressor_w)`, likewise from served compressor-coil heat and compressor draw, excluding resistive-defrost zone heat. The telemetry keys keep their reporting spellings; power values use watts (SI), while flows and other physical channels keep their declared SI units. `defrost_extra_power_w` is served like the other channels and is a diagnostic in W of the defrost draw at the unit (for reverse-cycle defrost it is already contained in `compressor_kw`; for resistive defrost it is a separate resistive element reported only by this key). `hp_capacity_w` is compressor-coil delivery; continuous and discrete resistive-defrost zone heat instead joins backup resistance delivery in `er_capacity_w`.
+The served extensive telemetry channels carry the unit's actual delivered values at up to 100 percent of its nameplate: the declared HPXML load fraction is not a runtime multiplier (see [Sequential HVAC Load Allocation](#sequential-hvac-load-allocation)), it is consumed by the sequential plan and by autosizing. The per-component power sub-meters (`compressor_kw`, `fan_kw`, `crankcase_kw`, `backup_er_kw`, `pan_heater_kw`, `pump_power_kw`), the thermal and moisture channels, and the capacity and duct-loss channels sum to the unit total; verbosity 8 reports `Crankcase Power (kW)` on heat-pump heaters beside the other heater diagnostic columns. The served cooling channels (`coil_sensible_cooling_w`, `coil_latent_cooling_w`, `sensible_cooling_w`, `latent_cooling_w`, `latent_gains_w`, `fan_heat_w`, `duct_loss_w`, `economizer_free_cooling_w`, `economizer_oa_flow_m3_s`) and the served heating channels (`thermal_output_w`, `hp_capacity_w`, `er_capacity_w`, `heating_latent_w`, `defrost_q_w`, `defrost_extra_power_w`, `duct_loss_w`) feed the step's thermal-port and humidity-port contributions, EBM thermal input, and `CoreOutput` flows, with duct-distribution, DSE, and fan/economizer netting applied where those boundaries require it. `duct_infiltration_w` is an additive internal channel for the served-zone sensible load from duct-driven envelope infiltration; it is never emitted as an output column. The GSHP cooling borehole balance pairs served coil sensible and latent cooling with the compressor draw (`last_compressor_w`, post-voltage). The GSHP heating balance records `-(hp_capacity_w - step.compressor_w)`, likewise from served compressor-coil heat and compressor draw, excluding resistive-defrost zone heat. The telemetry keys keep their reporting spellings; power values use watts (SI), while flows and other physical channels keep their declared SI units. `defrost_extra_power_w` is served like the other channels and is a diagnostic in W of the defrost draw at the unit (for reverse-cycle defrost it is already contained in `compressor_kw`; for resistive defrost it is a separate resistive element reported only by this key). `hp_capacity_w` is compressor-coil delivery; continuous and discrete resistive-defrost zone heat instead joins backup resistance delivery in `er_capacity_w`.
 
 ## Sequential HVAC Load Allocation
 
@@ -37,7 +37,7 @@ The source rank matches OpenStudio-HPXML `get_hpxml_hvac_systems` (`hvac.rb:5482
 
 Each member's share of the remaining sensible load is `s_i = round5((f_i / R).min(1.0))`, with `R` the remaining declared fraction, and the virtual residual share is `s_0 = round5(1 - F)` for `0 < F < 1.0`. In Step 3 each member is armed with its share, stepped without a second `update_control`, and its actual signed delivery is read back from the zone's thermal slot, so a capacity-limited or locked-out member cascades its shortfall to the next.
 
-The virtual residual `s_0 * Q` is injected onto the dedicated `ThermalCategory::ResidualIdealHvac` only when the real systems actually deliver this step and at least one member sits on an energized, non-islanded bus. A blackout, an island, an unavailable period, or a forced-off override therefore suppresses the residual together with the real delivery, and the real systems still use `F * Q` so they cannot silently absorb the unmodeled `1 - F` share. A cooling residual is delivered at a `10 C` ideal supply air temperature and condenses the zone humidity above the `10 C` saturated humidity ratio, writing the matching moisture mass flow to the zone humidity port when a matching declared humidity accumulator is present so the thermal and humidity balances stay consistent. Heating and dry air deliver no latent; zones at or below `10 C + 1e-5 K` receive neither sensible nor latent residual cooling, and invalid or non-finite cooling-zone state fails closed. The category is excluded from the HVAC delivered telemetry, the COP metrics, the ASHRAE 152 duct activity, and the operable-window interlock. Its dedicated `Residual Ideal HVAC Delivered (W)` column is observe-only, and the residual also contributes to `Net Sensible Heat Gain - Indoor (W)` as part of the zone heat input.
+The virtual residual `s_0 * Q` is injected onto the dedicated `ThermalCategory::ResidualIdealHvac` only when the real systems actually deliver this step and at least one member sits on an energized, non-islanded bus. A blackout, an island, an unavailable period, or a forced-off override therefore suppresses the residual together with the real delivery, and the real systems still use `F * Q` so they cannot silently absorb the unmodeled `1 - F` share. A cooling residual is delivered at a `10 C` ideal supply air temperature and condenses the zone humidity above the `10 C` saturated humidity ratio, writing the matching moisture mass flow to the zone humidity port when a matching declared humidity accumulator is present so the thermal and humidity balances stay consistent. Heating and dry air deliver no latent; zones at or below `10 C + 1e-5 K` receive neither sensible nor latent residual cooling, and invalid or non-finite cooling-zone state fails closed. The category is excluded from the HVAC delivered telemetry, the COP metrics, the duct-distribution activity, and the operable-window interlock. Its dedicated `Residual Ideal HVAC Delivered (W)` column is observe-only, and the residual also contributes to `Net Sensible Heat Gain - Indoor (W)` as part of the zone heat input.
 
 Fraction-aware autosizing scales the raw zone design heating, cooling, and backup loads by the axis fraction (`fraction_heating_load_served` for heating and backup, `fraction_cooling_load_served` for cooling, each falling back to `fraction_load_served`, default `1.0`) before the ACCA Manual S oversizing factors and the `<AutosizingLimits>` clamps. A partial system is sized once to `f * Q_design` and delivers up to its whole autosized nameplate with no `f^2` starvation; a resolved fraction of `0.0` skips the design-day solve and keeps the positive-capacity floor while runtime stays in `Standby`.
 
@@ -291,7 +291,7 @@ Speed control modes:
 - **MultiSpeedInterpolated**: Linear interpolation between bracketing stages
 - **VariableSpeedIdeal**: Ideal modulation to match load
 
-On the ideal-capacity path, cooling `ControlSignal::IdealCapacity` is signed post-DSE served-zone net sensible demand, inverted exactly across all six DX cooling classes for single-speed cycling, variable-speed ideal, and discrete multi-stage ideal modes (including coil SHR, economizer free-cooling credit, and blower plus outdoor-air fan shaft heat, with the cubic blower affinity law and the post-economizer compressor runtime fraction preserved). Variable-speed ideal cooling solves the exact bracket root of `N(f) = request` with interpolated bracket capacity `T = b(f)` clamped to the capacity ceiling, covering free-cooling, capped, and DX-plus-economizer pieces and taking the lowest-stage root on a non-monotonic bracket; on an adjacent-stage bracket it blends coil SHR linearly across the bracketing stages (`(1 - f) * shr_lo + f * shr_hi`), blends full-on fan power linearly between stages, and computes compressor power from delivered total capacity times the interpolated stage EIR and curve EIR ratio (`total_capacity_w * stage_eir * eir_ratio`). Discrete multi-stage cooling brackets the request against current-condition curve-corrected stage net-sensible deliveries rather than gross coil capacities. Below Stage 0's reachable delivery it cycles Stage 0 with its PLF curve and fan draw. In discrete multi-stage ideal cooling, when the solver selects a full-on stage or an adjacent-stage bracket, delivered capacity and compressor power are extensive stage sums, cooling sensible ratio is capacity-weighted, fan power blends each stage's full-on draw, and continuous full-on operation applies with PLR, PLF, and RTF equal to 1.0 (without cycling degradation). Power is continuous across the Stage-0 delivery boundary for standard normalized PLF curves (`PLF(1.0) = 1.0`), and even for non-normalized synthetic curves (`PLF(1.0) != 1.0`) there is no downward power step across the full-on stage and bracket range. Requests above the ladder's reachable net-sensible maximum saturate at that maximum, including an interior bracket maximum when delivery is non-monotonic; full-on stage and bracket operation keep the same unity factors. Heating brackets against the post-defrost ladder, falling back to the pre-defrost ladder when a discrete defrost event or melt term leaves no post-defrost capacity, and nets any continuous resistive defrost element before sizing the coil (treating `PLR = 1.0` at the Stage-0 continuous-element ceiling `C_0_post + E_elem` as full-on with `PLF = 1.0`, keeping power continuous across that boundary for normalized PLF curves). When the compressor is available, emergency resistance in ideal mode compares the gross pre-duct-loss request against available heat at the selected operating point: post-defrost, startup-degraded, externally capped compressor delivery plus defrost zone heat, and for discrete multi-stage ideal heating also delivering fan heat (single-speed and `VariableSpeedIdeal` staging thresholds omit fan heat, though the residual backup equation subtracts fan heat generally). At full startup without external curtailment, an above-top request therefore tests against the top-stage ceiling; startup degradation, a compressor lockout, a zero-capacity ladder, or an external capacity limit can make backup necessary below the nameplate top stage. Single-speed units and non-ideal fine-cycling paths keep their existing single-stage and thermostat cycling control. The ideal-mode discrete behavior and its divergence from OCHRE are recorded as D-054 in [DIVERGENCES.md](../alignment/DIVERGENCES.md).
+On the ideal-capacity path, cooling `ControlSignal::IdealCapacity` is signed served-zone net sensible demand, inverted exactly across all six DX cooling classes for single-speed cycling, variable-speed ideal, and discrete multi-stage ideal modes (including coil SHR, economizer free-cooling credit, and blower plus outdoor-air fan shaft heat, with the cubic blower affinity law and the post-economizer compressor runtime fraction preserved). With static duct tiers the equipment recovers the pre-DSE demand through `pre_dse_capacity_w`; with the live dynamic duct model active it solves the served demand directly through the coupled duct forward and inverse equations, including per-stage airflow and no static DSE pre-division. Variable-speed ideal cooling solves the exact bracket root of `N(f) = request` with interpolated bracket capacity `T = b(f)` clamped to the capacity ceiling, covering free-cooling, capped, and DX-plus-economizer pieces and taking the lowest-stage root on a non-monotonic bracket; on an adjacent-stage bracket it blends coil SHR linearly across the bracketing stages (`(1 - f) * shr_lo + f * shr_hi`), blends full-on fan power linearly between stages, and computes compressor power from delivered total capacity times the interpolated stage EIR and curve EIR ratio (`total_capacity_w * stage_eir * eir_ratio`). Discrete multi-stage cooling brackets the request against current-condition curve-corrected stage net-sensible deliveries rather than gross coil capacities. Below Stage 0's reachable delivery it cycles Stage 0 with its PLF curve and fan draw. In discrete multi-stage ideal cooling, when the solver selects a full-on stage or an adjacent-stage bracket, delivered capacity and compressor power are extensive stage sums, cooling sensible ratio is capacity-weighted, fan power blends each stage's full-on draw, and continuous full-on operation applies with PLR, PLF, and RTF equal to 1.0 (without cycling degradation). Power is continuous across the Stage-0 delivery boundary for standard normalized PLF curves (`PLF(1.0) = 1.0`), and even for non-normalized synthetic curves (`PLF(1.0) != 1.0`) there is no downward power step across the full-on stage and bracket range. Requests above the ladder's reachable net-sensible maximum saturate at that maximum, including an interior bracket maximum when delivery is non-monotonic; full-on stage and bracket operation keep the same unity factors. Heating brackets against the post-defrost ladder, falling back to the pre-defrost ladder when a discrete defrost event or melt term leaves no post-defrost capacity, and nets any continuous resistive defrost element before sizing the coil (treating `PLR = 1.0` at the Stage-0 continuous-element ceiling `C_0_post + E_elem` as full-on with `PLF = 1.0`, keeping power continuous across that boundary for normalized PLF curves). When the compressor is available, emergency resistance in ideal mode compares the gross pre-duct-loss request against available heat at the selected operating point: post-defrost, startup-degraded, externally capped compressor delivery plus defrost zone heat, and for discrete multi-stage ideal heating also delivering fan heat (single-speed and `VariableSpeedIdeal` staging thresholds omit fan heat, though the residual backup equation subtracts fan heat generally). At full startup without external curtailment, an above-top request therefore tests against the top-stage ceiling; startup degradation, a compressor lockout, a zero-capacity ladder, or an external capacity limit can make backup necessary below the nameplate top stage. Single-speed units and non-ideal fine-cycling paths keep their existing single-stage and thermostat cycling control. The ideal-mode discrete behavior and its divergence from OCHRE are recorded as D-054 in [DIVERGENCES.md](../alignment/DIVERGENCES.md).
 
 Full-load rated reporting reads the top stage of the ladder, not Stage 0. `CoolingCore::resolved_cooling_parameters` and `HeatPumpHeaterCore::resolved_parameters` publish the stage table's last capacity and EIR as `rated_capacity_w` and `rated_eir`, the same values surfaced by `Dwelling.resolved_model()["equipment"]` and `DwellingBlueprint.validate()`. The omitted-scalar stage-EIR fallbacks on the heat-pump cooler wrappers resolve from the same final stage. For a heat-pump cooler with no scalar cooling EIR and no explicit PLF curve, that fallback also supplies the SEER-derived PLF cycling coefficient used across both `MultiSpeedInterpolated` fine-cycling and below-Stage-0 ideal-discrete cycling. Single-speed units are unchanged because their first and last stage coincide.
 
@@ -497,9 +497,10 @@ Dispatch depends on the control mode. In ideal mode (`use_ideal`, the
 coarse-timestep ideal-capacity solver) the element fills the exact thermal
 residual from the gross pre-DSE request
 `gross_ideal_capacity_w = pre_dse_capacity_w(ideal_capacity_w, dse)`
-(identical to `ideal_capacity_w` at unity DSE, `dse = 1.0`) after heat-pump
-capacity, indoor fan heat, and any continuous or discrete resistive-defrost
-zone heat,
+(identical to `ideal_capacity_w` at unity DSE, `dse = 1.0`; with dynamic
+ducts active the coupled duct inverse supplies the exact emergency-resistance
+residual instead) after heat-pump capacity, indoor fan heat, and any
+continuous or discrete resistive-defrost zone heat,
 `backup_thermal_w = clamp(gross_ideal_capacity_w - hp_capacity_w - fan_power_w - defrost_zone_heat_w, 0,
 backup_capacity_w)` and `er_capacity_w = backup_thermal_w + defrost_zone_heat_w`,
 for every heat-pump type and every stage count;
@@ -516,11 +517,11 @@ reports `runtime_fraction = 0.0` with `cop = None`, since no compressor runs.
 ```mermaid
 graph LR
     HP["Heat Pump"]
-    HP -->|"sensible_gain_w × duct_dse"| TH["Thermal Port<br/>(Zone)"]
+    HP -->|"sensible_gain_w × duct distribution"| TH["Thermal Port<br/>(Zone)"]
     HP -->|"compressor + fan + ER + crankcase"| EL["Electrical Port"]
 ```
 
-- Heater: `ThermalCategory::HvacHeating`, applies `duct_dse`
+- Heater: `ThermalCategory::HvacHeating`, routed through the duct distribution split (dynamic model or static DSE/unity tier)
 - Cooler: negative sensible + latent via SHR split, `ThermalCategory::HvacCooling`
 - Electrical (heater): compressor + fan + ER backup + crankcase heater + pan heater (MSHP), plus reactive power per [power-factor](./power-factor.md)
 - Electrical (cooler): compressor + fan + crankcase heater (cooling-only ASHP/MSHP and standalone AC; zero for a paired heat-pump cooler), plus reactive power per the same rule
@@ -585,7 +586,7 @@ All typed HVAC equipment is covered by the class-defaults table in [power-factor
 ```mermaid
 graph LR
     F["Furnace"]
-    F -->|"capacity × duty × duct_dse"| TH["Thermal Port<br/>(Zone)"]
+    F -->|"capacity × duty × duct distribution"| TH["Thermal Port<br/>(Zone)"]
     F -->|"rated × EIR × duty + reactive"| EL["Electrical Port"]
     F -->|"fuel consumption"| FU["Fuel Port<br/>(configured combustion fuel)"]
 ```
@@ -688,7 +689,7 @@ EnergyPlus applies only to continuous-fan operation
 
 ### Port Interactions
 
-- **Thermal**: negative sensible (cooling) + latent, both with `duct_dse`
+- **Thermal**: negative sensible (cooling) + latent, routed through the duct distribution split
 - **Electrical**: compressor + fan + crankcase heater (zero on a paired heat-pump cooler), plus reactive power per [power-factor.md](./power-factor.md)
 
 **Reactive power**: per component (`hvac::reactive`): compressor PF 0.96 (HVAC_COOLING class, or `"zip"` override), fan PF 0.87, crankcase heater resistive (Q ≡ 0). Same component PFs across Central AC, Room AC, ASHP/MSHP/GSHP/WSHP cooler; GSHP/WSHP coolers add their loop pump at PF 0.84 (PUMPS class).
@@ -794,15 +795,71 @@ Shared psychrometric cooling coil solver used by AC and heat pump cooler:
 
 ---
 
-## Duct Distribution (ASHRAE 152)
+## Duct Distribution
 
-**Source**: `crates/hares-equipment/src/hvac/helpers.rs` -> `hares_physics::ashrae152`
+**Source**: `crates/hares-equipment/src/hvac/duct_distribution.rs`, `crates/hares-physics/src/duct_model.rs`, `crates/hares-physics/src/ashrae152.rs`, `crates/hares-input/src/hpxml/resolve_hvac.rs`
 
-- Direct `duct_dse` config override takes priority
-- Dynamic calculation from supply/return duct parameters (leakage fractions, areas, R-values)
-- Supply leakage to unconditioned zones reduces delivered capacity
-- Return leakage increases infiltration load
-- Duct wall conduction accounts for temperature delta between supply air and unconditioned space
+All ducted HVAC families (`Air Conditioner`, heat-pump heater and cooler,
+`Gas Furnace`, and `Electric Furnace`) share one four-tier duct distribution
+precedence:
+
+1. **Explicit DSE override:** a per-season `dse_heat` or `dse_cool` on
+   `DuctConfig` delivers the clamped DSE to the served zone and discards the
+   remainder outdoors with no modeled duct zone.
+2. **Live dynamic duct model:** one modeled unconditioned duct zone with
+   complete geometry and a known mechanical-flow direction runs the coupled
+   forward and inverse duct model in [duct_model.rs](../../crates/hares-physics/src/duct_model.rs).
+   It solves return-plenum and airstream conduction, supply and return
+   leakage to the duct zone, outdoor makeup on a depressurized duct zone
+   (zero when pressurized), general mechanical supply/exhaust imbalance, and
+   PLR/RTF composition from the live zone, duct-zone, and outdoor states.
+   The served zone receives the net conditioned delivery; the duct zone
+   receives its pure physical gain under `ThermalCategory::DuctLoss`, and
+   dynamic ducted heating declares humidity ports for both zones.
+3. **Corrected static ASHRAE 152 fallback:** a single modeled duct zone uses
+   `ThermalRegainPolicy::AlreadyModeled` (served share capped at `DE` from
+   `DSE_no_regain`, `1 - DE` to the duct zone, and any remaining share
+   outdoors), so thermal regain is credited once even for return-dominant
+   ducts whose empirical DSE exceeds `DE`. An unmodeled or multi-location
+   duct system uses `ThermalRegainPolicy::Credit` with `duct_zone_id: None`;
+   direct callers with exterior-wall ducts and a modeled `duct_zone_id` take
+   `AlreadyModeled`. The static climate-station lookup uses the
+   resolved site latitude and longitude carried on `DuctConfig`'s
+   `duct_latitude_deg` / `duct_longitude_deg` (legacy default coordinates
+   apply only to standalone configs with no site), and a
+   dynamic unit with unknown mechanical direction logs a once-per-unit warning
+   and uses its corrected static fallback.
+4. **Unity:** conditioned-space ducts or no ducts deliver the full capacity
+   to the served zone.
+
+`GasFurnace` passes its configured stage count plus low-stage capacity and
+airflow into the shared initializer, while `ElectricFurnace` passes its
+configured stage count with no low-stage capacity or airflow (the initializer
+substitutes the high-speed values when selecting the multi-speed ASHRAE 152
+factors). HPXML resolution parses `<DuctEffectiveRValue>` as a finite
+positive IP R-value converted to SI, accumulates exact per-duct `area / R_eff`
+conductance per side, and keeps explicit zero leakage distinct from absent
+leakage. When ducts span more than one unconditioned zone, resolution emits a
+structured warning naming the locations and falls back to static `Credit` with
+no modeled duct zone rather than attributing combined losses to the first
+zone. The resolved geometry and site coordinates survive autosizing through
+the `duct_keys` allowlist.
+
+The thermal solver prepares a `Copy` `DuctStepContext` (fan-off infiltration,
+directional mechanical supply and exhaust flows, and the config-only
+mechanical direction) and the step pipeline pushes it to every equipment
+model at each prepare or re-prepare site before ideal evaluation. A dynamic
+unit without a prepared context fails closed; a restored unit clears its
+context until the next prepare. The internal `duct_infiltration_w` telemetry
+channel reports the served-zone duct-driven infiltration load, and
+`duct_loss_w` reports pre-duct airstream output minus net conditioned delivery
+(including duct-induced infiltration and interzone mixing), while
+`duct_infiltration_w` separately reports the infiltration component. Checkpoint
+and thermal snapshot formats are unchanged. The physics rationale and the
+intentional divergences from OCHRE and the EnergyPlus EMS `@Abs(Qducts)`
+shortcut are recorded in
+[PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md) and
+[alignment/DIVERGENCES.md](../alignment/DIVERGENCES.md) D-065 and D-066.
 
 ## Grid Outage Behaviour
 
