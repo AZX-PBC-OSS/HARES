@@ -2253,6 +2253,50 @@ impl ThermalSolver {
         out: &mut DomainUpdate,
         control: AirflowControl,
     ) -> Result<(), HaresError> {
+        let previous_active_flow_model = self.active_flow_model;
+        let previous_input_phase = self.input_phase;
+        if !self.config.floor_buoyancy_surfaces.is_empty() {
+            self.floor_buoyancy_pre_u_save_buf
+                .copy_from(&self.floor_buoyancy_pre_u);
+        }
+        let mut state_swapped = false;
+        let result = self.integrate_inner_commit(ports, env, out, control, &mut state_swapped);
+        if result.is_err() {
+            // A failed integrate has not committed a new step. Restore every
+            // state member the next ideal-capacity solve reads beside last_u
+            // and last_coupling so it cannot mix the failed step's inputs with
+            // the committed operator, and put the previous state back if it
+            // had already swapped. Invalidate caches so the restored model and
+            // background refill instead of reusing the failed step's scratch.
+            self.active_flow_model = previous_active_flow_model;
+            self.input_phase = previous_input_phase;
+            if !self.config.floor_buoyancy_surfaces.is_empty() {
+                self.floor_buoyancy_pre_u
+                    .copy_from(&self.floor_buoyancy_pre_u_save_buf);
+            }
+            self.coupling_buf.clone_from(&self.last_coupling);
+            match &self.last_diag_coupling {
+                Some(diag) => self.diag_coupling_buf.clone_from(diag),
+                None => self.diag_coupling_buf.clear(),
+            }
+            if state_swapped {
+                std::mem::swap(&mut self.x, &mut self.rhs_buf);
+            }
+            self.invalidate_solve_prefix();
+            self.invalidate_n_x();
+            self.invalidate_woodbury_factorization();
+        }
+        result
+    }
+
+    fn integrate_inner_commit(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        out: &mut DomainUpdate,
+        control: AirflowControl,
+        state_swapped: &mut bool,
+    ) -> Result<(), HaresError> {
         // last_u (rebuilt here) changes on this path, so the u-dependent
         // ideal-capacity prefix is stale. `x` does not change until the swap
         // below, so the cached `N·x` survives into the step and balance; the
@@ -2419,6 +2463,7 @@ impl ThermalSolver {
         }
 
         std::mem::swap(&mut self.x, &mut self.rhs_buf);
+        *state_swapped = true;
         // `self.x` is now the next state: the cached `N·x` describes the
         // previous one and must not be reused by the next step.
         self.invalidate_n_x();
@@ -2430,15 +2475,14 @@ impl ThermalSolver {
         self.recompute_airflow_diagnostics();
 
         // Zero-allocation output: y_next = C·x + D·u into the persistent
-        // `y_buf`, with `du_buf` holding the D·u half. The buffer is swapped
-        // out (`u_buf`-style) so it can be handed back after
-        // `format_domain_update` reads it.
-        let mut y_next = std::mem::replace(&mut self.y_buf, DVector::zeros(0));
+        // `y_buf`, with `du_buf` holding the D·u half. Write in place so a
+        // later error leaves the reusable output buffer allocated, then move
+        // it out only once for `format_domain_update`.
         let model = match self.active_flow_model {
             Some(idx) => &self.config.ventilation.flow_models[idx].model,
             None => &self.model,
         };
-        model.output_into(&self.x, &u, &mut y_next, &mut self.du_buf);
+        model.output_into(&self.x, &u, &mut self.y_buf, &mut self.du_buf);
 
         // Net interior-face convection per boundary category. This feeds the
         // "Wall/Floor/Roof/Window/Internal Mass Heat Gain - Indoor (W)"
@@ -2459,7 +2503,7 @@ impl ThermalSolver {
                     "indoor zone output index must exist in the wiring — \
                          validated at ThermalSolver construction",
                 );
-            let t_zone = y_next[zone_output_idx];
+            let t_zone = self.y_buf[zone_output_idx];
             for (i, diag) in self.config.boundary_diagnostics.iter().enumerate() {
                 use super::config::{BoundaryDiagnosticInfo, DrivingTemp};
                 let (q, category) = match diag {
@@ -2538,7 +2582,7 @@ impl ThermalSolver {
                                 "steady-state diagnostic zone output index must exist; \
                                  validated at ThermalSolver construction",
                             );
-                        let t_zone = y_next[zone_output_idx];
+                        let t_zone = self.y_buf[zone_output_idx];
                         let t_driving = match driving_temp {
                             DrivingTemp::Outdoor => self.cached_outdoor_temp_c,
                             DrivingTemp::Ground { depth_m } => {
@@ -3159,6 +3203,7 @@ impl ThermalSolver {
         }
         self.u_buf = u;
 
+        let y_next = std::mem::replace(&mut self.y_buf, DVector::zeros(0));
         self.format_domain_update(&y_next, latent_by_zone, out);
         self.y_buf = y_next;
         Ok(())

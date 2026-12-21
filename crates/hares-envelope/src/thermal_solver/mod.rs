@@ -513,6 +513,9 @@ pub struct ThermalSolver {
     /// transfer from being counted twice. It travels in the checkpoint so a
     /// solve before the next prepare sees the written run's background.
     floor_buoyancy_pre_u: DVector<f64>,
+    /// Pre-allocated backup of `floor_buoyancy_pre_u` for failed-integrate
+    /// rollback, so restoring the committed background allocates nothing.
+    floor_buoyancy_pre_u_save_buf: DVector<f64>,
     /// Reusable trial input vector for the ideal-capacity solve's buoyancy
     /// fixed point: the pre-buoyancy background with the zone's sensible
     /// column overridden, so the projection can be evaluated without a second
@@ -2526,6 +2529,7 @@ impl ThermalSolver {
             floor_buoyancy_d_agg: vec![0.0f64; n_states],
             floor_buoyancy_base_next: DVector::zeros(n_states),
             floor_buoyancy_pre_u: DVector::zeros(n_inputs),
+            floor_buoyancy_pre_u_save_buf: DVector::zeros(n_inputs),
             floor_buoyancy_trial_u: DVector::zeros(n_inputs),
             floor_buoyancy_work_u: DVector::zeros(n_inputs),
             floor_buoyancy_base_next_ref: DVector::zeros(n_states),

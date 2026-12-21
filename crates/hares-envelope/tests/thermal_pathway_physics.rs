@@ -1362,91 +1362,141 @@ fn floor_buoyancy_ideal_cooling_capacity_lands_on_target() {
 /// deposited after prepare, the next step's ideal-capacity solve must include
 /// the late delta in both its shared prefix and its floor-buoyancy fold, match
 /// a restored post-prepare snapshot bit for bit, and land on target when the
-/// solved capacity and late gains are integrated.
+/// solved capacity and late gains are integrated, with and without Woodbury
+/// coupling.
 #[test]
 fn floor_buoyancy_ideal_capacity_nets_late_gains_and_restores_bitwise() {
-    let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
-    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+    for ventilation_flow_m3_s in [0.0, 0.05] {
+        let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+        common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+        solver.set_ventilation_flow(ventilation_flow_m3_s).unwrap();
 
-    let mut pre_prepare_ports = common::radiant_ports(1200.0);
-    pre_prepare_ports.thermal[0].add(400.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
-    let mut late_ports = pre_prepare_ports.clone();
-    late_ports.thermal[0].add(
-        300.0,
-        800.0,
+        let mut pre_prepare_ports = common::radiant_ports(1200.0);
+        pre_prepare_ports.thermal[0].add(
+            400.0,
+            0.0,
+            0.0,
+            hares_types::ThermalCategory::InternalGain,
+        );
+        let mut late_ports = pre_prepare_ports.clone();
+        late_ports.thermal[0].add(
+            300.0,
+            800.0,
+            0.0,
+            hares_types::ThermalCategory::InternalGain,
+        );
+
+        // Step 1 establishes a non-zero late_non_hvac_port_input_delta carrying
+        // both late convective (zone column) and late radiant (slab surface column)
+        // gains.
+        let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+        solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+        solver.integrate(&late_ports, &env, &mut out).unwrap();
+
+        // Step 2 prepares with pre-prepare gains only, then solves with buoyancy
+        // active for both the live solver and a snapshot restored immediately
+        // after prepare.
+        solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+        let prepared_snapshot = solver.snapshot_state();
+        let (mut restored, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+        restored.restore_state(&prepared_snapshot).unwrap();
+
+        let target_c = 22.0;
+        let live_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+        let restored_capacity_w = restored.solve_ideal_capacity_for_target(ZONE, target_c);
+        assert!(
+            live_capacity_w.is_finite() && live_capacity_w < 0.0,
+            "warm sunlit slab zone must require finite cooling, got {live_capacity_w} W"
+        );
+        assert_eq!(
+            live_capacity_w.to_bits(),
+            restored_capacity_w.to_bits(),
+            "post-prepare ideal solve must match a restored snapshot bit for bit: \
+         live={live_capacity_w} W, restored={restored_capacity_w} W"
+        );
+
+        let mut live_delivery = late_ports.clone();
+        live_delivery.thermal[0].add(
+            live_capacity_w,
+            0.0,
+            0.0,
+            hares_types::ThermalCategory::HvacCooling,
+        );
+        solver.integrate(&live_delivery, &env, &mut out).unwrap();
+        let integrated_zone_input = solver.last_u_debug()[wiring.zone_col];
+        assert!(
+            integrated_zone_input > live_capacity_w + 700.0,
+            "upward floor buoyancy must remain active during integration: \
+         zone_input={integrated_zone_input} W, pre_transfer={} W",
+            live_capacity_w + 700.0
+        );
+        let live_actual_c = zone_temp(&out);
+        assert!(
+            (live_actual_c - target_c).abs() < 1e-9,
+            "live floor-buoyancy ideal solve must net late convective and radiant gains \
+         and land on target: target={target_c}, actual={live_actual_c}, \
+         capacity={live_capacity_w}"
+        );
+
+        let mut restored_delivery = late_ports;
+        restored_delivery.thermal[0].add(
+            restored_capacity_w,
+            0.0,
+            0.0,
+            hares_types::ThermalCategory::HvacCooling,
+        );
+        let mut restored_out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+        restored
+            .integrate(&restored_delivery, &env, &mut restored_out)
+            .unwrap();
+        let restored_actual_c = zone_temp(&restored_out);
+        assert!(
+            (restored_actual_c - target_c).abs() < 1e-9,
+            "restored floor-buoyancy ideal solve must fold late radiant gains and land \
+             on target: flow={ventilation_flow_m3_s}, target={target_c}, \
+             actual={restored_actual_c}, capacity={restored_capacity_w}"
+        );
+        assert_eq!(
+            solver.snapshot_state().last_coupling.is_empty(),
+            ventilation_flow_m3_s == 0.0,
+            "the positive-flow case must exercise the Woodbury operator"
+        );
+    }
+}
+
+/// A failed integrate must leave the last committed prepare usable by the next
+/// ideal solve, including its buoyancy background and coupling operator.
+#[test]
+fn failed_integrate_preserves_committed_floor_buoyancy_capacity_inputs() {
+    let (mut solver, env, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+    solver.set_ventilation_flow(0.05).unwrap();
+
+    let mut ports = common::radiant_ports(1200.0);
+    ports.thermal[0].add(400.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+    solver.prepare_inputs(&ports, &env).unwrap();
+    let committed_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, 22.0);
+    assert!(committed_capacity_w.is_finite() && committed_capacity_w < 0.0);
+
+    let mut changed_env = env.clone();
+    changed_env.weather.outdoor_temp_c = -10.0;
+    ports.thermal[0].add(
+        f64::INFINITY,
+        0.0,
         0.0,
         hares_types::ThermalCategory::InternalGain,
     );
-
-    // Step 1 establishes a non-zero late_non_hvac_port_input_delta carrying
-    // both late convective (zone column) and late radiant (slab surface column)
-    // gains.
     let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
-    solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
-    solver.integrate(&late_ports, &env, &mut out).unwrap();
+    solver
+        .integrate(&ports, &changed_env, &mut out)
+        .expect_err("a non-finite integrated input must fail the coupled step");
 
-    // Step 2 prepares with pre-prepare gains only, then solves with buoyancy
-    // active for both the live solver and a snapshot restored immediately
-    // after prepare.
-    solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
-    let prepared_snapshot = solver.snapshot_state();
-    let (mut restored, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
-    restored.restore_state(&prepared_snapshot).unwrap();
-
-    let target_c = 22.0;
-    let live_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
-    let restored_capacity_w = restored.solve_ideal_capacity_for_target(ZONE, target_c);
-    assert!(
-        live_capacity_w.is_finite() && live_capacity_w < 0.0,
-        "warm sunlit slab zone must require finite cooling, got {live_capacity_w} W"
-    );
+    let recovered_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, 22.0);
     assert_eq!(
-        live_capacity_w.to_bits(),
-        restored_capacity_w.to_bits(),
-        "post-prepare ideal solve must match a restored snapshot bit for bit: \
-         live={live_capacity_w} W, restored={restored_capacity_w} W"
-    );
-
-    let mut live_delivery = late_ports.clone();
-    live_delivery.thermal[0].add(
-        live_capacity_w,
-        0.0,
-        0.0,
-        hares_types::ThermalCategory::HvacCooling,
-    );
-    solver.integrate(&live_delivery, &env, &mut out).unwrap();
-    let integrated_zone_input = solver.last_u_debug()[wiring.zone_col];
-    assert!(
-        integrated_zone_input > live_capacity_w + 700.0,
-        "upward floor buoyancy must remain active during integration: \
-         zone_input={integrated_zone_input} W, pre_transfer={} W",
-        live_capacity_w + 700.0
-    );
-    let live_actual_c = zone_temp(&out);
-    assert!(
-        (live_actual_c - target_c).abs() < 1e-9,
-        "live floor-buoyancy ideal solve must net late convective and radiant gains \
-         and land on target: target={target_c}, actual={live_actual_c}, \
-         capacity={live_capacity_w}"
-    );
-
-    let mut restored_delivery = late_ports;
-    restored_delivery.thermal[0].add(
-        restored_capacity_w,
-        0.0,
-        0.0,
-        hares_types::ThermalCategory::HvacCooling,
-    );
-    let mut restored_out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
-    restored
-        .integrate(&restored_delivery, &env, &mut restored_out)
-        .unwrap();
-    let restored_actual_c = zone_temp(&restored_out);
-    assert!(
-        (restored_actual_c - target_c).abs() < 1e-9,
-        "restored floor-buoyancy ideal solve must fold late radiant gains and land \
-         on target: target={target_c}, actual={restored_actual_c}, \
-         capacity={restored_capacity_w}"
+        recovered_capacity_w.to_bits(),
+        committed_capacity_w.to_bits(),
+        "a failed integrate must preserve the committed buoyancy background and coupling: \
+         before={committed_capacity_w}, after={recovered_capacity_w}"
     );
 }
 
@@ -2634,6 +2684,42 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
         "a direct integrate must not carry a stale prepared baseline into the next \
          solve: target={target_c}, actual={changed_actual_c}, \
          capacity={changed_capacity_w}"
+    );
+
+    // A failed integrate must not publish its staged environmental or
+    // convective shares. The next solve still uses the last committed prepare,
+    // so changing the environment and injecting a non-finite equipment gain
+    // must leave both the capacity and the public cycling-duty share unchanged.
+    direct_solver
+        .prepare_inputs(&pre_prepare_ports, &env_sunny)
+        .unwrap();
+    let committed_capacity_w = direct_solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    let committed_non_hvac_w = direct_solver.non_hvac_zone_inputs()[&ZONE];
+    let mut non_finite_ports = pre_prepare_ports.clone();
+    non_finite_ports.thermal[0].add(
+        f64::INFINITY,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+    let err = direct_solver
+        .integrate(&non_finite_ports, &env_dark, &mut out)
+        .expect_err("a non-finite integrated input must fail the coupled step");
+    assert!(
+        err.to_string().contains("non-finite"),
+        "the failure must identify the non-finite input: {err}"
+    );
+    let recovered_capacity_w = direct_solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    assert_eq!(
+        recovered_capacity_w.to_bits(),
+        committed_capacity_w.to_bits(),
+        "a failed integrate must preserve the committed environmental share: \
+         before={committed_capacity_w}, after={recovered_capacity_w}"
+    );
+    assert_eq!(
+        direct_solver.non_hvac_zone_inputs()[&ZONE].to_bits(),
+        committed_non_hvac_w.to_bits(),
+        "a failed integrate must preserve the committed cycling-duty share"
     );
 }
 
