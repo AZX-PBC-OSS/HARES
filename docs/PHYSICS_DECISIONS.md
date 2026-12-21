@@ -6076,21 +6076,70 @@ retyped to the coupling records with an optional `last_diag_coupling` beside
 it for the `PerStepTarp` diagonal records, `THERMAL_SNAPSHOT_SCHEMA_VERSION`
 advances from `5` to `6`, and `CHECKPOINT_VERSION` advances from `36` to
 `37`. Zero-coupling steps keep the previous bitwise path (BESTEST Cases 195
-and 395 hold their zero-ULP pins), the coarse-timestep contraction is gone
-(the committed-fixture 3600 s versus 300 s heating drift moves from
-`-17.1` percent to `+1.5` percent and cooling from `-4.5` to `-1.3` percent,
+and 395 hold their zero-ULP pins), the coarse-timestep contraction shrinks
+(the committed-fixture 3600 s versus 300 s heating drift moves from `-17.1`
+percent to `+1.5` percent and cooling from `-4.5` to `-1.3` percent,
 `tests/bestest/timestep_sweep.rs`), and all twelve golden manifests are
 re-captured with `git_dirty=false` (the movements are in `docs/python.md`
 under "Numeric changes", and the alignment record in
-`docs/alignment/DIVERGENCES.md` D-063). The restored within-step mass
-response moves the airflow-bearing BESTEST cases as well: Case 900 annual
-heating rises from `1255.41` to `1974.31` kWh and cooling falls from
-`2621.72` to `2192.79` kWh at 3600 s, while the annual 3600/900/300 s sweep
-gives `1974.31`/`1945.98`/`1931.38` kWh heating and
-`2192.79`/`2246.72`/`2364.98` kWh cooling: Case 900 heating remains above
-its band ceiling at 300 s while cooling moves inside its band by 300 s,
-consistent with the operator's documented first-order dynamic order. Only
-Case 900FF peak returns inside its ASHRAE 140 band and retires its drift
-lock; every
-remaining out-of-band row stays pinned at its measured baseline without
-widening any band.
+`docs/alignment/DIVERGENCES.md` D-063). At that change the restored
+within-step mass response moved the airflow-bearing BESTEST cases: Case 900
+annual heating rose from `1255.41` to `1974.31` kWh and cooling fell from
+`2621.72` to `2192.79` kWh at 3600 s, Case 600 heating `4004.54` to
+`4796.92` kWh and cooling `5708.17` to `5376.50` kWh, Case 640 heating
+energy `2515.43` to `3065.45` kWh, Case 920 heating `3129.50` to `4104.69`
+kWh, Case 600FF peak `73.26` to `70.27` C and minimum `-11.95` to `-12.79`
+C, Case 900FF peak `47.00` to `44.74` C (in band, lock retired) and minimum
+`2.76` to `-0.15` C, and Cases 650/950 cooling `4739.64` to `4536.83` kWh
+and `682.21` to `685.11` kWh (both in band). The subsequent ideal-capacity
+environmental netting section below carries the current measured rows. No
+band widened.
+
+## The ideal-capacity solve nets the current step's environmental zone-column injection
+
+`solve_ideal_capacity_for_target` solves for the absolute zone sensible
+input column value that lands the zone on its target. The input build writes
+the non-port environmental injections onto that column before the ports: the
+window solar air share, the window sky-longwave correction, the iterative
+opaque exterior-skin share, and the interior script-F longwave air fraction.
+Previously the solve subtracted only the previous integrate's non-HVAC
+convective port share, so the environmental share entered the column twice
+and IdealHVAC under-cooled by that amount, overshooting the setpoint by
+`g_zone(dt) * env_u_z` (`+1.77 K` at 3600 s versus `+0.72 K` at 300 s on
+sunlit Case 600). `build_input_vector` now stages those column values and
+commits them only after every fallible step of the build succeeds; the solve
+subtracts that zero-lag term together with the previous integrate's non-HVAC
+port share. Cycling equipment keeps the unchanged convective-only non-HVAC
+share (`netted_cycling_duty`). `ThermalSnapshot` schema `6` does not
+serialize the step-scoped environmental term, so `restore_state` clears it
+and a standalone caller must call `prepare_inputs` before an ideal-capacity
+solve (`Dwelling` resume always does).
+
+The corrected delivery changes the BESTEST rows: Case 600 heating
+`4796.92 -> 4817.82` kWh (over the ceiling, baseline refreshed) and cooling
+`5376.50 -> 5883.62` kWh (in band, baseline retired); Case 640 heating
+energy `3065.45 -> 3044.34` kWh (over, baseline refreshed); Case 650 cooling
+`4536.83 -> 5005.67` kWh (over, baseline added); Case 900 heating
+`1974.31 -> 1977.16` kWh (over, baseline refreshed) and cooling `2192.79 ->
+2489.12` kWh (in band, baseline retired); Case 920 heating `4104.69 ->
+4046.23` kWh (over, baseline refreshed) and cooling `2606.69 -> 2760.64`
+kWh (in band); Case 950 cooling `685.11 -> 838.15` kWh (over, baseline
+added). Free-float Cases 600FF/900FF and the in-depth controls 195/395 are
+bitwise unchanged. The annual 3600/900/300 s sweeps over the committed
+`600.toml` and `900.toml` fixtures (`duration = 31536000`, start
+`2024-01-01T00:00:00-07:00`, release build) measure Case 600 heating
+`4817.82/4745.11/4736.27` kWh and cooling `5883.62/6025.82/6065.89` kWh,
+Case 900 heating `1977.16/1939.65/1930.63` kWh and cooling
+`2489.12/2528.07/2547.24` kWh, 600FF peak `70.27/69.68/69.58` C, and 900FF
+peak `44.74/44.47/44.43` C: all within 3 percent of the 300 s limit over the
+annual horizon, while the committed 14-day regression suite
+(`tests/bestest/timestep_sweep.rs`) bounds every refinement unconditionally
+within 5 percent of the finest limit (Case 600 cooling drift 2.35 percent,
+down from 5.29 percent) and keeps monotonicity as a diagnostic only. The
+same change re-captures ten golden manifests (values in `docs/python.md`
+under "Numeric changes"), and the alignment record is
+`docs/alignment/DIVERGENCES.md` D-063. Pinning tests:
+`crates/hares-envelope/tests/thermal_pathway_physics.rs`
+(`ideal_capacity_lands_on_target_when_solar_and_interior_lwr_inject_into_the_zone_column`),
+`crates/hares-core/tests/dr_recovery_metering.rs`,
+`tests/bestest/mod.rs`, and `tests/bestest/timestep_sweep.rs`.

@@ -97,6 +97,8 @@ pub enum StateSpaceError {
     },
     #[error("column couplings must be factored before solving")]
     CouplingFactorizationRequired,
+    #[error("the shared scalar-solve prefix must be filled before calling a scalar tail")]
+    SharedPrefixRequired,
 }
 
 /// One per-step conductance coupling applied through a direct input column.
@@ -268,8 +270,9 @@ pub struct ScalarSolveTarget {
 /// [`StateSpaceModel::solve_for_input`],
 /// [`StateSpaceModel::solve_for_scalar_input_identity_coupled`],
 /// [`StateSpaceModel::solve_for_scalar_input_column_coupled`]), split into
-/// the step-shared prefix and the per-call target-dependent tail (the
-/// `solve_*_tail` methods).
+/// the step-shared prefix and the per-call target-dependent tail. The prefix
+/// producers and tails are crate-internal; external callers use the public
+/// full-solve methods above, which fill the prefix and validate dimensions.
 ///
 /// Sized once to the state dimension and reused across calls so a hot loop
 /// that solves every step performs no heap allocation. The solver's owned
@@ -277,6 +280,11 @@ pub struct ScalarSolveTarget {
 /// its own.
 #[derive(Debug, Clone)]
 pub struct SolveScratch {
+    /// The input dimension of the model whose prefix currently lives in
+    /// `n_x`/`b_u`/`rhs`, or `None` when no complete prefix has been filled.
+    /// The tails fail closed on an unprimed scratch instead of solving
+    /// against zero-filled buffers.
+    prefix_input_dim: Option<usize>,
     /// Receives `N·x`: the shared per-step prefix.
     n_x: DVector<f64>,
     /// Receives `B_eff·u`: the shared per-step prefix.
@@ -301,6 +309,7 @@ impl SolveScratch {
     #[must_use]
     pub fn new(state_dim: usize) -> Self {
         Self {
+            prefix_input_dim: None,
             n_x: DVector::zeros(state_dim),
             b_u: DVector::zeros(state_dim),
             rhs: DVector::zeros(state_dim),
@@ -346,6 +355,11 @@ impl SolveScratch {
     #[must_use]
     pub(crate) fn d_agg(&self) -> &DVector<f64> {
         &self.d_agg
+    }
+
+    /// Marks the shared prefix as stale so a tail cannot read old buffers.
+    pub(crate) fn invalidate_prefix(&mut self) {
+        self.prefix_input_dim = None;
     }
 }
 
@@ -437,25 +451,22 @@ impl WoodburyScratch {
         }
     }
 
-    /// Number of active couplings in the current factorization.
-    #[must_use]
-    pub fn coupling_count(&self) -> usize {
-        self.m
-    }
-
     /// Working `B_d u` computed by the most recent forward step.
+    #[cfg(test)]
     #[must_use]
     pub fn b_u(&self) -> &DVector<f64> {
         &self.b_u
     }
 
     /// Working `x_raw = A_d x + B_d u` computed by the most recent forward step.
+    #[cfg(test)]
     #[must_use]
     pub fn x_raw(&self) -> &DVector<f64> {
         &self.x_raw
     }
 
     /// Working coupling correction `q` computed by the most recent forward step.
+    #[cfg(test)]
     #[must_use]
     pub fn q(&self) -> &[f64] {
         &self.q[..self.m]
@@ -975,11 +986,8 @@ impl StateSpaceModel {
     /// Solves for a scalar input that drives a specific output row to `y_target`
     /// after one uncoupled step.
     ///
-    /// Full computation: fills the step-shared prefix into `scratch` (see
-    /// `fill_shared_prefix`) and runs the target-dependent tail. A
-    /// caller solving several targets against one `(x, u)` pair can fill the
-    /// prefix once with `fill_shared_prefix` and call
-    /// `solve_uncoupled_tail` per target instead.
+    /// Validates `x`, `u`, and the scratch dimensions before filling the
+    /// step-shared prefix into `scratch`, then runs the target-dependent tail.
     pub fn solve_for_output_input(
         &self,
         x: &DVector<f64>,
@@ -1167,6 +1175,7 @@ impl StateSpaceModel {
     /// unchanged; otherwise it refills through here.
     pub(crate) fn fill_n_x(&self, x: &DVector<f64>, scratch: &mut SolveScratch) {
         self.n_mat.mul_to(x, &mut scratch.n_x);
+        scratch.prefix_input_dim = None;
     }
 
     /// Coupled discrete step with per-step diagonal coupling (closed-form O(n) solve).
@@ -1307,6 +1316,7 @@ impl StateSpaceModel {
         couplings: &[(usize, f64, f64)],
         scratch: &mut SolveScratch,
     ) -> Result<f64> {
+        self.validate_scalar_solve_inputs(x, u, scratch)?;
         self.fill_shared_prefix(x, u, scratch);
         self.solve_identity_coupled_tail(x, u, target, couplings, scratch)
     }
@@ -1406,6 +1416,7 @@ impl StateSpaceModel {
         couplings: &[ColumnCoupling],
         scratch: &mut WoodburyScratch,
     ) -> Result<()> {
+        scratch.invalidate();
         if scratch.state_dim != self.state_dim() {
             return Err(StateSpaceError::DimensionMismatch(format!(
                 "coupling scratch state dimension {} does not match model state dimension {}",
@@ -1413,7 +1424,6 @@ impl StateSpaceModel {
                 self.state_dim()
             )));
         }
-        scratch.invalidate();
         let result = self.factor_column_couplings_into(couplings, scratch);
         if result.is_err() {
             scratch.invalidate();
@@ -1688,7 +1698,7 @@ impl StateSpaceModel {
                 scratch.rhs[k] = -conductance * self.b_eff[(state_idx, input_index)];
             }
             scratch.solve_rhs_into_dq()?;
-            self.add_coupling_columns_into(&scratch.dq[..m], &scratch.input_cols[..m], gain)?;
+            self.add_coupling_columns_into(&scratch.dq[..m], &scratch.input_cols[..m], gain);
         }
         ensure_vector_finite(gain, "effective_gain_vector")?;
         let mut effective_gain = self.d[(output_index, input_index)];
@@ -1713,7 +1723,7 @@ impl StateSpaceModel {
     /// full-column Woodbury operator as the forward step. Writes the fixed
     /// next-state reference into `solve.tail_rhs` and the coupled input
     /// response into `solve.gain`.
-    pub fn solve_column_coupled_tail(
+    pub(crate) fn solve_column_coupled_tail(
         &self,
         u: &DVector<f64>,
         target: ScalarSolveTarget,
@@ -1737,7 +1747,7 @@ impl StateSpaceModel {
                 &scratch.dq[..m],
                 &scratch.input_cols[..m],
                 &mut solve.tail_rhs,
-            )?;
+            );
             ensure_vector_finite(&solve.tail_rhs, "x_next_fixed")?;
         }
 
@@ -1755,7 +1765,7 @@ impl StateSpaceModel {
                 &scratch.dq[..m],
                 &scratch.input_cols[..m],
                 &mut solve.gain,
-            )?;
+            );
         }
         ensure_vector_finite(&solve.gain, "gain")?;
 
@@ -1776,11 +1786,9 @@ impl StateSpaceModel {
         Self::finish_scalar_tail(target, y_fixed, effective_gain)
     }
 
-    /// Convenience full column-coupled scalar ideal-input solve: fills the
-    /// shared prefix from `x` and `u`, factors `couplings`, and runs the
-    /// target-dependent tail. Hot loops that solve several targets against one
-    /// step should factor once and reuse the shared prefix with
-    /// [`Self::solve_column_coupled_tail`] without re-factoring.
+    /// Convenience full column-coupled scalar ideal-input solve: validates
+    /// `x`, `u`, and the scratch dimensions, factors `couplings`, fills the
+    /// shared prefix, and runs the target-dependent tail.
     pub fn solve_for_scalar_input_column_coupled(
         &self,
         x: &DVector<f64>,
@@ -1790,15 +1798,7 @@ impl StateSpaceModel {
         solve: &mut SolveScratch,
         scratch: &mut WoodburyScratch,
     ) -> Result<f64> {
-        self.validate_state_vector(x, "x")?;
-        self.validate_input_vector(u)?;
-        if solve.rhs.len() != self.state_dim() {
-            return Err(StateSpaceError::DimensionMismatch(format!(
-                "scalar solve scratch dimension {} does not match model state dimension {}",
-                solve.rhs.len(),
-                self.state_dim()
-            )));
-        }
+        self.validate_scalar_solve_inputs(x, u, solve)?;
         self.factor_column_couplings(couplings, scratch)?;
         self.fill_shared_prefix(x, u, solve);
         self.solve_column_coupled_tail(u, target, solve, scratch)
@@ -1854,14 +1854,13 @@ impl StateSpaceModel {
         coefficients: &[f64],
         input_cols: &[usize],
         out: &mut DVector<f64>,
-    ) -> Result<()> {
+    ) {
         let n = self.state_dim();
         for (coefficient, &input_col) in coefficients.iter().zip(input_cols) {
             for row in 0..n {
                 out[row] += coefficient * self.b_eff[(row, input_col)];
             }
         }
-        Ok(())
     }
 
     fn validate_coupling_scratch(&self, scratch: &WoodburyScratch) -> Result<()> {
@@ -1907,6 +1906,32 @@ impl StateSpaceModel {
         ensure_vector_finite(u, "u")
     }
 
+    /// Pre-prefix validation shared by the three full scalar solve entry
+    /// points: checks `x`, `u`, and every `SolveScratch` buffer against the
+    /// model dimensions so `fill_shared_prefix` cannot panic inside nalgebra.
+    fn validate_scalar_solve_inputs(
+        &self,
+        x: &DVector<f64>,
+        u: &DVector<f64>,
+        scratch: &SolveScratch,
+    ) -> Result<()> {
+        self.validate_state_vector(x, "x")?;
+        self.validate_input_vector(u)?;
+        let n = self.state_dim();
+        if scratch.n_x.len() != n
+            || scratch.b_u.len() != n
+            || scratch.rhs.len() != n
+            || scratch.tail_rhs.len() != n
+            || scratch.gain.len() != n
+            || scratch.d_agg.len() != n
+        {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "scalar solve scratch dimension does not match model state dimension {n}"
+            )));
+        }
+        Ok(())
+    }
+
     fn validate_output_vector(&self, out: &DVector<f64>) -> Result<()> {
         if out.len() != self.state_dim() {
             return Err(StateSpaceError::DimensionMismatch(format!(
@@ -1950,6 +1975,7 @@ impl StateSpaceModel {
         for i in 0..n {
             rhs[i] += scratch.b_u[i];
         }
+        scratch.prefix_input_dim = Some(self.input_dim());
     }
 
     /// Target-dependent tail of the uncoupled scalar solve, reading the
@@ -2024,6 +2050,16 @@ impl StateSpaceModel {
                 index: output_index,
                 value: y_target,
             });
+        }
+        match scratch.prefix_input_dim {
+            None => return Err(StateSpaceError::SharedPrefixRequired),
+            Some(input_dim) if input_dim != self.input_dim() => {
+                return Err(StateSpaceError::DimensionMismatch(format!(
+                    "scalar solve scratch prefix input dimension {input_dim} does not match model input dimension {}",
+                    self.input_dim()
+                )));
+            }
+            Some(_) => {}
         }
         let n = self.state_dim();
         if scratch.rhs.len() != n
@@ -2100,6 +2136,7 @@ impl StateSpaceModel {
         input_index: usize,
         scratch: &mut SolveScratch,
     ) -> Result<f64> {
+        self.validate_scalar_solve_inputs(x, u, scratch)?;
         self.fill_shared_prefix(x, u, scratch);
         self.solve_uncoupled_tail(x, u, y_target, output_index, input_index, scratch)
     }
@@ -5814,5 +5851,116 @@ mod tests {
                  {value} vs {uncoupled}"
             );
         }
+    }
+
+    #[test]
+    fn scalar_solves_return_dimension_mismatch_instead_of_panicking_across_dispatch_paths() {
+        let model = column_coupling_test_model();
+        let x_ok = DVector::from_row_slice(&[21.0, 18.0, 24.0, 16.0]);
+        let u_ok = DVector::from_row_slice(&[0.5, -1.0, 2.0, 0.25]);
+        let x_bad = DVector::from_row_slice(&[21.0, 18.0]);
+        let u_bad = DVector::from_row_slice(&[0.5, -1.0]);
+        let target = ScalarSolveTarget {
+            y_target: 22.5,
+            output_index: 2,
+            input_index: 2,
+        };
+        let diag_couplings = [(2usize, 0.1_f64, 2.2_f64)];
+        let column_couplings = [ColumnCoupling {
+            state_idx: 2,
+            input_col: 2,
+            conductance_w_k: 0.75,
+            driving_temp_c: 22.0,
+        }];
+
+        let cases: [(&str, &DVector<f64>, &DVector<f64>, usize); 3] = [
+            ("wrong state length", &x_bad, &u_ok, 4),
+            ("wrong input length", &x_ok, &u_bad, 4),
+            ("wrong scratch dimension", &x_ok, &u_ok, 2),
+        ];
+
+        for (label, x, u, scratch_dim) in cases {
+            let mut solve = SolveScratch::new(scratch_dim);
+            let uncoupled = model.solve_for_output_input(x, u, 22.5, 2, 2, &mut solve);
+            assert!(
+                matches!(uncoupled, Err(StateSpaceError::DimensionMismatch(_))),
+                "uncoupled solve ({label}) must return DimensionMismatch, got {uncoupled:?}"
+            );
+
+            let mut solve = SolveScratch::new(scratch_dim);
+            let identity = model.solve_for_scalar_input_identity_coupled(
+                x,
+                u,
+                target,
+                &diag_couplings,
+                &mut solve,
+            );
+            assert!(
+                matches!(identity, Err(StateSpaceError::DimensionMismatch(_))),
+                "identity-coupled solve ({label}) must return DimensionMismatch, got {identity:?}"
+            );
+
+            let mut solve = SolveScratch::new(scratch_dim);
+            let mut woodbury = WoodburyScratch::new(4, 1);
+            let column = model.solve_for_scalar_input_column_coupled(
+                x,
+                u,
+                target,
+                &column_couplings,
+                &mut solve,
+                &mut woodbury,
+            );
+            assert!(
+                matches!(column, Err(StateSpaceError::DimensionMismatch(_))),
+                "column-coupled solve ({label}) must return DimensionMismatch, got {column:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_solve_tails_reject_unprimed_scratch() {
+        let model = column_coupling_test_model();
+        let x = DVector::from_row_slice(&[21.0, 18.0, 24.0, 16.0]);
+        let u = DVector::from_row_slice(&[0.5, -1.0, 2.0, 0.25]);
+        let target = ScalarSolveTarget {
+            y_target: 22.5,
+            output_index: 2,
+            input_index: 2,
+        };
+        let column_couplings = [ColumnCoupling {
+            state_idx: 2,
+            input_col: 2,
+            conductance_w_k: 0.75,
+            driving_temp_c: 22.0,
+        }];
+        let diag_couplings = [(2usize, 0.1_f64, 2.2_f64)];
+        let mut woodbury = WoodburyScratch::new(4, 1);
+        model
+            .factor_column_couplings(&column_couplings, &mut woodbury)
+            .expect("column coupling factorization succeeds");
+
+        let mut fresh_column = SolveScratch::new(4);
+        assert!(
+            model
+                .solve_column_coupled_tail(&u, target, &mut fresh_column, &mut woodbury)
+                .is_err(),
+            "column-coupled tail must reject an unprimed SolveScratch instead of returning a wrong value"
+        );
+
+        let mut fresh_uncoupled = SolveScratch::new(4);
+        assert!(
+            model
+                .solve_uncoupled_tail(&x, &u, 22.5, 2, 2, &mut fresh_uncoupled)
+                .is_err(),
+            "uncoupled tail must reject an unprimed SolveScratch"
+        );
+
+        let mut fresh_identity = SolveScratch::new(4);
+        assert!(
+            model
+                .solve_identity_coupled_tail(&x, &u, target, &diag_couplings, &mut fresh_identity)
+                .is_err(),
+            "identity-coupled tail must reject an unprimed SolveScratch"
+        );
     }
 }

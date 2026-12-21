@@ -9,8 +9,9 @@
 //!   (`prepare_inputs` then `integrate`) around the dispatch boundary.
 //! * `window_distribution`: the multi-window solar pass, where each window
 //!   of a zone reuses the zone's once-per-step stamped beam weights.
-//! * `scheduled_variant`: a scheduled-flow step whose discretized variant
-//!   leaves zero residual column coupling.
+//! * `scheduled_variant`: a scheduled-flow step whose variants are baked at
+//!   nominal density, so runtime steps carry a signed residual coupling and
+//!   switch variants across a multi-rate schedule.
 //!
 //! Covers the orchestration the raw `rc_solver` bench does not:
 //! `build_input_vector` (slot-map irradiance lookup, solar distribution,
@@ -356,11 +357,13 @@ fn bench_solver_with_infiltration(
 }
 
 /// The two-state scheduled-ventilation fixture: one zone air node and one
-/// mass node, with the schedule's nonzero flow folded into its discretized
-/// variant at the environment's own operating density so the residual
-/// per-step coupling is zero (the uncoupled Woodbury fast path). The flow
-/// schedule column is the single column in the environment payload.
-fn scheduled_variant_solver(env: &EnvironmentState, flow_m3_s: f64) -> ThermalSolver {
+/// mass node, with each schedule rate folded into its discretized variant at
+/// the nominal dry-air density production bakes (distinct from the runtime
+/// environment's operating density). Every runtime step therefore carries a
+/// signed nonzero residual coupling and switches variants when the schedule
+/// rate changes. The flow schedule column is the single column in the
+/// environment payload.
+fn scheduled_variant_solver(env: &EnvironmentState, flow_rates_m3_s: &[f64]) -> ThermalSolver {
     let c_air = 360_000.0;
     let c_mass = 900_000.0;
     let g_film = 90.0;
@@ -382,21 +385,32 @@ fn scheduled_variant_solver(env: &EnvironmentState, flow_m3_s: f64) -> ThermalSo
         input_to_output: vec![],
     };
     let model = StateSpaceModel::from_continuous(&a_c, &b_c, dt, &mapping).unwrap();
+    // Production bakes the forced conductance at nominal dry-air density
+    // (`solver_builder`: site pressure, annual mean ambient, zero humidity),
+    // not at the runtime operating density, so the per-step residual column
+    // is nonzero.
+    let nominal_ambient_c = env.weather.outdoor_temp_c - 15.0;
     let density = hares_physics::air_properties::moist_air_density_kg_m3(
         env.weather.pressure_pa(),
-        env.weather.outdoor_temp_c,
-        env.weather.outdoor_humidity_ratio,
+        nominal_ambient_c,
+        0.0,
     );
-    let g_fan = density * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K;
-    let mut a_c_variant = a_c.clone();
-    a_c_variant[(0, 0)] -= g_fan / c_air;
-    let mut b_c_variant = b_c.clone();
-    b_c_variant[(0, 0)] += g_fan / c_air;
-    let variant = VentilationFlowModel {
-        flow_m3_s,
-        forced_conductance_w_k: g_fan,
-        model: StateSpaceModel::from_continuous(&a_c_variant, &b_c_variant, dt, &mapping).unwrap(),
-    };
+    let flow_models: Vec<VentilationFlowModel> = flow_rates_m3_s
+        .iter()
+        .map(|&flow_m3_s| {
+            let g_fan = density * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K;
+            let mut a_c_variant = a_c.clone();
+            a_c_variant[(0, 0)] -= g_fan / c_air;
+            let mut b_c_variant = b_c.clone();
+            b_c_variant[(0, 0)] += g_fan / c_air;
+            VentilationFlowModel {
+                flow_m3_s,
+                forced_conductance_w_k: g_fan,
+                model: StateSpaceModel::from_continuous(&a_c_variant, &b_c_variant, dt, &mapping)
+                    .unwrap(),
+            }
+        })
+        .collect();
     let wiring = StateSpaceWiring {
         zone_state_indices: HashMap::from([(ZONE, 0)]),
         zone_output_indices: HashMap::from([(ZONE, 0)]),
@@ -409,10 +423,10 @@ fn scheduled_variant_solver(env: &EnvironmentState, flow_m3_s: f64) -> ThermalSo
         infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach: 0.0 })],
         ventilation: MechanicalVentilationParams {
             flow_schedule_col: Some(0),
-            flow_models: vec![variant],
+            flow_models,
             // Balanced (zero recovery) makes the sensible flow the schedule
-            // value itself, so the runtime conductance matches the variant's
-            // `forced_conductance_w_k` exactly and the residual is zero.
+            // value itself, so the residual coupling isolates the nominal
+            // versus runtime density difference.
             balanced: true,
             ..MechanicalVentilationParams::default()
         },
@@ -701,36 +715,70 @@ fn window_distribution_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
-/// The scheduled-flow zero-residual control: the full flow conductance is
-/// folded into the selected ventilation variant, so `build_coupling` emits
-/// no residual column and the step runs the uncoupled fast path.
+/// The scheduled-flow nonzero-residual fixture: variants are baked at nominal
+/// dry-air density, so runtime steps assemble a signed residual column and
+/// switch variants across a multi-rate schedule, as production does.
 fn scheduled_variant_benchmark(c: &mut Criterion) {
     let mut group = c.benchmark_group("scheduled_variant");
     group.sample_size(200);
 
-    let flow_m3_s = 0.2_f64;
-    let mut env = bench_env();
-    env.domains.schedule.payload_mut().push(flow_m3_s);
+    let flow_rates_m3_s = [0.1_f64, 0.2_f64];
+    let mut env_low = bench_env();
+    env_low
+        .domains
+        .schedule
+        .payload_mut()
+        .push(flow_rates_m3_s[0]);
+    let mut env_high = bench_env();
+    env_high
+        .domains
+        .schedule
+        .payload_mut()
+        .push(flow_rates_m3_s[1]);
     let ports = PortSlots::default();
     let mut out = DomainUpdate::empty(hares_types::THERMAL);
 
-    group.bench_function("zero_residual_scheduled_variant_15min", |b| {
-        let mut solver = scheduled_variant_solver(&env, flow_m3_s);
-        for _ in 0..20 {
+    group.bench_function("nonzero_residual_scheduled_variant_15min", |b| {
+        let mut solver = scheduled_variant_solver(&env_low, &flow_rates_m3_s);
+        for _ in 0..10 {
             solver
-                .resolve(&ports, &env, std::time::Duration::from_secs(900), &mut out)
-                .expect("warmup scheduled resolve");
+                .resolve(
+                    &ports,
+                    &env_low,
+                    std::time::Duration::from_secs(900),
+                    &mut out,
+                )
+                .expect("warmup scheduled low-rate resolve");
+            out.clear();
+            solver
+                .resolve(
+                    &ports,
+                    &env_high,
+                    std::time::Duration::from_secs(900),
+                    &mut out,
+                )
+                .expect("warmup scheduled high-rate resolve");
             out.clear();
         }
+        let last_coupling = solver.snapshot_state().last_coupling;
         assert!(
-            solver.snapshot_state().last_coupling.is_empty(),
-            "the scheduled variant fixture must have zero residual column coupling"
+            !last_coupling.is_empty(),
+            "the scheduled variant fixture must carry a nonzero residual column coupling"
         );
+        assert!(
+            last_coupling
+                .iter()
+                .any(|coupling| coupling.conductance_w_k != 0.0),
+            "the residual scheduled-flow coupling must have nonzero conductance"
+        );
+        let mut toggle = false;
         b.iter(|| {
+            let env = if toggle { &env_high } else { &env_low };
+            toggle = !toggle;
             solver
                 .resolve(
                     black_box(&ports),
-                    black_box(&env),
+                    black_box(env),
                     black_box(std::time::Duration::from_secs(900)),
                     black_box(&mut out),
                 )

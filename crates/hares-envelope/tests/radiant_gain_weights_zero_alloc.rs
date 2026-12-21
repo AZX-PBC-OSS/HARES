@@ -546,10 +546,10 @@ fn run_dwelling_step(
 /// The allocation bracket around the dwelling's per-step sequence
 /// (`prepare_inputs` → three `solve_ideal_capacity_for_target` calls per
 /// zone → `integrate`) reads ZERO over 100 steps after the first, with couplings
-/// active (identity-coupled solve) and without (uncoupled solve), and around
-/// 100 calls of `ThermalSolver::resolve`. Zero allocations also prove zero
-/// factorizations: every factorization in `hares-envelope` factors a
-/// dynamically sized nalgebra matrix and allocates its result.
+/// active (column-coupled Woodbury solve) and without (uncoupled solve), and around
+/// 100 calls of `ThermalSolver::resolve`. Factorization cache hits are covered
+/// separately by the solver's Woodbury factorization counter test, because the
+/// in-place Woodbury factorization allocates nothing either way.
 #[test]
 fn thermal_solver_step_allocation_free_after_first_step() {
     // Non-zero infiltration conductance keeps a coupling entry alive on every
@@ -563,7 +563,7 @@ fn thermal_solver_step_allocation_free_after_first_step() {
 
     for (couplings_active, infiltration) in [(false, none), (true, couplings_active)] {
         let scenario = if couplings_active {
-            "couplings active (identity-coupled solve)"
+            "couplings active (column-coupled Woodbury solve)"
         } else {
             "no couplings (uncoupled solve)"
         };
@@ -616,7 +616,7 @@ fn thermal_solver_step_allocation_free_after_first_step() {
              integrate) allocated \
              {step_allocs} times over 100 steps after the first; expected \
              zero: a step of the thermal solver's hot loop must not touch \
-             the heap (and therefore performs zero factorizations)."
+             the heap."
         );
 
         // `resolve` (prepare + integrate, the non-dwelling caller path) must

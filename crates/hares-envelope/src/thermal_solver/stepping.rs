@@ -251,6 +251,8 @@ impl ThermalSolver {
         }
 
         // ── Steady-state capacity via DC gain ─────────────────────────────
+        // Legacy `f64` boundary: keep the 0.0 sentinel and log the typed
+        // failure once here rather than inside the solver.
         self.dc_gain_autosize(
             &mut u_design,
             DcGainDesign {
@@ -263,6 +265,16 @@ impl ThermalSolver {
                 caller: "autosize_capacity",
             },
         )
+        .unwrap_or_else(|err| {
+            tracing::warn!(
+                ?zone,
+                target_c,
+                design_outdoor_c,
+                error = %err,
+                "autosize_capacity: solving failed, returning 0"
+            );
+            0.0
+        })
     }
 
     /// Access the wiring (zone ↔ state-space index mappings) for autosizing.
@@ -295,6 +307,7 @@ impl ThermalSolver {
         // The shared iterative LWR path reads irradiance through these slots.
         // Use a compact design-day vector containing only iterative opaque
         // surfaces, in configuration order; other branches do not read it.
+        let n_inputs = work.model.input_dim();
         let mut iterative_solar_slot = 0;
         for (info, prep) in work
             .config
@@ -302,10 +315,7 @@ impl ThermalSolver {
             .iter()
             .zip(work.prepared_exterior_surfaces.iter_mut())
         {
-            if info.boundary_category != Some(super::config::BoundaryCategory::Window)
-                && !self.config.window_properties.contains_key(&info.surface_id)
-                && info.rad_frac > 0.0
-            {
+            if self.is_design_day_iterative_opaque_surface(info, n_inputs) {
                 prep.set_irr_slot(Some(iterative_solar_slot));
                 iterative_solar_slot += 1;
             } else {
@@ -313,6 +323,31 @@ impl ThermalSolver {
             }
         }
         work
+    }
+
+    /// Whether `info` is an opaque (non-window) exterior surface whose solar
+    /// input column lands inside `n_inputs`. Every design-day loop filters
+    /// surfaces through this predicate so irradiance slot assignment and
+    /// iterative irradiance vectors can never disagree.
+    fn is_design_day_opaque_surface(
+        &self,
+        info: &super::config::ExteriorSurfaceInfo,
+        n_inputs: usize,
+    ) -> bool {
+        info.input_index < n_inputs
+            && info.boundary_category != Some(super::config::BoundaryCategory::Window)
+            && !self.config.window_properties.contains_key(&info.surface_id)
+    }
+
+    /// Opaque surfaces routed through the iterative exterior-skin solar path:
+    /// they receive absorbed solar through the LWR skin balance instead of
+    /// the direct full-strength zone-column input.
+    fn is_design_day_iterative_opaque_surface(
+        &self,
+        info: &super::config::ExteriorSurfaceInfo,
+        n_inputs: usize,
+    ) -> bool {
+        self.is_design_day_opaque_surface(info, n_inputs) && info.rad_frac > 0.0
     }
 
     /// Compute the required HVAC capacity from the DC gain of the state-space
@@ -326,9 +361,14 @@ impl ThermalSolver {
     /// temperature constraint by damped Newton.
     ///
     /// Returns the required capacity in watts (positive = heating, negative =
-    /// cooling), or 0.0 on failure. `caller` is used for `tracing::warn!`
-    /// context strings so the two upstream callers can be distinguished in logs.
-    fn dc_gain_autosize(&self, u_design: &mut DVector<f64>, design: DcGainDesign<'_>) -> f64 {
+    /// cooling), or a typed [`ThermalSolverError::AutosizeFailed`] naming the
+    /// zone and failing stage. `caller` is carried into the error detail so the
+    /// two upstream callers can be distinguished in logs.
+    fn dc_gain_autosize(
+        &self,
+        u_design: &mut DVector<f64>,
+        design: DcGainDesign<'_>,
+    ) -> Result<f64, ThermalSolverError> {
         if self.config.exterior_surfaces.is_empty() {
             return self.dc_gain_autosize_uncoupled(
                 u_design,
@@ -342,9 +382,25 @@ impl ThermalSolver {
         self.dc_gain_autosize_coupled(u_design, design)
     }
 
+    /// Records a DC-gain autosize failure with the zone and calling stage.
+    fn autosize_failure(
+        zone: ZoneId,
+        caller: &str,
+        detail: impl Into<String>,
+    ) -> ThermalSolverError {
+        ThermalSolverError::AutosizeFailed {
+            zone,
+            detail: format!("{caller}: {}", detail.into()),
+        }
+    }
+
     /// Coupled DC-gain autosize: solves the nonlinear exterior-skin/state
     /// steady state and zone-temperature constraint together by damped Newton.
-    fn dc_gain_autosize_coupled(&self, u_design: &DVector<f64>, design: DcGainDesign<'_>) -> f64 {
+    fn dc_gain_autosize_coupled(
+        &self,
+        u_design: &DVector<f64>,
+        design: DcGainDesign<'_>,
+    ) -> Result<f64, ThermalSolverError> {
         let DcGainDesign {
             target_c,
             zone,
@@ -358,22 +414,20 @@ impl ThermalSolver {
         let state_dim = work.model.state_dim();
         let input_dim = work.model.input_dim();
         if input_idx >= input_dim {
-            tracing::warn!(
-                ?zone,
-                target_c,
-                input_idx,
-                "{caller}: HVAC input index out of bounds, returning 0"
-            );
-            return 0.0;
+            return Err(Self::autosize_failure(
+                zone,
+                caller,
+                format!("HVAC input index {input_idx} is out of bounds for {input_dim} inputs"),
+            ));
         }
 
         let mut request_columns = vec![input_idx];
         let mut surfaces = Vec::new();
         for (surface_index, info) in work.config.exterior_surfaces.iter().enumerate() {
-            if info.boundary_category == Some(super::config::BoundaryCategory::Window) {
+            if !work.is_design_day_opaque_surface(info, input_dim) {
                 continue;
             }
-            if info.input_index >= input_dim || info.state_index >= state_dim {
+            if info.state_index >= state_dim {
                 continue;
             }
             let response_idx = match request_columns
@@ -396,12 +450,11 @@ impl ThermalSolver {
         let Some((x_base, x_responses)) =
             work.model.steady_state_columns(u_design, &request_columns)
         else {
-            tracing::warn!(
-                ?zone,
-                target_c,
-                "{caller}: coupled steady-state linear response failed, returning 0"
-            );
-            return 0.0;
+            return Err(Self::autosize_failure(
+                zone,
+                caller,
+                "coupled steady-state linear response failed",
+            ));
         };
         let zero_x = DVector::zeros(state_dim);
         let zero_u = DVector::zeros(input_dim);
@@ -421,13 +474,11 @@ impl ThermalSolver {
             .expect("HVAC input column is always requested");
         let h_hvac = y_responses[hvac_response_idx];
         if !h_hvac.is_finite() || h_hvac.abs() <= f64::EPSILON {
-            tracing::warn!(
-                ?zone,
-                target_c,
-                h_hvac,
-                "{caller}: zero steady-state gain, returning 0"
-            );
-            return 0.0;
+            return Err(Self::autosize_failure(
+                zone,
+                caller,
+                format!("zero steady-state gain (h_hvac = {h_hvac:e})"),
+            ));
         }
         let response = CoupledDcGainResponse {
             x_base,
@@ -446,13 +497,11 @@ impl ThermalSolver {
         let mut x = response.x_base.clone();
         let mut capacity_w = (target_c - response.y_base_zone_c) / h_hvac;
         if !capacity_w.is_finite() {
-            tracing::warn!(
-                ?zone,
-                target_c,
-                capacity_w,
-                "{caller}: non-finite steady-state capacity, returning 0"
-            );
-            return 0.0;
+            return Err(Self::autosize_failure(
+                zone,
+                caller,
+                format!("non-finite steady-state capacity ({capacity_w})"),
+            ));
         }
         let mut trial_x = x.clone();
         let mut converged = false;
@@ -467,13 +516,11 @@ impl ThermalSolver {
             ) {
                 Ok(result) => result,
                 Err(err) => {
-                    tracing::warn!(
-                        ?zone,
-                        target_c,
-                        error = %err,
-                        "{caller}: coupled steady-state residual failed, returning 0"
-                    );
-                    return 0.0;
+                    return Err(Self::autosize_failure(
+                        zone,
+                        caller,
+                        format!("coupled steady-state residual failed: {err}"),
+                    ));
                 }
             };
             let residual_norm = max_abs_residual(&residual);
@@ -483,22 +530,22 @@ impl ThermalSolver {
             }
             let jacobian = jacobian.expect("Jacobian requested for Newton iteration");
             let Some(delta) = jacobian.lu().solve(&(-&residual)) else {
-                tracing::warn!(
-                    ?zone,
-                    target_c,
-                    residual_norm,
-                    "{caller}: coupled steady-state Jacobian solve failed, returning 0"
-                );
-                return 0.0;
+                return Err(Self::autosize_failure(
+                    zone,
+                    caller,
+                    format!(
+                        "coupled steady-state Jacobian solve failed (residual norm {residual_norm:e})"
+                    ),
+                ));
             };
             if !delta.iter().all(|value| value.is_finite()) {
-                tracing::warn!(
-                    ?zone,
-                    target_c,
-                    residual_norm,
-                    "{caller}: non-finite coupled steady-state Newton step, returning 0"
-                );
-                return 0.0;
+                return Err(Self::autosize_failure(
+                    zone,
+                    caller,
+                    format!(
+                        "non-finite coupled steady-state Newton step (residual norm {residual_norm:e})"
+                    ),
+                ));
             }
             let mut accepted = false;
             let mut alpha = 1.0;
@@ -529,27 +576,25 @@ impl ThermalSolver {
                 alpha *= 0.5;
             }
             if !accepted {
-                tracing::warn!(
-                    ?zone,
-                    target_c,
-                    residual_norm,
-                    capacity_w,
-                    "{caller}: coupled steady-state line search failed, returning 0"
-                );
-                return 0.0;
+                return Err(Self::autosize_failure(
+                    zone,
+                    caller,
+                    format!(
+                        "coupled steady-state line search failed (residual norm {residual_norm:e}, capacity {capacity_w:e} W)"
+                    ),
+                ));
             }
         }
         if !converged || !capacity_w.is_finite() {
-            tracing::warn!(
-                ?zone,
-                target_c,
-                iterations = MAX_NEWTON_ITERATIONS,
-                capacity_w,
-                "{caller}: coupled steady-state Newton solve did not converge, returning 0"
-            );
-            return 0.0;
+            return Err(Self::autosize_failure(
+                zone,
+                caller,
+                format!(
+                    "coupled steady-state Newton solve did not converge after {MAX_NEWTON_ITERATIONS} iterations (capacity {capacity_w:e} W)"
+                ),
+            ));
         }
-        capacity_w
+        Ok(capacity_w)
     }
 
     /// Direct two-solve DC-gain autosize for models without exterior surfaces.
@@ -561,17 +606,13 @@ impl ThermalSolver {
         input_idx: usize,
         output_idx: usize,
         caller: &str,
-    ) -> f64 {
-        let x_ss_base = match self.model.steady_state(u_design) {
-            Some(x) => x,
-            None => {
-                tracing::warn!(
-                    ?zone,
-                    target_c,
-                    "{caller}: steady-state solve failed for baseline, returning 0"
-                );
-                return 0.0;
-            }
+    ) -> Result<f64, ThermalSolverError> {
+        let Some(x_ss_base) = self.model.steady_state(u_design) else {
+            return Err(Self::autosize_failure(
+                zone,
+                caller,
+                "steady-state solve failed for baseline",
+            ));
         };
         let y_ss_base = self.model.output(&x_ss_base, u_design);
 
@@ -586,12 +627,11 @@ impl ThermalSolver {
             Some(x) => x,
             None => {
                 u_design[input_idx] = saved;
-                tracing::warn!(
-                    ?zone,
-                    target_c,
-                    "{caller}: steady-state solve failed for perturbation, returning 0"
-                );
-                return 0.0;
+                return Err(Self::autosize_failure(
+                    zone,
+                    caller,
+                    "steady-state solve failed for perturbation",
+                ));
             }
         };
         let y_ss_pert = self.model.output(&x_ss_pert, u_design);
@@ -599,17 +639,15 @@ impl ThermalSolver {
 
         let gain_k_per_w = y_ss_pert[output_idx] - y_ss_base[output_idx];
         if gain_k_per_w.abs() <= f64::EPSILON {
-            tracing::warn!(
-                ?zone,
-                target_c,
-                gain_k_per_w,
-                "{caller}: zero steady-state gain, returning 0"
-            );
-            return 0.0;
+            return Err(Self::autosize_failure(
+                zone,
+                caller,
+                format!("zero steady-state gain ({gain_k_per_w:e} K/W)"),
+            ));
         }
 
         let baseline_zone_temp = y_ss_base[output_idx];
-        (target_c - baseline_zone_temp) / gain_k_per_w
+        Ok((target_c - baseline_zone_temp) / gain_k_per_w)
     }
 
     /// Compute the cooling HVAC capacity (W) required to maintain `target_c` at
@@ -639,7 +677,8 @@ impl ThermalSolver {
     /// capacity due to transient wall-mass warm-up.
     ///
     /// Returns the required capacity in watts (positive = heating, negative = cooling),
-    /// or 0.0 if the zone is unknown or solving fails.
+    /// or 0.0 when the zone has no sensible input or output mapping. Numerical
+    /// solve failures return [`ThermalSolverError::AutosizeFailed`].
     ///
     /// This method does NOT modify the solver's persistent state (`x`, `last_u`,
     /// or `last_coupling`).
@@ -752,12 +791,9 @@ impl ThermalSolver {
         // through the exterior-LWR skin balance, scaled by rad_frac exactly as
         // at runtime; linearised surfaces keep the direct full-strength input.
         let mut iterative_irradiance = Vec::new();
+        let n_inputs = u_design.len();
         for info in &self.config.exterior_surfaces {
-            if info.input_index >= u_design.len() {
-                continue;
-            }
-            // Skip windows — they are handled above via SHGC.
-            if self.config.window_properties.contains_key(&info.surface_id) {
+            if !self.is_design_day_opaque_surface(info, n_inputs) {
                 continue;
             }
 
@@ -781,9 +817,7 @@ impl ThermalSolver {
                 site_elevation_m,
             );
 
-            if info.rad_frac > 0.0
-                && info.boundary_category != Some(super::config::BoundaryCategory::Window)
-            {
+            if self.is_design_day_iterative_opaque_surface(info, n_inputs) {
                 iterative_irradiance.push(SurfaceIrradiance {
                     surface_id: info.surface_id,
                     direct_w_m2: irr.direct_w_m2,
@@ -826,7 +860,7 @@ impl ThermalSolver {
         // ── Steady-state capacity via DC gain ─────────────────────────────
         // Compute the zone temperature at steady state with zero HVAC input
         // but all other design inputs (outdoor temp, solar gains) present.
-        Ok(self.dc_gain_autosize(
+        self.dc_gain_autosize(
             &mut u_design,
             DcGainDesign {
                 target_c,
@@ -837,7 +871,7 @@ impl ThermalSolver {
                 iterative_irradiance: &iterative_irradiance,
                 caller: "autosize_capacity_cooling",
             },
-        ))
+        )
     }
 
     /// Estimate the ideal HVAC capacity needed to reach an explicit target temperature.
@@ -875,11 +909,13 @@ impl ThermalSolver {
     /// Returns the required HVAC capacity in watts (positive = heating,
     /// negative = cooling), or 0.0 if the zone is unknown or solving fails.
     /// The solve first computes the absolute zone sensible input, then subtracts
-    /// the estimated non-HVAC share from the last integrated step. The dispatcher
-    /// hands the returned HVAC share to equipment that delivers exactly it
-    /// (OCHRE's contract, HVAC.py:424 "h_desired should be equal to
-    /// self.delivered_heat"), so delivering that share with the other gains and
-    /// stepping lands the zone on the target.
+    /// the current step's non-port environmental zone-column injection (window
+    /// solar and interior ScriptF longwave) and the previous integrate's
+    /// non-HVAC convective port share. The dispatcher hands the returned HVAC
+    /// share to equipment that delivers exactly it (OCHRE's contract,
+    /// HVAC.py:424 "h_desired should be equal to self.delivered_heat"), so
+    /// delivering that share with the other gains and stepping lands the zone
+    /// on the target.
     ///
     /// Logging behaviour: failure emits `tracing::warn!` with structured context
     /// (zone, target, zone temp, outdoor temp, error) on the first failure in a
@@ -1004,10 +1040,11 @@ impl ThermalSolver {
             Ok(capacity) => {
                 // The solve returns the zone sensible column's absolute value;
                 // the HVAC equipment must deliver only its own share of that
-                // column. The non-HVAC share (appliances, plug loads, jacket
-                // losses) is the last integrate's recorded split: this step's
-                // value is estimated by the last step's (schedule-driven
-                // gains move slowly between steps).
+                // column. Two non-HVAC injections are netted out: the current
+                // step's non-port environmental injection (window solar and
+                // interior longwave, captured with zero lag by prepare) and
+                // the last integrate's non-HVAC convective port share
+                // (schedule-driven port gains move slowly between steps).
                 let zone_input = if self.config.floor_buoyancy_surfaces.is_empty() {
                     capacity
                 } else {
@@ -1022,26 +1059,20 @@ impl ThermalSolver {
                     )
                     .0
                 };
-                let non_hvac = self
-                    .non_hvac_zone_input_w
-                    .iter()
-                    .find(|&(&z, _)| z == zone)
-                    .map(|(_, &v)| v)
+                let non_port_w = self
+                    .non_port_zone_input_w
+                    .get(&zone)
+                    .copied()
                     .unwrap_or(0.0);
-                let hvac_share = zone_input - non_hvac;
-                if let Some((_, val)) = self
-                    .last_good_capacity_w
-                    .iter_mut()
-                    .find(|&(&z, _)| z == zone)
-                {
-                    *val = hvac_share;
-                } else {
-                    self.last_good_capacity_w.insert(zone, hvac_share);
-                }
-                let prethreshold = !self.ideal_capacity_warned_zones.is_empty()
-                    && self.ideal_capacity_warned_zones.remove(&zone);
-                let degraded = !self.ideal_capacity_degraded_warned_zones.is_empty()
-                    && self.ideal_capacity_degraded_warned_zones.remove(&zone);
+                let non_hvac_w = self
+                    .non_hvac_zone_input_w
+                    .get(&zone)
+                    .copied()
+                    .unwrap_or(0.0);
+                let hvac_share = zone_input - non_port_w - non_hvac_w;
+                self.last_good_capacity_w.insert(zone, hvac_share);
+                let prethreshold = self.ideal_capacity_warned_zones.remove(&zone);
+                let degraded = self.ideal_capacity_degraded_warned_zones.remove(&zone);
                 if prethreshold || degraded {
                     let count = self
                         .ideal_capacity_failure_counts
@@ -2085,6 +2116,13 @@ impl ThermalSolver {
             self.shared_prefix_valid = true;
         }
 
+        // Publish the staged non-port environmental zone-column injection once
+        // every fallible part of the build has succeeded.
+        std::mem::swap(
+            &mut self.non_port_zone_input_w,
+            &mut self.non_port_zone_input_buf,
+        );
+
         self.last_u.copy_from(&u);
         self.last_coupling.clone_from(&self.coupling_buf);
         if let Some(diag) = self.last_diag_coupling.as_mut() {
@@ -2283,6 +2321,13 @@ impl ThermalSolver {
         // replace the pre-step input assembly's placeholder with this step's
         // own count.
         self.component_gains.tarp_negative_delta_skips = self.tarp_negative_delta_skips;
+
+        // Publish the staged non-port environmental zone-column injection now
+        // that every fallible step of the build has succeeded.
+        std::mem::swap(
+            &mut self.non_port_zone_input_w,
+            &mut self.non_port_zone_input_buf,
+        );
 
         // Record each zone's non-HVAC share of the sensible input column for
         // the next ideal-capacity solve: the full port accumulation (this
@@ -3331,10 +3376,7 @@ impl ThermalSolver {
                             // The linearised rad_frac == 0 branch retains direct
                             // full-strength solar input.
                             for info in &self.config.exterior_surfaces {
-                                if info.input_index >= n_inputs {
-                                    continue;
-                                }
-                                if self.config.window_properties.contains_key(&info.surface_id) {
+                                if !self.is_design_day_opaque_surface(info, n_inputs) {
                                     continue;
                                 }
                                 let irr = perez_tilted_irradiance(
@@ -3352,7 +3394,7 @@ impl ThermalSolver {
                                     DEFAULT_GROUND_ALBEDO,
                                     site_elevation_m,
                                 );
-                                if info.rad_frac > 0.0 {
+                                if self.is_design_day_iterative_opaque_surface(info, n_inputs) {
                                     iterative_irradiance.push(SurfaceIrradiance {
                                         surface_id: info.surface_id,
                                         direct_w_m2: irr.direct_w_m2,

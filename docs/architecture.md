@@ -712,7 +712,7 @@ The thermal solver owns pre-allocated `DVector<f64>` buffers for the state-space
 graph LR
     subgraph "Per-Timestep (zero allocation)"
         SWAP["std::mem::replace(&mut u_buf, empty)"] --> ZERO["u.fill(0.0)<br/>(in-place zero)"]
-        ZERO --> BUILD["apply_outdoor_inputs()<br/>apply_solar_inputs()<br/>apply_port_sensible_inputs()<br/>... (direct u[idx] += gain)"]
+        ZERO --> BUILD["apply_outdoor_inputs()<br/>apply_solar_inputs()<br/>apply_port_convective_inputs()<br/>... (direct u[idx] += gain)"]
         BUILD --> STEP["x_next = A_d·x + B_d·u"]
         STEP --> STORE["self.last_u.clone_from(&u)<br/>self.u_buf = u (move back)"]
     end

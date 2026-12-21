@@ -393,7 +393,7 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     );
 }
 
-/// The June gas-water-heater window: after the warm-in (64 steps, landing
+/// The June gas-water-heater window: after the warm-in (71 steps, landing
 /// on the first cooling step), the window's 96 steps allocate exactly 7, all
 /// on that first cooling step. The fixture declares
 /// `<DSTObserved>true</DSTObserved>` and the window runs inside the US

@@ -104,9 +104,12 @@ pub struct ThermalSnapshot {
     /// Last successfully solved ideal capacity (W) per zone, sorted by zone:
     /// the degraded fallback once failures reach the threshold.
     pub last_good_capacity_w: Vec<(ZoneId, f64)>,
-    /// Per-zone non-HVAC share of the zone sensible input column (W) from
-    /// the last integrate, sorted by zone: the estimate the next
-    /// ideal-capacity solve subtracts.
+    /// Per-zone non-HVAC convective port share of the zone sensible input
+    /// column (W) from the last integrate, sorted by zone. The next
+    /// ideal-capacity solve subtracts this term together with the current
+    /// step's non-port environmental zone-column injection, which the solver
+    /// recomputes from the step environment on every `prepare_inputs` and does
+    /// not serialize (schema v6).
     pub non_hvac_zone_input_w: Vec<(ZoneId, f64)>,
     /// Runtime operable-window opening-fraction override applied in place of
     /// the policy's configured fraction while `Some`, as last set by
@@ -584,6 +587,16 @@ impl ThermalSolver {
     /// they gate repeated log lines and describe the most recent solve, and
     /// a restored solver has not solved yet, so its first failing solve
     /// logs at warn level again.
+    ///
+    /// The step-scoped non-port environmental zone-column injection is also
+    /// cleared: schema v6 does not serialize it separately from `last_u`
+    /// (which carries the previous step's HVAC delivery too), so it cannot be
+    /// reconstructed here. `Dwelling` checkpoint resume stays bitwise
+    /// identical because `Dwelling::step` always calls `prepare_inputs`
+    /// (recomputing the term from the step environment) before an
+    /// ideal-capacity solve; a standalone caller restoring a snapshot with
+    /// nonzero solar or interior longwave zone-column injection must call
+    /// [`Self::prepare_inputs`] before [`Self::solve_ideal_capacity_for_target`].
     pub fn restore_state(&mut self, snap: &ThermalSnapshot) -> Result<()> {
         self.validate_snapshot(snap)?;
 
@@ -656,6 +669,8 @@ impl ThermalSolver {
         self.non_hvac_zone_input_w.clear();
         self.non_hvac_zone_input_w
             .extend(snap.non_hvac_zone_input_w.iter().copied());
+        self.non_port_zone_input_w.clear();
+        self.non_port_zone_input_buf.clear();
         self.ideal_capacity_degraded_zones.clear();
         self.ideal_capacity_warned_zones.clear();
         self.ideal_capacity_degraded_warned_zones.clear();

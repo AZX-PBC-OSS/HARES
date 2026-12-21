@@ -1396,6 +1396,9 @@ pub enum ThermalSolverError {
     /// An operable-window open-fraction override outside the unit interval.
     #[error("natural-ventilation open-fraction override {value} must be finite and in [0, 1]")]
     InvalidOpenFractionOverride { value: f64 },
+    /// A DC-gain autosizing solve failed for `zone`.
+    #[error("autosizing failed for zone {zone:?}: {detail}")]
+    AutosizeFailed { zone: ZoneId, detail: String },
 }
 
 pub type Result<T> = std::result::Result<T, ThermalSolverError>;

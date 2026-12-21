@@ -2085,6 +2085,67 @@ Maturin builds against the Python in the active virtualenv. Verify with
   solve" and "Infiltration coupling spreads over the full input column", and
   `docs/alignment/DIVERGENCES.md` D-064.
 
+- 2026-12-20: Ideal-capacity delivery nets the current step's non-port
+  environmental zone-column injection. `solve_ideal_capacity_for_target`
+  now subtracts the current build's window solar and interior script-F
+  longwave zone-column injection alongside the previous integrate's non-HVAC
+  convective port share, so a sunlit conditioned zone is no longer
+  under-cooled by that environmental injection at coarse timesteps. Ten
+  golden manifests re-captured cleanly with `git_dirty=false` under their
+  own lanes (`-F dst` selects only `full_year_900s_dst`):
+  `consumer_shape_900s` (heating 2634.7030 to 2612.2805 kWh, cooling
+  3296.8903 to 3305.0270 kWh, gross 12150.7498 to 12153.8420 kWh, cooling
+  COP 2.3780 to 2.3779, comfort 8703.75 to 8703.25 h, unmet 56.25 to 56.75 h),
+  `der_pv_battery_ev_900s` (heating 9.5111 to 8.8464 kWh, cooling 20.4878
+  to 20.6476 kWh, gross 232.2473 to 232.0450 kWh, cooling COP 2.6896 to
+  2.6820, comfort 162.5 to 162.75 h, unmet 5.5 to 5.25 h),
+  `economizer_shoulder_season` (heating 243.8662 to 240.5136 kWh, cooling
+  20.3356 to 19.9824 kWh, gross 345.3965 to 345.2076 kWh, cooling COP
+  1.4490 to 1.4294),
+  `fleet_mixed_offset` (home 0 heating 1094.6280 to 1086.7958 kWh, home 1
+  heating 76.7244 to 75.0271 kWh, home 2 heating 120.5486 to 119.1012 kWh;
+  gross 138.2652 to 138.1906, 191.9520 to 191.0401, and 238.0212 to
+  237.9965 kWh respectively; home 0 unmet 45.0 to 6.0 h),
+  `fleet_same_offset_300s` (home 0 heating 50.0537 to 49.8581 kWh, cooling
+  4.3005 to 4.2344 kWh; home 1 heating 43.6788 to 43.4855 kWh, cooling
+  23.0782 to 22.9886 kWh; home 2 heating 38.7140 to 38.5264 kWh, cooling
+  10.1237 to 10.0524 kWh),
+  `full_year_900s_dst` under `-F dst` (heating 10736.8966 to 10690.9789
+  kWh, cooling 429.8737 to 426.6975 kWh, gross 11366.5870 to 11344.2724
+  kWh, cooling COP 2.6842 to 2.6717, comfort 8682.25 to 8676.0 h, unmet
+  77.75 to 84.0 h),
+  `full_year_hourly` (heating 9606.4520 to 9494.8778 kWh, cooling 611.9439
+  to 622.9883 kWh, gross 9280.5096 to 9282.3484 kWh, cooling COP 1.2905 to
+  1.2973, comfort 8576.0 to 8602.0 h, unmet 184.0 to 158.0 h),
+  `leap_year_february_900s` (heating 204.4875 to 204.1395 kWh, gross
+  166.7773 to 166.6981 kWh),
+  `month_boundary_billing_3600s` (heating 777.7087 to 771.8556 kWh, gross
+  362.0268 to 361.8008 kWh), and
+  `weather_wrap_900s` (heating 303.7604 to 303.0147 kWh, gross 237.7573 to
+  237.1411 kWh). `der_pv_battery_900s` and `resstock_2025_fleet` stay
+  identical. The conditioned BESTEST cases re-measure as Case 600 heating
+  4796.92 to 4817.82 kWh (above the ceiling, baseline refreshed) and cooling
+  5376.50 to 5883.62 kWh (in band, baseline retired); Case 640 heating
+  energy 3065.45 to 3044.34 kWh (above the ceiling, baseline refreshed);
+  Case 650 cooling 4536.83 to 5005.67 kWh (above the ceiling, baseline
+  added); Case 900 heating 1974.31 to 1977.16 kWh (above the ceiling,
+  baseline refreshed) and cooling 2192.79 to 2489.12 kWh (in band, baseline
+  retired); Case 920 heating 4104.69 to 4046.23 kWh (above the ceiling,
+  baseline refreshed) and cooling 2606.69 to 2760.64 kWh (in band); Case 950
+  cooling 685.11 to 838.15 kWh (above the ceiling, baseline added). The
+  free-float Cases 600FF and 900FF and the zero-coupling in-depth controls
+  195 and 395 are bitwise unchanged. Annual 3600/900/300 s sweeps over the
+  committed `tests/fixtures/bestest/600.toml` and `900.toml` fixtures
+  (`duration = 31536000`, `start_time = 2024-01-01T00:00:00-07:00`, release
+  build) measure Case 600 heating 4817.82/4745.11/4736.27 kWh and cooling
+  5883.62/6025.82/6065.89 kWh, Case 900 heating 1977.16/1939.65/1930.63 kWh
+  and cooling 2489.12/2528.07/2547.24 kWh, 600FF peak
+  70.27/69.68/69.58 C, and 900FF peak 44.74/44.47/44.43 C; the committed
+  regression suite (`tests/bestest/timestep_sweep.rs`) runs 14-day windows
+  and now bounds every refinement unconditionally within 5 percent of the
+  finest limit. See `docs/PHYSICS_DECISIONS.md`, "The ideal-capacity solve
+  nets the current step's environmental zone-column injection".
+
 - 2026-12-19: Full-column Woodbury exponential-backward-Euler thermal coupling.
   The step's state-dependent conductances (infiltration, natural
   ventilation, the scheduled-ventilation residual, and the linearized
@@ -2097,11 +2158,17 @@ Maturin builds against the Python in the active virtualenv. Verify with
   path (BESTEST Cases 195/395 hold their zero-ULP pins). The
   committed-fixture 3600 s versus 300 s convergence drift moves to `+1.5`
   percent heating and `-1.3` percent cooling (from `-17.1` and `-4.5`
-  percent); BESTEST Cases 900, 600FF, and 900FF move as recorded in the
-  BESTEST baselines (the coupled annual 3600/900/300 s sweep follows the
-  documented first-order dynamic order, with Case 900 heating still above
-  its ceiling at 300 s while cooling moves inside its band by 300 s; 900FF's peak
-  returns inside its ASHRAE 140 band and retires its drift lock), all 13
+  percent); the BESTEST cases move as recorded in the baselines: 600
+  heating 4004.54 to 4796.92 kWh (over the ceiling) and cooling 5708.17 to
+  5376.50 kWh (under the floor), 640 heating energy 2515.43 to 3065.45 kWh
+  (over the ceiling), 900 heating 1255.41 to 1974.31 kWh (over the ceiling)
+  and cooling 2621.72 to 2192.79 kWh (under the floor), 920 heating 3129.50
+  to 4104.69 kWh (over the ceiling), 600FF peak 73.26 to 70.27 C and
+  minimum -11.95 to -12.79 C, 900FF peak 47.00 to 44.74 C (in band, lock
+  retired) and minimum 2.76 to -0.15 C (under the floor), 650 cooling
+  4739.64 to 4536.83 kWh and 950 cooling 682.21 to 685.11 kWh (both in
+  band). The annual numbers quoted at that change were pre-netting and are
+  superseded by the 2026-12-20 entry above; all 13
   Rust OCHRE parity fixtures and the rebuilt-release Python OCHRE suite pass
   without tolerance changes, and
   `ThermalSnapshot.last_coupling` retypes to the coupling records with

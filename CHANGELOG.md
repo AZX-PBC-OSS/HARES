@@ -130,22 +130,29 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   mutating any field.
 
 - Fixed: the thermal step couples its state-dependent conductances exactly
-  through the discrete operator. Infiltration, natural ventilation, the
-  scheduled-ventilation residual, and the linearized exterior longwave
-  conductance of `rad_frac == 0` surfaces ride `ColumnCoupling` records
-  applied through a full-column Woodbury exponential-backward-Euler operator,
-  replacing the zone air row's post-step diagonal blend that left every
-  surface row integrating against a partially coupled air node within the
-  step. The zone air balance closes to `zone_air_balance_residual_w < 1e-10
-  W` on the coupled and legacy paths alike, zero-coupling steps keep the
-  previous bitwise path, and the coarse-timestep (3600 s versus 300 s)
-  load contraction is gone (committed-fixture drift `+1.5` percent heating
-  and `-1.3` percent cooling, from `-17.1` and `-4.5` percent). The
+  through the discrete operator, and the ideal-capacity solve nets the
+  current step's non-port environmental zone-column injection. Infiltration,
+  natural ventilation, the scheduled-ventilation residual, and the linearized
+  exterior longwave conductance of `rad_frac == 0` surfaces ride
+  `ColumnCoupling` records applied through a full-column Woodbury
+  exponential-backward-Euler operator, replacing the zone air row's post-step
+  diagonal blend that left every surface row integrating against a partially
+  coupled air node within the step. The zone air balance closes to
+  `zone_air_balance_residual_w < 1e-10 W` on the coupled and legacy paths
+  alike, zero-coupling steps keep the previous bitwise path, and the
+  coarse-timestep (3600 s versus 300 s) load contraction shrinks
+  (committed-fixture drift `+1.5` percent heating and `-1.3` percent cooling,
+  from `-17.1` and `-4.5` percent). `solve_ideal_capacity_for_target` now
+  also subtracts the window solar and interior script-F longwave written onto
+  the zone sensible column by the step's input build, so sunlit conditioned
+  zones no longer undershoot cooling by that environmental share (Case 600
+  cooling drift at 3600 s falls from 5.29 percent to 2.35 percent). The
   factorization is pivoted LU without a Cholesky assumption and fails
   closed on singular or non-finite coupling records, including at snapshot
-  restore. `ThermalSnapshot.last_coupling` is retyped to the coupling
-  records with an optional `last_diag_coupling` beside it:
-  `CHECKPOINT_VERSION` advances from `36` to `37` and
+  restore; the DC-gain autosizers propagate numerical failures as the typed
+  `ThermalSolverError::AutosizeFailed` error. `ThermalSnapshot.last_coupling`
+  is retyped to the coupling records with an optional `last_diag_coupling`
+  beside it: `CHECKPOINT_VERSION` advances from `36` to `37` and
   `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `6`, with no per-equipment
   checkpoint or Python API changes. All twelve golden manifests are
   re-captured with `git_dirty=false`; the numeric log is in

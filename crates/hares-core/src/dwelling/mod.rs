@@ -24116,8 +24116,9 @@ occupancy = 1.0
         );
     }
 
-    /// A NaN sensible gain into an unconditioned zone during warm-up fails
-    /// the run: the zone NaN check covers every zone, warm-up included.
+    /// A NaN sensible gain into a conditioned dwelling during warm-up fails
+    /// closed in the coupled input path: the Woodbury input validator rejects
+    /// the NaN before it can corrupt the state.
     #[test]
     fn nan_zone_temperature_during_warmup_fails() {
         let mut dwelling = bestest_dwelling();
@@ -24137,12 +24138,42 @@ occupancy = 1.0
             .expect_err("a NaN zone temperature during warm-up must fail the run");
 
         assert!(
+            matches!(&err, HaresError::Envelope(_)),
+            "the coupled input validator must reject the non-finite zone input: {err:?}"
+        );
+    }
+
+    /// An uncoupled dwelling propagates a NaN sensible gain into the zone
+    /// temperature during warm-up, and the step pipeline's
+    /// `zone_temperature_nan` invariant fires for the unconditioned warm-up
+    /// zone.
+    #[test]
+    fn nan_zone_temperature_during_warmup_fails_uncoupled_pipeline_invariant() {
+        let mut dwelling = Dwelling::from_toml_config_with_reports(
+            &bestest_fixture_path("195.toml"),
+            Some(Vec::new()),
+        )
+        .expect("build uncoupled 195 dwelling");
+        dwelling.zone_is_conditioned = vec![false];
+        let mut eq = NanThermalGainEquipment::new("NanGain", ZoneId(1));
+        eq.init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init");
+        replace_equipment_for_test(&mut dwelling, vec![Box::new(eq)]);
+
+        let err = dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig {
+                max_days: 2,
+                ..hares_input::WarmupConfig::default()
+            })
+            .expect_err("a NaN zone temperature during warm-up must fail the run");
+
+        assert!(
             matches!(
                 &err,
-                HaresError::Envelope(message)
-                    if message.contains("non-finite") && message.contains("NaN")
+                HaresError::InvariantViolation { check_name, .. }
+                    if *check_name == "zone_temperature_nan"
             ),
-            "the non-finite zone input must fail closed before it corrupts the state: {err:?}"
+            "the warm-up pipeline must trip zone_temperature_nan, got: {err:?}"
         );
     }
 

@@ -3762,22 +3762,39 @@ the references' differing scopes.
   removes.
 - **Measured impact:** on the committed `bldg0112631-up00.xml` fixture the
   3600 s versus 300 s heating drift moves from `-17.1` percent to `+1.5`
-  percent and cooling drift from `-4.5` to `-1.3` percent; all twelve golden
-  manifests re-capture with `git_dirty=false` (movements in `docs/python.md`
-  under "Numeric changes"); BESTEST Cases 195/395 hold their zero-ULP pins,
-  the 900FF peak returns inside its ASHRAE 140 band and retires its drift
-  lock, and the remaining moved cases pin at freshly measured baselines. The
-  coupled BESTEST cases follow the annual 3600/900/300 s sweep (Case 900
-  heating 1974.31/1945.98/1931.38 kWh, cooling 2192.79/2246.72/2364.98 kWh;
-  Case 600 heating 4796.92/4759.21/4746.28 kWh): Case 900 heating remains
-  above its band ceiling at 300 s while cooling moves inside its band by
-  300 s, consistent with the operator's documented first-order dynamic order.
-  The 13 Rust OCHRE parity fixtures and the rebuilt-release Python OCHRE
-  suite pass without tolerance changes.
+  percent and cooling drift from `-4.5` to `-1.3` percent; the initial change
+  re-captured all twelve golden manifests with `git_dirty=false` and moved
+  the airflow-bearing BESTEST cases (Case 195/395 hold their zero-ULP pins,
+  Case 900FF peak returns inside its ASHRAE 140 band and retires its drift
+  lock, and the remaining moved rows pin at measured baselines). A follow-up
+  repair within the same change, `solve_ideal_capacity_for_target` netting
+  the current step's non-port environmental zone-column injection, re-measures
+  the conditioned BESTEST rows as recorded in `tests/bestest/mod.rs`:
+  Case 600 heating `4796.92 -> 4817.82` kWh and cooling `5376.50 -> 5883.62`
+  kWh (cooling in band, baseline retired), Case 640 heating energy
+  `3065.45 -> 3044.34` kWh, Case 650 cooling `4536.83 -> 5005.67` kWh
+  (baseline added), Case 900 heating `1974.31 -> 1977.16` kWh and cooling
+  `2192.79 -> 2489.12` kWh (cooling in band, baseline retired), Case 920
+  heating `4104.69 -> 4046.23` kWh and cooling `2606.69 -> 2760.64` kWh,
+  and Case 950 cooling `685.11 -> 838.15` kWh (baseline added); free-float
+  Cases 600FF/900FF and the in-depth controls 195/395 stay bitwise unchanged.
+  Annual 3600/900/300 s sweeps over the committed `600.toml` and `900.toml`
+  fixtures (`duration = 31536000`, start `2024-01-01T00:00:00-07:00`,
+  release build) measure Case 600 heating `4817.82/4745.11/4736.27` kWh and
+  cooling `5883.62/6025.82/6065.89` kWh and Case 900 heating
+  `1977.16/1939.65/1930.63` kWh and cooling `2489.12/2528.07/2547.24` kWh,
+  all within 3 percent of the 300 s limit. Ten golden manifests re-capture
+  with `git_dirty=false` after the netting repair (movements in
+  `docs/python.md` under "Numeric changes"). The 13 Rust OCHRE parity
+  fixtures and the rebuilt-release Python OCHRE suite pass without tolerance
+  changes.
 - **Pinning tests:** `crates/hares-envelope/tests/state_space_tests.rs`
   (exact DC fixed point, 30-day benchmark, stiff vented attic, coalescing
   guard) and the inline `crates/hares-envelope/src/state_space.rs` test
   module (singular fail-closed, committed-buffer isolation, scalar tail
   validation), `crates/hares-envelope/tests/solver_energy_conservation.rs`,
+  `crates/hares-envelope/tests/thermal_pathway_physics.rs` (ideal-capacity
+  target landing under solar and interior longwave injection),
+  `crates/hares-core/tests/dr_recovery_metering.rs`,
   `tests/bestest/timestep_sweep.rs`, `tests/bestest/mod.rs`, and
   `frame_golden compare-all` (default and `-F dst`).

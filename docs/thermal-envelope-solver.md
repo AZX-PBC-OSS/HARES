@@ -164,7 +164,10 @@ exp(dt·Block) ⇒ A_d = top-left n×n, B_d = top-right n×m
 ### Discrete-Path Compatibility
 
 `StateSpaceModel::from_discrete(A_d, B_d, C, D)` accepts pre-discretized
-matrices. Both constructors set M = I and `m_is_identity = true`.
+matrices. Both constructors produce an explicit zero-order-hold base operator
+`(N, B_eff)` with no separate base `M` matrix; a coupled step forms its
+`m x m` Woodbury system `M = I_m + H B_d[I, C]` and factors it in
+`WoodburyScratch`.
 
 ### Stability Verification
 
@@ -208,13 +211,14 @@ scheme used by EnergyPlus:
 ```
 
 Benefits over ZOH: second-order temporal accuracy and zero numerical
-dissipation for oscillatory modes. The `StateSpaceModel` API already supports
-non-identity M matrices (`m_is_identity = false`) and per-step LU
-factorization — the mechanical foundation is in place. A migration would
-require (1) defining how full-column state-dependent coupling composes with
-a non-identity base operator, (2) validation against the ZOH reference for
-all BESTEST and OCHRE parity cases, and (3) performance assessment of the
-non-identity base solve and coupling factorization.
+dissipation for oscillatory modes. The base operator today is explicit ZOH
+(`N`, `B_eff`), and the only per-step LU factorization is the `m x m`
+Woodbury system in `WoodburyScratch`. A migration would require (1) carrying
+an implicit base `M = I - dt/2 * A_c` and solving it every step, (2) defining
+how full-column state-dependent coupling composes with that non-identity base
+operator, (3) validation against the ZOH reference for all BESTEST and OCHRE
+parity cases, and (4) performance assessment of the implicit base solve and
+coupling factorization.
 
 ---
 
@@ -260,7 +264,9 @@ apply_exterior_longwave_inputs_iterative
 apply_interior_longwave_inputs
                               Linearized multi-surface radiation exchange
  ↓
-apply_port_sensible_inputs    Equipment sensible gains from PortSlots
+apply_port_convective_inputs  Equipment convective sensible gains from PortSlots
+apply_port_radiant_inputs     Equipment radiant gains split between surfaces and air
+apply_port_shortwave_inputs   Equipment shortwave gains split between surfaces and air
  ↓
 apply_infiltration_and_ventilation
                               Returns InfiltrationCoupling per zone (h_inf, T_forcing)

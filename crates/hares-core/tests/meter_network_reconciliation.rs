@@ -464,7 +464,7 @@ fn the_coupled_receipt_is_damped_below_the_uncoupled_account() {
     assert!(
         damping_share > 1e-4,
         "the coupled receipt must carry the coupling's damping: {coupled_receipt} against {uncoupled_receipt} \
-         (share {damping_share}, the derived d is about 8e-3, so a damped receipt sits about 1e-3 below)"
+         (share {damping_share}; a positive share means the coupled receipt sits strictly below the uncoupled account)"
     );
 }
 

@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod, InteriorLwrZoneConfig,
-    InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo, OutputMapping,
-    StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+    BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod, InteriorLwrMethod,
+    InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
+    OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+    WindowSolarProperties,
 };
 use hares_types::{
-    DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
-    ZoneState,
+    DomainSolver, EnvironmentState, GridState, PortSlots, SurfaceIrradiance, ThermalAccumulator,
+    WeatherState, ZoneId, ZoneState,
 };
 use nalgebra::{DMatrix, DVector};
 
@@ -1932,6 +1933,425 @@ fn dc_gain_cooling_autosize_converges_independent_of_skin_iteration_budget() {
         "steady-state cooling autosize must be independent of the runtime skin \
          iteration budget: n_iter=1 gave {one_iteration} W, n_iter=64 gave \
          {converged_iterations} W"
+    );
+}
+
+/// Design-day and coupled DC-gain cooling autosizers must assign irradiance
+/// slots with the same surface predicate they use to build the irradiance
+/// vector: a mismatched window registration ahead of two opaque surfaces must
+/// never silently shift later surfaces onto the wrong solar slot or zero.
+#[test]
+fn design_day_autosizing_aligns_iterative_solar_slots_with_mismatched_window_registration() {
+    let build_solver =
+        |window_cat: Option<BoundaryCategory>, window_rad_frac: f64, in_window_properties: bool| {
+            let c_zone = 200_000.0_f64;
+            let c_wall = 500_000.0_f64;
+            let g_out = 50.0_f64;
+            let g_wall_a = 80.0_f64;
+            let g_wall_b = 120.0_f64;
+            // States: 0 = zone air, 1 = north wall, 2 = horizontal roof.
+            // Inputs: 0 = outdoor, 1 = zone sensible, 2 = surface 10 (inert window),
+            //         3 = surface 20 (north wall), 4 = surface 30 (roof).
+            let a_c = DMatrix::from_row_slice(
+                3,
+                3,
+                &[
+                    -(g_out + g_wall_a + g_wall_b) / c_zone,
+                    g_wall_a / c_zone,
+                    g_wall_b / c_zone,
+                    g_wall_a / c_wall,
+                    -g_wall_a / c_wall,
+                    0.0,
+                    g_wall_b / c_wall,
+                    0.0,
+                    -g_wall_b / c_wall,
+                ],
+            );
+            let b_c = DMatrix::from_row_slice(
+                3,
+                5,
+                &[
+                    g_out / c_zone,
+                    1.0 / c_zone,
+                    1.0 / c_zone,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0 / c_wall,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0 / c_wall,
+                ],
+            );
+            let mapping = OutputMapping {
+                output_count: 1,
+                node_to_output: vec![(0, 0, 1.0)],
+                input_to_output: vec![],
+            };
+            let model = StateSpaceModel::from_continuous(&a_c, &b_c, 3600.0, &mapping).unwrap();
+            let wiring = StateSpaceWiring {
+                zone_state_indices: HashMap::from([(ZONE, 0)]),
+                zone_output_indices: HashMap::from([(ZONE, 0)]),
+                zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
+                outdoor_temp_input_indices: vec![0],
+                solar_input_indices: HashMap::from([(10, 2)]),
+                c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
+                ..Default::default()
+            };
+            let mut env = make_env(21.0, 35.0, 35.0);
+            env.time_res = chrono::Duration::seconds(3600);
+            let mut window_properties = HashMap::new();
+            if in_window_properties {
+                window_properties.insert(
+                    10,
+                    hares_envelope::WindowSolarProperties {
+                        shgc: 0.0,
+                        winter_shgc: 0.0,
+                        u_factor_w_m2_k: 1.8,
+                        area_m2: 0.0,
+                        transmittance: 0.0,
+                        winter_transmittance: 0.0,
+                        radiation_frac: 0.5,
+                        glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, 0.45),
+                        tilt_deg: 90.0,
+                        azimuth_deg: 180.0,
+                        overhang: None,
+                    },
+                );
+            }
+            let config = ThermalSolverConfig {
+                indoor_zone_id: ZONE,
+                window_properties,
+                exterior_surfaces: vec![
+                    // Inert surface 10 placed ahead of two opaque iterative surfaces
+                    // so any predicate disagreement shifts their irradiance slots.
+                    ExteriorSurfaceInfo {
+                        surface_id: 10,
+                        state_index: 0,
+                        input_index: 2,
+                        area_m2: 0.0,
+                        emissivity: 0.9,
+                        tilt_deg: 90.0,
+                        azimuth_deg: 180.0,
+                        rad_frac: window_rad_frac,
+                        rad_res_k_w: 0.0,
+                        n_iter: 4,
+                        absorptance: 0.0,
+                        boundary_category: window_cat,
+                        u_factor_w_m2_k: 0.0,
+                        h_out_w_m2_k: 5.0,
+                        sky_dome_factor: 1.0,
+                    },
+                    // Opaque surface 20: north vertical wall (low July-noon POA).
+                    ExteriorSurfaceInfo {
+                        surface_id: 20,
+                        state_index: 1,
+                        input_index: 3,
+                        area_m2: 80.0,
+                        emissivity: 0.9,
+                        tilt_deg: 90.0,
+                        azimuth_deg: 0.0,
+                        rad_frac: 0.5,
+                        rad_res_k_w: 0.001,
+                        n_iter: 4,
+                        absorptance: 0.9,
+                        boundary_category: Some(BoundaryCategory::Wall),
+                        u_factor_w_m2_k: 0.0,
+                        h_out_w_m2_k: 5.0,
+                        sky_dome_factor: 1.0,
+                    },
+                    // Opaque surface 30: horizontal roof (high July-noon POA).
+                    ExteriorSurfaceInfo {
+                        surface_id: 30,
+                        state_index: 2,
+                        input_index: 4,
+                        area_m2: 80.0,
+                        emissivity: 0.9,
+                        tilt_deg: 0.0,
+                        azimuth_deg: 0.0,
+                        rad_frac: 0.5,
+                        rad_res_k_w: 0.001,
+                        n_iter: 4,
+                        absorptance: 0.9,
+                        boundary_category: Some(BoundaryCategory::Roof),
+                        u_factor_w_m2_k: 0.0,
+                        h_out_w_m2_k: 5.0,
+                        sky_dome_factor: 1.0,
+                    },
+                ],
+                ..ThermalSolverConfig::new(ZONE)
+            };
+            ThermalSolver::new(model, wiring, config, 3600.0, &env, 21.0)
+        };
+
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+
+    // Control: surface 10 is an inert Window with rad_frac = 0.0 and no
+    // window_properties entry, so neither builder pushes an entry for it.
+    let control =
+        build_solver(Some(BoundaryCategory::Window), 0.0, false).expect("control solver builds");
+    let control_dd = control
+        .autosize_design_day_cooling(ZONE, 21.0, 35.0, site, 0.0)
+        .expect("control design-day cooling");
+    let control_dc = control
+        .autosize_capacity_cooling(ZONE, 21.0, 35.0, site, 0.0)
+        .expect("control DC-gain cooling");
+
+    // Mismatch A: Window category with rad_frac > 0.0 and no window_properties
+    // entry. Either config validation rejects it or run_design_day keeps
+    // surfaces 20 and 30 aligned with the control.
+    match build_solver(Some(BoundaryCategory::Window), 0.5, false) {
+        Ok(window_rad_solver) => {
+            let actual_dd = window_rad_solver
+                .autosize_design_day_cooling(ZONE, 21.0, 35.0, site, 0.0)
+                .expect("design-day cooling with Window rad_frac > 0");
+            assert!(
+                (actual_dd - control_dd).abs() < 1e-6,
+                "inert Window with rad_frac > 0 must not shift subsequent opaque surface \
+                 irradiance slots in run_design_day: actual={actual_dd} W, control={control_dd} W"
+            );
+        }
+        Err(hares_envelope::ThermalSolverError::Configuration(_)) => {}
+        Err(other) => {
+            panic!("unexpected solver construction error for Window rad_frac > 0: {other}")
+        }
+    }
+
+    // Mismatch B: surface 10 is in window_properties but carries a non-Window
+    // boundary_category and rad_frac > 0.0. Either config validation rejects
+    // the contradiction or both autosizers keep surfaces 20 and 30 aligned.
+    match build_solver(Some(BoundaryCategory::Wall), 0.5, true) {
+        Ok(mismatched_cat_solver) => {
+            let actual_dc = mismatched_cat_solver
+                .autosize_capacity_cooling(ZONE, 21.0, 35.0, site, 0.0)
+                .expect("DC-gain cooling with window_properties/category mismatch");
+            assert!(
+                (actual_dc - control_dc).abs() < 1e-6,
+                "mismatched window_properties entry must not shift subsequent opaque surface \
+                 irradiance slots in autosize_capacity_cooling: actual={actual_dc} W, \
+                 control={control_dc} W"
+            );
+            let actual_dd = mismatched_cat_solver
+                .autosize_design_day_cooling(ZONE, 21.0, 35.0, site, 0.0)
+                .expect("design-day cooling with window_properties/category mismatch");
+            assert!(
+                (actual_dd - control_dd).abs() < 1e-6,
+                "mismatched window_properties entry must not shift subsequent opaque surface \
+                 irradiance slots in run_design_day: actual={actual_dd} W, control={control_dd} W"
+            );
+        }
+        Err(hares_envelope::ThermalSolverError::Configuration(_)) => {}
+        Err(other) => panic!("unexpected solver construction error for window mismatch: {other}"),
+    }
+}
+
+/// The ideal-capacity solve nets the current step's non-port environmental
+/// zone-column injection (window solar and ScriptF interior longwave) with
+/// zero lag alongside the previous integrate's convective non-HVAC port
+/// share, so delivering the returned share lands the zone on target even when
+/// solar ramps on the measured step.
+#[test]
+fn ideal_capacity_lands_on_target_when_solar_and_interior_lwr_inject_into_the_zone_column() {
+    let c_zone = 200_000.0_f64;
+    let c_a = 500_000.0_f64;
+    let c_b = 400_000.0_f64;
+    let g_out = 40.0_f64;
+    let g_a = 30.0_f64;
+    let g_b = 20.0_f64;
+    // States: 0 = zone air, 1 = wall A, 2 = wall B.
+    // Inputs: 0 = outdoor, 1 = zone sensible, 2 = wall A LWR, 3 = wall B LWR.
+    let a_c = DMatrix::from_row_slice(
+        3,
+        3,
+        &[
+            -(g_out + g_a + g_b) / c_zone,
+            g_a / c_zone,
+            g_b / c_zone,
+            g_a / c_a,
+            -g_a / c_a,
+            0.0,
+            g_b / c_b,
+            0.0,
+            -g_b / c_b,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(
+        3,
+        4,
+        &[
+            g_out / c_zone,
+            1.0 / c_zone,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / c_a,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / c_b,
+        ],
+    );
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, DT_S, &mapping).unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
+        outdoor_temp_input_indices: vec![0],
+        solar_input_indices: HashMap::from([(99, 1)]),
+        c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
+        ..Default::default()
+    };
+    let mut lwr_zone = InteriorLwrZoneConfig {
+        zone_id: ZONE,
+        surfaces: vec![
+            InteriorSurfaceInfo {
+                state_index: 1,
+                input_index: 2,
+                area_m2: 12.0,
+                azimuth_deg: 0.0,
+                tilt_deg: 90.0,
+                emissivity: 0.90,
+                radiation_frac: 0.8,
+                rad_res_k_w: 250.0,
+                solar_absorptance: 0.0,
+                is_floor: false,
+                driving_temp: None,
+            },
+            InteriorSurfaceInfo {
+                state_index: 2,
+                input_index: 3,
+                area_m2: 8.0,
+                azimuth_deg: 0.0,
+                tilt_deg: 90.0,
+                emissivity: 0.65,
+                radiation_frac: 0.8,
+                rad_res_k_w: 175.0,
+                solar_absorptance: 0.0,
+                is_floor: false,
+                driving_temp: None,
+            },
+        ],
+        scriptf: None,
+    };
+    lwr_zone.compute_scriptf();
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        window_properties: HashMap::from([(
+            99,
+            WindowSolarProperties {
+                shgc: 0.8,
+                winter_shgc: 0.7,
+                u_factor_w_m2_k: 1.8,
+                area_m2: 10.0,
+                transmittance: 0.6,
+                winter_transmittance: 0.5,
+                radiation_frac: 0.45,
+                glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, 0.8),
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                overhang: None,
+            },
+        )]),
+        window_zone_ids: HashMap::from([(99, ZONE)]),
+        window_ids_sorted: vec![99],
+        interior_lwr_zones: vec![lwr_zone],
+        interior_lwr_method: InteriorLwrMethod::ScriptF,
+        ..ThermalSolverConfig::new(ZONE)
+    };
+
+    let mut env_dark = make_env(21.0, 35.0, 18.0);
+    env_dark.time_res = chrono::Duration::seconds(DT_S as i64);
+    let mut solver =
+        ThermalSolver::new(model, wiring, config, DT_S, &env_dark, 21.0).expect("solver init");
+
+    let mut ports = PortSlots {
+        thermal: vec![ThermalAccumulator::new(ZONE)],
+        ..Default::default()
+    };
+    ports.thermal[0].add(500.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+
+    // Warm-up step: establishes the previous integrate's non-HVAC convective
+    // port share with no window solar in the environment.
+    solver.prepare_inputs(&ports, &env_dark).unwrap();
+    solver.integrate(&ports, &env_dark, &mut out).unwrap();
+
+    // Measured step: window solar ramps on, and the ScriptF interior longwave
+    // pass injects its air fraction onto the zone column with the walls still
+    // away from the zone temperature.
+    let mut env_sunny = env_dark.clone();
+    env_sunny.weather.solar_irradiance = vec![SurfaceIrradiance {
+        surface_id: 99,
+        direct_w_m2: 600.0,
+        diffuse_w_m2: 150.0,
+        reflected_w_m2: 50.0,
+        angle_of_incidence_rad: 0.5,
+    }];
+    env_sunny.weather.solar_altitude_deg = 30.0;
+    env_sunny.weather.solar_azimuth_deg = 180.0;
+    solver.prepare_inputs(&ports, &env_sunny).unwrap();
+    let target_c = 22.0;
+    let capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    assert!(capacity_w.is_finite() && capacity_w != 0.0);
+    let category = if capacity_w > 0.0 {
+        hares_types::ThermalCategory::HvacHeating
+    } else {
+        hares_types::ThermalCategory::HvacCooling
+    };
+    ports.thermal[0].add(capacity_w, 0.0, 0.0, category);
+
+    solver.integrate(&ports, &env_sunny, &mut out).unwrap();
+    let actual_c = zone_temp(&out);
+    // The ScriptF interior longwave pass is a warm-started fixed-point loop
+    // that legitimately advances between the prepare and integrate builds, so
+    // its zone-column air fraction differs by round-off; the bound tolerates
+    // that sub-millikelvin noise while any un-netted non-port injection (hundreds
+    // of watts) misses the target by kelvins.
+    assert!(
+        (actual_c - target_c).abs() < 1e-6,
+        "ideal capacity must net the zero-lag solar and interior longwave zone-column \
+         injection and land on target: target={target_c}, actual={actual_c}, \
+         capacity={capacity_w}"
+    );
+}
+
+/// Coupled DC-gain cooling autosizing must propagate numerical failures as
+/// typed errors rather than returning `Ok(0.0)`.
+#[test]
+fn autosize_capacity_cooling_propagates_coupled_solver_failures_as_errors() {
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+    let solver = design_day_solver_with_opaque_surface_skin(Some(0.5), 0.8, 0.9, 0.001, 4);
+
+    let non_finite = solver.autosize_capacity_cooling(ZONE, 21.0, f64::NAN, site, 0.0);
+    assert!(
+        non_finite.is_err(),
+        "non-finite outdoor design temperature must fail closed, got {non_finite:?}"
+    );
+
+    let below_abs_zero = solver.autosize_capacity_cooling(ZONE, 21.0, -300.0, site, 0.0);
+    assert!(
+        below_abs_zero.is_err(),
+        "coupled exterior skin failure below absolute zero must return Err, got {below_abs_zero:?}"
     );
 }
 

@@ -4,22 +4,19 @@
 //! The envelope's RC discretization is exact in space for the assembled
 //! network and first-order in time through the ZOH stepping, so the
 //! simulated response's discretization error shrinks with the timestep.
-//! The sweep pins the convergence: every metric's sequence moves in one
-//! direction across the refinements (the coarse timestep's flat-held
-//! hourly weather biases the response one way; no refinement oscillates),
-//! or the whole sweep's drift stays inside the 5-percent input-bound the
-//! assertion derives. A wiring or integration defect (an unstable
-//! sub-step, a schedule phase slip, a missing interpolation) breaks the
-//! direction or blows the bound long before a band check would see it.
+//! The sweep pins the convergence: every metric's drift against the finest
+//! timestep stays inside the 5-percent input bound, and the refinement
+//! direction is reported as a diagnostic. A wiring or integration defect (an
+//! unstable sub-step, a schedule phase slip, a missing interpolation) moves
+//! the response outside the bound long before a band check would see it.
 //!
-//! Vehicles: Case 600FF (free float, no HVAC) over two simulated fortnights
-//! of the fixture's Denver weather, measuring the zone temperature extremes
-//! and mean; and the conditioned BESTEST cases 600, 640, 900, 920, and 900FF
+//! Vehicles: the free-float cases 600FF and 900FF over simulated fortnights
+//! of the fixture's Denver weather, measuring the zone temperature minimum,
+//! peak, and mean; and the conditioned BESTEST cases 600, 640, 900, and 920
 //! over 14-day seasonal windows, measuring delivered heating and cooling
-//! energy (and 900FF's free-float minimum). Free float is the sensitive
-//! vehicle for temperature: no thermostat dispatch masks an integration
-//! defect. Conditioned energy catches the thermostat-timing and load
-//! integration drift on the moved rows directly.
+//! energy. Free float is the sensitive vehicle for temperature: no thermostat
+//! dispatch masks an integration defect. Conditioned energy catches the
+//! thermostat-timing and load integration drift on the moved rows directly.
 //!
 //! Fixture-sized by construction: 14-day windows per timestep, no annual
 //! runs, and no dwelling fleet (one dwelling per run).
@@ -77,6 +74,11 @@ fn window_toml(
             &format!("duration = {duration_s}"),
             1,
         );
+    assert!(
+        rewritten.contains(&format!("time_res = {time_res_s}"))
+            && rewritten.contains(&format!("duration = {duration_s}")),
+        "the template's time_res and duration lines must be present to be rewritten"
+    );
     let mut tmp = tempfile::Builder::new()
         .suffix(".toml")
         .tempfile()
@@ -132,22 +134,21 @@ fn run_window(template: &str, start_time: &str, time_res_s: u64) -> WindowRespon
     }
 }
 
-/// The sweep's convergence rule, one unified form for every metric:
-/// EITHER the sequence is strictly monotone (the ZOH phase bias's
-/// direction, held across refinements) OR the whole sweep's drift stays
-/// within 5 percent of the finest-timestep limit (the input-representation
-/// bound: the hourly weather record held flat versus interpolated moves the
-/// response by no more than that on a converged fixture). A wiring or
-/// integration defect satisfies neither: it oscillates across refinements or
-/// moves the response past the bound.
+/// The sweep's convergence rule, one unified form for every metric: every
+/// refinement stays within 5 percent of the finest-timestep limit (the
+/// input-representation bound: the hourly weather record held flat versus
+/// interpolated moves the response by no more than that on a converged
+/// fixture). The refinement direction is reported as a diagnostic only:
+/// monotonicity never certifies magnitude, and a wiring or integration defect
+/// can be monotone while exceeding the bound.
 ///
 /// The 5 percent derivation: the ZOH stepping's discretization error is
 /// O(dt) in the response, and the input-representation difference (flat
 /// hold versus midpoint interpolation of the same hourly file) moves the
 /// fortnight's response by single-digit percent at these sizes; 5 percent of
 /// the finest metric bounds that with headroom while a mis-wired coupling
-/// (the Task 1.8 witness class moves a response 2x) fails it by an order of
-/// magnitude.
+/// (a coupling wired to the wrong column moves a response by roughly 2x)
+/// fails it by an order of magnitude.
 ///
 /// `min_fine_abs` guards against a vacuous sweep: every energy metric must
 /// have a material fine-timestep value (> 1 kWh) so a zero-load window cannot
@@ -166,9 +167,9 @@ fn assert_converges(metric: &str, values: &[f64], min_fine_abs: f64) {
     let directions: Vec<f64> = values.windows(2).map(|pair| pair[1] - pair[0]).collect();
     let strictly_monotone = directions.windows(2).all(|pair| pair[0] * pair[1] > 0.0);
     let limit = fine.abs().max(1e-9);
-    // The fallback bounds EVERY refinement against the finest limit, not just
-    // the coarse endpoint: a defect confined to one interior timestep must
-    // fail even when the two ends agree.
+    // Bound EVERY refinement against the finest limit, not just the coarse
+    // endpoint: a defect confined to one interior timestep must fail even
+    // when the two ends agree, and direction alone never certifies magnitude.
     let drift = values[..values.len() - 1]
         .iter()
         .map(|v| (v - fine).abs())
@@ -180,10 +181,9 @@ fn assert_converges(metric: &str, values: &[f64], min_fine_abs: f64) {
         .collect::<Vec<_>>()
         .join(" -> ");
     assert!(
-        strictly_monotone || drift_ok,
-        "{metric} must converge over the timestep sweep (strictly monotone, \
-         or every refinement within 5 percent of the finest limit): {sweep}, \
-         drift {drift:.6}"
+        drift_ok,
+        "{metric} must converge over the timestep sweep (every refinement within \
+         5 percent of the finest limit): {sweep}, drift {drift:.6}"
     );
     eprintln!(
         "[sweep] {metric}: {sweep} ({})",
@@ -204,6 +204,14 @@ fn assert_converges(metric: &str, values: &[f64], min_fine_abs: f64) {
 #[should_panic(expected = "must converge over the timestep sweep")]
 fn an_interior_timestep_that_departs_from_the_fine_limit_breaks_the_predicate() {
     assert_converges("witness", &[10.0, 100.0, -100.0, 10.0], 0.0);
+}
+
+/// A strictly monotone sweep that still exceeds the 5 percent refinement
+/// bound must fail: direction alone never certifies convergence magnitude.
+#[test]
+#[should_panic(expected = "must converge over the timestep sweep")]
+fn a_monotone_sweep_exceeding_the_five_percent_bound_breaks_the_predicate() {
+    assert_converges("monotone-out-of-bound", &[100.0, 90.0, 80.0], 0.0);
 }
 
 /// The winter fortnight's free-float response converges over the sweep,

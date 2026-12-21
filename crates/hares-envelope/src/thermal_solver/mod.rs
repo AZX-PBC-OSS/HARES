@@ -289,6 +289,12 @@ pub struct ThermalSolver {
     /// `solve_ideal_capacity_for_target` (one per call that reaches the solve).
     #[cfg(test)]
     solve_tail_calls: usize,
+    /// Test-visible instrumentation: number of times the Woodbury coupling
+    /// system was actually factored (`factor_column_couplings` called on a
+    /// cache miss). An unchanged coupled step reuses its factorization across
+    /// `prepare_inputs`, every ideal-capacity solve, and `integrate`.
+    #[cfg(test)]
+    woodbury_factorizations: usize,
     /// Test-visible instrumentation: number of times the infiltration/
     /// ventilation solve actually computed (an `AirflowCache` miss). Read by
     /// the cache hit-rate witnesses; the count stays flat while the cache
@@ -715,11 +721,22 @@ pub struct ThermalSolver {
     /// the column's total minus its HVAC heating/cooling/dehumidification
     /// categories. `solve_ideal_capacity_for_target` solves for the column's
     /// absolute value, so the capacity it hands the dispatcher is the HVAC's
-    /// own share: this step's non-HVAC gains are estimated by the last step's
-    /// (schedule-driven gains move slowly between steps). The prepare phase's
-    /// partial accumulation (occupancy gains only, before the equipment
-    /// steps) must not clobber the estimate.
+    /// own share: this step's non-HVAC convective port gains are estimated by
+    /// the last step's (schedule-driven gains move slowly between steps). The
+    /// prepare phase's partial accumulation (occupancy gains only, before the
+    /// equipment steps) must not clobber the estimate.
     non_hvac_zone_input_w: HashMap<ZoneId, f64>,
+    /// Per-zone non-port environmental injection onto the zone sensible input
+    /// column [W] (window solar, exterior longwave skins, interior ScriptF
+    /// longwave), staged by the current step's [`Self::build_input_vector`].
+    /// Committed into `non_port_zone_input_w` only after every fallible step
+    /// of the build succeeds.
+    non_port_zone_input_buf: HashMap<ZoneId, f64>,
+    /// Per-zone non-port environmental injection onto the zone sensible input
+    /// column [W] from the most recent committed input build. Zero lag:
+    /// `solve_ideal_capacity_for_target` nets this step's solar and interior
+    /// longwave alongside the previous integrate's non-HVAC port share.
+    non_port_zone_input_w: HashMap<ZoneId, f64>,
     /// Zones that received a degraded (last-good) capacity value during the
     /// most recent call to `solve_ideal_capacity_for_target`. Cleared at the
     /// start of each step via `begin_step_degradation_tracking`.
@@ -1278,11 +1295,13 @@ impl ThermalSolver {
         &self.component_gains
     }
 
-    /// The most recent integrate's per-zone non-HVAC share of the sensible
-    /// input column (W): the port accumulation's total less the HVAC
-    /// categories, per zone. The ideal-capacity solve subtracts the share
-    /// from its capacity; the solver-feedback actor dispatches the same
-    /// value to the zone's cycling equipment so both delivery paths net it.
+    /// The most recent committed non-HVAC share of the sensible input column
+    /// (W) per zone: the port accumulation's total less the HVAC categories.
+    /// Cycling equipment nets this share out of its band-position duty (see
+    /// `netted_cycling_duty`), and the ideal-capacity solve nets it alongside
+    /// the current step's non-port environmental zone-column injection
+    /// (window solar and interior longwave) before handing the HVAC share to
+    /// the dispatcher.
     #[must_use]
     pub fn non_hvac_zone_inputs(&self) -> &HashMap<ZoneId, f64> {
         &self.non_hvac_zone_input_w
@@ -2342,6 +2361,8 @@ impl ThermalSolver {
             #[cfg(test)]
             solve_tail_calls: 0,
             #[cfg(test)]
+            woodbury_factorizations: 0,
+            #[cfg(test)]
             airflow_computations: 0,
             max_column_couplings,
             max_diag_couplings,
@@ -2495,6 +2516,8 @@ impl ThermalSolver {
             ideal_capacity_failure_counts: HashMap::with_capacity(n_zones_for_latent),
             last_good_capacity_w: HashMap::with_capacity(n_zones_for_latent),
             non_hvac_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
+            non_port_zone_input_buf: HashMap::with_capacity(n_zones_for_latent),
+            non_port_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
             ideal_capacity_degraded_zones: HashSet::new(),
             ideal_capacity_degraded_warned_zones: HashSet::new(),
             ideal_capacity_warned_zones: HashSet::new(),
@@ -2638,6 +2661,7 @@ impl ThermalSolver {
     fn invalidate_shared_prefix(&mut self) {
         self.shared_prefix_valid = false;
         self.n_x_valid = false;
+        self.solve_scratch.invalidate_prefix();
     }
 
     /// Clears only the `u`-dependent ideal-capacity solve prefix, keeping the
@@ -2647,6 +2671,7 @@ impl ThermalSolver {
     #[inline]
     fn invalidate_solve_prefix(&mut self) {
         self.shared_prefix_valid = false;
+        self.solve_scratch.invalidate_prefix();
     }
 
     /// Clears the cached `N·x` after the step's state swap: the next step's
@@ -2686,6 +2711,10 @@ impl ThermalSolver {
             }
         }
         self.woodbury_factorized_model = None;
+        #[cfg(test)]
+        {
+            self.woodbury_factorizations += 1;
+        }
         let result = {
             let couplings = if use_last_coupling {
                 &self.last_coupling
@@ -2937,6 +2966,17 @@ impl ThermalSolver {
             .find(|(z, _)| *z == self.config.indoor_zone_id)
             .map(|(_, w)| *w)
             .unwrap_or(0.0);
+
+        // Capture the non-port environmental injection already written onto
+        // each zone sensible column (window solar, exterior longwave skins,
+        // interior ScriptF longwave). The ideal-capacity solve nets this
+        // zero-lag term so the HVAC share it returns lands the zone on target.
+        self.non_port_zone_input_buf.clear();
+        for (&zone, &col) in &self.wiring.zone_sensible_input_indices {
+            if col < u.len() {
+                self.non_port_zone_input_buf.insert(zone, u[col]);
+            }
+        }
 
         self.apply_port_convective_inputs(&mut u, ports);
         self.apply_port_radiant_inputs(&mut u, ports);
@@ -12966,6 +13006,61 @@ mod tests {
             );
             assert_eq!(solver.solve_tail_calls, 1);
         }
+    }
+
+    /// The Woodbury coupling factorization is cached per unchanged step: one
+    /// factorization serves `prepare_inputs`, every ideal-capacity solve, and
+    /// `integrate` while the couplings and active flow model stay fixed, and
+    /// a changed coupling driving temperature or flow-model variant refactors.
+    #[test]
+    fn woodbury_factorization_is_reused_across_unchanged_step_and_refactors_on_change() {
+        let env = env_for_temp(20.0, 0.0);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        let mut solver = solver_with_infiltration(&env, InfiltrationMethod::Ach { ach: 0.5 });
+        solver.woodbury_factorizations = 0;
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 20.0);
+        let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+        solver.integrate(&ports, &env, &mut out).unwrap();
+        assert_eq!(
+            solver.woodbury_factorizations, 1,
+            "an unchanged coupled step must factor once across prepare, both ideal \
+             solves, and integrate"
+        );
+
+        // A changed outdoor temperature changes the infiltration coupling's
+        // driving-temperature bits, so the cached factorization is stale.
+        let cold_env = env_for_temp(20.0, -10.0);
+        solver.prepare_inputs(&ports, &cold_env).unwrap();
+        assert_eq!(
+            solver.woodbury_factorizations, 2,
+            "changed couplings must refactor the Woodbury system"
+        );
+
+        // A scheduled flow-model switch invalidates the factorization even
+        // when the step's weather and coupling list are unchanged.
+        let rates = [0.1_f64, 0.2_f64];
+        let mut scheduled_env = env_for_temp(30.0, 10.0);
+        scheduled_env.domains.schedule.payload_mut().push(rates[0]);
+        let mut scheduled = flow_variant_solver(&scheduled_env, &rates);
+        scheduled.config.infiltration = vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })];
+        scheduled.woodbury_factorizations = 0;
+        scheduled.prepare_inputs(&ports, &scheduled_env).unwrap();
+        assert_eq!(
+            scheduled.woodbury_factorizations, 1,
+            "the first prepared scheduled step must factor once"
+        );
+        scheduled_env.domains.schedule.payload_mut()[0] = rates[1];
+        scheduled.prepare_inputs(&ports, &scheduled_env).unwrap();
+        assert_eq!(
+            scheduled.woodbury_factorizations, 2,
+            "switching the active flow-model variant must refactor the Woodbury system"
+        );
     }
 
     /// Asserts two state vectors are equal bit for bit.
