@@ -295,12 +295,9 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// Re-measured 2026-12-19 (full-column Woodbury coupling on infiltration and
 /// rad_frac == 0 exterior LWR): the direct-column correction restores the
 /// within-step mass response to airflow, raising heating loads and lowering
-/// cooling loads and free-float peaks. Annual 3600/900/300 s sweeps on Cases
-/// 600 and 900 converge (Case 900 heating 1974.31/1945.98/1931.38 kWh,
-/// cooling 2192.79/2246.72/2364.98 kWh; Case 600 heating
-/// 4796.92/4759.21/4746.28 kWh): Case 900 heating remains above its ceiling
-/// at 300 s while cooling moves inside its band by 300 s, consistent with the
-/// operator's documented first-order dynamic order. The zero-column in-depth
+/// cooling loads and free-float peaks. The annual sweeps quoted at that
+/// change were pre-netting and are superseded by the 2026-12-20 re-measure
+/// below. The zero-column in-depth
 /// controls 195 and 395 are bitwise unchanged. Case 600 heating 4004.54 -> 4796.92 (over
 /// the ceiling), cooling 5708.17 -> 5376.50 (under the floor); 640 heating
 /// 2515.43 -> 3065.45 (over the ceiling); 900 heating 1255.41 -> 1974.31
@@ -323,7 +320,14 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// 1977.16, 920 heating 4104.69 -> 4046.23, and the previously in-band 650
 /// cooling 4536.83 -> 5005.67 and 950 cooling 685.11 -> 838.15 now sit over
 /// their ceilings. The free-float cases 600FF and 900FF and the in-depth
-/// controls 195 and 395 are bitwise unchanged. No band widened.
+/// controls 195 and 395 are bitwise unchanged. Annual 3600/900/300 s sweeps
+/// over the committed `600.toml` and `900.toml` fixtures
+/// (`duration = 31536000`, start `2024-01-01T00:00:00-07:00`) measure
+/// Case 600 heating 4817.82/4745.11/4736.27 kWh and cooling
+/// 5883.62/6025.82/6065.89 kWh, Case 900 heating 1977.16/1939.65/1930.63 kWh
+/// and cooling 2489.12/2528.07/2547.24 kWh, all within 3 percent of the
+/// 300 s limit; the committed regression suite runs 14-day windows. No band
+/// widened.
 fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {

@@ -224,13 +224,18 @@ silently dropped.
 The ideal-capacity solve returns the zone sensible input column's absolute
 value: the total convective gain the zone needs to land on the target. The
 column mixes the HVAC delivery with every other convective gain (appliances,
-plug loads, jacket losses), so the capacity handed to the HVAC equipment is
-the column's value minus the non-HVAC share, estimated by the previous step's
-split (`solve_ideal_capacity_for_target`,
-`crates/hares-envelope/src/thermal_solver/stepping.rs`). Before the fix the
-dispatch was short by the previous step's HVAC delivery (the solve subtracted
-the whole previous column), which left the zone permanently below its heating
-setpoint and the BESTEST 900 case 12 % under its annual heating energy.
+plug loads, jacket losses) and the non-port environmental injections written
+onto it during the input build (window solar, exterior-skin share, interior
+ScriptF longwave), so the capacity handed to the HVAC equipment is the
+column's value minus the current step's non-port environmental injection and
+the previous integrate's non-HVAC convective port share
+(`solve_ideal_capacity_for_target`,
+`crates/hares-envelope/src/thermal_solver/stepping.rs`; see "The
+ideal-capacity solve nets the current step's environmental zone-column
+injection"). Before the first fix the dispatch was short by the previous
+step's HVAC delivery (the solve subtracted the whole previous column), which
+left the zone permanently below its heating setpoint and the BESTEST 900 case
+12 % under its annual heating energy.
 
 Reference: OCHRE's ideal solve returns `h_desired` with the stated contract
 "h_desired should be equal to self.delivered_heat"

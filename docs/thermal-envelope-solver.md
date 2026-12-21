@@ -580,7 +580,11 @@ the step's active coupling operator:
   `B_d` column directly.
 
 All three paths solve a single linear equation for the HVAC input index that
-drives the zone output to the setpoint.
+drives the zone output to the setpoint. The absolute column value is then
+reduced to the HVAC's own share by subtracting the current step's non-port
+environmental zone-column injection (window solar, exterior-skin share,
+interior ScriptF longwave) and the previous integrate's non-HVAC convective
+port share.
 
 `solve_ideal_capacity_for_target()` is called during the step's equipment
 phase. With `prepare_inputs()` already run, it reads the current step's
@@ -588,7 +592,8 @@ background in `last_u`, the step's `last_coupling`, and the cached Woodbury
 factorization; without a prepare phase it falls back to the previous step's
 inputs. Every solve runs on the preallocated `SolveScratch` and
 `WoodburyScratch` buffers, so a steady-state call performs no heap
-allocation.
+allocation. The prefix producers and scalar tails behind these paths are
+crate-internal; external callers use the public full-solve methods.
 
 ### EnvelopeComponentGains
 
