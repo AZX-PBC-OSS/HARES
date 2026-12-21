@@ -2155,12 +2155,11 @@ fn design_day_autosizing_aligns_iterative_solar_slots_with_mismatched_window_reg
 }
 
 /// The ideal-capacity solve nets the current step's non-port environmental
-/// zone-column injection (window solar and ScriptF interior longwave) with
-/// zero lag alongside the previous integrate's convective non-HVAC port
-/// share, so delivering the returned share lands the zone on target even when
-/// solar ramps on the measured step.
+/// zone-column injection and every current non-HVAC port injection, so
+/// delivering the returned share lands the zone on target through solar and
+/// internal-gain ramps.
 #[test]
-fn ideal_capacity_lands_on_target_when_solar_and_interior_lwr_inject_into_the_zone_column() {
+fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injections() {
     let c_zone = 200_000.0_f64;
     let c_a = 500_000.0_f64;
     let c_b = 400_000.0_f64;
@@ -2329,6 +2328,89 @@ fn ideal_capacity_lands_on_target_when_solar_and_interior_lwr_inject_into_the_zo
          injection and land on target: target={target_c}, actual={actual_c}, \
          capacity={capacity_w}"
     );
+
+    // A production prepare sees the current step's occupancy, radiant, and
+    // shortwave gains before the ideal solve. Ramp all three on this step;
+    // reusing the previous integrate's convective estimate or omitting the
+    // radiant/shortwave air share leaves their extra injection in the HVAC
+    // delivery and misses the target.
+    let mut ramp_ports = PortSlots {
+        thermal: vec![ThermalAccumulator::new(ZONE)],
+        ..Default::default()
+    };
+    ramp_ports.thermal[0].add(
+        1_000.0,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+    ramp_ports.thermal[0].radiant_gain_w = 400.0;
+    ramp_ports.thermal[0].shortwave_gain_w = 200.0;
+    solver.prepare_inputs(&ramp_ports, &env_sunny).unwrap();
+    let ramp_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    assert!(ramp_capacity_w.is_finite() && ramp_capacity_w != 0.0);
+    let ramp_category = if ramp_capacity_w > 0.0 {
+        hares_types::ThermalCategory::HvacHeating
+    } else {
+        hares_types::ThermalCategory::HvacCooling
+    };
+    ramp_ports.thermal[0].add(ramp_capacity_w, 0.0, 0.0, ramp_category);
+    solver.integrate(&ramp_ports, &env_sunny, &mut out).unwrap();
+    let ramp_actual_c = zone_temp(&out);
+    assert!(
+        (ramp_actual_c - target_c).abs() < 1e-6,
+        "ideal capacity must net current convective, radiant, and shortwave gains: \
+         target={target_c}, actual={ramp_actual_c}, capacity={ramp_capacity_w}"
+    );
+
+    // Equipment gains (plug loads, appliances) are deposited after prepare,
+    // so the solve cannot see them in the prepare build. This step's integrate
+    // establishes the late-arrival share; the next step's prepare sees only
+    // the pre-prepare gains, and the solve must still net the late equipment
+    // gain it will receive during the step.
+    const LATE_GAIN_W: f64 = 300.0;
+    let mut pre_prepare_ports = PortSlots {
+        thermal: vec![ThermalAccumulator::new(ZONE)],
+        ..Default::default()
+    };
+    pre_prepare_ports.thermal[0].add(
+        1_000.0,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+    pre_prepare_ports.thermal[0].radiant_gain_w = 400.0;
+    pre_prepare_ports.thermal[0].shortwave_gain_w = 200.0;
+    let mut late_ports = pre_prepare_ports.clone();
+    late_ports.thermal[0].add(
+        LATE_GAIN_W,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+    solver
+        .prepare_inputs(&pre_prepare_ports, &env_sunny)
+        .unwrap();
+    solver.integrate(&late_ports, &env_sunny, &mut out).unwrap();
+
+    solver
+        .prepare_inputs(&pre_prepare_ports, &env_sunny)
+        .unwrap();
+    let late_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    assert!(late_capacity_w.is_finite() && late_capacity_w != 0.0);
+    let late_category = if late_capacity_w > 0.0 {
+        hares_types::ThermalCategory::HvacHeating
+    } else {
+        hares_types::ThermalCategory::HvacCooling
+    };
+    late_ports.thermal[0].add(late_capacity_w, 0.0, 0.0, late_category);
+    solver.integrate(&late_ports, &env_sunny, &mut out).unwrap();
+    let late_actual_c = zone_temp(&out);
+    assert!(
+        (late_actual_c - target_c).abs() < 1e-6,
+        "ideal capacity must net equipment gains deposited after prepare: \
+         target={target_c}, actual={late_actual_c}, capacity={late_capacity_w}"
+    );
 }
 
 /// Coupled DC-gain cooling autosizing must propagate numerical failures as
@@ -2353,6 +2435,36 @@ fn autosize_capacity_cooling_propagates_coupled_solver_failures_as_errors() {
         below_abs_zero.is_err(),
         "coupled exterior skin failure below absolute zero must return Err, got {below_abs_zero:?}"
     );
+
+    let zero_resistance = design_day_solver_with_opaque_surface_skin(Some(0.5), 0.8, 0.9, 0.0, 4);
+    let zero_resistance_result =
+        zero_resistance.autosize_capacity_cooling(ZONE, 21.0, -300.0, site, 0.0);
+    assert!(
+        zero_resistance_result.is_err(),
+        "a zero-resistance skin must also reject temperatures below absolute zero, \
+         got {zero_resistance_result:?}"
+    );
+}
+
+#[test]
+fn autosize_capacity_cooling_rejects_non_finite_targets_without_exterior_surfaces() {
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+    let solver = design_day_solver_with_opaque_surface(None, 0.0);
+
+    for target_c in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let result = solver.autosize_capacity_cooling(ZONE, target_c, 35.0, site, 0.0);
+        assert!(
+            matches!(
+                result,
+                Err(hares_envelope::ThermalSolverError::AutosizeFailed { .. })
+            ),
+            "non-finite target {target_c} must return a typed autosizing error, got {result:?}"
+        );
+    }
 }
 
 /// The zone-air balance residual stays closed when a direct zone-air Norton

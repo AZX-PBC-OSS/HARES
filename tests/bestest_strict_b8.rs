@@ -16,12 +16,13 @@
 //! The selection never replaces or weakens the drift locks or the general
 //! regression harness: those targets are untouched and keep running.
 //!
-//! Re-measured post-Woodbury (2026-12-19): all five asserted metrics sit
-//! outside their bands - Case 600 annual heating 4796.915223 against the
-//! 4504 ceiling, Case 395 annual heating 4385.568651 against the 4565
-//! floor, Case 900 annual heating 1974.314459 against the 1814 ceiling,
-//! Case 600FF peak zone temperature 70.273075 against the 68.4 ceiling,
-//! and Case 900FF minimum zone temperature -0.145151 against the 0.6 floor.
+//! Re-measured post-Woodbury and ideal-capacity environmental and non-HVAC
+//! port netting (2026-12-20): all five asserted metrics sit outside their
+//! bands - Case 600 annual heating 4799.567842 against the 4504 ceiling, Case
+//! 395 annual heating 4385.568651 against the 4565 floor, Case 900 annual
+//! heating 1969.527134 against the 1814 ceiling, Case 600FF peak zone
+//! temperature 70.273075 against the 68.4 ceiling, and Case 900FF minimum
+//! zone temperature -0.145151 against the 0.6 floor.
 //! The bands and the selection are unchanged; each residual remains the
 //! attribution study's object.
 //!

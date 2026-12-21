@@ -18,8 +18,10 @@
 //! dispatch masks an integration defect. Conditioned energy catches the
 //! thermostat-timing and load integration drift on the moved rows directly.
 //!
-//! Fixture-sized by construction: 14-day windows per timestep, no annual
-//! runs, and no dwelling fleet (one dwelling per run).
+//! Fixture-sized by construction: the default suite uses 14-day windows per
+//! timestep and no dwelling fleet (one dwelling per run). One explicitly
+//! selected annual provenance sweep below reproduces the published annual
+//! figures without adding their cost to the default suite.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -62,11 +64,11 @@ fn window_toml(
     time_res_s: u64,
 ) -> tempfile::NamedTempFile {
     let template_start = "start_time = \"2024-01-01T00:00:00-07:00\"";
-    let rewritten = template.replacen(template_start, &format!("start_time = \"{start_time}\""), 1);
-    assert_ne!(
-        rewritten, template,
+    assert!(
+        template.contains(template_start),
         "the template's start_time line must be present to be rewritten"
     );
+    let rewritten = template.replacen(template_start, &format!("start_time = \"{start_time}\""), 1);
     let rewritten = rewritten
         .replacen("time_res = 3600", &format!("time_res = {time_res_s}"), 1)
         .replacen(
@@ -75,9 +77,10 @@ fn window_toml(
             1,
         );
     assert!(
-        rewritten.contains(&format!("time_res = {time_res_s}"))
+        rewritten.contains(&format!("start_time = \"{start_time}\""))
+            && rewritten.contains(&format!("time_res = {time_res_s}"))
             && rewritten.contains(&format!("duration = {duration_s}")),
-        "the template's time_res and duration lines must be present to be rewritten"
+        "the template's start_time, time_res, and duration lines must be present to be rewritten"
     );
     let mut tmp = tempfile::Builder::new()
         .suffix(".toml")
@@ -100,12 +103,20 @@ struct WindowResponse {
 }
 
 fn run_window(template: &str, start_time: &str, time_res_s: u64) -> WindowResponse {
-    let duration_s = 14 * 86_400;
+    run_window_for_duration(template, start_time, 14 * 86_400, time_res_s)
+}
+
+fn run_window_for_duration(
+    template: &str,
+    start_time: &str,
+    duration_s: u64,
+    time_res_s: u64,
+) -> WindowResponse {
     let dt_hours = time_res_s as f64 / 3600.0;
     let toml = window_toml(template, start_time, duration_s, time_res_s);
     let mut dwelling = Dwelling::from_toml_config_with_reports(toml.path(), Some(Vec::new()))
         .unwrap_or_else(|err| panic!("the {time_res_s} s window builds: {err}"));
-    let steps = (duration_s / time_res_s) as usize;
+    let steps = dwelling.clock.total_steps() as usize;
     let mut peak = f64::NEG_INFINITY;
     let mut min = f64::INFINITY;
     let mut sum = 0.0_f64;
@@ -157,6 +168,10 @@ fn assert_converges(metric: &str, values: &[f64], min_fine_abs: f64) {
     assert!(
         values.len() >= 3,
         "{metric}: the timestep sweep needs at least three points"
+    );
+    assert!(
+        values.iter().all(|value| value.is_finite()),
+        "{metric}: every refinement must be finite, got {values:?}"
     );
     let fine = *values.last().expect("at least three points");
     assert!(
@@ -212,6 +227,12 @@ fn an_interior_timestep_that_departs_from_the_fine_limit_breaks_the_predicate() 
 #[should_panic(expected = "must converge over the timestep sweep")]
 fn a_monotone_sweep_exceeding_the_five_percent_bound_breaks_the_predicate() {
     assert_converges("monotone-out-of-bound", &[100.0, 90.0, 80.0], 0.0);
+}
+
+#[test]
+#[should_panic(expected = "every refinement must be finite")]
+fn a_non_finite_refinement_breaks_the_predicate() {
+    assert_converges("non-finite-refinement", &[100.0, f64::NAN, 100.0], 0.0);
 }
 
 /// The winter fortnight's free-float response converges over the sweep,
@@ -415,6 +436,49 @@ fn sweep_conditioned_energy(
 
 const WINTER_START: &str = "2024-01-06T00:00:00-07:00";
 const SUMMER_START: &str = "2024-07-01T00:00:00-07:00";
+
+/// Reproduces the published annual 3600/900/300 s figures on demand. This is
+/// ignored by default so the routine regression suite keeps its fortnight
+/// runtime; run it explicitly with `--exact --ignored` after a physics change.
+#[test]
+#[ignore = "annual 300 s provenance run; select explicitly to re-measure the published annual sweep"]
+fn annual_bestest_energy_and_peak_temperature_converge_over_the_sweep() {
+    const ANNUAL_START: &str = "2024-01-01T00:00:00-07:00";
+    const ANNUAL_DURATION_S: u64 = 31_536_000;
+    for fixture in ["600", "900"] {
+        let template = template_toml(fixture);
+        let mut heating = [0.0_f64; 3];
+        let mut cooling = [0.0_f64; 3];
+        for (i, dt) in [3600_u64, 900, 300].iter().enumerate() {
+            let response = run_window_for_duration(&template, ANNUAL_START, ANNUAL_DURATION_S, *dt);
+            heating[i] = response.heating_kwh;
+            cooling[i] = response.cooling_kwh;
+        }
+        assert_converges(
+            &format!("case {fixture} annual heating energy"),
+            &heating,
+            1.0,
+        );
+        assert_converges(
+            &format!("case {fixture} annual cooling energy"),
+            &cooling,
+            1.0,
+        );
+    }
+    for fixture in ["600ff", "900ff"] {
+        let template = template_toml(fixture);
+        let mut peak = [0.0_f64; 3];
+        for (i, dt) in [3600_u64, 900, 300].iter().enumerate() {
+            let response = run_window_for_duration(&template, ANNUAL_START, ANNUAL_DURATION_S, *dt);
+            peak[i] = response.peak_temp_c;
+        }
+        assert_converges(
+            &format!("case {fixture} annual peak temperature"),
+            &peak,
+            1.0,
+        );
+    }
+}
 
 #[test]
 fn case_600_heating_and_cooling_energy_converge_over_the_sweep() {

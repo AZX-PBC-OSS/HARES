@@ -2748,11 +2748,17 @@ fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
 fn actor_zero_load_fraction_holds_the_heat_pump_off_for_one_step() {
     let hpxml = fixture("base-hvac-multiple.xml");
 
+    // Midnight in January: the corrected ideal-capacity netting includes the
+    // radiant air share, and at the sunny 10:00 window the fixture's internal
+    // and solar gains exceed the zone's losses, leaving the signed ideal
+    // demand on the cooling side. Starting at midnight keeps a real heating
+    // demand on the second step so the transient-curtailment assertion tests
+    // the actor contract rather than the schedule hour.
     let mut controlled = Dwelling::from_config(config(
         &hpxml,
         1,
         15,
-        10,
+        0,
         2,
         compressor_only_ashp_overrides(),
     ))
@@ -2761,7 +2767,7 @@ fn actor_zero_load_fraction_holds_the_heat_pump_off_for_one_step() {
         &hpxml,
         1,
         15,
-        10,
+        0,
         2,
         compressor_only_ashp_overrides(),
     ))
@@ -2770,7 +2776,7 @@ fn actor_zero_load_fraction_holds_the_heat_pump_off_for_one_step() {
         &hpxml,
         1,
         15,
-        10,
+        0,
         2,
         compressor_only_ashp_overrides(),
     ))

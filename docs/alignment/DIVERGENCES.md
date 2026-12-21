@@ -3767,34 +3767,41 @@ the references' differing scopes.
   the airflow-bearing BESTEST cases (Case 195/395 hold their zero-ULP pins,
   Case 900FF peak returns inside its ASHRAE 140 band and retires its drift
   lock, and the remaining moved rows pin at measured baselines). A follow-up
-  repair within the same change, `solve_ideal_capacity_for_target` netting
-  the current step's non-port environmental zone-column injection, re-measures
-  the conditioned BESTEST rows as recorded in `tests/bestest/mod.rs`:
-  Case 600 heating `4796.92 -> 4817.82` kWh and cooling `5376.50 -> 5883.62`
-  kWh (cooling in band, baseline retired), Case 640 heating energy
-  `3065.45 -> 3044.34` kWh, Case 650 cooling `4536.83 -> 5005.67` kWh
-  (baseline added), Case 900 heating `1974.31 -> 1977.16` kWh and cooling
-  `2192.79 -> 2489.12` kWh (cooling in band, baseline retired), Case 920
-  heating `4104.69 -> 4046.23` kWh and cooling `2606.69 -> 2760.64` kWh,
-  and Case 950 cooling `685.11 -> 838.15` kWh (baseline added); free-float
+  repair within the same change, `solve_ideal_capacity_for_target` nets the
+  current step's non-port environmental zone-column injection and its
+  non-HVAC port share (the prepare build's convective non-HVAC gains plus
+  radiant and shortwave air shares, less the HVAC convective categories, and
+  the previous integrate's late-arrival equipment share), re-measuring the
+  conditioned BESTEST rows as recorded in `tests/bestest/mod.rs`: Case 600
+  heating `4796.92 -> 4799.57` kWh and cooling `5376.50 -> 5896.65` kWh
+  (cooling in band, baseline retired), Case 640 heating energy
+  `3065.45 -> 3030.18` kWh, Case 650 cooling `4536.83 -> 5018.40` kWh
+  (baseline added), Case 900 heating `1974.31 -> 1969.53` kWh and cooling
+  `2192.79 -> 2497.96` kWh (cooling in band, baseline retired), Case 920
+  heating `4104.69 -> 4035.94` kWh and cooling `2606.69 -> 2768.23` kWh,
+  and Case 950 cooling `685.11 -> 843.25` kWh (baseline added); free-float
   Cases 600FF/900FF and the in-depth controls 195/395 stay bitwise unchanged.
   Annual 3600/900/300 s sweeps over the committed `600.toml` and `900.toml`
   fixtures (`duration = 31536000`, start `2024-01-01T00:00:00-07:00`,
-  release build) measure Case 600 heating `4817.82/4745.11/4736.27` kWh and
-  cooling `5883.62/6025.82/6065.89` kWh and Case 900 heating
-  `1977.16/1939.65/1930.63` kWh and cooling `2489.12/2528.07/2547.24` kWh,
-  all within 3 percent of the 300 s limit. Ten golden manifests re-capture
+  release build) measure Case 600 heating `4799.57/4733.76/4729.54` kWh and
+  cooling `5896.65/6034.27/6071.06` kWh and Case 900 heating
+  `1969.53/1934.08/1927.22` kWh and cooling `2497.96/2535.44/2551.84` kWh,
+  all within 3 percent of the 300 s limit. Reproduce the annual figures with
+  `cargo test --release -p hares-core --test bestest timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep -- --exact --ignored --nocapture`;
+  the annual check is ignored by default. Ten golden manifests re-capture
   with `git_dirty=false` after the netting repair (movements in
-  `docs/python.md` under "Numeric changes"). The 13 Rust OCHRE parity
-  fixtures and the rebuilt-release Python OCHRE suite pass without tolerance
-  changes.
+  `docs/python.md` under "Numeric changes"). The step-scoped port-share state
+  travels in `ThermalSnapshot` schema `7`, advancing `CHECKPOINT_VERSION`
+  from `37` to `38`. The 13 Rust OCHRE parity fixtures and the
+  rebuilt-release Python OCHRE suite pass without tolerance changes.
 - **Pinning tests:** `crates/hares-envelope/tests/state_space_tests.rs`
   (exact DC fixed point, 30-day benchmark, stiff vented attic, coalescing
   guard) and the inline `crates/hares-envelope/src/state_space.rs` test
   module (singular fail-closed, committed-buffer isolation, scalar tail
   validation), `crates/hares-envelope/tests/solver_energy_conservation.rs`,
   `crates/hares-envelope/tests/thermal_pathway_physics.rs` (ideal-capacity
-  target landing under solar and interior longwave injection),
+  target landing under solar, interior longwave, changing port, and
+  late-arrival equipment injections),
   `crates/hares-core/tests/dr_recovery_metering.rs`,
   `tests/bestest/timestep_sweep.rs`, `tests/bestest/mod.rs`, and
   `frame_golden compare-all` (default and `-F dst`).

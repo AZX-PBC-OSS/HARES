@@ -716,15 +716,15 @@ pub struct ThermalSolver {
     /// `consecutive failures >= ideal_capacity_degraded_threshold`, this value
     /// is returned as a degraded fallback instead of 0.0.
     last_good_capacity_w: HashMap<ZoneId, f64>,
-    /// Per-zone non-HVAC share of the zone sensible input column [W], read
-    /// from the most recent full-step port accumulation (the integrate phase):
-    /// the column's total minus its HVAC heating/cooling/dehumidification
-    /// categories. `solve_ideal_capacity_for_target` solves for the column's
-    /// absolute value, so the capacity it hands the dispatcher is the HVAC's
-    /// own share: this step's non-HVAC convective port gains are estimated by
-    /// the last step's (schedule-driven gains move slowly between steps). The
-    /// prepare phase's partial accumulation (occupancy gains only, before the
-    /// equipment steps) must not clobber the estimate.
+    /// Per-zone non-HVAC convective share of the zone sensible input column
+    /// [W], read from the most recent full-step port accumulation (the
+    /// integrate phase): the convective total minus its HVAC heating,
+    /// cooling, dehumidification, and residual-ideal categories. Cycling
+    /// equipment nets this share out of its band-position duty (see
+    /// `netted_cycling_duty`); the ideal-capacity solve reads the current
+    /// build's `non_hvac_port_zone_input_w` instead. The prepare phase's
+    /// partial accumulation (occupancy gains only, before the equipment
+    /// steps) must not clobber this estimate.
     non_hvac_zone_input_w: HashMap<ZoneId, f64>,
     /// Per-zone non-port environmental injection onto the zone sensible input
     /// column [W] (window solar, exterior longwave skins, interior ScriptF
@@ -735,8 +735,33 @@ pub struct ThermalSolver {
     /// Per-zone non-port environmental injection onto the zone sensible input
     /// column [W] from the most recent committed input build. Zero lag:
     /// `solve_ideal_capacity_for_target` nets this step's solar and interior
-    /// longwave alongside the previous integrate's non-HVAC port share.
+    /// longwave alongside the current build's non-HVAC port share.
     non_port_zone_input_w: HashMap<ZoneId, f64>,
+    /// Per-zone current-step non-HVAC port share of the zone sensible input
+    /// column [W]: the convective, radiant, and shortwave port passes' added
+    /// watts less the HVAC convective categories. Staged by
+    /// [`Self::build_input_vector`] and committed into
+    /// `non_hvac_port_zone_input_w` at prepare, or used to derive the
+    /// late-arrival estimate at integrate.
+    non_hvac_port_zone_input_buf: HashMap<ZoneId, f64>,
+    /// Per-zone non-HVAC port share of the zone sensible input column [W]
+    /// from the most recent committed prepare build: the gains already on the
+    /// ports when the ideal-capacity solve runs (occupancy and any other
+    /// pre-prepare deposit), including the radiant and shortwave air shares.
+    /// `solve_ideal_capacity_for_target` nets this alongside
+    /// `late_non_hvac_port_zone_input_w` and `non_port_zone_input_w` so
+    /// occupancy and lighting ramps are current on the measured step.
+    /// Step-scoped and not serialized; restore clears it and a standalone
+    /// caller prepares before an ideal-capacity solve.
+    non_hvac_port_zone_input_w: HashMap<ZoneId, f64>,
+    /// Per-zone late-arrival non-HVAC port share of the zone sensible input
+    /// column [W] for the current step, estimated from the last integrate:
+    /// the integrated build's non-HVAC port share minus that step's prepare
+    /// share. Equipment gains deposited after prepare (plug loads, appliances,
+    /// generators, batteries) are unavailable when the ideal-capacity solve
+    /// runs, so the current step carries the previous step's late share.
+    /// Step-scoped and not serialized; restore clears it.
+    late_non_hvac_port_zone_input_w: HashMap<ZoneId, f64>,
     /// Zones that received a degraded (last-good) capacity value during the
     /// most recent call to `solve_ideal_capacity_for_target`. Cleared at the
     /// start of each step via `begin_step_degradation_tracking`.
@@ -1295,13 +1320,13 @@ impl ThermalSolver {
         &self.component_gains
     }
 
-    /// The most recent committed non-HVAC share of the sensible input column
-    /// (W) per zone: the port accumulation's total less the HVAC categories.
-    /// Cycling equipment nets this share out of its band-position duty (see
-    /// `netted_cycling_duty`), and the ideal-capacity solve nets it alongside
-    /// the current step's non-port environmental zone-column injection
-    /// (window solar and interior longwave) before handing the HVAC share to
-    /// the dispatcher.
+    /// The most recent committed non-HVAC convective share of the sensible
+    /// input column (W) per zone: the port accumulation's total less the HVAC
+    /// categories. Cycling equipment nets this share out of its band-position
+    /// duty (see `netted_cycling_duty`). The ideal-capacity solve uses the
+    /// prepare build's non-HVAC port share (including the radiant and
+    /// shortwave air shares) plus the late-arrival equipment share, before
+    /// handing the HVAC share to the dispatcher.
     #[must_use]
     pub fn non_hvac_zone_inputs(&self) -> &HashMap<ZoneId, f64> {
         &self.non_hvac_zone_input_w
@@ -2518,6 +2543,9 @@ impl ThermalSolver {
             non_hvac_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
             non_port_zone_input_buf: HashMap::with_capacity(n_zones_for_latent),
             non_port_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
+            non_hvac_port_zone_input_buf: HashMap::with_capacity(n_zones_for_latent),
+            non_hvac_port_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
+            late_non_hvac_port_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
             ideal_capacity_degraded_zones: HashSet::new(),
             ideal_capacity_degraded_warned_zones: HashSet::new(),
             ideal_capacity_warned_zones: HashSet::new(),
@@ -2982,6 +3010,35 @@ impl ThermalSolver {
         self.apply_port_radiant_inputs(&mut u, ports);
         let shortwave_is_winter = resnet_is_winter(env.current_time.month());
         self.apply_port_shortwave_inputs(&mut u, ports, shortwave_is_winter);
+
+        // Capture the current build's non-HVAC port share of each zone
+        // sensible column after all three port passes: the added watts less
+        // the HVAC convective categories. Radiant and shortwave air shares are
+        // in the column delta, so a current-step gain ramp is netted with zero
+        // lag exactly like the environmental term above.
+        self.non_hvac_port_zone_input_buf.clear();
+        for (&zone, &col) in &self.wiring.zone_sensible_input_indices {
+            if col < u.len() {
+                let env_w = self
+                    .non_port_zone_input_buf
+                    .get(&zone)
+                    .copied()
+                    .unwrap_or(0.0);
+                self.non_hvac_port_zone_input_buf
+                    .insert(zone, u[col] - env_w);
+            }
+        }
+        for thermal in &ports.thermal {
+            let hvac_convective_w = thermal.sensible_for_category(ThermalCategory::HvacHeating)
+                + thermal.sensible_for_category(ThermalCategory::HvacCooling)
+                + thermal.sensible_for_category(ThermalCategory::HvacDehumidification)
+                + thermal.sensible_for_category(ThermalCategory::ResidualIdealHvac);
+            if hvac_convective_w != 0.0
+                && let Some(share) = self.non_hvac_port_zone_input_buf.get_mut(&thermal.zone)
+            {
+                *share -= hvac_convective_w;
+            }
+        }
 
         let indoor_zone = self.config.indoor_zone_id;
         let indoor_heat = ports

@@ -222,20 +222,20 @@ silently dropped.
 ## The ideal dispatch delivers the HVAC's own share of the zone sensible column
 
 The ideal-capacity solve returns the zone sensible input column's absolute
-value: the total convective gain the zone needs to land on the target. The
-column mixes the HVAC delivery with every other convective gain (appliances,
-plug loads, jacket losses) and the non-port environmental injections written
-onto it during the input build (window solar, exterior-skin share, interior
-ScriptF longwave), so the capacity handed to the HVAC equipment is the
-column's value minus the current step's non-port environmental injection and
-the previous integrate's non-HVAC convective port share
+value: the total zone gain the zone needs to land on the target. The column
+mixes the HVAC delivery with every other gain (appliances, plug loads,
+jacket losses, radiant and shortwave air shares) and the non-port
+environmental injections written onto it during the input build (window
+solar, exterior-skin share, interior ScriptF longwave), so the capacity
+handed to the HVAC equipment is the column's value minus the current step's
+non-port environmental injection and its non-HVAC port share
 (`solve_ideal_capacity_for_target`,
 `crates/hares-envelope/src/thermal_solver/stepping.rs`; see "The
-ideal-capacity solve nets the current step's environmental zone-column
-injection"). Before the first fix the dispatch was short by the previous
-step's HVAC delivery (the solve subtracted the whole previous column), which
-left the zone permanently below its heating setpoint and the BESTEST 900 case
-12 % under its annual heating energy.
+ideal-capacity solve nets the current step's environmental and non-HVAC port
+zone-column injections"). Before the first fix the dispatch was short by the
+previous step's HVAC delivery (the solve subtracted the whole previous
+column), which left the zone permanently below its heating setpoint and the
+BESTEST 900 case 12 % under its annual heating energy.
 
 Reference: OCHRE's ideal solve returns `h_desired` with the stated contract
 "h_desired should be equal to self.delivered_heat"
@@ -6079,8 +6079,9 @@ evaluated at the committed post-step temperature.
 Persisted state follows the operator: `ThermalSnapshot.last_coupling` is
 retyped to the coupling records with an optional `last_diag_coupling` beside
 it for the `PerStepTarp` diagonal records, `THERMAL_SNAPSHOT_SCHEMA_VERSION`
-advances from `5` to `6`, and `CHECKPOINT_VERSION` advances from `36` to
-`37`. Zero-coupling steps keep the previous bitwise path (BESTEST Cases 195
+advances from `5` to `7`, and `CHECKPOINT_VERSION` advances from `36` to
+`38` (the port-share repair below adds the prepare non-HVAC and late-arrival
+port shares to schema v7). Zero-coupling steps keep the previous bitwise path (BESTEST Cases 195
 and 395 hold their zero-ULP pins), the coarse-timestep contraction shrinks
 (the committed-fixture 3600 s versus 300 s heating drift moves from `-17.1`
 percent to `+1.5` percent and cooling from `-4.5` to `-1.3` percent,
@@ -6100,7 +6101,7 @@ and `682.21` to `685.11` kWh (both in band). The subsequent ideal-capacity
 environmental netting section below carries the current measured rows. No
 band widened.
 
-## The ideal-capacity solve nets the current step's environmental zone-column injection
+## The ideal-capacity solve nets the current step's environmental and non-HVAC port zone-column injections
 
 `solve_ideal_capacity_for_target` solves for the absolute zone sensible
 input column value that lands the zone on its target. The input build writes
@@ -6113,38 +6114,59 @@ and IdealHVAC under-cooled by that amount, overshooting the setpoint by
 `g_zone(dt) * env_u_z` (`+1.77 K` at 3600 s versus `+0.72 K` at 300 s on
 sunlit Case 600). `build_input_vector` now stages those column values and
 commits them only after every fallible step of the build succeeds; the solve
-subtracts that zero-lag term together with the previous integrate's non-HVAC
-port share. Cycling equipment keeps the unchanged convective-only non-HVAC
-share (`netted_cycling_duty`). `ThermalSnapshot` schema `6` does not
-serialize the step-scoped environmental term, so `restore_state` clears it
-and a standalone caller must call `prepare_inputs` before an ideal-capacity
-solve (`Dwelling` resume always does).
+subtracts that zero-lag term together with the non-HVAC port share.
+
+The first port-share repair also exposed that the previous integrate's
+convective-only share was both stale and incomplete: the production pipeline
+deposits occupancy gains before `prepare_inputs`, so an ordinary gain ramp
+made the previous step's estimate wrong on the measured step, and the
+radiant and shortwave passes add their own air-node shares to the zone
+column that the convective-only estimate never included. `build_input_vector`
+now derives the prepare build's non-HVAC port share after the convective,
+radiant, and shortwave passes: the column's added watts less the HVAC
+convective categories (heating, cooling, dehumidification, and residual
+ideal). Equipment gains deposited after prepare (plug loads, appliances,
+generators, batteries) are unavailable when the solve runs, so integrate
+also derives and persists the late-arrival share (the integrated build's
+non-HVAC port share less that step's prepare share), and the solve nets the
+prepare share plus the previous step's late-arrival share. The previous
+integrate's convective-only map stays the cycling-duty input
+(`netted_cycling_duty`). `ThermalSnapshot` schema `7` serializes both port
+shares so a checkpoint resumes the solve bit-identically; the step-scoped
+non-port environmental injection is still recomputed from the step
+environment, so `restore_state` clears it and a standalone caller must call
+`prepare_inputs` before an ideal-capacity solve (`Dwelling` resume always
+does). `THERMAL_SNAPSHOT_SCHEMA_VERSION` advances from `6` to `7` and
+`CHECKPOINT_VERSION` from `37` to `38`.
 
 The corrected delivery changes the BESTEST rows: Case 600 heating
-`4796.92 -> 4817.82` kWh (over the ceiling, baseline refreshed) and cooling
-`5376.50 -> 5883.62` kWh (in band, baseline retired); Case 640 heating
-energy `3065.45 -> 3044.34` kWh (over, baseline refreshed); Case 650 cooling
-`4536.83 -> 5005.67` kWh (over, baseline added); Case 900 heating
-`1974.31 -> 1977.16` kWh (over, baseline refreshed) and cooling `2192.79 ->
-2489.12` kWh (in band, baseline retired); Case 920 heating `4104.69 ->
-4046.23` kWh (over, baseline refreshed) and cooling `2606.69 -> 2760.64`
-kWh (in band); Case 950 cooling `685.11 -> 838.15` kWh (over, baseline
+`4796.92 -> 4799.57` kWh (over the ceiling, baseline refreshed) and cooling
+`5376.50 -> 5896.65` kWh (in band, baseline retired); Case 640 heating
+energy `3065.45 -> 3030.18` kWh (over, baseline refreshed); Case 650 cooling
+`4536.83 -> 5018.40` kWh (over, baseline added); Case 900 heating
+`1974.31 -> 1969.53` kWh (over, baseline refreshed) and cooling `2192.79 ->
+2497.96` kWh (in band, baseline retired); Case 920 heating `4104.69 ->
+4035.94` kWh (over, baseline refreshed) and cooling `2606.69 -> 2768.23`
+kWh (in band); Case 950 cooling `685.11 -> 843.25` kWh (over, baseline
 added). Free-float Cases 600FF/900FF and the in-depth controls 195/395 are
 bitwise unchanged. The annual 3600/900/300 s sweeps over the committed
 `600.toml` and `900.toml` fixtures (`duration = 31536000`, start
 `2024-01-01T00:00:00-07:00`, release build) measure Case 600 heating
-`4817.82/4745.11/4736.27` kWh and cooling `5883.62/6025.82/6065.89` kWh,
-Case 900 heating `1977.16/1939.65/1930.63` kWh and cooling
-`2489.12/2528.07/2547.24` kWh, 600FF peak `70.27/69.68/69.58` C, and 900FF
+`4799.57/4733.76/4729.54` kWh and cooling `5896.65/6034.27/6071.06` kWh,
+Case 900 heating `1969.53/1934.08/1927.22` kWh and cooling
+`2497.96/2535.44/2551.84` kWh, 600FF peak `70.27/69.68/69.58` C, and 900FF
 peak `44.74/44.47/44.43` C: all within 3 percent of the 300 s limit over the
-annual horizon, while the committed 14-day regression suite
+annual horizon. The opt-in annual regression reproduces these figures with
+`cargo test --release -p hares-core --test bestest timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep -- --exact --ignored --nocapture`;
+it is ignored by default, while the committed 14-day regression suite
 (`tests/bestest/timestep_sweep.rs`) bounds every refinement unconditionally
-within 5 percent of the finest limit (Case 600 cooling drift 2.35 percent,
-down from 5.29 percent) and keeps monotonicity as a diagnostic only. The
-same change re-captures ten golden manifests (values in `docs/python.md`
-under "Numeric changes"), and the alignment record is
+within 5 percent of the finest limit (worst 3600-to-300 drift: Case 640
+heating 1.83 percent and Case 600 cooling 2.15 percent, down from 5.29
+percent before the netting repair) and keeps monotonicity as a diagnostic
+only. The same change re-captures ten golden manifests (values in
+`docs/python.md` under "Numeric changes"), and the alignment record is
 `docs/alignment/DIVERGENCES.md` D-063. Pinning tests:
 `crates/hares-envelope/tests/thermal_pathway_physics.rs`
-(`ideal_capacity_lands_on_target_when_solar_and_interior_lwr_inject_into_the_zone_column`),
+(`ideal_capacity_lands_on_target_with_environmental_and_changing_port_injections`),
 `crates/hares-core/tests/dr_recovery_metering.rs`,
 `tests/bestest/mod.rs`, and `tests/bestest/timestep_sweep.rs`.

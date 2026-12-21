@@ -638,16 +638,24 @@ impl ThermalSolver {
         u_design[input_idx] = saved;
 
         let gain_k_per_w = y_ss_pert[output_idx] - y_ss_base[output_idx];
-        if gain_k_per_w.abs() <= f64::EPSILON {
+        if !gain_k_per_w.is_finite() || gain_k_per_w.abs() <= f64::EPSILON {
             return Err(Self::autosize_failure(
                 zone,
                 caller,
-                format!("zero steady-state gain ({gain_k_per_w:e} K/W)"),
+                format!("zero or non-finite steady-state gain ({gain_k_per_w:e} K/W)"),
             ));
         }
 
         let baseline_zone_temp = y_ss_base[output_idx];
-        Ok((target_c - baseline_zone_temp) / gain_k_per_w)
+        let capacity_w = (target_c - baseline_zone_temp) / gain_k_per_w;
+        if !capacity_w.is_finite() {
+            return Err(Self::autosize_failure(
+                zone,
+                caller,
+                format!("non-finite steady-state capacity ({capacity_w})"),
+            ));
+        }
+        Ok(capacity_w)
     }
 
     /// Compute the cooling HVAC capacity (W) required to maintain `target_c` at
@@ -910,12 +918,14 @@ impl ThermalSolver {
     /// negative = cooling), or 0.0 if the zone is unknown or solving fails.
     /// The solve first computes the absolute zone sensible input, then subtracts
     /// the current step's non-port environmental zone-column injection (window
-    /// solar and interior ScriptF longwave) and the previous integrate's
-    /// non-HVAC convective port share. The dispatcher hands the returned HVAC
-    /// share to equipment that delivers exactly it (OCHRE's contract,
-    /// HVAC.py:424 "h_desired should be equal to self.delivered_heat"), so
-    /// delivering that share with the other gains and stepping lands the zone
-    /// on the target.
+    /// solar, exterior-skin share, interior ScriptF longwave) and the non-HVAC
+    /// port share of that column: the prepare build's current share (convective
+    /// non-HVAC gains, radiant air share, shortwave air share) plus the
+    /// previous integrate's late-arrival share for equipment gains deposited
+    /// after prepare. The dispatcher hands the returned HVAC share to equipment
+    /// that delivers exactly it (OCHRE's contract, HVAC.py:424 "h_desired
+    /// should be equal to self.delivered_heat"), so delivering that share with
+    /// the other gains and stepping lands the zone on the target.
     ///
     /// Logging behaviour: failure emits `tracing::warn!` with structured context
     /// (zone, target, zone temp, outdoor temp, error) on the first failure in a
@@ -1041,10 +1051,13 @@ impl ThermalSolver {
                 // The solve returns the zone sensible column's absolute value;
                 // the HVAC equipment must deliver only its own share of that
                 // column. Two non-HVAC injections are netted out: the current
-                // step's non-port environmental injection (window solar and
-                // interior longwave, captured with zero lag by prepare) and
-                // the last integrate's non-HVAC convective port share
-                // (schedule-driven port gains move slowly between steps).
+                // step's non-port environmental injection (window solar,
+                // exterior-skin share, interior longwave) and the non-HVAC
+                // port share of the zone column: the current prepare build's
+                // share (convective non-HVAC gains, radiant air share,
+                // shortwave air share) plus the late-arrival share estimated
+                // by the last integrate for equipment gains deposited after
+                // prepare.
                 let zone_input = if self.config.floor_buoyancy_surfaces.is_empty() {
                     capacity
                 } else {
@@ -1065,10 +1078,15 @@ impl ThermalSolver {
                     .copied()
                     .unwrap_or(0.0);
                 let non_hvac_w = self
-                    .non_hvac_zone_input_w
+                    .non_hvac_port_zone_input_w
                     .get(&zone)
                     .copied()
-                    .unwrap_or(0.0);
+                    .unwrap_or(0.0)
+                    + self
+                        .late_non_hvac_port_zone_input_w
+                        .get(&zone)
+                        .copied()
+                        .unwrap_or(0.0);
                 let hvac_share = zone_input - non_port_w - non_hvac_w;
                 self.last_good_capacity_w.insert(zone, hvac_share);
                 let prethreshold = self.ideal_capacity_warned_zones.remove(&zone);
@@ -2116,11 +2134,17 @@ impl ThermalSolver {
             self.shared_prefix_valid = true;
         }
 
-        // Publish the staged non-port environmental zone-column injection once
-        // every fallible part of the build has succeeded.
+        // Publish the staged non-port environmental injection and the current
+        // prepare build's non-HVAC port share once every fallible part of the
+        // build has succeeded. The late-arrival estimate from the previous
+        // step stays in place for this step's post-prepare equipment gains.
         std::mem::swap(
             &mut self.non_port_zone_input_w,
             &mut self.non_port_zone_input_buf,
+        );
+        std::mem::swap(
+            &mut self.non_hvac_port_zone_input_w,
+            &mut self.non_hvac_port_zone_input_buf,
         );
 
         self.last_u.copy_from(&u);
@@ -2322,22 +2346,41 @@ impl ThermalSolver {
         // own count.
         self.component_gains.tarp_negative_delta_skips = self.tarp_negative_delta_skips;
 
-        // Publish the staged non-port environmental zone-column injection now
-        // that every fallible step of the build has succeeded.
+        // Publish the staged non-port environmental injection now that every
+        // fallible step of the build has succeeded.
         std::mem::swap(
             &mut self.non_port_zone_input_w,
             &mut self.non_port_zone_input_buf,
         );
 
-        // Record each zone's non-HVAC share of the sensible input column for
-        // the next ideal-capacity solve: the full port accumulation (this
-        // step's equipment has stepped) minus the HVAC categories. The
-        // sequential-allocation residual is subtracted alongside the physical
-        // HVAC categories, so the solver treats it as HVAC service rather
-        // than crediting it to a non-HVAC gain. The prepare phase's partial
-        // accumulation does not write this estimate.
-        let non_hvac_sensible_w = |acc: &hares_types::ThermalAccumulator| -> f64 {
-            acc.sensible_gain_w
+        // Derive the post-prepare non-HVAC port share that the next step's
+        // ideal-capacity solve estimates: the integrated build's non-HVAC port
+        // share minus this step's prepare share. Equipment gains deposited
+        // after prepare (plug loads, appliances, generators, batteries) are
+        // unavailable when the solve runs, so the next step carries this
+        // difference; pre-prepare gains stay current through
+        // `non_hvac_port_zone_input_w`. The prepared share is left in place,
+        // so after integrate the two terms sum to the integrated share.
+        self.late_non_hvac_port_zone_input_w.clear();
+        for (&zone, &integrated) in &self.non_hvac_port_zone_input_buf {
+            if let Some(&prepared) = self.non_hvac_port_zone_input_w.get(&zone) {
+                self.late_non_hvac_port_zone_input_w
+                    .insert(zone, integrated - prepared);
+            }
+        }
+
+        // Record each zone's non-HVAC convective share of the sensible input
+        // column for cycling duty (`non_hvac_zone_inputs`): the full port
+        // accumulation (this step's equipment has stepped) minus the HVAC
+        // categories. The sequential-allocation residual is subtracted
+        // alongside the physical HVAC categories, so the solver treats it as
+        // HVAC service rather than crediting it to a non-HVAC gain. The
+        // prepare phase's partial accumulation does not write this estimate;
+        // the ideal-capacity solve nets `non_hvac_port_zone_input_w` plus
+        // `late_non_hvac_port_zone_input_w` instead.
+        self.non_hvac_zone_input_w.clear();
+        for acc in &ports.thermal {
+            let non_hvac_w = acc.sensible_gain_w
                 - acc.sensible_for_category(hares_types::ThermalCategory::HvacHeating)
                 - acc.sensible_for_category(hares_types::ThermalCategory::HvacCooling)
                 - acc.sensible_for_category(hares_types::ThermalCategory::HvacDehumidification)
