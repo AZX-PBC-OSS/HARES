@@ -1325,10 +1325,9 @@ impl ThermalSolver {
     /// input column (W) per zone: the port accumulation's total less the HVAC
     /// categories. Cycling equipment nets this share out of its band-position
     /// duty (see `netted_cycling_duty`). The ideal-capacity solve uses the
-    /// prepare build's non-HVAC port share (including the radiant and
-    /// shortwave air shares) plus the late-arrival equipment share, before
-    /// handing the HVAC share to the dispatcher. The late estimate covers only
-    /// the zone sensible column, not late radiant or shortwave surface inputs.
+    /// prepare build's non-HVAC port input vector plus the previous
+    /// integrate's full-column late-arrival delta, before handing the HVAC
+    /// share to the dispatcher.
     #[must_use]
     pub fn non_hvac_zone_inputs(&self) -> &HashMap<ZoneId, f64> {
         &self.non_hvac_zone_input_w
