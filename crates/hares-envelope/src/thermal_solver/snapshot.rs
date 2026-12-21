@@ -67,7 +67,7 @@ use crate::state_space::{ColumnCoupling, WoodburyScratch, ZERO_GAIN_EPSILON};
 /// v9: the snapshot records the step's [`ThermalInputPhase`] (unprepared,
 /// prepared, or integrated) in place of two independent booleans, preventing
 /// a post-integrate, standalone-integrate, or restored ideal solve from
-/// adding gains twice and making an integral state representable once.
+/// adding gains twice and making the redundant fourth state unrepresentable.
 pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 9;
 
 /// The lifecycle phase of the solver's step inputs (`last_u`, the prepared
