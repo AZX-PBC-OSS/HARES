@@ -2100,8 +2100,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   does not read a few ulps below it and fall into the mid-band heating
   target, which discarded the cooling and let solar gains free-float past the
   bound. `ThermalSnapshot` schema moves from `6` to `9` to carry the prepare
-  port input vector, late-arrival delta, whether the background already
-  contains that delta, and whether a prepared baseline exists, and
+  port input vector, late-arrival delta, and explicit three-phase input state
+  (unprepared, prepared, or integrated), and
   `CHECKPOINT_VERSION` moves from `37` to `40`
   (from `5` and `36` before this release's changes). Only an integrate
   immediately after prepare differences against that baseline; standalone

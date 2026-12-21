@@ -258,11 +258,13 @@ use serde::{Deserialize, Serialize};
 /// continuous run bit for bit. Checkpoints written by v38 builds are rejected
 /// by the version gate.
 ///
-/// v40: the thermal snapshot (schema v9) records whether its input background
-/// is prepared or integrated and whether a prepared port baseline exists, so a
-/// solve after integrate, standalone integrate, or restore does not add the
-/// late port delta twice. Checkpoints written by v39 builds are rejected by
-/// the version gate.
+/// v40: the thermal snapshot (schema v9) records its explicit three-phase
+/// input state (unprepared, prepared, or integrated), so a solve after
+/// integrate, standalone integrate, or restore does not add the late port
+/// delta twice and an unprepared snapshot cannot carry one. Schema v9 and
+/// CHECKPOINT_VERSION 40 are shared with the other changes in this release,
+/// so both stay at their reconciled values. Checkpoints written by v39 builds
+/// are rejected by the version gate.
 pub const CHECKPOINT_VERSION: u32 = 40;
 
 /// One equipment's checkpointed state, identity-keyed.
@@ -1247,8 +1249,7 @@ mod tests {
             non_hvac_zone_input_w: vec![],
             non_hvac_port_input_w: vec![],
             late_non_hvac_port_input_delta: vec![],
-            last_inputs_are_integrated: false,
-            non_hvac_port_baseline_valid: false,
+            input_phase: hares_envelope::ThermalInputPhase::Unprepared,
             natural_ventilation_open_fraction_override: None,
         }
     }
@@ -1312,8 +1313,7 @@ mod tests {
                 non_hvac_zone_input_w: vec![(ZoneId(1), 412.5)],
                 non_hvac_port_input_w: vec![512.5],
                 late_non_hvac_port_input_delta: vec![37.25],
-                last_inputs_are_integrated: true,
-                non_hvac_port_baseline_valid: true,
+                input_phase: hares_envelope::ThermalInputPhase::Integrated,
                 natural_ventilation_open_fraction_override: Some(0.4),
             },
             humidity_states: vec![(ZoneId(1), 0.005)],
@@ -1513,7 +1513,7 @@ mod tests {
     /// traced before the root so every variant is recorded.
     const PINNED_VERSION: u32 = 40;
     const PINNED_SCHEMA_SHA256: &str =
-        "d8ce7fa99cfe13b8259d3831e5a5ce4a064dc631bd0ea57b953440d4ff018f63";
+        "7db5cf7a3bbe39aff83f2b04ea6be07e0c501eae3e2534b8bd949be18658b199";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -1548,6 +1548,10 @@ mod tests {
                 .map(|_| ())?;
             tracer
                 .trace_simple_type::<hares_types::BusbarRule>()
+                .map(|_| ())?;
+            // The thermal snapshot's explicit input lifecycle phase.
+            tracer
+                .trace_simple_type::<hares_envelope::ThermalInputPhase>()
                 .map(|_| ())?;
             tracer
                 .trace_simple_type::<DwellingCheckpoint>()

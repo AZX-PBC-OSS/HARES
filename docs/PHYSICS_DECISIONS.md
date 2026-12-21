@@ -6094,8 +6094,8 @@ is retyped to the coupling records with an optional `last_diag_coupling` beside
 it for the `PerStepTarp` diagonal records, `THERMAL_SNAPSHOT_SCHEMA_VERSION`
 advances from `5` to `9`, and `CHECKPOINT_VERSION` advances from `36` to
 `40` (the port-share repair below adds the prepare non-HVAC port input
-vector, the full-column late-arrival delta, the integrated-background bit, and
-the prepared-baseline bit to schema v9). Zero-coupling
+vector, the full-column late-arrival delta, and the explicit three-phase
+input state (unprepared, prepared, integrated) to schema v9). Zero-coupling
 steps keep the previous bitwise path (BESTEST Cases 195 and 395 hold their zero-ULP pins), the coarse-timestep contraction shrinks
 (the committed-fixture 3600 s versus 300 s heating drift moves from `-17.1`
 percent to `+1.5` percent and cooling from `-4.5` to `-1.3` percent,
@@ -6151,10 +6151,14 @@ previous delta to a prepared background and nets the zone column's prepared
 plus late shares. An integrated background already contains that delta, so a
 solve between integrate and the next prepare does not add it again. That
 full-column late estimate lands repeated late radiant and shortwave gains on
-target just as the zone-column terms do. The previous integrate's
+target just as the zone-column terms do. When floor buoyancy surfaces are
+configured, the ideal solve's background and both buoyancy capacity folds
+read that prepared-plus-late background, so late radiant and shortwave slab
+gains net the same way and a restored snapshot matches the live solve bit for
+bit. The previous integrate's
 convective-only map stays the cycling-duty input (`netted_cycling_duty`).
-`ThermalSnapshot` schema `9` serializes both vectors, whether the
-background is integrated, and whether a prepared port baseline exists, so a
+`ThermalSnapshot` schema `9` serializes both vectors and the explicit
+three-phase input state (unprepared, prepared, or integrated), so a
 checkpoint preserves the solve phase and a standalone integrate without an
 immediately preceding prepare cannot donate its gains as late arrivals to the
 next prepare or reuse an older prepared baseline. Standalone integration

@@ -40,7 +40,7 @@ mod snapshot;
 mod solar;
 mod stepping;
 
-pub use snapshot::{THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalSnapshot};
+pub use snapshot::{THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot};
 pub use stepping::SiteLocation;
 
 pub(crate) use config::Result;
@@ -762,18 +762,13 @@ pub struct ThermalSolver {
     /// shortwave surface injections. Serialized in the thermal snapshot for
     /// bitwise restore.
     late_non_hvac_port_input_delta: DVector<f64>,
-    /// Whether `last_u` came from integrate and therefore already contains
-    /// the late delta. A prepared background needs that estimate added; an
-    /// integrated background must not count it twice. Serialized so a solve
-    /// immediately after restore uses the same background as the source.
-    last_inputs_are_integrated: bool,
-    /// Whether `non_hvac_port_input_w` holds a committed prepare build rather
-    /// than its initial zeros. Together with the input phase, this restricts
-    /// late-arrival estimation to an integrate immediately after prepare.
-    /// A standalone integrate before any prepare or after an integrated step
-    /// has no current baseline, so its gains are not late arrivals for the
-    /// next prepare's solve. Serialized alongside the phase for bitwise restore.
-    non_hvac_port_baseline_valid: bool,
+    /// The input lifecycle phase: whether `last_u` and the prepared port
+    /// baseline describe an unprepared, prepared, or integrated step. A
+    /// prepared background needs the late delta added and the prepared
+    /// baseline differenced; an integrated background already contains it,
+    /// and a standalone integrate before any prepare has no baseline. Serialized
+    /// so a solve immediately after restore uses the same phase as the source.
+    input_phase: ThermalInputPhase,
     /// Solver-owned copy of the ideal-capacity solve background, with the late
     /// non-HVAC port delta added only after prepare; sized to the input
     /// dimension at construction so the solve stays allocation-free.
@@ -2562,8 +2557,7 @@ impl ThermalSolver {
             non_hvac_port_input_buf: DVector::zeros(n_inputs),
             non_hvac_port_input_w: DVector::zeros(n_inputs),
             late_non_hvac_port_input_delta: DVector::zeros(n_inputs),
-            last_inputs_are_integrated: false,
-            non_hvac_port_baseline_valid: false,
+            input_phase: ThermalInputPhase::Unprepared,
             ideal_background_buf: DVector::zeros(n_inputs),
             ideal_capacity_degraded_zones: HashSet::new(),
             ideal_capacity_degraded_warned_zones: HashSet::new(),
@@ -11358,6 +11352,22 @@ mod tests {
     }
 
     #[test]
+    fn restore_state_rejects_unprepared_snapshot_with_non_zero_late_port_delta() {
+        // A freshly constructed solver is in the unprepared phase: no prepare
+        // or integrate has committed, so a non-zero late-arrival delta cannot
+        // exist and must be rejected atomically before any solve can apply it.
+        let env = env_for_temp(22.0, 5.0);
+        let mut solver = one_zone_solver(&env);
+        let mut bad_snap = solver.snapshot_state();
+        bad_snap.late_non_hvac_port_input_delta[1] = 300.0;
+        assert_restore_rejected_atomically(
+            &mut solver,
+            &bad_snap,
+            "late_non_hvac_port_input_delta",
+        );
+    }
+
+    #[test]
     fn restore_state_rejects_an_envelope_state_of_the_wrong_length() {
         // The assembled chain's state count is a model property (the
         // band-limited reduction takes the default synthetic building from
@@ -16108,21 +16118,21 @@ mod tests {
                 (vec![24.0, 22.0], 0.0, 25.0),
             ] {
                 solver.x = DVector::from_vec(x_vec);
-                solver.floor_buoyancy_pre_u = DVector::from_vec(vec![0.0, surf_q]);
+                solver.ideal_background_buf = DVector::from_vec(vec![0.0, surf_q]);
                 solver.invalidate_shared_prefix();
 
                 let b_zone = solver.model.b_eff()[(0, 0)];
                 let n_states = solver.model.state_dim();
                 solver.model.fill_shared_prefix(
                     &solver.x,
-                    &solver.floor_buoyancy_pre_u,
+                    &solver.ideal_background_buf,
                     &mut solver.solve_scratch,
                 );
                 let total = if coupled {
                     solver
                         .model
                         .solve_column_coupled_tail(
-                            &solver.floor_buoyancy_pre_u,
+                            &solver.ideal_background_buf,
                             crate::state_space::ScalarSolveTarget {
                                 y_target: target_c,
                                 output_index: 0,
@@ -16137,7 +16147,7 @@ mod tests {
                         .model
                         .solve_uncoupled_tail(
                             &solver.x,
-                            &solver.floor_buoyancy_pre_u,
+                            &solver.ideal_background_buf,
                             target_c,
                             0,
                             0,
@@ -16367,20 +16377,20 @@ mod tests {
         )
         .unwrap();
         solver.x = DVector::from_vec(vec![20.0, 26.0]);
-        solver.floor_buoyancy_pre_u = DVector::from_vec(vec![0.0, 0.0]);
+        solver.ideal_background_buf = DVector::from_vec(vec![0.0, 0.0]);
         solver.invalidate_shared_prefix();
 
         let target_c = 20.0;
         solver.model.fill_shared_prefix(
             &solver.x,
-            &solver.floor_buoyancy_pre_u,
+            &solver.ideal_background_buf,
             &mut solver.solve_scratch,
         );
         let total = solver
             .model
             .solve_uncoupled_tail(
                 &solver.x,
-                &solver.floor_buoyancy_pre_u,
+                &solver.ideal_background_buf,
                 target_c,
                 0,
                 0,

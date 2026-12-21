@@ -55,6 +55,6 @@ pub use thermal_solver::{
     InteriorConvectionInjection, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
     InteriorSolarZoneConfig, InteriorSurfaceInfo, MechanicalVentilationParams,
     NaturalVentilationConfig, NaturalVentilationPolicy, StateSpaceWiring,
-    THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalSnapshot, ThermalSolver, ThermalSolverConfig,
-    ThermalSolverError, WindowSolarProperties, ZoneSensibleBreakdown,
+    THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot, ThermalSolver,
+    ThermalSolverConfig, ThermalSolverError, WindowSolarProperties, ZoneSensibleBreakdown,
 };

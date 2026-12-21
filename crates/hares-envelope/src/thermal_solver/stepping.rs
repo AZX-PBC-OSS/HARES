@@ -26,6 +26,7 @@ use hares_types::{
 use nalgebra::{DMatrix, DVector};
 
 use super::ActiveModelToken;
+use super::ThermalInputPhase;
 use super::ThermalSolver;
 use super::config::{AirflowControl, FilmCoefficientModel, StateSpaceWiring, ThermalSolverError};
 use super::longwave::SKIN_DAMPING_COUPLING_THRESHOLD;
@@ -966,14 +967,17 @@ impl ThermalSolver {
                 &self.floor_buoyancy_pre_u
             };
             self.ideal_background_buf.copy_from(base_background);
-            if !self.last_inputs_are_integrated {
-                for (value, &late) in self
-                    .ideal_background_buf
-                    .iter_mut()
-                    .zip(self.late_non_hvac_port_input_delta.iter())
-                {
-                    *value += late;
+            match self.input_phase {
+                ThermalInputPhase::Prepared => {
+                    for (value, &late) in self
+                        .ideal_background_buf
+                        .iter_mut()
+                        .zip(self.late_non_hvac_port_input_delta.iter())
+                    {
+                        *value += late;
+                    }
                 }
+                ThermalInputPhase::Unprepared | ThermalInputPhase::Integrated => {}
             }
             &self.ideal_background_buf
         };
@@ -1827,7 +1831,8 @@ impl ThermalSolver {
     /// `z = total - beta * q(z)` collapses analytically into a single quartic
     /// solve with effective resistance `r_eff_fold = r_eff + alpha * beta`.
     /// Multiple surfaces (or a non-positive folded resistance fallback) run
-    /// the bounded fixed-point iteration.
+    /// the bounded fixed-point iteration. Both paths read the caller-staged
+    /// `ideal_background_buf` alongside `solve_scratch`.
     pub(super) fn floor_buoyancy_capacity_share(
         &mut self,
         zone: ZoneId,
@@ -1878,7 +1883,7 @@ impl ThermalSolver {
                     gain_col[zone_row]
                 };
                 let base_ref_zone = self.solve_scratch.tail_rhs()[zone_row];
-                let pre_u = &self.floor_buoyancy_pre_u;
+                let pre_u = &self.ideal_background_buf;
                 let surface = &self.config.floor_buoyancy_surfaces[0];
                 let mut t_surface_total = surface.r_th_k_w * pre_u[surface.surface_input_col];
                 let mut alpha = 0.0;
@@ -2007,7 +2012,7 @@ impl ThermalSolver {
         }
 
         let mut trial_u = std::mem::take(&mut self.floor_buoyancy_trial_u);
-        trial_u.copy_from(&self.floor_buoyancy_pre_u);
+        trial_u.copy_from(&self.ideal_background_buf);
 
         let mut z = total;
         let mut converged = false;
@@ -2148,7 +2153,13 @@ impl ThermalSolver {
             // Identical buoyancy in both phases, after the coupling setup so the
             // effective resistance sees the same active coupling operator.
             self.apply_floor_buoyancy_forcing_from_rhs(&mut u)?;
-            self.shared_prefix_valid = true;
+            // The prefix was built from the prepared vector; when the previous
+            // integrate left a late-arrival delta, the solve's background is
+            // `prepared + late` and must refill `B_eff * background`.
+            self.shared_prefix_valid = self
+                .late_non_hvac_port_input_delta
+                .iter()
+                .all(|&delta| delta == 0.0);
         }
 
         // Publish the staged non-port environmental injection and the current
@@ -2163,8 +2174,7 @@ impl ThermalSolver {
             &mut self.non_hvac_port_input_w,
             &mut self.non_hvac_port_input_buf,
         );
-        self.last_inputs_are_integrated = false;
-        self.non_hvac_port_baseline_valid = true;
+        self.input_phase = ThermalInputPhase::Prepared;
 
         self.last_u.copy_from(&u);
         self.last_coupling.clone_from(&self.coupling_buf);
@@ -2364,58 +2374,6 @@ impl ThermalSolver {
         // replace the pre-step input assembly's placeholder with this step's
         // own count.
         self.component_gains.tarp_negative_delta_skips = self.tarp_negative_delta_skips;
-
-        // Publish the staged non-port environmental injection now that every
-        // fallible step of the build has succeeded.
-        std::mem::swap(
-            &mut self.non_port_zone_input_w,
-            &mut self.non_port_zone_input_buf,
-        );
-
-        // Record each zone's non-HVAC convective share of the sensible input
-        // column for cycling duty (`non_hvac_zone_inputs`): the full port
-        // accumulation (this step's equipment has stepped) minus the HVAC
-        // categories. The sequential-allocation residual is subtracted
-        // alongside the physical HVAC categories, so the solver treats it as
-        // HVAC service rather than crediting it to a non-HVAC gain. The
-        // prepare phase's partial accumulation does not write this estimate;
-        // the ideal-capacity solve nets `non_hvac_port_input_w` plus
-        // `late_non_hvac_port_input_delta` at the zone column instead.
-        self.non_hvac_zone_input_w.clear();
-        for acc in &ports.thermal {
-            let non_hvac_w = acc.sensible_gain_w
-                - acc.sensible_for_category(hares_types::ThermalCategory::HvacHeating)
-                - acc.sensible_for_category(hares_types::ThermalCategory::HvacCooling)
-                - acc.sensible_for_category(hares_types::ThermalCategory::HvacDehumidification)
-                - acc.sensible_for_category(hares_types::ThermalCategory::ResidualIdealHvac)
-        };
-        let mut in_place_ok = self.non_hvac_zone_input_w.len() == ports.thermal.len()
-            && self
-                .non_hvac_zone_input_w
-                .keys()
-                .all(|&k| ports.thermal.iter().any(|acc| acc.zone == k));
-        if in_place_ok {
-            for acc in &ports.thermal {
-                let non_hvac_w = non_hvac_sensible_w(acc);
-                if let Some((_, val)) = self
-                    .non_hvac_zone_input_w
-                    .iter_mut()
-                    .find(|&(&z, _)| z == acc.zone)
-                {
-                    *val = non_hvac_w;
-                } else {
-                    in_place_ok = false;
-                    break;
-                }
-            }
-        }
-        if !in_place_ok {
-            self.non_hvac_zone_input_w.clear();
-            for acc in &ports.thermal {
-                self.non_hvac_zone_input_w
-                    .insert(acc.zone, non_hvac_sensible_w(acc));
-            }
-        }
 
         // Reuse the staged floor-buoyancy base state when all buoyancy fluxes
         // were zero and convection forcing added no diagonal couplings;
@@ -3137,6 +3095,32 @@ impl ThermalSolver {
             }
         }
 
+        // Publish the staged non-port environmental injection and the step's
+        // non-HVAC convective share now that every fallible step has
+        // succeeded.
+        std::mem::swap(
+            &mut self.non_port_zone_input_w,
+            &mut self.non_port_zone_input_buf,
+        );
+        // Record each zone's non-HVAC convective share of the sensible input
+        // column for cycling duty (`non_hvac_zone_inputs`): the full port
+        // accumulation (this step's equipment has stepped) minus the HVAC
+        // categories. The sequential-allocation residual is subtracted
+        // alongside the physical HVAC categories, so the solver treats it as
+        // HVAC service rather than crediting it to a non-HVAC gain. The
+        // prepare phase's partial accumulation does not write this estimate;
+        // the ideal-capacity solve nets `non_hvac_port_input_w` plus
+        // `late_non_hvac_port_input_delta` at the zone column instead.
+        self.non_hvac_zone_input_w.clear();
+        for acc in &ports.thermal {
+            let non_hvac_w = acc.sensible_gain_w
+                - acc.sensible_for_category(hares_types::ThermalCategory::HvacHeating)
+                - acc.sensible_for_category(hares_types::ThermalCategory::HvacCooling)
+                - acc.sensible_for_category(hares_types::ThermalCategory::HvacDehumidification)
+                - acc.sensible_for_category(hares_types::ThermalCategory::ResidualIdealHvac);
+            self.non_hvac_zone_input_w.insert(acc.zone, non_hvac_w);
+        }
+
         // Publish the late-arrival non-HVAC port input vector for the next
         // step's ideal-capacity solve: the integrated build's port-only vector
         // minus this step's prepared vector, across every input column. The
@@ -3146,20 +3130,22 @@ impl ThermalSolver {
         // its gains are part of the integrated input, not late arrivals to
         // estimate again. Publish that integrated port vector so an ideal solve
         // before the next prepare nets the same gains its background contains.
-        // The phase check also prevents a direct integrate after an earlier
-        // step from differencing against that stale prepare.
-        if self.non_hvac_port_baseline_valid && !self.last_inputs_are_integrated {
-            for i in 0..self.late_non_hvac_port_input_delta.len() {
-                self.late_non_hvac_port_input_delta[i] =
-                    self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
+        // Matching on the phase also prevents a direct integrate after an
+        // earlier step from differencing against that stale prepare.
+        match self.input_phase {
+            ThermalInputPhase::Prepared => {
+                for i in 0..self.late_non_hvac_port_input_delta.len() {
+                    self.late_non_hvac_port_input_delta[i] =
+                        self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
+                }
             }
-        } else {
-            self.late_non_hvac_port_input_delta.fill(0.0);
-            self.non_hvac_port_input_w
-                .copy_from(&self.non_hvac_port_input_buf);
-            self.non_hvac_port_baseline_valid = false;
+            ThermalInputPhase::Unprepared | ThermalInputPhase::Integrated => {
+                self.late_non_hvac_port_input_delta.fill(0.0);
+                self.non_hvac_port_input_w
+                    .copy_from(&self.non_hvac_port_input_buf);
+            }
         }
-        self.last_inputs_are_integrated = true;
+        self.input_phase = ThermalInputPhase::Integrated;
 
         self.last_u.copy_from(&u);
         self.last_coupling.clone_from(&self.coupling_buf);
@@ -3573,7 +3559,7 @@ impl ThermalSolver {
             // existing value, so retain the non-HVAC share explicitly.
             let zone_non_hvac_w = u[input_idx];
             if has_floor_buoyancy {
-                work.floor_buoyancy_pre_u.copy_from(&u);
+                work.ideal_background_buf.copy_from(&u);
             }
             let total_result = if coupled {
                 work.model

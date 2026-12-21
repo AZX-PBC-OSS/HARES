@@ -590,8 +590,8 @@ late-arrival delta for gains deposited after prepare, including their late
 radiant and shortwave surface injections. Late equipment gains therefore land
 on the one-step target as well as prepared gains do. The late delta is added
 only to a prepared background; an integrated background already contains it.
-The snapshot serializes both vectors, that input phase, and whether a
-prepared port baseline exists (schema 9) for bitwise restore; a standalone
+The snapshot serializes both vectors and the explicit input phase
+(unprepared, prepared, or integrated, schema 9) for bitwise restore; a standalone
 integrate without an immediately preceding prepare does not donate its gains
 as late arrivals to the next prepare's solve or reuse an older baseline. It
 publishes the integrated port vector with a zero late delta, so an ideal solve
@@ -605,8 +605,8 @@ inputs. Every solve runs on the preallocated `SolveScratch` and
 `WoodburyScratch` buffers, so a steady-state call performs no heap
 allocation. The prefix producers and scalar tails behind these paths are
 crate-internal; external callers use the public full-solve methods. The
-prepare port input vector, late-arrival delta, input phase, and prepared
-baseline flag travel in `ThermalSnapshot` schema `9`; the non-port
+prepare port input vector, late-arrival delta, and input phase travel in
+`ThermalSnapshot` schema `9`; the non-port
 environmental term is recomputed
 by `prepare_inputs` and a
 standalone caller restoring a snapshot with nonzero solar or interior

@@ -3793,8 +3793,8 @@ the references' differing scopes.
   `docs/python.md` under "Numeric changes"). The prepare non-HVAC port input
   vector and the full-column late-arrival delta, including late radiant and
   shortwave surface injections, travel in `ThermalSnapshot` schema `9` with
-  the bits distinguishing prepared and integrated backgrounds and recording
-  whether a prepared port baseline exists, advancing `CHECKPOINT_VERSION` from
+  the explicit three-phase input state (unprepared, prepared, or integrated),
+  advancing `CHECKPOINT_VERSION` from
   `37` to `40` (schema `7`/version `38` counted only the zone-column shares,
   and schema `8`/version `39` added the vectors). Only an integrate immediately
   after prepare differences against that baseline; a standalone integrate does

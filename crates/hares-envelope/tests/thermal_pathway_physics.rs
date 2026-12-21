@@ -1358,6 +1358,98 @@ fn floor_buoyancy_ideal_cooling_capacity_lands_on_target() {
     );
 }
 
+/// On a floor-buoyancy dwelling with non-zero late convective and radiant gains
+/// deposited after prepare, the next step's ideal-capacity solve must include
+/// the late delta in both its shared prefix and its floor-buoyancy fold, match
+/// a restored post-prepare snapshot bit for bit, and land on target when the
+/// solved capacity and late gains are integrated.
+#[test]
+fn floor_buoyancy_ideal_capacity_nets_late_gains_and_restores_bitwise() {
+    let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+
+    let mut pre_prepare_ports = common::radiant_ports(1200.0);
+    pre_prepare_ports.thermal[0].add(400.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+    let mut late_ports = pre_prepare_ports.clone();
+    late_ports.thermal[0].add(
+        300.0,
+        800.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+
+    // Step 1 establishes a non-zero late_non_hvac_port_input_delta carrying
+    // both late convective (zone column) and late radiant (slab surface column)
+    // gains.
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+    solver.integrate(&late_ports, &env, &mut out).unwrap();
+
+    // Step 2 prepares with pre-prepare gains only, then solves with buoyancy
+    // active for both the live solver and a snapshot restored immediately
+    // after prepare.
+    solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+    let prepared_snapshot = solver.snapshot_state();
+    let (mut restored, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    restored.restore_state(&prepared_snapshot).unwrap();
+
+    let target_c = 22.0;
+    let live_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    let restored_capacity_w = restored.solve_ideal_capacity_for_target(ZONE, target_c);
+    assert!(
+        live_capacity_w.is_finite() && live_capacity_w < 0.0,
+        "warm sunlit slab zone must require finite cooling, got {live_capacity_w} W"
+    );
+    assert_eq!(
+        live_capacity_w.to_bits(),
+        restored_capacity_w.to_bits(),
+        "post-prepare ideal solve must match a restored snapshot bit for bit: \
+         live={live_capacity_w} W, restored={restored_capacity_w} W"
+    );
+
+    let mut live_delivery = late_ports.clone();
+    live_delivery.thermal[0].add(
+        live_capacity_w,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::HvacCooling,
+    );
+    solver.integrate(&live_delivery, &env, &mut out).unwrap();
+    let integrated_zone_input = solver.last_u_debug()[wiring.zone_col];
+    assert!(
+        integrated_zone_input > live_capacity_w + 700.0,
+        "upward floor buoyancy must remain active during integration: \
+         zone_input={integrated_zone_input} W, pre_transfer={} W",
+        live_capacity_w + 700.0
+    );
+    let live_actual_c = zone_temp(&out);
+    assert!(
+        (live_actual_c - target_c).abs() < 1e-9,
+        "live floor-buoyancy ideal solve must net late convective and radiant gains \
+         and land on target: target={target_c}, actual={live_actual_c}, \
+         capacity={live_capacity_w}"
+    );
+
+    let mut restored_delivery = late_ports;
+    restored_delivery.thermal[0].add(
+        restored_capacity_w,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::HvacCooling,
+    );
+    let mut restored_out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    restored
+        .integrate(&restored_delivery, &env, &mut restored_out)
+        .unwrap();
+    let restored_actual_c = zone_temp(&restored_out);
+    assert!(
+        (restored_actual_c - target_c).abs() < 1e-9,
+        "restored floor-buoyancy ideal solve must fold late radiant gains and land \
+         on target: target={target_c}, actual={restored_actual_c}, \
+         capacity={restored_capacity_w}"
+    );
+}
+
 /// The projection is contraction-stable at 60 s, 300 s and 3600 s timesteps:
 /// the corrected surface-air difference never amplifies, so a long run under a
 /// strong radiant source stays bounded and the transfer remains a cooling
@@ -2298,6 +2390,11 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
     let direct_solver_parts = (model.clone(), wiring.clone(), config.clone());
     let mut solver =
         ThermalSolver::new(model, wiring, config, DT_S, &env_dark, 21.0).expect("solver init");
+    assert_eq!(
+        solver.snapshot_state().input_phase,
+        hares_envelope::ThermalInputPhase::Unprepared,
+        "a freshly constructed solver has no committed inputs"
+    );
 
     let mut ports = PortSlots {
         thermal: vec![ThermalAccumulator::new(ZONE)],
@@ -2453,11 +2550,16 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
     solver
         .prepare_inputs(&pre_prepare_ports, &env_sunny)
         .unwrap();
-    assert!(!solver.snapshot_state().last_inputs_are_integrated);
+    assert_eq!(
+        solver.snapshot_state().input_phase,
+        hares_envelope::ThermalInputPhase::Prepared,
+        "prepare must mark the step's inputs as prepared"
+    );
     solver.restore_state(&integrated_snapshot).unwrap();
-    assert!(
-        solver.snapshot_state().last_inputs_are_integrated,
-        "snapshot restore must preserve whether the background already contains late gains"
+    assert_eq!(
+        solver.snapshot_state().input_phase,
+        hares_envelope::ThermalInputPhase::Integrated,
+        "snapshot restore must preserve the integrated input phase"
     );
 
     // Direct integrate is a supported standalone entry point. With no prepare
@@ -3103,5 +3205,187 @@ fn two_coupled_slabs_project_sequentially_and_conserve() {
     assert!(
         (u[2] + u[3] + u[1] - 4000.0).abs() < 1e-9,
         "the two surface columns plus the zone column must equal the injected 4000 W"
+    );
+}
+
+/// Multi-slab dwellings run the fixed-point floor-buoyancy capacity fold.
+/// When late convective and radiant gains arrive after prepare, the fixed-point
+/// fold must read the prepared-plus-late background and land on target after
+/// integration, matching a post-prepare restored snapshot bit for bit.
+#[test]
+fn multi_slab_floor_buoyancy_ideal_capacity_nets_late_gains_and_restores_bitwise() {
+    use hares_envelope::FloorBuoyancySurface;
+
+    let build_solver = || {
+        let (cz, ca, cb) = (500_000.0_f64, 200_000.0, 200_000.0);
+        let (ua, ub, uo) = (100.0_f64, 100.0, 50.0);
+        let a_c = DMatrix::from_row_slice(
+            3,
+            3,
+            &[
+                -(ua + ub + uo) / cz,
+                ua / cz,
+                ub / cz,
+                ua / ca,
+                -ua / ca,
+                0.0,
+                ub / cb,
+                0.0,
+                -ub / cb,
+            ],
+        );
+        let b_c = DMatrix::from_row_slice(
+            3,
+            4,
+            &[
+                uo / cz,
+                1.0 / cz,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0 / ca,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0 / cb,
+            ],
+        );
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, DT_S, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZONE, 0)]),
+            zone_output_indices: HashMap::from([(ZONE, 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
+            outdoor_temp_input_indices: vec![0],
+            c_zone_j_k: HashMap::from([(ZONE, cz)]),
+            ..Default::default()
+        };
+        let tilt_deg = 180.0_f64;
+        let c_up = 9.482 / (7.238 - 1.0);
+        let h_static = 0.948;
+        let surface = |surface_col: usize, cross_col: usize| FloorBuoyancySurface {
+            surface_input_col: surface_col,
+            zone_state_row: 0,
+            zone_input_col: 1,
+            diagnostic_index: None,
+            area_m2: 20.0,
+            c_up_w_m2_k43: c_up,
+            h_static_w_m2_k: h_static,
+            x_thresh_k: (h_static / c_up).powi(3),
+            r_th_k_w: 0.01,
+            temp_from_state: Vec::new(),
+            temp_from_ext: vec![(0, 1.0)],
+            cross_surface_inputs: vec![(cross_col, 0.005)],
+        };
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZONE,
+            interior_solar_zones: vec![InteriorSolarZoneConfig {
+                zone_id: ZONE,
+                surfaces: vec![
+                    InteriorSolarSurfaceInfo {
+                        input_index: Some(2),
+                        area_m2: 20.0,
+                        solar_absorptance: 0.9,
+                        radiation_frac: 1.0,
+                        is_floor: true,
+                        tilt_deg,
+                        azimuth_deg: 180.0,
+                    },
+                    InteriorSolarSurfaceInfo {
+                        input_index: Some(3),
+                        area_m2: 20.0,
+                        solar_absorptance: 0.9,
+                        radiation_frac: 1.0,
+                        is_floor: true,
+                        tilt_deg,
+                        azimuth_deg: 180.0,
+                    },
+                ],
+            }],
+            floor_buoyancy_surfaces: vec![surface(2, 3), surface(3, 2)],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut env = make_env(24.0, 30.0, 30.0);
+        env.time_res = chrono::Duration::seconds(DT_S as i64);
+        let solver = ThermalSolver::new(model, wiring, config, DT_S, &env, 24.0).unwrap();
+        (solver, env)
+    };
+
+    let (mut solver, env) = build_solver();
+    let mut pre_prepare_ports = common::radiant_ports(2000.0);
+    pre_prepare_ports.thermal[0].add(400.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+    let mut late_ports = pre_prepare_ports.clone();
+    late_ports.thermal[0].add(
+        300.0,
+        2000.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+    solver.integrate(&late_ports, &env, &mut out).unwrap();
+
+    solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+    let prepared_snapshot = solver.snapshot_state();
+    let (mut restored, _) = build_solver();
+    restored.restore_state(&prepared_snapshot).unwrap();
+
+    let target_c = 22.0;
+    let live_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    let restored_capacity_w = restored.solve_ideal_capacity_for_target(ZONE, target_c);
+    assert_eq!(
+        live_capacity_w.to_bits(),
+        restored_capacity_w.to_bits(),
+        "multi-slab post-prepare ideal solve must match a restored snapshot bit for bit: \
+         live={live_capacity_w} W, restored={restored_capacity_w} W"
+    );
+
+    let mut live_delivery = late_ports.clone();
+    live_delivery.thermal[0].add(
+        live_capacity_w,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::HvacCooling,
+    );
+    solver.integrate(&live_delivery, &env, &mut out).unwrap();
+    let integrated_zone_input = solver.last_u_debug()[1];
+    assert!(
+        integrated_zone_input > live_capacity_w + 700.0,
+        "upward floor buoyancy must remain active across the multi-slab integration: \
+         zone_input={integrated_zone_input} W, pre_transfer={} W",
+        live_capacity_w + 700.0
+    );
+    let live_actual_c = zone_temp(&out);
+    assert!(
+        (live_actual_c - target_c).abs() < 1e-8,
+        "multi-slab fixed-point buoyancy fold must net late convective and radiant gains \
+         and land on target: target={target_c}, actual={live_actual_c}, \
+         capacity={live_capacity_w}"
+    );
+
+    let mut restored_delivery = late_ports;
+    restored_delivery.thermal[0].add(
+        restored_capacity_w,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::HvacCooling,
+    );
+    let mut restored_out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    restored
+        .integrate(&restored_delivery, &env, &mut restored_out)
+        .unwrap();
+    let restored_actual_c = zone_temp(&restored_out);
+    assert!(
+        (restored_actual_c - target_c).abs() < 1e-8,
+        "restored multi-slab fixed-point buoyancy fold must fold late radiant gains \
+         and land on target: target={target_c}, actual={restored_actual_c}, \
+         capacity={restored_capacity_w}"
     );
 }

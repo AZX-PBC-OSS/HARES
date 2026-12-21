@@ -64,11 +64,27 @@ use crate::state_space::{ColumnCoupling, WoodburyScratch, ZERO_GAIN_EPSILON};
 /// surface injections also travel with the checkpoint and the restored solve
 /// matches the continuous run bit for bit.
 ///
-/// v9: the snapshot records whether `last_u` is an integrated background that
-/// already contains the late delta and whether a prepared port baseline
-/// exists, preventing a post-integrate, standalone-integrate, or restored
-/// ideal solve from adding gains twice.
+/// v9: the snapshot records the step's [`ThermalInputPhase`] (unprepared,
+/// prepared, or integrated) in place of two independent booleans, preventing
+/// a post-integrate, standalone-integrate, or restored ideal solve from
+/// adding gains twice and making an integral state representable once.
 pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 9;
+
+/// The lifecycle phase of the solver's step inputs (`last_u`, the prepared
+/// port baseline, and the late-arrival delta).
+///
+/// `Unprepared` covers a fresh solver or one whose prepare/integrate has never
+/// committed. `Prepared` means `prepare_inputs` committed this step's build
+/// and an ideal-capacity solve adds the previous integrate's late delta to
+/// the prepared background. `Integrated` means `integrate` committed `last_u`
+/// with the late gains already included, so a solve before the next prepare
+/// must not add the delta again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThermalInputPhase {
+    Unprepared,
+    Prepared,
+    Integrated,
+}
 
 /// Captured thermal state for checkpoint save/restore: every piece of
 /// mutable solver state that a step's or an ideal-capacity solve's result
@@ -141,14 +157,12 @@ pub struct ThermalSnapshot {
     /// surface injections. The non-port environmental injection is not
     /// serialized and is recomputed by `prepare_inputs`.
     pub late_non_hvac_port_input_delta: Vec<f64>,
-    /// Whether `last_u` came from integrate and already contains the late
-    /// delta. The ideal solve adds the delta only to a prepared background.
-    pub last_inputs_are_integrated: bool,
-    /// Whether `non_hvac_port_input_w` holds a committed prepare build. False
-    /// after a standalone integrate without a current prepare. Together with
-    /// the input phase, this prevents such an integrate from re-estimating its
-    /// gains as late arrivals on the next prepare.
-    pub non_hvac_port_baseline_valid: bool,
+    /// The input lifecycle phase: whether `last_u` is an unprepared,
+    /// prepared, or integrated background. A prepared background needs the
+    /// late delta added and a prepared port baseline differenced; an
+    /// integrated background already contains it, and an unprepared solver
+    /// carries no late delta at all.
+    pub input_phase: ThermalInputPhase,
     /// Runtime operable-window opening-fraction override applied in place of
     /// the policy's configured fraction while `Some`, as last set by
     /// [`ThermalSolver::set_natural_ventilation_open_fraction_override`].
@@ -259,8 +273,7 @@ impl ThermalSolver {
                 .iter()
                 .copied()
                 .collect(),
-            last_inputs_are_integrated: self.last_inputs_are_integrated,
-            non_hvac_port_baseline_valid: self.non_hvac_port_baseline_valid,
+            input_phase: self.input_phase,
             natural_ventilation_open_fraction_override: self
                 .natural_ventilation_open_fraction_override,
         }
@@ -419,7 +432,20 @@ impl ThermalSolver {
         check_finite(
             "late_non_hvac_port_input_delta",
             &snap.late_non_hvac_port_input_delta,
-        )
+        )?;
+        if snap.input_phase == ThermalInputPhase::Unprepared
+            && snap
+                .late_non_hvac_port_input_delta
+                .iter()
+                .any(|&delta| delta != 0.0)
+        {
+            return Err(invalid(
+                "late_non_hvac_port_input_delta must be zero while the snapshot is \
+                 Unprepared"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn validate_column_couplings(
@@ -653,9 +679,9 @@ impl ThermalSolver {
     /// cleared: schema v9 does not serialize it separately from `last_u`
     /// (which carries the previous step's HVAC delivery too), so it cannot be
     /// reconstructed here. The prepare non-HVAC port input vector, the
-    /// full-column late-arrival delta, and the input-phase and prepared-baseline
-    /// flags are restored from the snapshot, so a checkpointed run resumes the
-    /// ideal-capacity solve bit-identically.
+    /// full-column late-arrival delta, and the input phase are restored from
+    /// the snapshot, so a checkpointed run resumes the ideal-capacity solve
+    /// bit-identically.
     /// `Dwelling::step` always calls `prepare_inputs` (recomputing the
     /// environmental term from the step environment) before an ideal-capacity
     /// solve; a standalone caller restoring a snapshot with nonzero solar,
@@ -740,8 +766,7 @@ impl ThermalSolver {
         self.non_hvac_port_input_buf.fill(0.0);
         self.late_non_hvac_port_input_delta
             .copy_from_slice(&snap.late_non_hvac_port_input_delta);
-        self.last_inputs_are_integrated = snap.last_inputs_are_integrated;
-        self.non_hvac_port_baseline_valid = snap.non_hvac_port_baseline_valid;
+        self.input_phase = snap.input_phase;
         self.ideal_capacity_degraded_zones.clear();
         self.ideal_capacity_warned_zones.clear();
         self.ideal_capacity_degraded_warned_zones.clear();

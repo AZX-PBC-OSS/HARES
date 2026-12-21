@@ -162,8 +162,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `ThermalSnapshot.last_coupling` is retyped to the coupling records with an
   optional `last_diag_coupling` beside it, and the snapshot (schema `9`)
   carries the prepare non-HVAC port input vector, the late-arrival delta,
-  whether the background already contains that delta, and whether a prepared
-  baseline exists, so post-integrate, standalone-integrate, and restored
+  and the explicit three-phase input state (unprepared, prepared, or
+  integrated), so post-integrate, standalone-integrate, and restored
   solves do not count late gains twice: `CHECKPOINT_VERSION` advances from
   `36` to `40` and `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `9`, with no
   per-equipment checkpoint or Python API changes. Ten golden manifests are
