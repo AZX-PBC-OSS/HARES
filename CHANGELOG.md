@@ -141,8 +141,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `zone_air_balance_residual_w < 1e-10 W` on the coupled and legacy paths
   alike, zero-coupling steps keep the previous bitwise path, and the
   coarse-timestep (3600 s versus 300 s) load contraction shrinks
-  (committed-fixture drift `+0.57` percent heating and `+0.60` percent cooling,
-  from `-17.1` and `-4.5` percent). `solve_ideal_capacity_for_target` now
+  (the committed-fixture drift measures `+0.13` percent winter heating and
+  `+0.87` percent summer cooling, within the 2 percent bound).
+  `solve_ideal_capacity_for_target` now
   also subtracts the window solar, exterior-skin, and interior script-F
   longwave written onto the zone sensible column by the step's input build,
   plus the current step's non-HVAC port input vector (the prepare build's
@@ -150,8 +151,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   column, less the HVAC categories, and the previous integrate's late-arrival
   delta including late radiant and shortwave surface injections), so sunlit
   conditioned zones and prepared or late equipment gain ramps land on their
-  target (Case 600 cooling drift at 3600 s falls from 5.29 percent to 1.08
-  percent). The ideal controller's inclusive cooling bound also carries a
+  target (the 14-day BESTEST sweeps stay within the unconditional 5 percent
+  bound; worst Case 640 heating drift is 3.54 percent). The ideal controller's
+  inclusive cooling bound also carries a
   `1e-9 C` round-off slack so a step that lands on the bound does not read a
   few ulps below it and fall into the mid-band heating target, which discarded
   the cooling and let solar gains free-float past the bound. The factorization
@@ -169,13 +171,15 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `9`, with no per-equipment
   checkpoint or Python API changes. Checkpoints written by v36 and older
   builds are rejected at load with a version-mismatch error and no migration
-  path. All twelve golden manifests are re-captured with `git_dirty=false`:
-  eleven change aggregate metrics and `resstock_2025_fleet` keeps its
-  aggregate metrics while moving frame digests; the numeric log is in
+  path. All twelve golden manifests are re-captured cleanly from the combined
+  tree with `git_dirty=false`: every product digest moves, the eleven
+  dwelling and fleet manifests move aggregate metrics, and
+  `resstock_2025_fleet` moves its aggregate and homes products without
+  per-home metric rows. The numeric log is in
   [docs/python.md](docs/python.md) under "Numeric changes", the physics
   rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md), and
   the divergence record in
-  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-063.
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-067.
 
 - Fixed: partial-fraction Room AC cooling, cooling ideal-capacity
   net-sensible delivery, and residual ideal cooling condensation. A virtual

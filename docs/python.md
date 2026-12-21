@@ -1884,38 +1884,76 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
-- 2026-12-21: Floor-buoyancy late-gain ideal-solve repair. On slab-on-grade
-  dwellings with a prepared late-arrival delta, `prepare_inputs` no longer
-  marks the shared solve prefix valid when the background differs from the
-  prepared vector, and both floor-buoyancy capacity folds read the
-  prepared-plus-late background, so late convective and radiant gains net on
-  the ideal solve and a prepared snapshot restore matches the live solve bit
-  for bit. This entry owns `ThermalSnapshot` schema `9` and
-  `CHECKPOINT_VERSION` `40`, which add `ThermalInputPhase` in place of the
-  two input-phase booleans and persist the per-zone `non_port_zone_input_w`
-  environmental share. Checkpoints written by v36 and older builds are
-  rejected at load with a version-mismatch error and no migration path.
-  Eight golden manifests re-captured
-  cleanly with `git_dirty=false` (`-F dst` selects only `full_year_900s_dst`):
-  `der_pv_battery_ev_900s` (heating 9.3374 to 8.6904 kWh, cooling 20.0310 to
-  20.9491 kWh, gross 232.0318 to 232.0812 kWh, cooling COP 2.6771 to 2.6862,
-  comfort 162.25 to 162.75 h, unmet 5.75 to 5.25 h),
-  `economizer_shoulder_season` (heating 243.6268 to 239.3259 kWh, cooling
-  19.7169 to 20.0370 kWh, gross 345.2743 to 345.1746 kWh, cooling COP 1.4159
-  to 1.4320), `fleet_mixed_offset` (home 1 heating 77.7203 to 73.2233 kWh,
-  gross 192.3935 to 190.3669 kWh), `full_year_900s_dst` under `-F dst`
-  (heating 10693.6573 to 10656.4204 kWh, cooling 412.4703 to 437.5488 kWh,
-  gross 11348.1212 to 11336.7329 kWh, cooling COP 2.6731 to 2.6824, comfort
-  8665.25 to 8673.0 h, unmet 94.75 to 87.0 h), `full_year_hourly` (heating
-  9627.7331 to 9380.0144 kWh, cooling 593.2551 to 638.3231 kWh, gross
-  9276.3783 to 9283.4421 kWh, cooling COP 1.2639 to 1.3147, comfort 8577.0 to
-  8587.0 h, unmet 183.0 to 173.0 h), `leap_year_february_900s` (heating
-  204.1598 to 203.6769 kWh, gross 166.7408 to 166.5206 kWh),
-  `month_boundary_billing_3600s` (heating 779.0348 to 765.7154 kWh, gross
-  362.0758 to 361.5644 kWh), and `weather_wrap_900s` (heating 302.1758 to
-  302.9107 kWh, gross 236.7100 to 237.2114 kWh). `consumer_shape_900s`,
-  `der_pv_battery_900s`, `fleet_same_offset_300s`, and `resstock_2025_fleet`
-  stay identical.
+- 2026-12-21: Full-column Woodbury thermal coupling, ideal-capacity input
+  netting, and floor-buoyancy late-gain repair. State-dependent airflow
+  conductances (infiltration, natural ventilation, and the scheduled-flow
+  residual) and the linearized exterior longwave conductance of
+  `rad_frac == 0` surfaces ride `ColumnCoupling` records through the
+  full-column Woodbury exponential-backward-Euler step (exact DC fixed point,
+  first-order dynamic order, pivoted-LU factorization failing closed on
+  singular or non-finite records, committed-buffer isolation, and zone-air
+  balance closure below `1e-10 W`). `solve_ideal_capacity_for_target` nets
+  the current step's non-port environmental zone-column injection (window
+  solar, exterior-skin share, and interior ScriptF longwave), the prepare
+  build's non-HVAC port input vector (convective, radiant, and shortwave
+  contributions less the HVAC categories), and the previous integrate's
+  full-column late-arrival delta; floor-buoyancy capacity folds read the
+  prepared-plus-late background, and the ideal controller's inclusive cooling
+  bound carries a `1e-9 C` round-off slack. `ThermalSnapshot` schema `9` and
+  `CHECKPOINT_VERSION` `40` carry the retyped `last_coupling`, optional
+  `last_diag_coupling`, the prepare port vector, the late-arrival delta, the
+  per-zone `non_port_zone_input_w` environmental share, and the explicit
+  three-phase `ThermalInputPhase` (unprepared, prepared, integrated).
+  Checkpoints written by v36 and older builds are rejected at load with a
+  version-mismatch error and no migration path, and no per-equipment
+  checkpoint or Python API changed.
+
+  All twelve golden manifests re-captured cleanly from the combined tree
+  with `git_dirty=false` under their own lanes (`-F dst` selects only
+  `full_year_900s_dst`): every product digest moves; the eleven dwelling and
+  fleet manifests move aggregate metrics, and `resstock_2025_fleet` moves its
+  aggregate and homes products without per-home metric rows. Movements
+  relative to the base include `consumer_shape_900s` (duct loss 59.0926 to
+  36.1670 kWh, comfort 8655.75 to 8655.50 h, unmet 104.25 to 104.50 h),
+  `der_pv_battery_900s` (duct loss -1.4259 to -1.5127 kWh),
+  `der_pv_battery_ev_900s` (duct loss -2.5422 to -2.7191 kWh),
+  `economizer_shoulder_season` (duct loss 42.8283 to 41.8789 kWh),
+  `fleet_mixed_offset` (home 0 comfort 123.0 to 163.0 h and unmet 45.0 to
+  5.0 h, home 1 comfort 164.0 to 163.0 h and unmet 4.0 to 5.0 h, home 2 duct
+  loss 41.9430 to 39.4030 kWh), `fleet_same_offset_300s` (home 0 comfort
+  46.7500 to 46.6667 h and unmet 1.2500 to 1.3333 h, home 1 comfort 47.3333
+  to 47.4167 h and unmet 0.6667 to 0.5833 h, home 2 comfort 47.2500 to
+  47.0833 h and unmet 0.7500 to 0.9167 h), `full_year_900s_dst` under
+  `-F dst` (duct loss 1531.3943 to 1517.5066 kWh, comfort 8660.75 to
+  8656.75 h, unmet 99.25 to 103.25 h), `full_year_hourly` (duct loss
+  1743.9368 to 1687.1841 kWh, comfort 8552.0 to 8568.0 h, unmet 208.0 to
+  192.0 h), `leap_year_february_900s` (duct loss 30.5972 to 30.4656 kWh),
+  `month_boundary_billing_3600s` (duct loss 153.2807 to 150.6066 kWh), and
+  `weather_wrap_900s` (duct loss 46.0861 to 45.7611 kWh). The conditioned
+  ResStock coarse-timestep drift measures `+0.1324` percent winter heating
+  (3600 s `290.9813` kWh, 300 s `290.5967` kWh) and `+0.8718` percent summer
+  cooling (3600 s `176.8975` kWh, 300 s `175.3686` kWh), within the 2 percent
+  bound, and the 14-day BESTEST sweeps stay inside the unconditional 5
+  percent bound. All ten active BESTEST cases are re-pinned and re-measured
+  in `tests/bestest/mod.rs`: Case 600 heating `4765.88` and cooling
+  `6271.22` kWh, Case 640 heating energy `2994.21` kWh, Case 650 cooling
+  `5352.44` kWh, Case 900 heating `1905.05` and cooling `2744.87` kWh, Case
+  920 heating `3896.28` and cooling `2985.79` kWh, Case 950 cooling `958.58`
+  kWh, Case 195 heating `3800.19` and cooling `692.36` kWh, Case 395 heating
+  `4515.75` and cooling `9.18` kWh, Case 600FF peak `71.67` C and minimum
+  `-13.58` C, and Case 900FF peak `45.71` C and minimum `-0.19` C; Cases 195
+  and 395 remain structural zero-column-coupling controls, and no ASHRAE 140
+  band was widened. The cz4a diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) re-captures (49
+  of 60 rows move; the last step moves zone 2 temperature -8.2530 to -8.2529
+  C and electrical net power 2829.7959 to 2829.7954 W, with the first step
+  unchanged). The 13 Rust OCHRE parity fixtures and the rebuilt-release
+  Python OCHRE suite pass without tolerance changes. See
+  `docs/PHYSICS_DECISIONS.md`, "Zone airflow and exterior longwave
+  conductances couple through the full-column Woodbury
+  exponential-backward-Euler operator", "The ideal-capacity solve nets the
+  current step's environmental and non-HVAC port input vectors", and
+  `docs/alignment/DIVERGENCES.md` D-067.
 
 - 2026-12-20: Dynamic duct thermal and airflow modeling, direction-aware
   duct-zone exfiltration, corrected static ASHRAE 152 fallback, and supply-only
@@ -2117,161 +2155,6 @@ Maturin builds against the Python in the active virtualenv. Verify with
   height-corrected dynamic DOE-2 exterior convection with a certified skin
   solve" and "Infiltration coupling spreads over the full input column", and
   `docs/alignment/DIVERGENCES.md` D-064.
-
-- 2026-12-20: Ideal-capacity delivery nets the current step's non-port
-  environmental injection and full non-HVAC port input vector.
-  `solve_ideal_capacity_for_target` now subtracts the current build's window
-  solar, exterior-skin, and interior script-F longwave zone-column injection
-  alongside the non-HVAC port input vector: the prepare build's convective,
-  radiant, and shortwave port contributions across every input column (less
-  the HVAC categories), plus the previous integrate's late-arrival delta for
-  gains deposited after prepare (plug loads, appliances, generators,
-  batteries), including late radiant and shortwave surface injections.
-  Cycling equipment keeps the previous integrate's convective-only non-HVAC
-  share for `netted_cycling_duty`. The ideal controller's inclusive cooling
-  bound carries a `1e-9 C` round-off slack so a step that lands on the bound
-  does not read a few ulps below it and fall into the mid-band heating
-  target, which discarded the cooling and let solar gains free-float past the
-  bound. `ThermalSnapshot` schema moves from `6` to `8` to carry the prepare
-  port input vector and the late-arrival delta, and
-  `CHECKPOINT_VERSION` moves from `37` to `39`
-  (from `5` and `36` before this release's changes). Only an integrate
-  immediately after prepare differences against that baseline; standalone
-  integration does not reuse an older prepared baseline. Ten
-  golden manifests re-captured cleanly with `git_dirty=false` under their
-  own lanes (`-F dst` selects only `full_year_900s_dst`):
-  `consumer_shape_900s` (heating 2634.7030 to 2592.9814 kWh, cooling
-  3296.8903 to 3313.9045 kWh, gross 12150.7498 to 12157.3221 kWh, cooling
-  COP 2.3780 to 2.3778, comfort 8703.75 to 8698.0 h, unmet 56.25 to 62.0 h),
-  `der_pv_battery_ev_900s` (heating 9.5111 to 9.3374 kWh, cooling 20.4878
-  to 20.0310 kWh, gross 232.2473 to 232.0318 kWh, cooling COP 2.6896 to
-  2.6771, comfort 162.5 to 162.25 h, unmet 5.5 to 5.75 h),
-  `economizer_shoulder_season` (heating 243.8662 to 243.6268 kWh, cooling
-  20.3356 to 19.7169 kWh, gross 345.3965 to 345.2743 kWh, cooling COP
-  1.4490 to 1.4159),
-  `fleet_mixed_offset` (home 0 heating 1094.6280 to 1079.6527 kWh, home 1
-  heating 76.7244 to 77.7203 kWh, home 2 heating 120.5486 to 114.1854 kWh;
-  gross 138.2652 to 138.1225, 191.9520 to 192.3935, and 238.0212 to
-  237.9125 kWh respectively; home 0 unmet 45.0 to 5.0 h, home 1 4.0 to 3.0 h),
-  `fleet_same_offset_300s` (home 0 heating 50.0537 to 49.7985 kWh, cooling
-  4.3005 to 4.2488 kWh; home 1 heating 43.6788 to 43.4428 kWh, cooling
-  23.0782 to 23.0035 kWh; home 2 heating 38.7140 to 38.4810 kWh, cooling
-  10.1237 to 10.0743 kWh),
-  `full_year_900s_dst` under `-F dst` (heating 10736.8966 to 10693.6573
-  kWh, cooling 429.8737 to 412.4703 kWh, gross 11366.5870 to 11348.1212
-  kWh, cooling COP 2.6842 to 2.6731, comfort 8682.25 to 8665.25 h, unmet
-  77.75 to 94.75 h),
-  `full_year_hourly` (heating 9606.4520 to 9627.7331 kWh, cooling 611.9439
-  to 593.2551 kWh, gross 9280.5096 to 9276.3783 kWh, cooling COP 1.2905 to
-  1.2639, comfort 8576.0 to 8577.0 h, unmet 184.0 to 183.0 h),
-  `leap_year_february_900s` (heating 204.4875 to 204.1598 kWh, gross
-  166.7773 to 166.7408 kWh),
-  `month_boundary_billing_3600s` (heating 777.7087 to 779.0348 kWh, gross
-  362.0268 to 362.0758 kWh), and
-  `weather_wrap_900s` (heating 303.7604 to 302.1758 kWh, gross 237.7573 to
-  236.7100 kWh). `der_pv_battery_900s` and `resstock_2025_fleet` stay
-  identical. The conditioned BESTEST cases re-measure as Case 600 heating
-  4796.92 to 4731.26 kWh (above the ceiling, baseline refreshed) and cooling
-  5376.50 to 5941.88 kWh (in band, baseline retired); Case 640 heating
-  energy 3065.45 to 2977.37 kWh (above the ceiling, baseline refreshed);
-  Case 650 cooling 4536.83 to 5067.89 kWh (above the ceiling, baseline
-  added); Case 900 heating 1974.31 to 1949.73 kWh (above the ceiling,
-  baseline refreshed) and cooling 2192.79 to 2521.84 kWh (in band, baseline
-  retired); Case 920 heating 4104.69 to 4008.20 kWh (above the ceiling,
-  baseline refreshed) and cooling 2606.69 to 2787.25 kWh (in band); Case 950
-  cooling 685.11 to 856.82 kWh (above the ceiling, baseline added); and Case
-  395 heating 4385.57 to 4385.63 kWh, cooling 11.08 to 12.60 kWh (both
-  pinned to the measured bits). The free-float Cases 600FF and 900FF and the
-  zero-coupling in-depth control 195 are bitwise unchanged. Annual
-  3600/900/300 s sweeps over the committed `tests/fixtures/bestest/600.toml`
-  and `900.toml` fixtures (`duration = 31536000`,
-  `start_time = 2024-01-01T00:00:00-07:00`, release build) measure Case 600
-  heating 4731.26/4719.54/4726.87 kWh and cooling 5941.88/6044.99/6073.13
-  kWh, Case 900 heating 1949.73/1928.64/1926.12 kWh and cooling
-  2521.84/2542.61/2553.32 kWh, 600FF peak 70.27/69.68/69.58 C, and 900FF
-  peak 44.74/44.48/44.43 C. Reproduce the annual figures with `cargo test
-  --release -p hares-core --test bestest timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep -- --exact --ignored --nocapture`.
-  The annual check is ignored by default; the routine regression suite
-  (`tests/bestest/timestep_sweep.rs`) runs 14-day windows and now bounds every
-  refinement unconditionally within 5 percent of the finest limit (worst
-  3600-to-300 drift: Case 640 heating 3.23 percent; Case 600 cooling 1.08
-  percent, down from 5.29 percent before the netting repair). See
-  `docs/PHYSICS_DECISIONS.md`, "The ideal-capacity solve nets the current
-  step's environmental and non-HVAC port input vectors".
-
-- 2026-12-19: Full-column Woodbury exponential-backward-Euler thermal coupling.
-  The step's state-dependent conductances (infiltration, natural
-  ventilation, the scheduled-ventilation residual, and the linearized
-  exterior longwave conductance of `rad_frac == 0` surfaces) now ride
-  `ColumnCoupling` records applied through the full-column Woodbury operator
-  (`x_next = x_raw + U q` with `M q = H (T_drive - x_raw[I])`), replacing
-  the zone air row's post-step diagonal blend; the zone air balance closes
-  to `zone_air_balance_residual_w < 1e-10 W` on both the Woodbury and the
-  legacy `PerStepTarp` paths. Zero-coupling steps keep the previous bitwise
-  path (BESTEST Cases 195/395 hold their zero-ULP pins). The
-  committed-fixture 3600 s versus 300 s convergence drift moves to `+1.5`
-  percent heating and `-1.3` percent cooling (from `-17.1` and `-4.5`
-  percent); the BESTEST cases move as recorded in the baselines: 600
-  heating 4004.54 to 4796.92 kWh (over the ceiling) and cooling 5708.17 to
-  5376.50 kWh (under the floor), 640 heating energy 2515.43 to 3065.45 kWh
-  (over the ceiling), 900 heating 1255.41 to 1974.31 kWh (over the ceiling)
-  and cooling 2621.72 to 2192.79 kWh (under the floor), 920 heating 3129.50
-  to 4104.69 kWh (over the ceiling), 600FF peak 73.26 to 70.27 C and
-  minimum -11.95 to -12.79 C, 900FF peak 47.00 to 44.74 C (in band, lock
-  retired) and minimum 2.76 to -0.15 C (under the floor), 650 cooling
-  4739.64 to 4536.83 kWh and 950 cooling 682.21 to 685.11 kWh (both in
-  band). The annual numbers quoted at that change were pre-netting and are
-  superseded by the 2026-12-20 entry above; all 13
-  Rust OCHRE parity fixtures and the rebuilt-release Python OCHRE suite pass
-  without tolerance changes, and
-  `ThermalSnapshot.last_coupling` retypes to the coupling records with
-  `THERMAL_SNAPSHOT_SCHEMA_VERSION` advancing from `5` to `6` (and to `9` by
-  the 2026-12-20 and 2026-12-21 repairs). `CHECKPOINT_VERSION` advances from `36`
-  to `37` (and to `40` by the 2026-12-20 and 2026-12-21 repairs); `AC_CHECKPOINT_VERSION`
-  stays `7` and no per-equipment checkpoint bumps. `DefaultsDigest` is
-  unchanged and the Python API and stubs are unchanged.
-
-  All twelve golden manifests re-captured cleanly with `git_dirty=false`
-  under their own lanes (`-F dst` selects only `full_year_900s_dst`):
-  `consumer_shape_900s` (heating 2352.2412 to 2634.7030 kWh, cooling
-  3326.9990 to 3296.8903 kWh, gross 12153.7531 to 12150.7498 kWh, cooling
-  COP 2.3863 to 2.3780, seasonal EER 8.1423 to 8.1142, comfort 8680.5 to
-  8703.75 h, unmet 79.5 to 56.25 h),
-  `der_pv_battery_900s` (cooling 2.5985 to 0.0 kWh, gross 159.3671 to
-  158.4736 kWh, the cooling COP and seasonal EER clear to null, unmet 6.25
-  to 6.75 h),
-  `der_pv_battery_ev_900s` (heating 8.0806 to 9.5111 kWh, cooling 20.4241
-  to 20.4878 kWh, gross 231.6014 to 232.2473 kWh, cooling COP 2.6911 to
-  2.6896, comfort 162.0 to 162.5 h, unmet 6.0 to 5.5 h),
-  `economizer_shoulder_season` (heating 226.7326 to 243.8662 kWh, cooling
-  22.3350 to 20.3356 kWh, gross 344.8993 to 345.3965 kWh, cooling COP
-  1.5583 to 1.4490, seasonal EER 5.3173 to 4.9443),
-  `fleet_mixed_offset` (home 0 heating 924.5449 to 1094.6280 kWh, home 1
-  heating 69.2372 to 76.7244 kWh, home 2 heating 88.8350 to 120.5486 kWh;
-  gross 136.6448 to 138.2652, 188.3425 to 191.9520, and 237.4792 to
-  238.0212 kWh respectively),
-  `fleet_same_offset_300s` (home 0 heating 49.2138 to 50.0537 kWh, cooling
-  4.3523 to 4.3005 kWh; home 1 heating 43.0093 to 43.6788 kWh, cooling
-  23.1121 to 23.0782 kWh; home 2 heating 38.1109 to 38.7140 kWh, cooling
-  10.1748 to 10.1237 kWh),
-  `full_year_900s_dst` under `-F dst` (heating 10168.6002 to 10736.8966
-  kWh, cooling 422.0161 to 429.8737 kWh, gross 11097.4653 to 11366.5870
-  kWh, cooling COP 2.6820 to 2.6842, comfort 8677.0 to 8682.25 h, unmet
-  83.0 to 77.75 h),
-  `full_year_hourly` (heating 8337.5601 to 9606.4520 kWh, cooling 642.0140
-  to 611.9439 kWh, duct loss 2052.5664 to 2394.4322 kWh, gross 9233.0695
-  to 9280.5096 kWh, cooling COP 1.3234 to 1.2905, seasonal EER 4.5156 to
-  4.4033, comfort 8552.0 to 8576.0 h, unmet 208.0 to 184.0 h),
-  `leap_year_february_900s` (heating 195.3001 to 204.4875 kWh, gross
-  162.5965 to 166.7773 kWh),
-  `month_boundary_billing_3600s` (heating 679.3453 to 777.7087 kWh, gross
-  357.5529 to 362.0268 kWh), and
-  `weather_wrap_900s` (heating 287.9511 to 303.7604 kWh, gross 229.3746 to
-  237.7573 kWh). `resstock_2025_fleet` re-captures with moved frame digests
-  and identical aggregate metrics. See `docs/PHYSICS_DECISIONS.md`, "Zone
-  airflow and exterior longwave conductances couple through the full-column
-  Woodbury exponential-backward-Euler operator", and
-  `docs/alignment/DIVERGENCES.md` D-063.
 
 - 2026-12-19: Room AC partial-fraction cooling, residual 10 C condensation,
   and class-wide cooling ideal-capacity inversion. A virtual cooling residual

@@ -137,12 +137,12 @@ fn run_single_case(case: &BestestCase) {
 
 /// The explicit-material zero-ULP lock: every metric `run_case` produces for
 /// the ten active BESTEST cases, pinned to its exact `f64::to_bits()` value in
-/// the current production operator. Cases 195 and 395 carry no active column
-/// coupling, so they are structural zero-column-coupling controls; Case 195
-/// stays bitwise unchanged while Case 395 moved under the ideal-capacity
-/// netting and cooling-bound slack. The airflow-bearing cases are re-measured
-/// whenever a deliberate physics change moves them. Re-measure a pin only with
-/// a measured cause.
+/// the current production operator (combined live exterior convection,
+/// dynamic-duct, and full-column Woodbury coupling physics). Cases 195 and 395
+/// carry no active column coupling, so they are structural
+/// zero-column-coupling controls; both were re-measured with the combined
+/// operator. The airflow-bearing cases are re-measured whenever a deliberate
+/// physics change moves them. Re-measure a pin only with a measured cause.
 fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
@@ -335,7 +335,19 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// hares-core --test bestest
 /// timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep
 /// -- --exact --ignored --nocapture`; the annual check is ignored by default,
-/// while the routine regression suite runs 14-day windows. No band widened.
+/// while the routine regression suite runs 14-day windows.
+///
+/// Re-measured 2026-12-21 on the combined live exterior convection,
+/// dynamic-duct, and full-column Woodbury physics: the committed 14-day
+/// fixture drift is `+0.1324` percent winter heating and `+0.8718` percent
+/// summer cooling, and the current BESTEST pins are Case 600 heating
+/// `4765.88` / cooling `6271.22` kWh, Case 640 heating energy `2994.21` kWh,
+/// Case 650 cooling `5352.44` kWh, Case 900 heating `1905.05` / cooling
+/// `2744.87` kWh, Case 920 heating `3896.28` / cooling `2985.79` kWh, Case
+/// 950 cooling `958.58` kWh, Case 195 heating `3800.19` / cooling `692.36`
+/// kWh, Case 395 heating `4515.75` / cooling `9.18` kWh, Case 600FF peak
+/// `71.67` C / minimum `-13.58` C, and Case 900FF peak `45.71` C / minimum
+/// `-0.19` C. No band widened.
 fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
@@ -431,8 +443,8 @@ fn annex_a3_acceptance_contract_is_selected() {
 // 140-2023 Annex B8 Table B8-1), annual cooling load [5432, 6162] kWh
 // (Table B8-2).
 //
-// Drift lock: annual heating sits above the band ceiling on its measured
-// baseline; annual cooling is in band; see `drift_baseline`.
+// Drift lock: annual heating and cooling both sit above their band ceilings
+// on measured baselines; see `drift_baseline`.
 #[test]
 // Drift lock: band deviations are locked at measured baselines
 // (±1%), see `drift_baseline`.
@@ -451,8 +463,8 @@ fn bestest_case_600() {
 // Reference bands from ASHRAE 140-2023 Annex B8: annual heating load
 // [1379, 1814] kWh (Table B8-1), annual cooling load [2267, 2714] kWh
 // (Table B8-2). ASHRAE 140 bands are published oracles and must NOT be
-// widened; the current out-of-band heating row is drift-locked at its
-// measured baseline while cooling sits in band.
+// widened; the current out-of-band heating and cooling rows are drift-locked
+// at measured baselines.
 #[test]
 // Drift lock: see `drift_baseline`.
 fn bestest_case_900() {
@@ -473,8 +485,8 @@ fn bestest_case_900() {
 // temperature [62.4, 68.4]°C, minimum zone temperature [-13.8, -9.9]°C
 // (ASHRAE 140-2023 Annex B8 Table B8-5).
 //
-// Drift lock: the peak remains above the band ceiling (improved from 73.26 C
-// to 70.27 C); the minimum is in band. See `drift_baseline`.
+// Drift lock: the peak remains above the band ceiling (71.67 C); the minimum
+// is in band. See `drift_baseline`.
 #[test]
 // Drift lock: see `drift_baseline`.
 fn bestest_case_600ff() {
@@ -542,23 +554,22 @@ fn bestest_case_640() {
 
 // Cases 920, 195 and 395: the fixtures and their ASHRAE 140-2023 Annex B8
 // bands are committed (`cases.rs`, `reference_bands.rs`), and the annual
-// band tests below run. Case 195 (heating 3979.967264, cooling 601.819110)
-// and Case 395's cooling (12.602707) land in band; 920 cooling (2787.250650)
-// lands in band while its heating (4008.195226) sits above the ceiling on a
-// drift lock. Case 395's heating runs 4385.627135 against the floor 4565 on
-// a drift lock: the modeling-choice aggregate (the star-mesh interior LWR
-// form against E+'s MRT form, and the Kusuda-Achenbach ground mean) whose
-// disposition is the operator's. Both 195 and 395 are structural
-// zero-column-coupling controls; only Case 195 stays bitwise unchanged
-// against the parent, while Case 395 moved under the ideal-capacity netting
-// and cooling-bound slack. No band widened.
+// band tests below run. Case 195 (heating 3800.194978, cooling 692.355936)
+// and Case 395 (heating 4515.750171, cooling 9.175980) have cooling in band
+// and heating below the floor on measured drift baselines; 920 cooling
+// (2985.793363) lands in band while its heating (3896.276701) sits above the
+// ceiling on a drift lock. Case 395's heating shortfall carries the
+// modeling-choice aggregate (the star-mesh interior LWR form against E+'s
+// MRT form, and the Kusuda-Achenbach ground mean) whose disposition is the
+// operator's. Both 195 and 395 are structural zero-column-coupling controls;
+// both were re-measured with the combined physics. No band widened.
 
 /// Cases 195 and 395 carry zero infiltration, no windows, and only
 /// `rad_frac > 0` exterior surfaces, so their active column-coupling list is
 /// empty on every step. That emptiness makes them structural controls for the
 /// uncoupled operator: a nonzero LWR column coupling would move the pins.
-/// Case 195 stays bitwise unchanged, while Case 395 moved under the
-/// ideal-capacity netting and cooling-bound slack.
+/// Both cases were re-measured with the combined physics and carry current
+/// zero-ULP pins and out-of-band heating baselines.
 #[test]
 fn in_depth_cases_are_zero_column_coupling_controls() {
     for id in ["195", "395"] {

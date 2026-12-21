@@ -3731,7 +3731,7 @@ the references' differing scopes.
 
 ---
 
-## D-063: Zone airflow and exterior longwave conductances couple exactly through the step operator
+## D-067: Zone airflow and exterior longwave conductances couple exactly through the step operator
 
 - **Quantity:** how the state-dependent airflow conductances (infiltration,
   natural ventilation, the scheduled-ventilation residual) and the
@@ -3751,7 +3751,11 @@ the references' differing scopes.
   dynamic order, pivoted-LU factorization without a Cholesky assumption, exact
   zone-air balance closure), see `docs/PHYSICS_DECISIONS.md`, "Zone airflow
   and exterior longwave conductances couple through the full-column Woodbury
-  exponential-backward-Euler operator".
+  exponential-backward-Euler operator". Eliminated-skin damping above the
+  0.15 dimensionless feedback-gain threshold is routed through the same
+  column operator with the current node temperature as its driving
+  temperature, so it remains zero at its fixed point; the experimental
+  `PerStepTarp` diagonal correction keeps the legacy combined diagonal solve.
 - **Justification:** class (b) at the root: HARES's previous per-step blend
   rode the zone air row's post-step diagonal, left every surface row
   integrating against a partially coupled air node within the step, and
@@ -3761,54 +3765,41 @@ the references' differing scopes.
   gain carries the same within-step splitting error the deeper coupling
   removes.
 - **Measured impact:** on the committed `bldg0112631-up00.xml` fixture the
-  initial Woodbury change moved the 3600 s versus 300 s heating drift from
-  `-17.1` percent to `+1.5` percent and cooling drift from `-4.5` to `-1.3`
-  percent; after the ideal-capacity netting and floor-buoyancy repairs the
-  committed-fixture drift is `+0.57` percent heating and `+0.60` percent
-  cooling. The initial change re-captured all twelve golden manifests with
-  `git_dirty=false` and moved the airflow-bearing BESTEST cases (Case 900FF
-  peak returns inside its ASHRAE 140 band and retires its drift lock, and the
-  remaining moved rows pin at measured baselines). A follow-up repair within
-  the same change, `solve_ideal_capacity_for_target` nets the current step's
-  non-port environmental zone-column injection and its full non-HVAC port
-  input share (the prepare build's convective, radiant, and shortwave port
-  contributions across every input column, less the HVAC categories, and the
-  previous integrate's late-arrival delta including late radiant and
-  shortwave surface injections), re-measuring the conditioned BESTEST rows as
-  recorded in `tests/bestest/mod.rs`: Case 600 heating `4731.26` kWh and
-  cooling `5941.88` kWh, Case 640 heating energy `2977.37` kWh, Case 650
-  cooling `5067.89` kWh, Case 900 heating `1949.73` kWh and cooling
-  `2521.84` kWh, Case 920 heating `4008.20` kWh and cooling `2787.25` kWh,
-  Case 950 cooling `856.82` kWh, and Case 395 heating `4385.63` kWh and
-  cooling `12.60` kWh. Case 195 stays bitwise unchanged, while Case 395, a
-  structural zero-column-coupling control, moved under the netting and the
-  inclusive cooling-bound slack; free-float Cases 600FF/900FF also stay
-  bitwise unchanged. The netting repair re-captured ten golden manifests and
-  the subsequent floor-buoyancy late-gain repair re-captured eight more, so
-  against the base all twelve manifests changed with `git_dirty=false`:
-  eleven aggregate metrics moved and `resstock_2025_fleet` moved frame digests
-  (movements in `docs/python.md` under "Numeric changes").
-  Annual 3600/900/300 s sweeps over the committed `600.toml` and `900.toml`
-  fixtures (`duration = 31536000`, start `2024-01-01T00:00:00-07:00`,
-  release build) measure Case 600 heating `4731.26/4719.54/4726.87` kWh and
-  cooling `5941.88/6044.99/6073.13` kWh and Case 900 heating
-  `1949.73/1928.64/1926.12` kWh and cooling `2521.84/2542.61/2553.32` kWh,
-  all within 3 percent of the 300 s limit. Reproduce the annual figures with
-  `cargo test --release -p hares-core --test bestest timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep -- --exact --ignored --nocapture`;
-  the annual check is ignored by default. The prepare non-HVAC port input
-  vector, the full-column late-arrival delta (including late radiant and
-  shortwave surface injections), and the per-zone non-port environmental
-  zone-column injection travel in `ThermalSnapshot` schema `9` with the
-  explicit three-phase input state (unprepared, prepared, or integrated),
-  advancing `CHECKPOINT_VERSION` from
-  `37` to `40` (schema `7`/version `38` counted only the zone-column shares,
-  and schema `8`/version `39` added the vectors). Only an integrate immediately
-  after prepare differences against that baseline; a standalone integrate does
-  not reuse an older prepared baseline, and a restored prepared or integrated
-  snapshot solves bit-identically without a fresh prepare.
-  The ideal controller's
-  inclusive cooling bound carries a `1e-9 C` round-off slack so an exact
-  landing does not fall into the mid-band heating target. The 13 Rust OCHRE
+  combined tree's 3600 s versus 300 s drift measures `+0.1324` percent winter
+  heating and `+0.8718` percent summer cooling, within the 2 percent bound
+  (`tests/bestest/timestep_sweep.rs`). All twelve golden manifests re-capture
+  cleanly with `git_dirty=false` under default and `-F dst` `compare-all`;
+  every product digest moves, the eleven dwelling and fleet manifests move
+  aggregate metrics, and `resstock_2025_fleet` moves its aggregate and homes
+  products without per-home metric rows (movements in `docs/python.md` under
+  "Numeric changes"). `solve_ideal_capacity_for_target` nets the current
+  step's non-port environmental zone-column injection (window solar,
+  exterior-skin share, and interior ScriptF longwave) alongside the prepare
+  build's full non-HVAC port input vector (convective, radiant, and shortwave
+  port contributions across every input column, less the HVAC categories) and
+  the previous integrate's full-column late-arrival delta; floor-buoyancy
+  capacity folds read the prepared-plus-late background, and the ideal
+  controller's inclusive cooling bound carries a `1e-9 C` round-off slack.
+  The ten active BESTEST cases are re-pinned and re-measured in
+  `tests/bestest/mod.rs`: Case 600 heating `4765.88` and cooling `6271.22`
+  kWh, Case 640 heating energy `2994.21` kWh, Case 650 cooling `5352.44`
+  kWh, Case 900 heating `1905.05` and cooling `2744.87` kWh, Case 920
+  heating `3896.28` and cooling `2985.79` kWh, Case 950 cooling `958.58`
+  kWh, Case 195 heating `3800.19` and cooling `692.36` kWh, Case 395 heating
+  `4515.75` and cooling `9.18` kWh, Case 600FF peak `71.67` C and minimum
+  `-13.58` C, and Case 900FF peak `45.71` C and minimum `-0.19` C. Cases 195
+  and 395 remain structural zero-column-coupling controls, and no ASHRAE 140
+  band was widened. The prepare non-HVAC port input vector, the full-column
+  late-arrival delta (including late radiant and shortwave surface
+  injections), the per-zone non-port environmental zone-column injection, and
+  the explicit three-phase input state (unprepared, prepared, or integrated)
+  travel in `ThermalSnapshot` schema `9`, advancing `CHECKPOINT_VERSION` from
+  `36` to `40` and `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `9`; only
+  an integrate immediately after prepare differences against that baseline, a
+  standalone integrate does not reuse an older prepared baseline, and a
+  restored prepared or integrated snapshot solves bit-identically without a
+  fresh prepare. Checkpoints written by v36 and older builds are rejected at
+  load with a version-mismatch error and no migration path. The 13 Rust OCHRE
   parity fixtures and the rebuilt-release Python OCHRE suite pass without
   tolerance changes.
 - **Pinning tests:** `crates/hares-envelope/tests/state_space_tests.rs`

@@ -278,10 +278,10 @@ fn the_summer_fortnight_converges_monotonically_over_the_sweep() {
 /// schedule and weather, run for a three-day winter heating window and a
 /// three-day summer cooling window at 3600 s and at 300 s. The 300 s run
 /// reads a zero-order hold of the same hourly weather record, so both
-/// timesteps see identical boundary forcing. The legacy diagonal coupling
-/// contracted the hourly thermal load by 17.1 percent heating and 4.5 percent
-/// cooling for this fixture; the full-column Woodbury operator keeps the
-/// drift within 2 percent.
+/// timesteps see identical boundary forcing. The full-column Woodbury
+/// operator with live exterior convection measures the drift at `+0.1324`
+/// percent winter heating and `+0.8718` percent summer cooling (within
+/// 2 percent).
 const RESSTOCK_HPXML: &str = "data/examples/bldg0112631-up00.xml";
 const RESSTOCK_SCHEDULE: &str = "data/examples/bldg0112631_schedule.csv";
 const RESSTOCK_WEATHER: &str = "tests/fixtures/parity/resstock_bldg0112631_24h/weather.epw";

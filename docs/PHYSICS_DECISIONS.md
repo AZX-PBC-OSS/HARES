@@ -6096,30 +6096,25 @@ advances from `5` to `9`, and `CHECKPOINT_VERSION` advances from `36` to
 `40` (the port-share repair below adds the prepare non-HVAC port input
 vector, the full-column late-arrival delta, the non-port environmental
 zone-column injection, and the explicit three-phase input state (unprepared,
-prepared, integrated) to schema v9). Zero-coupling
-steps keep the previous bitwise path (Case 195 holds its zero-ULP pins at
-this change, while the structural zero-column-coupling control Case 395
-moves under the later ideal-capacity netting and cooling-bound slack), the
-coarse-timestep contraction shrinks (the committed-fixture 3600 s versus
-300 s heating drift moved from `-17.1` percent to `+1.5` percent and
-cooling from `-4.5` to `-1.3` percent at this initial Woodbury change; after
-the ideal-capacity netting and floor-buoyancy repairs it measures `+0.57`
-percent heating and `+0.60` percent cooling, `tests/bestest/timestep_sweep.rs`),
-and all twelve golden manifests are
-re-captured with `git_dirty=false` (the movements are in `docs/python.md`
-under "Numeric changes", and the alignment record in
-`docs/alignment/DIVERGENCES.md` D-063). At that change the restored
-within-step mass response moved the airflow-bearing BESTEST cases: Case 900
-annual heating rose from `1255.41` to `1974.31` kWh and cooling fell from
-`2621.72` to `2192.79` kWh at 3600 s, Case 600 heating `4004.54` to
-`4796.92` kWh and cooling `5708.17` to `5376.50` kWh, Case 640 heating
-energy `2515.43` to `3065.45` kWh, Case 920 heating `3129.50` to `4104.69`
-kWh, Case 600FF peak `73.26` to `70.27` C and minimum `-11.95` to `-12.79`
-C, Case 900FF peak `47.00` to `44.74` C (in band, lock retired) and minimum
-`2.76` to `-0.15` C, and Cases 650/950 cooling `4739.64` to `4536.83` kWh
-and `682.21` to `685.11` kWh (both in band). The subsequent ideal-capacity
-environmental netting section below carries the current measured rows. No
-band widened.
+prepared, integrated) to schema v9). Zero-coupling steps keep the previous bitwise path. Cases 195 and 395 carry
+no active column coupling, so they are structural zero-column-coupling
+controls; both are re-measured with the combined operator. On the combined
+tree the committed-fixture 3600 s versus 300 s drift measures `+0.1324`
+percent winter heating and `+0.8718` percent summer cooling
+(`tests/bestest/timestep_sweep.rs`), within the 2 percent bound, and the
+14-day BESTEST sweeps stay within the unconditional 5 percent bound (worst
+Case 640 heating drift is 3.54 percent). All twelve golden manifests are
+re-captured cleanly with `git_dirty=false` (movements in `docs/python.md`
+under "Numeric changes"; alignment record in
+`docs/alignment/DIVERGENCES.md` D-067). The ten active BESTEST cases are
+re-measured in `tests/bestest/mod.rs`: Case 600 heating `4765.88` and
+cooling `6271.22` kWh, Case 640 heating energy `2994.21` kWh, Case 650
+cooling `5352.44` kWh, Case 900 heating `1905.05` and cooling `2744.87`
+kWh, Case 920 heating `3896.28` and cooling `2985.79` kWh, Case 950
+cooling `958.58` kWh, Case 195 heating `3800.19` and cooling `692.36` kWh,
+Case 395 heating `4515.75` and cooling `9.18` kWh, Case 600FF peak `71.67`
+C and minimum `-13.58` C, and Case 900FF peak `45.71` C and minimum
+`-0.19` C. No band was widened.
 
 ## The ideal-capacity solve nets the current step's environmental and non-HVAC port input vectors
 
@@ -6189,39 +6184,22 @@ added the full-column vectors, and schema `9`/version `40` added the non-port
 environmental zone-column injection and the explicit three-phase input
 state).
 
-The corrected delivery, combined with the inclusive cooling-bound round-off
-slack, changes the BESTEST rows: from the prior pin Case 600 heating
-`4799.57 -> 4731.26` kWh (over the ceiling, baseline refreshed) and cooling
-`5896.65 -> 5941.88` kWh (in band); Case 640 heating energy
-`3030.18 -> 2977.37` kWh (over, baseline refreshed); Case 650 cooling
-`5018.40 -> 5067.89` kWh (over, baseline refreshed); Case 900 heating
-`1969.53 -> 1949.73` kWh (over, baseline refreshed) and cooling
-`2497.96 -> 2521.84` kWh (in band); Case 920 heating `4035.94 -> 4008.20`
-kWh (over, baseline refreshed) and cooling `2768.23 -> 2787.25` kWh (in
-band); Case 950 cooling `843.25 -> 856.82` kWh (over, baseline refreshed);
-Case 395 heating `4385.57 -> 4385.63` kWh and cooling `11.08 -> 12.60` kWh
-(both pinned to the measured bits). Case 195 stays bitwise unchanged, while
-Case 395, a structural zero-column-coupling control, moved under this netting
-and the inclusive cooling-bound slack. Free-float Cases 600FF/900FF stay
-bitwise unchanged. The annual 3600/900/300 s sweeps over the committed
-`600.toml` and `900.toml` fixtures (`duration = 31536000`, start
-`2024-01-01T00:00:00-07:00`, release build) measure Case 600 heating
-`4731.26/4719.54/4726.87` kWh and cooling `5941.88/6044.99/6073.13` kWh,
-Case 900 heating `1949.73/1928.64/1926.12` kWh and cooling
-`2521.84/2542.61/2553.32` kWh, 600FF peak `70.27/69.68/69.58` C, and 900FF
-peak `44.74/44.48/44.43` C: all within 3 percent of the 300 s limit over the
-annual horizon. The opt-in annual regression reproduces these figures with
-`cargo test --release -p hares-core --test bestest timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep -- --exact --ignored --nocapture`;
-it is ignored by default, while the committed 14-day regression suite
-(`tests/bestest/timestep_sweep.rs`) bounds every refinement unconditionally
-within 5 percent of the finest limit (worst 3600-to-300 drift: Case 640
-heating 3.23 percent; Case 600 cooling 1.08 percent, down from 5.29
-percent before the netting repair) and keeps monotonicity as a diagnostic
-only. The same change re-captures ten golden manifests and the subsequent
-floor-buoyancy late-gain repair eight more, so all twelve move against the
-base with `git_dirty=false` (values in `docs/python.md` under "Numeric
-changes"), and the alignment record is `docs/alignment/DIVERGENCES.md`
-D-063. Environmental, prepared, and late-arrival target landing is pinned by
+With the combined live exterior convection, ideal-capacity netting, and
+floor-buoyancy late-gain repairs, the re-measured BESTEST rows in
+`tests/bestest/mod.rs` are the values above; Cases 195 and 395 remain
+structural zero-column-coupling controls (no active column couplings) and
+both are re-pinned on the combined tree, while no ASHRAE 140 band was widened.
+The 14-day BESTEST sweep suite (`tests/bestest/timestep_sweep.rs`) bounds every
+refinement unconditionally within 5 percent of the finest limit (worst
+3600-to-300 drift: Case 640 heating 3.54 percent) and keeps monotonicity as a
+diagnostic only; the opt-in annual provenance test remains available with
+`cargo test --release -p hares-core --test bestest
+timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep
+-- --exact --ignored --nocapture`. All twelve golden manifests re-capture
+cleanly from the combined tree with `git_dirty=false` (values in
+`docs/python.md` under "Numeric changes"); the alignment record is
+`docs/alignment/DIVERGENCES.md` D-067. Environmental, prepared, and
+late-arrival target landing is pinned by
 `crates/hares-envelope/tests/ideal_capacity_netting.rs` (including the
 sunlit-zone snapshot restore cases), with additional delivery checks in
 `crates/hares-core/tests/dr_recovery_metering.rs`,

@@ -211,13 +211,12 @@ pub fn core_reference_bands(case_id: &str) -> Vec<ReferenceBand> {
         // band's edges coincide. The scheduled mechanical-ventilation
         // surface (the fixture's `[ventilation] flow_schedule_m3_s` table:
         // the fan's 1703.16 m3/h = 0.4731 m3/s, ON from 1800 to 0700 per
-        // 5.2.2.1.5.1.1/5.2.2.1.5.2) carries both cases against their bands
-        // in-band under the initial full-column Woodbury coupling: Case 650
-        // (cooling 4536.8 in [4186, 4945]) and Case 950 (cooling 685.1 in
-        // [586, 707]). Subsequent ideal-capacity environmental and non-HVAC
-        // port netting moves them above their ceilings (5067.9 and 856.8
-        // respectively), pinned as measured drift baselines. Widening or
-        // ignoring the bands is forbidden either way.
+        // 5.2.2.1.5.1.1/5.2.2.1.5.2) carries both cases against their bands.
+        // On the combined live exterior convection, dynamic-duct, and
+        // full-column Woodbury physics their cooling loads (Case 650 5352.44
+        // kWh, Case 950 958.58 kWh) sit above their ceilings and are pinned
+        // as measured drift baselines. Widening or ignoring the bands is
+        // forbidden.
         "650" => vec![
             ReferenceBand {
                 case_id: "650",
