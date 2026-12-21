@@ -122,7 +122,7 @@ pub struct ThermalSnapshot {
     /// nets this share out of its band-position duty.
     pub non_hvac_zone_input_w: Vec<(ZoneId, f64)>,
     /// Non-HVAC port-only input vector from the most recent prepare build,
-    /// one value per input column [W]: the pre-prepare convective, radiant,
+    /// one value per input column (W): the pre-prepare convective, radiant,
     /// and shortwave port contributions less the HVAC categories. The
     /// ideal-capacity solve adds the late-arrival delta to its background and
     /// nets the zone column's prepared plus late shares. The non-port
@@ -130,7 +130,7 @@ pub struct ThermalSnapshot {
     /// `prepare_inputs`.
     pub non_hvac_port_input_w: Vec<f64>,
     /// Late-arrival non-HVAC port input delta for the next step, one value
-    /// per input column [W]: the last integrate's port-only vector less that
+    /// per input column (W): the last integrate's port-only vector less that
     /// step's prepare port-only vector, including late radiant and shortwave
     /// surface injections. The non-port environmental injection is not
     /// serialized and is recomputed by `prepare_inputs`.
