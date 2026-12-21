@@ -588,8 +588,12 @@ build's convective, radiant, and shortwave port contributions across every
 input column (less the HVAC categories), plus the previous integrate's
 late-arrival delta for gains deposited after prepare, including their late
 radiant and shortwave surface injections. Late equipment gains therefore land
-on the one-step target as well as prepared gains do. The snapshot serializes
-both vectors (schema 8) for bitwise restore.
+on the one-step target as well as prepared gains do. The late delta is added
+only to a prepared background; an integrated background already contains it.
+The snapshot serializes both vectors, that input phase, and whether a
+prepared port baseline exists (schema 9) for bitwise restore; a standalone
+integrate before any prepare does not donate its gains as late arrivals to
+the next prepare's solve.
 
 `solve_ideal_capacity_for_target()` is called during the step's equipment
 phase. With `prepare_inputs()` already run, it reads the current step's
@@ -599,8 +603,9 @@ inputs. Every solve runs on the preallocated `SolveScratch` and
 `WoodburyScratch` buffers, so a steady-state call performs no heap
 allocation. The prefix producers and scalar tails behind these paths are
 crate-internal; external callers use the public full-solve methods. The
-prepare port input vector and late-arrival delta travel in
-`ThermalSnapshot` schema `8`; the non-port environmental term is recomputed
+prepare port input vector, late-arrival delta, input phase, and prepared
+baseline flag travel in `ThermalSnapshot` schema `9`; the non-port
+environmental term is recomputed
 by `prepare_inputs` and a
 standalone caller restoring a snapshot with nonzero solar or interior
 longwave injection must prepare before solving.

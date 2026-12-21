@@ -160,11 +160,14 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   autosizers propagate numerical failures as the typed
   `ThermalSolverError::AutosizeFailed` error.
   `ThermalSnapshot.last_coupling` is retyped to the coupling records with an
-  optional `last_diag_coupling` beside it, and the snapshot (schema `8`)
-  carries the prepare non-HVAC port input vector and the late-arrival delta
-  the ideal solve nets: `CHECKPOINT_VERSION` advances from `36` to `39` and
-  `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `8`, with no per-equipment
-  checkpoint or Python API changes. Ten golden manifests are re-captured
+  optional `last_diag_coupling` beside it, and the snapshot (schema `9`)
+  carries the prepare non-HVAC port input vector, the late-arrival delta,
+  whether the background already contains that delta, and whether a prepared
+  baseline exists, so post-integrate, standalone-integrate, and restored
+  solves do not count late gains twice: `CHECKPOINT_VERSION` advances from
+  `36` to `40` and `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `9`, with no
+  per-equipment checkpoint or Python API changes. Ten golden manifests are
+  re-captured
   with `git_dirty=false` and two stay bitwise identical; the numeric log is in
   [docs/python.md](docs/python.md) under "Numeric changes", the physics
   rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md), and

@@ -759,9 +759,20 @@ pub struct ThermalSolver {
     /// shortwave surface injections. Serialized in the thermal snapshot for
     /// bitwise restore.
     late_non_hvac_port_input_delta: DVector<f64>,
-    /// Solver-owned copy of the ideal-capacity solve background with the late
-    /// non-HVAC port delta added; sized to the input dimension at
-    /// construction so the solve stays allocation-free.
+    /// Whether `last_u` came from integrate and therefore already contains
+    /// the late delta. A prepared background needs that estimate added; an
+    /// integrated background must not count it twice. Serialized so a solve
+    /// immediately after restore uses the same background as the source.
+    last_inputs_are_integrated: bool,
+    /// Whether `non_hvac_port_input_w` holds a committed prepare build rather
+    /// than its initial zeros. A standalone integrate before any prepare has
+    /// no prepared baseline to difference against, so its non-HVAC gains are
+    /// not late arrivals for the next prepare's solve. Serialized alongside
+    /// the phase for bitwise restore.
+    non_hvac_port_baseline_valid: bool,
+    /// Solver-owned copy of the ideal-capacity solve background, with the late
+    /// non-HVAC port delta added only after prepare; sized to the input
+    /// dimension at construction so the solve stays allocation-free.
     ideal_background_buf: DVector<f64>,
     /// Zones that received a degraded (last-good) capacity value during the
     /// most recent call to `solve_ideal_capacity_for_target`. Cleared at the
@@ -2547,6 +2558,8 @@ impl ThermalSolver {
             non_hvac_port_input_buf: DVector::zeros(n_inputs),
             non_hvac_port_input_w: DVector::zeros(n_inputs),
             late_non_hvac_port_input_delta: DVector::zeros(n_inputs),
+            last_inputs_are_integrated: false,
+            non_hvac_port_baseline_valid: false,
             ideal_background_buf: DVector::zeros(n_inputs),
             ideal_capacity_degraded_zones: HashSet::new(),
             ideal_capacity_degraded_warned_zones: HashSet::new(),

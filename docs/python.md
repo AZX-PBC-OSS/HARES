@@ -346,7 +346,7 @@ any state changes. `upgrade_panel` rejects Python `bool` ampacities with
 replay blocker. Effective changes reach installed
 equipment, dynamically added or replaced equipment, and
 `estimate_pv_capacity` without a `service` override, and are persisted in
-checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 39).
+checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 40).
 
 Both mutations pre-flight the candidate read-only against every installed
 unit before committing. A resistance water heater whose retained
@@ -2099,9 +2099,11 @@ Maturin builds against the Python in the active virtualenv. Verify with
   bound carries a `1e-9 C` round-off slack so a step that lands on the bound
   does not read a few ulps below it and fall into the mid-band heating
   target, which discarded the cooling and let solar gains free-float past the
-  bound. `ThermalSnapshot` schema moves from `6` to `8` to carry the prepare
-  port input vector and late-arrival delta, and `CHECKPOINT_VERSION` moves
-  from `37` to `39` (from `5` and `36` before this release's changes). Ten
+  bound. `ThermalSnapshot` schema moves from `6` to `9` to carry the prepare
+  port input vector, late-arrival delta, whether the background already
+  contains that delta, and whether a prepared baseline exists, and
+  `CHECKPOINT_VERSION` moves from `37` to `40`
+  (from `5` and `36` before this release's changes). Ten
   golden manifests re-captured cleanly with `git_dirty=false` under their
   own lanes (`-F dst` selects only `full_year_900s_dst`):
   `consumer_shape_900s` (heating 2634.7030 to 2592.9814 kWh, cooling
@@ -2189,9 +2191,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   Rust OCHRE parity fixtures and the rebuilt-release Python OCHRE suite pass
   without tolerance changes, and
   `ThermalSnapshot.last_coupling` retypes to the coupling records with
-  `THERMAL_SNAPSHOT_SCHEMA_VERSION` advancing from `5` to `6` (and to `8` by
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` advancing from `5` to `6` (and to `9` by
   the 2026-12-20 port-share repair). `CHECKPOINT_VERSION` advances from `36`
-  to `37` (and to `39` by the same repair); `AC_CHECKPOINT_VERSION`
+  to `37` (and to `40` by the same repair); `AC_CHECKPOINT_VERSION`
   stays `7` and no per-equipment checkpoint bumps. `DefaultsDigest` is
   unchanged and the Python API and stubs are unchanged.
 

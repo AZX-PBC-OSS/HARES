@@ -3792,9 +3792,12 @@ the references' differing scopes.
   with `git_dirty=false` after the netting repair (movements in
   `docs/python.md` under "Numeric changes"). The prepare non-HVAC port input
   vector and the full-column late-arrival delta, including late radiant and
-  shortwave surface injections, travel in `ThermalSnapshot` schema `8`,
-  advancing `CHECKPOINT_VERSION` from `37` to `39` (the intermediate schema
-  `7`/version `38` counted only the zone-column shares). The ideal controller's
+  shortwave surface injections, travel in `ThermalSnapshot` schema `9` with
+  the bits distinguishing prepared and integrated backgrounds and recording
+  whether a prepared port baseline exists, advancing `CHECKPOINT_VERSION` from
+  `37` to `40` (schema `7`/version `38` counted only the zone-column shares,
+  and schema `8`/version `39` added the vectors).
+  The ideal controller's
   inclusive cooling bound carries a `1e-9 C` round-off slack so an exact
   landing does not fall into the mid-band heating target. The 13 Rust OCHRE
   parity fixtures and the rebuilt-release Python OCHRE suite pass without

@@ -2277,6 +2277,7 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
 
     let mut env_dark = make_env(21.0, 35.0, 18.0);
     env_dark.time_res = chrono::Duration::seconds(DT_S as i64);
+    let direct_solver_parts = (model.clone(), wiring.clone(), config.clone());
     let mut solver =
         ThermalSolver::new(model, wiring, config, DT_S, &env_dark, 21.0).expect("solver init");
 
@@ -2408,6 +2409,7 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
     } else {
         hares_types::ThermalCategory::HvacCooling
     };
+    let late_without_hvac = late_ports.clone();
     late_ports.thermal[0].add(late_capacity_w, 0.0, 0.0, late_category);
     solver.integrate(&late_ports, &env_sunny, &mut out).unwrap();
     let late_actual_c = zone_temp(&out);
@@ -2416,6 +2418,75 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
         "ideal capacity must net convective, radiant, and shortwave equipment gains \
          deposited after prepare: target={target_c}, actual={late_actual_c}, \
          capacity={late_capacity_w}"
+    );
+
+    // The public solve also supports the window between integrate and the
+    // next prepare. Its background already contains the late surface gains,
+    // so adding their estimate again must not distort the hold capacity.
+    let hold_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    let hold_category = if hold_capacity_w > 0.0 {
+        hares_types::ThermalCategory::HvacHeating
+    } else {
+        hares_types::ThermalCategory::HvacCooling
+    };
+    let mut hold_ports = late_without_hvac;
+    hold_ports.thermal[0].add(hold_capacity_w, 0.0, 0.0, hold_category);
+    solver.integrate(&hold_ports, &env_sunny, &mut out).unwrap();
+    let hold_actual_c = zone_temp(&out);
+    assert!(
+        (hold_actual_c - target_c).abs() < 1e-6,
+        "a post-integrate solve must hold the target without counting late surface \
+         gains twice: target={target_c}, actual={hold_actual_c}, \
+         capacity={hold_capacity_w}"
+    );
+
+    let integrated_snapshot = solver.snapshot_state();
+    solver
+        .prepare_inputs(&pre_prepare_ports, &env_sunny)
+        .unwrap();
+    assert!(!solver.snapshot_state().last_inputs_are_integrated);
+    solver.restore_state(&integrated_snapshot).unwrap();
+    assert!(
+        solver.snapshot_state().last_inputs_are_integrated,
+        "snapshot restore must preserve whether the background already contains late gains"
+    );
+
+    // Direct integrate is a supported standalone entry point. With no prepare
+    // phase, none of its gains are late arrivals that should be estimated
+    // again after the next prepare.
+    let (direct_model, direct_wiring, direct_config) = direct_solver_parts;
+    let mut direct_solver = ThermalSolver::new(
+        direct_model,
+        direct_wiring,
+        direct_config,
+        DT_S,
+        &env_dark,
+        21.0,
+    )
+    .expect("direct solver init");
+    direct_solver
+        .integrate(&pre_prepare_ports, &env_sunny, &mut out)
+        .unwrap();
+    direct_solver
+        .prepare_inputs(&pre_prepare_ports, &env_sunny)
+        .unwrap();
+    let direct_capacity_w = direct_solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    let direct_category = if direct_capacity_w > 0.0 {
+        hares_types::ThermalCategory::HvacHeating
+    } else {
+        hares_types::ThermalCategory::HvacCooling
+    };
+    let mut direct_ports = pre_prepare_ports.clone();
+    direct_ports.thermal[0].add(direct_capacity_w, 0.0, 0.0, direct_category);
+    direct_solver
+        .integrate(&direct_ports, &env_sunny, &mut out)
+        .unwrap();
+    let direct_actual_c = zone_temp(&out);
+    assert!(
+        (direct_actual_c - target_c).abs() < 1e-6,
+        "gains from a direct integrate must not become late arrivals after the next \
+         prepare: target={target_c}, actual={direct_actual_c}, \
+         capacity={direct_capacity_w}"
     );
 }
 

@@ -232,8 +232,8 @@ fn commit_prepared_restore_with_post_update_der_state_allocates_nothing() {
     let names = multi_der_names(&source);
     update_all_ders(&mut source, &names);
     let checkpoint = source.save_checkpoint().expect("save the checkpoint");
-    assert_eq!(checkpoint.format_version, 39);
-    assert_eq!(hares_core::CHECKPOINT_VERSION, 39);
+    assert_eq!(checkpoint.format_version, 40);
+    assert_eq!(hares_core::CHECKPOINT_VERSION, 40);
 
     let expected_resolved = resolved_der_metadata(&source);
     let expected_live = live_der_metadata(&source);

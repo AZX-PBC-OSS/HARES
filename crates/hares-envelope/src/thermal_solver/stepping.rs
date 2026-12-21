@@ -923,8 +923,11 @@ impl ThermalSolver {
     /// shortwave port contributions across every input column (less the HVAC
     /// categories) plus the previous integrate's late-arrival delta for
     /// equipment gains deposited after prepare, including late radiant and
-    /// shortwave surface injections. The dispatcher hands the returned HVAC
-    /// share to equipment that delivers exactly it (OCHRE's contract,
+    /// shortwave surface injections. The late delta augments a prepared
+    /// background only; an integrated background already contains it, and a
+    /// standalone integrate before any prepare publishes no delta. The
+    /// dispatcher hands the returned HVAC share to equipment that delivers
+    /// exactly it (OCHRE's contract,
     /// HVAC.py:424 "h_desired should be equal to self.delivered_heat"), so
     /// delivering that share with the other gains and stepping lands the zone
     /// on the target for prepared and late gains alike.
@@ -963,12 +966,14 @@ impl ThermalSolver {
                 &self.floor_buoyancy_pre_u
             };
             self.ideal_background_buf.copy_from(base_background);
-            for (value, &late) in self
-                .ideal_background_buf
-                .iter_mut()
-                .zip(self.late_non_hvac_port_input_delta.iter())
-            {
-                *value += late;
+            if !self.last_inputs_are_integrated {
+                for (value, &late) in self
+                    .ideal_background_buf
+                    .iter_mut()
+                    .zip(self.late_non_hvac_port_input_delta.iter())
+                {
+                    *value += late;
+                }
             }
             &self.ideal_background_buf
         };
@@ -1067,10 +1072,9 @@ impl ThermalSolver {
                 // step's non-port environmental injection (window solar,
                 // exterior-skin share, interior longwave) and the non-HVAC
                 // port share of the zone column: the current prepare build's
-                // share (convective non-HVAC gains, radiant air share,
-                // shortwave air share) plus the late-arrival share estimated
-                // by the last integrate for equipment gains deposited after
-                // prepare.
+                // port-only vector plus the previous integrate's full-column
+                // late-arrival delta, which also covers late radiant and
+                // shortwave surface injections in the solve background.
                 let zone_input = if self.config.floor_buoyancy_surfaces.is_empty() {
                     capacity
                 } else {
@@ -2159,6 +2163,8 @@ impl ThermalSolver {
             &mut self.non_hvac_port_input_w,
             &mut self.non_hvac_port_input_buf,
         );
+        self.last_inputs_are_integrated = false;
+        self.non_hvac_port_baseline_valid = true;
 
         self.last_u.copy_from(&u);
         self.last_coupling.clone_from(&self.coupling_buf);
@@ -3135,11 +3141,18 @@ impl ThermalSolver {
         // step's ideal-capacity solve: the integrated build's port-only vector
         // minus this step's prepared vector, across every input column. The
         // prepared vector is left in place, so after integrate the two sum to
-        // the integrated non-HVAC port injection.
-        for i in 0..self.late_non_hvac_port_input_delta.len() {
-            self.late_non_hvac_port_input_delta[i] =
-                self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
+        // the integrated non-HVAC port injection. A standalone integrate
+        // before any prepare has no prepared baseline; its gains are part of
+        // the integrated input, not late arrivals to estimate again.
+        if self.non_hvac_port_baseline_valid {
+            for i in 0..self.late_non_hvac_port_input_delta.len() {
+                self.late_non_hvac_port_input_delta[i] =
+                    self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
+            }
+        } else {
+            self.late_non_hvac_port_input_delta.fill(0.0);
         }
+        self.last_inputs_are_integrated = true;
 
         self.last_u.copy_from(&u);
         self.last_coupling.clone_from(&self.coupling_buf);
